@@ -28,6 +28,8 @@ pub fn poll(app: &mut VectorcraftApp) {
     if !app.session.script_running() && !crate::script_palettes::start_next(app) {
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agents::stop_refused_script(app);
     script_run::settle_close(app);
     if ask(app) {
         return;
@@ -52,7 +54,7 @@ pub fn poll(app: &mut VectorcraftApp) {
     if app.session.script_name().is_none() {
         crate::panels::swatches::remember_selection(app);
         app.session.script_printers = app.queued_script_printers.clone();
-        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+        app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     }
     // A slice that changes the document the Home screen covers shows the document again.
     let covered = crate::menus::covered_document(app);
@@ -408,6 +410,16 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
     match app.run("script.startup.run", json!({"reason": "launch"})) {
         Ok(reply) => reply_notes(app, &reply),
         Err(e) => app.status(e),
+    }
+}
+
+/// Shows why the print jobs of a script were not sent. While other runs wait, which are those of the
+/// startup scripts' round, the message also stays in the round's notes ([`end_round`]).
+pub(crate) fn prints_not_sent(app: &mut VectorcraftApp, error: String) {
+    app.status(error);
+    if app.session.script_running() {
+        app.ui.startup_notes.push(app.ui.status.clone());
+        app.ui.startup_note_text.push(None);
     }
 }
 

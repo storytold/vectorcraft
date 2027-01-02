@@ -48,11 +48,38 @@ mod tests {
         assert_eq!(commands.last().map(String::as_str), Some("cmd.10"));
         for n in 0..RECENT_FRAMES + 2 {
             b.frame(FrameTime { work_ms: n as f32, previous_total_ms: None }, 2);
+            b.drew(n as f32);
         }
+        let drawings = b.recent_drawings().unwrap_or_default();
+        assert_eq!((drawings.len(), drawings.first()), (RECENT_FRAMES, Some(&2.0)));
         let frames = b.recent_frames().unwrap_or_default();
         assert_eq!(frames.len(), RECENT_FRAMES);
         assert_eq!(frames.first().map(|f| f.work_ms), Some(2.0));
         assert_eq!(b.documents(), 2);
+    }
+
+    /// Only a main window frame that asks for the next one at once starts a timer.
+    #[test]
+    fn the_drawing_after_a_frame_is_timed_only_when_it_asked_for_the_next_frame() {
+        let (main, panel) = (Some(egui::ViewportId::ROOT), Some(egui::ViewportId::from_hash_of("panel")));
+        let start = std::time::Instant::now();
+        let later = start + std::time::Duration::from_millis(250);
+        let mut drawing = Drawing::default();
+        assert_eq!(drawing.started(later), None, "no frame before");
+        drawing.ended(Stage::Drawing, main, start);
+        drawing.ended(Stage::Idle, main, start);
+        assert_eq!(drawing.started(later), None, "the window waited for input");
+        drawing.ended(Stage::Drawing, main, start);
+        drawing.ended(Stage::Drawing, panel, start);
+        assert_eq!(drawing.started(later), None, "a floating window was drawn within the frame");
+        drawing.ended(Stage::Drawing, main, start);
+        drawing.ended(Stage::Drawing, None, start);
+        assert_eq!(drawing.started(later), None, "no window was shown");
+        drawing.ended(Stage::Drawing, main, start);
+        assert_eq!(drawing.started(later), Some(250.0));
+        assert_eq!(drawing.started(later), None, "each frame is timed once");
+        drawing.ended(Stage::Drawing, main, later);
+        assert_eq!(drawing.started(start), None, "the frame ended after the next one started");
     }
 
     #[test]

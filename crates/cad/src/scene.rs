@@ -6,13 +6,17 @@
 //! block, placed by an INSERT.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, Vec2};
-use kurbo::{ParamCurveArclen, PathEl};
+use craft_geom::{Affine, BezPath, FillRule, ParamCurve, PathData, Point, Rect, Shape, SubPath, Vec2};
+use craft_pathops::addons::pathtools;
+use kurbo::{Line, ParamCurveArclen, PathEl, PathSeg};
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::inks::shown_rgb8;
-use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
+use vectorcraft_doc::{
+    AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, RepeatKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit,
+};
 use vectorcraft_effects::preview::encloses_area;
 use vectorcraft_effects::stroke;
 
@@ -22,7 +26,7 @@ use craft_dxf::drawing::{Block, Codes, Drawing, EntityStyle, Handle, ImageDef, L
 
 /// Curves are flattened to within this distance (points) where DXF needs straight segments
 /// (hatch boundaries, R12 polylines).
-const FLATNESS: f64 = 0.05;
+pub(crate) const FLATNESS: f64 = 0.05;
 /// Longest text value older DXF versions read.
 const MAX_TEXT: usize = 250;
 /// The lineweights DXF knows (hundredths of a millimetre).
@@ -55,6 +59,8 @@ pub(crate) const UNRESOLVED_FILLS: &str =
     "fills that could not be united are written with every outline they are made of, and their hatches may leave the overlaps unfilled";
 /// [`UNRESOLVED_FILLS`] for a fill written without a hatch.
 pub(crate) const UNRESOLVED_OUTLINES: &str = "fills that could not be united are written with every outline they are made of";
+/// The warning for a line of an R12 fill with more points or crossings than are searched.
+pub(crate) const UNCUT_LINES: &str = "lines too complex to cut at the edge of the fill they belong to are written or left out as a whole";
 const WIDE_LINES: &str =
     "lines wider than 2.11 mm (the widest lineweight) are written at 2.11 mm: Alter Paths for Appearance writes their true width";
 const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and brushes are left out (Maximize Editability writes strokes as lines)";
@@ -450,12 +456,129 @@ fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
     craft_pathops::try_area(&PathData::from_bezpath(bp), FillRule::NonZero)
 }
 
-/// Keeps subpaths with no area or an area too thin to survive cleanup, using the midpoint of
-/// the first nonzero segment to check whether each lies outside the united outline.
-fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
-    let contours: Vec<_> = outline.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))).map(|c| (c, c.bounding_box())).collect();
+/// How far from the outline of a fill a point still counts as on it.
+const ON_OUTLINE: f64 = craft_pathops::DEFAULT_PRECISION;
+/// The most times that [`thin_subpaths`] measures a line of a subpath from a line of the outline.
+const MAX_MEASURED: usize = 50_000_000;
+
+/// The lines of `segments` that have a length, with the curves flattened. `None` for more than `most`.
+fn straight_lines(segments: impl Iterator<Item = PathSeg>, most: usize) -> Option<Vec<Line>> {
+    let mut lines = vec![];
+    for seg in segments {
+        let mut from = seg.start();
+        craft_geom::flatten([PathEl::MoveTo(from), seg.as_path_el()], ON_OUTLINE / 8.0, |el| {
+            if let PathEl::LineTo(to) = el
+                && from.distance_squared(to) > 0.0
+            {
+                lines.push(Line::new(from, to));
+                from = to;
+            }
+        });
+        if lines.len() > most {
+            return None;
+        }
+    }
+    Some(lines)
+}
+
+/// The stretch of `line` within [`ON_OUTLINE`] of `edge`, from 0 at the start of `line` to 1 at its end.
+fn stretch_beside(line: Line, edge: Line) -> Option<(f64, f64)> {
+    let (step, side) = (line.p1 - line.p0, edge.p1 - edge.p0);
+    // Where a number that is `from` at the start of the line and grows by `by` along it goes from `low` to `high`.
+    let between = |from: f64, by: f64, low: f64, high: f64| {
+        if by == 0.0 {
+            return (low <= from && from <= high).then_some((0.0, 1.0));
+        }
+        let (a, b) = ((low - from) / by, (high - from) / by);
+        Some((a.min(b), a.max(b)))
+    };
+    // The points within a distance of the edge are a strip along it and a disk around each of its ends.
+    let strip = || {
+        let (start, length) = (line.p0 - edge.p0, side.hypot());
+        let along = between(start.dot(side), step.dot(side), 0.0, length * length)?;
+        let across = between(start.cross(side), step.cross(side), -ON_OUTLINE * length, ON_OUTLINE * length)?;
+        Some((along.0.max(across.0), along.1.min(across.1)))
+    };
+    let disk = |center: Point| {
+        let start = line.p0 - center;
+        let (a, b, c) = (step.hypot2(), step.dot(start), start.hypot2() - ON_OUTLINE * ON_OUTLINE);
+        let inside = b * b - a * c;
+        (a > 0.0 && inside >= 0.0).then(|| ((-b - inside.sqrt()) / a, (-b + inside.sqrt()) / a))
+    };
+    let parts = [strip(), disk(edge.p0), disk(edge.p1)].into_iter().flatten();
+    let on_line = parts.map(|(from, to)| (from.max(0.0), to.min(1.0))).filter(|(from, to)| from <= to);
+    on_line.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// The first point of `piece` at which more than [`ON_OUTLINE`] of its length is not on `edges`, the lines of the
+/// outline around it. `None` for a piece that is on them all along but for that much.
+fn off_outline(piece: &[Line], edges: &[Line]) -> Option<Point> {
+    let mut off = 0.0;
+    for line in piece {
+        let mut beside: Vec<(f64, f64)> = edges.iter().filter_map(|edge| stretch_beside(*line, *edge)).collect();
+        beside.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut reached = 0.0;
+        for (from, to) in beside.into_iter().chain([(1.0, 1.0)]) {
+            if from > reached {
+                off += (from - reached) * line.length();
+                if off > ON_OUTLINE {
+                    return Some(line.eval(f64::midpoint(reached, from)));
+                }
+            }
+            reached = f64::max(reached, to);
+        }
+    }
+    None
+}
+
+/// What the subpaths of `bp` with no area, or an area too thin to survive cleanup, draw outside the
+/// united `outline`, closed as [`closed_fill`] closes them. Each is cut where it crosses the outline, and
+/// the first stretch of a piece that is not on the outline tells whether the piece lies outside. A piece on
+/// the outline is left out. A subpath too complex to find its crossings is one piece, and one with a piece too
+/// complex to compare with the outline is kept whole. The flag beside the result is then false.
+fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> (BezPath, bool) {
+    let contours: Vec<(BezPath, PathData, Rect)> = outline
+        .elements()
+        .chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_)))
+        .map(|c| {
+            let contour: BezPath = c.iter().copied().collect();
+            let (data, bounds) = (PathData::from_bezpath(&contour), contour.bounding_box());
+            (contour, data, bounds)
+        })
+        .collect();
     let winding = |p: Point| {
-        contours.iter().filter(|(_, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).map(|(contour, _)| contour.winding(p)).sum::<i32>()
+        let around = contours.iter().filter(|(_, _, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1);
+        around.map(|(contour, ..)| contour.winding(p)).sum::<i32>()
+    };
+    let has_length = |seg: &PathSeg| seg.arclen(1e-3) > 0.0;
+    let mut left = MAX_MEASURED;
+    // `None` for a piece that is too complex to compare with the outline.
+    let mut is_outside = |piece: SubPath| {
+        let piece = straight_lines(PathData::single(piece).to_bezpath().segments(), MAX_POINTS)?;
+        let Some(bounds) = piece.iter().map(Shape::bounding_box).reduce(|a, b| a.union(b)) else { return Some(false) };
+        let around = bounds.inflate(ON_OUTLINE, ON_OUTLINE);
+        let near = contours.iter().filter(|(_, _, b)| around.overlaps(*b)).flat_map(|(contour, ..)| contour.segments());
+        let near = near.filter(|seg| around.overlaps(Shape::bounding_box(seg)));
+        let edges = straight_lines(near, (left / piece.len()).min(MAX_POINTS))?;
+        left -= piece.len() * edges.len();
+        Some(off_outline(&piece, &edges).is_some_and(|p| winding(p) == 0))
+    };
+    let (mut work, mut all_cut) = (pathtools::Work::default(), true);
+    let mut outside = |path: BezPath| {
+        let (around, data) = (path.bounding_box().inflate(ON_OUTLINE, ON_OUTLINE), PathData::from_bezpath(&path));
+        let Some(sp) = data.subpaths.first().filter(|_| path.segments().any(|seg| has_length(&seg))) else { return BezPath::new() };
+        let edges: Vec<&PathData> = contours.iter().filter(|(_, _, b)| around.overlaps(*b)).map(|(_, edge, _)| edge).collect();
+        if edges.is_empty() {
+            return path;
+        }
+        let places = pathtools::crossings_on_within(&data, &edges, &mut work);
+        all_cut &= places.is_some();
+        let places: Vec<_> = places.into_iter().flatten().map(|(_, segment, t)| (segment, t)).collect();
+        let stretches = pathtools::spans(sp, &places);
+        let inside: Option<Vec<bool>> = stretches.iter().map(|&stretch| Some(!is_outside(pathtools::slice(sp, stretch))?)).collect();
+        all_cut &= inside.is_some();
+        let pieces = inside.and_then(|inside| pathtools::without_spans(sp, &stretches, &inside));
+        pieces.map_or(path, |pieces| PathData::new(pieces).to_bezpath())
     };
     let mut out = BezPath::new();
     for sub in subpaths(bp) {
@@ -463,14 +586,14 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
         // The area of an open path depends on where the path lies, so a single line is closed here too.
         let mut closed = path.clone();
         closed.close_path();
-        let path = if sub.closed { closed.clone() } else { path };
+        let path = if sub.closed { closed.clone() } else { closed_fill(&path) };
         let wide = 2.0 * closed.area().abs() >= craft_pathops::DEFAULT_PRECISION * closed.perimeter(1e-3);
         let thin = || craft_pathops::try_normalize(&PathData::from_bezpath(&closed), FillRule::NonZero).is_ok_and(|area| area.is_empty());
-        if !wide && thin() && path.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| winding(seg.eval(0.5)) == 0) {
-            out.extend(path);
+        if !wide && thin() {
+            out.extend(outside(path));
         }
     }
-    out
+    (out, all_cut)
 }
 
 /// The most pixels of an image written (it is held decoded, as RGBA and encoded at once).
@@ -486,6 +609,15 @@ const MAX_POINTS: usize = if cfg!(test) { 100_000 } else { 4_000_000 };
 const MAX_FLATTEN_SEGMENTS: usize = 4 * MAX_POINTS;
 
 const SYMBOLS_LEFT_OUT: &str = "symbols placed inside symbols hold too many objects for DXF: the instances past that were left out";
+/// The warning for symbol instances past [`MAX_NEST`].
+pub(crate) const NESTED: &str = "symbols nested more than 8 deep in symbols and brush art are left out";
+/// The warning for brush art past [`MAX_NEST`] that [`DEEP_BRUSH_WORK`] ends the check of.
+pub(crate) const NESTED_UNCHECKED: &str =
+    "symbols nested more than 8 deep in brush art may have been left out: the brush art is too large to check in full";
+
+/// The most objects, anchors and bytes of type an export makes of brush art past [`MAX_NEST`] to find
+/// the symbols in it, the evaluated art of the live objects in it included.
+const DEEP_BRUSH_WORK: usize = 100_000;
 
 /// Do the dashes of `d` start at the start of their pattern, as a linetype's do? A pattern of
 /// odd length repeats twice in its linetype.
@@ -644,6 +776,8 @@ pub(crate) struct Scene<'a> {
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
@@ -661,6 +795,11 @@ pub(crate) struct Scene<'a> {
     /// Objects the symbol instances written held, together
     /// ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What is left of [`DEEP_BRUSH_WORK`].
+    deep_brush_left: usize,
+    /// Whether the own art of each brush met past [`MAX_NEST`] shows a symbol, by the address of the
+    /// brush, which is kept with it ([`Self::brush_shows_symbol`]).
+    deep_brushes: HashMap<*const vectorcraft_brush::Brush, (Arc<vectorcraft_brush::Brush>, bool)>,
 }
 
 impl<'a> Scene<'a> {
@@ -692,6 +831,7 @@ impl<'a> Scene<'a> {
             warnings: vec![],
             setting_notes: vec![],
             brushes: Default::default(),
+            brush_effects: vectorcraft_effects::BrushArtBaker::with_unclipped_slices(),
             extents: None,
             points: 0,
             cropped: 0,
@@ -703,6 +843,8 @@ impl<'a> Scene<'a> {
             symbol_nodes: crate::expansion_test::initial_used(),
             #[cfg(not(test))]
             symbol_nodes: 0,
+            deep_brush_left: DEEP_BRUSH_WORK,
+            deep_brushes: HashMap::new(),
         }
     }
 
@@ -870,7 +1012,7 @@ impl<'a> Scene<'a> {
                     // Spent: no more instances are looked at, so what's left costs nothing.
                     self.warn(SYMBOLS_LEFT_OUT);
                 } else if let Some(sym) = doc.symbols.iter().find(|s| &s.name == symbol)
-                    && self.nest < MAX_NEST
+                    && self.fits_nesting()
                 {
                     // Symbols holding instances of symbols are written in full for each instance,
                     // empty or not: every instance's art counts against one budget for the export.
@@ -929,6 +1071,16 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Whether the art of one more symbol can be written inside the art being written: not past
+    /// [`MAX_NEST`], with a warning.
+    fn fits_nesting(&mut self) -> bool {
+        let fits = self.nest < MAX_NEST;
+        if !fits {
+            self.warn(NESTED);
+        }
+        fits
+    }
+
     /// The art that live object `n` is written as, with the fills and strokes of the groups in it as
     /// paths ([`vectorcraft_effects::expand_painted`]).
     fn live_art(&mut self, n: &Node) -> Node {
@@ -969,21 +1121,24 @@ impl<'a> Scene<'a> {
             }
             let db = vectorcraft_text::FontDb::global();
             // One by one: the region can lie between two glyphs.
-            return vectorcraft_text::layout(db, &db.font_heights_resolved(t)).glyph_inks().any(on_region);
+            return vectorcraft_text::laid_out(&db.font_heights_resolved(t)).glyph_inks().any(on_region);
         }
         let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
         reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
     }
 
     /// Can the brush art along the strokes in `n` reach the region
-    /// ([`vectorcraft_brush::reach_within`], and `brushed_symbols` for symbol art)? Along glyphs
+    /// ([`vectorcraft_brush::reach_within`], `brushed_symbols` for symbol art, and
+    /// [`vectorcraft_effects::BrushArtBaker::reach`] for live effects)? Along glyphs
     /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
     /// again one by one. Only [`Preserve::Appearance`] writes brush art.
     fn brush_art_reaches_region(&self, n: &Node) -> bool {
         if self.o.preserve != Preserve::Appearance {
             return false;
         }
-        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n)
+            + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n)
+            + self.brush_effects.reach(&self.brushed_symbols, &self.brushes, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.o.region))
     }
 
@@ -1341,9 +1496,14 @@ impl<'a> Scene<'a> {
     }
 
     /// Write stroke `st` along `bp` as its brush art, piece by piece. `false`: it is not written as
-    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep).
+    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep, with a
+    /// warning when that art holds symbols).
     fn brush_stroke(&mut self, bp: &BezPath, st: &StrokeLayer) -> bool {
-        if self.o.preserve != Preserve::Appearance || st.brush.is_none() || self.nest >= MAX_NEST {
+        if self.o.preserve != Preserve::Appearance || st.brush.is_none() {
+            return false;
+        }
+        if self.nest >= MAX_NEST {
+            self.warn_deep_brush_symbols(bp, st);
             return false;
         }
         let Some(art) = self.brush_art(bp, st) else { return false };
@@ -1359,7 +1519,124 @@ impl<'a> Scene<'a> {
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
         let b = self.brushes.stroke(doc, st)?;
-        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
+        Some(self.brush_effects.bake(doc, vectorcraft_brush::stroke_pieces(doc, &b, bp, st)))
+    }
+
+    /// Warn when the brush art of stroke `st` along `bp`, left out past [`MAX_NEST`], would write a
+    /// symbol. The pieces are made only for a brush whose own art shows an instance of a symbol the
+    /// document has. When [`DEEP_BRUSH_WORK`] is spent before a symbol is found, the warning is
+    /// [`NESTED_UNCHECKED`], and later strokes are not checked.
+    fn warn_deep_brush_symbols(&mut self, bp: &BezPath, st: &StrokeLayer) {
+        let opacity = st.opacity.clamp(0.0, 1.0);
+        if self.warned(NESTED) || self.deep_brush_left == 0 || self.left_out(opacity) {
+            return;
+        }
+        let doc = self.doc;
+        let Some(brush) = self.brushes.stroke(doc, st) else { return };
+        let found = self.brush_shows_symbol(&brush) && {
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, bp, st, &mut self.deep_brush_left);
+            pieces.iter().any(|piece| self.shows_symbol(piece, self.opacity * opacity, true, true))
+        };
+        if found {
+            self.warn(NESTED);
+        } else if self.deep_brush_left == 0 {
+            self.warn(NESTED_UNCHECKED);
+        }
+    }
+
+    /// Whether the own art of `brush` shows a symbol ([`Self::shows_symbol`]), looked at once for all
+    /// the strokes that draw with it.
+    fn brush_shows_symbol(&mut self, brush: &Arc<vectorcraft_brush::Brush>) -> bool {
+        let key = Arc::as_ptr(brush);
+        if let Some((_, shows)) = self.deep_brushes.get(&key) {
+            return *shows;
+        }
+        let shows = brush.art().into_iter().any(|art| self.shows_symbol(art, 1.0, true, false));
+        self.deep_brushes.insert(key, (brush.clone(), shows));
+        shows
+    }
+
+    /// Whether `n`, brush art in containers at `opacity`, shows an instance of a symbol the document
+    /// has. `force` as in [`Self::node`]. `placed`: `n` is a piece along a stroke, so clipping paths and
+    /// the region of a cropped drawing can hide the instance. They are not tested in the brush's own art.
+    fn shows_symbol(&mut self, n: &Node, opacity: f32, force: bool, placed: bool) -> bool {
+        #[cfg(test)]
+        crate::expansion_test::look_at();
+        let opacity = opacity * n.opacity.clamp(0.0, 1.0);
+        // As in [`Self::left_out`], and hidden layers are written, switched off.
+        let clear = !self.o.version.true_color() && opacity <= 0.0;
+        if (!force && !n.visible && !n.is_layer()) || n.is_template() || clear {
+            return false;
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => self.doc.symbols.iter().any(|s| &s.name == symbol) && !(placed && self.off_region(n)),
+            _ if vectorcraft_doc::live::is_live(n) => self.live_shows_symbol(n, opacity, placed),
+            _ => {
+                let children = n.children().map_or(&[][..], |c| c);
+                let region = self.o.crop.then_some(self.o.region);
+                let shows = |c: &Arc<Node>| self.shows_symbol(c, opacity, false, placed);
+                match (placed && n.clips()).then(|| vectorcraft_doc::split_clipping_path(children)).flatten() {
+                    Some((clip, mut rest)) => rest.any(shows) && clip_shows(region, || vectorcraft_effects::clip_outline(clip)),
+                    None => children.iter().any(shows),
+                }
+            }
+        }
+    }
+
+    /// [`Self::shows_symbol`] for live object `n`, whose members are at `opacity`. It is written as its
+    /// evaluated art, which is made within [`DEEP_BRUSH_WORK`] where the members do not tell: copies and
+    /// steps can lie on the region when the members do not, a blend's steps show its hidden members, a
+    /// Repeater does not draw every member, an envelope holds its symbols as bent paths, and a placed
+    /// file has no members here.
+    fn live_shows_symbol(&mut self, n: &Node, opacity: f32, placed: bool) -> bool {
+        let mut holds = false;
+        n.walk(&mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
+        if !holds || (placed && self.off_region(n)) {
+            return false;
+        }
+        let draws_members = match &n.kind {
+            NodeKind::Envelope { .. } => false,
+            NodeKind::Repeat(r) => !matches!(r.kind, RepeatKind::Repeater(_)),
+            _ => true,
+        };
+        if draws_members && !(placed && self.o.crop) {
+            if n.children().into_iter().flatten().any(|c| self.shows_symbol(c, opacity, false, placed)) {
+                return true;
+            }
+            if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::PlacedDocument(_)) {
+                return false;
+            }
+        }
+        let Some(art) = self.deep_live_art(n) else { return false };
+        art.children().into_iter().flatten().any(|c| self.shows_symbol(c, opacity, false, placed))
+    }
+
+    /// The evaluated art of live object `n` in brush art past [`MAX_NEST`], taken off what is left of
+    /// [`DEEP_BRUSH_WORK`]. `None`, with nothing left, when it does not fit.
+    fn deep_live_art(&mut self, n: &Node) -> Option<Node> {
+        /// The bytes of the type in `n`, and those of the longest type object.
+        fn type_bytes(n: &Node) -> (usize, usize) {
+            let (mut all, mut longest) = (0usize, 0usize);
+            n.walk(&mut |c| {
+                if let NodeKind::Text(t) = &c.kind {
+                    let size = vectorcraft_brush::type_size(t);
+                    all = all.saturating_add(size);
+                    longest = longest.max(size);
+                }
+            });
+            (all, longest)
+        }
+        // The evaluation counts objects and anchors, and any object it makes can be the longest type.
+        let each = type_bytes(n).1.saturating_add(1);
+        let room = self.deep_brush_left / each;
+        let mut left = room;
+        let art = vectorcraft_effects::expand_live_deep_to_check(self.doc, n, &mut left);
+        self.deep_brush_left = art.as_ref().map_or(0, |art| {
+            // The type of placed files is known once their art is made.
+            let spent = ((room - left) * each).max(type_bytes(art).0);
+            self.deep_brush_left.saturating_sub(spent)
+        });
+        art
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
@@ -1374,10 +1651,14 @@ impl<'a> Scene<'a> {
                 self.warn(UNRESOLVED_OUTLINES);
             }
             match united {
-                Some(Ok(mut outline)) => {
-                    let outside = thin_subpaths(bp, &outline);
-                    outline.extend(outside);
-                    self.lines(&closed_fill(&outline), style, 0.0, None);
+                Some(Ok(outline)) => {
+                    let mut drawn = closed_fill(&outline);
+                    let (lines, all_cut) = thin_subpaths(bp, &outline);
+                    drawn.extend(lines);
+                    if !all_cut {
+                        self.warn(UNCUT_LINES);
+                    }
+                    self.lines(&drawn, style, 0.0, None);
                 }
                 _ => self.lines(&closed_fill(bp), style, 0.0, None),
             }
@@ -1711,7 +1992,7 @@ impl<'a> Scene<'a> {
         // that a font the document carries draws is bound to that font, whose face is kept until
         // the heights are written, and takes its em size in it.
         let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, t);
+        let layout = vectorcraft_text::laid_out(t);
         let carried = vectorcraft_text::in_file_fonts(db, t);
         let t = carried.as_ref().map_or(t, |(bound, _)| bound);
         let resolved = db.font_heights_resolved(t);
@@ -1964,9 +2245,84 @@ fn testing_a_clip_against_the_region_reports_no_lobes() {
     }
 }
 
+/// The stretch of a line beside an edge holds just the points of the line within reach of the edge.
+#[cfg(test)]
+#[test]
+fn the_stretch_beside_an_edge_ends_where_the_line_leaves_its_reach() {
+    use kurbo::ParamCurveNearest as _;
+
+    let edge = Line::new((3.0, 2.0), (3.1, 2.05));
+    let mut beside = 0;
+    for turn in 0..24 {
+        let step = 0.06 * Vec2::from_angle(f64::from(turn) * std::f64::consts::TAU / 24.0);
+        // Both ends and the middle of the edge, a point 0.0107 pt beside the middle, and a point far past the end.
+        for middle in [(3.0, 2.0), (3.1, 2.05), (3.05, 2.025), (3.05, 2.037), (3.2, 2.0)] {
+            let line = Line::new(Point::from(middle) - step, Point::from(middle) + step);
+            let stretch = stretch_beside(line, edge);
+            for t in (0..=200).map(|i| f64::from(i) / 200.0) {
+                let distance = edge.nearest(line.eval(t), 1e-9).distance_sq.sqrt();
+                let held = stretch.is_some_and(|(from, to)| from <= t && t <= to);
+                beside += usize::from(held);
+                let at_limit = (distance - ON_OUTLINE).abs() < 1e-9;
+                assert!(at_limit || held == (distance < ON_OUTLINE), "{line:?} at {t} is {distance} away, {stretch:?}");
+            }
+        }
+    }
+    assert!(beside > 1000, "{beside} points beside the edge");
+}
+
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+    use vectorcraft_doc::{CharStyle, NodeId, RepeatSpec};
+
+    /// A line near more edges than a piece is compared with is kept whole and counts as not cut. So is one with other
+    /// pieces that can be compared.
+    #[test]
+    fn a_thin_subpath_beside_too_many_edges_is_kept() {
+        for (edges, all_cut) in [(100, true), (MAX_POINTS as u32 + 1, false)] {
+            let mut outline = BezPath::new();
+            outline.move_to((10.0, 10.0));
+            (1..=edges).for_each(|i| outline.line_to((10.0 + 50.0 * f64::from(i) / f64::from(edges), 10.0)));
+            outline.line_to((60.0, 60.0));
+            outline.line_to((10.0, 60.0));
+            outline.close_path();
+            let mut line = BezPath::new();
+            line.move_to((0.0, 0.0));
+            line.line_to((70.0, 9.99));
+            assert_eq!(thin_subpaths(&line, &outline), (line, all_cut), "{edges} edges");
+
+            // Ten of the 95 points of this line are in a square in front of these edges.
+            outline.extend(Rect::new(-20.0, 0.0, -10.0, 20.0).to_path(0.1));
+            let mut through = BezPath::new();
+            through.move_to((-25.0, 9.995));
+            through.line_to((70.0, 9.995));
+            let (drawn, cut) = thin_subpaths(&through, &outline);
+            let length = if all_cut { 85.0 } else { 95.0 };
+            assert!(cut == all_cut && (drawn.perimeter(1e-3) - length).abs() < 1e-6, "{edges} edges: {cut}, {drawn:?}");
+        }
+    }
+
+    /// The copies of type in brush art past the nesting limit come off the work limit of the check with
+    /// their bytes. Copies that do not fit are not made, and leave nothing for later strokes.
+    #[test]
+    fn copies_of_type_in_deep_brush_art_come_off_the_work_limit() {
+        let (doc, options) = (Document::new(100.0, 100.0), DxfOptions::default());
+        let made = |bytes: usize, rows: u32| {
+            let text = TextObject::point(Point::ZERO, &"a".repeat(bytes), CharStyle::default());
+            let source = vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))];
+            let (h_spacing, v_spacing, cols) = (0.0, 0.0, 1);
+            let kind = RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type: Default::default(), flip_rows: false, flip_cols: false };
+            let repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec { kind, source }));
+            let mut scene = Scene::new(&doc, &options);
+            let copies = scene.deep_live_art(&repeat).map(|art| art.children().map_or(0, Vec::len));
+            (copies, DEEP_BRUSH_WORK - scene.deep_brush_left)
+        };
+        let (copies, spent) = made(1000, 10);
+        assert_eq!(copies, Some(10));
+        assert!((10_000..DEEP_BRUSH_WORK).contains(&spent), "{spent} spent on 10 copies of 1000 bytes");
+        assert_eq!(made(1000, 200), (None, DEEP_BRUSH_WORK));
+    }
 
     #[test]
     fn flattening_a_path_of_huge_curves_stops_at_its_budget() {

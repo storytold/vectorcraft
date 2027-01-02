@@ -1,15 +1,1 @@
-<!-- @license lucide-static v1.49.0 - ISC -->
-<svg
-  class="lucide lucide-squircle"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <path d="M12 3c7.2 0 9 1.8 9 9s-1.8 9-9 9-9-1.8-9-9 1.8-9 9-9" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(-1.2 -1.2) scale(1.1)" stroke-width="1.3636"><path d="M12 2.8c7.1 0 9.2 2.1 9.2 9.2s-2.1 9.2-9.2 9.2S2.8 19.1 2.8 12 4.9 2.8 12 2.8Z" fill="currentColor" fill-opacity=".22" stroke="none"/><clipPath id="squircle-body"><path d="M12 2.8c7.1 0 9.2 2.1 9.2 9.2s-2.1 9.2-9.2 9.2S2.8 19.1 2.8 12 4.9 2.8 12 2.8Z"/></clipPath><g clip-path="url(#squircle-body)"><path d="M16.3 2.6H22v19.6H2.8v-4.7c3.2.8 7.15.45 9.92-.91 3.27-1.6 4.69-4.32 4.97-7.75.17-2.06-.27-4.16-1.39-6.24Z" fill="currentColor" fill-opacity=".22" stroke="none"/></g><path d="M12 2.8c7.1 0 9.2 2.1 9.2 9.2s-2.1 9.2-9.2 9.2S2.8 19.1 2.8 12 4.9 2.8 12 2.8Z"/><path d="M6.01 9.48c.28-2.2 1.39-3.29 3.88-3.6" stroke-width="0.7727" opacity=".7"/></g></svg>

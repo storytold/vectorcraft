@@ -311,8 +311,8 @@ impl Node {
         self.extras().attrs.as_deref().map(|a| a.url.as_str()).filter(|u| !u.is_empty())
     }
 
-    /// Whether the canvas shows this object's centre point when it is selected: as set in the
-    /// Attributes panel, else [`Self::shows_center_by_default`].
+    /// Whether the canvas shows this object's center point when it is selected, or at any time with View › Show Object
+    /// Centers: as set in the Attributes panel, else [`Self::shows_center_by_default`].
     pub fn shows_center(&self) -> bool {
         self.extras().attrs.as_deref().and_then(|a| a.show_center).unwrap_or_else(|| self.shows_center_by_default())
     }

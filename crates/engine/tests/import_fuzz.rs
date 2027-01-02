@@ -9984,13 +9984,16 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
     });
 }
 
-/// The PDF writer draws art as deep as it may be on a 640 KB stack. The 1 MB of a Windows main
-/// thread then has room for larger frames there and for what called the writer.
+/// Art as deep as it may be is exported from a thread with a 640 KB stack. A document that draws deeper
+/// than a small stack is sized for is exported on a thread of its own with room for its recursion (the
+/// engine's `on_deep_stack`), so this test guards that hop: exporting such a document on the caller's
+/// stack overflows here. It does not measure the frames of the PDF writer, which run on that 16 MB thread
+/// for these documents.
 #[test]
 fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
-    use vectorcraft_doc::{Appearance, Knockout, Node, NodeKind, PatternDef, Symbol};
+    use vectorcraft_doc::{Appearance, CharStyle, InlineArt, Knockout, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef, Symbol, TextObject, TextRun};
     fn square(doc: &mut Document, fill: Paint) -> Node {
         let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
         Node::path(doc.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0))
@@ -10031,6 +10034,14 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
         group.knockout = Knockout::On;
         group
     };
+    // An effect on the deepest object, so the export bakes it and places every symbol before it writes.
+    let around_an_effect = |doc: &mut Document, mut inner: Node| {
+        if matches!(inner.kind, NodeKind::Path { .. }) {
+            let offset = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 1.0}), visible: true };
+            inner.appearance.effects.push(offset);
+        }
+        plain(doc, inner)
+    };
     // As many patterns in one another's tiles as are drawn, each one's art 29 groups around a square.
     let mut patterns = nested_document(1);
     for i in 1..=vectorcraft_doc::pattern::MAX_TILE_DEPTH {
@@ -10042,13 +10053,32 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
     let painted = square(&mut patterns, pattern("p1".into()));
     let layer = patterns.layers[0].id;
     patterns.insert(Some(layer), usize::MAX, painted).unwrap();
+    // As many symbols as are drawn in the type of one another, each one's art 28 groups around its type. No
+    // symbol is deep by itself.
+    let typed = |doc: &mut Document, symbol: String| {
+        let mut text = TextObject::point(craft_geom::Point::new(0.0, 20.0), "", CharStyle::default());
+        text.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)))
+    };
+    let mut lines = nested_document(1);
+    for i in 1..=MAX_INLINE_DEPTH {
+        let inner = if i < MAX_INLINE_DEPTH { typed(&mut lines, format!("t{}", i + 1)) } else { square(&mut lines, green()) };
+        let art = (0..28).fold(inner, |inner, _| plain(&mut lines, inner));
+        lines.symbols.push(Symbol { dynamic: false, name: format!("t{i}"), art: std::sync::Arc::new(art) });
+    }
+    let first = typed(&mut lines, "t1".into());
+    let layer = lines.layers[0].id;
+    lines.insert(Some(layer), usize::MAX, first).unwrap();
+    lines.resolve_inline_art();
     for (what, doc) in [
         ("instances", nested(0, &plain)),
         // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
         ("groups", nested(20, &plain)),
+        ("groups around an effect", nested(20, &around_an_effect)),
         ("clipping groups", nested(20, &clipped)),
         ("knockout groups", nested(20, &knockout)),
         ("patterns", patterns),
+        ("symbols in lines of type", lines),
     ] {
         assert!(!doc.clone().limit_depth(), "{what}: within the caps");
         let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();

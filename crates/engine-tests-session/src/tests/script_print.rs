@@ -770,6 +770,31 @@ fn one_assigned_scale_factor_keeps_the_saved_other() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Scale factors assigned without `tiling` leave the saved tiling on; with `tiling` none they print on
+/// one page.
+#[test]
+fn assigned_scale_factors_keep_the_saved_tiling() {
+    let base = folder("scale-tiling");
+    let mut s = session(&base);
+    let saved = json!({"media": "letter", "autoRotate": false, "orientation": "portrait", "artboards": "range", "range": "1", "scaling": "tileFull"});
+    s.execute("print.setup", &json!({"settings": saved})).unwrap();
+    let dir = data_folder(&mut s, &base);
+    let mut expected = saved;
+    expected["scale"] = json!({"width": 400, "height": 400, "linked": true});
+    let want = s.execute("file.print", &json!({"settings": expected, "path": dir.join("want.pdf").to_string_lossy()})).unwrap()["pages"].clone();
+    assert!(want.as_u64() > Some(1), "the art tiles over more than one page: {want}");
+    for (name, tiling, count) in [("kept.pdf", "", want), ("none.pdf", "o.coordinateOptions.tiling = PrintTiling.TILESINGLEFULLPAGE;", json!(1))] {
+        let script = format!(
+            "Folder.userData; var o = new PrintOptions(); o.jobOptions.file = new File({}); {tiling}\n\
+             o.coordinateOptions.horizontalScale = 400; o.coordinateOptions.verticalScale = 400; app.activeDocument.print(o);",
+            quoted(&dir.join(name))
+        );
+        logged(&mut s, &base, &script);
+        assert_eq!(json!(pages(&dir.join(name)).len()), count, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// The pixel sizes of the images in the PDF at `path`.
 fn image_sizes(path: &Path) -> Vec<(u32, u32)> {
     let back = vectorcraft_pdf::import(&std::fs::read(path).unwrap()).unwrap();

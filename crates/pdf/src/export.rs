@@ -55,12 +55,13 @@ pub(crate) use entry::{RgbInCmyk, grouping_masked_pages, leaving_out_undecodable
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
+pub(crate) use links::{MAX_PDF_STRING_BYTES, opens, uri_bytes};
 #[cfg(test)]
 pub(crate) use links::{TOO_MANY_LINKS, TOO_MANY_TAGGED_LINKS};
 #[cfg(test)]
 pub(crate) use nodes::{
-    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDDEN, KNOCKOUT_HIDES, KNOCKOUT_ONE_LAYER, KNOCKOUT_SHAPES, KNOCKOUT_WARP_PIECES,
-    MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES, OPACITY_KNOCKS_OUT,
+    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDDEN, KNOCKOUT_HIDES, KNOCKOUT_ONE_LAYER, KNOCKOUT_SHAPES, KNOCKOUT_UNSHOWN,
+    KNOCKOUT_WARP_PIECES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES, OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
 pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT, SOLIDS_KNOCK_OUT};
@@ -69,9 +70,9 @@ pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer, luminosity_mask_groups, mask_art};
 
 /// Layout against the document's current inline symbol dimensions.
-pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
+pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, Arc<TextLayout>) {
     let text = doc.inline_resolved(text);
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    let layout = vectorcraft_text::laid_out(&text);
     (text, layout)
 }
 
@@ -137,6 +138,8 @@ pub(crate) struct Exporter<'a> {
     art_clips: Vec<clip::ArtClip>,
     /// Brush definitions resolved as they are used.
     brushes: vectorcraft_brush::BrushLookup,
+    /// Applies the live effects in brush art.
+    brush_effects: vectorcraft_effects::BrushArtBaker,
     /// Separates brush colors after evaluating the stroke, outside opacity masks.
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Converts the colors of brush art on a composite page printed for In-RIP Separations, outside
@@ -343,6 +346,8 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
     /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
+    /// What the knockout masks of hidden layers may hold. `None` while they are being drawn.
+    unshown_mask_room: Option<nodes::UnshownMaskRoom>,
 }
 
 #[cfg(test)]

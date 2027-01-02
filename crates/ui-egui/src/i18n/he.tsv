@@ -1643,8 +1643,8 @@ file-filter	Action sets	ערכות פעולות
 	Align and Distribute	יישור וחלוקה
 	Align and Distribute measure area type by the ink of its glyphs instead of its frame.	יישור וחלוקה מודדים טקסט באזור לפי הצורות הנראות של הגליפים שלו במקום לפי המסגרת שלו.
 	Align and Distribute measure point type by the ink of its glyphs instead of its em box.	יישור וחלוקה מודדים טקסט נקודתי לפי הצורות הנראות של הגליפים שלו במקום לפי תיבת ה-Em שלו.
-	Align Bottom	יישור לתחתית
-	Align Center	יישור למרכז
+	Align Text to Bottom	יישור לתחתית
+	Center Text Vertically	יישור אנכי למרכז
 	Align center	יישור למרכז
 	Align Left	יישור לשמאל
 	Align left	יישור לשמאל
@@ -1671,7 +1671,7 @@ file-filter	Action sets	ערכות פעולות
 	Align to Pixel Grid	יישור לרשת הפיקסלים
 	Align to Selection	יישור לבחירה
 	Align To:	יישור אל:
-	Align Top	יישור לראש
+	Align Text to Top	יישור לראש
 	Align:	יישור:
 	Alignment	יישור
 	Alignment Guides	קווי עזר ליישור
@@ -2841,7 +2841,7 @@ swatch	Chocolate	שוקולד
 	Close Panel	סגירת חלונית
 	Close Path	סגירת נתיב
 	Close Path:	סגירת נתיב:
-	Close paths when ends are within:	סגירת נתיבים כאשר הקצוות בטווח של:
+	Close paths when ends are within	סגירת נתיבים כאשר הקצוות בטווח של
 	Close Path…	סגירת נתיב…
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	סגירת הקצוות המעגליים של פרופילים פתוחים. סיבובים חלקיים סוגרים גם את צידי החתך שלהם.
 	Close the circular ends of open profiles. Partial sweeps keep their cut sides open.	יש לסגור את הקצוות המעגליים של פרופילים פתוחים. סיבובים חלקיים משאירים את הצדדים החתוכים פתוחים.
@@ -4115,7 +4115,9 @@ digits	Devanagari	דוונאגרי
 	Edit Points Only…	עריכת נקודות בלבד…
 	Edit Print Preset	עריכת הגדרת הדפסה קבועה מראש
 	Edit Profile	עריכת פרופיל
-	Edit selected paths within:	עריכת נתיבים נבחרים בטווח של:
+	Edit selected paths	עריכת נתיבים נבחרים
+	Edit selected paths within	עריכת נתיבים נבחרים בטווח של
+	Within:	בטווח של:
 	Edit Selection	עריכת בחירה
 	Edit Selection…	עריכת בחירה…
 	Edit SVG Filter	עריכת מסנן SVG
@@ -6036,7 +6038,7 @@ mark-style	Japanese	יפנית
 	Justify	יישור לשני הצדדים
 	Justify all lines	יישור כל השורות לשני הצדדים
 @msg	justify must be auto|left|center|right|justifyAll	justify חייב להיות auto|left|center|right|justifyAll
-	Justify Vertically	יישור אנכי דו־צדדי
+	Justify Text Vertically	יישור אנכי דו־צדדי
 	Justify with last line aligned center	יישור לשני הצדדים כשהשורה האחרונה ממורכזת
 	Justify with last line aligned left	יישור לשני הצדדים כשהשורה האחרונה מיושרת לשמאל
 	Justify with last line aligned right	יישור לשני הצדדים כשהשורה האחרונה מיושרת לימין

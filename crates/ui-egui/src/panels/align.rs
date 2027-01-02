@@ -118,16 +118,9 @@ pub(crate) fn panel_glyph(b: Button) -> Option<&'static str> {
     ALIGN.iter().chain(&ALIGN_OUTSIDE).find(|r| r.2 == axis && r.3 == v).map(|r| r.0)
 }
 
-/// The glyphs of [`ALIGN`]'s buttons, in its order, in the Control bar and the Properties panel: the reference app drew
-/// them there with Lucide's align glyphs, and only the Align panel with its own.
-const BAR_ALIGN: [&str; 6] = [
-    "align-start-vertical",
-    "align-center-vertical",
-    "align-end-vertical",
-    "align-start-horizontal",
-    "align-center-horizontal",
-    "align-end-horizontal",
-];
+/// The glyphs of [`ALIGN`]'s buttons, in its order, in the Control bar and the Properties panel.
+const BAR_ALIGN: [&str; 6] =
+    ["dc-bar-align-left", "dc-bar-align-hcenter", "dc-bar-align-right", "dc-bar-align-top", "dc-bar-align-vcenter", "dc-bar-align-bottom"];
 
 /// The glyph of align button `b` in the Control bar and the Properties panel ([`BAR_ALIGN`]); `None` for the other
 /// buttons, the outside-edge ones included, which draw the panel's glyph there too.

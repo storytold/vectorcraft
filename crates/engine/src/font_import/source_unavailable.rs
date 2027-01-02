@@ -87,6 +87,10 @@ impl SourcePart<'_> {
         match *self.0 {}
     }
 
+    pub(super) fn fs_type(&self) -> u16 {
+        match *self.0 {}
+    }
+
     pub(super) fn misplaced(&self, _: f64, _: &str) -> Option<String> {
         match *self.0 {}
     }

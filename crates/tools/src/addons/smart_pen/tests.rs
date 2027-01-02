@@ -483,6 +483,52 @@ fn the_measurement_label_shows_with_the_rubber_band_off() {
     assert!(measure(&t.overlays(&off)).is_empty());
 }
 
+/// The path that the hover outline names with the pointer at `at` and `m` held.
+fn named(t: &mut SmartPenTool, c: &ToolContext, at: Point, m: Mods) -> Option<NodeId> {
+    assert_eq!(t.pointer(c, &ev(PointerKind::Move, at.x, at.y, m)), []);
+    t.hover_object(c, at, m).map(|h| h.id)
+}
+
+/// An Alt-press beside a path starts a marquee, so nothing is outlined there. While a path is drawn, it
+/// places a point that snaps to the other path.
+#[test]
+fn alt_outlines_a_snapped_path_only_while_drawing() {
+    let corners = [(300.0, 300.0), (400.0, 300.0), (400.0, 400.0), (300.0, 400.0)].map(Point::from);
+    let (mut d, square, _) = doc(SubPath::polyline(&corners, true));
+    let (layer, drawn) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(layer), 0, Node::path(drawn, PathData::single(line()), Appearance::default_art())).unwrap();
+    let (none, mut s, p) = (Selection::default(), Selection::default(), paint());
+    s.set([drawn]);
+    // Out of reach of a click on the edge, within reach of the snap.
+    let beside = Point::new(330.0, 296.5);
+    let c = cx(&d, &none, &p);
+    let mut t = SmartPenTool::default();
+    assert_eq!(t.hit(&c, beside), Hit::Nothing);
+    assert_eq!(named(&mut t, &c, beside, NO), Some(square));
+    assert_eq!(named(&mut t, &c, beside, ALT), None);
+    let c = cx(&d, &s, &p);
+    let mut t = drawing(&c, Point::new(200.0, 100.0));
+    assert_eq!(named(&mut t, &c, beside, ALT), Some(square));
+}
+
+/// A plain click on an end of the selected open path draws on from it, so the path is outlined there. Alt
+/// removes the point and Shift selects it, and a middle point or the end being drawn from continues nothing.
+#[test]
+fn a_selected_open_end_that_a_click_continues_is_outlined() {
+    let points = [(100.0, 100.0), (150.0, 140.0), (200.0, 100.0)].map(Point::from);
+    let (d, id, s) = doc(SubPath::polyline(&points, false));
+    let p = paint();
+    let c = cx(&d, &s, &p);
+    let mut t = SmartPenTool::default();
+    for (at, m, want) in
+        [(points[0], NO, Some(id)), (points[2], NO, Some(id)), (points[2], ALT, None), (points[2], SHIFT, None), (points[1], NO, None)]
+    {
+        assert_eq!(named(&mut t, &c, at, m), want, "at {at:?} with {m:?}");
+    }
+    let mut t = drawing(&c, points[2]);
+    assert_eq!(named(&mut t, &c, points[2], NO), None, "the end drawn from");
+}
+
 #[test]
 fn an_alt_drag_away_from_paths_selects_the_points_inside_a_marquee() {
     let (d, id, s) = doc(SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0), Point::new(300.0, 100.0)], false));

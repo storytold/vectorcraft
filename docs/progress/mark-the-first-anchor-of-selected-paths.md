@@ -1,0 +1,5 @@
+# Mark the first anchor of selected paths
+
+Preferences › Selection & Anchor Display › Mark the First Anchor of Selected Paths (`markPathStart`) is VectorCraft's own preference, off by default (#16892). With it on, a red ring with white and black edges marks the first anchor of each selected path, with every tool. A compound path has one ring for each of its paths, and a selected group has the rings of the paths in it. The ring has the same size at every zoom. An Anchor Size above the default grows the ring, and a smaller Anchor Size keeps its normal radius.
+
+While a tool draws on from an end of an open path, the ring marks its other end even if the path is unselected. This applies to the Pen, Smart Pen, Quick Pen, Curvature, Pencil, and Paintbrush tools when they continue a path. The Line Segment, Arc, and Three-Point Arc tools can continue a path with Join to Open Path Ends on. No ring shows with View › Hide Edges on, during Halftone Preview, while a selection shows only its bounds, or while more than 500 rings would be in view. Tests are in `crates/ui-egui/src/canvas/selection/tests/starts.rs`.

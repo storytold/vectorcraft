@@ -17,6 +17,7 @@ use craft::ui::runtime::commands::{CommandState, CommandStates};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 use vectorcraft_text::{EXTRA_FEATURES, FontDb, OtFeatures, StylisticSet};
 use vectorcraft_ui_dialogs::panels::opentype::extra_bit;
 pub(crate) use vectorcraft_ui_dialogs::panels::opentype::{FIGURES, POSITION_TAGS, POSITIONS, figure, position};
@@ -274,6 +275,9 @@ fn run_features(app: &mut VectorcraftApp, editing: Option<(NodeId, usize, usize)
             ("text.setStyle", p)
         }
     };
+    if editing.is_some() {
+        p[TYPE_SELECTION] = json!(true);
+    }
     p[key] = json!(tags);
     app.run(cmd, p).map(drop)
 }

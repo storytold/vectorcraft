@@ -165,6 +165,36 @@ fn flattening_rasterizes_a_white_colorized_image_that_discard_white_overprint_kn
     assert_eq!(flatten(&s), [(id, true, true)], "a white that overprints is kept");
 }
 
+/// An overprinting image in a white spot ink is kept while that ink prints on its own plate. Converted to process
+/// inks, the ink is paper white, whose overprint the output discards, so the image is rasterized.
+#[test]
+fn an_image_in_a_converted_white_spot_ink_is_flattened() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(false));
+    s.edit("White ink", |d, _| {
+        let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        let name = "Opaque White".to_string();
+        d.swatches.push(vectorcraft_color::Swatch { name: name.clone(), paint: Paint::solid(white), global: true, spot: true });
+        d.setup.discard_white_overprint = true;
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        extras.colorize = Some(Box::new(Paint::Solid { color: white, swatch: Some(name), tint: 1.0 }));
+        extras.colorize_overprint = true;
+        Ok(())
+    })
+    .unwrap();
+    let flatten = |converted: &[&str]| {
+        let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();
+        options.no_transparency = Some(Default::default());
+        options.clip_complex_regions = true;
+        options.converted_spots = converted.iter().map(|ink| ink.to_string()).collect();
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        colorized_images(&flat)
+    };
+    assert_eq!(flatten(&[]), [(id, true, true)]);
+    assert_eq!(flatten(&["Another Ink"]), [(id, true, true)]);
+    assert_eq!(flatten(&["Opaque White"]), []);
+}
+
 /// The flattening of the document with the low preset, as PDF 1.3 export flattens it.
 fn flattened(s: &Session) -> vectorcraft_doc::Document {
     let mut options = crate::cmd::flatten::FlattenOptions::preset("low").unwrap();

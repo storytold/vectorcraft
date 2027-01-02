@@ -861,7 +861,7 @@ fn errors_say_what_the_postscript_error_means() {
 /// `undefined`, which the warning words on its own.
 #[test]
 fn every_postscript_error_the_reader_raises_has_a_meaning() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("import");
+    let dir = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("src").join("import");
     let mut raised = std::collections::BTreeSet::new();
     let mut stack = vec![dir];
     while let Some(d) = stack.pop() {
@@ -1942,8 +1942,7 @@ fn a_kshow_clip_change_keeps_type3_glyphs_separate_and_the_marker_last() {
     assert_eq!([first, second, marker].map(|n| bounds(n).x0), [30.0, 60.0, 85.0], "{o:#?}");
 }
 
-/// Type keeps the color it was shown in when `kshow`'s procedure sets another: it is cut at the
-/// ends of its own gradient alone.
+/// Each letter keeps its paint. The gradient cuts only the letter painted with it.
 #[test]
 fn a_color_set_by_kshow_cuts_no_type_shown_before_it() {
     let set = "/Helvetica findfont 40 scalefont setfont 10 30 moveto";
@@ -1951,7 +1950,10 @@ fn a_color_set_by_kshow_cuts_no_type_shown_before_it() {
     let (clips, art) = clips_and_art(&read(&format!("0 setgray {set} {{ pop pop {off} }} (HH) kshow")));
     assert_eq!((clips.len(), art.len()), (0, 1), "black type");
     let (clips, art) = clips_and_art(&read(&format!("{across} {set} {{ pop pop 0 setgray }} (HH) kshow")));
-    assert_eq!((clips.len(), art.len()), (1, 1), "type in a gradient that stops");
+    assert_eq!((clips.len(), art.len()), (1, 2), "one gradient letter and one black letter");
+    let extended = shading_pattern(2, "/Coords [30 0 60 0] /Extend [true true]", "matrix");
+    let (clips, art) = clips_and_art(&read(&format!("{across} {set} {{ pop pop {extended} }} (HH) kshow")));
+    assert_eq!((clips.len(), art.len()), (1, 2), "only the first gradient letter is clipped");
 }
 
 /// The background of a shading pattern shows past the ends it doesn't extend at (PLRM 3rd ed.

@@ -62,10 +62,16 @@ pub(crate) fn reset(app: &mut VectorcraftApp) {
     app.original_editor.choice = Choice::default();
 }
 
-/// `prefs.reset`: the saved choice goes back to the default, and the next Preferences shows it.
-pub(crate) fn reset_saved(app: &mut VectorcraftApp) {
+/// `prefs.reset`: the saved choice goes back to the default. The dialog's choice does too, unless Preferences is
+/// open (`window_open`) with a changed one: the window keeps the user's edits, and a pick still open.
+pub(crate) fn reset_saved(app: &mut VectorcraftApp, window_open: bool) {
+    let edited = window_open && changed(app);
     app.ui.original_editor = Choice::default();
-    reset(app);
+    if !window_open {
+        reset(app);
+    } else if !edited {
+        app.original_editor.choice = Choice::default();
+    }
 }
 
 pub(crate) fn cancel(app: &mut VectorcraftApp) {
@@ -99,9 +105,9 @@ fn pick(app: &mut VectorcraftApp) -> Result<(), String> {
     forget(app);
     let request = PickRequest::open("originalEditor");
     let request = if cfg!(target_os = "macos") {
-        request.filter("Applications", &["app"])
+        request.filter(crate::file_asks::filter_name(crate::i18n::current(), "Applications"), &["app"])
     } else if cfg!(windows) {
-        request.filter("Applications", &["exe"])
+        request.filter(crate::file_asks::filter_name(crate::i18n::current(), "Applications"), &["exe"])
     } else {
         request
     };
@@ -320,6 +326,28 @@ mod tests {
         assert!(app.ui.original_editor.path.is_none(), "every category, as a batch step");
         prefs_dialog::open(&mut app, Some("File Handling"));
         assert!(app.original_editor.choice.path.is_none(), "Preferences shows the default");
+    }
+
+    /// `prefs.reset` while Preferences is open keeps an application chosen there, as it keeps the window's other
+    /// edits, and a pick still open; an unchanged choice shows the reset one.
+    #[test]
+    fn prefs_reset_keeps_the_choice_edited_in_an_open_window() {
+        let (mut app, picker) = app();
+        let (saved, pending) = (editor("reset-saved"), editor("reset-pending"));
+        choose(&mut app, &picker, Some(&saved)).unwrap();
+        prefs_dialog::confirm(&mut app).unwrap();
+        prefs_dialog::open(&mut app, Some("File Handling"));
+        pick(&mut app).unwrap();
+        app.run("prefs.reset", json!({"category": "File Handling"})).unwrap();
+        assert!(app.ui.original_editor.path.is_none(), "the saved choice is reset");
+        assert!(app.original_editor.choice.path.is_none(), "and the unchanged one in the window");
+        picker.answer(&[&pending]);
+        row(&mut app);
+        assert_eq!(app.original_editor.choice.path.as_deref(), Some(pending.as_str()), "the pick still answers");
+        app.run("prefs.reset", json!({"category": "File Handling"})).unwrap();
+        assert_eq!(app.original_editor.choice.path.as_deref(), Some(pending.as_str()), "the edited choice stays");
+        prefs_dialog::confirm(&mut app).unwrap();
+        assert_eq!(app.ui.original_editor.path.as_deref(), Some(pending.as_str()));
     }
 
     #[test]

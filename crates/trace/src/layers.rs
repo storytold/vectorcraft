@@ -8,9 +8,10 @@ use super::pipeline::{bw_tones, left_out};
 #[cfg(test)]
 use super::quantize;
 use super::raster::{Raster, TraceError};
+#[cfg(test)]
+use super::trace_mask;
 use super::{
     AtomicUsize, Crack, Loop, Ordering, PathData, Quantized, TRANSPARENT, TracedGradient, TracedShape, centerline, contour, fit, logo, shapes,
-    trace_mask,
 };
 
 /// What tracing one colour layer needs.
@@ -284,32 +285,19 @@ impl Layers<'_> {
 
     /// Whether the pixels inside `l` (a loop along pixel edges) all have one label.
     fn one_colour_within(&self, l: &Loop) -> bool {
-        let mut first = None;
-        let (y0, y1) = l.pts.iter().fold((i32::MAX, i32::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
-        for y in y0..y1 {
-            // The loop's upright edges that pass this row of pixels, left to right: the pixels
-            // between the first and the second are inside, and so on.
-            let mut xs: Vec<i32> = l
-                .pts
-                .iter()
-                .zip(l.pts.iter().cycle().skip(1))
-                .filter(|(a, b)| a.0 == b.0 && a.1.min(b.1) <= y && y < a.1.max(b.1))
-                .map(|(a, _)| a.0)
-                .collect();
-            xs.sort_unstable();
-            for pair in xs.as_chunks::<2>().0 {
-                for x in pair[0]..pair[1] {
-                    let label = usize::try_from(y)
-                        .ok()
-                        .zip(usize::try_from(x).ok())
-                        .and_then(|(y, x)| self.q.labels.get(y * self.w + x).copied().filter(|_| x < self.w));
-                    if label.is_none() || *first.get_or_insert(label) != label {
-                        return false;
-                    }
-                }
-            }
+        // (`runs_inside` passes over what lies left of the image or above it.)
+        if l.pts.iter().any(|&(x, y)| x < 0 || y < 0) {
+            return false;
         }
-        first.is_some()
+        let mut first = None;
+        let one = runs_inside([l], |y, a, b| {
+            let row = self.q.labels.get(y * self.w + a..y * self.w + b).filter(|_| b <= self.w).unwrap_or_default();
+            row.first().is_some_and(|&label| {
+                let first = *first.get_or_insert(label);
+                row.iter().all(|&l| l == first)
+            })
+        });
+        one && first.is_some()
     }
 
     /// Shapes, Abutting: the shape the outline `sp` (fitted from the loop `l`, `hard` as that
@@ -462,7 +450,9 @@ impl Layers<'_> {
         if !own_color {
             return Some(vec![]);
         }
-        let mut comps = trace_mask(&mask, bw, bh);
+        // More components than the output may hold anchors: too complex, before any is traced. (Nearly every component
+        // gives several anchors. Only one whose outline straightens to no area gives none: see `fit_layer`.)
+        let mut comps = contour::trace_mask_within(&mask, bw, bh, self.max_anchors)?;
         drop(mask);
         // Overlapping: a part of the mask with no pixel of this color holds only colors above it,
         // whose own layers fill it, and is left out. The layer reaches under the colors above it
@@ -703,7 +693,7 @@ impl Layers<'_> {
     }
 
     /// Overlapping with Fills (and without Create Strokes): the stacked layers of `layers` (`(rank, palette entry)`,
-    /// bottom up), with each shape filled whole. `largest` is the largest of the layers' boxes, in pixels.
+    /// bottom up), with each shape filled whole. `largest` is the area of the box around all the colors traced, in pixels.
     ///
     /// A layer's shape covers the colors above it in its area, so a part of other colors that it encloses is a hole in
     /// it, and every layer whose shape encloses that part would otherwise have its own copy of the same outline.
@@ -1287,10 +1277,10 @@ fn pixels_of(c: &contour::Component, f: impl FnMut(usize, usize) -> bool) -> boo
     pixels_inside(std::iter::once(&c.outer).chain(&c.holes), f)
 }
 
-/// The components that [`trace_mask`] finds in a mask of exactly the pixels inside the hole `hole`, without tracing
-/// one: the hole's outline walked the other way round, split where it touches itself (where two pixels inside it meet
-/// only at a corner, which are not connected), each part started at its top left corner and in the order of those
-/// corners, as `trace_mask` gives them.
+/// The components that [`trace_mask`](crate::trace_mask) finds in a mask of exactly the pixels inside
+/// the hole `hole`, without tracing one: the hole's outline walked the other way round, split where it
+/// touches itself (where two pixels inside it meet only at a corner, which are not connected), each part
+/// started at its top left corner and in the order of those corners, as `trace_mask` gives them.
 fn shapes_in_hole(hole: &Loop) -> Vec<contour::Component> {
     let Some((&first, rest)) = hole.pts.split_first() else { return vec![] };
     // The corners walked the other way, back to the first; a corner met again closes the part since its first visit.
@@ -1456,6 +1446,55 @@ mod tests {
         };
         let cracks = (0..h as i32).map(|y| Crack::new((split as i32 - 1, y), (1, 0), w, h)).collect();
         f(&job, cracks)
+    }
+
+    /// A layer's mask with more components than the trace may have anchors is refused before they are traced.
+    #[test]
+    fn a_layer_of_more_components_than_anchors_allowed_is_refused() {
+        // Label 0 is every other column: 8 components in 16 columns.
+        let found = |max_anchors: usize| {
+            across(
+                16,
+                1,
+                |x| if x.is_multiple_of(2) { [0; 3] } else { [255; 3] },
+                |x| u16::from(!x.is_multiple_of(2)),
+                &[[0; 3], [255; 3]],
+                Mode::Color,
+                |job, _| {
+                    let boxes = vec![Some((0, 0, 16, 8)); 2];
+                    let job = Layers { left_out: vec![false; 2], boxes, anchors: AtomicUsize::new(0), max_anchors, ..*job };
+                    job.contours(0, 0, &[], None, &[]).map(|comps| comps.len())
+                },
+            )
+        };
+        assert_eq!(found(8), Some(8));
+        assert_eq!(found(7), None);
+    }
+
+    #[test]
+    fn one_colour_within_reads_every_pixel_inside_the_loop() {
+        let one = |label_split, x0, y0, x1, y1| {
+            across(
+                10,
+                4,
+                |_| [0; 3],
+                |x| u16::from(x >= label_split),
+                &[[0; 3], [255; 3]],
+                Mode::Color,
+                |job, _| job.one_colour_within(&Loop { pts: vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], area2: 0 }),
+            )
+        };
+        // Label 0 in columns 0 to 3, label 1 in columns 4 to 9.
+        let split = |x0, y0, x1, y1| one(4, x0, y0, x1, y1);
+        assert!(split(0, 0, 4, 8), "the whole of label 0");
+        assert!(split(4, 2, 10, 5), "part of label 1, up to the image's edge");
+        assert!(!split(3, 2, 5, 5), "both labels");
+        assert!(!split(2, 2, 2, 5), "no pixel");
+        // Use one label so reading into the next row would look valid.
+        assert!(!one(10, 4, 2, 12, 5), "past the right edge");
+        assert!(!split(4, 2, 8, 9), "past the bottom edge");
+        assert!(!split(-1, 2, 3, 5), "past the left edge");
+        assert!(!split(1, -1, 3, 5), "past the top edge");
     }
 
     /// [`steps_labeled`] with the label 0 left of column `split` and 1 from it.
@@ -1722,7 +1761,7 @@ mod tests {
     fn leaving_a_component_out_keeps_the_other_loops() {
         let (w, h) = (23, 17);
         for (seed, mask) in masks() {
-            let (labels, _) = contour::label(&mask, w, h);
+            let (labels, _) = contour::label(&mask, w, h, usize::MAX).unwrap();
             let rules: [fn(u32) -> bool; 2] = [|c| c % 2 == 0, |c| c % 3 != 1];
             for keep in rules {
                 let fewer: Vec<bool> = mask.iter().zip(&labels).map(|(&m, &c)| m && keep(c)).collect();

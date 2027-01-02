@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
+use vectorcraft_flatten::gradient_inks::in_one_set;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};
 
@@ -242,7 +243,7 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             fills(n, out);
             // The outline holds a copy of the path for each fill too, which adds nothing new.
-            match super::pathops::try_outline_strokes_with_retry(d, brushes, n) {
+            match in_one_set(|| super::pathops::try_outline_strokes_with_retry(d, brushes, n)) {
                 Ok((Some(o), _)) => fills_in(&o, out),
                 Ok((None, _)) => {}
                 Err(_) => out.failed = true,

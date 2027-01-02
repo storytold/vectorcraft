@@ -21,6 +21,9 @@ use vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES;
 
 use crate::{VectorcraftApp, io};
 
+/// What [`PrintService::setup`] answers: the size of the paper chosen, in micrometers, and the orientation chosen;
+/// `None` for one that did not change.
+pub use craft::print::DriverSheet;
 pub use craft::print::PrinterOption;
 pub use craft::print::ui::Printer;
 
@@ -151,6 +154,15 @@ pub struct PrintJob<'a> {
     pub options: &'a [(String, String)],
 }
 
+/// A job that failed after [`PrintService::print`] had returned ([`PrintService::take_failures`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintFailure {
+    /// The job's [`PrintJob::title`].
+    pub title: String,
+    /// What went wrong.
+    pub error: String,
+}
+
 /// Submission callable from the desktop background worker.
 pub type SharedPrintFn = std::sync::Arc<dyn Fn(&PrintJob<'_>) -> Result<String, String> + Send + Sync>;
 
@@ -168,8 +180,20 @@ pub type SharedPostscriptFn = std::sync::Arc<dyn Fn(Option<&str>) -> (Option<Str
 pub trait PrintService {
     /// The printers the system knows (none: only the default one, or the browser's dialog).
     fn printers(&mut self) -> Vec<Printer>;
-    /// Send `job` to its printer → what happened, for the status bar.
+    /// Send `job` to its printer and return a status message. If [`opens_dialog`](Self::opens_dialog) is true,
+    /// the service hands the job to a print dialog.
     fn print(&mut self, job: &PrintJob) -> Result<String, String>;
+    /// Whether [`PrintService::print`] only asks for a print dialog, as the browser's does: the person may
+    /// still cancel there, so `file.print` answers `printed: false` with `dialogPending: true`.
+    /// A service with [`shared_print`](Self::shared_print) must return false. That path reports the spooler's result.
+    fn opens_dialog(&self) -> bool {
+        false
+    }
+    /// The jobs that failed since the last call, after `print` had returned. The app asks on every frame
+    /// and shows them in the status bar.
+    fn take_failures(&mut self) -> Vec<PrintFailure> {
+        Vec::new()
+    }
     /// Whether the service applies the job's paper keyword when printing through the driver.
     fn applies_paper(&self) -> bool {
         false
@@ -254,8 +278,9 @@ pub trait PrintService {
     fn scripts_may_print(&self) -> bool {
         false
     }
-    /// Setup…: open the system's settings of `printer` (`None`: the printers).
-    fn setup(&mut self, _printer: Option<&str>) -> Result<(), String> {
+    /// Setup…: open the system's settings of `printer` (`None`: the printers) → the paper and orientation changed there,
+    /// where the system tells them (a Windows driver's own dialog); empty elsewhere and when nothing changed.
+    fn setup(&mut self, _printer: Option<&str>) -> Result<DriverSheet, String> {
         Err("there are no printer settings to open here".into())
     }
     /// The driver's paper sizes, in its order, without waiting for a program. The dialog polls
@@ -278,6 +303,25 @@ pub enum PrinterLookup<T> {
     Pending,
 }
 
+/// `print.printerSetup`'s answer for the paper and orientation changed in the printer's settings: `width` and `height`
+/// in points for another paper, with `custom: true` for a custom size, and `landscape` for another orientation. Null when
+/// neither changed.
+pub(crate) fn sheet_json(sheet: &DriverSheet) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some((width, height)) = sheet.size {
+        let points = |um: u32| json!(f64::from(um) * 72.0 / 25_400.0);
+        out.insert("width".into(), points(width));
+        out.insert("height".into(), points(height));
+        if sheet.custom {
+            out.insert("custom".into(), true.into());
+        }
+    }
+    if let Some(landscape) = sheet.landscape {
+        out.insert("landscape".into(), landscape.into());
+    }
+    if out.is_empty() { Value::Null } else { Value::Object(out) }
+}
+
 /// A paper size a printer's driver offers, or one the user saved in macOS ([`add_saved_papers`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paper {
@@ -291,11 +335,22 @@ pub struct Paper {
     pub width: f64,
     /// Height in points.
     pub height: f64,
+    /// Width and height in hundredths of an inch, for a paper of a Windows driver ([`windows_papers`]).
+    pub hundredths: Option<(u32, u32)>,
     /// Whether the user saved it in macOS ([`add_saved_papers`]); a driver's paper otherwise.
     pub saved: bool,
 }
 
 impl Paper {
+    /// Whether `self` and `other` have the same size, so that one of the dialog's own papers can stand for both in the
+    /// Size list: in hundredths of an inch for two papers of a Windows driver, and in points otherwise.
+    pub fn one_size_with(&self, other: &Self) -> bool {
+        match (self.hundredths, other.hundredths) {
+            (Some(a), Some(b)) => a == b,
+            _ => (self.width, self.height) == (other.width, other.height),
+        }
+    }
+
     /// CUPS's keyword (`Custom.144x216`) for a size the user saved in macOS; `None` for a driver's paper.
     pub fn saved_keyword(&self) -> Option<&str> {
         let (keyword, _) = self.key.split_once('\t').filter(|_| self.saved)?;
@@ -325,7 +380,7 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
 /// names stay two choices.
 pub fn add_saved_papers(papers: &mut Vec<Paper>, saved: impl IntoIterator<Item = (String, f64, f64)>) {
     for (label, width, height) in saved {
-        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height, saved: true });
+        push_paper(papers, Paper { key: format!("Custom.{width}x{height}\t{label}"), label, width, height, hundredths: None, saved: true });
     }
 }
 
@@ -349,7 +404,7 @@ pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
         } else if let Some((name, label, value)) = entry(line, "PaperDimension") {
             let mut nums = value.trim_matches('"').split_whitespace().map(str::parse::<f64>);
             let (Some(Ok(width)), Some(Ok(height)), None) = (nums.next(), nums.next(), nums.next()) else { continue };
-            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height, saved: false });
+            push_paper(&mut papers, Paper { key: name.into(), label: label.into(), width, height, hundredths: None, saved: false });
         }
     }
     for p in &mut papers {
@@ -367,8 +422,14 @@ fn paper_hundredths(um: u32) -> u32 {
     (um / 100 * 100).saturating_add(127) / 254
 }
 
-/// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), in hundredths of an inch
-/// ([`paper_hundredths`]). The same limits as [`ppd_papers`] apply. A name
+/// A paper side of `um` micrometers in points, to a hundredth of a point.
+fn paper_points(um: u32) -> f64 {
+    (f64::from(um) * 7200.0 / 25_400.0).round() / 100.0
+}
+
+/// The paper sizes a Windows printer's driver lists (`craft::print::windows_paper_sizes`), each as wide and high as the
+/// driver gives it, so that a job on it asks for a size the driver has. The same limits as [`ppd_papers`] apply. The
+/// list tells sizes apart in hundredths of an inch ([`paper_hundredths`]). A name
 /// listed again with another size stays in the list, keyed by its name and size, and every size of that name
 /// shows its size in inches after the name; one listed again with the same size is left out.
 pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
@@ -377,22 +438,22 @@ pub fn windows_papers(sizes: &[craft::print::WindowsPaperSize]) -> Vec<Paper> {
         let label = size.name.trim();
         if !label.is_empty() {
             let (w, h) = (paper_hundredths(size.width), paper_hundredths(size.height));
-            let (width, height) = (f64::from(w) * 0.72, f64::from(h) * 0.72);
+            let (width, height) = (paper_points(size.width), paper_points(size.height));
             let key = format!("{label}\t{w}x{h}");
-            push_paper(&mut papers, Paper { key, label: label.into(), width, height, saved: false });
+            push_paper(&mut papers, Paper { key, label: label.into(), width, height, hundredths: Some((w, h)), saved: false });
         }
     }
     // Sizes that share a name show their size in inches after it.
     // A shown name that is still another paper's gets a number after it.
     let names: Vec<String> = papers.iter().map(|p| p.key.split('\t').next().unwrap_or_default().to_string()).collect();
-    let inches = |pt: f64| (pt / 0.72).round() / 100.0;
+    let inches = |hundredths: u32| f64::from(hundredths) / 100.0;
     for i in 0..papers.len() {
         if names.iter().filter(|n| **n == names[i]).count() < 2 {
             papers[i].key = names[i].clone();
             continue;
         }
-        let p = &papers[i];
-        let suffix = format!(" ({} x {} {})", inches(p.width), inches(p.height), tl!("in"));
+        let Some((w, h)) = papers[i].hundredths else { continue };
+        let suffix = format!(" ({} x {} {})", inches(w), inches(h), tl!("in"));
         let with_suffix = |suffix: &str| {
             let name: String = names[i].chars().take(MAX_PAPER_LABEL.saturating_sub(suffix.chars().count())).collect();
             format!("{name}{suffix}")
@@ -429,7 +490,7 @@ pub fn lpoptions_papers(out: &str) -> Vec<Paper> {
             }
             let size = pwg_size(choice).or_else(|| cups_b_size(choice)).or_else(|| Media::from_name(choice).and_then(Media::size));
             if let Some((width, height)) = size {
-                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height, saved: false });
+                push_paper(&mut papers, Paper { key: choice.into(), label: choice.into(), width, height, hundredths: None, saved: false });
             }
         }
     }
@@ -543,7 +604,7 @@ pub fn ipp_papers(out: &str) -> Vec<Paper> {
                 continue;
             }
             if let Some((width, height)) = pwg_size(name) {
-                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height, saved: false });
+                push_paper(&mut papers, Paper { key: name.into(), label: name.into(), width, height, hundredths: None, saved: false });
             }
         }
     }
@@ -645,8 +706,8 @@ pub(crate) fn execute_listing_printers(app: &mut VectorcraftApp, id: &str, param
     let lists = id == "script.run" || (id == "script.startup.run" && params.get("reason").and_then(Value::as_str) != Some("launch"));
     let listed = if lists { script_printers(app) } else { None };
     app.session.script_printers = listed.clone();
-    if matches!(id, "script.run" | "script.startup.run") {
-        app.session.script_workspaces = Some(crate::workspaces::for_script(&app.ui));
+    if matches!(id, "script.run" | "script.startup.run") && !app.session.script_running() {
+        app.session.script_workspaces = Some(crate::workspaces::for_script(app));
     }
     let r = app.session.execute(id, params).map_err(|e| e.to_string());
     app.session.script_printers = None;
@@ -1031,6 +1092,17 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     run_with_preview(app, p, None)
 }
 
+/// Refuses a `printer` name for a job that a print dialog takes ([`PrintService::opens_dialog`]): the person picks it there.
+fn check_dialog_printer(app: &VectorcraftApp, p: &Value, to_file: bool) -> Result<(), String> {
+    if !to_file
+        && p.get("printer").and_then(Value::as_str).is_some_and(|name| !name.is_empty())
+        && app.services.print.as_ref().is_some_and(|s| s.opens_dialog())
+    {
+        return Err("The browser's print dialog picks the printer: leave `printer` out.".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Option<&PreviewArtwork>) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
     let path = p.get("path").and_then(Value::as_str);
@@ -1041,6 +1113,7 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
+    check_dialog_printer(app, p, to_file)?;
     io::export::check_loss_answer(app, p, "file.print", false)?;
     let mut q = json!({});
     for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
@@ -1290,12 +1363,35 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
         direct_pdf,
         options: &checked.send,
     })?;
-    show_printed(app, option_status(&done, checked.ignored.iter().map(String::as_str)), warnings);
+    let asked = service.opens_dialog();
     record_options(&mut v, &checked);
     v["format"] = json!(if job.postscript { "postscript" } else { "pdf" });
     v["printer"] = json!(printer);
-    v["printed"] = json!(true);
+    v["printed"] = json!(!asked);
+    if asked {
+        v["dialogPending"] = json!(true);
+        show_dialog_pending(app, done, &checked.ignored, warnings);
+    } else {
+        show_printed(app, option_status(&done, checked.ignored.iter().map(String::as_str)), warnings);
+    }
     Ok(v)
+}
+
+/// The status line for a job handed to a print dialog: the service's `note`, then the driver options `ignored`, if any.
+fn show_dialog_pending(app: &mut VectorcraftApp, note: String, ignored: &[String], mut warnings: Vec<String>) {
+    if !ignored.is_empty() {
+        warnings.insert(0, format!("These printer options are not sent to the print dialog: {}", ignored.join(", ")));
+    }
+    show_printed(app, note, warnings);
+}
+
+/// Show the jobs that failed after they were handed over ([`PrintService::take_failures`]).
+pub(crate) fn drain_failures(app: &mut VectorcraftApp) {
+    let failures = app.services.print.as_mut().map(|service| service.take_failures()).unwrap_or_default();
+    if !failures.is_empty() {
+        let message = failures.into_iter().map(|PrintFailure { title, error }| format!("Printing {title} failed: {error}")).collect::<Vec<_>>();
+        crate::background::show_print_failure(app, |app| show_failure(app, message.join("; ")));
+    }
 }
 
 fn record_options(receipt: &mut Value, checked: &CheckedOptions) {

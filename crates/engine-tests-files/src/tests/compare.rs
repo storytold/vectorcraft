@@ -143,6 +143,10 @@ fn artboard_colors_and_editing_layers_are_drawn_as_a_png_export_draws_them() {
 /// as in a PNG export, whatever the canvas shows (`blackOnScreen`).
 #[test]
 fn pure_cmyk_black_is_drawn_as_a_png_export_draws_it() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !super::in_own_process("tests::compare::pure_cmyk_black_is_drawn_as_a_png_export_draws_it") {
+        return;
+    }
     let dir = vectorcraft_testkit::TempDir::new("compare-black");
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 20, "height": 10, "colorMode": "cmyk"})).unwrap();

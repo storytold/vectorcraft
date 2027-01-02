@@ -19,6 +19,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_doc::text::{CharStyle, TypeStyles, UNSTYLED, same_attr};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 use vectorcraft_engine::cmd::{fileio, textstyles};
 
 use super::character::{at_caret, end_typing, shared_in_type, text_editing, text_style};
@@ -288,6 +289,7 @@ fn unstyled(styles: &TypeStyles, para: Option<&str>, cur: &CharStyle, key: &str)
 fn target(app: &VectorcraftApp, kind: Kind, mut p: Value) -> Value {
     if let Some((id, a, b)) = text_editing(app) {
         p["id"] = json!(id.0);
+        p[TYPE_SELECTION] = json!(true);
         if kind == Kind::Para || b > a {
             p["start"] = json!(a);
             p["end"] = json!(b);
@@ -307,6 +309,7 @@ fn apply_target(app: &VectorcraftApp, kind: Kind, mut p: Value) -> Value {
     match super::character::text_story(app) {
         Some(story) => {
             p["ids"] = json!(story.iter().map(|f| f.0).collect::<Vec<_>>());
+            p[TYPE_SELECTION] = json!(true);
             p
         }
         None => target(app, kind, p),

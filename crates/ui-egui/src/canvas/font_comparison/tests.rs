@@ -754,7 +754,8 @@ fn a_picture_holds_the_whole_copy() {
     for view in [Affine::translate((300.0, 90.0)), Affine::rotate(std::f64::consts::FRAC_PI_2)] {
         let pictures = Pictures::new(&comparison, view);
         let shown = pictures.shown_box(0).unwrap();
-        let picture = draw_copy(&comparison.doc, &comparison.copies[0].node, shown, pictures.linear, 64).unwrap();
+        let opts = vectorcraft_render::RenderOptions::for_preview();
+        let picture = draw_copy(&comparison.doc, &comparison.copies[0].node, shown, pictures.linear, 64, &opts).unwrap();
         assert_eq!(picture.width.max(picture.height), 64);
         assert_eq!(picture.width > picture.height, shown.width() > shown.height());
         let inked: Vec<(u32, u32)> = (0..picture.width * picture.height)

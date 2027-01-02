@@ -64,7 +64,7 @@ pub(crate) fn angle_set(prefs: &Prefs) -> usize {
 }
 
 /// Whether each of [`OPTIONS`] is on, in their order.
-pub(crate) type States = [bool; 16];
+pub(crate) type States = [bool; OPTIONS.len()];
 
 /// [`States`] as `prefs` has them.
 pub(crate) fn states(prefs: &Prefs) -> States {

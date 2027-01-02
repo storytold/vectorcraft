@@ -184,6 +184,18 @@ fn transparency_set_and_set_props_refuse_an_unknown_key() {
     }
 }
 
+/// `PAINTS_MESH_POINTS`, which gives a step the version of its action set file, lists every command whose params
+/// describe `meshPoints`, except those that move or remove the points.
+#[test]
+fn every_command_that_paints_mesh_points_is_listed() {
+    let edits_points = ["edit.clear", "object.nudge", "path.moveAnchors"];
+    let named = |id: &str| doc_keys(find_command(id).unwrap().params).unwrap().keys.contains(&"meshPoints");
+    assert_eq!(edits_points.map(named), [true; 3]);
+    let mut paints: Vec<&str> = crate::command_specs().iter().map(|c| c.id).filter(|id| !edits_points.contains(id) && named(id)).collect();
+    paints.sort_unstable();
+    assert_eq!(paints, crate::action_art::PAINTS_MESH_POINTS);
+}
+
 /// An effect parameter that only the effect's params description names, with no dialog default,
 /// is held to the type the effect reads: the earlier 3D Perspective and light, Scribble's
 /// `variation` and an Outline Stroke's `width` are numbers, and a Gaussian Blur's `linear` is true

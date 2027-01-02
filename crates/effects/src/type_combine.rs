@@ -149,7 +149,7 @@ fn layout_combined_type(doc: Option<&Document>, n: &Node) -> Option<CombinedShap
         return None;
     }
     let (db, t) = (FontDb::global(), resolved(doc, t));
-    let layout = vectorcraft_text::layout(db, &t);
+    let layout = vectorcraft_text::laid_out(&t);
     combined_shapes(n, &t, &layout, db)
 }
 

@@ -45,7 +45,7 @@ use crate::draw2::{AnchorTool, editable_anchor_owners, shown_anchor_owners, show
 use crate::drawn::on_canvas;
 use crate::guides::{DrawSnap, Leave};
 use crate::select::past_mark;
-use crate::{Action, Cursor, DrawingSelection, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PixelOp, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct PenTool {
@@ -219,6 +219,16 @@ fn endpoint_on(masks: &Masks, id: NodeId, p: Point, tol: f64) -> Option<PathEndA
         }
     }
     best
+}
+
+/// The object a press of the Quick Pen or Curvature tool acts on where it shows `cursor`: the path that
+/// it `continues`, or for a new point the object it is `snapped` to. None for any other press.
+pub(crate) fn placed_or_continued(cursor: Cursor, snapped: Option<HoverTarget>, continues: impl FnOnce() -> Option<NodeId>) -> Option<HoverTarget> {
+    match cursor {
+        Cursor::PenContinue => continues().map(HoverTarget::object),
+        Cursor::QuickPen | Cursor::Curvature => snapped,
+        _ => None,
+    }
 }
 
 /// An end of an open path (any editable path, including inside groups and compound paths, not `except`)
@@ -789,6 +799,43 @@ impl Tool for PenTool {
             acts.push(Action::Exec("select.set".into(), json!({"ids": [parent.0]})));
         }
         acts
+    }
+    /// The path a press joins or continues, by an end at the pointer or else where the snap puts it,
+    /// otherwise the object a new anchor snaps to. None where a press closes the path being drawn, or
+    /// edits an anchor or a segment, the spine of a selected blend included, and during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        if self.busy() || alt_converts(cx, p, mods) {
+            return None;
+        }
+        let tol = cx.tol(5.0).max(cx.point_tol());
+        let snapped = self.snap.hover_object(cx, p);
+        let landed = self.snap.landed(cx, p);
+        let cursor = self.cursor(cx, p, mods);
+        let active = self.active(cx);
+        // A press looks for a spine where the snap puts the point, before any path end.
+        if active.is_none() && spine_click(cx, landed.unwrap_or(p), tol).is_some() {
+            return None;
+        }
+        let end = |at: Point| {
+            let near = self.snap.may_have_anchor_near(cx, at, tol);
+            let found = near.then(|| open_end_at(cx, at, tol, active.map(|(id, si, ..)| (id, si)))).flatten();
+            found.map(|(id, ..)| HoverTarget::object(id))
+        };
+        match cursor {
+            Cursor::PenJoin | Cursor::PenContinue => end(p),
+            Cursor::PenDrawing => {
+                let (id, si, first, last, _) = active?;
+                let closing_end = last_anchor(cx, id, Some(si)).filter(|(_, ai)| *ai > 0).map(|_| first);
+                if pick_endpoint(closing_end, last, landed?, tol, Endpoint::First).is_some() {
+                    return None;
+                }
+                end(landed?).or(snapped)
+            }
+            Cursor::Pen => end(landed?).or(snapped),
+            // An end comes before the anchor or segment at the pointer, or the spine the snap leads away from.
+            Cursor::PenAdd | Cursor::PenDelete => end(p).or_else(|| end(landed?)),
+            _ => None,
+        }
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.handle_hover = None;

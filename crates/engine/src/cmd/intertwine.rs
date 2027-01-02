@@ -486,11 +486,12 @@ impl Placed {
     /// the objects still count in it, and once for all of them.
     pub(crate) fn leaving(d: &Document, ids: &[NodeId], to: Option<NodeId>) -> Vec<Self> {
         let mut outlines = HashMap::new();
+        let mut leaving = super::textwrap::Leaving::new(d, to);
         ids.iter()
             .map(|&id| {
-                let from = d.parent_of(id);
-                let wrap = from.and_then(|from| super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines));
-                Self { id, from, wrap, freed: from.is_some_and(|from| super::textwrap::leaves_live_object(d, from, to)) }
+                let Some((from, freed)) = leaving.from(id) else { return Self { id, from: None, wrap: None, freed: false } };
+                let wrap = if freed { super::textwrap::wrap_to_take_along_among(d, id, from, to, &mut outlines) } else { None };
+                Self { id, from: Some(from), wrap, freed }
             })
             .collect()
     }
@@ -652,8 +653,8 @@ pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: i
 /// ([`fit_freed_wraps`]), and the joined object is when one of them, such as a group, is gone.
 pub(crate) fn joining_with_wraps_fitted(d: &mut Document, ids: &[NodeId], join: impl FnOnce(&mut Document) -> Result<NodeId>) -> Result<NodeId> {
     let to = ids.last().and_then(|id| d.parent_of(*id));
-    let leaves = |id: &NodeId| d.parent_of(*id).is_some_and(|from| super::textwrap::leaves_live_object(d, from, to));
-    let freed: Vec<NodeId> = ids.iter().copied().filter(leaves).collect();
+    let mut leaving = super::textwrap::Leaving::new(d, to);
+    let freed: Vec<NodeId> = ids.iter().copied().filter(|id| leaving.live_from(*id).is_some()).collect();
     let before = (!freed.is_empty()).then(|| d.clone());
     let joined = join(d)?;
     if let Some(before) = &before {
@@ -890,33 +891,308 @@ fn drop_plain_wraps(d: &mut Document, wraps: &[PlainWrap]) -> Result<()> {
 
 // ---------- Expand ----------
 
+/// The children of an object before an edit, by id.
+struct Earlier<'a> {
+    nodes: &'a [Arc<Node>],
+    by_id: std::cell::OnceCell<HashMap<NodeId, &'a Arc<Node>>>,
+}
+
+impl<'a> Earlier<'a> {
+    fn new(nodes: &'a [Arc<Node>]) -> Self {
+        Self { nodes, by_id: std::cell::OnceCell::new() }
+    }
+
+    /// Child `id`, looked for at index `i` first.
+    fn get(&self, i: usize, id: NodeId) -> Option<&'a Arc<Node>> {
+        self.nodes
+            .get(i)
+            .filter(|old| old.id == id)
+            .or_else(|| self.by_id.get_or_init(|| self.nodes.iter().map(|old| (old.id, old)).collect()).get(&id).copied())
+    }
+}
+
+/// The member among `children` that each marked copy there, shown or hidden, is drawn from: the id of the
+/// copy and that of the member ([`vectorcraft_doc::intertwine::raised_runs`]). `nested` are the marked
+/// copies to look up as well that are in an object among `children`. `None` past the limit on comparisons
+/// that `compared` counts.
+fn copied_members<'a>(
+    children: &[Arc<Node>],
+    nested: impl Iterator<Item = &'a Arc<Node>>,
+    compared: &Cell<usize>,
+) -> Option<HashMap<NodeId, NodeId>> {
+    let mut shown = std::borrow::Cow::Borrowed(children);
+    for copy in nested {
+        shown.to_mut().push(copy.clone());
+    }
+    if shown.iter().any(|c| c.extras().raised_copy && !c.visible) {
+        for c in shown.to_mut().iter_mut().filter(|c| c.extras().raised_copy && !c.visible) {
+            Arc::make_mut(c).visible = true;
+        }
+    }
+    let runs = vectorcraft_doc::intertwine::raised_runs(&shown, compared);
+    if compared.get() == usize::MAX {
+        return None;
+    }
+    let copies = runs.iter().flat_map(|run| &run.copies);
+    Some(copies.filter_map(|&(copy, member)| Some((shown.get(copy)?.id, shown.get(member)?.id))).collect())
+}
+
+/// The visible geometry effects of `n` itself.
+fn geometry_effects(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Effect> {
+    n.appearance.effects.iter().filter(|e| e.visible && vectorcraft_render::effects::is_geometry(&e.id))
+}
+
+/// Do `a` and `b`, an object before and after an edit, hold as many objects, with the same visible
+/// geometry effects on them and in them? The objects are paired by id. Those without one in the other
+/// object are paired in their order.
+fn reshaped_alike(a: &Node, b: &Node) -> bool {
+    let (inner, others) = (a.children().map_or(&[] as &[_], |c| c.as_slice()), b.children().map_or(&[] as &[_], |c| c.as_slice()));
+    if !geometry_effects(a).eq(geometry_effects(b)) || inner.len() != others.len() {
+        return false;
+    }
+    let (was, now) = (Earlier::new(inner), Earlier::new(others));
+    let mut replaced = inner.iter().enumerate().filter(|(i, c)| now.get(*i, c.id).is_none()).map(|(_, c)| c);
+    others.iter().enumerate().all(|(i, b)| was.get(i, b.id).or_else(|| replaced.next()).is_some_and(|a| Arc::ptr_eq(a, b) || reshaped_alike(a, b)))
+}
+
+/// The children of `n`, with its clipping path below the others: its place among them does not change
+/// what `n` draws.
+fn clip_first(n: &Node) -> Vec<&Arc<Node>> {
+    let mut children: Vec<&Arc<Node>> = n.children().into_iter().flatten().collect();
+    if let Some(below) = n.clipping_path_index().and_then(|clip| children.get_mut(..=clip)) {
+        below.rotate_right(1);
+    }
+    children
+}
+
+/// Are `a` and `b` the same but for names, locks and the places of clipping paths?
+fn same_art(a: &Arc<Node>, b: &Arc<Node>) -> bool {
+    fn plain(n: &Node) -> Node {
+        let children: Vec<Arc<Node>> = clip_first(n).into_iter().map(|c| Arc::new(plain(c))).collect();
+        let mut n = Node { name: None, locked: false, ..n.clone() };
+        if let Some(c) = n.children_mut() {
+            *c = children;
+        }
+        n
+    }
+    Arc::ptr_eq(a, b) || plain(a) == plain(b)
+}
+
+/// Do clip groups `a` and `b` hold the same objects ([`same_art`])?
+fn holds_the_same(a: &Node, b: &Node) -> bool {
+    let (a, b) = (clip_first(a), clip_first(b));
+    a.len() == b.len() && a.into_iter().zip(b).all(|(a, b)| same_art(a, b))
+}
+
+/// Do clip groups `a` and `b` have the same clipping path ([`same_art`])?
+fn clips_alike(a: &Node, b: &Node) -> bool {
+    match (a.clipping_path(), b.clipping_path()) {
+        (Some(a), Some(b)) => same_art(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
+/// Does `n` hold a marked copy of a raised member at any depth, or is it one?
+fn holds_copies(n: &Node) -> bool {
+    n.extras().raised_copy || n.children().into_iter().flatten().any(|c| holds_copies(c))
+}
+
+/// Is `n` a marked copy of a raised member, or a group of nothing else?
+fn only_copies(n: &Node) -> bool {
+    n.extras().raised_copy || n.children().is_some_and(|ch| !ch.is_empty() && ch.iter().all(|c| only_copies(c)))
+}
+
+/// How many objects there are beside a marked copy, and how many of them an edit changed or added.
+/// Groups of marked copies are not counted, like the copies themselves.
+#[derive(Clone, Copy, Default)]
+struct Tally {
+    objects: usize,
+    /// Those that the edit changed, with the added ones.
+    changed: usize,
+    added: usize,
+}
+
+/// The objects beside the marked copies among the children of an object, after an edit of it.
+struct Neighbors {
+    all: Tally,
+    /// The objects that the edit left as they were.
+    unchanged: HashSet<NodeId>,
+    /// The children before the edit that are not among them now, copies included.
+    gone: HashSet<NodeId>,
+}
+
+impl Neighbors {
+    fn of(earlier: &Earlier, now: &[Arc<Node>]) -> Self {
+        let kept: HashSet<NodeId> = now.iter().map(|c| c.id).collect();
+        let gone = earlier.nodes.iter().map(|c| c.id).filter(|id| !kept.contains(id)).collect();
+        let (mut all, mut unchanged) = (Tally::default(), HashSet::new());
+        for (i, c) in now.iter().enumerate().filter(|(_, c)| !only_copies(c)) {
+            let one = tally(earlier.get(i, c.id), c);
+            all = Tally { objects: all.objects + one.objects, changed: all.changed + one.changed, added: all.added + one.added };
+            if one.changed == 0 {
+                unchanged.insert(c.id);
+            }
+        }
+        Self { all, unchanged, gone }
+    }
+
+    /// The objects without the one that holds `held`.
+    fn beside(&self, held: &HeldCopy) -> Tally {
+        let (all, one) = (self.all, held.holder.unwrap_or_default());
+        Tally {
+            objects: all.objects.saturating_sub(one.objects),
+            changed: all.changed.saturating_sub(one.changed),
+            added: all.added.saturating_sub(one.added),
+        }
+    }
+
+    /// Did the edit change or add `held` apart from the member it was drawn from, or take that member
+    /// away? `member` is its member here before the edit, and `matched` says whether it draws like one of
+    /// the objects here now.
+    fn sets_apart(&self, held: &HeldCopy, member: Option<&NodeId>, matched: bool) -> bool {
+        let beside = self.beside(held);
+        let direct = held.holder.is_none();
+        let Some(was) = held.was else {
+            // Added by itself: a duplicate, or one moved here from another object.
+            return !matched && !held.accompanied && beside.added == 0 && self.gone.is_empty() && (direct || beside.objects > 0);
+        };
+        if member.is_some_and(|m| self.gone.contains(m)) {
+            // Its member was deleted or moved to another object, and nothing took its place.
+            return !matched && beside.added == 0;
+        }
+        let alone = match member {
+            Some(m) => self.unchanged.contains(m),
+            // Without a member before the edit, all the objects beside it tell whether it changed alone.
+            None => !held.accompanied && beside.changed == 0 && beside.objects > 0,
+        };
+        // A copy matches its member by its art alone, so its clipping path is compared in any case.
+        let edited =
+            || held.reshaped || !reshaped_alike(was, held.copy) || !clips_alike(was, held.copy) || (!matched && !holds_the_same(was, held.copy));
+        alone && edited()
+    }
+}
+
+/// `c`, which was `old` before an edit, in a [`Tally`].
+fn tally(old: Option<&Arc<Node>>, c: &Arc<Node>) -> Tally {
+    if only_copies(c) {
+        return Tally::default();
+    }
+    let same = old.is_some_and(|old| Arc::ptr_eq(old, c));
+    Tally { objects: 1, changed: usize::from(!same), added: usize::from(old.is_none()) }
+}
+
+/// A marked copy among the children of an object, or in one of them without its member beside it there.
+struct HeldCopy<'a> {
+    copy: &'a Arc<Node>,
+    /// The copy before the edit, when it was in the same object.
+    was: Option<&'a Arc<Node>>,
+    /// The child that it is in. `None` for a copy that is a child itself.
+    holder: Option<Tally>,
+    /// Are there, or were there before the edit, objects beside it in the child it is in? Then only its
+    /// member tells whether the child changed apart from it.
+    accompanied: bool,
+    /// Did the edit change the geometry effects of an object between it and the children?
+    reshaped: bool,
+    /// Did the edit change or add it apart from the objects beside it in the child it is in? This counts
+    /// when no object around it has its member.
+    apart: bool,
+}
+
+/// Put into `out` the marked copies of raised members in `n`, `old` before the edit, that the edit
+/// changed or added apart from the member they were drawn from, or whose member it took away. A copy that
+/// the edit changed together with its member stays one, and so does a new one that comes with other
+/// objects, such as those that Expand makes of a live object.
+///
+/// Returns the copies without a member in `n`, for the object around `n`: the member of a copy in a group
+/// can be beside that group. Those that the edit left as they were are only returned when `all` asks for
+/// them. Once there is no object around `n` to look in, [`HeldCopy::apart`] decides. Only the objects that
+/// the edit changed are visited, unless it took one away beside them or changed the geometry effects
+/// around them.
+fn copies_apart<'a>(old: Option<&'a Node>, n: &'a Node, all: bool, compared: &Cell<usize>, out: &mut Vec<NodeId>) -> Vec<HeldCopy<'a>> {
+    let Some(now) = n.children() else { return vec![] };
+    let old = old.filter(|old| old.children().is_some());
+    let was: &'a [Arc<Node>] = old.and_then(|old| old.children()).map_or(&[], |ch| ch.as_slice());
+    let earlier = Earlier::new(was);
+    let neighbors = Neighbors::of(&earlier, now);
+    let reshaped = old.is_some_and(|old| !geometry_effects(old).eq(geometry_effects(n)));
+    let all = all || reshaped || old.is_none();
+    let clip = n.clipping_path_index();
+    let mut held = vec![];
+    for (i, c) in now.iter().enumerate() {
+        let same = earlier.get(i, c.id);
+        let marked = c.extras().raised_copy;
+        if marked && Some(i) != clip {
+            held.push(HeldCopy { copy: c, was: same, holder: None, accompanied: false, reshaped: false, apart: false });
+        }
+        let all = all || !neighbors.gone.is_empty();
+        if all || !same.is_some_and(|same| Arc::ptr_eq(same, c)) {
+            let nested = copies_apart(same.map(|same| &**same), c, all, compared, out);
+            if marked {
+                // The art of a copy goes with that copy.
+                out.extend(nested.iter().filter(|h| h.apart).map(|h| h.copy.id));
+            } else {
+                let holder = Some(tally(same, c));
+                held.extend(nested.into_iter().map(|h| HeldCopy { holder, ..h }));
+            }
+        }
+    }
+    // The copies that Expand makes of an Intertwine group come with their members.
+    if old.is_some_and(is_intertwine) && !is_intertwine(n) {
+        held.retain(|h| h.holder.is_some());
+    }
+    // Without an object that is gone, a copy that the edit left as it was still has its member.
+    let kept = |h: &HeldCopy| !h.reshaped && h.was.is_some_and(|was| Arc::ptr_eq(was, h.copy));
+    if held.is_empty() || (!all && neighbors.gone.is_empty() && held.iter().all(kept)) {
+        return vec![];
+    }
+    let nested = || held.iter().filter(|h| h.holder.is_some());
+    let Some(members_were) = copied_members(was, nested().filter_map(|h| h.was), compared) else { return vec![] };
+    let Some(members) = copied_members(now, nested().map(|h| h.copy), compared) else { return vec![] };
+    let mut rest = vec![];
+    for h in held {
+        let (member, matched) = (members_were.get(&h.copy.id), members.contains_key(&h.copy.id));
+        let apart = old.is_some() && neighbors.sets_apart(&h, member, matched);
+        if member.is_none() && !matched {
+            let moved_here = h.was.is_none() && !neighbors.gone.is_empty();
+            let accompanied = h.accompanied || moved_here || neighbors.beside(&h).objects > 0;
+            rest.push(HeldCopy { accompanied, reshaped: h.reshaped || reshaped, apart: h.apart || apart, ..h });
+        } else if apart {
+            out.push(h.copy.id);
+        }
+    }
+    rest
+}
+
 /// Clear the marks of the copies of raised members that the edit from `before` to `doc` left outside
-/// every compound shape and every group or layer with a Pathfinder effect: they are clip groups like
+/// every compound shape and every group or layer with a Pathfinder effect, and of those in such an object
+/// that it changed, added or left without their member ([`copies_apart`]): they are clip groups like
 /// others. Only what the edit changed is visited. The art of a symbol, a pattern or an opacity mask
 /// keeps its marks, also while it is edited, since it can be drawn inside such an object.
 pub(crate) fn settle_moved_copies(before: &Document, doc: &mut Arc<Document>) {
     use vectorcraft_render::effects::holds_pathfinder;
 
-    fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, out: &mut Vec<NodeId>) {
-        let by_id = std::cell::OnceCell::new();
-        for (i, n) in after.iter().enumerate() {
-            let old = before.get(i).filter(|old| old.id == n.id).or_else(|| {
-                let by_id = by_id.get_or_init(|| before.iter().map(|old| (old.id, old)).collect::<HashMap<_, _>>());
-                by_id.get(&n.id).copied()
-            });
-            if old.is_some_and(|old| Arc::ptr_eq(old, n)) || editing == Some(n.id) || holds_pathfinder(n) {
+    fn outside(before: &[Arc<Node>], after: &[Arc<Node>], editing: Option<NodeId>, compared: &Cell<usize>, out: &mut Vec<NodeId>) {
+        for (_, n, old) in vectorcraft_doc::changed_nodes(before, after) {
+            if editing == Some(n.id) {
+                continue;
+            }
+            if holds_pathfinder(n) {
+                if let Some(old) = old.filter(|old| holds_pathfinder(old) && holds_copies(n)) {
+                    let rest = copies_apart(Some(old), n, false, compared, out);
+                    out.extend(rest.iter().filter(|h| h.apart).map(|h| h.copy.id));
+                }
                 continue;
             }
             if n.extras().raised_copy {
                 out.push(n.id);
             }
             let old = old.filter(|old| !holds_pathfinder(old)).and_then(|old| old.children());
-            outside(old.map_or(&[], |ch| ch.as_slice()), n.children().map_or(&[], |ch| ch.as_slice()), editing, out);
+            outside(old.map_or(&[], |ch| ch.as_slice()), n.children().map_or(&[], |ch| ch.as_slice()), editing, compared, out);
         }
     }
 
     let mut moved = vec![];
-    outside(&before.layers, &doc.layers, super::shaper::editing_layer(doc), &mut moved);
+    outside(&before.layers, &doc.layers, super::shaper::editing_layer(doc), &Cell::new(0), &mut moved);
     for id in moved {
         if let Some(n) = Arc::make_mut(doc).node_mut(id) {
             n.extras_mut().raised_copy = false;

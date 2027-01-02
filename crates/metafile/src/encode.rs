@@ -11,6 +11,38 @@ use crate::{Kind, scene};
 
 /// The warning for open paths that Document Setup leaves unfilled and that have no stroke.
 pub(crate) const UNPAINTED: &str = "open paths left without a fill or stroke are not written to metafiles";
+/// The warning for inversions past what one WMF record holds
+/// ([`write::Wmf::oversized_inversions`]).
+pub(crate) const OVERSIZED_INVERSIONS: &str =
+    "WMF inverted shapes with more than 65,535 points in one outline or 2,000,000 points in all were left out";
+/// The warning for an outline with more points than a PICT polygon holds ([`crate::pict::Pict::thinned_fills`]).
+pub(crate) const THINNED_OUTLINES: &str = "outlines with more than 8,187 points are written with fewer points";
+/// The warning for a non-zero fill that a PICT holds as an even-odd one ([`crate::pict::Pict::unresolved_fills`]).
+pub(crate) const UNRESOLVED_FILLS: &str = "non-zero fills too complex to resolve are written even-odd, which may leave overlaps unfilled";
+/// The warning for a PICT fill that cannot be cut to the frame and reaches beyond the coordinate range.
+pub(crate) const UNCUT_FILLS: &str = "fills too complex to cut to the artboard that reach far outside it may be written distorted";
+
+/// The device units a point in a picture of `region`, as its writer calculates them. The points of a path are
+/// rounded to these units.
+pub(crate) fn units_per_point(region: Rect, kind: Kind) -> f64 {
+    match kind {
+        // 0.01 mm.
+        Kind::Emf => 2540.0 / 72.0,
+        // 1440 units an inch, or as many as keep the longer side within 16 bits.
+        Kind::Wmf => (f64::from(i16::MAX) / (region.width().max(region.height()) / 72.0)).floor().clamp(1.0, 1440.0) / 72.0,
+        Kind::Pict => crate::pict::units_per_point(region.width().round(), region.height().round()),
+    }
+}
+
+/// The largest coordinate in device units that the writer of `kind` gives a point of a path: it limits each
+/// one to that. Infinite for a PICT, whose art is cut to the frame first.
+pub(crate) fn most_units(kind: Kind) -> f64 {
+    match kind {
+        Kind::Emf => 1e9,
+        Kind::Wmf => f64::from(i16::MAX),
+        Kind::Pict => f64::INFINITY,
+    }
+}
 
 pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, warnings: &mut Vec<String>) -> Result<Vec<u8>, String> {
     if ops.iter().any(|op| matches!(op, scene::Op::Unpainted { .. })) {
@@ -29,9 +61,9 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
             note(out.turned_images, "PICT turns images only by quarter turns: other turns and skews are written upright, filling their bounds");
             note(out.coarsened_fills, "fills with more points than one polygon holds are written with their curves flattened more coarsely");
             note(out.split_fills, "fills with more than 8,189 points are written as several polygons, which may fill their holes");
-            note(out.thinned_fills, "outlines with more than 8,187 points are written with fewer points");
-            note(out.unresolved_fills, "non-zero fills too complex to resolve are written even-odd, which may leave overlaps unfilled");
-            note(out.uncut_fills, "fills too complex to cut to the artboard that reach far outside it may be written distorted");
+            note(out.thinned_fills, THINNED_OUTLINES);
+            note(out.unresolved_fills, UNRESOLVED_FILLS);
+            note(out.uncut_fills, UNCUT_FILLS);
             Ok(out.bytes)
         }
         Kind::Emf => {
@@ -46,6 +78,7 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
                 (out.turned_images, "WMF can't rotate or skew images: they are written upright, filling their bounds"),
                 (out.clips_ignored, "clipping masks are not applied: the art they clip is written whole"),
                 (out.oversized_images, "WMF images with a side over 32,767 pixels were left out"),
+                (out.oversized_inversions, OVERSIZED_INVERSIONS),
             ] {
                 note(lost, warning);
             }
@@ -54,11 +87,14 @@ pub(crate) fn write(ops: Vec<scene::Op>, region: Rect, kind: Kind, title: &str, 
     }
 }
 
-/// `op` for the shared writers; `None` for one they have no operation for.
+/// `op` for the shared writers; `None` for one they have no operation for, and for a clip of a WMF, which the
+/// scene has given a warning for where it cuts art.
 fn convert(op: scene::Op, kind: Kind) -> Option<Op> {
     Some(match op {
         scene::Op::Unpainted { .. } => return None,
+        scene::Op::Clip { .. } | scene::Op::Unclip if kind == Kind::Wmf => return None,
         scene::Op::Fill { path, rule, rgb, .. } => Op::Fill { path, even_odd: rule == FillRule::EvenOdd, rgb },
+        scene::Op::Invert { path, rule } => Op::Invert { path, even_odd: rule == FillRule::EvenOdd },
         scene::Op::Stroke { mut path, pen } => {
             let dash = pen.dash.and_then(|dash| {
                 let native = Dash { pattern: dash.pattern.clone(), offset: dash.offset };

@@ -16,12 +16,13 @@ use super::create::anchor_from_json;
 use super::draw2::usize_opt;
 use super::object::{PlacedAnchors, placed_anchors};
 use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_point, stored_transform};
-use super::pathops::{Beside, is_blend_key};
+use super::pathops::Beside;
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
 };
 use crate::EngineError;
+use crate::history::TransformAgain;
 
 mod edges;
 mod follow;
@@ -97,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that; the geometry the path has already records no undo step, and a live shape stays live. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -142,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert Anchor Points",
             [],
             None,
-            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is",
+            "{to: \"corner\"|\"smooth\"} convert the direct-selected anchors (all anchors of fully selected paths, every point of a selected blend's spine; a spine from Replace Spine changes only its handles, its points and the keys' spread along it staying as they are) as one undo step: corner retracts both handles, smooth pulls handles in line with the neighbours, or with the anchor's curves where both neighbours are at one point (across them where the path turns straight back); a smooth anchor with both handles keeps them, and an anchor with no direction there, such as a single point, stays as it is. When every anchor already has the requested form, a live shape stays live and the command records no undo step",
             has_selection,
             convert_anchors
         ),
@@ -178,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Path at Selected Anchor Points",
             [],
             None,
-            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
+            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a clipping path or a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
             has_anchors,
             cut_at_anchors
         ),
@@ -779,8 +780,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     // Transform Again repeats a move that moved something; a drag records it when it commits. A
     // move that held segments' anchors, bent a curve or left other points of a mesh in place is not one
     // move of the selection.
+    let in_batch = s.batch_stash.is_some();
     let st = s.doc_mut()?;
-    if !held && bends.is_empty() && by_points.is_empty() && st.interaction.is_none() && (d.x != 0.0 || d.y != 0.0) {
+    if !held && bends.is_empty() && by_points.is_empty() && TransformAgain::keeps_step(st, in_batch) && (d.x != 0.0 || d.y != 0.0) {
         let mut options = json!({ "copy": false, "patterns": sc.patterns, "interpolate": interpolate });
         if drawn {
             options["drawn"] = json!(true);
@@ -794,7 +796,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         if by_guides != d {
             options[crate::history::GUIDE_STEP] = json!([by_guides.x, by_guides.y]);
         }
-        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options)), None);
+        let again = crate::LastTransform::Matrix(craft_geom::Affine::translate(d), options);
+        TransformAgain::record_step(st, in_batch, true, Some(again), None);
     }
     ok()
 }
@@ -2117,14 +2120,42 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
         return set_type_anchors(s, id, &data);
     }
-    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
-        *path_mut(d, id)? = data;
+    let set = |d: &mut Document| -> Result<()> {
+        *path_mut(d, id)? = data.clone();
         super::object::resnap(d, id);
+        Ok(())
+    };
+    // A path that has this geometry already, on the pixel grid when it is aligned to it, records no undo step. A live
+    // shape stays one, as after any edit that leaves its outline as it was.
+    let now = &s.doc()?.doc;
+    let mut then = Document::clone(now);
+    set(&mut then)?;
+    if let (Some(was), Some(n)) = (now.node(id), then.node_mut(id)) {
+        CustomShape::restore_unchanged(was, n);
+    }
+    if then.layers == now.layers {
+        let subs = now.node(id).and_then(Node::path_data).map(|path| path.subpaths.clone()).unwrap_or_default();
+        return deselect_lost_points(s, id, &subs);
+    }
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
+        set(d)?;
         if let Some(path) = d.node(id).and_then(Node::path_data) {
             forget_lost_points(sel, id, &path.subpaths);
         }
         Ok(())
     })?;
+    ok()
+}
+
+/// The end of a `path.setAnchors` that leaves path `id` with the subpaths `subs` it has: what the
+/// selection names that is not in them leaves it ([`forget_lost_points`]), with no undo step.
+fn deselect_lost_points(s: &mut Session, id: NodeId, subs: &[SubPath]) -> Result<Value> {
+    let selected = &s.doc()?.selection;
+    let mut kept = selected.clone();
+    forget_lost_points(&mut kept, id, subs);
+    if kept != *selected {
+        s.select(|_, sel| *sel = kept)?;
+    }
     ok()
 }
 
@@ -2159,7 +2190,7 @@ fn set_type_anchors(s: &mut Session, id: NodeId, data: &PathData) -> Result<Valu
     }
     let NodeKind::Text(t) = &node.kind else { return Err(EngineError::NoNode(id)) };
     if t.type_path_outline().is_some_and(|now| same_outline(&now, data)) {
-        return ok();
+        return deselect_lost_points(s, id, &data.subpaths);
     }
     if data.subpaths.is_empty() || data.subpaths.iter().any(|sp| sp.anchors.len() < 2) {
         return Err(refused("needs at least two anchors in each subpath"));
@@ -3729,14 +3760,21 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 fn convert_points(s: &mut Session, targets: &AnchorTargets, blends: &[NodeId], smooth: bool) -> Result<()> {
     s.edit("Convert Anchor Points", |d, _| {
         for (id, v) in targets {
+            // Every point is worked out from the path as it was, so the order does not matter.
+            let changed: Vec<(usize, usize, Anchor)> = d.node(*id).and_then(Node::path_data).map_or_else(Vec::new, |path| {
+                let to = |&(si, ai): &(usize, usize)| {
+                    let sp = path.subpaths.get(si)?;
+                    converted_point(sp, ai, smooth).filter(|to| sp.anchors.get(ai) != Some(to)).map(|to| (si, ai, to))
+                };
+                v.iter().filter_map(to).collect()
+            });
+            // A live shape whose points all stay as they are stays live.
+            if changed.is_empty() {
+                continue;
+            }
             let path = path_mut(d, *id)?;
-            // Every point is worked out from the path as it was, so the order does not matter. The
-            // copy shares its anchors with the document's undo state.
-            let before = path.clone();
-            for &(si, ai) in v {
-                if let Some(to) = before.subpaths.get(si).and_then(|sp| converted_point(sp, ai, smooth))
-                    && let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai))
-                {
+            for (si, ai, to) in changed {
+                if let Some(a) = path.subpaths.get_mut(si).and_then(|sp| sp.anchors.get_mut(ai)) {
                     *a = to;
                 }
             }
@@ -4735,8 +4773,8 @@ fn cut_at_anchors(s: &mut Session, _: &Value) -> Result<Value> {
             // The paths a cut makes keep the source's appearance with every stroke centered.
             super::draw2::center_strokes(d, id);
             // A path of one subpath becomes one path per piece (the first keeps the id); the
-            // pieces of a compound shape, and of a key of a blend, stay subpaths of it.
-            if !is_blend_key(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
+            // pieces of a compound shape, of a clipping path and of a key of a blend stay subpaths of it.
+            if !super::draw2::keeps_pieces_in_one_path(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
                 let ids = super::draw2::replace_with_pieces(d, &mut cut, id, subs.into_iter().map(PathData::single).collect())?;
                 picked.extend(ids.iter().zip(&starts).filter(|(_, s)| **s).map(|(id, _)| (*id, (0, 0))));
                 all.extend(ids);

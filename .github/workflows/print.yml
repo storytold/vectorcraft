@@ -68,8 +68,11 @@ jobs:
       # take 4 seconds and the build 56 to 76 minutes, so the workspace's crates build without
       # optimization. The other packages keep their own profile (Cargo.toml), and so their cache entry.
       # Code without optimization needs more stack than the 2 MB of a test thread, so each gets 16 MB.
+      # The interface crate keeps the dev profile's optimization: `the_window_draws_and_saves_the_preferences_on_a_small_stack`
+      # draws the window on 640 KB, and the panels' unoptimized frames take more than that.
       command: >-
         RUST_MIN_STACK=16777216 cargo test --locked --config profile.dev.opt-level=0
+        --config profile.dev.package.vectorcraft-ui-egui.opt-level=1
         -p vectorcraft --bin vectorcraft --test app_it
       lint-command: cargo clippy --locked -p vectorcraft --all-targets -- -D warnings
       # Clippy builds without a cache entry, which leaves the repository's cache space to the others.

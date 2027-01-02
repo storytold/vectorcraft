@@ -376,7 +376,7 @@ impl Renderer {
         // Each multithreaded context has threads of its own, so only the outermost layer drawn again
         // gets one.
         let threaded = f.mt && self.held.settings.is_none();
-        let mut own = if threaded { f.threaded_context(w, h, self.threads) } else { f.offscreen_context(w, h) };
+        let mut own = if threaded { f.threaded_context(w, h, self.frame_threads(w, h)) } else { f.offscreen_context(w, h) };
         let (settings, clips) = (self.context_raster(), self.clip_paths.clone());
         self.apart_pixels = self.apart_pixels.saturating_add(pixels);
         let picture = self.drawing_again(made, |r| r.render_own(&mut own, settings, clips, |r, own| draw(r, own, f)));

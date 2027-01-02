@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature",
             [],
             None,
-            "{points: [{x, y, corner?}], closed?, id?, drawn?: bool (false; true with id: the points are where the canvas shows them, in a blend key that the blend turns too)} create (or with id: replace) a path curving through the points → {id}",
+            "{points: [{x, y, corner?}], closed?, id?, drawn?: bool (false; true with id: the points are where the canvas shows them, in a blend key that the blend turns too), cornerToggled?: bool (false; true with id: a point became a corner or a smooth point, which is an undo step also when the curve stays the same, as with two points, unless it runs in a batch, script or preview)} create (or with id: replace) a path curving through the points → {id}",
             has_doc,
             curvature
         ),
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Path",
             [],
             None,
-            "{id, subpath?, segment, t: 0–1 (0.5), cutWidthProfile?: bool (false)} or {id, subpath?, anchor, cutWidthProfile?: bool (false)}: closed paths open there, open paths become two (a key of a blend stays one path of two subpaths); one of the two new end points is left selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too); with cutWidthProfile: true on a single-subpath path that owns its stroke (the Scissors tool with Alt+Shift when enabled), open paths split their variable-width profile between the two pieces and closed paths rotate their profile (resetting profile_start to 0) so widths stay in place → {ids}. A t outside 0–1 is refused with an error, and nothing changes",
+            "{id, subpath?, segment, t: 0–1 (0.5), cutWidthProfile?: bool (false)} or {id, subpath?, anchor, cutWidthProfile?: bool (false)}: closed paths open there, open paths become two (a clipping path or a key of a blend stays one path of two subpaths); one of the two new end points is left selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too); with cutWidthProfile: true on a single-subpath path that owns its stroke (the Scissors tool with Alt+Shift when enabled), open paths split their variable-width profile between the two pieces and closed paths rotate their profile (resetting profile_start to 0) so widths stay in place (an open path that stays one path keeps its whole profile on each piece, as a path of several subpaths does) → {ids}. A t outside 0–1 is refused with an error, and nothing changes",
             has_doc,
             split
         ),

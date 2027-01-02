@@ -13,19 +13,21 @@ use std::rc::Rc;
 use craft::behavior::{DisplayOrder, EditEvent, IconId, ItemSource, Selection};
 use craft::keymap::CommandRef;
 use craft::theme::variant::Tone;
+use craft::theme::{ControlSize, Srgba};
 use craft::ui::buttons::IconButton;
+use craft::ui::choice::{self, SwatchWidth};
 use craft::ui::contract::{
     Bind, CollectionEvent, Politeness, Props as _, ReorderRule, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, announce,
     request_rename,
 };
-use craft::ui::display::{Icon, Picture};
+use craft::ui::display::Icon;
 use craft::ui::layout_components::Stack;
-use craft::ui::list::{List, ListRow, ThumbAspect, TreeLeaves};
+use craft::ui::list::{List, ListRow, TreeLeaves};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::env::{Env, with_env};
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::style::StyleCx;
 use egui::{Color32, Rect, Ui};
@@ -533,26 +535,34 @@ fn paint_group_links(ui: &mut Ui, list: Rect, groups: &[(u64, Vec<u64>)], rows: 
     ui.set_clip_rect(clip);
 }
 
-/// Attach click and hover handling to unlocked 2:1 colour swatch thumbs painted by the list rows.
-/// A click opens the same Color Picker used by the Swatches panel.
-fn wire_swatch_clicks(ui: &mut Ui, document: u64, swatch_rects: &[(u64, Rect, bool)], acts: &mut Vec<Act>) {
-    for &(key, rect, editable) in swatch_rects {
-        if !editable {
-            continue;
-        }
-        let response = ui.interact(rect, egui::Id::unique(("action-studio-swatch", document, key)), egui::Sense::click());
-        let response = response.on_hover_text(tl!("Change Color…"));
-        if response.clicked() {
-            acts.push(Act::ColorEdit(key));
-        }
+/// Stores `params` with the color that the Color Picker gave entry `id`. Announces the color while the entry is still in
+/// the list, and how many entries the history limit removed, if any. A refused change is an error and announces nothing.
+pub(crate) fn set_color(app: &mut VectorcraftApp, id: u64, params: Value) -> Result<(), String> {
+    let before = entry_count(app);
+    app.run("actionStudio.setParams", json!({ "id": id, "params": params }))?;
+    let swatch = app.session.active().and_then(|st| st.action_studio.find_entry(id).and_then(|e| entry_swatch(&e.command, &e.params, &st.doc)));
+    let after = entry_count(app);
+    // The history limit can remove the entry itself.
+    let notice = match swatch {
+        Some(swatch) => Some(with_removal(crate::i18n::fmt(tl!("Color changed to {color}"), &[("color", &swatch.hex)]), before, after)),
+        None => history_removal_notice(before, after),
+    };
+    if let (Some(notice), Some(ctx)) = (notice, app.ui_ctx.as_ref()) {
+        announce(ctx, notice, Politeness::Polite);
     }
+    Ok(())
+}
+
+/// The name of a control in the row named `row`, which tells it from the same control in other rows.
+fn row_control(label: &str, row: &str) -> String {
+    format!("{label} ({row})")
 }
 
 /// Open the Color Picker used by Swatches for an entry's recorded colour, when it resolves to one.
 fn open_color_editor(app: &mut VectorcraftApp, id: u64) {
     let color = app.session.active().and_then(|st| st.action_studio.find_entry(id).and_then(|e| color_value_of(&e.command, &e.params, &st.doc)));
     let Some(c) = color else {
-        app.status(tl!("The entry has no single color to edit"));
+        app.status("The entry has no single color to edit");
         return;
     };
     if let Err(e) = crate::dialogs::color_picker::open_for_action_studio(app, id, c) {
@@ -617,15 +627,27 @@ fn resume_types(app: &mut VectorcraftApp) {
 }
 
 fn pause_notice(app: &mut VectorcraftApp, before: usize, notice: String) {
-    app.ui.action_studio_ui.notice = Some(match history_removal_notice(before, entry_count(app)) {
+    app.ui.action_studio_ui.notice = Some(with_removal(notice, before, entry_count(app)));
+}
+
+/// `notice`, followed by how many entries the history limit removed, if any.
+fn with_removal(notice: String, before: usize, after: usize) -> String {
+    match history_removal_notice(before, after) {
         Some(removed) => format!("{notice}. {removed}"),
         None => notice,
-    });
+    }
 }
 
 /// Draws the panel, handles input, and announces playback, pause changes and history removals.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    show_panel(app, ui);
+    // The rows' color wells are wider than they are high.
+    with_env(
+        ui,
+        |env| {
+            env.values.set(SwatchWidth::Wide);
+        },
+        |ui| show_panel(app, ui),
+    );
     if !ui.is_sizing_pass() {
         if let Some(count) = app.ui.action_studio_ui.played.take() {
             announce(ui.ctx(), played_text(count), Politeness::Polite);
@@ -714,7 +736,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                 },
                 FooterAction::new(IconId::new("lock"), tl!("Lock Selected Entries")).enabled(!selected.is_empty()),
                 if group_count > 0 {
-                    FooterAction::new(IconId::new("ungroup"), tl!("Ungroup Selected")).enabled(can_group)
+                    FooterAction::new(IconId::new("dc-ungroup"), tl!("Ungroup Selected")).enabled(can_group)
                 } else {
                     FooterAction::new(IconId::new("link"), tl!("Group Selected")).enabled(can_group)
                 },
@@ -743,9 +765,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
             let drag_locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock == Lock::Full).map(|r| r.key).collect();
             let sizing = ui.is_sizing_pass();
             let mut row_rects: Vec<(u64, Rect)> = Vec::new();
-            let swatch_rects: Rc<RefCell<Vec<(u64, Rect, bool)>>> = Rc::new(RefCell::new(Vec::new()));
-            let gear_acts: Rc<RefCell<Vec<Act>>> = Rc::new(RefCell::new(Vec::new()));
-            let swatch_border = ui.visuals().text_color().gamma_multiply(0.4);
+            let row_acts: Rc<RefCell<Vec<Act>>> = Rc::new(RefCell::new(Vec::new()));
             let mut list = List::<u64>::new(tl!("Action Studio"))
                 .id(ui.scope_id().with(("action-studio-rows", document)))
                 .tree(true)
@@ -785,24 +805,26 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                     let row_key = *key;
                     let color = swatch.color;
                     let editable = row.lock != Lock::Full;
-                    let recorded = Rc::clone(&swatch_rects);
-                    let preview = Picture::painter(Label::Empty, ThumbAspect::new(2, 1), move |cx, rect| {
-                        let c = vectorcraft_color::Color::rgb(f32::from(color.r()) / 255.0, f32::from(color.g()) / 255.0, f32::from(color.b()) / 255.0);
-                        crate::paint_preview::paint_rect(cx, rect, &vectorcraft_color::Paint::solid(c));
-                        cx.data_shapes([egui::Shape::rect_stroke(rect, 0.0, egui::Stroke::new(1.0, swatch_border), egui::StrokeKind::Inside)]);
-                        recorded.borrow_mut().push((row_key, rect, editable));
+                    let row_acts = Rc::clone(&row_acts);
+                    let well = choice::Swatch::new(row_control(tl!("Change Color…"), &row.name), Srgba::from(color))
+                        .size(ControlSize::Sm)
+                        .tooltip(tl!("Change Color…"))
+                        .enabled(editable);
+                    item = item.trailing_field(well, move |out| {
+                        if out.clicked {
+                            row_acts.borrow_mut().push(Act::ColorEdit(row_key));
+                        }
                     });
-                    item = item.trailing_field(preview, |_| {});
                 }
                 if row.effect.is_some() {
                     let row_key = *key;
                     let editable = row.lock != Lock::Full;
-                    let gear_acts = Rc::clone(&gear_acts);
+                    let row_acts = Rc::clone(&row_acts);
                     let gear =
-                        IconButton::new(IconId::new("settings")).label(tl!("Effect Settings…")).tooltip(tl!("Effect Settings…")).enabled(editable);
+                        IconButton::new(IconId::new("settings")).label(row_control(tl!("Effect Settings…"), &row.name)).tooltip(tl!("Effect Settings…")).enabled(editable);
                     item = item.trailing_field(gear, move |out| {
                         if editable && out.clicks == 1 {
-                            gear_acts.borrow_mut().push(Act::EffectSettings(row_key));
+                            row_acts.borrow_mut().push(Act::EffectSettings(row_key));
                         }
                     });
                 }
@@ -864,8 +886,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                 selection = Selection::default();
                 manual = false;
             }
-            acts.extend(gear_acts.borrow_mut().drain(..));
-            wire_swatch_clicks(ui, document, &swatch_rects.borrow(), &mut acts);
+            acts.extend(row_acts.borrow_mut().drain(..));
             if let Some(key) = menu_row {
                 let row = rows.iter().find(|r| r.key == key);
                 let locked = row.is_some_and(|r| r.lock == Lock::Full);
@@ -1029,7 +1050,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
             Act::Save(id) => save_as_action(app, id),
             Act::CopyColor(hex) => {
                 ui.ctx().copy_text(hex.clone());
-                app.status(crate::i18n::fmt(tl!("Copied {code}"), &[("code", &hex)]));
+                app.status(crate::i18n::fmt("Copied {code}", &[("code", &hex)]));
             }
             Act::ColorEdit(id) => open_color_editor(app, id),
             Act::EffectSettings(id) => {
@@ -1083,21 +1104,18 @@ fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::Re
     };
     // Anchor on the first non-dragged item at or after `base_index` in the target level so
     // moving multiple rows keeps their order in every direction (up, down, in, or out).
-    let anchor: Option<u64> = match target_parent {
-        None => live.nodes.iter().map(LiveNode::id).filter(|id| !mv.keys.contains(id)).nth(base_index),
-        Some(group_id) => live.find_group(group_id).and_then(|g| g.children.iter().map(|e| e.id).filter(|id| !mv.keys.contains(id)).nth(base_index)),
-    };
+    let anchors = anchors_from(live, &mv.keys, target_parent, base_index);
     let mut sim = live.clone();
     let mut out = Vec::with_capacity(mv.keys.len());
     for &key in &mv.keys {
         let index = match target_parent {
             None => {
                 let len = sim.nodes.iter().filter(|n| n.id() != key).count();
-                anchor.and_then(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == a)).unwrap_or(len)
+                anchors.iter().find_map(|a| sim.nodes.iter().filter(|n| n.id() != key).position(|n| n.id() == *a)).unwrap_or(len)
             }
             Some(group_id) => sim.find_group(group_id).map_or(0, |g| {
                 let len = g.children.iter().filter(|e| e.id != key).count();
-                anchor.and_then(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == a)).unwrap_or(len)
+                anchors.iter().find_map(|a| g.children.iter().filter(|e| e.id != key).position(|e| e.id == *a)).unwrap_or(len)
             }),
         };
         if sim.move_to(key, target_parent, index) {
@@ -1105,6 +1123,22 @@ fn move_commands(live: &ActionStudio, rows: &[Row], mv: &craft::ui::contract::Re
         }
     }
     out
+}
+
+/// The items a drop can go in front of, nearest first: those from `base_index` on that stay. A
+/// group that loses its entries to the drag can go away, so its entries and the next items follow it.
+fn anchors_from(live: &ActionStudio, dragged: &[u64], parent: Option<u64>, base_index: usize) -> Vec<u64> {
+    let stays = |id: &u64| !dragged.contains(id);
+    match parent.map(|id| live.find_group(id)) {
+        None => {
+            let with_entries = |node: &LiveNode| match node {
+                LiveNode::Entry(e) => vec![e.id],
+                LiveNode::Group(g) => std::iter::once(g.id).chain(g.children.iter().map(|e| e.id)).collect(),
+            };
+            live.nodes.iter().filter(|n| stays(&n.id())).skip(base_index).flat_map(with_entries).filter(stays).collect()
+        }
+        Some(group) => group.map_or_else(Vec::new, |g| g.children.iter().map(|e| e.id).filter(stays).skip(base_index).collect()),
+    }
 }
 
 /// The child index in group `parent` that a drop at `mv.to` (a display position in the order
@@ -1184,15 +1218,9 @@ fn ordered_selection(rows: &[Row], selection: &Selection<u64>) -> Vec<u64> {
     out
 }
 
-/// Whether entry `id` or its containing group has a full lock.
+/// Whether entry `id` has a full lock. In a locked group, an entry unlocked on its own has none.
 fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
-    live.nodes.iter().any(|node| match node {
-        LiveNode::Entry(e) if e.id == id => e.lock == Lock::Full,
-        LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => {
-            g.lock == Lock::Full || g.children.iter().any(|e| e.id == id && e.lock == Lock::Full)
-        }
-        _ => false,
-    })
+    live.find_entry(id).is_some_and(|e| e.lock == Lock::Full)
 }
 
 /// Play an entry or a group from the panel, which shows an error in the status bar.
@@ -1369,7 +1397,7 @@ fn delete_selected(app: &mut VectorcraftApp, ids: &[u64]) {
         }
     }
     if kept {
-        app.status(tl!("Locked items stay in the list"));
+        app.status("Locked items stay in the list");
     }
 }
 
@@ -1420,7 +1448,7 @@ fn group_or_ungroup(app: &mut VectorcraftApp, selected: &[u64], selection: &mut 
         return;
     }
     if entries.len() < 2 {
-        app.status(tl!("Select two or more entries to group"));
+        app.status("Select two or more entries to group");
         return;
     }
     let out = match app.run("actionStudio.group", json!({ "id": entries[1], "target": entries[0] })) {
@@ -1431,7 +1459,7 @@ fn group_or_ungroup(app: &mut VectorcraftApp, selected: &[u64], selection: &mut 
         }
     };
     let Some(group) = out["group"].as_u64() else {
-        app.status(tl!("Locked entries stay out of groups"));
+        app.status("Locked entries stay out of groups");
         return;
     };
     for (offset, id) in entries[2..].iter().enumerate() {
@@ -1457,7 +1485,7 @@ fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
             continue;
         };
         if locked {
-            app.status(tl!("Locked groups stay grouped"));
+            app.status("Locked groups stay grouped");
             continue;
         }
         for child_id in children {
@@ -1584,7 +1612,7 @@ fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     let name = out["name"].as_str().unwrap_or("Action Studio").to_string();
     let steps: Vec<Value> = out["steps"].as_array().cloned().unwrap_or_default();
     if steps.is_empty() {
-        return app.status(tl!("Nothing to save: the entry has no steps.").to_string());
+        return app.status("Nothing to save: the entry has no steps.");
     }
     let name = app.ui.actions.unique_name(&name);
     let batch = craft::automation::actions::ActionStep::new("command.batch", json!({ "label": name, "commands": steps }));
@@ -1736,6 +1764,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialogs::color_picker::open_picker;
     use crate::tests::panel_harness::{Panel, previews_of};
     use craft::behavior::Mixed;
     use craft::ui::contract::Role;
@@ -2339,7 +2368,8 @@ mod tests {
         let before = entries(&app);
         let mut panel = Panel::new(app, show);
         panel.frame();
-        panel.click("Effect Settings…");
+        const GEAR: &str = "Effect Settings… (Drop Shadow)";
+        panel.click(GEAR);
         panel.frame();
         {
             let app = panel.app();
@@ -2354,11 +2384,96 @@ mod tests {
             run(&mut app, "actionStudio.setLock", json!({ "id": fx_id, "lock": "full" }));
         }
         panel.frame();
-        assert!(!panel.enabled("Effect Settings…"), "gear is disabled on a fully locked entry");
-        let gear_pos = panel.rect("Effect Settings…").center();
+        assert!(!panel.enabled(GEAR), "gear is disabled on a fully locked entry");
+        let gear_pos = panel.rect(GEAR).center();
         panel.click_at(gear_pos);
         panel.frame();
         assert!(panel.app().effect_dialogs.effect.is_none(), "clicking the disabled gear opens no dialog");
+    }
+
+    /// The accessible name of the well that [`panel_on_a_color_well`] focuses.
+    const WELL: &str = "Change Color… (Fill)";
+
+    /// The panel and the dialogs with a red fill entry whose well has the focus, and the entry's id.
+    fn panel_on_a_color_well() -> (Panel, u64) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        run(&mut app, "paint.setFill", json!({ "color": "#ff0000" }));
+        let fill = entry_ids(&app, "paint.setFill")[0];
+        let mut panel = Panel::showing(app, |app, ui| {
+            show(app, ui);
+            crate::testing::picks::dialogs(app, ui);
+        });
+        // The right arrow goes from the row to its More button and then to the well.
+        panel.focus_role("Fill", Role::TREE_ITEM);
+        (0..2).for_each(|_| panel.key(egui::Key::ArrowRight, egui::Modifiers::NONE));
+        assert!(panel.focused_role(WELL, Role::COLOR_WELL), "the focus is on {}", panel.focus_stop());
+        (panel, fill)
+    }
+
+    /// A color entry's well has a name, a role and its color for a screen reader, works by keyboard, and has the focus
+    /// again after the Color Picker closes. A new color is announced.
+    #[test]
+    fn a_color_well_is_read_out_and_opens_the_color_picker_by_keyboard() {
+        let (mut panel, _) = panel_on_a_color_well();
+        assert_eq!(panel.value_role(WELL, Role::COLOR_WELL).as_deref(), Some("#ff0000"));
+        assert!(panel.enabled_role(WELL, Role::COLOR_WELL));
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let picker = open_picker(&panel.app()).expect("Enter opens the Color Picker");
+        panel.frame();
+        let said = panel.take_said();
+        assert!(!said.contains(&played_text(1)), "Enter on the well plays nothing: {said:?}");
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(panel.ctx(), picker, "color", json!("#00ff00"))).unwrap();
+        assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), picker)));
+        (0..2).for_each(|_| panel.frame());
+        assert_eq!(panel.take_said(), ["Color changed to #00FF00"]);
+        assert_eq!(panel.value_role(WELL, Role::COLOR_WELL).as_deref(), Some("#00ff00"));
+        assert!(panel.focused_role(WELL, Role::COLOR_WELL), "the focus is on {}", panel.focus_stop());
+    }
+
+    #[test]
+    fn a_canceled_color_picker_gives_the_focus_back_to_the_color_well() {
+        let (mut panel, _) = panel_on_a_color_well();
+        let well = panel.focus_stop();
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        let picker = open_picker(&panel.app()).expect("Space opens the Color Picker");
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(panel.ctx(), picker, "color", json!("#0000ff"))).unwrap();
+        (0..2).for_each(|_| panel.frame());
+        let shown = panel.focus_stop();
+        assert_ne!(shown, well, "the open picker takes the focus");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        (0..2).for_each(|_| panel.frame());
+        assert_eq!(open_picker(&panel.app()), None, "Escape closes the picker");
+        assert_eq!(panel.focus_stop(), well, "the focus was on {shown}");
+        assert_eq!(panel.value_role(WELL, Role::COLOR_WELL).as_deref(), Some("#ff0000"));
+        let said = panel.take_said();
+        assert!(!said.iter().any(|text| text.contains("#0000FF")), "{said:?}");
+    }
+
+    /// The well of a fully locked entry tells its color and is disabled. An entry that is locked while its Color Picker
+    /// is open keeps its color, and no new color is announced.
+    #[test]
+    fn a_locked_entrys_color_well_is_read_out_and_changes_nothing() {
+        let (mut panel, fill) = panel_on_a_color_well();
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let picker = open_picker(&panel.app()).expect("Enter opens the Color Picker");
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| host.set_json_field(panel.ctx(), picker, "color", json!("#0000ff"))).unwrap();
+        run(&mut panel.app(), "actionStudio.setLock", json!({ "id": fill, "lock": "full" }));
+        assert!(dialogs.with(|host| host.confirm_by_id(panel.ctx(), picker)));
+        (0..2).for_each(|_| panel.frame());
+        let said = panel.take_said();
+        assert!(!said.iter().any(|text| text.contains("#0000FF")), "{said:?}");
+        assert_eq!(panel.value_role(WELL, Role::COLOR_WELL).as_deref(), Some("#ff0000"));
+        assert!(!panel.enabled_role(WELL, Role::COLOR_WELL));
+        let well = panel.rect_role(WELL, Role::COLOR_WELL);
+        assert!(well.width() > well.height(), "the well is wider than it is high: {well:?}");
+        panel.click_at(well.center());
+        assert_eq!(open_picker(&panel.app()), None, "a click on a locked entry's well opens nothing");
     }
 
     #[test]
@@ -2700,6 +2815,17 @@ mod tests {
         assert_eq!(previewed["color"], "#0000ff", "the preview draws an edited color");
         let updated = confirm_with(&mut app, dialog, entry, "color", json!([0.0, 1.0, 0.0]));
         assert_eq!(updated["color"], "#00ff00", "an edited color replaces the recorded one");
+    }
+
+    /// The command reads inks above 1 as percent, and the Color row shows the color that it draws the dots in.
+    #[test]
+    fn vector_halftone_settings_show_the_color_that_the_command_draws() {
+        use craft::ui::patterns::form_dialogs::HostedParamDialog;
+
+        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "color": { "model": "cmyk", "c": 50, "m": 0, "y": 0, "k": 0 } }));
+        let dialog = open_halftone(&mut app, entry);
+        let shown = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(dialog).unwrap().fields().color("color"));
+        assert_eq!(shown, Some(crate::dialogs::row_color::shown(&Color::cmyk(0.5, 0.0, 0.0, 0.0))));
     }
 
     #[test]
@@ -3079,6 +3205,37 @@ mod tests {
         );
     }
 
+    /// A picked color takes more memory than the hex code it replaces, and here takes the list past its limit.
+    #[test]
+    fn a_picked_color_says_what_the_history_limit_removed() {
+        for (older, want) in [
+            (Some("shape.rectangle"), "Color changed to #00FF00. Entries removed by the history limit: 1"),
+            // The entry is the oldest one, so it goes itself.
+            (None, "Entries removed by the history limit: 1"),
+        ] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+            let live = std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().action_studio);
+            live.recording_paused = false;
+            let mut record = |command: &str, params: Value| live.record(command.into(), command.into(), params).unwrap();
+            if let Some(command) = older {
+                record(command, json!({}));
+            }
+            let fill = record("paint.setFill", json!({ "color": "#ff0000" }));
+            let newest = record("shape.ellipse", json!({ "data": "" }));
+            let room = ActionStudio::MAX_BYTES - live.bytes();
+            assert!(live.set_params(newest, json!({ "data": "x".repeat(room) })));
+            let before = live.entry_count();
+
+            let mut panel = Panel::new(app, show);
+            panel.take_said();
+            set_color(&mut panel.app(), fill, json!({ "color": [0.0, 1.0, 0.0] })).unwrap();
+            assert_eq!(entries(&panel.app()), before - 1, "{older:?}");
+            panel.frame();
+            assert_eq!(panel.take_said(), [want], "{older:?}");
+        }
+    }
+
     #[test]
     fn unlocking_a_selection_keeps_the_newest_entry_at_the_history_limit() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -3175,6 +3332,33 @@ mod tests {
             sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize);
         }
         assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [c, d, a, b]);
+    }
+
+    #[test]
+    fn dragging_every_entry_of_a_locked_group_lands_them_together() {
+        let mut live = recording_live();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| live.record(name.into(), name.into(), json!({})).unwrap());
+        let group = live.group_onto(b, a).unwrap();
+        live.set_lock(group, Lock::Full);
+        live.set_locks(&[a, b], Lock::None).unwrap();
+        let rows = flatten(&live, &Document::new(200.0, 200.0), None);
+        // The list is (ab)cd; `to` counts the rows that stay: the group's header, c and d.
+        let both = vec![a, b];
+        let drags = [
+            (both.clone(), 0, [a, b, c, d]),
+            (both.clone(), 1, [a, b, c, d]),
+            (both.clone(), 2, [c, a, b, d]),
+            (both, 3, [c, d, a, b]),
+            (vec![a, b, d], 0, [a, b, d, c]),
+        ];
+        for (keys, to, left) in drags {
+            let mv = craft::ui::contract::ReorderMove { key: a, keys, to, copy: false, parent: None };
+            let mut sim = live.clone();
+            for (_, p) in move_commands(&live, &rows, &mv) {
+                assert!(sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize));
+            }
+            assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), left, "{:?} dropped at {to}", mv.keys);
+        }
     }
 
     #[test]

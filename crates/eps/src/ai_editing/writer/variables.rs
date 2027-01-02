@@ -360,6 +360,13 @@ impl Writer<'_> {
         self.marked.get(&n.id).copied().unwrap_or(n.id)
     }
 
+    /// Is `n` an object of the document being written, or written in place of one ([`Self::widened`]),
+    /// and not a copy?
+    pub(super) fn of_document(&self, n: &Node) -> bool {
+        let written_for = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
+        self.doc.node(n.id).is_some_and(|d| std::ptr::eq(d, written_for))
+    }
+
     /// The variables layer or object `n` is bound to that its XML id is written for: visibility
     /// variables, image variables when `n` was written as a placed file (`placed`, see
     /// [`Self::placed`]; `n` may be what an image's effects made of it, [`Self::styled`]), text
@@ -390,8 +397,7 @@ impl Writer<'_> {
         let hidden = if styled && matches!(n.kind, NodeKind::Text(_)) { self.hidden.saturating_sub(1) } else { self.hidden };
         let contents = self.contents_level.filter(|contents| contents.level == (hidden, self.nest));
         let in_contents = contents.is_some();
-        let written_for = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
-        let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, written_for));
+        let in_doc = self.of_document(n);
         let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
         let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && (in_doc || layered);
         if self.in_look || !(own || styled) {

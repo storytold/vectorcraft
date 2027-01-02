@@ -19,6 +19,7 @@ use super::selection_sections::{Live, SectionProps};
 use crate::VectorcraftApp;
 use crate::edits::EditPath;
 use crate::panels::{self, transform};
+use crate::workspaces::options;
 
 /// The panel with nothing selected: the document's units, Document Setup and artboards, the
 /// Appearance fill and stroke, the view's rulers, grids, guides and snapping (unless Preferences hide
@@ -38,7 +39,7 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     let document = DocumentProps { unit, units, artboards, lang, picked: Outbox::new(&mut picked_units) };
     memoized("properties-document", document, document_section, ui);
     if let Some(u) = picked_units.pop() {
-        app.run("document.setUnits", json!({ "units": u.label() })).ok();
+        options::pick_general_unit(app, u).ok();
     }
     super::section(tl!("Appearance")).show(ui, |ui, _| super::appearance_section::fill_stroke_rows(app, ui));
     let rulers = ShownInputs { shown: shown(app, &RULERS), live: Live(app.ui.properties_panel.grid_options_open), lang };
@@ -58,7 +59,7 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Read again after the Units commit above, so the key and `lengths` come from the same General unit.
     let general = app.session.general_unit();
     let unit = Unit::ALL.iter().position(|u| *u == general).unwrap_or(usize::MAX);
-    let (increment, scale) = (app.session.prefs.keyboard_increment, app.session.prefs.scale_strokes);
+    let (increment, scale) = (app.session.keyboard_increment(), app.session.prefs.scale_strokes);
     let angle = app.session.prefs.constrain_angle;
     let (bare_points, lengths) = (app.session.prefs.numbers_without_units_are_points, crate::canvas::rulers::general_lengths(app));
     let picked = Outbox::new(&mut prefs);
@@ -68,7 +69,10 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
         match pick {
             PreferencePick::Number(key, event) => {
                 let mut set = |app: &mut VectorcraftApp, v: &Option<f64>, _| {
-                    if let Some(value) = *v {
+                    let Some(value) = *v else { return };
+                    if key == options::KEYBOARD_INCREMENT {
+                        options::pick_keyboard_increment(app, value).ok();
+                    } else {
                         app.run("prefs.set", json!({ "key": key, "value": value })).ok();
                     }
                 };
@@ -212,7 +216,7 @@ struct ShownInputs {
 const RULERS: [(&str, &str); 3] = [("view.rulers", "ruler"), ("view.grid", "grid-3x3"), ("view.transparencyGrid", "square-dashed")];
 
 /// The Guides section's commands with their icons.
-const GUIDES: [(&str, &str); 2] = [("view.guides", "layout-grid"), ("view.smartGuides", "sparkles")];
+const GUIDES: [(&str, &str); 2] = [("view.guides", "dc-guide-vertical"), ("view.smartGuides", "sparkles")];
 
 /// Whether each of `commands` is on ([`crate::menus::toggle_on`]), in their order.
 fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {

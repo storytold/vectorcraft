@@ -6,7 +6,7 @@ use serde_json::json;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId, NodeKind};
 use vectorcraft_testkit::raster::render_region;
 
 use crate::*;
@@ -157,6 +157,120 @@ fn separations_warn_about_a_mesh_that_a_3d_effect_recolors() {
     ] {
         let d = mesh_doc(&left, &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(effect));
         assert_eq!(ink_warnings(&d, &set), expected, "a mesh {what}");
+    }
+}
+
+/// The warning is about art that the job prints: a mesh on an artboard outside the print range, or in a symbol placed
+/// there, gives none. One that reaches into the bleed of a printed artboard does.
+#[test]
+fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
+    let extrude = Effect { id: "threeD.extrude".into(), params: json!({}), visible: true };
+    let range = |range: &str, bleed: f64| -> PrintSettings {
+        let bleed = json!({"useDocument": false, "top": 0, "bottom": 0, "left": 0, "right": bleed});
+        serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": range, "bleed": bleed})).unwrap()
+    };
+    let mut direct = mesh_doc(&linked("Gold", ORANGE), &Paint::solid(CYAN), &[("Gold", ORANGE)], Some(extrude));
+    let mut second = direct.artboards[0].clone();
+    // The mesh is on the first artboard, which starts where this one ends, with its spot ink on that side.
+    second.id += 1;
+    second.rect = Rect::new(-200.0, 0.0, 0.0, 100.0);
+    direct.artboards.push(second);
+    let mut placed = direct.clone();
+    let art = placed.remove(NodeId(900)).unwrap();
+    placed.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art, dynamic: false });
+    let instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+    placed.insert(placed.default_layer(), 0, instance).unwrap();
+    for (what, d) in [("on the layer", &direct), ("in a symbol", &placed)] {
+        for (set, expected) in [(range("1", 0.0), 1), (range("2", 0.0), 0), (range("1-2", 0.0), 1), (range("2", 72.0), 1)] {
+            assert_eq!(ink_warnings(d, &set), expected, "{what}, range {}, bleed {:?}", set.range, set.bleed);
+        }
+    }
+    // An artboard that is skipped as blank prints no bleed either.
+    let mut third = direct.artboards[0].clone();
+    third.id += 2;
+    third.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+    direct.artboards.push(third);
+    let look = Appearance::basic(Paint::solid(CYAN), Paint::None, 0.0);
+    let square = Node::path(NodeId(902), shapes::rectangle(Rect::new(1010.0, 10.0, 1050.0, 50.0)), look);
+    direct.insert(direct.default_layer(), 0, square).unwrap();
+    for (skip_blank, expected) in [(false, 1), (true, 0)] {
+        let set = PrintSettings { skip_blank, ..range("2-3", 72.0) };
+        assert_eq!(ink_warnings(&direct, &set), expected, "skip blank artboards: {skip_blank}");
+    }
+}
+
+/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, itself or in a symbol
+/// or a pattern, also when the file is placed on another artboard too. A stroke with that brush on another artboard gives
+/// none. A symbol that draws a brushed stroke is left out of the brush, and so is the file in it.
+#[test]
+fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PatternDef, PlacedDocument, Symbol, placed_document};
+
+    let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": "1"})).unwrap();
+    let square = |id: u64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
+    };
+    for (key, stroke, tile, beside, expected) in [
+        ("mesh-in-brush", Some((20.0, 1.0)), "file", false, 1),
+        ("mesh-in-brush-and-beside", Some((20.0, 1.0)), "file", true, 1),
+        ("mesh-in-symbol-in-brush", Some((20.0, 1.0)), "symbol", false, 1),
+        ("mesh-in-pattern-in-brush", Some((20.0, 1.0)), "pattern", false, 1),
+        ("mesh-in-brushed-symbol-in-brush", Some((20.0, 1.0)), "brushed symbol", false, 0),
+        ("mesh-in-brush-elsewhere", Some((1020.0, 1.0)), "file", false, 0),
+        ("mesh-in-clear-brush", Some((20.0, 0.0)), "file", false, 0),
+        ("mesh-beside", None, "file", true, 0),
+    ] {
+        let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
+        let mut second = d.artboards[0].clone();
+        second.id += 1;
+        second.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+        d.artboards.push(second);
+        d.insert(d.default_layer(), 0, square(901, linked("Gold", ORANGE))).unwrap();
+        let placed = |x: f64| PlacedDocument {
+            link: LinkInfo::new("/art/mesh.vectorcraft"),
+            key: key.into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 20.0,
+            height: 20.0,
+            xf: craft_geom::Affine::translate((x, 0.0)),
+            placement: Default::default(),
+        };
+        let mut piece = square(1, Paint::solid(CYAN));
+        piece.extras_mut().mesh_ink_sources = Some(Arc::new(vec![(ORANGE, Some("Gold".into()))]));
+        let blob = ImageBlob::new("application/json", key.as_bytes().to_vec());
+        let art = Node::group(NodeId(0), vec![Arc::new(piece)]);
+        placed_document::prime(&placed(0.0), blob.bytes.clone(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        d.images.insert(key.into(), blob);
+        let file = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(x))));
+        let line = |id: u64, x: f64, opacity: f32| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let brushed = look.stroke_mut().unwrap();
+            (brushed.brush, brushed.opacity) = (Some("Files".into()), opacity);
+            Node::path(NodeId(id), shapes::line((x, 50.0).into(), (x + 160.0, 50.0).into()), look)
+        };
+        let mut held = vec![Arc::new(file(3, 0.0))];
+        if tile == "brushed symbol" {
+            held.push(Arc::new(line(4, 20.0, 1.0)));
+        }
+        d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(Node::group(NodeId(2), held)), dynamic: false });
+        d.patterns.push(PatternDef::new("Files", vec![Arc::new(file(5, 0.0))]));
+        let art = match tile {
+            "file" => file(1, 0.0),
+            "pattern" => square(1, Paint::Pattern { pattern: "Files".into(), xf: craft_geom::Affine::IDENTITY }),
+            _ => Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: craft_geom::Affine::IDENTITY }),
+        };
+        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        if let Some((x, opacity)) = stroke {
+            d.insert(d.default_layer(), 0, line(902, x, opacity)).unwrap();
+        }
+        if beside {
+            d.insert(d.default_layer(), 0, file(903, 1050.0)).unwrap();
+        }
+        assert_eq!(ink_warnings(&d, &set), expected, "{key}");
     }
 }
 

@@ -4,12 +4,14 @@
 //! they open ([`Document::migrate_scribble_angles`]) and negated back in a file for an earlier app
 //! ([`Document::store_legacy_scribble_angles`]), so the same lines are drawn. Graphic style library
 //! files (`.vcstyles`) before version 4 have their angles negated when they are read
-//! ([`crate::style_libs::read`]).
+//! ([`crate::style_libs::read`]), and again when one is written as version 2
+//! ([`crate::style_libs::write`]).
 
 use serde_json::{Value, json};
 
+use crate::Document;
+use crate::random_transform::num;
 use crate::style_libs::StyleLibrary;
-use crate::{Document, twist};
 
 /// The Scribble effect's id.
 pub const SCRIBBLE: &str = "stylize.scribble";
@@ -31,7 +33,7 @@ pub fn turned(angle: f64) -> f64 {
 /// Counts the angle in a Scribble's `params` the other way round. The angle the effect draws with is
 /// written when `params` has none it can read. A whole number stays one.
 pub fn turn_params(params: &mut Value) {
-    let angle = twist::number(params, ANGLE).unwrap_or(DEFAULT_ANGLE);
+    let angle = num(params, ANGLE, DEFAULT_ANGLE);
     let whole = params.get(ANGLE).and_then(Value::as_i64).and_then(i64::checked_neg);
     let angle = match whole {
         Some(-180) => json!(180),
@@ -77,7 +79,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{Appearance, Effect, GraphicStyle, Node, NodeId, PatternDef};
+    use crate::{Appearance, Effect, GraphicStyle, Node, NodeId, PatternDef, twist};
 
     fn scribble(params: Value) -> Effect {
         Effect { id: SCRIBBLE.into(), params, visible: true }
@@ -154,11 +156,22 @@ mod tests {
                 lib.brushes[0]["art"]["appearance"]["effects"][0]["params"][ANGLE].as_f64(),
             ]
         };
+        // The file is a version 2 one, which earlier apps read, with the angles clockwise.
         assert_eq!(angles(&text), [Some(45.0); 3]);
-        for version in 1..4 {
-            let mut old: Value = serde_json::from_str(&text).unwrap();
-            old["version"] = version.into();
-            assert_eq!(angles(&old.to_string()), [Some(-45.0); 3], "version {version}");
+        assert_eq!(text.matches(r#""angle": -45.0"#).count(), 3, "{text}");
+        for version in 1..=4 {
+            let mut file: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(file["version"], 2);
+            file["version"] = version.into();
+            let want = if version < 4 { 45.0 } else { -45.0 };
+            assert_eq!(angles(&file.to_string()), [Some(want); 3], "version {version}");
         }
+        // A Pucker & Bloat amount past 100% makes it a version 4 file, whose angles stay as they are.
+        let mut capped = lib;
+        let amount = Effect { id: "distort.puckerBloat".into(), params: json!({"amount": 150.0}), visible: true };
+        capped.styles[0].appearance.effects.push(amount);
+        let text = crate::style_libs::write(&capped);
+        assert_eq!(text.matches(r#""angle": 45.0"#).count(), 3, "{text}");
+        assert_eq!(angles(&text), [Some(45.0); 3]);
     }
 }

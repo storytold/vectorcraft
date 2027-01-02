@@ -1,0 +1,1 @@
+An inline graphic in type past the end of its frame no longer counts as shown by the symbol that holds the type. A symbol whose own graphic is only there takes the effects of a group around it like any other, and prints its effects in the order that the canvas draws them. Print also leaves out hidden members when it looks for a symbol inside itself.

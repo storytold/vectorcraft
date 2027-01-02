@@ -233,9 +233,13 @@ pub struct Job {
     owner: Option<u64>,
     /// The document as a save to its own file writes it ([`Background::saves_content`]).
     source: Option<Arc<Document>>,
+    /// The file a save makes its document's own once it is written ([`Background::own_files`]).
+    own_file: Option<String>,
     /// It runs the write of its document's save flow ([`Background::runs_flow`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     flow: bool,
+    /// The document whose own file it writes without being a save to it ([`Background::writes_own_file`]).
+    over_own: Option<u64>,
     then: Then,
 }
 
@@ -389,12 +393,31 @@ impl Background {
     }
 
     /// Notes what the last job started writes: `source` when it saves the content of its document to
-    /// the document's own file, and whether it runs the write of the document's save `flow`.
-    pub(crate) fn note_save(&mut self, source: Option<Arc<Document>>, flow: bool) {
+    /// the document's own file, that file (`own_file`), and whether it runs the write of the document's save `flow`.
+    pub(crate) fn note_save(&mut self, source: Option<Arc<Document>>, own_file: Option<String>, flow: bool) {
         if let Some(job) = self.jobs.last_mut() {
             job.source = source;
+            job.own_file = own_file;
             job.flow = flow;
         }
+    }
+
+    /// Notes that the last job started, a copy or an export, writes the own file of document `uid`.
+    pub(crate) fn note_over_own(&mut self, uid: u64) {
+        if let Some(job) = self.jobs.last_mut() {
+            job.over_own = Some(uid);
+        }
+    }
+
+    /// Is a job running that writes the own file of document `uid`: a save to it, or a copy or an export
+    /// over it?
+    pub(crate) fn writes_own_file(&self, uid: u64) -> bool {
+        self.jobs.iter().any(|j| j.over_own == Some(uid) || j.doc == Some(uid) && j.source.is_some())
+    }
+
+    /// The files that the running saves make their documents' own once they are written, each with its document's uid.
+    pub(crate) fn own_files(&self) -> impl Iterator<Item = (u64, &str)> {
+        self.jobs.iter().filter_map(|j| j.doc.zip(j.own_file.as_deref()))
     }
 
     /// Is a save or an export of document `uid` queued before one asked for now?
@@ -694,7 +717,9 @@ fn start(
             failure_note_at: None,
             owner,
             source: None,
+            own_file: None,
             flow: false,
+            over_own: None,
             then: Box::new(then),
         });
         if label.is_empty() {
@@ -1264,6 +1289,10 @@ pub(crate) fn show_print_failure(app: &mut VectorcraftApp, show: impl FnOnce(&mu
 /// the callback can report a new line with the refusal in its notes. A failure without a new line
 /// goes in the refusal's notes.
 fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
+    // The job is off the list: a file it was saving to is no longer kept for its document.
+    if job.own_file.is_some() {
+        crate::io::save::tell_saving_files(app);
+    }
     // The line an export sets in place of Cancel Export's is replaced by the next export it reached.
     let cancel_line = job.kind == Kind::Export && job.cancelled() && app.background.export_cancel_line == Some(app.ui.status_sets);
     let Job { label, sets, line, failure_note_at, then, .. } = job;

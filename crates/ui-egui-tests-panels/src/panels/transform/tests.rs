@@ -778,6 +778,169 @@ fn a_width_turned_to_zero_with_the_wheel_goes_back_up() {
     assert!(width(&p) > 1.0, "{}", width(&p));
 }
 
+/// Shows a panel's content.
+type Draw = fn(&mut VectorcraftApp, &mut Ui);
+
+/// The Transform panel and the Properties panel, each with its name.
+const PANELS: [(&str, Draw); 2] = [("Transform", show), ("Properties", crate::panels::properties::show)];
+
+/// A 100 × 50 rectangle at (80, 90), selected, in a 300 × 300 document.
+fn rectangle_app() -> VectorcraftApp {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 80, "y": 90, "width": 100, "height": 50})).unwrap();
+    app
+}
+
+/// The Artboard tool on a 300 × 200 artboard.
+fn artboard_app() -> VectorcraftApp {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.run("tool.select", json!({"tool": "artboard"})).unwrap();
+    app
+}
+
+/// Turns the wheel over the number field named `name` by two notches up, without a click.
+fn hover_wheel(p: &mut Panel, name: &str) {
+    let at = p.rect(name).center();
+    p.frame_with(vec![egui::Event::PointerMoved(at)]);
+    p.wheel_on(name, 2);
+    p.end_wheel();
+}
+
+/// The wheel over X, Y, W or H steps that value alone while no field has the focus, for the selected object and for the
+/// active artboard, and the turn is one undo step. The artboard's rulers count from its corner, which its X and Y move.
+#[test]
+fn the_wheel_over_an_unfocused_transform_field_steps_it() {
+    let object = |app: &mut VectorcraftApp| app.selection_page_box().unwrap().rect;
+    let artboard = |app: &mut VectorcraftApp| app.session.active().unwrap().doc.artboards[0].rect;
+    type Case = (&'static str, fn() -> VectorcraftApp, fn(&mut VectorcraftApp) -> Rect, [f64; 4]);
+    let cases: [Case; _] =
+        [("object", rectangle_app, object, [130.0, 115.0, 100.0, 50.0]), ("artboard", artboard_app, artboard, [150.0, 100.0, 300.0, 200.0])];
+    for (panel_name, draw) in PANELS {
+        for (kind, new, rect, start) in cases {
+            for (index, field) in ["X position", "Y position", "Width", "Height"].into_iter().enumerate() {
+                let mut app = new();
+                set_pref(&mut app, "constrainProportions", false);
+                let mut p = Panel::new(app, draw);
+                p.room(egui::vec2(400.0, 900.0));
+                p.frame();
+                let depth = undo_depth(&p.app());
+                hover_wheel(&mut p, field);
+                let mut expected = start;
+                expected[index] += 2.0;
+                let r = rect(&mut p.app());
+                let left = [r.center().x, r.center().y, r.width(), r.height()];
+                let off = left.iter().zip(expected).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+                assert!(off < 1e-6, "{panel_name}, {kind}, {field}: {left:?}, not {expected:?}");
+                assert_eq!(undo_depth(&p.app()), depth + 1, "{panel_name}, {kind}, {field}: one undo step");
+            }
+        }
+    }
+}
+
+/// The wheel over an artboard's X moves the artboard by the notches turned, also when the turn begins while a typed
+/// width, which moved the corner the rulers count from, is not entered yet.
+#[test]
+fn the_wheel_over_artboard_x_after_a_typed_width_moves_by_its_notches() {
+    use egui::{Key, Modifiers};
+    for (panel_name, draw) in PANELS {
+        let mut app = artboard_app();
+        set_pref(&mut app, "constrainProportions", false);
+        let mut p = Panel::new(app, draw);
+        p.room(egui::vec2(400.0, 900.0));
+        p.click("Width");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("400");
+        hover_wheel(&mut p, "X position");
+        let r = p.app().session.active().unwrap().doc.artboards[0].rect;
+        assert!((r.width() - 400.0).abs() < 1e-6, "{panel_name}: the typed width stays: {r:?}");
+        assert!((r.center().x - 152.0).abs() < 1e-6, "{panel_name}: two notches to the right: {r:?}");
+    }
+}
+
+/// The wheel over X leaves a locked artboard where it is, and moves it by the notches turned once it is unlocked.
+#[test]
+fn the_wheel_over_artboard_x_moves_it_only_after_unlocking() {
+    let mut app = artboard_app();
+    app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+    let mut p = panel(app);
+    let rect = |p: &Panel| p.app().session.active().unwrap().doc.artboards[0].rect;
+    let before = rect(&p);
+    let depth = undo_depth(&p.app());
+    hover_wheel(&mut p, "X position");
+    assert_eq!(rect(&p), before);
+    assert_eq!(undo_depth(&p.app()), depth);
+    assert!(p.app().ui.status.contains("locked"), "the status line says why: {:?}", p.app().ui.status);
+
+    p.app().run("artboard.setProps", json!({"index": 0, "locked": false})).unwrap();
+    p.frame();
+    let depth = undo_depth(&p.app());
+    hover_wheel(&mut p, "X position");
+    assert_eq!(rect(&p), Rect::new(before.x0 + 2.0, before.y0, before.x1 + 2.0, before.y1));
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+}
+
+/// A trackpad scroll over a field that has no focus leaves the object as it is.
+#[test]
+fn a_trackpad_over_an_unfocused_transform_field_changes_nothing() {
+    let mut p = panel(rectangle_app());
+    let before = p.app().selection_page_box().unwrap();
+    let depth = undo_depth(&p.app());
+    let at = p.rect("Width").center();
+    p.frame_with(vec![egui::Event::PointerMoved(at)]);
+    assert!(!p.focused("Width"));
+    p.frame_with(vec![craft::ui::testing::pointer::trackpad(120.0)]);
+    p.end_wheel();
+    assert_eq!(p.app().selection_page_box(), Some(before));
+    assert_eq!(undo_depth(&p.app()), depth);
+}
+
+/// The wheel over the X of a selected vertical ruler guide, and the Y of a horizontal one, moves the guide while the
+/// field has no focus.
+#[test]
+fn the_wheel_over_an_unfocused_guide_position_moves_the_guide() {
+    for (panel_name, draw) in PANELS {
+        for (field, vertical) in [("X", true), ("Y", false)] {
+            let mut app = new_app();
+            app.run("guide.add", json!({"vertical": vertical, "pos": 120})).unwrap();
+            app.run("guide.select", json!({"indexes": [0]})).unwrap();
+            let mut p = Panel::new(app, draw);
+            p.room(egui::vec2(400.0, 900.0));
+            p.frame();
+            hover_wheel(&mut p, field);
+            let pos = p.app().session.active().unwrap().doc.ruler_guides()[0].pos;
+            assert!((pos - 122.0).abs() < 1e-6, "{panel_name}, {field}: {pos}");
+        }
+    }
+}
+
+/// Tab goes X, Y, W, H and then to the link between W and H, and Shift+Tab goes back, for the selected object and for the
+/// active artboard. X and W stay on the first row, Y and H on the second.
+#[test]
+fn tab_goes_down_the_position_column_and_then_the_size_column() {
+    use egui::{Key, Modifiers};
+    const STOPS: [&str; 5] = ["X position", "Y position", "Width", "Height", "Maintain aspect ratio"];
+    for (panel_name, draw) in PANELS {
+        for (kind, new) in [("object", rectangle_app as fn() -> VectorcraftApp), ("artboard", artboard_app)] {
+            let mut p = Panel::new(new(), draw);
+            p.room(egui::vec2(400.0, 900.0));
+            p.focus(STOPS[0]);
+            for stop in &STOPS[1..] {
+                p.key(Key::Tab, Modifiers::NONE);
+                assert!(p.focused(stop), "{panel_name}, {kind}: Tab goes to {stop}, not {}", p.focus_stop());
+            }
+            for stop in STOPS[..4].iter().rev() {
+                p.key(Key::Tab, Modifiers::SHIFT);
+                assert!(p.focused(stop), "{panel_name}, {kind}: Shift+Tab goes to {stop}, not {}", p.focus_stop());
+            }
+            let [x, y, w, h] = ["X position", "Y position", "Width", "Height"].map(|name| p.rect(name));
+            let same_row = |a: egui::Rect, b: egui::Rect| (a.center().y - b.center().y).abs() < 1.0;
+            assert!(same_row(x, w) && same_row(y, h), "{panel_name}, {kind}: X and W, then Y and H: {x:?} {w:?} {y:?} {h:?}");
+            assert!(x.bottom() <= y.top() && x.right() <= w.left() && y.right() <= h.left(), "{panel_name}, {kind}: {x:?} {y:?} {w:?} {h:?}");
+        }
+    }
+}
+
 /// A height typed for a horizontal line leaves the line as it is, and the status bar says why.
 #[test]
 fn a_height_typed_for_a_flat_line_is_reported() {

@@ -393,6 +393,11 @@ fn layers_moved_among_rows(before: &Document, old: &[LayerRow], after: &Document
     let (a, b) = (lists(before, old), lists(after, new));
     a.iter().any(|(parent, xs)| {
         let Some(ys) = b.get(parent) else { return false };
+        // A parent without a layer in both lists has none that changed places: most hold only art.
+        let has_layer = |list: &[NodeId]| list.iter().any(|id| layers.contains(id));
+        if !has_layer(xs) || !has_layer(ys) {
+            return false;
+        }
         let (in_x, in_y): (HashSet<NodeId>, HashSet<NodeId>) = (xs.iter().copied().collect(), ys.iter().copied().collect());
         let places = |list: &[NodeId], other: &HashSet<NodeId>| {
             list.iter().filter(|id| other.contains(id)).enumerate().filter(|(_, id)| layers.contains(id)).map(|(i, id)| (i, *id)).collect::<Vec<_>>()
@@ -677,7 +682,10 @@ impl Session {
                 if budget == 0 {
                     break;
                 }
-                self.run_handler(plugin, &p, reasons);
+                // The command that raised the event has ended, so its request's Cancel doesn't stop the
+                // handler; the handler's own time limit does.
+                let token = vectorcraft_doc::cancel::CancelToken::new();
+                vectorcraft_doc::cancel::scope(&token, None, || self.run_handler(plugin, &p, reasons));
                 served = i + 1;
                 budget -= 1;
                 if self.plugin_event_frames {
@@ -946,6 +954,30 @@ mod tests {
         );
         assert_eq!(e.pending[1].reasons_for(&b), ["current", "deleted"], "only the change it was given");
         assert!(!e.pending[0].is_for(&b));
+    }
+
+    /// A handler hears of a command that has ended: a request cancelled as it ended neither stops the
+    /// handler nor counts as its failure.
+    #[test]
+    fn a_cancelled_request_does_not_cancel_the_handlers_it_calls() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+        use vectorcraft_plugins::wat as tpl;
+        let mut s = Session::new();
+        let manifest = concat!(
+            r#"{"id":"test.events.cancelled","name":"Test","kind":"filter","api":2,"permissions":["progress","events"],"#,
+            r#""events":["document.saved"]}"#
+        );
+        let handler = format!("(if (call $vc_cancelled) (then (return (i32.const 1)))) {}", tpl::LOG_EVENT);
+        let wasm = wat::parse_str(tpl::reacting(manifest, tpl::HOST_IMPORTS, &handler)).unwrap();
+        let plugin = Arc::new(Plugin::load(&wasm, vectorcraft_plugins::Limits::default()).unwrap());
+        let r = recipient(&plugin);
+        s.plugin_events.test_subscribers = Some(vec![plugin]);
+        s.plugin_events.queue(Event::DocumentSaved, 7, vec![], vec![r]);
+        let token = CancelToken::new();
+        token.cancel();
+        scope(&token, None, || s.deliver_plugin_events());
+        let given: Vec<_> = s.take_plugin_event_notices().into_iter().map(|n| (n.level, n.failure.is_some())).collect();
+        assert_eq!(given, [(LogLevel::Info, false)]);
     }
 
     /// While a handler runs, a delivery returns at once; the change waits for the next one, which

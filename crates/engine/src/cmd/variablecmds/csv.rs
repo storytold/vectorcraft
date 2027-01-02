@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, BTreeSet, DataSet, DataValue, EngineError, MAX_NAME, Result, Session, Value, Variable, VariableKind, Variables, absolute_path, bad,
-    json, read_file_head, str_param, variables_unlocked, write_file,
+    json, read_file_head, str_param, variables_unlocked, write_data_file,
 };
 pub use vectorcraft_engine_art::utf16_order_without_mark;
 use vectorcraft_engine_art::{semicolon_separated, separator_line, tab_separated};
@@ -534,10 +534,10 @@ pub(super) fn dataset_export(s: &mut Session, p: &Value) -> Result<Value> {
     if csv.len() > MAX_CSV_BYTES {
         return Err(bad(C, format!("CSV would be larger than {MAX_CSV_BYTES} bytes")));
     }
-    let mut out = match str_param(p, "path") {
+    let mut out = match crate::cmd::text_or_null(p, "path", C)? {
         Some(path) => {
             let path = absolute_path(path);
-            write_file(&path, csv.as_bytes())?;
+            write_data_file(s, &path, csv.as_bytes(), C)?;
             json!({"path": path, "datasets": st.doc.variables.datasets.len()})
         }
         None => json!({"csv": csv, "datasets": st.doc.variables.datasets.len()}),

@@ -485,26 +485,7 @@ fn odd(i: i64) -> bool {
 
 /// Fill semantics implicitly close every contour, including open input paths.
 fn closed_path(path: &BezPath) -> BezPath {
-    use craft_geom::kurbo::PathEl;
-    let mut out = BezPath::new();
-    let mut open = false;
-    for el in path.elements() {
-        match el {
-            PathEl::MoveTo(_) => {
-                if open {
-                    out.close_path();
-                }
-                open = true;
-            }
-            PathEl::ClosePath => open = false,
-            _ => {}
-        }
-        out.push(*el);
-    }
-    if open {
-        out.close_path();
-    }
-    out
+    crate::hit::close_open_subpaths(path).into_owned()
 }
 
 #[cfg(test)]

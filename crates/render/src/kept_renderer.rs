@@ -56,7 +56,7 @@ impl Renderer {
     /// pattern tiles. Pattern tiles stay while a tile is being drawn. The next frame makes what it needs again.
     /// The thread count and the statistics of the last frame stay.
     pub fn release(&mut self) {
-        *self = Self { threads: self.threads, stats: self.stats, ..Self::new() };
+        *self = Self { threads: self.threads, for_pictures: self.for_pictures, stats: self.stats, ..Self::new() };
         crate::pattern::release();
     }
 }

@@ -4,7 +4,7 @@
 use vectorcraft_doc::TextObject;
 
 use super::doc_pictures::place;
-use super::{Word97, list_markers, prls, prm1, session};
+use super::{Word97, list_markers, place_doc, prls, prm1, session};
 
 const UNREAD: &str = "the Word document's list numbers, bullets and list indents that can't be read were left out";
 const PICTURE_BULLETS: &str = "the Word document's picture bullets were left out, and the characters it has for them were placed";
@@ -280,6 +280,25 @@ fn doc_list_marker_of_a_line_that_a_later_mark_puts_in_a_table_is_text() {
         assert_eq!(indents(&t), [(0.0, 0.0), (36.0, -18.0)], "{what}");
         assert_eq!(warnings, warned, "{what}");
     }
+}
+
+/// The marker of a table cell with a field is text also where the properties of its mark are the last within the
+/// limit of 16 MB: they aren't counted again to find whether the line ends a cell.
+#[test]
+fn doc_list_marker_of_a_cell_with_a_field_is_text_up_to_the_property_limit() {
+    let last = |before: usize| {
+        let text = format!("{}a\u{13}x\u{14}b\u{15}\u{7}", "x\r".repeat(before));
+        let paras: Vec<Vec<u8>> = std::iter::repeat_n(vec![], before).chain([item(1, 0)]).collect();
+        let mut doc = document(text.leak(), &paras, &[nested()], &[(0, vec![])]);
+        // 16,000 bytes that count for each paragraph.
+        doc.prms = vec![prm1(0)];
+        doc.prcs = vec![prls(&[(0xCA4A, &[2, 0, 0])]).repeat(3200)];
+        let r = place_doc(&mut session(), &doc)?;
+        Ok::<_, String>(r.0.rsplit('\n').next().unwrap_or_default().to_string())
+    };
+    let most = (1040..1050).rev().find(|before| last(*before).is_ok());
+    assert_eq!(most, Some(1046), "one paragraph more is past the limit");
+    assert_eq!(last(1046), Ok("1. ab".to_string()));
 }
 
 /// The properties of a line that goes on over many hidden marks count once toward the limit of 16 MB.

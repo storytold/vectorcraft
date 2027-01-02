@@ -1,15 +1,18 @@
 //! The palette's results for the settings inside windows: one per setting that the tables here and the row builders of
-//! Preferences and the effect dialogs name, shown as "Label, in Window". Its pick runs the command that opens that window. The palette lists them while
-//! Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on, and the settings of
-//! [`TOOL_PREFERENCES`] while it is off too.
+//! Preferences and the effect dialogs name, shown as "Label, in Window". Its pick runs the command that opens that
+//! window. A pick of a Preferences check box that always acts turns it on or off instead, and its row shows its state;
+//! a pick of any other Preferences row opens the page at it ([`crate::prefs_dialog::setting_command`]). A setting
+//! without a row key of its own (a button that shares its row, or a setting of a page that draws itself) opens the
+//! page. The palette lists them while Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on, and
+//! the settings of [`TOOL_PREFERENCES`] while it is off too.
 //!
 //! The results do not follow the selection, as the palette's other results do not: a window that shows a setting only
 //! for some selections, such as Repeat Options' Grid Type for a grid repeat, has a result for it at any time.
 //! So has a panel whose Hide Options leaves the setting out: Show Options in the panel's menu brings it back.
 //!
 //! The palette lists a command once, so a window takes one row of a search: its own result or the setting that matches
-//! the query best. A setting that is also an option of a panel ([`super::panel_options`]) has the option's row, whose
-//! pick changes it.
+//! the query best. The rows of Preferences have commands of their own, so a search lists each that matches. A setting
+//! that is also an option of a panel ([`super::panel_options`]) has the option's row, whose pick changes it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -216,16 +219,16 @@ const PANELS: &[(&str, &[&str])] = &[
             "Shift X:",
             "Shift Y:",
             "Content:",
-            "Angle:",
             "Fixed Tile Count",
             "Vertical First",
             "Resize Changes Copy Count",
+            "Flip:",
             "Rotation:",
             "Clipped Content",
             "Colorizer:",
             "Scaling:",
-            "Scale Min:",
-            "Scale Max:",
+            "Minimum Scale:",
+            "Maximum Scale:",
             "Rotate by Tone",
             "Tone Rotation:",
         ],
@@ -851,6 +854,31 @@ const DIALOGS: &[Dialog] = &[
             "Bridge Placement",
         ],
     ),
+    dialog(
+        "guide.grid",
+        &[
+            "Place On",
+            "Guides Cross",
+            "Make Columns",
+            "Columns",
+            "Column Width",
+            "Align Columns",
+            "Make Rows",
+            "Rows",
+            "Row Height",
+            "Align Rows",
+            "Set Gutters In",
+            "Column Gutter",
+            "Row Gutter",
+            "Units Across and Down",
+            "Units per Gutter",
+            "Top Margin",
+            "Bottom Margin",
+            "Left Margin",
+            "Right Margin",
+            "Replace Existing Guides",
+        ],
+    ),
     dialog("object.path.splitIntoGrid", &["Rows:", "Columns:", "Height:", "Width:", "Gutter:", "Total:", "Add Guides"]),
     titled("object.blend.options", "Blend Options", &["Spacing:", "Steps", "Distance", "Orientation:"]),
     titled(
@@ -1201,7 +1229,22 @@ const DIALOGS: &[Dialog] = &[
         ],
     ),
     dialog("ui.perspectivePlane", &["Location:"]),
-    dialog("window.workspace.options", &["Stroke:", "Type:"]),
+    dialog(
+        "window.workspace.options",
+        &[
+            "General:",
+            "Stroke:",
+            "Type:",
+            "Keyboard Increment:",
+            "Shortcut Set:",
+            "Smart Guides:",
+            "Snap to Grid:",
+            "Snap to Point:",
+            "Snap to Pixel:",
+            "Snap to Glyph:",
+            "Show Grid:",
+        ],
+    ),
 ];
 
 /// Generic dialogs with values supplied when a bare command opens them, given as (command, heading, parameters).
@@ -1285,11 +1328,19 @@ pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = St
     labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
 }
 
-/// The names, in English and in `lang`, of the preference that the setting with result `id` turns on and off
-/// ([`TOOL_PREFERENCES`]): a search for the preference finds the setting by them.
-fn preference_names(id: &str, lang: Lang) -> Option<[String; 2]> {
-    let (.., key) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}"))?;
-    Some(<[String; 2]>::from(in_both(lang, vectorcraft_engine::cmd::prefscmds::spec(key)?.label)))
+/// Alternate names, in English and in `lang`, of preferences reached by the result `id`.
+fn preference_names(id: &str, lang: Lang) -> Vec<String> {
+    let keys = if id == "preferences:User Interface#Title Bar" {
+        &["systemTitleBar", "appTitleBar"][..]
+    } else if let Some((.., key)) = TOOL_PREFERENCES.iter().find(|(tool, label, _)| id == format!("tool:{tool}#{label}")) {
+        std::slice::from_ref(key)
+    } else {
+        &[]
+    };
+    keys.iter()
+        .filter_map(|key| vectorcraft_engine::cmd::prefscmds::spec(key))
+        .flat_map(|spec| <[String; 2]>::from(in_both(lang, spec.label)))
+        .collect()
 }
 
 /// The results in `lang` of [`TOOL_PREFERENCES`], which the palette lists while the other settings are not listed:
@@ -1306,10 +1357,15 @@ pub(super) fn tool_preferences(lang: Lang, windows: &[HelpEntry]) -> Vec<HelpEnt
 /// panels, dialogs and effects. A window `windows` does not list has none.
 pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -> Vec<HelpEntry> {
     let mut found = Settings::new(lang, windows);
-    for (page, english, shown) in crate::prefs_dialog::setting_names(app, lang) {
-        let target = format!("preferences:{page}");
+    for setting in crate::prefs_dialog::setting_names(app, lang) {
+        let target = format!("preferences:{}", setting.page);
         let window = found.at.get(target.as_str()).map(|e| (english_of(e).to_string(), e.label().as_str().to_string()));
-        found.add(&target, window, PANEL_ORDER, [(english, shown)]);
+        if let Some(key) = setting.key {
+            // Of two rows of a page with one name, the first is listed.
+            let id = format!("{target}#{}", plain(&setting.english));
+            found.commands.entry(id).or_insert_with(|| crate::prefs_dialog::setting_command(key));
+        }
+        found.add(&target, window, PANEL_ORDER, [(setting.english, setting.shown)]);
     }
     for (panel, labels) in PANELS {
         let target = format!("panel:{panel}");
@@ -1504,13 +1560,16 @@ struct Settings<'a> {
     at: HashMap<&'a str, &'a HelpEntry>,
     /// The ids of the settings listed: a window that shows a label twice has one result for it.
     listed: HashSet<String>,
+    /// The commands of the settings that a pick changes or opens a page at, by their ids. A pick of any other setting
+    /// opens its window.
+    commands: HashMap<String, CommandRef>,
     entries: Vec<Setting<'a>>,
 }
 
 impl<'a> Settings<'a> {
     fn new(lang: Lang, windows: &'a [HelpEntry]) -> Settings<'a> {
         let at = windows.iter().filter_map(|e| Some((e.ids().first()?.as_str(), e))).collect();
-        Settings { lang, at, listed: HashSet::new(), entries: Vec::new() }
+        Settings { lang, at, listed: HashSet::new(), commands: HashMap::new(), entries: Vec::new() }
     }
 
     /// Adds each of `names` as a setting of the window that the result `target` opens. The window is named `window`, or
@@ -1578,12 +1637,13 @@ impl<'a> Settings<'a> {
                     (entry.english, entry.shown)
                 };
                 // Sharing the window's command lets recents resolve to the window's own entry.
-                let command = opening(entry.target, plain(&entry.name.0), opens.command());
+                let own = self.commands.get(&entry.id).cloned();
+                let command = own.unwrap_or_else(|| opening(entry.target, plain(&entry.name.0), opens.command()));
                 // The names of its preference are searched as ids too: the description words leave out "the", so the
                 // whole name would not be found among them. The first id stays the entry's own.
                 let names = preference_names(&entry.id, self.lang);
-                let words = names.as_ref().map(|names| names.join("\n"));
-                let ids = std::iter::once(entry.id).chain(names.into_iter().flatten());
+                let words = (!names.is_empty()).then(|| names.join("\n"));
+                let ids = std::iter::once(entry.id).chain(names);
                 let mut result = HelpEntry::new(command, shown).with_english(english).with_ids(ids).with_tie_order(entry.order);
                 if let Some(words) = words {
                     result = result.with_words(words);

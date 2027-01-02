@@ -117,8 +117,100 @@ fn a_color_recorded_as_components_can_be_changed() {
     play_first(&mut app);
     set_dialog::<HostedParamDialog>(&mut app, "color", json!([0.0, 0.0, 1.0]));
     confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert_eq!(color(&app), Some(Color::cmyk(0.0, 1.0, 0.5, 0.0).changed_to([0.0, 0.0, 1.0])));
     let Some(Color::Cmyk { c, y, .. }) = color(&app) else { panic!("a CMYK fill: {:?}", color(&app)) };
     assert!(c > y, "the picked blue has more cyan than yellow: {:?}", color(&app));
+}
+
+/// In a drawing whose working space is wider than sRGB, the color row of a step shows the color that the step paints. OK
+/// without an edit paints the recorded color, and a picked color is painted as it was picked, to the nearest of the 256
+/// steps a channel that the step's `#rrggbb` has.
+#[test]
+fn a_color_recorded_as_text_shows_and_changes_as_the_step_paints_it() {
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("panels::actions::tests_dialogs::a_color_recorded_as_text_shows_and_changes_as_the_step_paints_it") {
+        return;
+    }
+    let (mut app, _) = app_with_three_moves();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Set", vec![action("A", &[("paint.setFill", json!({"color": "#2a7b9d"}))])]);
+    step_dialog(&mut app, 0, true);
+    let painted = |app: &VectorcraftApp| crate::panels::current_paints(app).0.color().expect("a color fill");
+    let on_screen = |color: Color| {
+        let [r, g, b, _] = color.to_rgba8(1.0);
+        [r, g, b]
+    };
+    let recorded = Color::from_hex("#2a7b9d").unwrap();
+    assert_ne!(on_screen(recorded), [0x2a, 0x7b, 0x9d], "the recorded numbers are not the numbers of the color on screen");
+
+    play_first(&mut app);
+    let row = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().color("color")));
+    assert_eq!(row.map(|rgb| rgb.map(|v| (v * 255.0).round() as u8)), Some(on_screen(recorded)));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert_eq!(painted(&app), recorded);
+
+    play_first(&mut app);
+    set_dialog::<HostedParamDialog>(&mut app, "color", json!([0.2, 0.4, 0.6]));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    let [r, g, b] = on_screen(painted(&app));
+    let apart = r.abs_diff(0x33).max(g.abs_diff(0x66)).max(b.abs_diff(0x99));
+    assert!(apart <= 2, "the step paints {r}, {g}, {b}");
+}
+
+/// A background that a step has as components, RGB or gray, shows as a display color, and the file gets the color that is
+/// picked in its place. That is so also for a picked color with the same `#rrggbb` in the working RGB space as the
+/// recorded one. A matte that a step has as components has a color row too.
+#[test]
+fn a_background_recorded_as_components_keeps_a_one_step_pick() {
+    use craft::ui::patterns::form_dialogs::encode;
+    use vectorcraft_color::{Color, cms, css::hex_of};
+
+    if !crate::testing::in_own_process("panels::actions::tests_dialogs::a_background_recorded_as_components_keeps_a_one_step_pick") {
+        return;
+    }
+    let (mut app, _) = app_with_three_moves();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let components = |rgb| Color::from_display_rgb(rgb).to_rgb_uncalibrated();
+    let display = |r| [r, 0x66, 0x99].map(|v| f32::from(v) / 255.0);
+    let (shown, picked) = (32_u8..224)
+        .find_map(|r| {
+            let (shown, picked) = (display(r), display(r + 1));
+            (hex_of(components(shown)) == hex_of(components(picked))).then_some((shown, picked))
+        })
+        .expect("adjacent display colors share a working RGB hex code");
+
+    let dir = vectorcraft_testkit::TempDir::new("action-background-color");
+    let play_export = |app: &mut VectorcraftApp, export: Value| {
+        app.ui.actions = ActionList::new();
+        push_set(app, "Set", vec![action("A", &[("document.export", export)])]);
+        step_dialog(app, 0, true);
+        play_first(app);
+    };
+    let row = |app: &VectorcraftApp, key: &str| {
+        app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().color(key)))
+    };
+    let gray_shown = Color::gray(0.5).to_rgb().map(|v| f32::from(encode(v)) / 255.0);
+    for (name, background, expected) in
+        [("Background.png", json!(components(shown)), shown), ("GrayBackground.png", json!({"gray": 0.5}), gray_shown)]
+    {
+        let path = dir.join(name);
+        let export = json!({"path": path, "format": "png", "ppi": 72, "includeArtboardFill": false, "background": background});
+        play_export(&mut app, export);
+        assert_eq!(row(&app, "background"), Some(expected));
+        set_dialog::<HostedParamDialog>(&mut app, "background", json!(picked));
+        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+
+        let image = image::open(path).unwrap().to_rgb8();
+        assert_eq!(image.get_pixel(0, 0).0, picked.map(encode), "{name}");
+    }
+
+    let export = json!({"path": dir.join("Background.gif"), "format": "gif", "background": components(shown), "matte": components(shown)});
+    play_export(&mut app, export);
+    assert_eq!(row(&app, "background"), Some(shown));
+    assert_eq!(row(&app, "matte"), Some(shown));
+    cancel_dialog::<HostedParamDialog>(&mut app);
 }
 
 /// A count takes whole numbers only, so OK runs the step with the count that the dialog shows. Blend Options' `value` is

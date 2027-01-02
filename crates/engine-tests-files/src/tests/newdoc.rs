@@ -1737,6 +1737,40 @@ fn profile_defaults_stay_with_an_unrelated_object_selected() {
     assert_eq!((look(&s, id).0, look(&s, id).2), (Paint::None, Some(0.25)));
 }
 
+/// The profile's default style replaces the effects of the objects linked to it, also by equal ones. An object
+/// without the style keeps its own.
+#[test]
+fn profile_defaults_replace_the_effects_of_linked_objects() {
+    let (mut s, _, _root) = with_profiles("apply-defaults-effects");
+    let rotated = |s: &mut Session, fill: &str| {
+        let square = json!({"x": 10, "y": 10, "width": 40, "height": 40});
+        let id = s.execute("shape.rectangle", &square).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"color": fill})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "threeD.rotate", "item": null})).unwrap();
+        id
+    };
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    rotated(&mut s, "#ff0000");
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    s.execute("file.new", &json!({})).unwrap();
+    let linked = rotated(&mut s, "#00ff00");
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    let other = rotated(&mut s, "#0000ff");
+    let uid = s.doc().unwrap().uid;
+    let slots = [linked, other].map(|id| (uid, id, None, 0));
+    let effects = |s: &Session| slots.map(|slot| effect_at(&s.doc().unwrap().doc, &slot).cloned());
+    let before = effects(&s);
+    assert_eq!(before.each_ref().map(Option::is_some), [true; 2], "{before:?}");
+    slots.iter().for_each(|slot| s.watch_effect(*slot));
+    assert_eq!(slots.map(|slot| s.watches_effect(&slot)), [true; 2]);
+    let r = s.execute("file.newProfiles.applyDefaults", &json!({"name": "Print"})).unwrap();
+    assert_eq!(r["changed"], true, "{r}");
+    assert_eq!(effects(&s), before);
+    assert_eq!(slots.map(|slot| s.watches_effect(&slot)), [false, true]);
+}
+
 /// A profile whose [Normal Character Style] is set in one of its composite fonts gives the open
 /// document that composite font too, in place of the document's of the same name.
 #[test]

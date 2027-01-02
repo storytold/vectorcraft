@@ -69,6 +69,7 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         stroke_source_inks: _,
         fill_plate_source: _,
         stroke_plate_source: _,
+        outlines_darken: _,
         font_family,
         font_style,
         file_font_id,
@@ -121,7 +122,9 @@ pub(crate) fn paint_only(a: &CharStyle, b: &CharStyle) -> bool {
         // Where the language and Character Alignment came from, not how the characters look.
         new_type: _,
         fill,
+        fill_opacity: _,
         stroke,
+        stroke_opacity: _,
         stroke_width,
         stroke_miter_limit,
         stroke_dash,

@@ -876,6 +876,27 @@ fn the_crop_box_steps_by_the_units_own_step_with_the_preference_on() {
     }
 }
 
+/// With Right-Click W or H to Choose a Unit on, a unit picked for Crop Image's W shows in both size fields, and a number
+/// typed next sets the crop box in it.
+#[test]
+fn the_crop_box_takes_a_unit_picked_for_its_width() {
+    use craft::ui::contract::Role;
+    let dir = Folder::new("ui-place-crop-unit");
+    let mut app = app();
+    app.run("prefs.set", json!({"key": "sizeUnitMenu", "value": true})).unwrap();
+    app.run("file.place", json!({"path": dir.file("crop.png", &png(144, 72, 72.0)), "link": false})).unwrap();
+    app.run("ui.cropImage", json!({})).unwrap();
+    let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+    bar.room(vec2(1600.0, 200.0));
+    bar.secondary_click_role("Width", Role::SPIN_BUTTON);
+    bar.click_menu_item("Inches");
+    let shown = |bar: &super::panel_harness::Panel, name| bar.numeric_role(name, Role::SPIN_BUTTON).and_then(|n| n.value).unwrap();
+    assert!((shown(&bar, "Width") - 2.0).abs() < 1e-6 && (shown(&bar, "Height") - 1.0).abs() < 1e-6);
+    bar.type_into("Width", "1.5");
+    let width = bar.app().session.tool_options()["rect"][2].as_f64().unwrap();
+    assert!((width - 108.0).abs() < 1e-6, "{width}");
+}
+
 /// A resolution typed above the image's own is held to it and the status bar shows the range; Escape puts back the
 /// resolution an edit began from, and one set from outside during the edit stays; and the status bar shows why an image
 /// of less than 1 ppi takes no resolution.

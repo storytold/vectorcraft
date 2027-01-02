@@ -369,6 +369,49 @@ fn the_preview_shares_one_symbol_copy_limit_across_knockout_shapes() {
     assert!(shown.node(NodeId(904)) == fresh.node(NodeId(904)), "the remaining group matches a fresh preparation");
 }
 
+/// A knockout shape can hold the art of a symbol that loses no paint itself, beside a path that does. When only that
+/// symbol changes, the preview does not keep the shape of the earlier frame. When nothing changes, it keeps it.
+#[test]
+fn a_kept_knockout_shape_follows_a_symbol_that_loses_no_paint() {
+    let mut instance = Node { id: NodeId(903), ..blended_instance(903, "Art") };
+    instance.blend = BlendMode::Normal;
+    instance.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true });
+    let above = Node::group(NodeId(901), vec![Arc::new(Node { id: NodeId(904), ..square(yellow(), true) }), Arc::new(instance)]);
+    let mut group = over_a_member(blended(above, BlendMode::Multiply));
+    group.knockout = Knockout::On;
+    let mut d = over_inks(group);
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.7));
+    let art = Arc::new(Node { id: NodeId(910), ..square(black, false) });
+    d.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+    let mut kept = None;
+    let member = |shown: &Document| shown.layers[0].children().unwrap().last().unwrap().children().unwrap()[1].clone();
+    let first = member(&prepare_black(&d, &mut kept));
+    assert!(extra_shape(&first).is_some(), "the group has a shape of its own");
+    assert!(Arc::ptr_eq(&first, &member(&prepare_black(&d, &mut kept))), "an unchanged document keeps it");
+    Arc::make_mut(&mut d.symbols[0].art).transform(Affine::scale(0.5), false);
+    let (shown, fresh) = (member(&prepare_black(&d, &mut kept)), member(&prepared_black(&d)));
+    assert!(fresh != first, "the shape shows the art of the symbol");
+    assert!(shown == fresh, "the kept frame does not hold the earlier art");
+}
+
+/// The art of a symbol is counted once in a frame, also where its copies no longer fit.
+#[test]
+fn the_preview_counts_the_art_of_a_symbol_once_in_a_frame() {
+    let groups = (0..5).map(|i| {
+        let mut n = Node::group(NodeId(920 + i), vec![Arc::new(blended_instance(930 + i, "Art"))]);
+        n.knockout = Knockout::On;
+        Arc::new(n)
+    });
+    let mut d = over_inks(Node::group(NodeId(0), groups.collect()));
+    let hidden = Arc::new(Node { visible: false, ..Node::group(NodeId(911), vec![]) });
+    let mut parts = vec![hidden; 50_000];
+    parts.push(Arc::new(Node { id: NodeId(912), ..square(yellow(), true) }));
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(Node::group(NodeId(910), parts)), dynamic: false });
+    let before = proof::SHAPE_OBJECTS_COUNTED.get();
+    prepared_black(&d);
+    assert_eq!(proof::SHAPE_OBJECTS_COUNTED.get() - before, 50_002);
+}
+
 /// The preview hides the shape's instance when the art fits but its slices exceed the frame allowance.
 #[test]
 fn the_preview_leaves_no_partial_shape_when_symbol_slices_exceed_the_limit() {

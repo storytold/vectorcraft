@@ -155,10 +155,10 @@ impl Walk {
 }
 
 /// Whether the 0-based `pages` of `pdf` (`None`: all of them) paint any colour in an `ICCBased` CMYK
-/// space, on layers that are off too: what an import of them notes in
-/// [`crate::import_color::Colors::icc_cmyk`], without importing them. Images don't count: they keep
-/// their own profile. `false` when the read is cancelled.
-pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>) -> bool {
+/// space: what an import of them notes in [`crate::import_color::Colors::icc_cmyk`], without importing
+/// them. `all_layers`: on layers that are off too, which an import that keeps them as hidden layers
+/// reads. Images don't count: they keep their own profile. `false` when the read is cancelled.
+pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>, all_layers: bool) -> bool {
     let mut settings = InterpreterSettings {
         warning_sink: std::sync::Arc::new(|_| {}),
         extended_warning_sink: std::sync::Arc::new(|_| {}),
@@ -166,14 +166,16 @@ pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>) -> bool {
         ..Default::default()
     };
     let ocgs = Ocgs::read(pdf);
-    ocgs.show_all(&mut settings);
-    if pages_paint_in_icc_cmyk(pdf, pages, &settings) {
-        return true;
-    }
-    // Every group on hides the art shown while a group is off (an `AnyOff` or `AllOff`
-    // membership): an import has it as the file shows it.
-    if ocgs.list.is_empty() {
-        return false;
+    if all_layers {
+        ocgs.show_all(&mut settings);
+        if pages_paint_in_icc_cmyk(pdf, pages, &settings) {
+            return true;
+        }
+        // Every group on hides the art shown while a group is off (an `AnyOff` or `AllOff`
+        // membership): an import has it as the file shows it.
+        if ocgs.list.is_empty() {
+            return false;
+        }
     }
     ocgs.set_interpreter_visibility(&mut settings, false);
     pages_paint_in_icc_cmyk(pdf, pages, &settings)
@@ -374,10 +376,11 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
 /// The color settings in force with the profile that [`adopt_cmyk`] tags a document with as their CMYK
 /// space, noted as settings that inks went through ([`cmyk_source`]). `None` when the `ICCBased` CMYK
 /// spaces of `pdf` hold no profile, different ones or one that can't be used, and when the 0-based
-/// `pages` that are imported (`None`: all of them) paint no color in them. `painted`: they are known to.
-pub(crate) fn cmyk_settings(pdf: &Pdf, pages: Option<&[usize]>, painted: bool) -> Option<Arc<cms::Cms>> {
+/// `pages` that are imported (`None`: all of them) paint no color in them, on layers that are off too with
+/// `all_layers`. `painted`: they are known to.
+pub(crate) fn cmyk_settings(pdf: &Pdf, pages: Option<&[usize]>, all_layers: bool, painted: bool) -> Option<Arc<cms::Cms>> {
     let Profiles::One(bytes) = profiles(pdf, 4, crate::import_image::cmyk_profile) else { return None };
-    if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf, pages)) {
+    if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf, pages, all_layers)) {
         return None;
     }
     let through = cmyk_source(Some(&bytes));
@@ -399,7 +402,7 @@ pub fn tag_icc(doc: &mut Document, bytes: &[u8], model: ColorMode) -> Result<(),
     // A profile already available under the description, with other bytes, is not the file's: the
     // file's is the document's own, named with its digest.
     if cms::profile(&name).is_some() && cms::icc_bytes(&name).ok().is_none_or(|known| *known != *bytes) {
-        name = format!("{name} (document ICC {:x})", Sha256::digest(bytes));
+        name = format!("{name} (document ICC {})", cms::sha256_hex(bytes));
     }
     let (info, owner) = cms::register_document_icc(bytes, &name)?;
     match (model, info.kind) {

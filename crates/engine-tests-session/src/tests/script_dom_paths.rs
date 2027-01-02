@@ -1440,6 +1440,69 @@ fn scaling_line_widths_alone_is_refused_for_an_empty_path() {
     assert_eq!(log(&mut s, "vc.log(app.activeDocument.pathItems[0].strokeWidth);"), vec![json!(4)]);
 }
 
+/// A matrix whose numbers are too large for a scale is refused when the stroke weights are to scale by it,
+/// also for a path with no anchors, which no canvas limit stops.
+#[test]
+fn a_scale_past_the_range_of_a_number_is_refused_for_an_empty_path() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    log(&mut s, "var n = app.activeDocument.pathItems.add(); n.stroked = true; n.strokeWidth = 4;");
+    let (before, steps) = (art(&s), undo_steps(&s));
+    // The scale is 1e200, and both products of the determinant are past the range of a number.
+    let e = failure(
+        &mut s,
+        "var m = app.getIdentityMatrix(); m.mValueA = 1e200; m.mValueB = 1e200; m.mValueC = 2e200; m.mValueD = 1e200;\
+         app.activeDocument.pathItems[0].transform(m, true, true, true, true, 1e202);",
+    );
+    assert!(e.contains("a value too large for a number"), "{e}");
+    assert_eq!((art(&s), undo_steps(&s)), (before, steps));
+}
+
+/// The points of a path that a script shortens are selected again when the script undoes the edit, also
+/// after it undid new art, whose ids the document does not give again.
+#[test]
+fn undoing_a_point_write_after_undone_art_selects_the_points_again() {
+    let (mut s, a, _) = doc();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1], [0, 3]]})).unwrap();
+    let before = art(&s);
+    log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; vc.run('path.create', {anchors: [{x: 1, y: 1}, {x: 9, y: 9}]}); app.undo();\
+         p.setEntirePath([[0, 0], [10, 0]]); app.undo();",
+    );
+    assert_eq!(art(&s), before);
+    assert_eq!(selected_anchors(&s, a), Some(vec![(0, 1), (0, 3)]));
+}
+
+/// Assigning an RGB color again in a CMYK document changes nothing: the color is compared as the document
+/// stores it, through its own profile when it is in the back.
+#[test]
+fn an_rgb_color_assigned_again_in_a_cmyk_document_runs_no_command() {
+    if !super::in_own_process("tests::script_dom_paths::an_rgb_color_assigned_again_in_a_cmyk_document_runs_no_command") {
+        return;
+    }
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::FOGRA51_CMYK})).unwrap();
+    rect(&mut s, 10.0, 20.0, 30.0, 40.0);
+    s.execute("text.create", &json!({"x": 40, "y": 140, "text": "a"})).unwrap();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
+    let assign = "var d = app.documents[1], c = new RGBColor(); c.red = 200; c.green = 40; c.blue = 90;\
+         d.pathItems[0].fillColor = c; d.pathItems[0].strokeColor = c; d.textFrames[0].textRange.characterAttributes.fillColor = c;";
+    // The commands a run ran on the document in the back, apart from the switches to it.
+    let ran = |s: &mut Session| {
+        let r = run(s, assign).unwrap();
+        let mut ids: Vec<String> = r["slowestCommands"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        ids.retain(|id| id != "document.activate");
+        ids.sort();
+        ids
+    };
+    assert_eq!(ran(&mut s), ["paint.setFill", "paint.setStroke", "text.setRangeStyle"]);
+    let steps = s.documents().iter().map(|d| d.history.undo.len()).collect::<Vec<_>>();
+    assert_eq!(ran(&mut s), Vec::<String>::new());
+    assert_eq!(s.documents().iter().map(|d| d.history.undo.len()).collect::<Vec<_>>(), steps);
+}
+
 /// The paint of the fill (`fill`) or stroke of `id`.
 fn paint_of(s: &Session, id: NodeId, fill: bool) -> Paint {
     let n = node(s, id);

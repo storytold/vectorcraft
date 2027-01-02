@@ -26,6 +26,8 @@ const MOST_CLIP_ELEMENTS: usize = 2_000_000;
 const MOST_PAIRS: usize = 4_000_000;
 /// Later painted bounds are merged into the first rectangle at this limit.
 const MOST_PAINTED: usize = 256;
+/// The bounds of art that can paint anywhere.
+const EVERYWHERE: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
 
 /// Art with its white strokes apart ([`without_white_strokes`]).
 #[derive(Default)]
@@ -62,6 +64,9 @@ pub struct Rules<'a> {
     pub brush_reach: &'a dyn Fn(&SymbolBoxes, &Node) -> f64,
     /// How far the brush art in a symbol instance can paint past it, in points.
     pub symbol_brush_reach: BrushReach,
+    /// How far past the paths they follow the brushed strokes in an object, and in the symbols it shows, paint
+    /// when their art has live effects ([`crate::BrushArtBaker::reach_past_paths`]), in points. 0 without any.
+    pub live_brush_reach: &'a dyn Fn(&SymbolBoxes, &Node) -> f64,
 }
 
 /// `nodes`, art drawn in `doc` bottom to top, with its white strokes apart. A white stroke is a
@@ -72,9 +77,11 @@ pub struct Rules<'a> {
 /// uncovered. Portions under see-through art are drawn below the dots and kept in the sample.
 ///
 /// A stroke is only in the art when it or something that holds it is see-through, blended or
-/// masked, or has an effect other than a geometry effect, a Drop Shadow or an Outer Glow. Strokes
-/// also stay in the art when another effect reads the object's stroke, in placed documents and in
-/// type with inline graphics, or when the strokes cannot be cut apart from the art over them.
+/// masked, or has an effect other than a geometry effect, a Drop Shadow or an Outer Glow. A knockout
+/// group keeps its strokes in the art when a see-through object in it lies over another object of it,
+/// whose art it removes. Strokes also stay in the art when another effect reads the object's stroke, in
+/// placed documents and in type with inline graphics, or when the strokes cannot be cut apart from the
+/// art over them.
 pub fn without_white_strokes(doc: &Document, nodes: Vec<Node>, rules: &Rules) -> Unstroked {
     without_white_strokes_bounded(doc, nodes, rules, MOST_EVALUATED)
 }
@@ -207,8 +214,6 @@ pub(super) fn not_drawn(n: &Node, live_member: bool) -> bool {
 /// one paint. Art whose paints or their reach are not known from its outline (effects, brushes, type,
 /// symbols, live art) counts as two paints everywhere.
 pub fn paint_bounds(doc: &Document, nodes: &[Node]) -> Vec<Rect> {
-    const EVERYWHERE: Rect = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-
     fn add(symbols: &SymbolBoxes, n: &Node, out: &mut Vec<Rect>) {
         // Once two paints are everywhere, no other bounds change the answer.
         if not_drawn(n, false) || n.opacity <= 0.0 || out.last() == Some(&EVERYWHERE) {
@@ -335,15 +340,42 @@ fn plain_symbol_depth<'a>(doc: &'a Document, n: &'a Node, live_member: bool, lef
 }
 
 /// Do the members or strokes of `n` draw as they are: is `n` opaque, in Normal mode and unmasked,
-/// with effects that keep their paint?
+/// with effects that keep their paint? The Knockout Group of `n` is not looked at
+/// ([`Walk::knocks_out_art`]).
 fn is_plain(n: &Node) -> bool {
     n.opacity >= 1.0
         && n.blend == BlendMode::Normal
-        && n.knockout != Knockout::On
         && !n.knockout_shape
         && n.extras().mask.is_none()
         && n.extras().shaper.is_none()
         && keeps_own_paint(n)
+}
+
+/// Does all that `n` paints hide what is under it? Live objects, images, symbols and placed documents
+/// count as see-through, and so does art with an effect that can paint anything else.
+fn is_opaque(n: &Node) -> bool {
+    let only_geometry = |effects: &[Effect]| effects.iter().all(|e| !e.visible || crate::is_geometry_only(&e.id));
+    let own = |a: &Appearance| a.items.iter().filter(|i| crate::paints(i)).all(|i| hides(i) && only_geometry(i.effects()));
+    if !is_plain(n) || !only_geometry(&n.appearance.effects) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => own(&n.appearance),
+        NodeKind::Text(t) => {
+            let hides_all = |paint: &Paint| paint.is_none() || is_opaque_paint(paint);
+            let characters = t.runs.iter().all(|r| {
+                let s = &r.style;
+                let stroke = !s.has_stroke() || (is_opaque_paint(&s.stroke) && !s.overprint_stroke);
+                r.inline.is_none() && hides_all(&s.fill) && (s.fill.is_none() || !s.overprint_fill) && stroke
+            });
+            characters && t.type_path_appearance().is_none() && own(&n.appearance)
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if is_plain_container(n) => {
+            let clip = n.clipping_path_index();
+            children.iter().enumerate().all(|(i, c)| Some(i) == clip || not_drawn(c, false) || is_opaque(c))
+        }
+        _ => false,
+    }
 }
 
 /// An area of the art and its bounds.
@@ -435,7 +467,7 @@ impl Walk<'_> {
 
     fn record_paint(&mut self, bounds: Option<Rect>) {
         // Unknown bounds overlap every stroke.
-        let bounds = bounds.filter(|b| b.is_finite()).unwrap_or(Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY));
+        let bounds = bounds.filter(|b| b.is_finite()).unwrap_or(EVERYWHERE);
         let Some(bounds) = self.clipped_bounds(bounds) else { return };
         add_bounds(&mut self.painted, bounds);
     }
@@ -487,16 +519,24 @@ impl Walk<'_> {
         stroke.visual_bounds().map(|b| b.inflate(reach, reach)).filter(|b| b.is_finite())
     }
 
-    /// How far the brush art of `n`'s own strokes, its type path's included, can paint past them.
+    /// How far the brush art of `n`'s own strokes, its type path's included, can paint past them. The live
+    /// effects in the art count.
     fn brush_reach(&self, n: &Node) -> f64 {
+        let plain = self.plain_brush_reach(n);
+        if plain > 0.0 { plain.max((self.rules.live_brush_reach)(&self.boxes, n)) } else { plain }
+    }
+
+    /// [`Self::brush_reach`] without the live effects in the art.
+    fn plain_brush_reach(&self, n: &Node) -> f64 {
         let brushed = |item: &AppearanceItem| shows(item) && matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
         let own = |n: &Node| n.appearance.items.iter().any(brushed);
         if own(n) || n.type_path_shape().is_some_and(|frame| own(&frame)) { (self.rules.brush_reach)(&self.boxes, n) } else { 0.0 }
     }
 
+    /// The largest [`Self::brush_reach`] of `n` and the objects in it, and of the symbols they show.
     fn brush_reach_within(&self, n: &Node) -> f64 {
-        let mut reach = 0.0_f64;
-        n.walk(&mut |node| reach = reach.max(self.brush_reach(node)));
+        let mut reach = (self.rules.live_brush_reach)(&self.boxes, n);
+        n.walk(&mut |node| reach = reach.max(self.plain_brush_reach(node)));
         reach
     }
 
@@ -507,6 +547,32 @@ impl Walk<'_> {
         let bounds = preview::bounds_in_with(&symbols, n, Affine::IDENTITY, Measure { preview: true, glyphs: false })?;
         let reach = self.brush_reach_within(n);
         Some(bounds.inflate(reach, reach))
+    }
+
+    /// Whether an object of `n`, a group or layer whose members knock each other out, may remove art of
+    /// another one under it that would show without the knockout. Opaque objects hide that art anyway, and
+    /// a see-through one removes nothing where its bounds meet none of the art below it in the group.
+    fn knocks_out_art(&self, n: &Node) -> bool {
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return true };
+        if !is_plain_container(n) {
+            return true;
+        }
+        let clip = n.clipping_path().map(|c| c.id);
+        let elements = Node::knockout_elements(children).into_iter().filter(|e| Some(e.id) != clip && !not_drawn(e, false));
+        let elements: Vec<(&Arc<Node>, bool)> = elements.map(|e| (e, is_opaque(e))).collect();
+        if elements.iter().all(|(_, opaque)| *opaque) {
+            return false;
+        }
+        let mut painted = vec![];
+        for (e, opaque) in elements {
+            let extent = self.painted_extent(e);
+            // A group in this one takes its knockout, unless it is off there.
+            if !opaque && (any_reaches(&painted, extent, 0.0) || (e.members_knock_out(true) && self.knocks_out_art(e))) {
+                return true;
+            }
+            add_bounds(&mut painted, extent.filter(|b| b.is_finite()).unwrap_or(EVERYWHERE));
+        }
+        false
     }
 
     /// Whether `item` is a stroke that stays out of the dots.
@@ -567,7 +633,7 @@ impl Walk<'_> {
         if self.uncut {
             return None;
         }
-        if !self.may_hold(n) || !is_plain(n) {
+        if !self.may_hold(n) || !is_plain(n) || (n.knockout == Knockout::On && self.knocks_out_art(n)) {
             self.paint_over(n, deeper, true);
             return Some(n.clone());
         }
@@ -731,7 +797,8 @@ impl Walk<'_> {
     }
 
     /// Note that `n` is painted over the art so far. `solid` tracks whether its containers are
-    /// opaque, unmasked, and in Normal mode with effects that keep their paint and no active knockout.
+    /// opaque, unmasked, and in Normal mode with effects that keep their paint and no knockout that
+    /// removes art ([`Self::knocks_out_art`]).
     fn paint_over(&mut self, n: &Node, deeper: usize, solid: bool) {
         if self.uncut || !n.visible {
             return;
@@ -749,10 +816,11 @@ impl Walk<'_> {
         let solid = solid
             && n.opacity >= 1.0
             && n.blend == BlendMode::Normal
-            && n.knockout != Knockout::On
             && !n.knockout_shape
             && n.extras().mask.is_none()
-            && keeps_own_paint(n);
+            && keeps_own_paint(n)
+            // Covers count only over the strokes kept so far.
+            && (self.above.is_empty() || n.knockout != Knockout::On || !self.knocks_out_art(n));
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } if !crate::has_transform_art(n) && !crate::has_transform_copies(n) => {
                 self.cover_path_effects(n);
@@ -986,14 +1054,18 @@ fn hides(item: &AppearanceItem) -> bool {
         AppearanceItem::Fill(f) => (f.blend, f.overprint, false),
         AppearanceItem::Stroke(s) => (s.blend, s.overprint, s.brush.is_some()),
     };
-    let opaque = match item.paint() {
+    is_opaque_paint(item.paint()) && item_opacity(item) >= 1.0 && blend == BlendMode::Normal && !overprint && !brushed
+}
+
+/// Is `paint` opaque in all of the area it paints?
+fn is_opaque_paint(paint: &Paint) -> bool {
+    match paint {
         Paint::Solid { .. } => true,
         Paint::Gradient(g) => {
             g.gradient.stops.iter().all(|s| s.opacity >= 1.0) && g.freeform.as_ref().is_none_or(|f| f.points.iter().all(|p| p.opacity >= 1.0))
         }
         Paint::Pattern { .. } | Paint::None => false,
-    };
-    opaque && item_opacity(item) >= 1.0 && blend == BlendMode::Normal && !overprint && !brushed
+    }
 }
 
 /// Does a path or compound path have fills that all hide the shadow beneath them?

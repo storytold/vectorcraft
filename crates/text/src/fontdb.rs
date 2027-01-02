@@ -21,18 +21,23 @@ mod added;
 mod alternates;
 mod build;
 mod cache;
+mod candidates;
 mod composite;
 mod css_face;
 mod db;
+mod demand;
 mod dirs;
 mod document;
 mod face;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_coverage;
 mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
 mod kern_order;
 mod lookup;
+mod mark_sets;
 mod names;
 mod opened;
 mod scan;
@@ -53,6 +58,7 @@ pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
+pub use candidates::PostscriptCandidates;
 pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
 #[cfg(test)]
@@ -117,6 +123,9 @@ pub const MAX_FILE_FACES: usize = 4096;
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
     bundled: std::sync::OnceLock<()>,
+    /// Optional craft-font subset for tests that model the web's selected `WEB_FONTS` rows.
+    #[cfg(test)]
+    test_craft_fonts: Option<Vec<crate::craft_fonts::StaticFont>>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// The glyphs Retype has read from the loaded faces.
     pub(crate) kept_glyphs: Mutex<crate::retype::KeptGlyphs>,
@@ -174,6 +183,9 @@ pub struct FontDb {
     /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
     /// lock for it, until one does.
     host_families_given: std::sync::atomic::AtomicBool,
+    /// The faces a web build serves for documents on demand, and the ones type asked for
+    /// ([`demand`]). `None` in a build that serves none.
+    demand: Option<Mutex<demand::DemandFaces>>,
     /// The folders and files whose Type 1 fonts [`FontDb::unavailable_fonts`] names
     /// ([`type1`]): those its scan reads when it was made for tests or with
     /// [`FontDb::with_font_dirs`], else [`system_font_dirs`].
@@ -437,7 +449,7 @@ mod alias_tests {
         // An installed face whose family name shares nothing with its PostScript name: Source
         // Sans 3 Semibold as the family Honoka Gothic, its PostScript name HonokaMinch-Semibold
         // (each name as long as the one it replaces, in the name table's UTF-16 and ASCII records).
-        let mut data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Semibold.ttf")).unwrap();
+        let mut data = std::fs::read(crate::tests::font_dir().join("SourceSans3-Semibold.ttf")).unwrap();
         for (from, to) in [("Source Sans 3", "Honoka Gothic"), ("SourceSans3", "HonokaMinch")] {
             let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
             for (from, to) in [(utf16(from), utf16(to)), (from.as_bytes().to_vec(), to.as_bytes().to_vec())] {
@@ -483,8 +495,7 @@ mod race_tests {
     fn a_family_loaded_by_another_thread_meanwhile_is_still_found() {
         // Two threads ask for the same installed family at once: each must get it, not the
         // fallback (the second one's load finds every face already added).
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
+        let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![crate::tests::font_dir()])));
         // Only the catalog knows Inter (the bundled faces are dropped).
         db.write_faces().retain(|f| f.family != "Inter");
         let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(move || db.face("Inter", "Regular").map(|f| f.family.clone()))).collect();
@@ -684,7 +695,7 @@ mod image_cache_tests {
         // budget, so they're made here.
         let image = || {
             let blob = vectorcraft_doc::ImageBlob::png(vec![0; crate::bitmap::MAX_PNG_BYTES]);
-            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY }))
+            Some(Arc::new(GlyphImage { blob, width: 1, height: 1, xf: kurbo::Affine::IDENTITY, from_other_glyph: false }))
         };
         let mut cache = GlyphCache::default();
         for gid in 0..20 {

@@ -631,7 +631,8 @@ fn insert_kashidas_is_set_per_paragraph_and_saved_only_when_set() {
 /// bulleted list and refuses unknown values. A paragraph that joins a list with no left or
 /// first-line indent gets 18 pt and -18 pt, unless the call sets an indent, and one with indents
 /// keeps them. The list is saved only when set and opens with the file, Return continues it,
-/// "none" turns it off, and paragraph styles set it and turn it off.
+/// "none" turns it off and takes back exactly those two indents, and paragraph styles set it and
+/// turn it off.
 #[test]
 fn bulleted_lists_are_set_per_paragraph_saved_and_continued() {
     use vectorcraft_doc::text::{Bullet, ParaList};
@@ -675,10 +676,18 @@ fn bulleted_lists_are_set_per_paragraph_saved_and_continued() {
     s.execute("text.editRange", &json!({"id": id, "start": 3, "end": 3, "insert": "\nOne more"})).unwrap();
     assert_eq!((list(&s, 1), indents(&s, 1)), (square, (18.0, -18.0)));
     s.execute("edit.undo", &json!({})).unwrap();
-    // "none" turns the list off and leaves the indents.
-    s.execute("text.setFormat", &json!({"bullet": "none", "start": 0, "end": 0})).unwrap();
+    // "none" turns the list off and resets the exact hanging indent. Undo restores the list
+    // and its indents.
+    s.execute("text.setFormat", &json!({"bullet": "none", "start": 0, "end": 4})).unwrap();
+    assert_eq!((list(&s, 0), indents(&s, 0)), (None, (0.0, 0.0)));
+    assert_eq!((list(&s, 1), indents(&s, 1)), (None, (30.0, 5.0)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((list(&s, 0), indents(&s, 0)), (square, (18.0, -18.0)));
+    s.execute("text.setFormat", &json!({"list": "none", "leftIndent": 18, "start": 0, "end": 4})).unwrap();
+    assert_eq!((list(&s, 0), indents(&s, 0)), (None, (18.0, 0.0)));
+    s.execute("text.setFormat", &json!({"leftIndent": 18, "firstLineIndent": -18, "start": 0, "end": 0})).unwrap();
+    s.execute("text.setFormat", &json!({"list": "none", "start": 0, "end": 0})).unwrap();
     assert_eq!((list(&s, 0), indents(&s, 0)), (None, (18.0, -18.0)));
-    s.execute("text.setFormat", &json!({"list": "none", "start": 4, "end": 4})).unwrap();
     assert_eq!(list(&s, 1), None);
     // Indents the call sets win over the hanging indent.
     s.execute("text.setFormat", &json!({"list": "bullet", "leftIndent": 0, "firstLineIndent": 0, "start": 8, "end": 8})).unwrap();
@@ -749,6 +758,7 @@ fn numbered_lists_are_set_per_paragraph_saved_and_styled() {
     // "none" turns the list off; the next numbered paragraph starts again at 1.
     s.execute("text.setFormat", &json!({"number": "none", "start": 4, "end": 4})).unwrap();
     assert_eq!(list(&s, 1), None);
+    assert_eq!((text(&s).para_at(1).left_indent, text(&s).para_at(1).first_line_indent), (0.0, 0.0));
     assert_eq!(numbers(&s), ["a.", "1."]);
     // A style that holds a numbered list sets it, a style captured from a numbered paragraph
     // carries its list, and one captured from a paragraph without a list turns it off.

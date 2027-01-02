@@ -351,13 +351,36 @@ fn redo_of_a_drag_undone_while_held_restores_the_point_backspace_removes() {
 #[test]
 fn undo_of_a_corner_on_a_straight_line() {
     let (x, y, _) = CLICKS[1];
+    for double_click in [false, true] {
+        let mut s = drawing(&CLICKS[..2]);
+        let steps = s.doc().unwrap().history.undo.len();
+        click(&mut s, &[(x, y, !double_click)]);
+        if double_click {
+            event(&mut s, PointerKind::DoubleClick, (x, y), Mods::default());
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        run(&mut s, "edit.undo");
+        click(&mut s, &CLICKS[2..3]);
+        assert_drawn(&s, &CLICKS[..3], false);
+    }
+}
+
+/// `path.curvature` with the points a line has records a step only for a point that was toggled, and that step
+/// clears the redo steps.
+#[test]
+fn the_same_line_records_a_step_only_for_a_toggled_point() {
     let mut s = drawing(&CLICKS[..2]);
-    let steps = s.doc().unwrap().history.undo.len();
-    click(&mut s, &[(x, y, true)]);
-    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    let id = s.doc().unwrap().selection.objects[0].0;
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
     run(&mut s, "edit.undo");
-    click(&mut s, &CLICKS[2..3]);
-    assert_drawn(&s, &CLICKS[..3], false);
+    let steps = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    let before = steps(&s);
+    assert_eq!(before.1, 1);
+    let points = json!([CLICKS[0], CLICKS[1]].map(|(x, y, _)| json!({"x": x, "y": y, "corner": true})));
+    s.execute("path.curvature", &json!({"id": id, "points": points})).unwrap();
+    assert_eq!(steps(&s), before);
+    s.execute("path.curvature", &json!({"id": id, "points": points, "cornerToggled": true})).unwrap();
+    assert_eq!(steps(&s), (before.0 + 1, 0));
 }
 
 /// Undo across repeated corner toggles restores the flags of the original straight line.

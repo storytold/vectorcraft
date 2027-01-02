@@ -535,7 +535,7 @@ font-technology	Variable	Variabel
 	Close All	Alle schließen
 	Close Library	Bibliothek schließen
 	Close Path	Pfad schließen
-	Close paths when ends are within:	Pfade schließen, wenn die Enden näher sind als:
+	Close paths when ends are within	Pfade schließen, wenn die Enden näher sind als
 	Cmd	Cmd
 	CMYK	CMYK
 	CMYK Color	CMYK-Farbe
@@ -1113,7 +1113,9 @@ page-box	Trim	Endformat
 	Edit Pattern	Muster bearbeiten
 	Edit PDF Preset	PDF-Vorgabe bearbeiten
 	Edit Print Preset	Druckvorgabe bearbeiten
-	Edit selected paths within:	Ausgewählte Pfade bearbeiten im Umkreis von:
+	Edit selected paths	Ausgewählte Pfade bearbeiten
+	Edit selected paths within	Ausgewählte Pfade bearbeiten im Umkreis von
+	Within:	Im Umkreis von:
 	Edit Selection	Auswahl bearbeiten
 	Edit Selection…	Auswahl bearbeiten…
 	Edit Symbol	Symbol bearbeiten
@@ -2217,10 +2219,10 @@ file-filter	Templates	Vorlagen
 	Join Tool	Zusammenfügen-Werkzeug
 	Justification…	Abstände…
 	Justify all lines	Blocksatz, alle Zeilen
-	Align Top	Oben ausrichten
-	Align Center	Mittig ausrichten
-	Align Bottom	Unten ausrichten
-	Justify Vertically	Vertikaler Blocksatz
+	Align Text to Top	Oben ausrichten
+	Center Text Vertically	Mittig ausrichten
+	Align Text to Bottom	Unten ausrichten
+	Justify Text Vertically	Vertikaler Blocksatz
 	Justify with last line aligned center	Blocksatz, letzte Zeile zentriert
 	Justify with last line aligned left	Blocksatz, letzte Zeile linksbündig
 	Justify with last line aligned right	Blocksatz, letzte Zeile rechtsbündig

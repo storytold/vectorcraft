@@ -135,7 +135,8 @@ fn checked(names: &[&str]) -> Result<(), String> {
             selections.push((group.name, Selection::with_app(crates, &meta)?));
         }
     }
-    shards::check_features(&members, &selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>())
+    let selections = selections.iter().map(|(name, s)| (format!("group {name}"), s.packages(), s.crates())).collect::<Vec<_>>();
+    shards::check_features(None, &members, &selections)
 }
 
 /// The workspace member [`APP`]; `meta` is `cargo metadata`'s output.
@@ -275,7 +276,7 @@ fn workflow(workflow: &str, groups: &[GateGroup]) -> Result<(), String> {
         for text in [
             groups_line.as_str(),
             "command: cargo xtask ci group ${{ github.job }} build",
-            "command: ${{ github.event_name != 'pull_request' && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests",
+            "command: ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'group/')) && 'NEXTEST_PROFILE=all-failures ' || '' }}cargo xtask ci group ${{ github.job }} tests",
         ] {
             if !steps.iter().any(|l| l.trim() == text) {
                 return Err(format!("{WHERE}: the `{first}` job has no `{text}`"));
@@ -502,9 +503,9 @@ mod tests {
                 "interface",
                 "ci group ${{ github.job }} tests\n",
                 "ci group ${{ github.job }}\n",
-                "the `interface` job has no `command: ${{ github.event_name",
+                "the `interface` job has no `command: ${{ (github.event_name",
             ),
-            ("interface", "}}cargo xtask ci group", "}}echo cargo xtask ci group", "the `interface` job has no `command: ${{ github.event_name"),
+            ("interface", "}}cargo xtask ci group", "}}echo cargo xtask ci group", "the `interface` job has no `command: ${{ (github.event_name"),
             ("engine", "\n  engine:\n", "\n  motor:\n", "missing `engine` job"),
             (
                 "engine",

@@ -8,15 +8,17 @@
 //! External Script Warning off, the chosen script runs at once. With General › Run Startup Scripts
 //! on, the startup scripts run first (`script.startup.run`). The warning (kind `scriptRun`) is a
 //! prompt: its `choice` field (`proceed` runs, `cancel` does not), `skip` (true: turn the warning
-//! off) and `reaches`, which `ui.dialog.set` cannot set: the `kind`, `needs`, `outside`, `includes`
-//! and `truncated` of `script.check`'s report on the script, read without running it (a path also
+//! off) and `reaches`, which `ui.dialog.set` cannot set: the `kind`, `needs`, `outside`, `includes`,
+//! `truncated` and `includesLimited` of `script.check`'s report on the script, read without running it (a path also
 //! checks the files its `#include` lines name), or null when the check fails. The warning lists
 //! what the report finds the script reaches outside the document (each of `script.check`'s
 //! `outside` categories, such as files it writes, moves or deletes, files it opens in other apps,
 //! the network, native code, environment variables and code the checker can't read), the files
 //! and dialogs it needs, features only the reference app has, and its includes (at most
-//! [`SHOWN_INCLUDES`], then the count of the rest). It says when the script is too large to check,
-//! compiled or not a script, when the check failed, and when a list was cut short at its limit.
+//! [`SHOWN_INCLUDES`], then the count of the rest). It adds a line when a limit kept the check from
+//! following an include that the warning leaves out or lists as `notFollowed`.
+//! It says when the script is too large to check, compiled or not a script, when the check failed,
+//! and when a list was cut short at its limit.
 //! The listing is information: Run runs the script as before, after checking it again. When the
 //! report has changed since the warning opened, nothing runs and the warning opens again with the
 //! new report. The growth question
@@ -597,7 +599,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
     if p.get("path").is_some() || p.get("source").is_some() {
         return chosen(app, p.clone());
     }
-    let request = PickRequest::open("script").filter("Scripts", RUN_EXTS);
+    let request = PickRequest::open("script").filter(file_asks::filter_name(crate::i18n::current(), "Scripts"), RUN_EXTS);
     // PLAN: Owner::Free is not in files-w5's DOCUMENT_FREE list yet; a script's pick has no document of its own.
     Ok(file_asks::ask(app, request, Owner::Free, picked_script))
 }
@@ -674,14 +676,21 @@ fn checked(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
         (None, None) => return Ok(Value::Null),
     };
     let r = app.session.execute("script.check", &check).map_err(|e| e.to_string())?;
-    Ok(json!({"kind": r["kind"], "needs": r["needs"], "outside": r["outside"], "includes": r["includes"], "truncated": r["truncated"]}))
+    Ok(json!({
+        "kind": r["kind"],
+        "needs": r["needs"],
+        "outside": r["outside"],
+        "includes": r["includes"],
+        "truncated": r["truncated"],
+        "includesLimited": r["includesLimited"],
+    }))
 }
 
 /// `prompt` with what the report `r` finds the script reaches outside the document, one line each;
 /// nothing more for a script that was checked and reaches nothing. A failed check (null) says the
 /// script was not read.
 fn listed(prompt: StandardPrompt, r: &Value) -> StandardPrompt {
-    use super::script_check::{list, need_label, outside_label, place, status_label, tally};
+    use super::script_check::{limit_unlisted, list, need_label, outside_label, place, status_label, tally};
     let unchecked = match r["kind"].as_str() {
         Some("script") => None,
         Some("compiled") => Some(tl!("Compiled script: ask its author for the .jsx file")),
@@ -714,7 +723,8 @@ fn listed(prompt: StandardPrompt, r: &Value) -> StandardPrompt {
     let includes = list(r, "includes");
     if !includes.is_empty() {
         lines.push(crate::i18n::colon(tl!("Includes")));
-        for i in includes.iter().take(SHOWN_INCLUDES) {
+        let shown = includes.get(..SHOWN_INCLUDES).unwrap_or(includes);
+        for i in shown {
             let status = i["status"].as_str().and_then(status_label).unwrap_or_default();
             let note = [status.to_string(), place(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
             lines.push(row(i["value"].as_str().unwrap_or_default(), &note));
@@ -723,6 +733,7 @@ fn listed(prompt: StandardPrompt, r: &Value) -> StandardPrompt {
             let count = (includes.len() - SHOWN_INCLUDES).to_string();
             lines.push(crate::i18n::fmt(tl!("Included files not listed: {count}"), &[("count", &count)]));
         }
+        lines.extend(limit_unlisted(r, shown).map(str::to_string));
     }
     if r["truncated"].as_bool() == Some(true) {
         lines.push(tl!("Some lists were cut short at their limit.").to_string());
@@ -1282,7 +1293,7 @@ pub(crate) fn settle_print(app: &mut VectorcraftApp, result: DialogResult<PrintA
     }
     // The dialog is closed and the jobs are taken: a failure is reported in the status bar.
     if let Err(e) = crate::print::send_script_prints(app, jobs) {
-        app.status(e);
+        crate::script_runs::prints_not_sent(app, e);
     }
 }
 

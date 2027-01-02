@@ -1,4 +1,4 @@
-//! The names and links that a font file carries about itself.
+//! The names, links and embedding restriction that a font file carries about itself.
 
 pub use craft_font_info::authored_names::windows_language;
 use craft_font_info::authored_names::{self, DefaultNameEncoding, DefaultNameRecord, NameError, NameField};
@@ -14,7 +14,7 @@ const UNSUPPORTED_ENCODING: &str = "A font name has an unsupported encoding.";
 /// An ID after those of the axis and instance names.
 const LAST_NAME_ID: u16 = 0x7fff;
 
-/// The names and links a font file carries about itself.
+/// The names, links and embedding restriction a font file carries about itself.
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FontMetadata {
@@ -28,9 +28,30 @@ pub struct FontMetadata {
     pub designer_url: String,
     pub license: String,
     pub license_url: String,
+    /// Which embedding the font allows, as the `fsType` value of its `OS/2` table. 0 sets no restriction.
+    #[serde(skip_serializing_if = "is_unrestricted")]
+    pub fs_type: u16,
     /// Names in languages other than US English.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub localized_names: Vec<LocalizedName>,
+}
+
+/// The `fsType` values that forbid embedding, allow it for previews and printing, and allow it in editable documents, the
+/// strictest first. A font has one of them at most.
+const EMBEDDING_LEVELS: [u16; 3] = [0x2, 0x4, 0x8];
+/// The `fsType` bits that forbid subsetting and allow embedding of bitmaps only. They stand beside a level.
+const EMBEDDING_LIMITS: u16 = 0x300;
+
+fn is_unrestricted(fs_type: &u16) -> bool {
+    *fs_type == 0
+}
+
+/// The `fsType` value that a new font can store for `fs_type`, which a font file or a font source has. Reserved bits are
+/// left out. Of several levels the least strict one stays, which is what older fonts mean by them
+/// (<https://learn.microsoft.com/en-us/typography/opentype/spec/os2#fstype>).
+pub fn stored_fs_type(fs_type: u16) -> u16 {
+    let level = EMBEDDING_LEVELS.into_iter().rfind(|level| fs_type & level != 0).unwrap_or(0);
+    level | (fs_type & EMBEDDING_LIMITS)
 }
 
 /// One name of the font in one language.
@@ -223,7 +244,7 @@ impl FontMetadata {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.version.is_empty() && self.localized_names.is_empty() && self.fields().all(|(_, _, value)| value.is_empty())
+        self.version.is_empty() && self.fs_type == 0 && self.localized_names.is_empty() && self.fields().all(|(_, _, value)| value.is_empty())
     }
 
     pub(crate) fn version_parts(&self) -> Result<(u16, u16), String> {
@@ -241,9 +262,12 @@ impl FontMetadata {
         Ok((major, fraction))
     }
 
-    /// Checks that a font can store the version, the text, the links and the localized names.
+    /// Checks that a font can store the version, the embedding restriction, the text, the links and the localized names.
     pub fn validate(&self) -> Result<(), String> {
         self.version_parts()?;
+        if stored_fs_type(self.fs_type) != self.fs_type {
+            return Err("Use 0, 2, 4 or 8 for fsType, plus 256 to forbid subsetting and 512 to allow bitmap embedding only.".into());
+        }
         for (_, _, value) in self.fields() {
             check_text(value)?;
         }
@@ -356,6 +380,26 @@ mod tests {
 
     fn localized(language: &str, field: LocalizedField, text: &str) -> LocalizedName {
         LocalizedName { language: language.into(), field, text: text.into() }
+    }
+
+    #[test]
+    fn an_embedding_restriction_has_one_level_and_known_bits() {
+        let checked = |fs_type| FontMetadata { fs_type, ..Default::default() }.validate();
+        for fs_type in [0, 0x2, 0x4, 0x8, 0x100, 0x304] {
+            assert_eq!(checked(fs_type), Ok(()), "{fs_type:#x}");
+        }
+        for fs_type in [0x1, 0x6, 0xc, 0x10, 0x8002] {
+            assert!(checked(fs_type).is_err_and(|error| error.contains("fsType")), "{fs_type:#x}");
+        }
+    }
+
+    #[test]
+    fn an_embedding_restriction_is_saved_only_when_the_font_has_one() -> Result<(), String> {
+        let saved = |fs_type| serde_json::to_value(FontMetadata { fs_type, ..Default::default() }).map_err(|error| error.to_string());
+        assert_eq!(saved(0x4)?["fsType"], 4);
+        assert_eq!(saved(0)?.get("fsType"), None);
+        assert!(!FontMetadata { fs_type: 0x4, ..Default::default() }.is_empty(), "the font settings keep the restriction");
+        Ok(())
     }
 
     #[test]

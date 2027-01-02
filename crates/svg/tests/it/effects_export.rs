@@ -97,13 +97,62 @@ fn a_strokes_own_glow_filters_the_stroke_element_only() {
     assert!(!export(&doc_with(n), &ExportOptions::default()).contains("<filter "));
 }
 
-/// The region of a filter holds all that its object paints, not only its outline: nothing is cut off
-/// that a region as large as the page keeps. The region still ends near the object.
+/// Checks that the region of each filter of `art`, blurred in each of `holders` (by itself, in a group, in
+/// a symbol or in a symbol that another one shows), holds all that `art` paints: nothing is cut off that a
+/// region as large as the page keeps. The region still ends near the art. The document has a round brush
+/// "Nib", `nib` points wide, and `symbols`.
+fn assert_regions_hold(what: &str, art: &Node, holders: &[&str], nib: f64, symbols: &[vectorcraft_doc::Symbol]) {
+    const SIZE: (u32, u32) = (300, 200);
+    let nib = vectorcraft_brush::Calligraphic { size: nib, ..Default::default() };
+    let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+    for holder in holders {
+        let mut d = Document::new(f64::from(SIZE.0), f64::from(SIZE.1));
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&nib));
+        d.symbols.extend_from_slice(symbols);
+        let mut n = Node { id: d.alloc_id(), ..art.clone() };
+        if *holder == "a group" {
+            n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+        }
+        let around: &[&str] = match *holder {
+            "a symbol" => &["Art"],
+            "a symbol in a symbol" => &["Art", "Outer"],
+            _ => &[],
+        };
+        for name in around {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: (*name).into(), art: std::sync::Arc::new(n) });
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: (*name).into(), xf: Affine::IDENTITY });
+        }
+        n.appearance.effects.push(Effect { params: json!({"radius": 1}), ..fx("blur.gaussian") });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
+        // The same file with every region as large as the page.
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mut open = svg.clone();
+        let mut regions = std::collections::BTreeSet::new();
+        for f in xml.descendants().filter(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))) {
+            let [x, y, w, h] = ["x", "y", "width", "height"].map(|a| f.attribute(a).unwrap());
+            let page = Rect::new(0.0, 0.0, f64::from(SIZE.0), f64::from(SIZE.1));
+            let area = w.parse::<f64>().unwrap() * h.parse::<f64>().unwrap();
+            assert!(area < 0.8 * page.area(), "{what} in {holder}: a region of {w} by {h}");
+            let region = format!("x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"");
+            if !regions.insert(region.clone()) {
+                continue;
+            }
+            assert!(open.contains(&region), "{svg}");
+            open = open.replace(&region, &format!("x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", SIZE.0, SIZE.1));
+        }
+        assert_ne!(svg, open, "{what} in {holder} is filtered");
+        let (cut, whole) = (drawn(&svg, SIZE), drawn(&open, SIZE));
+        assert!(whole.ink() > 500, "{what} in {holder} is drawn");
+        let differ = vectorcraft_testkit::raster::perceptual_diff(&cut, &whole, 12.0).bad_pixels;
+        assert_eq!(differ, 0, "{what} in {holder} is cut off: {svg}");
+    }
+}
+
+/// The region of a filter holds all that its object paints, not only its outline.
 #[test]
 fn a_filter_region_holds_what_its_object_paints() {
-    const SIZE: (u32, u32) = (300, 200);
     let effect = |id: &str, params: serde_json::Value| Effect { params, ..fx(id) };
-    let blur = || effect("blur.gaussian", json!({"radius": 1}));
     let shadow = || effect("stylize.dropShadow", json!({"x": 30, "y": 30, "blur": 4}));
     let square = |effects: Vec<Effect>| {
         let mut n = Node::path(
@@ -126,46 +175,82 @@ fn a_filter_region_holds_what_its_object_paints() {
         n.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
         n
     };
-    let nib = vectorcraft_brush::Calligraphic { size: 24.0, ..Default::default() };
-    let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
-    // What is filtered, in a group, in a symbol or by itself.
     for (what, art) in [("type on a path", type_on_path()), ("a brushed stroke", brushed()), ("a shadowed square", square(vec![shadow()]))] {
-        for holder in ["itself", "a group", "a symbol"] {
-            let mut d = Document::new(f64::from(SIZE.0), f64::from(SIZE.1));
-            vectorcraft_brush::store(&mut d, std::slice::from_ref(&nib));
-            let mut n = Node { id: d.alloc_id(), ..art.clone() };
-            if holder == "a group" {
-                n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
-            } else if holder == "a symbol" {
-                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art: std::sync::Arc::new(n) });
-                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
-            }
-            n.appearance.effects.push(blur());
-            d.insert(Some(d.layers[0].id), 0, n).unwrap();
-            let svg = export(&d, &ExportOptions { outline_text: true, ..Default::default() });
-            // The same file with every region as large as the page.
-            let xml = roxmltree::Document::parse(&svg).unwrap();
-            let mut open = svg.clone();
-            let mut regions = std::collections::BTreeSet::new();
-            for f in xml.descendants().filter(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter"))) {
-                let [x, y, w, h] = ["x", "y", "width", "height"].map(|a| f.attribute(a).unwrap());
-                let page = Rect::new(0.0, 0.0, f64::from(SIZE.0), f64::from(SIZE.1));
-                let area = w.parse::<f64>().unwrap() * h.parse::<f64>().unwrap();
-                assert!(area < 0.8 * page.area(), "{what} in {holder}: a region of {w} by {h}");
-                let region = format!("x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"");
-                if !regions.insert(region.clone()) {
-                    continue;
-                }
-                assert!(open.contains(&region), "{svg}");
-                open = open.replace(&region, &format!("x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"", SIZE.0, SIZE.1));
-            }
-            assert_ne!(svg, open, "{what} in {holder} is filtered");
-            let (cut, whole) = (drawn(&svg, SIZE), drawn(&open, SIZE));
-            assert!(whole.ink() > 500, "{what} in {holder} is drawn");
-            let differ = vectorcraft_testkit::raster::perceptual_diff(&cut, &whole, 12.0).bad_pixels;
-            assert_eq!(differ, 0, "{what} in {holder} is cut off: {svg}");
-        }
+        assert_regions_hold(what, &art, &["itself", "a group", "a symbol"], 24.0, &[]);
     }
+}
+
+/// The region holds the brush art of type too: along its letters with the shadow of that stroke, along
+/// its type path or frame, and in its inline graphics.
+#[test]
+fn a_filter_region_holds_the_brush_art_of_type() {
+    let look = || {
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Nib".into());
+        look
+    };
+    let typed = |text: &str, size: f64| TextObject::point(Point::new(110.0, 110.0), text, CharStyle { size, ..Default::default() });
+    let node = |t: TextObject| Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+
+    // In a symbol, letters get room for the sharpest corner a brush can turn at: more than this page has.
+    let mut letters = node(typed("HIT", 40.0));
+    letters.appearance = look().into();
+    let mut shadowed = letters.clone();
+    let shadow = Effect { params: json!({"x": 30, "y": 30, "blur": 4}), ..fx("stylize.dropShadow") };
+    shadowed.appearance.stroke_mut().unwrap().effects.push(shadow);
+    for (what, art) in [("letters with a brush", letters), ("letters with a brush that has a shadow", shadowed)] {
+        assert_regions_hold(what, &art, &["itself", "a group"], 48.0, &[]);
+    }
+
+    // Letters much smaller than the brush: they give the region room past the path too.
+    let mut on_path = TextObject::point(Point::ZERO, "On a path", CharStyle { size: 8.0, ..Default::default() });
+    let arch = craft_geom::BezPath::from_svg("M80 150C80 70 220 70 220 150").unwrap();
+    on_path.kind = vectorcraft_doc::TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&arch), start: 0.0, end: None };
+    on_path.type_path_paint = Some(Box::new(look()));
+    let mut in_frame = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+    in_frame.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(110.0, 70.0, 180.0, 120.0)) };
+    in_frame.type_path_paint = Some(Box::new(look()));
+    // The type leaves room for the square with the weight of its stroke, not for the brush.
+    let badge = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look());
+    let badge = vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: std::sync::Arc::new(badge) };
+    let mut with_graphic = typed("", 40.0);
+    with_graphic.runs =
+        vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("Badge"), CharStyle { size: 40.0, ..Default::default() })];
+    for (what, t, nib, holders) in [
+        ("type on a path with a brush", on_path, 48.0, &["itself", "a group", "a symbol"][..]),
+        ("type in a frame with a brush", in_frame, 40.0, &["itself", "a group", "a symbol"]),
+        ("an inline graphic with a brush", with_graphic, 40.0, &["itself", "a group", "a symbol", "a symbol in a symbol"]),
+    ] {
+        assert_regions_hold(what, &node(t), holders, nib, std::slice::from_ref(&badge));
+    }
+}
+
+/// Hidden type with a brush takes room in the region of a filter only where the file keeps hidden art.
+#[test]
+fn a_filter_region_holds_the_brush_art_of_hidden_type_that_the_file_keeps() {
+    let width = |hidden_layers: bool| {
+        let mut d = Document::new(300.0, 200.0);
+        // Hidden type gets the room that plain type needs also where the file leaves it out. The nib reaches past it.
+        let nib = vectorcraft_brush::Calligraphic { size: 96.0, ..Default::default() };
+        let nib = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+        vectorcraft_brush::store(&mut d, std::slice::from_ref(&nib));
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Nib".into());
+        let t = TextObject::point(Point::new(110.0, 110.0), "HIT", CharStyle { size: 40.0, ..Default::default() });
+        let hidden = Node { visible: false, appearance: look.into(), ..Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))) };
+        // Around the letters on the right, and as far left as they start.
+        let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let shown = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(110.0, 70.0, 250.0, 120.0)), filled);
+        let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(shown), std::sync::Arc::new(hidden)]);
+        group.appearance.effects.push(Effect { params: json!({"radius": 1}), ..fx("blur.gaussian") });
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let svg = export(&d, &ExportOptions { outline_text: true, hidden_layers, ..Default::default() });
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let filter = xml.descendants().find(|n| n.has_tag_name(("http://www.w3.org/2000/svg", "filter")));
+        filter.and_then(|f| f.attribute("width")).and_then(|w| w.parse::<f64>().ok()).unwrap_or_else(|| panic!("no region in {svg}"))
+    };
+    let (left_out, kept) = (width(false), width(true));
+    assert!(kept > left_out + 10.0, "the brush reaches 48 pt past the letters: {kept} {left_out}");
 }
 
 /// The region of a filter doesn't grow by brush art that a clip hides, wherever the clipping path is
@@ -766,6 +851,37 @@ fn a_masks_region_covers_a_widened_calligraphic_stroke() {
     assert!(height >= drawn, "the region is {height} high, the brush art {drawn}");
 }
 
+/// The region of an opacity mask covers what live effects in a brush's art add to it, a shadow included.
+#[test]
+fn a_masks_region_covers_the_live_effects_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    let square = |r: Rect| Node::path(NodeId(2), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+    let region = |effects: Vec<Effect>| {
+        let mut art = square(Rect::new(0.0, 0.0, 20.0, 20.0));
+        art.appearance.effects = effects;
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_svg("M80 100H120").unwrap());
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("Stamps".into());
+        let mut n = Node::path(NodeId(0), line, ap);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(Rect::new(80.0, 95.0, 120.0, 105.0)), true)));
+        let mut doc = doc_with(n);
+        vectorcraft_brush::store(&mut doc, &[Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let svg = export(&doc, &ExportOptions::default());
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let mask = xml.descendants().find(|e| e.has_tag_name("mask")).expect("a mask");
+        let [y, height] = ["y", "height"].map(|name| mask.attribute(name).unwrap().parse::<f64>().unwrap());
+        (y, y + height)
+    };
+    let offset = || Effect { id: "path.offsetPath".into(), params: json!({"offset": 60}), visible: true };
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 40, "blur": 0}), visible: true };
+    let plain = region(vec![]);
+    assert!(plain.0 > 30.0 && plain.1 < 170.0, "{plain:?}");
+    let grown = region(vec![offset()]);
+    assert!(grown.0 <= 30.0 && grown.1 >= 170.0, "{grown:?}");
+    let shaded = region(vec![offset(), shadow]);
+    assert!(shaded.1 >= 210.0, "{shaded:?}");
+}
+
 /// What `n` paints, in paint order, with consecutive repeats dropped: 'b' for a blue fill, 'r' for a
 /// red fill and 'g' for a green stroke, each with whether a clip group clips it. Clipping paths
 /// themselves are left out.
@@ -934,6 +1050,32 @@ fn live_art_in_tiles_and_masks_is_written_as_it_draws() {
             assert!(svg.contains(def), "{what} in {place}: {svg}");
             assert_eq!(svg, export(&plain, &ExportOptions::default()), "{what} in {place}");
             assert_eq!(export(&live, &tiny), export(&plain, &tiny), "{what} in {place}, SVG Tiny");
+        }
+    }
+}
+
+/// The live effects in a brush's art are written as what they draw in each copy the brush makes: as in
+/// the document that holds those copies as objects.
+#[test]
+fn live_art_in_brushes_is_written_as_it_draws() {
+    use vectorcraft_testkit::fixtures::{brushed, live_brush_art};
+    // The elements that draw, without their ids.
+    let shapes = |d: &Document, o: &ExportOptions| -> Vec<String> {
+        let svg = export(d, o);
+        let draws =
+            |line: &&str| ["<path ", "<polygon ", "<polyline ", "<rect ", "<line ", "<ellipse ", "<circle "].iter().any(|tag| line.starts_with(tag));
+        let without_id =
+            |line: &str| line.split_once(" id=\"").and_then(|(a, rest)| Some(format!("{a}{}", rest.split_once('"')?.1))).unwrap_or(line.into());
+        let found: Vec<String> = svg.lines().map(str::trim_start).filter(draws).map(without_id).collect();
+        assert!(!found.is_empty(), "{svg}");
+        found
+    };
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..Default::default() };
+    for (what, art) in live_brush_art() {
+        for (kind, live, pieces) in brushed(&art) {
+            for o in [&ExportOptions::default(), &tiny] {
+                assert_eq!(shapes(&live, o), shapes(&pieces, o), "{what} in a {kind} brush, {:?}", o.profile);
+            }
         }
     }
 }

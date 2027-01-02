@@ -181,6 +181,24 @@ fn a_row_click_counts_by_where_the_pointer_went_before_the_release() {
     panel.frame_with(vec![moved_to(at), egui::Event::PointerMoved(at), up(at)]);
     panel.frame();
     assert_eq!(tool_and_row(&panel), ("selection", 1), "the pointer moved away and back before the release");
+
+    let mut panel = click_panel(2, true);
+    let at = panel.rect("Artboard 2").center();
+    panel.press("Artboard 2");
+    panel.frame_with(vec![up(at), egui::Event::PointerGone]);
+    assert_eq!(tool_and_row(&panel), ("artboard", 1), "the touch release came before the pointer left");
+}
+
+/// With the preference on, a slow click on a row chooses the Artboard tool as a short one does.
+#[test]
+fn the_click_preference_takes_a_slow_click() {
+    let mut panel = click_panel(3, true);
+    panel.press("Artboard 2");
+    panel.advance(MAX_CLICK_TIME * 2.0);
+    panel.frame();
+    panel.release();
+    assert_eq!(tool_and_row(&panel), ("artboard", 1));
+    assert_eq!(board_names(&panel.app()), ["Artboard 1", "Artboard 2", "Artboard 3"], "the row was not dragged");
 }
 
 /// With the preference on, what is not a plain click on an unlocked artboard's row keeps the tool: a locked artboard's
@@ -223,7 +241,7 @@ fn the_click_preference_leaves_other_row_gestures_alone() {
     // Escape, or the window losing focus, in the frame that brings the release.
     let none = egui::Modifiers::NONE;
     let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: none };
-    for cancel in [escape, egui::Event::WindowFocused(false)] {
+    for cancel in [escape, egui::Event::WindowFocused(false), egui::Event::PointerGone] {
         let mut panel = click_panel(3, true);
         let pos = panel.rect("Artboard 2").center();
         panel.press("Artboard 2");
@@ -232,12 +250,6 @@ fn the_click_preference_leaves_other_row_gestures_alone() {
         panel.frame();
         assert_eq!(tool_and_row(&panel), ("selection", 1), "{cancel:?} cancels the press");
     }
-
-    let mut panel = click_panel(3, true);
-    panel.press("Artboard 2");
-    panel.advance(MAX_CLICK_TIME * 2.0);
-    panel.release();
-    assert_eq!(tool_and_row(&panel), ("selection", 1), "a row held until the list drags it is no click");
 
     let mut panel = click_panel(3, true);
     panel.secondary_click("Artboard 2");

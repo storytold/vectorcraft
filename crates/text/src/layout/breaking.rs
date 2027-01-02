@@ -530,7 +530,11 @@ pub(super) fn leader_outline(db: &FontDb, g: &SGlyph, leader: &str, origin: f64,
 /// and with its last glyph as narrow as `line_end` sets it; one that ends at a soft hyphen or past
 /// the measured glyphs is not. With `burasagari`, the word may end after hanging punctuation.
 pub(super) fn word_width<'k>(g: &[SGlyph], i: usize, line_end: &[f64], kinsoku: impl Into<KinsokuRules<'k>>, burasagari: Burasagari) -> f64 {
-    let kinsoku = kinsoku.into();
+    measured_word(g, i, kinsoku.into(), burasagari, |ink| line_end_credit(g, line_end, ink))
+}
+
+/// [`word_width`] with `end_credit(k)` taken off a word that ends after glyph `k - 1`.
+fn measured_word(g: &[SGlyph], i: usize, kinsoku: KinsokuRules<'_>, burasagari: Burasagari, end_credit: impl Fn(usize) -> f64) -> f64 {
     /// Glyphs measured at most: a word wrapped over many lines is measured again from each line's
     /// start, and one this long is broken inside whatever cell it meets.
     const MAX_GLYPHS: usize = 1024;
@@ -542,7 +546,7 @@ pub(super) fn word_width<'k>(g: &[SGlyph], i: usize, line_end: &[f64], kinsoku: 
     // The spaces at the end of what is measured so far (inside a No Break run), and the end of its
     // last glyph that is not a space.
     let (mut trailing, mut ink) = (0.0, start);
-    let set = |w: f64, trailing: f64, ink: usize| w - trailing - line_end_credit(g, line_end, ink);
+    let set = |w: f64, trailing: f64, ink: usize| w - trailing - end_credit(ink);
     while let Some(gl) = g.get(end).filter(|_| end - start < MAX_GLYPHS) {
         // A forced line break ends the line, inside a No Break run too, as in [`break_line_with_mojikumi`].
         if gl.ch == '\u{2028}' {
@@ -579,6 +583,20 @@ pub(super) fn word_width<'k>(g: &[SGlyph], i: usize, line_end: &[f64], kinsoku: 
         }
     }
     if end >= g.len() { set(w, trailing, ink) } else { w }
+}
+
+/// [`word_width`] of the word that starts a line at glyph `i`, for a line that gives it back the space
+/// that a gap took off it: a word of that glyph alone is narrowed by `alone_end`, which is `line_end`
+/// for a line with each glyph alone and empty when the two are the same.
+pub(super) fn first_word_width(
+    g: &[SGlyph],
+    i: usize,
+    (line_end, alone_end): (&[f64], &[f64]),
+    kinsoku: KinsokuRules<'_>,
+    burasagari: Burasagari,
+) -> f64 {
+    let alone = alone_end.get(i).copied().filter(|end| end.is_finite());
+    measured_word(g, i, kinsoku, burasagari, |ink| alone.filter(|_| ink == i + 1).unwrap_or_else(|| line_end_credit(g, line_end, ink)))
 }
 
 /// Whether the cluster `j..end` is drawn last, at the right end, of the left-to-right line of

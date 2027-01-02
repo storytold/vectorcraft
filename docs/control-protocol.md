@@ -2,7 +2,9 @@
 
 > **Last updated:** 2026-12-06 · **Change:** without the suite's `AI-MCP` flag the window serves agents while *Let AI agents use this window* and Allow Agent Control are on in Preferences › AI Integrations ([Agents in the open window](#agents-in-the-open-window)); previously: the window serves agents while the ArtCraft Launcher's AI agents switch names VectorCraft ([Agents in the open window](#agents-in-the-open-window)); previously: #5804 native-picked raster editor merged with main; scores and estimates unchanged; previously: completed the `ui.resize` and `ui.focus` entries and removed a duplicate `ui.render` row; previously: text style commands take a feature with a value (`"features": ["salt=2"]`), the font's alternate number, and shape runs that differ only in features as one piece of text; previously: Confining file access refuses a `:` in a name after the drive on Windows, an NTFS alternate data stream such as `x.svg:evil` (#3604); previously: Object → Expand… dimmed while the selection has an appearance Expand Appearance expands (`object.expand.info`'s `appearance`, #3089); previously: brush library panels (`window.brushLibrary`, `window.brushLibrary.other`, `ui.saveBrushLibrary`); previously: Transform Each opens on the values it was last confirmed with; its Copy button confirms with `copy: true` (#1732); previously: panel docking on craft-ui's layout: `ui.docking`, the parameters of `window.panel.float` and `window.panel.dock`; previously: `ui.screenshot`'s 64 MiB inline-PNG cap and its path-plus-data downgrade; symbol library panels (`window.symbolLibrary`, `window.symbolLibrary.other`, `ui.saveSymbolLibrary`); synthetic input budgets (#1709); bounded transport waits (#1726).
 
-`vectorcraft --control <port>` starts the loopback-only control server. For an explicit connection,
+`vectorcraft --control <port> --automation-read-root <dir> --automation-write-root <dir>` starts the loopback-only
+control server. It needs both folders, or neither while the person lets agents use files outside their folders
+([Confining file access](#confining-file-access)). For an explicit connection,
 choose a fixed port from 1 to 65535 and connect to `127.0.0.1:<port>`. Each connection must authenticate
 with the app's control token before it can send commands. See the
 [MCP setup guide](mcp.md#explicit-loopback-connection-deprecated) to share a token file between the app and the CLI.
@@ -51,12 +53,16 @@ While the person lets agents use VectorCraft, the window serves this protocol wi
 loopback port of its own, and publishes the port, its process id and the token file in
 `agent-connection.json` in the settings folder. Agents may use it while *Edit › Preferences › AI Integrations*
 has **Let AI agents use this window** and **Allow Agent Control** on; it listens on **Control Port** (0 picks a free port).
-With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides instead. The window stops and removes the file when agents may no longer use it. Each connection must
+With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides instead. The window stops and removes the file when agents may no longer use it. A running script that a request
+started then stops at its next step, and the documents go back to their state before it. Files that it has written stay. Each connection must
 authenticate before anything else is answered, with the token in `agent-control.token` there (readable by
 the user only): `auth.challenge {clientNonce}` and then `auth {proof}`, which `vectorcraft-cli mcp` uses so the
 token never crosses the wire, or `auth {token}`. Every request on it runs inside the agent folders of
 Preferences › AI Integrations, as with `--automation-read-root` and `--automation-write-root`, and
-`prefs.agents` refuses to change them from there. See [Agents in the open window](mcp.md#agents-in-the-open-window).
+`prefs.agents` refuses to change them from there. While *Let agents use files outside their folders* is on, a request sent
+as `agent.anyFile {method, params}` runs `method` with any file instead; while it is off, the answer is an error and
+nothing runs, except `engine.execute` with `edit.undoGroup.end`, which still closes an open undo group. An app started with
+`--control` runs it in its own folders, or with any file when it was started without folders. See [Agents in the open window](mcp.md#agents-in-the-open-window).
 
 ## AppleScript
 
@@ -92,12 +98,18 @@ These commands follow the rules of the control channel. They work only while **L
 **Allow Agent Control** are on in Preferences › AI Integrations, or while the app runs with `--control`, and otherwise
 fail with error -10004. With the suite's `AI-MCP` flag, Preferences does not show those two switches, and the ArtCraft
 Launcher's *Settings › AI agents* switch lets the commands in instead ([Agents in the open window](#agents-in-the-open-window)).
-Allow Agent Control saved as off still refuses them then. The commands read and write only inside the automation folders ([Confining file access](#confining-file-access)).
-With `--control` and no automation folders they are not confined, as other control requests are not. A document's `file`
+Allow Agent Control saved as off still refuses them then. The commands read and write only inside the window's folders: those given with `--control`
+([Confining file access](#confining-file-access)), otherwise the ones saved in Preferences › AI Integrations
+(`Documents/ArtCraft/Agents/VectorCraft` when none is set). A command that names a file outside them fails, and the error says where
+the folders are set. Commands that use no file, such as `count` or `get name`, work without folders. While *Let agents use
+files outside their folders* is on in Preferences › AI Integrations, the commands can use any file, except in a window that
+was started with `--control` and folders. A document's `file`
 is `missing value` when the document was never saved or its file is outside the read folders. A command that arrives
 while the app starts waits up to a minute for the control channel, the plug-ins and the startup scripts. `count`,
 `exists` and `get` do not wait for the startup scripts. Commands run in the order they arrive, so one behind a command
 that waits also waits. A started `do script` does not hold back the commands behind it. A command that has not started a minute after VectorCraft received it fails and does not run.
+While VectorCraft is not ready to run commands, it keeps at most 100 of them. The ones that come after those fail at once and do
+not run, and their error says to send them again later.
 
 Except for the dialogs of a script, a command does not wait for an answer in a dialog:
 
@@ -108,10 +120,17 @@ Except for the dialogs of a script, a command does not wait for an answer in a d
   changed the file, when opening the file left something out that a save would lose, and when files written beside the
   named one would replace others.
 - While a dialog is open, a drag goes on or a script runs, a command that opens, writes, closes or changes to a document fails.
+  The **Update available** and **Check for Updates** dialogs are the exception: while no other dialog or popup is open, the
+  command runs and they stay open.
 - `do script` waits while its script shows an `alert`, a `confirm` or another dialog, until a person answers it in the window.
+  The script's dialogs open once **Update available** and **Check for Updates** are closed.
+- When the settings no longer let other programs control the window while a `do script` runs, the script stops at its next
+  step, the documents go back to their state before it, and the command fails with error -10004. Files that the script has
+  written stay.
 
 `save` applies an edit waiting in the SVG Source panel first, as the window's Save does. When that edit cannot be applied, `save`
-writes the drawing without it and gives no error, and the document's `modified` stays true.
+writes the drawing without it and gives an error that says so. The edit stays in the panel, the document's `modified`
+stays true, and `close` with `saving yes` leaves the document open.
 
 `save`, `export` and a `close` that saves first wait for every file VectorCraft is writing. Any other `close` waits only
 while a file of its own document is being written or is queued behind other files, and fails when that file cannot be
@@ -160,6 +179,13 @@ answering with its window hidden, minimized or covered, or with the screen locke
 vectorcraft --control 7979 --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
+`--control` needs a folder to open files from and one to save files to. Without one of them, the app prints which flag is
+missing, with a whole command to copy, and does not start. In a Flatpak the command names each folder with links and `..`
+followed; for a file, `/`, or a path with `..` to a folder that isn't there, the app says why there is no command. Without either, it starts only while *Let agents use files
+outside their folders* is on in Preferences › AI Integrations. Requests can then use any file that the person can, until the
+setting is turned off; from then on, every request that reads or writes a file fails. A run with `VECTORCRAFT_NO_PREFS` does
+not read the setting, so it always needs both folders.
+
 `--automation-read-root <dir>` and `--automation-write-root <dir>` (or `VECTORCRAFT_AUTOMATION_READ_ROOT` /
 `VECTORCRAFT_AUTOMATION_WRITE_ROOT`; `--flag=<dir>` works too) confine what the control channel reads and
 writes, with the same flags as `vectorcraft-cli mcp` and the other Craft apps. Every path a request reads
@@ -169,7 +195,7 @@ ordinary error reply. The roots do not apply to the Libraries panel's own files,
 save that puts a graphic back into its library write in the app's library folder. Paths are made absolute against the app's working directory, links are followed
 (for a file that doesn't exist yet, its folder's), and the comparison is by whole folder names (`/work2` is
 not inside `/work`), ignoring case on Windows; `..` below a folder that doesn't exist, a link that leads
-nowhere, Windows device names and, on Windows, a `:` in any name after the drive (an NTFS alternate data stream such as `x.svg:evil`) are refused. A root left out grants none of its access. The roots must be
+nowhere, Windows device names and, on Windows, a `:` in any name after the drive (an NTFS alternate data stream such as `x.svg:evil`) are refused. The roots must be
 existing folders, or the app doesn't start; without `--control` they are ignored. See `docs/mcp.md`
 › Confining file access for the details.
 
@@ -177,6 +203,9 @@ Each root flag may be given more than once, a path inside any of its folders bei
 command line's folders of a kind replace its environment default. Missing or empty values and another
 option used as a value stop the desktop before it starts any services, even without `--control`. For a folder name starting with `-`, use `--flag=-folder`
 or the relative path `./-folder`.
+
+An app reached through `vectorcraft-cli mcp --connect` needs both root flags, except as
+[Files outside the agent folders](mcp.md#files-outside-the-agent-folders) says. Every folder the app has must lie inside a folder of the same kind given to `mcp`.
 
 What is confined: the requests themselves, the frames that carry input they inject (`ui.click`, `ui.key`,
 `ui.text`…, so a menu item an agent clicks is confined too), the background saves and exports they start,
@@ -232,7 +261,7 @@ No matches return an empty array. The result retains catalogue order.
 | `ui.menu.list` / `ui.menu.invoke` | `{command, params}` | the full menu tree / invoke an item. With an active document, `ui.menu.invoke` opens a plug-in command's own dialog (key `plugin`) when the command has parameters and the request supplies no params or only `ids`. `view.snapToPixel.options` and `view.snapToGlyph.options` with no params, `params: null` or an empty `params` object open their dialogs (keys `pixelSnapOptions` and `glyphSnapOptions`). While Construction Guides is off, `ui.menu.invoke` refuses non-empty params for `view.smartGuides.constructionAngles` with "turn on Construction Guides first" and leaves the preference unchanged. Empty params still read the set. `view.smartGuides.rotationTickStep` and `view.smartGuides.rotationShiftStep` with empty params open the dialog that asks for the step. While Angle Ticks While Rotating is off, `ui.menu.invoke` refuses `view.smartGuides.rotationTickStep` with "turn on Angle Ticks While Rotating first" and leaves the preference unchanged. While a drawing tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` with no params, `params: null` or an empty `params` object type the first line of the clipboard's text, trimmed, in the box, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste" or "The value box took none of the pasted text". While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` with no params, `params: null` or an empty `params` object act on its active value and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit: Select All selects the typed text, Copy puts the value's text as the box shows it on the clipboard, and Cut does the same and empties a typed value. A non-empty `params` object pastes objects or acts on the document. Otherwise it runs the command as `engine.execute` does |
 | `ui.contextMenu.list` | | the canvas context menu for the current selection, flattened like `ui.menu.list` (`path` holds its submenus). `ui.click {x, y, button: "right"}` on the canvas opens it, after selecting the object there unless it is already selected. With the Artboard tool it lists the artboard entries (see `docs/mcp.md`), after selecting the artboard there unless it is already selected. While a menu opened over locked objects is open, it has an `Unlock` submenu with one item for each locked object under the pointer, topmost first and at most 20, labeled with the object's name, which runs `layer.setProps {ids: [id], locked: false}`. A locked group gets one item, and the locked objects inside it get none. Hidden objects, objects on hidden, locked or template layers, and in isolation mode objects outside the isolated group get no item |
 | `ui.tool.select` / `ui.tool.list` | `{tool}` | choose a tool / the toolbar's groups, each a list of `{id, label, shortcut, icon}`. The `icon` of a plug-in's tool that draws its own is the tool's `id` |
-| `ui.pointer` | `{events:[{kind: down\|drag\|up\|move\|doubleclick\|tripleclick, x, y, space?: "doc"\|"screen", mods?}]}` | drive the active tool exactly like the mouse (`doubleclick` follows the second click's `up`, and `tripleclick` the third's): `mods.cmd` held at a press with any tool but a selection tool drags with the selection tool chosen last (Direct Selection with the Pen until one is); with Direct Selection, Group Selection or Shared Points it drags with the Selection tool (with Direct Selection or Shared Points and `mods.alt` held too, with Group Selection), except that `mods.cmd` alone with Shared Points deletes the anchors at the press, and with the Selection tool it drags with Direct Selection, Group Selection or Shared Points, whichever was chosen last (always Group Selection with `mods.alt` held too), except, after an earlier press with `mods.cmd` and with `mods.cmd` on every event since, on a selected object (or an object inside one) with another object under the pointer, away from its anchors, direction handles, mesh points, blend spine and the bounding box's handles and rotate zones while `ctrlClickSelectsBehind` is on, where the press selects the next object under the pointer (members of groups one by one, back to the topmost after the last); the release gives the tool back as it was; the reply lists `selection`, `key` (the key object, null without one) and `tool`. A drag made with this or the other input methods never leaves the app: only the user's own drag puts artwork into another app. With the Shape Builder or the Live Paint Bucket and a selection of more than 128 segments, the app finds the regions off the UI thread, so a `move` replies before the region under the pointer is highlighted, and the highlight shows in the first frame after the regions are found. With the Shape Builder and such a selection, the app also merges off the UI thread: the reply to the events that end a click or drag comes once the merge is applied. A click or drag made before the regions are found does not wait for them; the app records it and makes it once they are found. Until then the canvas keeps drawing, with the touched regions highlighted and the busy pointer. A click or drag sent meanwhile, with `mods.cmd` too, and the Shape Builder's arrow keys are made after the merge in the order sent, and the reply to such a request comes once its events are made and any merge they start is applied; a request of `move` events alone is answered at once. A command that can edit, select, save or redraw the documents (an edit, an undo, a selection, a save or an export, a tool option, another tool, another document, closing, a dialog's preview, a menu item, a command of the app's own such as `ui.recolorDialog`, the proof and separations views, a preference, added fonts) waits for the merge and the input sent before it, and runs after them; queries that only read, such as `document.inspect`, run at once on the document before the merge |
+| `ui.pointer` | `{events:[{kind: down\|drag\|up\|move\|leave\|doubleclick\|tripleclick, x, y, space?: "doc"\|"screen", mods?}]}` | drive the active tool exactly like the mouse (`doubleclick` follows the second click's `up`, and `tripleclick` the third's; `leave` is the pointer leaving the canvas, needs no `x` and `y`, ends the hover that a `move` began, and does nothing while the button is held; with `space: "screen"`, an `x` or `y` beyond ±1000000 is an error and none of the request's events is sent): `mods.cmd` held at a press with any tool but a selection tool drags with the selection tool chosen last (Direct Selection with the Pen until one is); with Direct Selection, Group Selection or Shared Points it drags with the Selection tool (with Direct Selection or Shared Points and `mods.alt` held too, with Group Selection), except that `mods.cmd` alone with Shared Points deletes the anchors at the press, and with the Selection tool it drags with Direct Selection, Group Selection or Shared Points, whichever was chosen last (always Group Selection with `mods.alt` held too), except, after an earlier press with `mods.cmd` and with `mods.cmd` on every event since, on a selected object (or an object inside one) with another object under the pointer, away from its anchors, direction handles, mesh points, blend spine and the bounding box's handles and rotate zones while `ctrlClickSelectsBehind` is on, where the press selects the next object under the pointer (members of groups one by one, back to the topmost after the last); the release gives the tool back as it was; the reply lists `selection`, `key` (the key object, null without one) and `tool`. A drag made with this or the other input methods never leaves the app: only the user's own drag puts artwork into another app. With the Shape Builder or the Live Paint Bucket and a selection of more than 128 segments, the app finds the regions off the UI thread, so a `move` replies before the region under the pointer is highlighted, and the highlight shows in the first frame after the regions are found. With the Shape Builder and such a selection, the app also merges off the UI thread: the reply to the events that end a click or drag comes once the merge is applied. A click or drag made before the regions are found does not wait for them; the app records it and makes it once they are found. Until then the canvas keeps drawing, with the touched regions highlighted and the busy pointer. A click or drag sent meanwhile, with `mods.cmd` too, and the Shape Builder's arrow keys are made after the merge in the order sent, and the reply to such a request comes once its events are made and any merge they start is applied; a request of `move` and `leave` events alone is answered at once. A command that can edit, select, save or redraw the documents (an edit, an undo, a selection, a save or an export, a tool option, another tool, another document, closing, a dialog's preview, a menu item, a command of the app's own such as `ui.recolorDialog`, the proof and separations views, a preference, added fonts) waits for the merge and the input sent before it, and runs after them; queries that only read, such as `document.inspect`, run at once on the document before the merge |
 | `ui.key` / `ui.text` | `{key, shift?, alt?, cmd?}` / `{text}` | synthetic keyboard input |
 | `ui.move` | `{x, y}` | screen-point pointer move |
 | `ui.click` / `ui.drag` | `{x, y, button?, count?, shift?, alt?, ctrl?, cmd?}` / `{x, y, toX, toY, steps?, count?, button?, shift?, alt?, ctrl?, cmd?}` | egui pointer input; see synthetic input budgets above |
@@ -247,7 +276,7 @@ No matches return an empty array. The result retains catalogue order.
 | `app.export` with `useArtboards` | `{path, useArtboards: true, range? \| artboards?, …}` | Export As: PNG, JPEG and WebP write one file per chosen artboard (default all; SVG does so for a `range`), `<path stem>-<artboard>.<ext>`, and return `{path, files: [path…]}`; a PDF keeps them as pages of `path`. `useArtboards: false` covers the bounds of the visible art. The menu's Export As… is `file.exportAs`: the `exportAs` dialog (`format`, `useArtboards`, `all`, `range`), then a save dialog and the format's options: `pngOptions` / `jpgOptions` / `webpOptions`, `svgOptions`, or `pdf-export` for a PDF. With the preference `exportAsRasterOptions` on (off by default), the `exportAs` dialog also holds the chosen raster format's option fields: set them before `ui.dialog.confirm`, because the save dialog then writes the file and no raster options dialog follows |
 | `ui.dialog.*` on `gradientStop` | `{field: "tab" \| "color" \| "opacity" \| "location" \| "spread", value}` | double-clicking a stop on the Gradient tool's annotator opens its popover, which `ui.inspect` lists with key null and the fields `tab` (`color` or `swatches`), `color`, `opacity` and `location` for a stop (`spread` for the selected point of a freeform gradient on an object); set `color` (hex), `opacity` or `location` (percentages) and `ui.dialog.confirm` to apply them to the selected stop. For the selected point of a freeform gradient on an object, set `spread` (a percentage) instead of `location`. `gradient.selectStop {index}` picks the stop the annotator, the panels and Delete/←/→ (`ui.key`) act on |
 | `engine.execute` `ui.savePdfDialog` | `{path?, preset?, range?, …document.exportPdf options}` | opens the Save PDF dialog (`pdf-export`; `file.export.pdf` with no params opens it too). Its fields are the `document.exportPdf` options: set `compatibility` with `ui.dialog.set {field: "compatibility", value: "1.5"}`, a section with `{field: "compression", value: {…}}` (the options it leaves out keep the dialog's values, in Save PDF and in the preset editor, and in an object inside a section such as `compression.color`; a value that isn't an object, null included, is an error), the artboards with `artboards` (`all` or `range`) and `range`, the visible section with `section` (`general`, `compression`, `marks` for Marks and Bleeds, `output`, `advanced`, `security`, `summary`), and the bleed link with `bleedLinked` (true gives every side the top value; any value other than true or false is an error; setting `bleed` turns the link on when its four sides are equal and off when they differ). The dialog refuses `bleedLinked` while `bleed.useDocument` is true. In Advanced, Custom… beside Flattener preset (enabled when the file is flattened: PDF 1.3, PDF/X-1a, PDF/X-3) opens the `pdfFlattenerOptions` dialog over Save PDF on the flattener options the save would use; its fields are those options, with `clipComplexRegions`, `preserveAlpha` and `preserveOverprints` set by the writer and Overprint. Its `ui.dialog.confirm` sets `flattener` (the preset then shows [Custom]; options equal to the preset's leave it unset) and goes back to Save PDF, and `ui.dialog.cancel` goes back unchanged. Setting `flattenerPreset` drops `flattener`. `useArtboards: false` opens it for one page of the visible art's bounds, as Export As with Use Artboards off does: the dialog has no Artboards section and its `artboards` field is `artBounds`. `ui.dialog.confirm` writes `path` (else asks for one), returns `{path, bytes, warnings}` and opens the file when `viewAfterSaving` is set. With `useArtboards: false` it writes the page as `app.export` does and returns `{path, warnings}`, or `{background: true, status}` while Background Export writes it |
-| `file.save` / `file.saveAs` / `file.saveCopy` / `file.saveAsTemplate` (via `engine.execute`) | `{path?, format?, options?, svg?}` | Save writes the document's own file in its own format (a document opened from or saved as SVG/PDF saves as that again; the result's `warnings` say what the format loses). A document that `library.editGraphic` or `library.editText` opened puts its art or text back into its library instead (→ `{library, kind: "graphic" or "text", item, name, warnings}`) while it has no file of its own, the library holds the item, and the save gives no path, format or option. With `path` the file is written at once (Save As or a Copy to an SVG path without SVG options first opens SVG Options, below). Without one (never saved, a converted older file, Save As, a Copy, a Template) the app shows a save panel with one file type per save format (`vectorcraft`, `template`, `pdf`, `svg`, `svgz`, `ai`; for a Template, `template` and `ait`), then the format's options: SVG opens the `svgOptions` dialog (below; returns `{"pending": "svgOptions", "path"}`), PDF the `pdf-export` dialog; `ui.dialog.confirm` finishes the save. A name typed in the panel without the file type's extension gets it, and a name the panel returns with the extension of a format the panel does not list has it replaced (in a native save, `card.png` and `card.ait` are saved as `card.vectorcraft`, and `notes.v2`, whose extension names no format, is saved as `notes.v2.vectorcraft`); when a file of that name exists, which the panel did not ask about, or another program has created a file at the picked name since the panel closed, the save (and every export or other write through a save panel) answers `cancelled` and asks whether to replace it (`ui.inspect` lists the question with key null and the one field `choice`: `proceed`, the default, or `cancel`): `ui.dialog.confirm` goes on with the save or export, which may open its options dialog first, and `ui.dialog.cancel` writes nothing. A save or export that writes other files beside that path (a file per artboard, linked images, image maps, the images of `file.saveForWeb`, the pictures of `css.exportFile`) or files into a folder (`file.exportForScreens`, the Asset Export panel, Package, which first saves a changed document) checks them before it writes anything: when any of them exists, it writes nothing and opens a `replaceFiles` dialog (one field, `choice`: `proceed`, the default, or `cancel`; its text names each file; the reply is `{"pending": "replaceFiles"}`, or comes once a Background Save or Export ends): `ui.dialog.confirm` continues the save or export and replaces the approved files, `ui.dialog.cancel` writes nothing before the first write; a dialog open when a background job asks stays open, and the question follows it. Save for Web, Export for Screens, Asset Export, CSS export and Package keep their prepared output through confirmation. A collision during writing preserves the colliding file and explains that Cancel skips only the remaining files; OK resumes without rewriting completed files. Save for Web and CSS export also check an explicit output path when no save panel confirmed it. Screen exports and joint mesh and picture exports refuse shared output paths before writing. A save does not ask about the files the document's last Save or Save As in this session wrote, except for a file beside the path that the document was read from when reading it left things out: the `replaceFiles` dialog names that file and says what replacing it loses. On the web a `saveOptions` dialog (fields `path`, `format`) first names the file and picks the format. `file.formatOptions {format?}` reads the options a save would use. `file.revert` opens a `confirm` dialog (`{"pending": "confirm"}`) with Cancel and Revert (one field, `choice`: `proceed`, the default, which is Revert, or `cancel`); `ui.dialog.confirm` reloads the saved file in the same tab. On screen Cancel has the focus first and Enter answers nothing. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). |
+| `file.save` / `file.saveAs` / `file.saveCopy` / `file.saveAsTemplate` (via `engine.execute`) | `{path?, format?, options?, svg?}` | Save writes the document's own file in its own format (a document opened from or saved as SVG/PDF saves as that again; the result's `warnings` say what the format loses). A document that `library.editGraphic` or `library.editText` opened puts its art or text back into its library instead (→ `{library, kind: "graphic" or "text", item, name, warnings}`) while it has no file of its own, the library holds the item, and the save gives no path, format or option. With `path` the file is written at once (Save As or a Copy to an SVG path without SVG options first opens SVG Options, below). A save fails if it would give the document a file that another open document already owns. A copy or a template can still be written there. Without one (never saved, a converted older file, Save As, a Copy, a Template) the app shows a save panel with one file type per save format (`vectorcraft`, `template`, `pdf`, `svg`, `svgz`, `ai`; for a Template, `template` and `ait`), then the format's options: SVG opens the `svgOptions` dialog (below; returns `{"pending": "svgOptions", "path"}`), PDF the `pdf-export` dialog; `ui.dialog.confirm` finishes the save. A name typed in the panel without the file type's extension gets it, and a name the panel returns with the extension of a format the panel does not list has it replaced (in a native save, `card.png` and `card.ait` are saved as `card.vectorcraft`, and `notes.v2`, whose extension names no format, is saved as `notes.v2.vectorcraft`); when a file of that name exists, which the panel did not ask about, or another program has created a file at the picked name since the panel closed, the save (and every export or other write through a save panel) answers `cancelled` and asks whether to replace it (`ui.inspect` lists the question with key null and the one field `choice`: `proceed`, the default, or `cancel`): `ui.dialog.confirm` goes on with the save or export, which may open its options dialog first, and `ui.dialog.cancel` writes nothing. A save or export that writes other files beside that path (a file per artboard, linked images, image maps, the images of `file.saveForWeb`, the pictures of `css.exportFile`) or files into a folder (`file.exportForScreens`, the Asset Export panel, Package, which first saves a changed document) checks them before it writes anything: when any of them exists, it writes nothing and opens a `replaceFiles` dialog (one field, `choice`: `proceed`, the default, or `cancel`; its text names each file; the reply is `{"pending": "replaceFiles"}`, or comes once a Background Save or Export ends): `ui.dialog.confirm` continues the save or export and replaces the approved files, `ui.dialog.cancel` writes nothing before the first write; a dialog open when a background job asks stays open, and the question follows it. Save for Web, Export for Screens, Asset Export, CSS export and Package keep their prepared output through confirmation. A collision during writing preserves the colliding file and explains that Cancel skips only the remaining files; OK resumes without rewriting completed files. Save for Web and CSS export also check an explicit output path when no save panel confirmed it. Screen exports and joint mesh and picture exports refuse shared output paths before writing. A save does not ask about the files the document's last Save or Save As in this session wrote, except for a file beside the path that the document was read from when reading it left things out: the `replaceFiles` dialog names that file and says what replacing it loses. On the web a `saveOptions` dialog (fields `path`, `format`) first names the file and picks the format. `file.formatOptions {format?}` reads the options a save would use. `file.revert` opens a `confirm` dialog (`{"pending": "confirm"}`) with Cancel and Revert (one field, `choice`: `proceed`, the default, which is Revert, or `cancel`); `ui.dialog.confirm` reloads the saved file in the same tab. On screen Cancel has the focus first and Enter answers nothing. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). |
 | SVG Options (`engine.execute` of `file.export.svg`, `file.saveAs`, `file.saveCopy`) | `{}` / `{path?, svg?: {…}}` | `file.export.svg` without params, and Save As or Save a Copy to an `.svg`/`.svgz` path without SVG options, open the `svgOptions` dialog (`ui.dialog.set` its fields: `styling`, `outlineText`, `images`, `objectIds`, `decimals`, `minify`, `responsive`, `fewerTspans`, `metadata`, `preserveEditing`, `useArtboards`, `allArtboards`, `range`, `showCode`, `profile` (`svg11`/`tiny12`), `encoding` (`utf8`/`utf16`/`latin1`), `embedFonts`; `ui.dialog.confirm` exports or saves and remembers the choices). The dialog's Show in Browser button (`file.export.svg.browser`) writes the SVG of the current choices for one page to a temporary folder and opens it in the default browser, leaving the dialog open; a request through `engine.execute` is refused because it opens another app. With `svg: {…}` (the `document.formats` SVG options) they run directly. `app.save {path?, svg?}` takes the same options; a document saved as SVG saves as SVG again with the same options |
 | `engine.execute` `file.place` | `{paths?}` / `{path \| name+dataBase64, …file.place params}` | with no file, picks files and opens the `place` dialog; with `paths`, opens it for them (fields `files`, `link`, `template`, `replace`; `__replace` says whether Replace applies, `__info` describes each file). `ui.dialog.confirm` places one file centered in the view (or in place of the selected object) and loads the place cursor with several (`file.place.queue`). In the desktop app the dialog reads its files off the UI thread: `__info` is empty until they are read, `ui.dialog.confirm` returns `{background: true, status}`, `ui.inspect` lists the files still being read in `placing`, and the file is placed (or the cursor loaded) once it is read. With a file, it runs `file.place` centered in the view, at once. Files dropped on the window with no document open open. On the web, files dropped on the canvas are placed at the drop point (linked; Shift embeds) and files dropped off it (the tab bar) open, as in Illustrator; desktop drops carry no pointer position, so documents (native, SVG, PDF, `.ai`, EPS, DXF, EMF/WMF) open as tabs of their own and pictures and text are placed in the middle of the view. Swatch libraries and color books (`.vcswatches`, `.gpl`, `.ase`, `.acb`), graphic style libraries (`.vcstyles`), Libraries panel files (`.vclibrary`), presets (`.vcflattener`, `.vcpdfpresets`, `.vcprintpresets`, `.vcperspective`, `.vcexportpresets`), plug-ins (`.wasm`) and shortcut sets (`.kys`, in Import Shortcut Set) open wherever they are dropped, as File › Open opens them. With the cursor loaded (`ui.inspect` → `tool: "place"`, `toolOptions: {count, current, name, names}`), `ui.pointer` clicks and drags place files (in the desktop app each file is read off the UI thread and placed once it is read, and `ui.inspect` lists it in `placing` until then) and `ui.key` ←/→/↑/↓ and Escape cycle and discard them |
 | `app.export` raster options | `{path?, format: png \| jpg \| webp, ppi?, width?, height?, background?, antiAlias?, interlaced?, quality?}` | `ppi` sets the pixel size (72 = one pixel per point) and is stored in PNG and JPEG files (WebP files store no resolution); `width` or `height` sets the size of each file in pixels instead (`width` wins), and PNG and JPEG files store the resolution that results; `background` is `transparent`, `white`, `black` or `"#rrggbb"`; `antiAlias` is `none`, `art` or `type` (text snapped to pixels); `interlaced` writes an Adam7 PNG. The PNG Options dialog (`pngOptions`; `jpgOptions` / `webpOptions` for the other raster formats) has the same fields: fill them with `ui.dialog.set` and press OK with `ui.dialog.confirm` |
@@ -393,10 +422,10 @@ together, and an object with another effect there is left out. A dialog opened w
 dialogs included, adds neither the match nor that filter: it sends that index with the `item` and `aligned` its
 caller gave. When `item` is omitted and a row is active, it edits the effect in that row instead, and its match in
 each other object's equal row, else in its row at the same index (`aligned: true` and `itemFallback: true`), whatever
-`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it reads no
-`aligned` and keeps no row, and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with
-`index`, it also sends that index and the `item` its caller gave; with no `item`, `svgFilter.apply` reads the active
-row at OK. Opened without `index`, it sends the name alone, so a given `item` is not used.
+`aligned` its caller gave. Apply SVG Filter, which `effect: "svg.filter"` opens, is the exception: it keeps no row,
+and its OK runs `svgFilter.apply` on the selection with the filter's name. Opened with `index`, it also sends that
+index and the `item` and `aligned` its caller gave; with no `item`, `svgFilter.apply` reads the active row at OK.
+Opened without `index`, it sends the name alone, so a given `item` or `aligned` is not used.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `stackOrder`
 (`"below"` or `"above"`, default `"below"`; omitting `stackOrder` behaves like `"below"` except on a brushed stroke,
@@ -483,9 +512,9 @@ that wraps to the panel's room and scrolls when they do not fit. `window.panel.d
 line. Alone in a dock column or a floating window, the strip narrows to one chip.
 A click on a chip runs `paint.setFill {swatch}` (`{none: true}` for None) and a right-click, an Alt-click,
 Shift+F10 (or the Menu key off macOS) on the focused chip, or a screen reader's context menu action runs `paint.setStroke`, both
-with `focus: false`, so the active proxy stays as it was. While a Find or Replace color of the Find & Replace Art panel
-is active (its chip was clicked or focused last; each side also has a clear button that empties only that side), these actions and clicks in the dockable Swatches
-panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
+with `focus: false`, so the active proxy stays as it was. While the color of a condition or the Replace color of the
+Advanced Search & Replace panel is active (its chip was clicked or focused last, or its eyedropper is on), these actions
+and clicks in the dockable Swatches panel set the field without painting the art. The field accepts solid color swatches and None. Choosing a gradient
 or pattern swatch leaves the field as it is and shows a status message. The first Escape turns off an armed eyedropper,
 and the next Escape ends the active field.
 You can drag a color chip onto art, onto a Find or Replace color, or to another place in the Swatches panel. Dropping
@@ -516,10 +545,12 @@ My Themes tab lists the saved themes; every action runs a command (`colorTheme.s
 Color Wheel panel (`window.panel {panel: "colorWheel"}`): a hue ring around a saturation and brightness square. A
 pick runs the commands the Color panel's sliders run: `paint.setFill` or `paint.setStroke` with `keepModel`,
 `paint.editGradient` for a gradient's selected stop, and `paint.freeform.setPoint` for a freeform gradient's selected
-point (the first stop or point when none is selected). `ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?,
-harmonyRule?, opacity?, hexField?, vision?}` shows the wheel or the box (a color field with a channel strip at its right), picks the box's
-channel, shows OKLCH Sliders, HSL Sliders or neither, grays out the colors the CMYK space cannot print, shows the
-other colors of a harmony rule as markers on the wheel's ring, checks or unchecks Show Opacity (an opacity row under
+point (the first stop or point when none is selected). A hue picked on the ring or the box's hue strip for
+black, white, a gray or None is at full saturation and brightness. A tint too faint for an 8-bit color counts as gray.
+`ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?, harmonyRule?, opacity?, hexField?, vision?}` shows the
+wheel or the box (a color field with a channel strip at its right), picks the box's channel, shows OKLCH Sliders, HSL
+Sliders or neither, grays out the colors the CMYK space cannot print, shows the other colors of a harmony rule as
+markers on the wheel's ring, checks or unchecks Show Opacity (an opacity row under
 the wheel or the box) and Show Hex Field (a field for a hex or CSS color), and shows or hides the color vision row; it
 returns the settings, and `ui.inspect` reports them as `ui.color_wheel`.
 The key `sliders` takes (`"oklch"`, `"hsl"` or `"none"`; `"oklch"` is an error while the active document's RGB space, its assigned
@@ -648,36 +679,40 @@ A `color` with an alpha part (`#rrggbbaa` or `#rgba`) is an error, and the prefe
 
 Window title bar: on Windows the window has no OS decorations and the app bar is the title bar. On Linux and the BSDs
 the app bar is the title bar by default only on a Wayland session without server-side decorations, such as GNOME, in a
-window not opened through XWayland. Elsewhere the desktop draws the frame and the app bar has no caption buttons,
-unless VectorCraft Title Bar on Every Desktop or `VECTORCRAFT_TITLEBAR=app` turns the app frame on (see below). The
-caption buttons (Minimize, Maximize/Restore, Close) are 46 pt each. By default all three sit at the bar's right end.
-On Linux and the BSDs, when the desktop leaves the window's frame to the app (a Wayland session without server-side
-decorations, such as GNOME), the window is not opened through XWayland and `VECTORCRAFT_TITLEBAR` is unset, they
-follow the `button-layout` key of `org.gnome.desktop.wm.preferences`, read when the app starts: each button the key
-names goes to the end it is listed on, in the listed order (the first one leftmost), and the buttons it does not name
-are not drawn. When `gsettings` is missing or fails, or the key names none of `minimize`, `maximize` and `close`, all
-three stay at the right end. An app frame turned on by `VECTORCRAFT_TITLEBAR=app` or by VectorCraft Title Bar on Every
-Desktop also keeps all three at the right end. The buttons are window chrome, not commands, so drive them with
+window not opened through XWayland. Elsewhere the desktop draws the frame and the app bar has no caption buttons
+unless Title Bar is set to VectorCraft or an environment override selects the app frame. The
+caption buttons (Minimize, Maximize/Restore, Close) are 46 pt each. When the app draws the frame, the caption layout
+comes from the shared window policy, including when Title Bar is set to VectorCraft or the title bar environment
+override selects the app frame. On Linux, FreeBSD, OpenBSD, and NetBSD, GNOME reads
+`button-layout` from `org.gnome.desktop.wm.preferences` through `gsettings`, with fallbacks to
+`gtk-decoration-layout` in GTK 3's `settings.ini` and then Close on the right. KDE reads the button order from `kwinrc`. Tiling and
+other desktops read GTK's layout and fall back to Minimize, Maximize, and Close on the right. A usable layout places
+the buttons it names on the listed sides in order. A usable `VECTORCRAFT_CAPTION_LAYOUT` overrides the desktop layout,
+with `CRAFT_CAPTION_LAYOUT` read when the app-specific variable is unset. Drive the caption buttons with
 `ui.click` if needed. Close runs `app.quit` (the same `saveChanges` questions for modified documents), and empty bar space and the 5 pt window edges move and resize the window. Preferences › User
-Interface › System Title Bar (`systemTitleBar`, read when the app starts) gives the window its OS decorations back
-instead: the OS title then shows the active document (`*name — VectorCraft` with unsaved changes). The app
+Interface › System Title Bar on Windows, or Title Bar set to System on Linux and the BSDs (`systemTitleBar`, read when
+the app starts), gives the window its OS decorations back instead: the OS title then shows the active document (`*name — VectorCraft` with unsaved changes). The app
 bar's own controls start with the VectorCraft icon, the ArtCraft mark and Home in every window frame and in the web
 build; a click on the ArtCraft mark opens About VectorCraft (`help.about`). On macOS the window
-buttons are centred on the app bar; the app bar of the web build has no window buttons.
+buttons are centered on the app bar; the app bar of the web build has no window buttons.
 
-On Linux and the BSDs, Preferences › User Interface › VectorCraft Title Bar on Every Desktop (`appTitleBar`, read
-when the app starts, off by default) turns off the desktop's frame and uses the app bar as the title bar in the
-sessions where the desktop would draw the frame: X11 sessions, Wayland compositors that draw server-side decorations
-such as KDE Plasma, and a window opened through XWayland. System Title Bar and `VECTORCRAFT_TITLEBAR` (`app`, or
-`system` or `desktop`) take precedence over it. The checkbox is dimmed while either applies, and a note under it names
-each one that applies. `VECTORCRAFT_TITLEBAR` also takes precedence over System Title Bar for the run it is set in:
-`app` keeps the app bar as the title bar with System Title Bar on. Only the values `app`, `system` and `desktop` take
-precedence (case-sensitive, surrounding spaces ignored); any other value, such as `unknown`, is ignored and does not
-override System Title Bar. While the variable is set to one of those values, the Preferences dialog dims
-System Title Bar. The app works out when it starts whether the desktop would draw the frame without VectorCraft Title
-Bar on Every Desktop, so a Linux Display Server change does not change that until the next start. While the variable
-is unset, the desktop would draw the frame and VectorCraft Title Bar on Every Desktop is off in the dialog, a
-note under System Title Bar says that the desktop draws the title bar with System Title Bar on or off.
+On Linux and the BSDs, Preferences › User Interface › Title Bar is one choice over two saved preferences, both read
+when the app starts and off by default. Automatic turns both off. System turns `systemTitleBar` on and `appTitleBar`
+off. VectorCraft turns `appTitleBar` on and `systemTitleBar` off: the app bar is then the title bar also in the sessions
+where the desktop would draw the frame, which are X11 sessions, Wayland compositors that draw server-side decorations
+such as KDE Plasma, and a window opened through XWayland. `prefs.set` and `ui.dialog.set` take the two preferences by
+their keys; with both on, `systemTitleBar` takes precedence and Title Bar shows System. `VECTORCRAFT_TITLEBAR` (`app`,
+or `system` or `desktop`) takes precedence over both for the run it is set in: `app` keeps the app bar as the title bar
+with `systemTitleBar` on. Only the values `app`, `system` and `desktop` take precedence (case-sensitive, surrounding
+spaces ignored); any other value, such as `unknown`, is ignored. While `VECTORCRAFT_TITLEBAR` is unset, `CRAFT_TITLEBAR`
+works the same way. On Linux and the BSDs, an active override dims Title Bar and the note names the variable.
+Without an override, the note says which frame Automatic uses in the current session and that the choice applies at
+the next start. A Linux Display Server change is reflected in the note at the next start.
+On Windows, an active override dims the System Title Bar checkbox and the note names the variable.
+Without an override, the checkbox's note says the choice applies at the next start.
+On Linux and the BSDs, the Keyboard Shortcuts entries Title Bar (System) and Title Bar (VectorCraft) select that
+saved choice. Triggering the shortcut for the selected choice switches back to Automatic. Existing bindings for
+the two title bar preferences carry over to these entries.
 
 Fill/Stroke chips and panel shortcuts: the Control bar's and Properties' Fill and Stroke chips bring their proxy
 forward (`paint.toggleActive {fill}`) and open a popover with the Swatches panel (Shift-click: the Color panel's mixer);
@@ -736,11 +771,11 @@ panel without them. A toolbar shown with its item or made with New Toolbar after
 toolbars Tab hid are turned off. A toolbar's ••• button
 (`window.editToolbar {toolbar}`) opens the All Tools drawer beside it, and the drawer's drags and
 `toolbar.addTool`, `toolbar.removeTool` and `toolbar.reset` with `toolbar` edit it. The + button above the •••
-button (Add Tool…) opens a menu of every tool under the drawer's headings: a click on a tool runs `toolbar.addTool
-{tool, toolbar}`, which puts it at the end, and the tools under its Remove Tool heading run `toolbar.removeTool
-{tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens beside the
-toolbar, level with the + button, or under or over the + button's row when it fits on neither side. Turning on
-`addToolSubmenus` places the tools and their headings in the Add Tool submenu. The drawer has no Show section
+button (Add Tool…) opens a menu whose Add Tool submenu has every tool, in a submenu for each of the drawer's headings: a
+click on a tool runs `toolbar.addTool {tool, toolbar}`, which puts it at the end, and the tools under its Remove Tool
+heading run `toolbar.removeTool {tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens beside the
+toolbar, level with the + button, or under or over the + button's row when it fits on neither side. With
+`addToolSubmenus` off, the menu lists the tools and their headings itself. The drawer has no Show section
 there. The same menu's Add Command submenu searches the Command Palette's results other than tools, and a pick runs
 `toolbar.addCommand {command, toolbar}`, which puts a command button at the end of the toolbar, after its tools;
 `toolbar.addCommand {command, toolbar, at}` moves one to place `at` among the command buttons (Move Up and Move Down
@@ -1082,9 +1117,10 @@ undo step each (`copy` for images only: a placed document is relinked where its 
 images relinked and names the first file that failed. With `back` (opened from `missingLinks`), the rows left
 without a file and those that failed go back to that dialog, then the modified files are offered for update.
 `ui.dialog.cancel` closes it and stops its search. `ui.findLinksInFolder {folder?, ids?}` (Find in Folder… in the Links
-panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, else of the selected
-linked images and placed documents, else the missing ones; with nothing to look for, it fails with "No linked files to
-look for" and asks for no folder. On the web, `ui.findLinksInFolder` is disabled, `links.findFiles` can't start a search
+panel menu) asks for a folder (or takes `folder`), then opens the dialog for the files of `ids`, or without `ids` of
+the selected linked images and placed documents. An empty `ids`, or no such selection, looks for the missing files; with
+nothing to look for, it fails with "No linked files to look for" and asks for no folder. The panel menu sends the
+selected linked rows that the panel shows as `ids`, which is empty when Show Missing hides the selected image. On the web, `ui.findLinksInFolder` is disabled, `links.findFiles` can't start a search
 and the dialog doesn't open.
 
 Missing fonts: once the missing linked file questions are answered, or at once when there are none, `app.open` of a
@@ -1103,7 +1139,8 @@ the fonts and versions the document now needs to look for.
 `ui.dialog.confirm` presses it: the dialog closes, the fonts are read and used from that folder while the document is
 open (`text.useDocumentFonts`), and the dialog opens again if fonts are still missing. Fonts read for a document that
 was closed or reverted meanwhile are not used. While a folder search or download runs, the button is dimmed and
-confirmation returns an error naming the operation in progress.
+confirmation returns an error naming the operation in progress. Confirming `useForDocument` also returns an error
+if `canUseForDocument` has become false.
 `ui.dialog.set {field: "discard", value: true}` then `ui.dialog.confirm` is Find Fonts: the dialog closes and Type ›
 Find Font opens (dialog `findFont`) with the first missing font selected. `ui.dialog.set {field: "searchFolder",
 value}` then `ui.dialog.confirm` searches that folder (`text.findFontFiles`), keeps the dialog open and clears
@@ -1134,8 +1171,12 @@ style name takes `style: ""`. Setting `download` to `true` with no downloadable 
 `downloadable` returns an error.
 The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownload", value: true}` then
 `ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
-returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open
-documents again with no undo step. The dialog lists the fonts still missing or closes when there are none.
+returns an error. A completed download that installed a font and a completed read of the document's `Fonts` folder
+are applied once no script, plug-in filter or font preview is running. If the download was not stopped,
+`downloadState` stays `downloading` until then. Applying a download runs `text.rescanFonts` to lay out open documents
+again with no undo step.
+The fields of an open Missing Fonts dialog are refreshed when the fonts are applied. The dialog closes when no
+fonts are missing.
 
 Only the person using a Craft app can turn font downloads on, by clicking Download or Turn On Font and Language Pack
 Downloads. The same setting allows language pack downloads.
@@ -1423,7 +1464,7 @@ settings. `ui.inspect` lists it last in `dialogs`, with key null. Its fields are
 `print.printers`, or `PDF File`, with which Print saves the job as a PDF), `printerOptions` (the chosen printer's driver
 options, keyword → choice: `{field: "printerOptions", value: {"InputSlot": "Tray2"}}`), and the UI-only `section`
 (General, Marks and Bleed, Output, Graphics, Color Management, Advanced, Printer Options, Summary) and `sheet` (the page the preview shows, 0-based). `ui.dialog.confirm` (Print) keeps the settings with the
-document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up) and prints them:
+document (`print.setup`, one undo step; its paper also opens the dialog on a document never set up, which with none kept opens on the paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere) and prints them:
 through the system's print queue - on Windows as PostScript when Send as PostScript is on (it is offered only for a
 printer whose driver reads PostScript; off by default), so named inks such as `CutContour` reach its RIP, and as the
 PDF otherwise (a printer whose driver reads no PostScript always gets the PDF; macOS and Linux always send the PDF; a
@@ -1436,11 +1477,16 @@ prints without the dialog (with `printerOptions?` for the driver options); `prin
 where Setup… shows the driver's own dialog) and `print.printerSetup {printer?}` opens their system settings (Setup…). On
 Windows it shows the printer driver's own dialog (print quality, media type and the driver's other options), and the jobs
 printed through the driver on that printer for the rest of the session use the settings chosen there (a `directPdf` job
-does not); a driver without such a dialog opens the printer's preferences instead, and a printer's
+does not). It answers with the paper and orientation changed there (`{width?, height?, custom?, landscape?}`, in points, with
+`custom: true` for a custom size and no `custom` for another paper), or null when neither changed (a paper the driver gives no size for is left out), and Setup… in the Print dialog sets Size and Orientation to them
+(Size stays while a PPD supplies the paper sizes, and for a size with a side under 3 or over 14,400 pt); a driver without such a dialog opens the printer's preferences instead, and a printer's
 driver still being asked for its paper sizes after 3 seconds makes it an error. Desktop submission returns `{background: true, printed: false, printer, status}`
 while the spooler runs on a worker. `ui.inspect` lists it under `background`; completion or refusal
-appears in `ui.status`. Quit waits for submissions. PDF/PostScript export and the browser's print
-dialog retain their existing command results.
+appears in `ui.status`. Quit waits for submissions. PDF/PostScript export keeps its existing command
+result. For a job sent to the browser's print dialog, the web build returns `{printed: false, dialogPending: true, pages, bytes, format, printer,
+warnings}`: it asks the browser for its print dialog once the job has loaded, and the browser does not
+tell it whether the person prints or cancels there. A job that another one replaces before then fails. `ui.status` shows an error when the browser reports one. A browser that
+blocks dialogs, as in a sandboxed frame without `allow-modals`, opens none and may report no error.
 
 Agents still get `{printers: [{name, default}], service, setup}` from `print.printers`;
 discovery failure yields an empty list. Print replies preserve `pages`, `bytes`, `format` and
@@ -1725,7 +1771,17 @@ app:
 | `vectorcraft.screenshot(params)` | `ui.screenshot` (no `path`: the PNG comes back inline, as `data` and as `pngBase64`) |
 | `vectorcraft.openFile(name, bytes)` | opens the bytes the way a dropped file opens, as automation: a plug-in install it asks for has to be started by the person (returns `true` once queued) |
 | `vectorcraft.captureDownloads(on)` | while on, a save or export is kept in the page instead of downloaded |
-| `vectorcraft.files()` / `vectorcraft.readFile(name)` | the kept files (`{path, size}`) / one of them as a `Uint8Array` |
+| `vectorcraft.files()` / `vectorcraft.readFile(name)` | the kept files (`{path, size, read}`) / one of them as a `Uint8Array`, which marks it as read |
+
+A captured file is kept under its file name without its folder. One that the page has not read is never
+dropped: when a later save of the same name holds other bytes, the later file gets the name and the unread one is
+renamed, so `poster.png` becomes `poster (1).png` in `files()`. A save fails when 256 files are unread, or when
+the unread files would pass 512 MiB together. A save that replaces a file with the same name and bytes skips that
+file when counting unread files and bytes. The page keeps a file larger than 512 MiB when no other file is unread.
+Read the kept files, then save again. A save replaces a read file of the same name. The oldest read files go when
+more than 16 files are kept. If an export fails, the page keeps the files it saved before the error. A retry
+starts from the first file, so split an export that exceeds the limits. When the browser has no memory for the
+`Uint8Array`, `readFile` throws its error and the file stays unread.
 
 Errors reject with an `Error` carrying the method's message. Requests run on the UI's next frame, so a
 hidden tab (whose frames the browser pauses) answers when it is shown again.
@@ -1751,13 +1807,32 @@ hidden tab (whose frames the browser pauses) answers when it is shown again.
 
 ## Save location errors
 
-A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem returns
-`READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
+A save refused by the filesystem with PermissionDenied or ReadOnlyFilesystem, and a save or an export over a
+read-only file, return `READ_ONLY_LOCATION: <reason>`. The reason retains the path and system message. This is a
 stable prefix within the existing error string, not a new response field or JSON-RPC code.
-An automation-root denial, an encoding failure, and an error retaining recovery copies do
-not use this code. Choose a writable destination and explicitly save there; automation never
+An automation-root denial, an encoding failure, an error retaining recovery copies, and a
+file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
-state; multi-file saves may already have written other output files.
+state; multi-file saves and exports may already have written other output files.
+
+A save or an export over the document's own file returns `CHANGED_ON_DISK: <reason>` when another program
+changed that file since VectorCraft read or wrote it. The file is left as it is, and the document keeps its
+path and modified state. This holds for `app.save`, `app.export`, `document.save`, `file.saveCopy`,
+`document.export`, `document.exportSelection`, `document.exportForOffice`, `document.exportPdf`,
+`document.exportForWeb`, `document.exportForWeb.saveColorTable` and `file.print`, in the window, headless and in a
+batch, and for `file.saveForWeb` in the window. It also holds when the path names the file through `..` or a link, and
+for the files written beside the path (a file per artboard, linked images, a web page's images). A file that has
+other bytes counts as changed, and one with the same bytes and another modification time does not. When the bytes
+last read or written are not known, which can be so for a file larger than 64 MiB until it is saved, or the file
+cannot be read now, it counts as changed if its size, its modification time or, on macOS and Linux, the file
+itself differs. The same bytes with another modification time then count as changed, and an edit in place that keeps
+the size and the modification time is not noticed.
+The last comparison is right before the file is replaced: what another program writes between the two is written over.
+A save or an export that writes several files compares them before it writes the first one.
+Write to another file to keep both versions. Export for Screens, font exports, `css.export` and `cut.export` do not make
+this check. VectorCraft looks for links to the document's file beside the path before it encodes the files: a file that
+another program puts in the place of such a link while they are encoded is kept too. In a folder that it cannot list,
+VectorCraft finds no links, and such a file is written over.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

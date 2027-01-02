@@ -27,7 +27,7 @@ const DESCRIBED_MODS: &[(i64, &str)] = &[(0, "")];
 
 /// The file dialog that opens a shortcut set: one of [`IMPORT_EXTS`].
 pub(crate) fn open_request() -> PickRequest {
-    PickRequest::open(shortcut_editor::SHORTCUT_SETS).filter("Shortcut sets", IMPORT_EXTS)
+    PickRequest::open(shortcut_editor::SHORTCUT_SETS).filter(file_asks::filter_name(crate::i18n::current(), "Shortcut sets"), IMPORT_EXTS)
 }
 
 /// A file named as a shortcut set another app saves (`.kys`).

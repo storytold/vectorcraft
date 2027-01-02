@@ -25,9 +25,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
     // right-click moves in that overlap area only (`object.intertwine.arrange`), in place of the
     // Arrange submenu, which moves objects in the whole group.
     let intertwine = app.ui.context_intertwine.filter(|(uid, ..)| *uid == st.uid && app.session.tool_id() == "intertwine");
-    if let Some((_, group, at, member)) = intertwine {
-        let item =
-            |label, order| cp(label, "object.intertwine.arrange", json!({"id": group.0, "at": [at.x, at.y], "order": order, "member": member.0}));
+    if let Some((_, target)) = intertwine {
+        let (id, at, member) = (target.group.0, [target.at.x, target.at.y], target.member.0);
+        let item = |label, order| cp(label, "object.intertwine.arrange", json!({"id": id, "at": at, "order": order, "member": member}));
         v.extend([
             item("Bring to Front", "front"),
             item("Bring Forward", "forward"),

@@ -10,6 +10,7 @@ use super::*;
 mod appearance_flyout;
 mod bar_popovers;
 mod color_flyout;
+mod control_bar_place;
 mod font_menu;
 mod layers_keys;
 mod layers_locate;

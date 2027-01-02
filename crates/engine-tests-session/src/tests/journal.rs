@@ -2324,8 +2324,10 @@ fn a_scope_that_scales_paths_and_puts_them_back_leaves_no_step() {
                 scale(&mut s, percent);
                 scale(&mut s, 10_000.0 / percent);
                 assert!(s.doc().unwrap().doc.any_node(|n| n.extras().port_frame.is_some()), "{case}: the scales leave a frame");
+                let selections = s.doc().unwrap().selections;
                 assert!(s.end_undo_scope_dropping_unchanged(scope), "{case}: the art and its connector are as they began, {percent}%");
                 let st = s.doc().unwrap();
+                assert_eq!(st.selections, selections, "{case}: the selection did not change");
                 assert_eq!((st.history.undo.len(), s.journal.len()), (undo, journal), "{case}");
                 assert_eq!(st.doc, doc, "{case}: the objects keep the frames they began with");
             }

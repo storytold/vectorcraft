@@ -9,7 +9,6 @@ use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po, switch_or,
 };
-use crate::cmd::pathops::is_blend_key;
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
@@ -114,6 +113,17 @@ fn outline_edges(area: &BezPath, tolerance: f64) -> Vec<Line> {
     edges
 }
 
+/// The part of segment `i` of `sp` from `t0` to `t1`. The part of a line has its handles on its ends,
+/// and it has exactly the x of an upright line and the y of a level one.
+fn segment_part(sp: &SubPath, i: usize, t0: f64, t1: f64) -> CubicBez {
+    if sp.segment_is_line(i) {
+        let (from, to) = (sp.segment_point(i, t0), sp.segment_point(i, t1));
+        CubicBez::new(from, from, to, to)
+    } else {
+        sp.segment(i).subsegment(t0..t1)
+    }
+}
+
 /// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed. Each segment
 /// uses 24 through 4096 even samples, aiming for spacing no greater than `step` pt, plus the
 /// parameters supplied by `extra`.
@@ -135,8 +145,9 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             ts.sort_by(f64::total_cmp);
             ts.dedup();
         }
+        let removed_at = |t: f64| remove(sp.segment_point(i, t));
         let mut prev_t = 0.0;
-        let mut prev_rm = remove(c.eval(0.0));
+        let mut prev_rm = removed_at(0.0);
         let mut start = if prev_rm { None } else { Some(0.0) };
         if prev_rm {
             any = true;
@@ -145,12 +156,12 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
             }
         }
         for t in ts {
-            let rm = remove(c.eval(t));
+            let rm = removed_at(t);
             if rm != prev_rm {
                 let (mut lo, mut hi) = (prev_t, t);
                 for _ in 0..30 {
                     let m = 0.5 * (lo + hi);
-                    if remove(c.eval(m)) == prev_rm { lo = m } else { hi = m }
+                    if removed_at(m) == prev_rm { lo = m } else { hi = m }
                 }
                 let b = 0.5 * (lo + hi);
                 if prev_rm {
@@ -194,19 +205,18 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
         // when its control polygon is longer than 0.001 pt (a piece of a very long segment).
         .filter(|r| {
             let (i, t0, t1) = r[0];
-            let c = sp.segment(i).subsegment(t0..t1);
+            let c = segment_part(sp, i, t0, t1);
             r.len() > 1 || t1 - t0 > 1e-4 || (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot() > 1e-3
         })
         .map(|r| {
             let mut anchors: Vec<Anchor> = vec![];
             for &(i, t0, t1) in r {
-                let c = sp.segment(i).subsegment(t0..t1);
-                let (h1, h2) = if sp.segment_is_line(i) { (c.p0, c.p3) } else { (c.p1, c.p2) };
+                let c = segment_part(sp, i, t0, t1);
                 match anchors.last_mut() {
-                    Some(a) => a.h_out = h1,
-                    None => anchors.push(Anchor { h_out: h1, ..Anchor::corner(c.p0) }),
+                    Some(a) => a.h_out = c.p1,
+                    None => anchors.push(Anchor { h_out: c.p1, ..Anchor::corner(c.p0) }),
                 }
-                anchors.push(Anchor { p: c.p3, h_in: h2, h_out: c.p3, kind: AnchorKind::Corner });
+                anchors.push(Anchor { p: c.p3, h_in: c.p2, h_out: c.p3, kind: AnchorKind::Corner });
             }
             for a in &mut anchors {
                 *a = Anchor::with_handles(a.p, a.h_in, a.h_out);
@@ -351,7 +361,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cut_vsw = switch_or(p, "cutWidthProfile", false, C)?;
     let edit_fn = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
-        let blend_key = is_blend_key(d, id);
+        let one_path = keeps_pieces_in_one_path(d, id);
         let single_owner = owns_stroke(d, id);
         let path = path_mut(d, id)?;
         let mut sp = path.subpaths.get(si).cloned().ok_or_else(|| EngineError::Other("no such subpath".into()))?;
@@ -394,7 +404,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(vec![id]);
         }
         let [left, right] = <[SubPath; 2]>::try_from(pieces).map_err(|_| EngineError::Other("cannot split an open path at its end point".into()))?;
-        if single_subpath && !blend_key {
+        if single_subpath && !one_path {
             path.subpaths[0] = left;
             center_strokes(d, id);
             let node = sibling_with(d, id, PathData::single(right))?;
@@ -1132,37 +1142,54 @@ fn on_chord(point: Point, chord: &Line, tolerance: f64, clamp_to_ends: bool) -> 
     (point - chord.p0.lerp(chord.p1, t)).hypot() <= tolerance
 }
 
-/// The straight edges that close the fill of `pd`'s open subpaths, leaving out any edge that an
-/// explicit segment of `pd` overlaps by more than the chord tolerance (that segment is stroked).
+/// The straight edges that close the fill of `pd`'s open subpaths, less the parts that explicit
+/// segments of `pd` overlap by more than the chord tolerance (those segments are stroked).
 fn closing_chords(pd: &PathData) -> Vec<Line> {
     pd.subpaths
         .iter()
         .filter(|sp| !sp.closed)
         .filter_map(|sp| Some(Line::new(sp.anchors.last()?.p, sp.anchors.first()?.p)))
         .filter(|chord| chord.p0 != chord.p1)
-        .filter(|chord| {
-            let tolerance = chord_tolerance(chord);
-            let along = chord.p1 - chord.p0;
-            let length = along.hypot();
-            let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
-            !pd.subpaths.iter().any(|sp| {
-                (0..sp.segment_count()).any(|i| {
-                    let segment = sp.segment(i);
-                    let points = [segment.p0, segment.p1, segment.p2, segment.p3];
-                    if !points.into_iter().all(|q| on_chord(q, chord, tolerance, false)) {
-                        return false;
-                    }
-                    let [a, b, c, d] = points.map(project);
-                    let bounds = CubicBez::new(a, b, c, d).bounding_box();
-                    bounds.x1.min(length) - bounds.x0.max(0.0) > tolerance
-                })
-            })
-        })
+        .flat_map(|chord| uncovered_parts(pd, chord))
         .collect()
 }
 
+/// The parts of `chord` that no explicit segment of `pd` overlaps, each longer than the chord tolerance.
+fn uncovered_parts(pd: &PathData, chord: Line) -> Vec<Line> {
+    let tolerance = chord_tolerance(&chord);
+    let along = chord.p1 - chord.p0;
+    let length = along.hypot();
+    let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
+    let mut covered: Vec<(f64, f64)> = vec![];
+    for segment in pd.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))) {
+        let points = [segment.p0, segment.p1, segment.p2, segment.p3];
+        if points.into_iter().all(|q| on_chord(q, &chord, tolerance, false)) {
+            let [a, b, c, d] = points.map(project);
+            let bounds = CubicBez::new(a, b, c, d).bounding_box();
+            let (from, to) = (bounds.x0.max(0.0), bounds.x1.min(length));
+            if to - from > tolerance {
+                covered.push((from, to));
+            }
+        }
+    }
+    if covered.is_empty() {
+        return vec![chord];
+    }
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    covered.push((length, length));
+    let mut parts = vec![];
+    let mut end = 0.0_f64;
+    for (from, to) in covered {
+        if from - end > tolerance {
+            parts.push(Line::new(chord.p0.lerp(chord.p1, end / length), chord.p0.lerp(chord.p1, from / length)));
+        }
+        end = end.max(to);
+    }
+    parts
+}
+
 /// Open `sp` along its longest run of segments on a single implicit closing chord in `chords`.
-/// The fill closes along that run. `closing_chords` excludes chords that overlap explicit segments.
+/// The fill closes along that run. `closing_chords` leaves out what explicit segments overlap.
 fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
     let n = sp.anchors.len();
     if !sp.closed || n < 2 {
@@ -1420,7 +1447,30 @@ mod eraser_area_tests {
     use craft_geom::shapes::rectangle;
     use vectorcraft_doc::{Appearance, Node};
 
-    use super::{Document, FillRule, NodeKind, PathData, Point, Rect, SubPath, closing_chords, erase_filled_area, erase_target, po};
+    use super::{Document, FillRule, NodeKind, PathData, Point, Rect, SubPath, closing_chords, cut_subpath, erase_filled_area, erase_target, po};
+
+    /// The formula of a cubic misses these coordinates by a rounding error at many places on a side.
+    #[test]
+    fn pieces_of_upright_and_level_lines_stay_exactly_on_them() {
+        let (x0, y0, x1, y1) = (100.1, 57.3, 501.3, 882.7);
+        let frame = SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true);
+        for k in 2..18 {
+            let share = f64::from(k) / 20.0;
+            let gap = Point::new(x0 + (x1 - x0) * share, y0 + (y1 - y0) * share);
+            let gone = |q: Point| (q.x - gap.x).abs() < 4.0 || (q.y - gap.y).abs() < 4.0;
+            let pieces = cut_subpath(&frame, 2.0, &gone, &|_| vec![]).unwrap();
+            assert_eq!(pieces.len(), 4, "a gap in each side at {gap:?}");
+            for piece in &pieces {
+                assert_eq!(piece.segment_count(), 2, "{piece:?}");
+                for i in 0..2 {
+                    let (from, to) = (piece.anchors[i].p, piece.anchors[i + 1].p);
+                    let upright = from.x == to.x && (from.x == x0 || from.x == x1);
+                    let level = from.y == to.y && (from.y == y0 || from.y == y1);
+                    assert!(piece.segment_is_line(i) && (upright || level), "{from:?} to {to:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn eraser_collects_closing_chords_only_when_fill_is_removed() {
@@ -1452,6 +1502,30 @@ mod eraser_area_tests {
         ));
         let nothing_left = erase_filled_area(&pd, FillRule::NonZero, &all, po::DEFAULT_PRECISION, Vec::new).unwrap().unwrap();
         assert!(nothing_left.is_empty(), "full coverage removes every piece");
+    }
+
+    /// An explicit segment over part of the closing edge keeps its stroke. The rest of the edge takes none, so the piece
+    /// opens there.
+    #[test]
+    fn a_partly_covered_closing_edge_opens_along_the_rest() {
+        // Along the closing edge from (0, 0) to (40, 0), then down and round to (100, 0).
+        let points = [(0.0, 0.0), (40.0, 0.0), (40.0, 50.0), (100.0, 50.0), (100.0, 0.0)].map(|(x, y)| Point::new(x, y));
+        let pd = PathData::single(SubPath::polyline(&points, false));
+        let chords = closing_chords(&pd);
+        assert_eq!(chords.len(), 1, "{chords:?}");
+        for (at, want) in [(chords[0].p0, Point::new(100.0, 0.0)), (chords[0].p1, Point::new(40.0, 0.0))] {
+            assert!((at - want).hypot() < 1e-9, "{chords:?}");
+        }
+        let cutter = rectangle(Rect::new(30.0, 40.0, 110.0, 60.0));
+        let pieces = erase_filled_area(&pd, FillRule::NonZero, &cutter, po::DEFAULT_PRECISION, || chords).unwrap().unwrap();
+        let [piece] = &pieces[..] else { panic!("{pieces:?}") };
+        let [left] = &piece.subpaths[..] else { panic!("{piece:?}") };
+        assert!(!left.closed, "the piece opens along the closing edge: {left:?}");
+        let mut ends = [left.anchors.first().unwrap().p, left.anchors.last().unwrap().p];
+        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+        for (end, x) in ends.into_iter().zip([40.0, 100.0]) {
+            assert!((end - Point::new(x, 0.0)).hypot() < 1e-3, "an end of the closing edge: {ends:?}");
+        }
     }
 
     #[test]

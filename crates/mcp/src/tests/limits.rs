@@ -92,6 +92,29 @@ fn line_at_the_cap_is_still_a_message() {
     assert!(replies[0]["error"]["message"].as_str().unwrap_or_default().contains("parse error"), "{replies:?}");
 }
 
+/// A call with a number too large for a double, or with one that JSON does not have, is a parse error
+/// and draws nothing; the messages after it are answered.
+#[test]
+fn a_number_that_is_not_finite_is_a_parse_error() {
+    let mut s = Server::new(Box::new(Headless::with_document()));
+    let draw = |x: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"run_command","arguments":{{"command":"shape.rectangle","params":{{"x":{x},"y":0,"width":10,"height":10}}}}}}}}"#
+        )
+    };
+    let count = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"doc_inspect","arguments":{}}}"#;
+    let input = format!("{count}\n{}\n{}\n{}\n{count}\n{}\n{count}\n", draw("1e999"), draw("NaN"), draw("-Infinity"), draw("5"));
+    let replies = serve(&mut s, input.as_bytes());
+    assert_eq!(replies.len(), 7, "{replies:?}");
+    for reply in &replies[1..4] {
+        assert_eq!(reply["error"]["code"], -32700, "{reply}");
+    }
+    let objects = |i: usize| payload(&replies[i]["result"])["objects"].as_u64().unwrap();
+    assert_eq!(objects(4), objects(0), "{replies:?}");
+    assert_eq!(replies[5]["result"]["isError"], false, "{}", replies[5]);
+    assert_eq!(objects(6), objects(0) + 1, "{replies:?}");
+}
+
 // ---------- batch bounds ----------
 
 fn batch(n: usize) -> String {

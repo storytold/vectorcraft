@@ -316,17 +316,33 @@ fn a_symbol_with_a_bent_image_is_written_for_each_height_of_very_wide_instances(
 
 /// A pattern tile that shows another pattern is written once for each placement on the page, and
 /// the pattern in it only once, unless it holds a bent image or one with moved corners: then once
-/// for each size and turn it is drawn at, up to a limit that gives a warning.
+/// for each size and turn it is drawn at, up to a limit that gives a warning. An envelope around art
+/// without an image does not count.
 #[test]
 fn nested_patterns_are_written_again_only_for_bent_images_and_up_to_a_limit() {
-    use vectorcraft_doc::{Appearance, PatternDef, color::Paint};
+    use vectorcraft_doc::{Appearance, EnvelopeKind, PatternDef, color::Paint};
 
-    /// A black square, a bent image or an image whose corners were moved.
+    /// A black square, a bent image or an image whose corners were moved, or an envelope around a square
+    /// or an image.
     enum Art {
         Square,
         Bent,
         Distorted,
+        SquareInEnvelope,
+        ImageInEnvelope,
     }
+
+    let enveloped = |id, n: Node| {
+        let kind = NodeKind::Envelope {
+            content: vec![std::sync::Arc::new(n)],
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        std::sync::Arc::new(Node::new(id, kind))
+    };
 
     let tile = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
     let square = |id, r, paint| Node::path(id, craft_geom::shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0));
@@ -338,16 +354,23 @@ fn nested_patterns_are_written_again_only_for_bent_images_and_up_to_a_limit() {
         let id = d.layers[0].children().unwrap()[0].id;
         let image = d.layers[0].children().unwrap()[0].clone();
         let (inner_id, outer_id) = (d.alloc_id(), d.alloc_id());
+        let black = |id| square(id, tile.inset(-10.0), Paint::solid(vectorcraft_doc::color::Color::BLACK));
+        let flat_image = |id| {
+            let xf = Affine::translate((10.0, 10.0)) * Affine::scale(20.0);
+            let im = ImageObject { key: "pic".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+            Node::new(id, NodeKind::Image(Box::new(im)))
+        };
+        let content_id = d.alloc_id();
         let art = match art {
-            Art::Square => std::sync::Arc::new(square(inner_id, tile.inset(-10.0), Paint::solid(vectorcraft_doc::color::Color::BLACK))),
+            Art::Square => std::sync::Arc::new(black(inner_id)),
             Art::Bent => image,
             Art::Distorted => {
-                let xf = Affine::translate((10.0, 10.0)) * Affine::scale(20.0);
-                let im = ImageObject { key: "pic".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
-                let mut n = Node::new(inner_id, NodeKind::Image(Box::new(im)));
+                let mut n = flat_image(inner_id);
                 n.set_image_corners([(30.0, 10.0), (70.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y))).unwrap();
                 std::sync::Arc::new(n)
             }
+            Art::SquareInEnvelope => enveloped(inner_id, black(content_id)),
+            Art::ImageInEnvelope => enveloped(inner_id, flat_image(content_id)),
         };
         let mut inner = PatternDef::new("Inner", vec![art]);
         let fill = Paint::Pattern { pattern: "Inner".into(), xf: Affine::IDENTITY };
@@ -371,6 +394,8 @@ fn nested_patterns_are_written_again_only_for_bent_images_and_up_to_a_limit() {
     assert_eq!(written(Art::Square, &three, false), (3 + 1, false));
     assert_eq!(written(Art::Bent, &three, false), (3 + 3, false));
     assert_eq!(written(Art::Distorted, &three, false), (3 + 3, false));
+    assert_eq!(written(Art::SquareInEnvelope, &three, false), (3 + 1, false));
+    assert_eq!(written(Art::ImageInEnvelope, &three, false), (3 + 3, false));
     // The source holds the document's own pieces at any size.
     assert_eq!(written(Art::Bent, &three, true), (3 + 1, false));
     // A quarter turn keeps the page's axes.
@@ -380,6 +405,7 @@ fn nested_patterns_are_written_again_only_for_bent_images_and_up_to_a_limit() {
     // 256 placements have an inner tile of their own, and the others share one.
     let many: Vec<Affine> = (0..300).map(|i| Affine::scale(0.25 + 0.001 * f64::from(i))).collect();
     assert_eq!(written(Art::Square, &many, false), (300 + 1, false));
+    assert_eq!(written(Art::SquareInEnvelope, &many, false), (300 + 1, false));
     assert_eq!(written(Art::Bent, &many, false), (300 + 256 + 1, true));
 }
 

@@ -37,7 +37,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
-use crate::caches::PrintTilingInputs;
+use crate::caches::{PrintTilingInputs, first_paper};
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -204,6 +204,7 @@ pub(crate) struct WindowMemos {
     hidden_chars: HiddenChars,
     spelling: SpellingMarks,
     selection_marks: Option<super::selection::SelectionMarks>,
+    object_centers: Option<super::selection::ObjectCenters>,
 }
 
 impl WindowMemos {
@@ -213,6 +214,7 @@ impl WindowMemos {
         swap(&mut self.hidden_chars, &mut canvas.hidden_chars);
         swap(&mut self.spelling, &mut canvas.spelling);
         swap(&mut self.selection_marks, &mut canvas.selection_marks);
+        swap(&mut self.object_centers, &mut canvas.object_centers);
     }
 }
 
@@ -367,10 +369,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             vectorcraft_text::shared_layout_inputs(),
         ];
         let key = (key, stamp, inputs);
-        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| kept.key == key).and_then(|(kept, pages)| {
+        let first_paper = first_paper(&app.session, &st.doc);
+        let same_inputs = |kept: &PrintTilingInputs| kept.key == key && kept.first_paper == first_paper;
+        let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| same_inputs(kept)).and_then(|(kept, pages)| {
             let reads = reads_revision();
             // A process-wide change only prompts a comparison of this document's held reads.
-            if reads != kept.checked_reads && printtiling::held_reads(&st.doc) != kept.placed_reads {
+            if reads != kept.checked_reads && printtiling::held_reads(&app.session, &st.doc) != kept.placed_reads {
                 return None;
             }
             kept.checked_reads = reads;
@@ -379,12 +383,12 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
         let pages = kept.unwrap_or_else(|| {
             // Sample before scanning so changes during a scan still prompt a later comparison.
             let mut checked_reads = reads_revision();
-            let placed_reads = printtiling::held_reads(&st.doc);
-            let result = printtiling::pages(&st.doc);
+            let placed_reads = printtiling::held_reads(&app.session, &st.doc);
+            let result = printtiling::pages(&app.session, &st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
             let after = reads_revision();
             if after != checked_reads {
-                if printtiling::held_reads(&st.doc) == placed_reads {
+                if printtiling::held_reads(&app.session, &st.doc) == placed_reads {
                     checked_reads = after;
                 } else if let Some(ctx) = &app.ui_ctx {
                     // The layout may have missed the new read. Keep the earlier snapshot for the retry.
@@ -392,7 +396,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
                 }
             }
             let pages = Arc::new(result.unwrap_or_default());
-            app.canvas.print_tiling = Some((PrintTilingInputs { key, checked_reads, placed_reads }, Arc::clone(&pages)));
+            app.canvas.print_tiling = Some((PrintTilingInputs { key, first_paper, checked_reads, placed_reads }, Arc::clone(&pages)));
             pages
         });
         if ppd.is_some()
@@ -472,12 +476,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         // What live-effect plug-ins show belongs with the art, which Presentation Mode shows.
         let plugin = if super::shows_current(app, win) { plugin_marks(app) } else { Vec::new() };
         let marks = Marks { plugin, ..Marks::default() };
-        ArtMarks::new("Art marks", view, &marks).show_at(ui, ui.max_rect());
+        ArtMarks::new(tl!("Art marks"), view, &marks).show_at(ui, ui.max_rect());
         return;
     }
     let marks = marks_in(app, &view, win);
     let rect = ui.max_rect();
-    ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
+    ArtMarks::new(tl!("Art marks"), view, &marks).show_at(ui, rect);
     describe_guides(ui, &view, &marks.metric_guides, super::canvas_id(win));
     for (boxes, share) in [(&marks.tile_boxes, 1.0), (&marks.tile_boxes_dim, UNPRINTED_SHARE)] {
         if !boxes.is_empty() {
@@ -485,7 +489,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         }
     }
     if let (false, Some(color)) = (marks.slices.is_empty(), marks.slice_color) {
-        SliceOverlay::new("Slices", &marks.slices)
+        SliceOverlay::new(tl!("Slices"), &marks.slices)
             .color(color)
             .also_selected(&marks.slice_selected)
             .numbers(marks.slice_numbers)
@@ -496,7 +500,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     if !marks.hidden.is_empty() {
         // No frame is drawn, so no port takes the paper colour.
         let paper = DataColor::new(Color32::TRANSPARENT);
-        TextFrameMarks::new("Hidden characters", view, &[], DataColor::new(HIDDEN_BLUE), paper).hidden_characters(&marks.hidden).show_at(ui, rect);
+        TextFrameMarks::new(tl!("Hidden characters"), view, &[], DataColor::new(HIDDEN_BLUE), paper)
+            .hidden_characters(&marks.hidden)
+            .show_at(ui, rect);
     }
 }
 

@@ -1,0 +1,1 @@
+The MCP server marks a call as finished before it sends the reply. A request that a client sends right after the reply to a call longer than two seconds runs, where it could be refused with error `-32003` that named the call already answered.

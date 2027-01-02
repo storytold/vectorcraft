@@ -226,7 +226,7 @@ pub(super) fn asked(app: &mut VectorcraftApp, studio: &mut super::Studio, ctx: &
 fn tiles(ui: &mut Ui, uid: u64, doc: &Arc<Document>, items: &[ArtItem], characters: &[char]) {
     let source = keyed(items, |item: &ArtItem| item.id).with_text(|item| Cow::Borrowed(item.name.as_str()));
     let places: std::collections::HashMap<NodeId, usize> = items.iter().enumerate().map(|(place, item)| (item.id, place)).collect();
-    let _ = TileGrid::new(tl!("Characters in order")).select(SelectMode::Single).max_rows(TILE_ROWS).show_items(ui, &source, &mut |id, _| {
+    let grid = TileGrid::new(tl!("Characters in order")).select(SelectMode::Single).max_rows(TILE_ROWS).show_items(ui, &source, &mut |id, _| {
         let Some((place, item)) = places.get(id).and_then(|place| Some((*place, items.get(*place)?))) else { return Tile::new(String::new()) };
         let label = characters.get(place).map_or_else(|| tl!("None").to_owned(), char::to_string);
         let number = (place + 1).to_string();
@@ -241,6 +241,7 @@ fn tiles(ui: &mut Ui, uid: u64, doc: &Arc<Document>, items: &[ArtItem], characte
             store.paint(painter, rect, &state, &ThumbPaint::default());
         })
     });
+    crate::graphics::note_drawing(ui.ctx(), grid.response.response.id);
 }
 
 /// The characters, what happens to the art, and its scale; `fitted` is the scale the check gave the art.

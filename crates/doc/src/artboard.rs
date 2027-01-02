@@ -225,6 +225,12 @@ pub struct LockedArtboards<'a> {
 }
 
 impl LockedArtboards<'_> {
+    /// Use the new-art exemptions of the selection a command will run on.
+    pub fn with_new_art(mut self, selection: &crate::Selection) -> Self {
+        self.new_art.clone_from(&selection.new_art);
+        self
+    }
+
     /// No artboard is locked.
     pub fn is_empty(&self) -> bool {
         self.rects.is_empty()

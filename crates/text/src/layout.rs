@@ -13,7 +13,6 @@ use vectorcraft_doc::{
     PathAlign, PathEffect, RubyAlign, RubyPosition, SingleWordJustify, SourceSpacing, TextKind, TextObject,
 };
 
-use crate::GlyphBend;
 use crate::composer::{Breakpoint, Params, compose};
 use crate::fontdb::{FontDb, FontFace};
 use crate::hyphen::{Language, has_polytonic_letter, points_for};
@@ -23,7 +22,9 @@ use crate::shape::{
     Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
     soft_line_start, style_metrics, upright_spacing_scale,
 };
-use crate::{FirstBaseline, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign};
+use crate::{
+    BendEdges, FirstBaseline, GlyphBend, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign,
+};
 
 mod bidi;
 mod breaking;
@@ -36,6 +37,7 @@ mod shaped;
 mod vertical;
 mod warichu;
 
+pub use bidi::MirroredBytes;
 pub(crate) use bidi::{is_rtl, para_bidi, starts_bidi};
 pub(crate) use breaking::is_hanging_punctuation;
 use breaking::tab_advance;
@@ -49,9 +51,10 @@ pub use driver::{
 pub(crate) use driver::{fit_passes, layout_faces_per_call, line_pitch};
 #[cfg(test)]
 pub(crate) use driver::{layout_with_ruby_work_limit, with_ruby_work_limit};
+pub(crate) use flow::later_line_indents;
 #[cfg(test)]
 pub(crate) use on_path::{layout_trying_each_start, path_arrangements};
-pub use region::uses_shaped_frame;
+pub use region::{uses_shaped_frame, wraps_by_box};
 use vertical::{TcyStyle, stands_upright, tate_chu_yoko, upright_across, upright_cell, upright_centre, upright_extent, whole_character_widths};
 
 pub use driver::{envelope_ink, layout_inputs, register_envelope_ink, shared_layout_inputs};
@@ -270,6 +273,27 @@ struct Ctx<'a> {
     out: TextLayout,
 }
 
+/// The stretches of paragraph `r` of the text set in `runs` whose characters have a Character Direction, as
+/// byte ranges from `r.start` with their direction, in order; neighboring runs of one direction make one
+/// stretch.
+fn char_directions(runs: &[(Range<usize>, &CharStyle)], r: &Range<usize>) -> Vec<(Range<usize>, ParaDirection)> {
+    let mut out: Vec<(Range<usize>, ParaDirection)> = Vec::new();
+    // Only the paragraph's own runs (they are in order), not every run of the text.
+    let first = runs.partition_point(|(rr, _)| rr.end <= r.start);
+    for (rr, st) in runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
+        #[cfg(test)]
+        count_paragraph_run();
+        let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
+        let Some(d) = st.char_direction.filter(|_| a < b) else { continue };
+        let (a, b) = (a - r.start, b - r.start);
+        match out.last_mut() {
+            Some((prev, pd)) if *pd == d && prev.end == a => prev.end = b,
+            _ => out.push((a..b, d)),
+        }
+    }
+    out
+}
+
 impl Ctx<'_> {
     /// The index of the run whose style [`Self::style_at`] gives for byte `b`; `None` without runs.
     fn run_at(&self, b: usize) -> Option<usize> {
@@ -303,25 +327,9 @@ impl Ctx<'_> {
         }
     }
 
-    /// The stretches of paragraph `r` whose characters have a Character Direction, as byte ranges
-    /// from `r.start` with their direction, in order; neighboring runs of one direction make one
-    /// stretch.
+    /// [`char_directions`] of paragraph `r`.
     fn char_directions(&self, r: &Range<usize>) -> Vec<(Range<usize>, ParaDirection)> {
-        let mut out: Vec<(Range<usize>, ParaDirection)> = Vec::new();
-        // Only the paragraph's own runs (they are in order), not every run of the text.
-        let first = self.runs.partition_point(|(rr, _)| rr.end <= r.start);
-        for (rr, st) in self.runs.iter().skip(first).take_while(|(rr, _)| rr.start < r.end) {
-            #[cfg(test)]
-            count_paragraph_run();
-            let (a, b) = (rr.start.max(r.start), rr.end.min(r.end));
-            let Some(d) = st.char_direction.filter(|_| a < b) else { continue };
-            let (a, b) = (a - r.start, b - r.start);
-            match out.last_mut() {
-                Some((prev, pd)) if *pd == d && prev.end == a => prev.end = b,
-                _ => out.push((a..b, d)),
-            }
-        }
-        out
+        char_directions(&self.runs, r)
     }
 
     /// Set the Greek glyphs `v` of paragraph `r` to break at the polytonic patterns when the paragraph
@@ -523,9 +531,7 @@ impl Ctx<'_> {
         }
         self.finish_shaping(&mut marker, |_| &st);
         let Some(last) = marker.last() else { return 0 };
-        let mut tab = last.clone();
-        tab.ch = '\t';
-        tab.gid = 0;
+        let mut tab = SGlyph { ch: '\t', gid: 0, mark: false, ..last.clone() };
         tab.turn = None;
         tab.flat_turn_center = None;
         tab.dx = 0.0;
@@ -569,9 +575,7 @@ impl Ctx<'_> {
     fn glyph_colour(&self, g: &SGlyph) -> Option<crate::colr::ColourContent> {
         let st = self.style_at(g.byte);
         let foreground = crate::colr::Foreground::from_paint(&st.fill, self.opts.color_glyph_ink_links);
-        self.db
-            .glyph_colour(&g.face, g.gid, foreground, stroke_color(st))
-            .or_else(|| self.db.glyph_image(&g.face, g.gid).map(crate::colr::ColourContent::Image))
+        self.db.drawn_colour(&g.face, g.gid, foreground, stroke_color(st))
     }
 
     fn emit(&mut self, g: &SGlyph, pre: Affine, origin: Point, angle: f64, advance: f64, line: usize) {
@@ -703,10 +707,13 @@ impl Ctx<'_> {
             // taken off before the turn and put back after it.
             let shift = pre * Point::new(0.0, -g.bshift) - pre * Point::ZERO;
             let (shift, unshift) = (Affine::translate(shift), Affine::translate(-shift));
+            // Where the glyph is drawn down the column: `origin` moved by the space a line sets
+            // before the glyph, or back into a gap that closes before it.
+            let at = pre.translation().x;
             if let Some((_, _, turn, after)) = cluster.filter(|c| c.0 == g.byte && c.1 == next && after_base && g.len > 0) {
                 // A later glyph of an upright glyph's cluster: set after it as the shaper placed
                 // it, and turned with it.
-                m = shift * turn * Affine::translate((after - origin.x, 0.0)) * unshift * m;
+                m = shift * turn * Affine::translate((after - at, 0.0)) * unshift * m;
                 in_cell_before = true;
                 self.upright_cluster = Some((g.byte, next + 1, turn, after));
             } else {
@@ -718,13 +725,16 @@ impl Ctx<'_> {
                 // A leading space taken off moves it up the column after the turn, and the space
                 // before a column's first character down it (moving the turning point instead
                 // would move it across the column too).
+                let middle = Vec2::new(at + cell * 0.5, origin.y - upright_centre(g, cell));
                 let turn = Affine::translate((g.kern_shift - g.lead, upright_across(g, em)))
-                    * Affine::rotate_about(-std::f64::consts::FRAC_PI_2, Point::new(origin.x + cell * 0.5, origin.y - upright_centre(g, cell)));
+                    * Affine::translate(middle)
+                    * craft_geom::rotate_deg(-90.0)
+                    * Affine::translate(-middle);
                 m = shift * turn * unshift * m;
                 // Its own advance across, from where the cell centres it: where the shaper set the
                 // next glyph of its cluster.
                 let across = g.face.advance(g.gid) * g.sx;
-                self.upright_cluster = (g.len > 0).then_some((g.byte, next + 1, turn, origin.x + (cell - across) * 0.5 + across));
+                self.upright_cluster = (g.len > 0).then_some((g.byte, next + 1, turn, at + (cell - across) * 0.5 + across));
             }
         }
         let outline = if src.elements().is_empty() || blank {
@@ -840,9 +850,7 @@ impl Ctx<'_> {
     /// cluster when harakat are coloured or hidden apart from their letters.
     fn emit_kashida(&mut self, g: &SGlyph, kind: Kashida, len: f64, at: Point, line: usize) {
         let Some((gid, t)) = kashida::tatweel(g) else { return };
-        let mut k = g.clone();
-        k.gid = gid;
-        k.adv = t;
+        let mut k = SGlyph { gid, adv: t, mark: false, ..g.clone() };
         k.turn = None;
         k.flat_turn_center = None;
         k.dx = 0.0;
@@ -906,6 +914,7 @@ mod emit_kashida_mark_last {
             len: 2,
             run: 0,
             adv: 10.0,
+            mark: false,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -983,6 +992,7 @@ mod emit_kashida_mark_last {
             len: 4,
             run: 1,
             adv: 0.0,
+            mark: true,
             tracking: 0.0,
             dx: 0.0,
             dy: 0.0,
@@ -1057,8 +1067,7 @@ mod emit_kashida_mark_last {
             out: TextLayout::default(),
         };
         // Simulate the pre-fix path: clone run from the mark glyph only.
-        let mut k = g.clone();
-        k.gid = tat_gid;
+        let mut k = SGlyph { gid: tat_gid, mark: false, ..g.clone() };
         k.len = 0;
         k.ch = kashida::TATWEEL;
         // k.run stays 1 — what emit_kashida did before the fix.

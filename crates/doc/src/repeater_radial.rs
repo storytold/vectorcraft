@@ -229,7 +229,7 @@ pub struct PolygonalSpec {
 }
 
 /// Draw an open polygonal spiral, with optional quadratic sides and rounded joins.
-/// Returns `None` if the requested spiral exceeds the guide budget.
+/// Returns `None` if the requested spiral exceeds the guide budget or has a point that is not finite.
 pub fn polygonal_guide(extent: RadialExtent, spec: PolygonalSpec) -> Option<BezPath> {
     let mut work = MAX_GUIDE_POINTS;
     checked_polygonal_guide(extent, spec, &mut work)
@@ -285,7 +285,8 @@ pub(crate) fn checked_polygonal_guide(extent: RadialExtent, spec: PolygonalSpec,
             path.quad_to(end, end.lerp(points[edge + 2], round));
         }
     }
-    Some(path)
+    // The control point of a bent side can overflow where both ends of the side are finite.
+    path.is_finite().then_some(path)
 }
 
 /// Draw equally spaced arms, curving through `twirl` radians as they move away from the center.
@@ -574,6 +575,15 @@ mod tests {
         assert!(forward[4].distance(Point::new(0.0, EXTENT.outer)) < 1e-9);
         let reversed = line_points(polygonal_guide(EXTENT, PolygonalSpec { spiral: SpiralSpec { reversed: true, ..spiral }, ..spec }).unwrap());
         assert!(reversed.iter().eq(forward.iter().rev()));
+    }
+
+    #[test]
+    fn a_polygonal_spiral_with_an_overflowing_bend_is_refused() {
+        // A side of the triangle is longer than the largest number, and its ends are not.
+        let extent = RadialExtent { inner: 1.6e308, outer: 1.7e308, ..EXTENT };
+        let spec = |bending| PolygonalSpec { spiral: SpiralSpec { gap: 1e307, ..SPIRAL }, sides: 3, bending, spinning: 0.0, corner: 0.0 };
+        assert!(polygonal_guide(extent, spec(0.0)).is_some_and(|path| path.is_finite() && path.elements().len() > 3));
+        assert_eq!(polygonal_guide(extent, spec(1.0)), None);
     }
 
     #[test]

@@ -22,7 +22,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
     if ["path", "data", "dataBase64"].iter().any(|k| p.get(k).is_some()) {
         return check(app, p.clone());
     }
-    let request = PickRequest::open("script").filter("Scripts", scripts::EXTS);
+    let request = PickRequest::open("script").filter(file_asks::filter_name(crate::i18n::current(), "Scripts"), scripts::EXTS);
     Ok(file_asks::ask(app, request, Owner::Free, |app, picked| {
         let params = match picked {
             Picked::Contents(files) => files.first().map(|(name, bytes)| scripts::check_bytes_params(name, bytes)),
@@ -166,6 +166,13 @@ fn push(groups: &mut Vec<ReportGroup>, heading: &str, notes: Vec<ReportNote>) {
     }
 }
 
+/// The text saying that a limit kept an included file from being read, when the report `r` counts
+/// more such includes (`includesLimited`) than those among the ones `shown` that have that status.
+pub(crate) fn limit_unlisted(r: &Value, shown: &[Value]) -> Option<&'static str> {
+    let listed = shown.iter().filter(|i| i["status"] == "limit").count() as u64;
+    status_label("limit").filter(|_| r["includesLimited"].as_u64().is_some_and(|n| n > listed))
+}
+
 /// The groups of a script's report: its name over what it needs, then each section that has entries.
 fn groups(r: &Value) -> Vec<ReportGroup> {
     let name = r["name"].as_str().unwrap_or_default();
@@ -223,7 +230,8 @@ fn groups(r: &Value) -> Vec<ReportGroup> {
         let detail = [status.to_string(), place(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         note(i["value"].as_str().unwrap_or_default(), true, &detail)
     });
-    push(&mut groups, tl!("Includes"), includes.collect());
+    let unlisted = limit_unlisted(r, list(r, "includes")).map(|text| note(text, false, ""));
+    push(&mut groups, tl!("Includes"), includes.chain(unlisted).collect());
 
     let problems = list(r, "problems").iter().filter_map(|p| {
         let label = p["code"].as_str().and_then(problem_label)?;

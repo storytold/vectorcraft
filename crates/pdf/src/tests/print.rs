@@ -1286,6 +1286,37 @@ fn an_overprinting_object_hides_the_members_below_it_in_a_knockout_group_on_ever
     assert_eq!(black(&d), [[80.0, 0.0]; 2], "a layer is one element, and the group in it keeps its black member");
 }
 
+/// On a page that is a knockout group, a layer is one element that hides what is below it. A layer that does not print
+/// does so too in a job that prints it.
+#[test]
+fn a_layer_that_a_job_prints_against_its_setting_hides_the_page_members_below_it() {
+    use vectorcraft_doc::{Knockout, NodeId};
+    let mut d = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.5)))]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    d.page_knockout = true;
+    let fill = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let left = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut yellow = Node::path(NodeId(901), left, Appearance::basic(fill, Paint::None, 0.0));
+    yellow.appearance.fill_mut().unwrap().overprint = true;
+    let mut layer = Node::layer(NodeId(902), "Notes", vectorcraft_doc::LayerColor::Preset(1));
+    (layer.knockout, layer.blend) = (Knockout::Off, BlendMode::Multiply);
+    layer.children_mut().unwrap().push(Arc::new(yellow));
+    if let NodeKind::Layer { printable, .. } = &mut layer.kind {
+        *printable = false;
+    }
+    d.layers.push(Arc::new(layer));
+    for (layers, over) in [("visiblePrintable", 50.0), ("visible", 0.0), ("all", 0.0)] {
+        for postscript in [false, true] {
+            let set = settings(json!({"output": {"mode": "separations"}, "printLayers": layers}));
+            let plan = plan(&d, &PrintOptions { settings: set, postscript, ..Default::default() }).unwrap();
+            let sheet = plan.sheets.iter().find(|s| s.ink.as_ref().is_some_and(|i| i.name == "Black")).unwrap();
+            let page = render_region(&plan.plates[sheet.plate.unwrap()], Rect::new(0.0, 0.0, 200.0, 100.0), 1.0);
+            let black = [50, 150].map(|x| (f64::from(255 - page.over_white(x, 50)[0]) / 2.55).round());
+            assert_eq!(black, [over, 50.0], "{layers}, PostScript {postscript}");
+        }
+    }
+}
+
 /// A clip group's members get knockout shapes for lost paint, while its clipping path is kept as a path.
 #[test]
 fn an_overprinting_clipping_path_gets_no_knockout_shape() {
@@ -1407,6 +1438,44 @@ fn a_plate_counts_paint_lost_from_a_hidden_symbol_root() {
     };
     let hidden_child = Arc::new(Node { visible: false, ..Node::group(NodeId(911), vec![art.clone()]) });
     assert_eq!([shapes(art), shapes(hidden_child)], [1, 0]);
+}
+
+/// A symbol gets a knockout shape for the paint its art loses only when that art draws it: the tiles of a hidden row, also
+/// one that an instance gives another pattern, draw nothing.
+#[test]
+fn a_plate_leaves_out_paint_lost_in_the_tiles_of_a_hidden_row() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    use vectorcraft_doc::{AppearanceItem, FillLayer, Knockout, NodeId, Symbol};
+
+    let square = |id: u64, fill: FillLayer| {
+        let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), look)
+    };
+    let process = |yellow: f32, black: f32| FillLayer::new(Paint::solid(Color::cmyk(0.0, 0.0, yellow, black)));
+    let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
+    let shapes = |shown: bool, row: &str, given: Option<&str>| {
+        let mut d = doc(100.0, 100.0, &[]);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let lost = FillLayer { overprint: true, ..process(1.0, 0.0) };
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Yellow", vec![Arc::new(square(920, lost))]));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Black", vec![Arc::new(square(921, process(0.0, 1.0)))]));
+        let mut art = square(910, FillLayer { opacity: 0.5, ..process(0.0, 1.0) });
+        art.appearance.items.push(AppearanceItem::Fill(FillLayer { visible: shown, ..FillLayer::new(tiles(row)) }));
+        d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Default::default() });
+        if let Some(name) = given {
+            instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(tiles(name)), ..Default::default() });
+        }
+        let mut group = Node::group(NodeId(900), vec![Arc::new(instance)]);
+        group.knockout = Knockout::On;
+        d.insert(d.default_layer(), 0, group).unwrap();
+        let black = crate::print::separate_prepared_art(&d, &settings(json!({"output":{"mode":"separations"}})), "Black");
+        let mut count = 0;
+        black.layers[0].walk(&mut |n| count += usize::from(vectorcraft_doc::overprint::only_knocks_out(n)));
+        count
+    };
+    assert_eq!([true, false].map(|shown| shapes(shown, "Yellow", None)), [1, 0]);
+    assert_eq!([true, false].map(|shown| shapes(shown, "Black", Some("Yellow"))), [1, 0]);
 }
 
 /// On a spot plate Difference is Normal: art without the ink knocks out the ink below it, unless it
@@ -1696,6 +1765,44 @@ fn an_in_rip_pdf_page_converts_brush_art_with_the_other_art() {
     let [converted, art, nib] = painted(false);
     assert_ne!(converted, fill, "the profile converts the fill");
     assert_eq!((art, nib), (converted, converted), "brush art converts as the fill does");
+}
+
+/// On an In-RIP page, too, the effects in a symbol that a brush stamps apply to its source colors: the stamps
+/// print the inks that the same pieces print as objects.
+#[test]
+fn an_in_rip_page_applies_the_effects_in_a_stamped_symbol_before_its_inks() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{Effect, NodeId, Symbol};
+
+    let printed = |hue: Option<f64>| {
+        let mut brushed = doc(200.0, 100.0, &[]);
+        let red = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.1)), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), red);
+        art.appearance.effects =
+            hue.map(|hue| Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": hue}), visible: true }).into_iter().collect();
+        brushed.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+        let art = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: craft_geom::Affine::IDENTITY });
+        let brush = Brush { name: "Stamps".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some(brush.name.clone());
+        let line = Node::path(brushed.alloc_id(), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
+        let path = line.path_data().unwrap().to_bezpath();
+        let mut objects = brushed.clone();
+        for mut piece in vectorcraft_brush::stroke_pieces(&brushed, &brush, &path, line.appearance.stroke().unwrap()) {
+            piece.id = objects.alloc_id();
+            objects.insert(objects.default_layer(), usize::MAX, piece).unwrap();
+        }
+        brushed.insert(brushed.default_layer(), 0, line).unwrap();
+        vectorcraft_brush::store(&mut brushed, &[brush]);
+        [brushed, objects].map(|d| {
+            let report = job(&d, json!({"output": {"mode": "inRipSeparations"}}));
+            pages(&report.bytes).remove(0).1.into_iter().map(|(_, paint)| paint.color().unwrap()).collect::<Vec<_>>()
+        })
+    };
+    let [brushed, objects] = printed(Some(120.0));
+    assert!(!brushed.is_empty());
+    assert_eq!(brushed, objects);
+    assert_ne!(brushed, printed(None)[0], "the stamps print other inks without the effect");
 }
 
 #[test]

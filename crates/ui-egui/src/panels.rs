@@ -21,7 +21,6 @@ pub mod concept_vector;
 pub mod css_properties;
 pub mod discover;
 pub mod doc_info;
-pub mod find_replace_art;
 pub mod flattener_preview;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fonts;
@@ -57,6 +56,7 @@ pub(crate) mod rename_key {
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
+pub mod search_replace;
 pub mod separations;
 pub mod stroke;
 pub mod svg_interactivity;
@@ -804,7 +804,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "paraStyles" => text_styles::show(app, ui, text_styles::Kind::Para),
         "magicWand" => magic_wand::show(app, ui),
         "tabs" => tabs::show(app, ui),
-        find_replace_art::ID => find_replace_art::show(app, ui),
+        search_replace::ID => search_replace::show(app, ui),
         flattener_preview::ID => flattener_preview::show(app, ui),
         "attributes" => attributes::show(app, ui),
         svg_interactivity::ID => svg_interactivity::show(app, ui),
@@ -922,6 +922,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("charStyles", text_styles, text_styles::Kind::Char),
     menu!("paraStyles", text_styles, text_styles::Kind::Para),
     menu!("magicWand", magic_wand),
+    menu!(search_replace::ID, search_replace),
     menu!("tabs", tabs),
     menu!("libraries", libraries),
     menu!(flattener_preview::ID, flattener_preview),
@@ -979,6 +980,13 @@ pub(crate) fn panel_menu_states(app: &VectorcraftApp, states: &mut CommandStates
     }
     crate::canvas::task_bar::menu_states(app, states);
     crate::edit_toolbar::menu_states(app, states);
+}
+
+/// Whether a panel's menu lists the command `id`, which no command catalog has to hold.
+pub(crate) fn in_panel_menu(app: &VectorcraftApp, id: &str) -> bool {
+    let mut states = CommandStates::default();
+    panel_menu_states(app, &mut states);
+    states.get(&CommandRef::new(id)).is_some()
 }
 
 /// Names the panel menu rows `rows` in `states`, each by its English label shown in the UI language: a row the menu bar
@@ -1078,7 +1086,9 @@ pub(crate) struct PaintInputs {
     /// member chosen in them; selected anchors and segments do not change the paints.
     selection: (Vec<NodeId>, Option<NodeId>, Option<vectorcraft_doc::SymbolPart>, Option<NodeId>),
     item: Option<usize>,
-    tool: (bool, bool),
+    /// Whether the tool paints with the fill and the stroke for new art, and whether it is the Gradient tool, for which
+    /// the proxies follow the gradient it shows.
+    tool: (bool, bool, bool),
     /// Whether a selected object is a gradient mesh or could hold one, which the document revision
     /// and the selection settle.
     may_hold_mesh: bool,
@@ -1088,6 +1098,10 @@ pub(crate) struct PaintInputs {
 }
 
 impl PaintInputs {
+    fn tool(s: &vectorcraft_engine::Session) -> (bool, bool, bool) {
+        (s.tool_paints(false), s.tool_paints(true), s.tool_id() == "gradient")
+    }
+
     /// The inputs of the active document; `None` without one.
     fn of(app: &VectorcraftApp) -> Option<Self> {
         let s = &app.session;
@@ -1099,7 +1113,7 @@ impl PaintInputs {
             revision: st.revision,
             selection: (st.selection.objects.clone(), st.selection.target, st.selection.symbol_part.clone(), st.selection.on_path_member),
             item: s.appearance_item(),
-            tool: (s.tool_paints(false), s.tool_paints(true)),
+            tool: Self::tool(s),
             may_hold_mesh,
             mesh_points: mesh_picks(app, may_hold_mesh),
             characters: s.proxy_text_selection(),
@@ -1115,7 +1129,7 @@ impl PaintInputs {
         self.uid == st.uid
             && self.revision == st.revision
             && self.item == s.appearance_item()
-            && self.tool == (s.tool_paints(false), s.tool_paints(true))
+            && self.tool == Self::tool(s)
             && self.selection.0 == st.selection.objects
             && self.selection.1 == st.selection.target
             && self.selection.2 == st.selection.symbol_part
@@ -1327,12 +1341,9 @@ pub(crate) fn active_paint(app: &VectorcraftApp) -> Paint {
     if app.session.fill_active { f } else { s }
 }
 
-/// A command's label and its current shortcut in this window, as a tool's tip names its key.
+/// A command's label and its current shortcuts in this window, as a tool's tip names its keys.
 fn with_key(ctx: &egui::Context, label: &str, id: &str) -> String {
-    match craft::ui::runtime::commands::chord(ctx, &crate::keymap::command_of(id)) {
-        Some(chord) => format!("{label} ({})", chord.display(crate::keymap::platform())),
-        None => label.to_owned(),
-    }
+    crate::keymap::with_keys(label, &craft::ui::runtime::commands::chords(ctx, &crate::keymap::command_of(id)))
 }
 
 /// The two wells and the Swap and Default buttons, with their current keys and the wells' double-click action.
@@ -1603,7 +1614,7 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         && paint.color().is_some()
         && !paint.is_registration()
     {
-        app.status(tl!("A linked color swatch can only be applied in its own document."));
+        app.status("A linked color swatch can only be applied in its own document.");
         return;
     }
     let cmd = if well == Well::Primary { "paint.setFill" } else { "paint.setStroke" };
@@ -1808,7 +1819,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut sampled = None;
     Row::new().show(ui, |ui, _| {
         let views = [
-            ("swatch-book", tl!("Swatches"), ChipView::Swatches),
+            ("dc-swatches-panel", tl!("Swatches"), ChipView::Swatches),
             ("palette", tl!("Color Mixer (Shift-click the chip)"), ChipView::Mixer),
             ("dc-gradient", tl!("Gradient"), ChipView::Gradient),
         ];
@@ -2162,7 +2173,7 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
     let press_id = ui.scope_id().with(("recent-colors", "secondary-press"));
     // Measuring passes share the row's ID and input; leave the remembered press for the drawing pass.
     if !ui.is_sizing_pass() {
-        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<(Option<u64>, usize, Color)>>(press_id)).flatten();
+        let mut pressed_on = secondary_press::<(Option<u64>, usize, Color)>(ui.ctx(), press_id);
         for event in ui.input(|i| i.events.clone()) {
             match event {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
@@ -2184,10 +2195,30 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
                 _ => {}
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+        keep_secondary_press(ui.ctx(), press_id, pressed_on);
     }
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     picked.and_then(|i| stored.get(i).copied())
+}
+
+/// Where [`keep_secondary_press`] keeps a press.
+fn secondary_press_slot() -> egui::Id {
+    egui::Id::unique("chip-row-secondary-press")
+}
+
+/// The secondary press on a chip of the row `row`, as [`keep_secondary_press`] kept it.
+pub(crate) fn secondary_press<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, row: egui::Id) -> Option<T> {
+    ctx.data(|d| d.get_temp::<(egui::Id, T)>(secondary_press_slot())).filter(|(of, _)| *of == row).map(|(_, pressed)| pressed)
+}
+
+/// Keeps the secondary press on a chip of the row `row`, or forgets that row's press. All rows of one kind share one
+/// slot, as a row's id can change with the document or the window it shows in.
+pub(crate) fn keep_secondary_press<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, row: egui::Id, pressed: Option<T>) {
+    if let Some(pressed) = pressed {
+        ctx.data_mut(|d| d.insert_temp(secondary_press_slot(), (row, pressed)));
+    } else if secondary_press::<T>(ctx, row).is_some() {
+        ctx.data_mut(|d| d.remove::<(egui::Id, T)>(secondary_press_slot()));
+    }
 }
 
 /// A colour as command JSON, keeping its model.
@@ -2459,6 +2490,30 @@ mod tests {
         current_paints(&app);
         app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
         assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#00ff00".into()), "a new default shows at once");
+    }
+
+    /// With the Gradient tool the proxies show the gradient the tool edits, so they are read again as it is picked and
+    /// left, which changes nothing in the document.
+    #[test]
+    fn proxy_paints_follow_the_gradient_tool() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        for (x, paint) in [(10, json!({"color": "#ff0000"})), (60, json!({"gradient": {"kind": "linear"}}))] {
+            app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 40, "height": 40})).unwrap();
+            app.run("paint.setFill", paint).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        for tool in ["selection", "gradient", "selection"] {
+            app.select_tool(tool);
+            assert_eq!(app.session.tool_id(), tool);
+            assert_eq!(current_paints(&app), app.session.proxy_paints(), "{tool}");
+        }
+        app.select_tool("gradient");
+        let shown = current_paints(&app);
+        app.select_tool("selection");
+        assert_ne!(current_paints(&app), shown, "the first object's solid fill shows again");
     }
 
     #[test]
@@ -2766,7 +2821,7 @@ mod tests {
                 if different_drawing {
                     assert_eq!(current_paints(&app), initial, "spot={spot}, collision={collision}");
                     assert_eq!(target.history.undo.len(), initial_undo);
-                    assert_eq!(app.ui.status, tl!("A linked color swatch can only be applied in its own document."));
+                    assert_eq!(app.ui.status, "A linked color swatch can only be applied in its own document.");
                 } else {
                     let linked = target.doc.tint_paint(name, 1.0).unwrap();
                     assert_eq!(current_paints(&app), (linked.clone(), linked));

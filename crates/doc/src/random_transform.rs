@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::{Appearance, Effect, Node, NodeId, NodeKind, RepeatKind, Shared};
+use crate::stored_art::ComparedCopyIds;
+use crate::{Appearance, ChangedMasks, Effect, GraphSpec, Node, NodeId, NodeKind, RepeatKind, Shared};
 
 /// The Transform effect's id.
 const TRANSFORM: &str = "distort.transform";
@@ -29,27 +30,45 @@ pub const RANDOM_SETTLED: &str = "randomSettled";
 /// The Transform effects among them take the shares of the object too.
 pub const RASTER_BEFORE: &str = "_rasterEffects";
 
-/// Number param (also accepts numeric strings such as `"10 pt"`); non-finite → default.
-pub fn num(p: &Value, key: &str, default: f64) -> f64 {
-    match p.get(key) {
-        Some(Value::Number(n)) => n.as_f64(),
-        Some(Value::String(s)) => {
+/// The number that an effect reads `v` as: a number, the number that text such as `"10 pt"` starts with, or
+/// 1 or 0 for `true` or `false`. `None` for any other value, or a number that is not finite.
+pub fn read_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
             let t: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')).collect();
             t.parse().ok()
         }
-        Some(Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
         _ => None,
     }
     .filter(|v| v.is_finite())
-    .unwrap_or(default)
 }
 
-pub fn flag(p: &Value, key: &str, default: bool) -> bool {
-    match p.get(key) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        _ => default,
+/// Parameter `key` of the effect params `p` as a number ([`read_number`]). `None` without a readable one,
+/// for which the effect draws with its own default.
+pub fn number(p: &Value, key: &str) -> Option<f64> {
+    p.get(key).and_then(read_number)
+}
+
+/// [`number`], or `default` without a readable one.
+pub fn num(p: &Value, key: &str, default: f64) -> f64 {
+    number(p, key).unwrap_or(default)
+}
+
+/// The switch that an effect reads `v` as: `true` or `false`, or a number, which is on unless it is 0. `None`
+/// for any other value.
+pub fn read_switch(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) => Some(n.as_f64().is_some_and(|v| v != 0.0)),
+        _ => None,
     }
+}
+
+/// Parameter `key` of the effect params `p` as a switch ([`read_switch`]), or `default` without a readable one.
+pub fn flag(p: &Value, key: &str, default: bool) -> bool {
+    p.get(key).and_then(read_switch).unwrap_or(default)
 }
 
 /// How many copies the Transform effect with params `p` makes, at most 1,000. It makes none with its
@@ -359,6 +378,70 @@ pub fn settle_where(n: &mut Node, picks: &dyn Fn(NodeId) -> bool) {
     }
 }
 
+/// `art` with the random Transform effects of its objects, those in opacity masks too, at the values that the
+/// objects take by their ids ([`settle_own`]): definitions that differ only in ids draw the same when this gives
+/// the same for both. A blend with a random effect in its keys keeps them, since its steps are drawn with id 0,
+/// and becomes a group of the blend and of copies of the keys with their values, which have ids of their own
+/// there. The sources of a repeat stay. So do the objects in a graph that `redrawn` takes: they get other ids each
+/// time it is drawn.
+pub fn settled_to_compare(art: &[Arc<Node>], redrawn: &dyn Fn(&GraphSpec) -> bool) -> Vec<Arc<Node>> {
+    let (mut masks, mut keys) = (ChangedMasks::default(), SettledKeys::default());
+    art.iter().map(|n| with_own_shares(n, redrawn, &mut masks, Some(&mut keys)).unwrap_or_else(|| n.clone())).collect()
+}
+
+/// What [`settled_to_compare`] keeps for the copies of the keys of blends.
+#[derive(Default)]
+struct SettledKeys {
+    /// The opacity masks in keys changed so far.
+    masks: ChangedMasks,
+    ids: ComparedCopyIds,
+}
+
+/// `n` as [`settled_to_compare`] gives it, or `None` when it stays as it is. `masks` has the opacity masks
+/// changed so far. Without `keys`, `n` is in a key of a blend, and the keys of the blends in `n` settle in their
+/// place.
+fn with_own_shares(
+    n: &Arc<Node>,
+    redrawn: &dyn Fn(&GraphSpec) -> bool,
+    masks: &mut ChangedMasks,
+    mut keys: Option<&mut SettledKeys>,
+) -> Option<Arc<Node>> {
+    let mut own = settled(n).map(Arc::new);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && let Some(art) = masks.changed(&mask.art, |art, masks| with_own_shares(art, redrawn, masks, keys.as_deref_mut()))
+        && let Some(mask) = Arc::make_mut(own.get_or_insert_with(|| n.clone())).extras_mut().mask.as_mut()
+    {
+        mask.art = art;
+    }
+    if matches!(n.kind, NodeKind::Repeat(_)) || n.extras().graph.as_deref().is_some_and(redrawn) {
+        return own;
+    }
+    if matches!(n.kind, NodeKind::Blend { .. })
+        && let Some(SettledKeys { masks, ids }) = keys
+    {
+        let settled: Vec<_> = n.children().into_iter().flatten().map(|key| with_own_shares(key, redrawn, masks, None)).collect();
+        if settled.iter().all(Option::is_none) {
+            return own;
+        }
+        // With ids of their own, what names an object of the blend by its id does not find two of them.
+        let keys = settled.into_iter().zip(n.children().into_iter().flatten()).map(|(settled, key)| {
+            let mut key = settled.unwrap_or_else(|| key.clone());
+            ids.number(&mut key);
+            key
+        });
+        let blend = own.unwrap_or_else(|| n.clone());
+        return Some(Arc::new(Node::group(NodeId(0), std::iter::once(blend).chain(keys).collect())));
+    }
+    for (at, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(changed) = with_own_shares(child, redrawn, masks, keys.as_deref_mut())
+            && let Some(child) = Arc::make_mut(own.get_or_insert_with(|| n.clone())).children_mut().and_then(|children| children.get_mut(at))
+        {
+            *child = changed;
+        }
+    }
+    own
+}
+
 /// [`settle_deep`], for hidden effects too, for `n` and for the art of the opacity masks in it, but those
 /// in the sources of a repeat: their art has id 0 in the copies. In the steps of a blend it keeps its ids.
 fn settle_with_masks(n: &mut Node, room: BlendRoom, placement: &Placement<'_>) {
@@ -425,6 +508,27 @@ mod tests {
         let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         n.appearance.effects = effects;
         n
+    }
+
+    #[test]
+    fn a_number_is_read_from_text_and_a_switch_from_a_number() {
+        for (value, number_of, on) in [
+            (json!(2.5), Some(2.5), true),
+            (json!(0), Some(0.0), false),
+            (json!(" -10 pt"), Some(-10.0), false),
+            (json!("wide"), None, false),
+            (json!("1e999"), None, false),
+            (json!(true), Some(1.0), true),
+            (json!(false), Some(0.0), false),
+            (json!(null), None, false),
+            (json!([3]), None, false),
+        ] {
+            let params = json!({"key": value});
+            assert_eq!((number(&params, "key"), flag(&params, "key", false)), (number_of, on), "{params}");
+            assert_eq!(num(&params, "key", 7.0), number_of.unwrap_or(7.0), "{params}");
+        }
+        assert_eq!((number(&json!({}), "key"), number(&json!(null), "key")), (None, None));
+        assert!(flag(&json!({"key": "off"}), "key", true), "text is no switch");
     }
 
     /// Text counts as the number it holds, and part of a copy is none.
@@ -618,5 +722,38 @@ mod tests {
         let mask = &masked.extras().mask.as_ref().unwrap().art;
         assert_eq!(num(&mask.appearance.effects[0].params, "moveH", 0.0), 30.0 * share(9, 2));
         assert_eq!(blended, &blend);
+    }
+
+    /// Art to compare holds the values its objects take by their ids. A mask that objects share stays shared, the
+    /// keys of a blend are there with Random on and with their values, and the sources of a repeat stay. The
+    /// objects of a graph stay when the graph is drawn again.
+    #[test]
+    fn compared_art_holds_the_values_of_its_objects() {
+        let random = |id| square(id, vec![transform(json!({"moveH": 30, "random": true}))]);
+        let moved = |n: &Node| (num(&n.appearance.effects[0].params, "moveH", 0.0), flag(&n.appearance.effects[0].params, "random", true));
+        let mask = crate::OpacityMask::new(random(9), true);
+        let masked = [8, 10].map(|id| Arc::new(random(id).with_mask(Some(Box::new(mask.clone())))));
+        let blend = Arc::new(Node::new(NodeId(13), NodeKind::Blend { children: vec![random(11).into(), random(12).into()], spec: Box::default() }));
+        let repeat = Arc::new(Node::new(NodeId(15), NodeKind::Repeat(crate::RepeatSpec::radial(vec![random(14).into()], 3, None))));
+        let mut graph = Node::group(NodeId(17), vec![random(16).into()]);
+        graph.extras_mut().graph = Some(Box::default());
+        let children = vec![masked[0].clone(), masked[1].clone(), blend.clone(), repeat.clone(), graph.into()];
+        let art = [Arc::new(Node::group(NodeId(7), children))];
+        for redrawn in [false, true] {
+            let settled = settled_to_compare(&art, &|_| redrawn);
+            let [a, b, blended, repeated, graph] = settled[0].children().unwrap().as_slice() else { panic!("five members") };
+            let [blended, first, second] = blended.children().unwrap().as_slice() else { panic!("the blend and two keys") };
+            assert_eq!([first, second].map(|key| moved(key)), [11, 12].map(|id| (30.0 * share(id, 2), false)));
+            assert!(first.id.0 > 17 && second.id.0 > 17 && first.id != second.id, "a link by id finds the key in the blend");
+            assert_eq!([a, b].map(|n| moved(n)), [8, 10].map(|id| (30.0 * share(id, 2), false)));
+            let [a, b] = [a, b].map(|n| &n.extras().mask.as_ref().unwrap().art);
+            assert_eq!(moved(a), (30.0 * share(9, 2), false));
+            assert!(Arc::ptr_eq(a, b), "one mask");
+            assert_eq!([blended, repeated], [&blend, &repeat]);
+            let mark = if redrawn { (30.0, true) } else { (30.0 * share(16, 2), false) };
+            assert_eq!(moved(&graph.children().unwrap()[0]), mark);
+        }
+        let plain = [Arc::new(square(1, vec![]))];
+        assert!(Arc::ptr_eq(&settled_to_compare(&plain, &|_| false)[0], &plain[0]));
     }
 }

@@ -1,0 +1,3 @@
+# Copy without waiting, dialog requests and the Dimension strip
+
+Copy and Cut no longer read the text of the system clipboard where the system counts clipboard changes, so another app that is slow to hand over its text does not hold up the window. The Gradient panel shows no midpoint diamonds for a freeform gradient that cannot take them. On a very narrow canvas, the Dimension tool's strip moves to the edge before its hint gets narrower. `ui.dialog.set`, `ui.dialog.confirm` and `ui.dialog.cancel` refuse params that are not an object. The notice about an interrupted nightly session waits for a launch without another message.

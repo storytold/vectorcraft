@@ -596,6 +596,74 @@ fn setup_is_saved_with_the_document_as_one_undo_step() {
     assert!(vectorcraft_format::load(v.to_string().as_bytes()).unwrap().print_setup.is_none());
 }
 
+/// The width, in whole points, of the first page `print.preview` lays out for the active document, the paper upright.
+fn upright_page_width(s: &mut Session) -> f64 {
+    let preview = s.execute("print.preview", &json!({"settings": {"autoRotate": false}})).unwrap();
+    preview["sheets"][0]["width"].as_f64().unwrap().round()
+}
+
+#[test]
+fn a_document_never_set_up_prints_on_the_regions_paper() {
+    use crate::cmd::print::Region;
+
+    let (mut s, _) = session();
+    assert_eq!(upright_page_width(&mut s), 612.0, "Letter until the host gives a region");
+    // Canada, Mexico and an American who measures in centimeters are metric and print on Letter. The last region is on
+    // A4, for the Print Tiling check below.
+    let regions = [
+        ("en-US", "letter", 612.0),
+        ("en-US-u-ms-metric", "letter", 612.0),
+        ("fr-CA", "letter", 612.0),
+        ("es-MX", "letter", 612.0),
+        ("en-GB", "a4", 595.0),
+        ("de-DE", "a4", 595.0),
+    ];
+    for (tag, media, width) in regions {
+        s.use_print_region(&Region::from_tag(tag));
+        assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], media, "{tag}");
+        assert_eq!(upright_page_width(&mut s), width, "{tag}");
+        let custom = s.execute("print.preview", &json!({"settings": {"media": "custom", "autoRotate": false}})).unwrap();
+        assert_eq!(custom["sheets"][0]["width"].as_f64().unwrap().round(), width, "{tag}: a custom paper given no size");
+        let tiling = s.execute("print.tiling", &json!({"settings": {"autoRotate": false}})).unwrap();
+        let page = &tiling["pages"][0]["page"];
+        assert_eq!((page[2].as_f64().unwrap() - page[0].as_f64().unwrap()).round(), width, "{tag}: {page}");
+        let (pdf, _) = print(&mut s, json!({"settings": {"autoRotate": false}}));
+        assert_eq!(vectorcraft_pdf::info(&pdf, None).unwrap().pages[0].width.round(), width, "{tag}");
+        assert!(s.doc().unwrap().doc.print_setup.is_none(), "{tag}: printing saves no settings");
+    }
+    // The Print Tiling tool keeps the paper its pages were drawn on.
+    s.execute("print.tiling.set", &json!({"origin": [10, 10]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.print_setup.as_ref().unwrap()["media"], "a4");
+}
+
+#[test]
+fn a_saved_setup_and_the_paper_kept_last_win_over_the_regions() {
+    use crate::cmd::print::Region;
+
+    let (mut s, _) = session();
+    s.use_print_region(&Region::from_tag("de-DE"));
+    s.execute("print.setup", &json!({"settings": {"media": "legal", "copies": 3}})).unwrap();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let v = s.execute("print.setup", &json!({})).unwrap()["settings"].clone();
+    assert_eq!((&v["media"], &v["copies"]), (&json!("legal"), &json!(1)), "the paper kept last, and nothing else");
+    // A kept paper that no longer reads, or whose size can't print, leaves the region's.
+    for kept in [
+        json!({"media": "no such paper"}),
+        json!({"media": 7}),
+        json!({"media": "custom", "width": 2.0, "height": 300.0}),
+        json!({"media": "legal", "height": null}),
+    ] {
+        s.prefs.last_print_paper = kept.as_object().unwrap().clone();
+        assert_eq!(s.first_print_settings(), s.default_print_settings(), "{kept}");
+        assert_eq!(s.first_print_settings().media, vectorcraft_pdf::Media::A4, "{kept}");
+    }
+    // The settings saved with a document stay, whatever is kept.
+    s.execute("print.setup", &json!({"settings": {"media": "tabloid"}})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.first_print_settings().media, vectorcraft_pdf::Media::Tabloid);
+    assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], "legal");
+}
+
 #[test]
 fn overprint_black_is_saved_with_the_setup_and_in_presets() {
     let (mut s, _) = session();

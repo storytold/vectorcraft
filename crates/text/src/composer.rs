@@ -18,7 +18,7 @@
 //!   cost least leave each line about as much: lines of about the same length. A line more leaves
 //!   a whole line's width more, so balancing doesn't add lines.
 
-use crate::justify::Flex;
+use crate::justify::{Flex, flex_within};
 use crate::shape::SGlyph;
 
 const HYPHEN_PENALTY: f64 = 50.0;
@@ -177,7 +177,14 @@ pub(crate) struct CustomSpacing {
     /// How far the gap after the glyph also stretches when the line is spread over its CJK gaps.
     pub spread: f64,
     pub start: (f64, f64),
+    /// How much less the gap after the glyph closes on a line that starts with the glyph (negative
+    /// when it closes further there).
+    pub start_loss: f64,
     pub end: (f64, f64),
+    /// What the line's end takes off the glyph when it is the only one on its line, where it has the
+    /// advance that the line's start leaves it, and the range of that space.
+    pub alone: f64,
+    pub alone_end: (f64, f64),
     /// What a line ending in a hyphen after the glyph takes off its advance.
     pub hyphen: f64,
 }
@@ -226,17 +233,73 @@ fn candidate_capacity(
         let original = flex.get(range.end - 1).copied().unwrap_or_default();
         stretch += original.word.0 + original.letter.0;
         if has_word_space {
-            shrink += original.word.1 + original.letter.1;
+            // `ordinary` counts the glyph's letter spacing ([`Narrowing::at_end`]).
+            shrink += original.word.1;
         }
     }
+    if range.len() > 1 {
+        shrink -= custom[range.start].start_loss;
+    }
     let first = custom[range.start].start;
-    let end = if hyphen { (0.0, 0.0) } else { edge.end };
+    let end = if hyphen {
+        (0.0, 0.0)
+    } else if range.len() == 1 {
+        edge.alone_end
+    } else {
+        edge.end
+    };
     stretch += first.0 + end.0;
     shrink += first.1 + end.1;
     if has_word_space {
         shrink += ordinary;
     }
     (stretch, shrink)
+}
+
+/// What glyph scaling and letter spacing at their Minimum take off the glyphs `g`. Custom gaps and a
+/// line's start and end can leave a glyph less advance than `flex` lets the two take off it
+/// ([`flex_within`]). A gap that `custom` controls takes no letter spacing.
+struct Narrowing<'a> {
+    g: &'a [SGlyph],
+    flex: &'a [Flex],
+    custom: &'a [CustomSpacing],
+}
+
+impl Narrowing<'_> {
+    /// What they take off glyph `i` where the line's start or end takes `credit` off the glyph too.
+    /// `letter`: letter spacing sets the gap after the glyph.
+    fn of(&self, i: usize, credit: f64, letter: bool) -> f64 {
+        let flex = if i < self.custom.len() || credit != 0.0 {
+            flex_within(self.flex, self.g, i, credit)
+        } else {
+            self.flex.get(i).copied().unwrap_or_default()
+        };
+        flex.glyph.1 + if letter { flex.letter.1 } else { 0.0 }
+    }
+
+    /// Whether letter spacing sets the gap after glyph `i` inside a line.
+    fn spaces(&self, i: usize) -> bool {
+        self.custom.get(i).is_none_or(|gap| gap.pair.is_none())
+    }
+
+    /// What they take off glyph `i` inside a line.
+    fn inside(&self, i: usize) -> f64 {
+        self.of(i, 0.0, self.spaces(i))
+    }
+
+    /// How much more they take off glyph `first` at the start of a line, which takes `credit` off it.
+    fn at_start(&self, first: usize, credit: f64) -> f64 {
+        self.of(first, credit, self.spaces(first)) - self.inside(first)
+    }
+
+    /// How much more they take off the last glyph of the line `range` at the line's end, which takes
+    /// `end` off it, when the line's start takes `credit` off the first glyph. A controlled gap after
+    /// it is not on the line, so its letter spacing counts there.
+    fn at_end(&self, range: std::ops::Range<usize>, credit: f64, end: f64) -> f64 {
+        let Some(last) = range.end.checked_sub(1).filter(|k| range.contains(k)) else { return 0.0 };
+        let before = if last == range.start { credit } else { 0.0 };
+        self.of(last, before + end, true) - self.of(last, before, self.spaces(last))
+    }
 }
 
 /// [`compose`] with each line's width from `measure`, which follows where the lines above it went.
@@ -253,6 +316,7 @@ pub(crate) fn compose_with<M: Measure>(
     if n == 0 {
         return Some(vec![]);
     }
+    let narrowing = Narrowing { g, flex, custom };
     // Prefix sums of advances and of how far the glyphs may stretch and shrink.
     let mut w = vec![0.0; n + 1];
     let mut st = vec![0.0; n + 1];
@@ -266,7 +330,7 @@ pub(crate) fn compose_with<M: Measure>(
         let (stretch, shrink) = pair.map_or((f.stretch(), 0.0), |(grow, close)| (grow + f.glyph.0, close));
         st[i + 1] = st[i] + stretch + custom.get(i).map_or(0.0, |gap| gap.spread);
         sh[i + 1] = sh[i] + shrink;
-        ordinary_shrink[i + 1] = ordinary_shrink[i] + if pair.is_none() { f.shrink() } else { f.glyph.1 };
+        ordinary_shrink[i + 1] = ordinary_shrink[i] + narrowing.inside(i) + if pair.is_none() { f.word.1 } else { 0.0 };
         uncontrolled_spaces[i + 1] = uncontrolled_spaces[i] + usize::from(pair.is_none() && crate::justify::is_word_space(gl));
     }
     if !w[n].is_finite() {
@@ -284,7 +348,7 @@ pub(crate) fn compose_with<M: Measure>(
         let most = t.checked_sub(1).and_then(|k| g.get(k)).map_or(0.0, |gl| gl.adv.max(0.0));
         if credit.is_finite() { credit.min(most) } else { 0.0 }
     };
-    let max_end_shrink = custom.iter().map(|gap| gap.end.1).fold(0.0, f64::max);
+    let max_end_shrink = custom.iter().map(|gap| gap.end.1.max(gap.alone_end.1)).fold(0.0, f64::max);
     let mut all: Vec<Breakpoint> = cands.iter().copied().filter(|c| c.end > 0 && c.end < n).collect();
     all.push(Breakpoint { end: n, hyphen: 0.0, drawn: false });
     let (adj_demerits, hyphen_penalty) =
@@ -309,7 +373,7 @@ pub(crate) fn compose_with<M: Measure>(
             let end = match t.checked_sub(1).filter(|&k| k >= a.pos) {
                 None => 0.0,
                 Some(k) if hyphen => custom.get(k).map_or(0.0, |gap| gap.hyphen),
-                Some(_) => line_end_credit(t),
+                Some(k) => custom.get(k).filter(|_| k == a.pos).map_or_else(|| line_end_credit(t), |gap| gap.alone),
             };
             let natural = w[t] - w[a.pos] - credit - end + bp.hyphen;
             // A line that can't be set (no room left in the frame) ends this node's reach, unless a
@@ -324,16 +388,18 @@ pub(crate) fn compose_with<M: Measure>(
             // Adjustment ratio, badness and whether the line ends the active node's reach.
             let mut stretch = st[t] - st[a.pos];
             let mut shrink = sh[t] - sh[a.pos];
-            let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos];
-            (stretch, shrink) =
-                candidate_capacity(custom, flex, a.pos..t, (stretch, shrink, ordinary), uncontrolled_spaces[t] > uncontrolled_spaces[a.pos], hyphen);
+            // The first glyph, and in this candidate the last one, have another advance than inside a line.
+            let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos] + narrowing.at_start(a.pos, credit);
+            let at_end = narrowing.at_end(a.pos..t, credit, end);
+            let has_word_space = uncontrolled_spaces[t] > uncontrolled_spaces[a.pos];
+            (stretch, shrink) = candidate_capacity(custom, flex, a.pos..t, (stretch, shrink, ordinary + at_end), has_word_space, hyphen);
             let ratio = adjustment_ratio(natural, lw, stretch, shrink, last, p);
             let Some(ratio) = ratio.filter(|&r| r >= -1.0 || r.is_nan()) else {
                 // A future break can drop its final advance entirely. Added boundary space
                 // and a hyphen count only against this candidate.
                 let full = w[t] - w[a.pos] - credit;
-                let minimum = full
-                    - if p.ragged { 0.0 } else { sh[t] - sh[a.pos] + ordinary + custom.get(a.pos).map_or(0.0, |gap| gap.start.1) + max_end_shrink };
+                let start = custom.get(a.pos).map_or(0.0, |gap| gap.start.1 + (-gap.start_loss).max(0.0));
+                let minimum = full - if p.ragged { 0.0 } else { sh[t] - sh[a.pos] + ordinary + start + max_end_shrink };
                 if minimum <= lw + EPS || measure.may_widen(&a.state, a.pos, bp.end) {
                     keep.push(ai);
                 }

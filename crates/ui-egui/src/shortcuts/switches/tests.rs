@@ -57,6 +57,31 @@ fn fire(app: &mut VectorcraftApp, ctx: &egui::Context, row: &str, phase: FirePha
     crate::shortcuts::run_fired(app, ctx, &fired);
 }
 
+/// The keys of the two old boxes choose System and VectorCraft, on the systems that show Title Bar.
+#[cfg(not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")))]
+#[test]
+fn existing_title_bar_shortcuts_switch_the_combined_choice() {
+    let binding = |key| CommandRef::with_params(TOGGLE, json!({ "key": key })).key();
+    let integrated = binding("appTitleBar");
+    let system = binding("systemTitleBar");
+    for (key, label) in [(&integrated, "Title Bar (VectorCraft)"), (&system, "Title Bar (System)")] {
+        let row = rows().iter().find(|row| row.command.key() == key.as_str()).unwrap();
+        assert_eq!(row.label, label);
+        assert_eq!(row.group, "Preferences › User Interface › Window");
+    }
+    let (mut app, ctx) = app_with_f(&integrated);
+    app.run("prefs.set", json!({"values": {"systemTitleBar": true, "appTitleBar": true}})).unwrap();
+    let saved = |app: &VectorcraftApp| (app.session.prefs.system_title_bar, app.session.prefs.app_title_bar);
+    press_f(&mut app, &ctx);
+    assert_eq!(saved(&app), (false, true), "the app binding selects VectorCraft even from System");
+    release_f(&mut app, &ctx);
+    press_f(&mut app, &ctx);
+    assert_eq!(saved(&app), (false, false), "pressing the selected choice returns to Automatic");
+    release_f(&mut app, &ctx);
+    fire(&mut app, &ctx, &system, FirePhase::Press);
+    assert_eq!(saved(&app), (true, false));
+}
+
 /// The settings the app would save have the setting's own value while a key inverts it, and the change is no undo step.
 #[test]
 fn a_held_key_inverts_a_view_setting_until_it_is_let_go() {
@@ -71,6 +96,16 @@ fn a_held_key_inverts_a_view_setting_until_it_is_let_go() {
     release_f(&mut app, &ctx);
     assert!(app.ui.view.smart_guides);
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn a_held_key_shows_the_object_centers_until_it_is_let_go() {
+    let (mut app, ctx) = app_with_f(&held_view("view.objectCenters"));
+    assert!(!app.ui.view.object_centers);
+    press_f(&mut app, &ctx);
+    assert!(app.ui.view.object_centers, "{}", app.ui.status);
+    release_f(&mut app, &ctx);
+    assert!(!app.ui.view.object_centers);
 }
 
 #[test]
@@ -196,6 +231,23 @@ fn a_dialog_puts_the_setting_back() {
     assert_eq!(fields["selectInsideUnfilledShapes"], json!(own));
 }
 
+/// Guide Grid shows hidden guides itself, also when a held key showed them as it opened.
+#[test]
+fn guide_grid_shows_the_guides_after_the_release_and_hides_them_on_cancel() {
+    let (mut app, ctx) = app_with_f(&held_view("view.guides"));
+    app.ui.view.guides = false;
+    press_f(&mut app, &ctx);
+    assert!(app.ui.view.guides);
+    app.run("ui.menuDialog", json!({"command": crate::dialogs::guide_grid::CMD})).unwrap();
+    frame(&mut app, &ctx, vec![], true);
+    release_f(&mut app, &ctx);
+    assert!(app.ui.view.guides, "the release does not hide the preview");
+    let id = app.object_dialogs.guide_grid.as_ref().unwrap().id;
+    crate::testing::picks::cancel_dialog(&mut app, id);
+    frame(&mut app, &ctx, vec![], true);
+    assert!(!app.ui.view.guides);
+}
+
 /// A value set for good while the key is down stays after the release.
 #[test]
 fn a_setting_changed_while_its_key_is_down_keeps_the_change() {
@@ -228,6 +280,54 @@ fn a_command_that_sets_or_saves_a_held_view_setting_uses_its_own_value() {
     assert_eq!(app.ui.workspaces.records.values().map(|record| record.rulers).collect::<Vec<_>>(), [own]);
 }
 
+/// A workspace that sets Smart Guides saves its own value while a key inverts it, and the workspace left for another
+/// keeps that value too.
+#[test]
+fn a_workspace_with_a_held_view_setting_keeps_its_own_value() {
+    let row = held_view("view.smartGuides");
+    let (mut app, ctx) = app_with_f(&row);
+    assert!(app.ui.view.smart_guides);
+    app.run("window.workspace.setOptions", json!({"smartGuides": true})).unwrap();
+    fire(&mut app, &ctx, &row, FirePhase::Press);
+    assert!(!app.ui.view.smart_guides);
+    app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+    assert_eq!(app.ui.workspaces.records.values().map(|record| record.options.smart_guides).collect::<Vec<_>>(), [Some(true)]);
+    fire(&mut app, &ctx, &row, FirePhase::Release);
+    fire(&mut app, &ctx, &row, FirePhase::Press);
+    assert!(!app.ui.view.smart_guides);
+    crate::workspaces::save_from_dialog(&mut app, "Mine").unwrap();
+    assert_eq!(app.ui.workspaces.records.values().map(|record| record.options.smart_guides).collect::<Vec<_>>(), [Some(true)]);
+    fire(&mut app, &ctx, &row, FirePhase::Release);
+    fire(&mut app, &ctx, &row, FirePhase::Press);
+    assert!(!app.ui.view.smart_guides);
+    app.run("window.workspace", json!({"name": "Painting"})).unwrap();
+    assert!(app.ui.view.smart_guides, "the shared value");
+    fire(&mut app, &ctx, &row, FirePhase::Release);
+    app.run("window.workspace", json!({"name": "Mine"})).unwrap();
+    assert!(app.ui.view.smart_guides, "the workspace's value");
+}
+
+/// Setting a held switch ends its hold. Setting another option leaves the switch held until release.
+#[test]
+fn setting_workspace_options_ends_only_the_holds_it_sets() {
+    let (mut app, ctx) = app_with_f(&held_view("view.smartGuides"));
+    let set = "window.workspace.setOptions";
+    app.run(set, json!({"smartGuides": true})).unwrap();
+
+    press_f(&mut app, &ctx);
+    assert!(!app.ui.view.smart_guides);
+    app.run(set, json!({"keyboardIncrement": 8})).unwrap();
+    assert!(!app.ui.view.smart_guides);
+    release_f(&mut app, &ctx);
+    assert!(app.ui.view.smart_guides);
+
+    press_f(&mut app, &ctx);
+    assert!(!app.ui.view.smart_guides);
+    app.run(set, json!({"smartGuides": false})).unwrap();
+    release_f(&mut app, &ctx);
+    assert!(!app.ui.view.smart_guides);
+}
+
 #[test]
 fn a_batch_that_sets_a_held_preference_keeps_the_change() {
     let key = "selectInsideUnfilledShapes";
@@ -253,6 +353,7 @@ fn a_refused_command_leaves_the_hold() {
         (&preference, "command.batch", json!({"commands": [{"command": "prefs.set", "params": set}]})),
         (&preference, "prefs.reset", json!({"category": "No such category"})),
         (&held_view("view.smartGuides"), menus::snapping_presets::COMMAND, json!({"preset": "No such preset"})),
+        (&held_view("view.smartGuides"), "window.workspace.setOptions", json!({"smartGuides": "on"})),
     ] {
         let (mut app, ctx) = app_with_f(row);
         let value = |app: &VectorcraftApp| (app.session.prefs.select_inside_unfilled_shapes, app.ui.view.smart_guides);

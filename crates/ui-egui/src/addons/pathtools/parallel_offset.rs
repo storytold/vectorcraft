@@ -6,8 +6,9 @@
 use craft::behavior::IconId;
 use craft::ui::buttons::ToggleButton;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Text;
+use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
 use craft::ui::text::NumberField;
 use craft_geom::BezPath;
@@ -238,14 +239,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             .landed()
             .and_then(|v| *v)
     };
-    let step_update = ui
-        .horizontal(|ui| {
-            let s = row(ui, "Step", "parallel-offset-step", step_field);
-            Text::new(tl!("(for up, down arrow)")).show(ui);
-            s
-        })
-        .inner;
-    if let Some(s) = step_update {
+    // The note goes on a line of its own where the panel is too narrow for it beside the field.
+    let step_row = Row::new().wrap(true).show(ui, |ui, _| {
+        let s = row(ui, "Step", "parallel-offset-step", step_field);
+        Text::new(tl!("(for up, down arrow)")).show(ui);
+        s
+    });
+    if let Some(s) = step_row.inner.flatten() {
         updates.insert("step".into(), json!(s));
     }
 
@@ -296,6 +296,28 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+
+    /// In a docked panel's default width the note beside Step and the hint under the options stay inside the panel.
+    #[test]
+    fn the_texts_wrap_inside_a_docked_panel() {
+        let room = egui::vec2(234.0, 800.0);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.room(room);
+        panel.frame();
+        panel.frame();
+        let texts = panel.texts();
+        assert!(texts.iter().any(|(text, _)| text.starts_with("Click a curve")), "the hint is painted: {texts:?}");
+        assert!(texts.iter().any(|(text, _)| text.starts_with("(for up")), "the note is painted: {texts:?}");
+        let outside: Vec<_> = texts.iter().filter(|(_, rect)| rect.right() > room.x + 0.5).collect();
+        assert!(outside.is_empty(), "every text is inside the panel: {outside:?}");
+        assert_eq!(panel.elided_texts(), Vec::<String>::new());
+
+        panel.type_into("Step", "7 pt");
+        let step = read_options(&panel.app()).step;
+        assert!((step - 7.0).abs() < 1e-6, "the step typed beside the note is set: {step}");
+    }
 
     #[test]
     fn live_preview_emits_overlays_by_default_while_panel_is_visible() {

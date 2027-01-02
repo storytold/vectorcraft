@@ -31,11 +31,13 @@
 //! it took wherever it is used again. What that was isn't known here, so every pattern that could have
 //! been taken, one in another, counts ([`Tree::taken_and_kept`]).
 
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet};
 
 use craft_svg::tree::usvg::roxmltree;
 
 use super::budget::{Measure, Shows, is_part, svg_name};
+use super::by_node::ByNode;
 use super::css::XNode;
 use super::depth::{by_id, urls};
 
@@ -75,8 +77,8 @@ struct Links<'a, 'i> {
 }
 
 impl<'a, 'i> Links<'a, 'i> {
-    /// Adds what property `name` leads to with `value`.
-    fn add(&mut self, name: &str, value: &str, ids: &HashMap<&'a str, XNode<'a, 'i>>) {
+    /// Adds what property `name` leads to with `value`. `named` gives the element an id names.
+    fn add(&mut self, name: &str, value: &str, named: &impl Fn(&str) -> Option<XNode<'a, 'i>>) {
         let into = if PAINTS.contains(&name) {
             self.takes |= is_context(value);
             &mut self.paints
@@ -90,7 +92,7 @@ impl<'a, 'i> Links<'a, 'i> {
         };
         // usvg reads no link whose id has a quote in it, except in a `filter` list.
         let read = |id: &&str| name == "filter" || !id.contains(['"', '\'']);
-        into.extend(urls(value).filter(read).filter_map(|id| ids.get(id)));
+        into.extend(urls(value).filter(read).filter_map(named));
     }
 
     fn is_empty(&self) -> bool {
@@ -107,29 +109,30 @@ fn sets_link(d: &simplecss::Declaration) -> bool {
     (group || MARKERS.contains(&d.name)) && (d.value.contains("url") || group && d.value == "inherit")
 }
 
-/// The links of element `n`: `rules` are the style sheets' rules in `sheets` that set any.
+/// The links of element `n`: `rules` are the style sheets' rules in `sheets` that set any, and `named`
+/// gives the element an id names.
 fn links_of<'a, 'i>(
     n: XNode<'a, 'i>,
     sheets: &Measure<'a, 'i>,
     rules: &[&simplecss::Rule<'a>],
-    ids: &HashMap<&'a str, XNode<'a, 'i>>,
+    named: &impl Fn(&str) -> Option<XNode<'a, 'i>>,
 ) -> Links<'a, 'i> {
     let mut links = Links::default();
     let name = svg_name(n).unwrap_or_default();
     if FOLLOWED.contains(&name) {
         let hrefs = n.attributes().filter(|a| a.name() == "href").filter_map(|a| svgtypes::IRI::from_str(a.value()).ok());
-        links.own.extend(hrefs.filter_map(|iri| ids.get(iri.0)));
+        links.own.extend(hrefs.filter_map(|iri| named(iri.0)));
     }
     // Those of a gradient too: usvg doesn't use them for it, but what it holds can take them over.
     for a in n.attributes() {
-        links.add(a.name(), a.value(), ids);
+        links.add(a.name(), a.value(), named);
     }
     let declared = rules.iter().filter(|rule| sheets.applies(rule, n)).flat_map(|rule| rule.declarations.iter().copied());
     for d in declared.chain(n.attribute("style").into_iter().flat_map(simplecss::DeclarationTokenizer::from)) {
-        links.add(d.name, d.value, ids);
+        links.add(d.name, d.value, named);
     }
     // Many rules can name one element.
-    for to in [&mut links.paints, &mut links.markers, &mut links.own] {
+    for to in [&mut links.paints, &mut links.markers, &mut links.own].into_iter().filter(|to| to.len() > 1) {
         let mut seen = HashSet::new();
         to.retain(|n| seen.insert(*n));
     }
@@ -217,7 +220,7 @@ struct Tree<'a, 'i> {
     /// Every element a link leads to.
     linked: HashSet<XNode<'a, 'i>>,
     /// How deep each element's own tree goes, itself and what `<use>`s in it show included.
-    depths: HashMap<XNode<'a, 'i>, usize>,
+    depths: ByNode<usize>,
     /// The elements that go in one more element each.
     wrapped: &'a HashSet<roxmltree::NodeId>,
 }
@@ -227,17 +230,21 @@ impl<'a, 'i> Tree<'a, 'i> {
     fn of(xml: &'a roxmltree::Document<'i>, wrapped: &'a HashSet<roxmltree::NodeId>) -> Option<Self> {
         let sheets = Measure::new(xml);
         let rules = sheets.rules_setting(sets_link);
-        let ids = by_id(xml);
-        let mut tree = Tree { shown: HashMap::new(), links: HashMap::new(), linked: HashSet::new(), depths: HashMap::new(), wrapped };
-        let mut seen = HashSet::new();
+        // Read with the first link: most art has none.
+        let ids = LazyCell::new(|| by_id(xml));
+        let named = |id: &str| ids.get(id).copied();
+        let mut tree = Tree { shown: HashMap::new(), links: HashMap::new(), linked: HashSet::new(), depths: ByNode::new(xml, 0), wrapped };
+        // The elements found outside texts, and those in them.
+        let (mut outside, mut inside) = (ByNode::new(xml, false), ByNode::new(xml, false));
         // Each with whether it is in a text, where usvg reads no `<use>`: `budget` hasn't measured
         // what one there names. A `<use>` can show a part of a text outside it.
         let mut todo = vec![(xml.root_element(), false)];
         while let Some((n, in_text)) = todo.pop() {
-            if !seen.insert((n, in_text)) {
+            let seen = if in_text { &mut inside } else { &mut outside };
+            if seen.replace(n.id(), true) == Some(true) {
                 continue;
             }
-            let links = links_of(n, &sheets, &rules, &ids);
+            let links = links_of(n, &sheets, &rules, &named);
             tree.linked.extend(links.paints.iter().chain(&links.markers).chain(&links.own));
             if !links.is_empty() {
                 tree.links.insert(n, links);
@@ -264,15 +271,15 @@ impl<'a, 'i> Tree<'a, 'i> {
 
     /// Fills [`Tree::depths`] from `root` down, without recursion.
     fn measure_depths(&mut self, root: XNode<'a, 'i>) {
-        let mut entered = HashSet::new();
+        let mut entered = ByNode::new(root.document(), false);
         // Each element with whether all it holds has been measured.
         let mut todo = vec![(root, false)];
         while let Some((n, measured)) = todo.pop() {
             if measured {
                 let deepest = self.parts(n).map(|c| self.depth(c)).max().unwrap_or(0);
                 let levels = self.levels(n);
-                self.depths.insert(n, levels + deepest);
-            } else if entered.insert(n) {
+                self.depths.replace(n.id(), levels + deepest);
+            } else if entered.replace(n.id(), true) == Some(false) {
                 todo.push((n, true));
                 todo.extend(self.parts(n).map(|c| (c, false)));
             }
@@ -285,7 +292,7 @@ impl<'a, 'i> Tree<'a, 'i> {
     }
 
     fn depth(&self, n: XNode<'a, 'i>) -> usize {
-        self.depths.get(&n).copied().unwrap_or(0)
+        self.depths.get(n.id()).unwrap_or(0)
     }
 
     /// How deep `place` goes without following a link.

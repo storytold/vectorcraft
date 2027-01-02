@@ -274,6 +274,34 @@ fn a_clipped_gradient_that_follows_an_outline_moves_with_the_whole_art() {
     assert!(bounds.is_some_and(|b| close(b, Rect::new(75.0, 75.0, 175.0, 175.0), 1e-6)), "{bounds:?}");
 }
 
+/// A color adjustment recolors the gradient that follows the whole art of a cut piece with the piece, on the
+/// clipping group and on the art in it, so that the mesh keeps its gradient.
+#[test]
+fn a_color_adjustment_recolors_the_whole_art_of_a_cut_piece() {
+    let cut = |art: Node| clip_group(10, Rect::new(100.0, 100.0, 150.0, 200.0), art);
+    let art = filled_square(contour(20.0));
+    let mut row = art.clone();
+    row.appearance.fill_mut().unwrap().effects.push(crate::new_effect(crate::addons::color::INVERT, &json!({})).unwrap());
+    let inverted = |n: Node| with(n, crate::addons::color::INVERT, json!({}));
+    let seen = |n: Node| {
+        let made = three_d_meshes(&with(n, EXTRUDE, json!({}))).unwrap();
+        let stops = |paint: &Paint| match paint {
+            Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.color.to_hex()).collect(),
+            _ => vec![],
+        };
+        let whole = mesh_outline(&made[0]).map(|art| stops(&art.appearance.fill_paint())).unwrap_or_default();
+        (made[0].averaged, made[0].paint.as_ref().map(|p| stops(&p.paint)).unwrap_or_default(), whole)
+    };
+    let turned = |colors: [Color; 2]| colors.map(|c| c.to_hex()).to_vec();
+    let (plain, inverse) =
+        (turned([Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)]), turned([Color::rgb(0.0, 1.0, 1.0), Color::rgb(1.0, 1.0, 0.0)]));
+    assert_eq!(seen(cut(art.clone())), (false, plain.clone(), plain));
+    let want = (false, inverse.clone(), inverse);
+    for (what, n) in [("on the group", inverted(cut(art.clone()))), ("on the art", cut(inverted(art))), ("on the fill", cut(row))] {
+        assert_eq!(seen(n), want, "{what}");
+    }
+}
+
 /// Each copy a Transform effect makes of art with a contour gradient, or with one along its stroke,
 /// has a gradient that follows the copy.
 #[test]
@@ -1201,6 +1229,38 @@ fn a_flat_gradient_beside_a_solid_of_type_lies_as_on_flat_type() {
         let [got] = made[..] else { panic!("{id} {effects:?}: {made:?}") };
         let near = got.is_some_and(|got| got.start.distance(want.start) < 0.01 && got.end.distance(want.end) < 0.01);
         assert!(near, "{id} {effects:?}: {got:?}, not {want:?}");
+    }
+}
+
+/// The outline that the 3D effects build the solid of area type from has its painted frame after the
+/// frame's own Offset Path or Transform, and the frame's gradient fits the box of that. The effect does
+/// not reshape the letters, and a hidden one reshapes nothing.
+#[test]
+fn the_solid_of_type_takes_its_frame_after_the_frames_own_effects() {
+    let type_with = |effect: Option<(&str, Value)>, visible: bool| {
+        let mut paint = Appearance::basic(red_to_blue(), Paint::None, 0.0);
+        paint.effects.extend(effect.map(|(id, p)| vectorcraft_doc::Effect { visible, ..crate::new_effect(id, &p).unwrap() }));
+        let mut text = area_type();
+        text.type_path_paint = Some(Box::new(paint));
+        Node::new(NodeId(33), NodeKind::Text(Box::new(text)))
+    };
+    let plain = profile(&type_with(None, true)).unwrap().0;
+    // The type of `area_type` is placed at (20, 60).
+    let frame = Rect::new(20.0, 60.0, 110.0, 100.0);
+    let cases = [
+        ("path.offsetPath", json!({"offset": 10.0, "joins": "miter"}), frame.inflate(10.0, 10.0)),
+        ("distort.transform", json!({"moveH": 200.0}), frame + Vec2::new(200.0, 0.0)),
+    ];
+    for (id, params, want) in cases {
+        let n = type_with(Some((id, params.clone())), true);
+        let shape = profile(&n).unwrap().0;
+        assert_eq!(shape.subpaths.len(), plain.subpaths.len(), "{id}");
+        let frames = shape.subpaths.iter().filter(|s| PathData::new(vec![(*s).clone()]).bounds().is_some_and(|b| close(b, want, 0.01))).count();
+        assert_eq!(frames, 1, "{id}: the frame after its effect");
+        let kept = plain.subpaths.iter().filter(|s| shape.subpaths.contains(s)).count();
+        assert_eq!(kept, plain.subpaths.len() - 1, "{id}: the letter as it is");
+        assert!(super::mesh_paint::type_frame(&n).and_then(|p| p.bounds()).is_some_and(|b| close(b, want, 0.01)), "{id}: the box of the gradient");
+        assert_eq!(profile(&type_with(Some((id, params)), false)).unwrap().0, plain, "{id}, hidden");
     }
 }
 
@@ -2527,7 +2587,8 @@ fn transform_copies_in_perspective_are_made_up_to_the_work_limit() {
         let (out, _) = resolved_on_planes(&d, "Copied", 1);
         (COPIES_MADE.get(), out)
     };
-    let (copies, _) = made(256);
+    let (copies, out) = made(256);
+    assert_eq!(out, Ok(()), "within the limit nothing is refused");
     assert!(copies > 0, "within the limit the copies are made");
     let (copies, out) = made(260);
     assert!(out.is_err_and(|e| e.contains("hold too many objects")));
@@ -2971,6 +3032,34 @@ fn type_in_effects_and_live_art_on_a_plane_is_counted_before_it_is_outlined() {
     assert!(!drawn(&both, false, 3099).0, "the type in both masks counts");
 }
 
+/// A tight plane budget refuses copies that run now and leaves a 3D group's copies for later.
+#[test]
+fn flat_art_on_a_plane_leaves_the_copies_of_a_solid_for_later() {
+    let plane = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let draw = |member: Node, mut left| {
+        let mut flat = with(Node::group(NodeId(50), vec![Arc::new(member)]), "path.offsetPath", json!({"offset": 1}));
+        let nodes = crate::reshape::SymbolNodes::default();
+        let result = vectorcraft_doc::live::with_inner_placement_work(&mut left, || {
+            (crate::reshape::draw_instance_on_plane(None, &mut flat, plane, &nodes, false), 0)
+        });
+        (result.is_some_and(|(done, _)| done), left, flat)
+    };
+    let squares = [rect(31, 0.0, 0.0, 10.0, 10.0, 0.0), rect(32, 20.0, 0.0, 30.0, 10.0, 0.0)];
+    let params = json!({"moveH": 1, "copies": 20});
+    let group = with(Node::group(NodeId(51), squares.clone().map(Arc::new).into()), "distort.transform", params.clone());
+    let (done, left, _) = draw(group.clone(), 8);
+    assert!(!done && left == 8, "the group is refused before making copies");
+
+    let (done, _, flat) = draw(with(group, EXTRUDE, json!({})), 8);
+    assert!(done, "the 3D group's copies can run later");
+    let solid = &flat.children().unwrap()[0];
+    assert!(solid.appearance.effects.iter().any(|e| e.visible && e.id == "distort.transform"));
+
+    let member = with(squares[0].clone(), "distort.transform", json!({"moveH": 1, "copies": 20, "strokes": true}));
+    let (done, left, _) = draw(member, 8);
+    assert!(!done && left == 8, "the path is refused before making its own copies");
+}
+
 /// Art on a plane that is left out for its number of copies is told to the evaluation around it.
 #[test]
 fn flat_art_left_out_for_its_copies_is_a_generation_refusal() {
@@ -3133,6 +3222,25 @@ fn a_placed_documents_solids_use_the_symbols_and_patterns_of_its_file() {
     assert_eq!(named.iter().map(String::as_str).collect::<Vec<_>>(), ["placed:solid-same-names/Tile"]);
     assert_eq!(within.pattern("placed:solid-same-names/Tile").map(|p| p.tile.width()), Some(5.0), "the pattern of the file");
     assert!(d.pattern("placed:solid-same-names/Tile").is_none(), "the document keeps its own patterns only");
+}
+
+/// The document that commands build the solids of an object in holds the file that the object shows, in a
+/// group too, and those placed in the symbols. A file that only another object places is left out.
+#[test]
+fn only_the_files_that_the_objects_show_are_mounted_for_their_solids() {
+    let mut d = document();
+    let [shown, other, held] =
+        [("mounted-shown", 20), ("mounted-other", 21), ("mounted-symbol", 22)].map(|(key, id)| placed_document(&mut d, id, key));
+    d.symbols.push(Symbol { dynamic: false, name: "Held".into(), art: Arc::new(held) });
+    let shown = with(Node::group(NodeId(23), vec![Arc::new(shown)]), EXTRUDE, json!({}));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, shown.clone()).unwrap();
+    d.insert(Some(layer), 1, other).unwrap();
+    let mounted =
+        |within: &Document| ["mounted-shown", "mounted-other", "mounted-symbol"].map(|key| within.mounted_placement(&placement(key)).is_some());
+    assert_eq!(mounted(&three_d_document(&d, [&shown])), [true, false, true]);
+    assert_eq!(mounted(&d.with_placed_art()), [true; 3], "output mounts all of them");
+    assert_eq!(mounted(&three_d_document(&d, [&rect(24, 0.0, 0.0, 10.0, 10.0, 0.0)])), [false; 3], "nothing for an object without a file");
 }
 
 /// A file placed in a placed file, and one in the art of a symbol of a placed file, build the solids
@@ -3363,7 +3471,7 @@ fn an_envelope_around_too_many_copies_is_refused_before_they_are_made() {
 #[test]
 fn the_objects_counted_before_an_envelope_is_evaluated_are_the_fewest_it_leaves() {
     let d = document();
-    let counted = |n: Node| source::fewest_objects(Some(&d), &[Arc::new(n)], 0, false).0;
+    let counted = |n: Node| vectorcraft_doc::fewest_solid_members(Some(&d), &[Arc::new(n)], 0, false).0;
     let fewest = |spec: &RepeatSpec| counted(repeat(spec.clone()));
     let smooth = || {
         let mut n = blend(30, 3);

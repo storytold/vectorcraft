@@ -39,13 +39,14 @@
 use std::collections::HashSet;
 
 use super::flow::{
-    Callable, Source, Span, arguments, binding, callables, called, calls_of, locals, path_start, plain_let, receiver, source, unborrowed, whole_call,
+    Callable, Source, Span, arguments, bare, binding, callables, called, calls_of, locals, path_start, plain_let, receiver, source, unborrowed,
+    whole_call,
 };
 use super::name_scopes::{Arm, Closure, binders};
 use super::{
-    File, Hit, Rule, annotation_start, block_close, bracket_depth, calls_at, conditional_let, contains, enclosing_open, guard_arg_count, in_regions,
-    inner_binding, is_assert_macro, is_assignment, is_ident, let_pattern_end, loop_body, macro_calls, matching, name_at, norm, pattern_names,
-    skip_turbofish, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, annotation_start, arm_end, block_close, block_tail, bracket_depth, calls_at, conditional_let, contains, enclosing_block,
+    enclosing_open, float_value, guard_arg_count, in_regions, inner_binding, is_assert_macro, is_assignment, is_ident, let_pattern_end, loop_body,
+    macro_calls, matching, name_at, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, words,
 };
 
 /// Calls that make the outline of a rectangle.
@@ -82,6 +83,27 @@ const TAKES_VALUE: &[&str] = &[
     "position",
     "walk",
     "walk_art",
+];
+
+/// Methods of a list or an iterator whose entries are still those of the list.
+const KEEPS_ENTRIES: &[&str] = &[
+    "as_slice",
+    "chain",
+    "cloned",
+    "copied",
+    "cycle",
+    "filter",
+    "inspect",
+    "into_iter",
+    "iter",
+    "peekable",
+    "rev",
+    "skip",
+    "skip_while",
+    "step_by",
+    "take",
+    "take_while",
+    "to_vec",
 ];
 
 /// How many locals an outline or an argument is followed through.
@@ -198,8 +220,8 @@ struct Origin {
     at: usize,
     /// Where the function gets the type, or the object that holds it.
     made: usize,
-    /// Its numbers in brackets, without whitespace: `(5.0,60.0)`.
-    numbers: String,
+    /// Its coordinates, as [`coordinate`] gives them.
+    numbers: Vec<String>,
     /// The coordinate names on an axis where the origin is zero.
     fixed: &'static [&'static str],
     /// The locals that are the type, or the object that holds it.
@@ -210,9 +232,13 @@ impl Origin {
     /// Whether the code uses the numbers for more than the place of a point, as `Vec2::new(5.0, 60.0)` does, or
     /// makes a vector of a point.
     fn is_added(&self, m: &[u8], (from, to): Span) -> bool {
-        let code = norm(&m[from..to]);
-        let is_vector = |(at, _): (usize, &str)| !code[..at].ends_with("Point::new");
-        !words(m, b"to_vec2", from, to).is_empty() || code.match_indices(&self.numbers).any(is_vector)
+        let is_vector = |open: usize| {
+            let Some(close) = matching(m, open).filter(|_| m[open] == b'(' && !m[..open].trim_ascii_end().ends_with(b"Point::new")) else {
+                return false;
+            };
+            split_args(m, open + 1, close).into_iter().map(|arg| coordinate(m, arg)).eq(self.numbers.iter().cloned())
+        };
+        !words(m, b"to_vec2", from, to).is_empty() || (from..to).any(is_vector)
     }
 }
 
@@ -220,7 +246,7 @@ impl Origin {
 fn origin_of(file: &File, all: &[Callable], text: &str, at: usize) -> Option<Origin> {
     let m = &file.m;
     if let Some(Source::Let(value)) = source(m, all, text, at) {
-        return origin_in(m, value, value.0).map(|origin| Origin { holders: vec![text.to_owned()], ..origin });
+        return origin_in(m, all, value, value.0).map(|origin| Origin { holders: vec![text.to_owned()], ..origin });
     }
     // `NodeKind::Text(t) = &mut n.kind`.
     let (bound, _) = binding(m, all, text, at)?;
@@ -238,20 +264,61 @@ fn origin_of(file: &File, all: &[Callable], text: &str, at: usize) -> Option<Ori
     let in_maker = || {
         let (call, name) = whole_call(m, value)?;
         let mut makers = called(file, all, &name, call).into_iter().filter(|&maker| !moves(m, all[maker].body));
-        makers.find_map(|maker| origin_in(m, all[maker].body, value.0))
+        makers.find_map(|maker| origin_in(m, all, all[maker].body, value.0))
     };
-    let origin = origin_in(m, value, value.0).or_else(in_maker)?;
+    let origin = origin_in(m, all, value, value.0).or_else(in_maker)?;
     Some(Origin { holders: vec![text.to_owned(), object], ..origin })
 }
 
-/// The origin in the first `TextObject::point(Point::new(…), …)` of the code with a number other than 0. `made`
-/// is for [`Origin::made`].
-fn origin_in(m: &[u8], (from, to): Span, made: usize) -> Option<Origin> {
-    let is_away = |number: &str| number.parse::<f64>().is_ok_and(|number| number.abs() > 0.0);
-    calls_at(m, from, to).into_iter().find_map(|(at, name, _)| {
-        if name != "point" || !m[path_start(m, at)..at].ends_with(b"TextObject::") {
+/// The coordinate in `span`, written the same way for each way to write its number: `5.0` for `5.0_f64`.
+fn coordinate(m: &[u8], (from, to): Span) -> String {
+    let text = norm(&m[from..to]);
+    float_value(&text).map_or(text, |value| format!("{value:?}"))
+}
+
+/// The origin of the point type that the code gives, when it is not (0, 0). `made` is for [`Origin::made`]. With
+/// several objects of point type in the code, it is that of the ones that the code gives as its value, and there is
+/// none when these differ.
+fn origin_in(m: &[u8], all: &[Callable], span: Span, made: usize) -> Option<Origin> {
+    let numbers = |found: &Option<Origin>| found.as_ref().map(|origin| origin.numbers.clone());
+    let differ = |found: &[Option<Origin>]| found.iter().any(|other| numbers(other) != numbers(&found[0]));
+    let mut found = origins(m, span, made);
+    if differ(&found) {
+        found = returned_origins(m, all, span, made, STEPS);
+        if differ(&found) {
             return None;
         }
+    }
+    found.into_iter().next().flatten()
+}
+
+/// The origins of the point type in the value that the code ends with, also through its locals.
+fn returned_origins(m: &[u8], all: &[Callable], (from, to): Span, made: usize, steps: usize) -> Vec<Option<Origin>> {
+    // The body of a function comes without its last brace.
+    let to = if matching(m, from) == Some(to) { to + 1 } else { to };
+    let mut tail = block_tail(m, from, to);
+    if tail.0 == tail.1
+        && let Some(at) = words(m, b"return", from, to).pop()
+    {
+        tail = (at + "return".len(), statement_end(m, at));
+    }
+    let mut found = origins(m, tail, made);
+    if found.is_empty() && steps > 0 {
+        for (at, name) in locals(m, tail) {
+            if let Some(Source::Let(value)) = source(m, all, &name, at) {
+                found.extend(returned_origins(m, all, value, made, steps - 1));
+            }
+        }
+    }
+    found
+}
+
+/// The origin of each `TextObject::point(Point::new(…), …)` of the code, or `None` for one without a number other
+/// than 0.
+fn origins(m: &[u8], (from, to): Span, made: usize) -> Vec<Option<Origin>> {
+    let is_away = |number: &str| number.parse::<f64>().is_ok_and(|number| number.abs() > 0.0);
+    let types = calls_at(m, from, to).into_iter().filter(|(at, name, _)| name == "point" && m[path_start(m, *at)..*at].ends_with(b"TextObject::"));
+    let origin = |(at, ..): (usize, String, bool)| {
         let (new, name) = whole_call(m, *arguments(m, at).first()?)?;
         let is_point = name == "new" && m[path_start(m, new)..new].ends_with(b"Point::");
         let args = arguments(m, new);
@@ -260,15 +327,10 @@ fn origin_in(m: &[u8], (from, to): Span, made: usize) -> Option<Origin> {
             [_, y] if is_zero(m, *y) => &["y0", "y1", "min_y", "max_y"],
             _ => &[],
         };
-        let numbers: Vec<String> = args.into_iter().map(|(from, to)| norm(&m[from..to])).collect();
-        (is_point && numbers.iter().any(|number| is_away(number))).then(|| Origin {
-            at: new,
-            made,
-            numbers: format!("({})", numbers.join(",")),
-            fixed,
-            holders: vec![],
-        })
-    })
+        let numbers: Vec<String> = args.into_iter().map(|arg| coordinate(m, arg)).collect();
+        (is_point && numbers.iter().any(|number| is_away(number))).then(|| Origin { at: new, made, numbers, fixed, holders: vec![] })
+    };
+    types.map(origin).collect()
 }
 
 /// The code in which a rectangle is followed.
@@ -319,6 +381,13 @@ enum Step {
         pattern: Span,
         list: Span,
     },
+    /// Another value for a local. `branch` is the end of the outermost block around it that runs only at times and
+    /// that the local is from outside of.
+    Assign {
+        name: String,
+        value: Span,
+        branch: Option<usize>,
+    },
     /// A call that can put an object into another one, with the start of its receiver if it is a method.
     Call(Option<usize>, Vec<Span>),
     /// What the assertion takes, without its message, and whether it is an equality macro.
@@ -342,7 +411,8 @@ fn assertion(file: &File, all: &[Callable], rect: &str, holders: &[String], reac
         followed.restore(at);
         match step {
             Step::Let { at, value_end, end } => followed.read_let(at, value_end, end),
-            Step::Bind { pattern, value, end } => followed.bind_pattern(pattern, value, end),
+            Step::Bind { pattern, value, end } => followed.bind_value(at, pattern, value, end),
+            Step::Assign { name, value, branch } => followed.assign(at, &name, value, branch),
             Step::Params { patterns, calls, end } => followed.read_params(&patterns, &calls, end),
             Step::For { at: start, pattern, list } => followed.read_for(start, at, pattern, list),
             Step::Call(receiver, args) => followed.read_call(receiver, &args),
@@ -356,13 +426,21 @@ fn assertion(file: &File, all: &[Callable], rect: &str, holders: &[String], reac
     None
 }
 
-/// The value of a name before a binding, and where the binding ends.
-struct Shadow {
-    end: usize,
-    name: String,
+/// What the value of a name is.
+#[derive(Clone, Copy, Default)]
+struct Known {
     rect: bool,
     holder: bool,
     difference: bool,
+}
+
+/// What a name is again after `end`: the end of a binding that hides it, or of a branch that can give it a value.
+struct Shadow {
+    end: usize,
+    name: String,
+    known: Known,
+    /// What it was before the branch.
+    before: Option<Known>,
 }
 
 /// The locals that are known at a place of a function.
@@ -384,22 +462,16 @@ impl Followed<'_> {
     fn read_let(&mut self, at: usize, value_end: usize, end: usize) {
         if let Some((name, (from, _))) = plain_let(self.m, at) {
             let value = (from.min(value_end), value_end);
-            let before = reads_before_xf(self.m, value);
-            let difference = !before && (self.is_difference(value) || self.takes_difference(value));
-            let is_rect = !difference && carries(self.m, value, &self.rects);
             // A copy from before the change is still point type.
             let is_after = at > self.reach.after || (value.0..value.1).contains(&self.reach.made);
             let is_origin = (value.0..value.1).contains(&self.reach.origin) && self.holders.contains(&name);
-            let holder = !before && !difference && (is_origin || is_after && self.has_holder(value));
+            let mut known = self.known(value);
+            known.holder &= is_after;
+            known.holder |= is_origin && !known.difference && !reads_before_xf(self.m, value);
             self.shadow(&name, end);
-            if difference {
-                self.differences.insert(name.clone());
-            }
-            if is_rect {
-                self.name_rect(&name, at);
-            }
-            if holder {
-                self.holders.insert(name);
+            self.set(&name, known);
+            if known.rect {
+                self.through.push(at);
             }
             return;
         }
@@ -408,13 +480,77 @@ impl Followed<'_> {
         let split = let_pattern_end(self.m, pattern).min(value_end);
         if pattern < split {
             let value = (skip_ws(self.m, split + 1).min(value_end), value_end);
-            self.bind_pattern((pattern, split), value, end);
+            self.bind_value(at, (pattern, split), value, end);
         }
     }
 
-    /// Whether the value is a rectangle computed from a known one.
+    /// The local `name` gets another value from the statement or the arm that ends at `at`.
+    fn assign(&mut self, at: usize, name: &str, value: Span, branch: Option<usize>) {
+        let before = self.of_name(name);
+        let known = self.known(value);
+        self.set(name, known);
+        if known.rect {
+            self.through.push(at);
+        }
+        // After the branch, the local can have either value.
+        if let Some(end) = branch {
+            // A second assignment in the branch replaces the value of the first one, not the value before the branch.
+            let first = self.shadows.iter().position(|shadow| shadow.end == end && shadow.name == name && shadow.before.is_some());
+            let before = first.and_then(|first| self.shadows.remove(first).before).unwrap_or(before);
+            let known =
+                Known { rect: before.rect || known.rect, holder: before.holder || known.holder, difference: before.difference || known.difference };
+            // The binding of the name can end with the branch, and comes after it then.
+            let place = self.shadows.partition_point(|shadow| shadow.end >= end);
+            self.shadows.insert(place, Shadow { end, name: name.to_owned(), known, before: Some(before) });
+        }
+    }
+
+    /// What the value is, read with what is known of the locals in it.
+    fn known(&self, value: Span) -> Known {
+        let before = reads_before_xf(self.m, value);
+        // The distance on an axis that the origin leaves in place is no sign of a moved frame.
+        let still = self.reads_only_fixed_coordinates(&[value]);
+        let apart = self.is_difference(value);
+        let difference = !before && (apart && !still || self.takes_difference(value));
+        let holder = !before && !apart && !difference && self.has_holder(value);
+        Known { rect: !difference && self.is_rect(value), holder, difference }
+    }
+
+    /// What is known of the local.
+    fn of_name(&self, name: &str) -> Known {
+        Known { rect: self.rects.contains(name), holder: self.holders.contains(name), difference: self.differences.contains(name) }
+    }
+
+    fn set(&mut self, name: &str, known: Known) {
+        for (names, known) in [(&mut self.rects, known.rect), (&mut self.holders, known.holder), (&mut self.differences, known.difference)] {
+            if known {
+                names.insert(name.to_owned());
+            } else {
+                names.remove(name);
+            }
+        }
+    }
+
+    /// Whether the value is a rectangle computed from a known one. One coordinate on an axis that the origin leaves in
+    /// place is none.
     fn is_rect(&self, value: Span) -> bool {
-        carries(self.m, value, &self.rects) && !self.is_difference(value)
+        carries(self.m, value, &self.rects) && !self.is_difference(value) && !self.reads_only_fixed_coordinates(&[value])
+    }
+
+    /// The names in the pattern that get a known rectangle from the part of `value` in the same place.
+    fn paired_rects(&self, pattern: Span, value: Span) -> Vec<String> {
+        let m = self.m;
+        let pattern = unborrowed(m, (pattern.0, annotation_start(m, pattern.0, pattern.1)));
+        let (names, values) = (parts(m, pattern), parts(m, value));
+        if names.as_slice() != [pattern] {
+            let pairs = names.into_iter().zip(values.iter().copied()).filter(|_| values.len() > 1);
+            return pairs.flat_map(|(pattern, value)| self.paired_rects(pattern, value)).collect();
+        }
+        let text = String::from_utf8_lossy(&m[pattern.0..pattern.1]).into_owned();
+        let name = text.strip_prefix("ref ").unwrap_or(&text).trim_start();
+        let name = name.strip_prefix("mut ").unwrap_or(name).trim();
+        let is_name = !name.is_empty() && name != "_" && name.bytes().all(is_ident);
+        if is_name && self.is_rect(value) { vec![name.to_owned()] } else { vec![] }
     }
 
     /// The names of the pattern that get a known rectangle from a `list` that is written out.
@@ -435,9 +571,7 @@ impl Followed<'_> {
             let Some(&value) = call.and_then(|(_, args)| args.get(i)) else { continue };
             // The span of an unknown value is empty.
             let is_list = value.0 < value.1 && m[value.0] == b'[';
-            // Another adapter after the list, such as `map` or `enumerate`, changes what the closure gets.
-            let is_whole = |close: &usize| matches!(norm(&m[*close + 1..value.1]).as_str(), "" | ".iter()" | ".into_iter()" | ".iter().copied()");
-            let list = matching(m, value.0).filter(|_| is_list).filter(is_whole).map(|close| (value.0, close + 1));
+            let list = written_list(m, value);
             let pattern = (pattern.0, annotation_start(m, pattern.0, pattern.1));
             rects.extend(list.into_iter().flat_map(|list| self.listed_rects(pattern, list)));
             let (from, to) = unborrowed(m, pattern);
@@ -481,7 +615,7 @@ impl Followed<'_> {
             return false;
         }
         if let (false, &[span]) = (equality, taken) {
-            return boolean_parts(self.m, span).into_iter().any(|part| self.compares_operands(&[part], false));
+            return conditions(self.m, span).into_iter().any(|part| self.compares_operands(&[part], false));
         }
         self.compares_operands(taken, equality)
     }
@@ -496,6 +630,10 @@ impl Followed<'_> {
             }
             let (from, to) = name_at(m, dot + 1);
             let member = &m[from..to];
+            // A size is the same for a moved rectangle.
+            if SIZES.iter().any(|size| size.as_bytes() == member) {
+                continue;
+            }
             if !self.reach.fixed.iter().any(|name| name.as_bytes() == member) {
                 return false;
             }
@@ -596,6 +734,15 @@ impl Followed<'_> {
         self.through.push(at);
     }
 
+    /// Binds the names in the pattern of the `let` or the arm at `at` to what the value reads.
+    fn bind_value(&mut self, at: usize, pattern: Span, value: Span, end: usize) {
+        let rects = self.paired_rects(pattern, value);
+        self.bind_pattern(pattern, value, end);
+        for name in rects {
+            self.name_rect(&name, at);
+        }
+    }
+
     /// Binds the names in the pattern to the holders the value reads, each part of a tuple on its own.
     fn bind_pattern(&mut self, pattern: Span, value: Span, end: usize) {
         self.bind_names(self.pattern_bindings(pattern, value, end), end);
@@ -626,24 +773,17 @@ impl Followed<'_> {
     }
 
     fn shadow(&mut self, name: &str, end: usize) {
-        let rect = self.rects.remove(name);
-        let holder = self.holders.remove(name);
-        let difference = self.differences.remove(name);
+        let known = self.of_name(name);
+        self.set(name, Known::default());
         if end < self.reach.to {
-            self.shadows.push(Shadow { end, name: name.to_owned(), rect, holder, difference });
+            self.shadows.push(Shadow { end, name: name.to_owned(), known, before: None });
         }
     }
 
     fn restore(&mut self, at: usize) {
         while self.shadows.last().is_some_and(|shadow| shadow.end <= at) {
-            let Some(shadow) = self.shadows.pop() else { break };
-            for (names, known) in [(&mut self.rects, shadow.rect), (&mut self.holders, shadow.holder), (&mut self.differences, shadow.difference)] {
-                if known {
-                    names.insert(shadow.name.clone());
-                } else {
-                    names.remove(&shadow.name);
-                }
-            }
+            let Some(Shadow { name, known, .. }) = self.shadows.pop() else { break };
+            self.set(&name, known);
         }
     }
 
@@ -683,6 +823,12 @@ fn boolean_parts(m: &[u8], (from, to): Span) -> Vec<Span> {
     parts
 }
 
+/// The [`boolean_parts`] of a condition and of the groups in it: `a`, `b` and `c` of `((a && b) || c)`.
+fn conditions(m: &[u8], span: Span) -> Vec<Span> {
+    let parts = boolean_parts(m, bare(m, span));
+    if parts.len() == 1 { parts } else { parts.into_iter().flat_map(|part| conditions(m, part)).collect() }
+}
+
 /// Whether the minus has a value on its left and is outside a number.
 fn binary_minus(m: &[u8], from: usize, at: usize, to: usize) -> bool {
     let left = m[from..at].trim_ascii_end();
@@ -697,14 +843,9 @@ fn binary_minus(m: &[u8], from: usize, at: usize, to: usize) -> bool {
 }
 
 fn is_zero(m: &[u8], span: Span) -> bool {
-    let (mut from, mut to) = unborrowed(m, span);
-    while m.get(from) == Some(&b'(') && matching(m, from) == to.checked_sub(1) {
-        (from, to) = unborrowed(m, (from + 1, to - 1));
-    }
+    let (from, to) = bare(m, span);
     let text = norm(&m[from..to]);
-    let float = text.strip_suffix("f32").or_else(|| text.strip_suffix("f64")).unwrap_or(&text);
-    super::integer_literal(&text) == Some(0)
-        || super::numeric_literal(text.strip_prefix('-').unwrap_or(&text)) && float.replace('_', "").parse::<f64>() == Ok(0.0)
+    super::integer_literal(&text) == Some(0) || float_value(&text) == Some(0.0)
 }
 
 /// The local that an expression starts with.
@@ -725,6 +866,32 @@ fn let_step(m: &[u8], at: usize) -> Option<(usize, Step)> {
     let mut ends = boolean_parts(m, (value, ready)).into_iter().map(|(_, end)| end);
     let value_end = ends.find(|&end| !m[value..end].trim_ascii().is_empty()).unwrap_or(ready);
     Some((ready, Step::Let { at, value_end, end }))
+}
+
+/// The assignment with the `=` at `equals`, when it gives a local another value. `from` is where the code that is read
+/// starts.
+fn assign_step(m: &[u8], all: &[Callable], equals: usize, from: usize) -> Option<(usize, Step)> {
+    let end = m[..equals].trim_ascii_end().len();
+    let at = end - m[..end].iter().rev().take_while(|&&c| is_ident(c)).count();
+    let head = m[..at].trim_ascii_end();
+    // At the start of a statement, or as the whole body of an arm or a closure.
+    let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| b";{}|".contains(c));
+    if at == end || !starts || !is_assignment(m, equals) {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&m[at..end]).into_owned();
+    let bound = binding(m, all, &name, at).map_or(from, |(bound, _)| bound.max(from));
+    let mut branch = None;
+    let mut inside = at;
+    while let Some((open, start)) = enclosing_block(m, inside).filter(|&(open, _)| open > bound) {
+        let runs = [&b"else"[..], b"for", b"if", b"loop", b"match", b"while"].iter().all(|word| words(m, word, start, open).is_empty());
+        if !runs || contains(&m[start..open], b"=>") || m[start..open].contains(&b'|') {
+            branch = matching(m, open);
+        }
+        inside = open;
+    }
+    let value = (equals + 1, arm_end(m, equals + 1));
+    Some((value.1, Step::Assign { name, value, branch }))
 }
 
 /// The match arms and the parameters of closures in the code, each with the place where its names come into
@@ -807,6 +974,7 @@ fn steps(file: &File, all: &[Callable], reach: &Reach) -> Vec<(usize, Step)> {
         let (pattern, list, block) = for_parts(m, at, to)?;
         Some((block + 1, Step::For { at, pattern, list }))
     }));
+    found.extend((from..to).filter(|&at| m[at] == b'=').filter_map(|equals| assign_step(m, all, equals, from)));
     let start = reach.after.min(to);
     // `assert_ne!` checks that the frame moved.
     for call in macro_calls(m, start, to).into_iter().filter(|call| is_assert_macro(&call.name) && !call.name.ends_with("_ne")) {
@@ -832,14 +1000,32 @@ fn for_parts(m: &[u8], at: usize, to: usize) -> Option<(Span, Span, usize)> {
     let within = words(m, b"in", from, to).into_iter().find(|&within| !m[from..within].contains(&b';') && bracket_depth(&m[from..within]) == 0)?;
     let open = skip_ws(m, within + "in".len());
     let (block, _) = loop_body(m, open)?;
-    let close = matching(m, open).filter(|_| m[open] == b'[');
-    Some(((from, within), (open, close.map_or(block, |close| close + 1)), block))
+    Some(((from, within), written_list(m, (open, block)).unwrap_or((open, block)), block))
+}
+
+/// The list `[…]` that is written out at the start of the expression, when what follows it keeps its entries, as
+/// `.iter()` does. An adapter such as `map` or `enumerate` gives something else.
+fn written_list(m: &[u8], (from, to): Span) -> Option<Span> {
+    let close = matching(m, from).filter(|&close| m[from] == b'[' && close < to)?;
+    let mut end = close + 1;
+    loop {
+        let dot = skip_ws(m, end);
+        if dot >= to {
+            return Some((from, close + 1));
+        }
+        let (start, stop) = name_at(m, dot + 1);
+        if m[dot] != b'.' || !KEEPS_ENTRIES.iter().any(|name| name.as_bytes() == &m[start..stop]) {
+            return None;
+        }
+        let open = skip_turbofish(m, skip_ws(m, stop));
+        end = matching(m, open).filter(|_| m[open] == b'(')? + 1;
+    }
 }
 
 /// The names in the pattern of a `for`, each with its values in a `list` that is written out:
 /// `for (turn, placed) in [(0, frame), (180, turned)]`.
 fn passes(m: &[u8], pattern: Span, (open, end): Span) -> Vec<(String, Vec<Span>)> {
-    if m.get(open) != Some(&b'[') {
+    if m.get(open) != Some(&b'[') || matching(m, open) != end.checked_sub(1) {
         return vec![];
     }
     let names = parts(m, pattern);
@@ -924,6 +1110,19 @@ mod tests {
             "let turned = Rect::new(-frame.x1, -frame.y1, 0.0, 0.0);\nfor (turn, placed) in [(0, frame), (180, turned)] {\n    \
              let want = placed.inflate(1.0, 1.0);\n    assert!(near(drawn(&n, turn), want));\n}",
             "for want in [frame] {\n    assert_eq!(drawn(&n), want);\n}",
+            "for want in [frame, other].iter().rev().copied() {\n    assert_eq!(drawn(&n), want);\n}",
+            "for (want, turn) in [(frame, 0)] {\n    assert_eq!(drawn(&n, turn), want);\n}",
+            "let (want, _) = (frame, 0);\nassert_eq!(drawn(&n), want);",
+            "let ((mut want, _), _) = ((frame, 0), 1);\nassert_eq!(drawn(&n), want);",
+            "match frame { want => assert_eq!(drawn(&n), want) }",
+            "match (0, frame) { (0, want) => assert_eq!(drawn(&n), want), _ => {} }",
+            "assert!((n.geometric_bounds().is_some() && drawn(&n) == frame));",
+            "let mut want = other;\nwant = frame;\nassert_eq!(drawn(&n), want);",
+            "let mut want = frame;\nif ready { want = other; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = other;\nif ready { want = third; want = frame; }\nassert_eq!(drawn(&n), want);",
+            "let mut want = frame;\n{ let mut want = frame; want = other; }\nassert_eq!(drawn(&n), want);",
+            "let mut bounds = other;\nbounds = n.geometric_bounds().unwrap();\nassert_eq!(bounds, frame);",
+            "let y = frame.y0;\nassert_eq!(drawn(&n).y0, y);",
             "assert_marks_at_each_depth(&n, frame);",
             "let mut d = Document::new(9.0, 9.0);\nd.layers.push(Arc::new(n));\nlet marks = marks_in(&d);\nassert_eq!(marks, [frame]);",
             "let mut d = document();\n{ d.layers.push(Arc::new(n)); }\nassert_eq!(marks_in(&d), [frame]);",
@@ -971,6 +1170,15 @@ mod tests {
             ("Point::new(0.0, -5.0)", "assert_eq!(t.bounds().x1, rect.max_x());", 0),
             ("Point::new(0.0, -5.0)", "assert_eq!(t.bounds().y0, rect.min_y());", 1),
             ("Point::new(300.0, 0.0)", "let want = rect;\nassert_eq!(t.bounds().y1, want.max_y());", 0),
+            ("Point::new(300.0_f64, 0.0)", whole, 1),
+            ("Point::new(3_000.0, 0.0)", whole, 1),
+            ("Point::new(0_f64, 0.0_f32)", whole, 0),
+            ("Point::new(300.0_f64, 0.0)", "assert_eq!(t.bounds(), rect + Vec2::new(300.0, 0.0));", 0),
+            ("Point::new(300.0, 0.0)", "let y = rect.y0;\nassert_eq!(t.bounds().y0, y);", 0),
+            ("Point::new(300.0, 0.0)", "let y = rect.y0 + rect.height();\nassert_eq!(t.bounds().y1, y);", 0),
+            ("Point::new(300.0, 0.0)", "let x = rect.x0;\nassert_eq!(t.bounds().x0, x);", 1),
+            ("Point::new(300.0, 0.0)", "let dy = t.bounds().y0 - rect.y0;\nassert_eq!(dy, 0.0);", 0),
+            ("Point::new(300.0, 0.0)", "let dx = t.bounds().x0 - rect.x0;\nassert_eq!(dx, 0.0);", 1),
             ("Point::new(300.0, 0.0)", "assert_eq!(t.bounds().y0, rect.y0 + rect.min_x());", 1),
             ("Point::new(300.0, 0.0)", "assert_eq!(t.bounds().y0, rect.y0 + read(rect));", 1),
         ] {
@@ -989,6 +1197,21 @@ mod tests {
         for maker in ["type_at_zero", "type_moved_back", "other_type"] {
             assert_eq!(in_test(&format!("{}{compared}", AREA.replace("type_node", maker))), 0, "{maker}");
         }
+        let away = "TextObject::point(Point::new(5.0, 60.0), \"II\", style())";
+        let zero = "TextObject::point(Point::ZERO, \"II\", style())";
+        for (first, last, count) in [(away, zero, 0), (zero, away, 1)] {
+            for value in [
+                format!("{{ let probe = {first}; measure(&probe); node_of({last}) }}"),
+                format!("{{ let probe = {first}; let t = {last}; measure(&probe); node_of(t) }}"),
+            ] {
+                let own = AREA.replace("type_node(4)", &value);
+                assert_eq!(in_test(&format!("{own}{compared}")), count, "{value}");
+                let maker = format!("fn made() -> Node {value}\n#[test]\nfn t() {{\n{}{compared}\n}}\n", AREA.replace("type_node(4)", "made()"));
+                assert_eq!(hits(&maker).len(), count, "{maker}");
+            }
+        }
+        let either = AREA.replace("type_node(4)", &format!("if ready {{ {away} }} else {{ {zero} }}"));
+        assert_eq!(in_test(&format!("{either}{compared}")), 0, "one of two origins");
         let unmoved = AREA.replace("t.kind =", "t.xf = Affine::IDENTITY;\n    t.kind =");
         assert_eq!(in_test(&format!("{unmoved}{compared}")), 0, "the test sets the transform");
         assert_eq!(in_test(&format!("{AREA}n.transform(back, false);\n{compared}")), 0, "the test moves the object");
@@ -1000,6 +1223,16 @@ mod tests {
             "assert_eq!(drawn(&n), drawn(&copy));",
             "assert!(n.geometric_bounds().is_some() && frame.x0 == 0.0);",
             "assert!(n.geometric_bounds().is_some() || frame.x0 == 0.0);",
+            "assert!((n.geometric_bounds().is_some() && frame.x0 == 0.0));",
+            "assert!(((n.geometric_bounds().is_some() && frame.x0 == 0.0) || ready));",
+            "let mut want = frame;\nwant = n.geometric_bounds().unwrap();\nassert_eq!(n.geometric_bounds(), Some(want));",
+            "let mut want = other;\nif ready { want = frame; want = third; }\nassert_eq!(drawn(&n), want);",
+            "let mut bounds = drawn(&n);\nbounds = other;\nassert_eq!(bounds, frame);",
+            "for want in [frame].map(|_| n.geometric_bounds().unwrap()) {\n    assert_eq!(n.geometric_bounds(), Some(want));\n}",
+            "for (i, want) in [frame].iter().map(moved).enumerate() {\n    assert_eq!(drawn(&n, i), want);\n}",
+            "for (turn, want) in lists(frame) {\n    assert_eq!(drawn(&n, turn), want);\n}",
+            "let (want, _) = (other, frame);\nassert_eq!(drawn(&n), want);",
+            "match (frame, other) { (_, want) => assert_eq!(drawn(&n), want) }",
             "assert!(near(drawn(&n).x0, 1.0) && apply(|| -> bool { frame.x0 > 0.0 }));",
             "let placed = drawn(&n);\nassert_eq!(placed.x0 - frame.x0, 5.0);",
             "let placed = drawn(&n);\nlet dx = placed.x0 - frame.x0;\ndebug_assert_eq!(5.0, dx);",

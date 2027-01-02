@@ -199,10 +199,6 @@ impl HostCalls for VectorcraftApp {
         crate::panels::character::end_typing(self)
     }
 
-    fn panels_repeater_selected_template(&self) -> Option<u64> {
-        crate::panels::repeater::selected_template(self)
-    }
-
     fn panels_transform_on_canvas(&self, params: serde_json::Value) -> serde_json::Value {
         crate::panels::transform::on_canvas(self, params)
     }

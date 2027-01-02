@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Tab Stops",
             ["Window", "Tabs"],
             None,
-            "{stops: [{position: pt, align?: left|center|right|decimal, leader?: \". \", alignOn?: \".\"}], ids?|id?, start?: byte, end?: byte} replace the tab stops of the selected text (with a range: of the paragraphs it touches); at most 256 stops, or no more than each targeted paragraph already holds, positions 0..=100000 pt; supplied align, leader and alignOn must be strings, a leader has at most 8 characters and alignOn exactly one; stops are sorted by position, and of stops at one position the first given is kept",
+            "{stops: [{position: pt, align?: left|center|right|decimal, leader?: \". \", alignOn?: \".\"}], ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)} replace the tab stops of the selected text (with a range: of the paragraphs it touches); at most 256 stops, or no more than each targeted paragraph already holds, positions 0..=100000 pt; supplied align, leader and alignOn must be strings, a leader has at most 8 characters and alignOn exactly one; stops are sorted by position, and of stops at one position the first given is kept",
             has_selection,
             set
         ),
@@ -26,12 +26,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             get
         ),
-        cmd!("text.tabs.clear", "Clear All Tabs", ["Window", "Tabs"], None, "{ids?|id?, start?: byte, end?: byte}", has_selection, |s, p| apply(
-            s,
-            p,
-            vec![],
-            "Clear All Tabs"
-        )),
+        cmd!(
+            "text.tabs.clear",
+            "Clear All Tabs",
+            ["Window", "Tabs"],
+            None,
+            "{ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)}",
+            has_selection,
+            |s, p| apply(s, p, vec![], "Clear All Tabs")
+        ),
     ]
 }
 

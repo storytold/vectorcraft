@@ -26,9 +26,10 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
+    AppearanceItem, AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
     JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle,
-    PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
+    PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, StrokeAlign, StrokeLayer, TabAlign, TabStop, TextKind, TextObject, TextRun,
+    VerticalAlign,
 };
 
 use super::paints::writable_gradient;
@@ -349,17 +350,33 @@ fn has_words(t: &TextObject) -> bool {
     t.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace()))
 }
 
-/// Is type `t` without words ([`has_words`]) area type or type on a path that draws nothing: no
-/// painted frame or path, and no line, tab leader or list marker on its white space? The reader makes
-/// an empty frame or path of such a story, and leaves blank point type out.
-fn blank_frame(t: &TextObject) -> bool {
-    if matches!(t.kind, TextKind::Point) || has_words(t) || t.type_path_appearance().is_some() {
-        return false;
-    }
-    let lined = |r: &TextRun| !r.text.is_empty() && (r.style.underline || r.style.strikethrough);
-    let (characters, tabbed) = (has_characters(t), t.runs.iter().any(|r| r.text.contains('\t')));
-    let marked = |p: &ParaStyle| (characters && p.list.is_some()) || (tabbed && p.tabs.iter().any(|s| !s.leader.is_empty()));
-    !t.runs.iter().any(lined) && !stored_paras(t).iter().any(marked)
+/// Has type `t` an underline or a strikethrough on a space or a tab ([`crate::import::takes_line`])?
+fn has_lines(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| (r.style.underline || r.style.strikethrough) && r.text.chars().any(crate::import::takes_line))
+}
+
+/// Has type `t` without words ([`has_words`]) a list marker, or a tab that draws the leader of the stop it
+/// reaches? Both are glyphs with art or an outline of their own in its layout.
+fn has_markers(t: &TextObject) -> bool {
+    let paras = stored_paras(t);
+    let listed = || paras.iter().any(|p| p.list.is_some());
+    let led = || t.runs.iter().any(|r| r.text.contains('\t')) && paras.iter().any(|p| p.tabs.iter().any(|s| !s.leader.is_empty()));
+    has_characters(t)
+        && (listed() || led())
+        && vectorcraft_text::laid_out(t).glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some() || !g.outline.elements().is_empty())
+}
+
+/// Does `n`, type `t`, draw something whatever its fills and strokes are: words, or a line, a tab leader, a
+/// list marker or a painted frame on its white space?
+pub(super) fn draws(n: &Node, t: &TextObject) -> bool {
+    has_words(t) || !crate::import::shows_nothing(n)
+}
+
+/// Is type `t` without words ([`has_words`]) written as type: area type, type on a path, or point type
+/// with a line on its white space ([`has_lines`]), without a painted frame or path, a tab leader or a
+/// list marker? The reader makes the same type of such a story, and leaves other blank point type out.
+fn holds_blank(t: &TextObject) -> bool {
+    (!matches!(t.kind, TextKind::Point) || has_lines(t)) && !has_markers(t) && t.type_path_appearance().is_none()
 }
 
 /// The fills and strokes of the runs of `texts`, one text object or the frames of a thread, patterns
@@ -405,8 +422,8 @@ pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) ->
 /// Can the text document hold type `t`, whatever the appearance of its object: point type that isn't
 /// mirrored, or area type or type on a path that is only moved ([`shape`]); characters other than
 /// inline graphics and ruby; solid, pattern or gradient fills and strokes (each pattern and gradient
-/// needs an art style too, [`TextDoc::places_held`]); some text, or an empty frame or path that draws
-/// nothing ([`blank_frame`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
+/// needs an art style too, [`TextDoc::places_held`]); words, or white space written as type
+/// ([`holds_blank`])? Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
 pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
     let shape_ok = match &t.kind {
@@ -424,7 +441,7 @@ pub(in crate::ai_editing) fn holds_type(t: &TextObject, wrap_held: bool) -> bool
         && (t.wrap.is_empty() || wrap_held)
         && t.ruby.is_empty()
         && !t.stacks_warichu()
-        && (has_words(t) || blank_frame(t))
+        && (has_words(t) || holds_blank(t))
         && runs_held(t)
         && within_reader(t, story_scale(t))
 }
@@ -632,10 +649,16 @@ pub(in crate::ai_editing) fn before_fitting(t: &TextObject) -> Cow<'_, TextObjec
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
 /// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns,
-/// gradients the data holds or nothing ([`held_color`])?
+/// gradients the data holds or nothing ([`held_color`]), with a fill opacity and a stroke opacity of
+/// 1 where they paint?
 fn runs_held(t: &TextObject) -> bool {
     t.runs.iter().all(|r| {
-        r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && held_color(&r.style.fill).is_some() && held_color(&r.style.stroke).is_some()
+        r.inline.is_none()
+            && !r.text.contains(['\r', '\u{3}'])
+            && held_color(&r.style.fill).is_some()
+            && held_color(&r.style.stroke).is_some()
+            && (r.style.fill.is_none() || r.style.fill_opacity >= 1.0)
+            && (!r.style.has_stroke() || r.style.stroke_opacity >= 1.0)
     })
 }
 
@@ -709,7 +732,8 @@ pub(super) fn hides_paint(n: &Node) -> bool {
 /// The area type of `doc` whose wrap shapes the reader of the editing data works out again as they
 /// are ([`vectorcraft_doc::text::resolve_wrap`], which the reader runs on what it reads): the
 /// shapes are the ones the wrap objects above it give it now, and each of those objects is written
-/// as itself and read back with the same outline and options ([`wrap_source_held`]), in layers
+/// as itself and read back with the same outline and options ([`wrap_source_held`]), or is a blend
+/// that reads back with the same bounds and options ([`wrap_blend_held`]), in layers
 /// and groups written as they are ([`plain_containers`]). `styled`: the objects that may be written
 /// with an art style, and `has_style` whether one of them is, asked at most once for each on the
 /// layers. Empty when the shapes of the area type on the layers, or those of the type found there as
@@ -738,8 +762,10 @@ pub(in crate::ai_editing) fn wraps_held(
         if t.wrap.is_empty() || shapes != t.wrap || !plain_in.contains(&n.id) {
             return;
         }
-        let ok = sources.iter().all(|s| *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && wrap_source_held(s, styled, has_style)));
-        if ok {
+        let mut sure = |s: &Node| {
+            *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && (wrap_source_held(s, styled, has_style) || wrap_blend_held(s, styled)))
+        };
+        if sources.iter().all(|s| sure(s)) {
             held.insert(n.id);
             for (s, shape) in sources.iter().zip(&shapes) {
                 let subpaths = &shape.path.subpaths;
@@ -831,10 +857,12 @@ fn plain_containers(n: &Node, top: bool, out: &mut HashSet<NodeId>) {
     }
 }
 
-/// Has object `n` no effects, graphic style, opacity mask or graph, and isn't it a ruler guide? A
-/// group that is so is written without an art style ([`super::styles::styled_objects`]).
+/// Has object `n` no effects, graphic style, opacity mask or graph, and is it no ruler guide and no
+/// compound shape, which is written as the area it draws? A group that is so is written without an
+/// art style ([`super::styles::styled_objects`]).
 fn own_plain(n: &Node) -> bool {
-    n.appearance.effects.is_empty()
+    !n.is_compound_shape()
+        && n.appearance.effects.is_empty()
         && n.appearance.items.iter().all(|i| i.effects().is_empty())
         && n.extras().graphic_style.is_none()
         && n.extras().mask.is_none()
@@ -849,12 +877,27 @@ fn wrap_source_held(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &m
     n.extras().wrap.is_some_and(|w| w.offset.is_finite() && w.offset.abs() <= 1000.0) && plain_wrap_art(n, styled, has_style)
 }
 
+/// Is wrap object `n` a blend on the layers that area type wraps around by the same bounds after
+/// reopening: one without a spine of its own, whose key objects are all shown and plain
+/// ([`plain_wrap_art`]) without an art style, with an offset the writer and the reader keep as it is?
+/// Written live, it reads back with those key objects, whose bounds are the blend's. Written as its
+/// steps, its options are on the rectangle of its bounds ([`Writer::wrap_on_bounds`]).
+fn wrap_blend_held(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
+    let NodeKind::Blend { children: keys, spec } = &n.kind else { return false };
+    let key_held = |k: &Node| k.visible && k.extras().wrap.is_none() && !styled.contains_key(&k.id) && plain_wrap_art(k, styled, &mut |_| false);
+    n.extras().wrap.is_some_and(|w| w.offset.is_finite() && w.offset.abs() <= 1000.0)
+        && n.appearance.items.is_empty()
+        && own_plain(n)
+        && spec.spine.is_none()
+        && n.geometric_bounds().is_some_and(|b| b.is_finite() && b.width() > 0.0 && b.height() > 0.0)
+        && keys.iter().all(|k| key_held(k))
+}
+
 /// Does the reader read `n`, written with an art style, as the object with that style whatever else
 /// the file holds: are its fills and strokes that paint solid colors, without brushes or dashes
 /// fitted to corners? The reader compares objects with such dashes with their drawn look, only so
 /// many in a file, and reads a brush where the Brushes panel keeps it.
 fn solid_items(n: &Node) -> bool {
-    use vectorcraft_doc::AppearanceItem;
     n.appearance.items.iter().filter(|i| !i.paint().is_none()).all(|i| {
         let line = match i {
             AppearanceItem::Fill(_) => true,
@@ -872,7 +915,6 @@ fn solid_items(n: &Node) -> bool {
 /// wrap options of their own; each without effects, graphic style, opacity mask or graph
 /// ([`own_plain`]). Each subpath has two anchors or more.
 fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut dyn FnMut(&Node) -> bool) -> bool {
-    use vectorcraft_doc::AppearanceItem;
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
     let mut painted = || {
         if styled.contains_key(&n.id) {
@@ -1367,6 +1409,7 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
         h_scale: s.h_scale,
         v_scale: s.v_scale,
         fill,
+        overprint_fill: s.overprint_fill,
         stroke,
         stroke_width: s.stroke_width,
         stroke_cap: s.stroke_cap,
@@ -1394,18 +1437,206 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
     }
 }
 
-/// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
-/// and overprint draw nothing, and are at their defaults.
-fn drawn(s: CharStyle) -> CharStyle {
-    if !s.stroke.is_none() {
+/// `doc` with the type that is written as a story of its own, and that holds what a frame of a thread has from the
+/// frames before it ([`vectorcraft_text::thread::holds_frame_state`]), as type that shows the same without them
+/// ([`vectorcraft_text::thread::alone`]). This includes type in symbols and pattern tiles regardless of its
+/// id, and type elsewhere that no thread lists, such as an opacity mask made from a frame. It returns
+/// `None` when there is no such type.
+pub(in crate::ai_editing) fn with_frames_apart(doc: &Document) -> Option<Document> {
+    use vectorcraft_doc::{edit_branches_where, swatches::walk_with_masks};
+    use vectorcraft_text::thread::{alone, holds_frame_state};
+
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let frame = |n: &Node| matches!(&n.kind, NodeKind::Text(t) if holds_frame_state(t));
+    let unlisted = |n: &Node| frame(n) && !threaded.contains(&n.id);
+    let mut any = doc.any_node(unlisted);
+    for art in doc.symbols.iter().map(|s| &s.art).chain(doc.patterns.iter().flat_map(|p| &p.art)) {
+        walk_with_masks(art, &mut |n| any |= frame(n));
+    }
+    if !any {
+        return None;
+    }
+    let mut apart = |n: &mut Node| {
+        if let NodeKind::Text(t) = &mut n.kind
+            && let Some(own) = alone(vectorcraft_text::FontDb::global(), t)
+        {
+            **t = own;
+        }
+    };
+    let mut out = doc.clone();
+    for art in out.symbols.iter_mut().map(|s| &mut s.art).chain(out.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+        edit_branches_where(art, &frame, &mut apart);
+    }
+    out.edit_nodes_where(unlisted, apart);
+    Some(out)
+}
+
+/// `doc` with the stroke that the characters of a type object in one run have inside or outside their outlines
+/// as a stroke of the object's own ([`with_own_stroke`]): an art style holds its side, and the text
+/// document has no place for it. That is type on the layers, in their groups too, outside threads and
+/// where [`own_strokes_in`] doesn't look. The ids of that type come with it. `None` when there is none.
+/// The type in the art of symbols, of instances written as their art and in envelopes gets such a stroke
+/// when that art is written ([`super::Writer::own_symbol_strokes`], [`super::Writer::placed_type`],
+/// [`own_contents_strokes`]).
+pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Document, HashSet<NodeId>)> {
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let (layers, ids) = own_strokes_in(&doc.layers, &mut |n| if threaded.contains(&n.id) { None } else { with_own_stroke(n) })?;
+    let mut out = doc.clone();
+    out.layers = layers;
+    Some((out, ids))
+}
+
+/// `content`, an envelope's contents, with the stroke beside the characters of type as a stroke of the
+/// object's own, and the ids of that type ([`own_strokes_in`]). Type whose id another object of the
+/// contents has is left as it is.
+pub(super) fn own_contents_strokes(content: &[Arc<Node>]) -> Option<(Vec<Arc<Node>>, HashSet<NodeId>)> {
+    if !content.iter().any(|c| super::styles::holds_type(c)) {
+        return None;
+    }
+    let times = super::styles::id_counts_with_masks(content);
+    own_strokes_in(content, &mut |n| if times.get(&n.id) == Some(&1) { with_own_stroke(n) } else { None })
+}
+
+/// `art` with what `own` gives for the type in it, and the ids of what it gives: type in groups and layers
+/// too, outside graphs, Objects on Path groups (which take no type with an art style), groups whose effects
+/// change their members' outlines, live objects and clipping paths. `None` when it gives nothing.
+pub(super) fn own_strokes_in(art: &[Arc<Node>], own: &mut dyn FnMut(&Node) -> Option<Node>) -> Option<(Vec<Arc<Node>>, HashSet<NodeId>)> {
+    fn walk(n: &Arc<Node>, own: &mut dyn FnMut(&Node) -> Option<Node>, ids: &mut Vec<NodeId>) -> Option<Arc<Node>> {
+        if super::styles::is_type(n) {
+            let made = own(n).map(Arc::new);
+            ids.extend(made.as_ref().map(|made| made.id));
+            return made;
+        }
+        let members = super::styles::members(n)?;
+        if n.extras().graph.is_some() || n.extras().objects_on_path.is_some() {
+            return None;
+        }
+        let (clip, before) = (n.clipping_path_index(), ids.len());
+        let mut member = |(i, c): (usize, &Arc<Node>)| if clip == Some(i) { None } else { walk(c, own, ids) };
+        let made: Vec<Option<Arc<Node>>> = members.iter().enumerate().map(&mut member).collect();
+        if made.iter().all(Option::is_none) {
+            return None;
+        }
+        if super::styles::bakes_members(n) {
+            ids.truncate(before);
+            return None;
+        }
+        let mut out = (**n).clone();
+        for (c, made) in out.children_mut()?.iter_mut().zip(made) {
+            if let Some(made) = made {
+                *c = made;
+            }
+        }
+        Some(Arc::new(out))
+    }
+    let mut ids = vec![];
+    let made: Vec<Arc<Node>> = art.iter().map(|n| walk(n, own, &mut ids).unwrap_or_else(|| n.clone())).collect();
+    (!ids.is_empty()).then(|| (made, ids.into_iter().collect()))
+}
+
+/// Do the characters of type `t` have a stroke inside or outside their outlines?
+pub(super) fn strokes_beside(t: &TextObject) -> bool {
+    t.runs.iter().any(|r| !r.text.is_empty() && r.style.has_stroke() && r.style.stroke_align != StrokeAlign::Center)
+}
+
+/// Type `n` with the stroke of its characters as a stroke of the object's own, right above its
+/// characters and at the weight they draw it in the document. `None` for type with characters in
+/// several runs, which paint one after the other, each over the strokes before it; for type without a
+/// stroke of a solid color inside or outside its outlines, for a stroke that an art
+/// style doesn't hold (one that overprints) or that is compared with the drawn look first (dashes aligned
+/// to corners), and for type that the text document doesn't hold ([`holds_type`]), that has Dynamic Text
+/// or inline graphics, defines the knockout shape by its opacity, is drawn unevenly scaled or in
+/// perspective, has a visible Pathfinder or other stroke-reading effect on the object or one of
+/// its fills or strokes, or has a scaled stroke outside the reader's ranges.
+pub(super) fn with_own_stroke(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
+    let one = styles.next().filter(|s| s.has_stroke() && s.stroke_align != StrokeAlign::Center)?;
+    let mut stroke = one.stroke_layer();
+    let corners = stroke.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
+    if styles.next().is_some() || !matches!(stroke.paint, Paint::Solid { .. }) || stroke.overprint || corners {
+        return None;
+    }
+    let own_look = n.knockout_shape || n.projection().is_some() || super::styles::inline_type(n);
+    if t.dynamic_text || own_look || !holds_type(t, true) {
+        return None;
+    }
+    let ap = &n.appearance;
+    let mut effects = ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects));
+    if effects.any(|e| vectorcraft_effects::reads_strokes(e) || (e.visible && vectorcraft_effects::is_pathfinder(&e.id))) {
+        return None;
+    }
+    scale_stroke(&mut stroke, even_scale(t.xf)?);
+    let mut held = stroke.clone();
+    held.keep_in_range();
+    if held != stroke {
+        return None;
+    }
+    let mut out = n.clone();
+    let NodeKind::Text(t) = &mut out.kind else { return None };
+    for r in &mut t.runs {
+        r.style.set_stroke_layer(&StrokeLayer::new(Paint::None, 0.0));
+        r.style.overprint_stroke = false;
+    }
+    let at = ap.contents_at();
+    out.appearance.contents_index = ap.contents_index.map(|_| at);
+    out.appearance.items.insert(at, AppearanceItem::Stroke(stroke));
+    Some(out)
+}
+
+/// Type `n`, made by [`with_own_stroke`] (the document's scale may have changed since), with that
+/// stroke on its characters again, as the text document holds it: for type whose art style can't be
+/// written. `None` when it has no such stroke.
+pub(super) fn with_character_stroke(n: &Node) -> Option<Node> {
+    let mut out = n.clone();
+    let NodeKind::Text(t) = &mut out.kind else { return None };
+    let at = n.appearance.contents_at();
+    let AppearanceItem::Stroke(stroke) = n.appearance.items.get(at)? else { return None };
+    let mut stroke = stroke.clone();
+    scale_stroke(&mut stroke, 1.0 / even_scale(t.xf)?);
+    for r in &mut t.runs {
+        r.style.set_stroke_layer(&stroke);
+    }
+    out.appearance.items.remove(at);
+    Some(out)
+}
+
+/// `stroke` with its weight and dashes `scale` times as large.
+fn scale_stroke(stroke: &mut StrokeLayer, scale: f64) {
+    stroke.width *= scale;
+    if let Some(d) = &mut stroke.dash {
+        d.scale(scale);
+    }
+}
+
+/// How many times as large `xf` draws lengths in every direction. `None` where it draws them
+/// unevenly or flat.
+fn even_scale(xf: Affine) -> Option<f64> {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    let even = (x - y).abs() <= 1e-9 * x.max(y) && (a * c + b * d).abs() <= 1e-9 * x * y;
+    (even && x > 0.0 && x.is_finite()).then_some(x)
+}
+
+/// Character attributes `s` as type draws them: without a drawn stroke, its cap, join, miter limit,
+/// dashes, alignment, opacity and overprint are at their defaults. Only a stroke without paint has its
+/// weight reset. Without a fill, the fill's opacity is at its default.
+fn drawn(mut s: CharStyle) -> CharStyle {
+    if s.fill.is_none() {
+        s.fill_opacity = 1.0;
+    }
+    if s.has_stroke() {
         return s;
     }
     let unstroked = CharStyle::default();
     CharStyle {
-        stroke_width: unstroked.stroke_width,
+        stroke_width: if s.stroke.is_none() { unstroked.stroke_width } else { s.stroke_width },
         stroke_cap: unstroked.stroke_cap,
         stroke_join: unstroked.stroke_join,
         stroke_miter_limit: unstroked.stroke_miter_limit,
+        stroke_dash: unstroked.stroke_dash,
+        stroke_align: unstroked.stroke_align,
+        stroke_opacity: unstroked.stroke_opacity,
         overprint_stroke: unstroked.overprint_stroke,
         ..s
     }
@@ -1441,7 +1672,6 @@ fn loses(
             kerning: s.kerning.filter(|k| *k == 0.0 || held_kerning(&s).is_some()),
             optical_kerning: s.optical_kerning,
             proportional_metrics: holds_proportional_metrics(&s, &r.text),
-            overprint_fill: s.overprint_fill,
             // Not part of the look, so losing it isn't reported.
             new_type: s.new_type,
             ..held_char(&s, [unlinked(&s.fill), unlinked(&s.stroke)], style_name, scripts)
@@ -2252,6 +2482,8 @@ impl TextDoc {
             d.push((54, paint(&ai_ops::in_mode(*c, self.color_mode), self.link(&st.stroke))));
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
+        // Overprint Fill, as the reader reads key 59. No key is off, except where the run's style sets
+        // one ([`char_sheets::unset`]).
         if st.overprint_fill {
             d.push((59, V::Bool(true)));
         }
@@ -2728,7 +2960,7 @@ impl TextDoc {
     /// art style holds them (`styled`, the style of each such frame); `writable` says which frames are written where
     /// type can be text (every frame of the thread must be), and `wraps_held` which frames with wrap
     /// shapes the reader wraps the same ([`wraps_held`]; every frame with wrap shapes must be one).
-    /// Every frame of a thread of only white space must draw nothing ([`blank_frame`]).
+    /// Every frame of a thread of only white space must be one that is written as type ([`holds_blank`]).
     /// With a frame that has fills, strokes or effects of its own that show, whose drawn look the
     /// reader replaces with the type, a paragraph split between two frames must have the same
     /// attributes in both, and the text document must have room for the story's attributes, which
@@ -2780,7 +3012,7 @@ impl TextDoc {
         let own = !members.iter().all(|n| plain(n));
         // The attributes lost by joining the frames' text.
         let joining = split_differs || kerning_past_reader(&whole.runs);
-        let blank = || texts.iter().all(|t| blank_frame(t));
+        let blank = || texts.iter().all(|t| holds_blank(t));
         if (own && joining) || !(has_words(&whole) || blank()) {
             return false;
         }
@@ -3198,7 +3430,7 @@ mod tests {
     /// number already opens so on every curve.
     #[test]
     fn type_on_a_path_is_compared_at_the_spacing_it_is_read_with() {
-        use vectorcraft_doc::{Appearance, AppearanceItem, Dash, StrokeLayer};
+        use vectorcraft_doc::{Appearance, Dash};
         // A curve from left to right: over its ends, the letters outside it, or under them (`inside`),
         // the letters inside it.
         let curve = |radius: f64, inside: bool| {
@@ -3927,12 +4159,13 @@ mod tests {
         assert_eq!(w.add(&first, Affine::IDENTITY), Some(0));
         let (mark, own, counted) = (w.written(), story_text(&w, 0), (w.doc_bytes, w.doc_values, w.tab_stops));
         assert_eq!((w.add(&plain, Affine::IDENTITY), w.options_dropped(), w.tab_stops), (Some(1), true, 0));
-        // White space with a line under it isn't written as a story.
-        let (mut doc, lined) = frames([" ", "\n"]);
-        let NodeKind::Text(t) = &mut doc.node_mut(lined[0]).unwrap().kind else { panic!("the first frame") };
-        t.runs[0].style.underline = true;
-        assert!(!add_thread(&mut w, &doc, &lined));
-        assert_eq!(w.threaded(lined[0]), None);
+        // White space with a tab leader isn't written as a story.
+        let (mut doc, led) = frames(["\t", "\n"]);
+        let NodeKind::Text(t) = &mut doc.node_mut(led[0]).unwrap().kind else { panic!("the first frame") };
+        let leader = TabStop { position: 30.0, align: TabAlign::Right, leader: ".".into(), align_on: '.' };
+        t.set_all_paras(ParaStyle { tabs: vec![leader], ..ParaStyle::default() });
+        assert!(!add_thread(&mut w, &doc, &led));
+        assert_eq!(w.threaded(led[0]), None);
         w.take_back(mark);
         assert_eq!((w.options_dropped(), w.stories.len(), story_text(&w, 0)), (false, 1, own));
         assert_eq!((w.doc_bytes, w.doc_values, w.tab_stops), counted);

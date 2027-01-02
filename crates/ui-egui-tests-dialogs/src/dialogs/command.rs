@@ -667,28 +667,85 @@ mod tests {
         assert!(app.command_dialog_id().is_none());
     }
 
-    /// Typing in progress that a make ends is an undo step of its own: Cancel takes back the make's step, even when the
-    /// make changed nothing, and leaves the typing in place.
+    /// Typing in progress that a make ends is an undo step of its own, and so is the make when it changes the document.
+    /// Cancel takes back the make and its journal entry and leaves the typing in place, also when the make changed
+    /// nothing and the typing is the newest step.
     #[test]
     fn repeat_make_cancel_keeps_typing_the_make_ended() {
-        let mut app = windowed();
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
-        let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-        let mirror = app.run("object.repeat.mirror", json!({"ids": [source["id"]]})).unwrap();
-        app.run("select.set", json!({"ids": [mirror["id"]]})).unwrap();
-        let steps = app.session.doc().unwrap().history.undo.len();
-        // The engine ends only a typing interaction before another edit; what it previews does not matter here.
-        app.session.begin_interaction("Typing").unwrap();
-        app.session.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
-        let typed = app.session.doc().unwrap().doc.clone();
+        // The selected repeat is a Mirror with the default values: Grid changes it, and Mirror leaves it as it is.
+        for (make, make_steps) in [("object.repeat.grid", 1), ("object.repeat.mirror", 0)] {
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let mirror = app.run("object.repeat.mirror", json!({"ids": [source["id"]]})).unwrap();
+            app.run("select.set", json!({"ids": [mirror["id"]]})).unwrap();
+            let steps = app.session.doc().unwrap().history.undo.len();
+            let start = app.session.journal.len();
+            // The engine ends only a typing interaction before another edit; what it previews does not matter here.
+            app.session.begin_interaction("Typing").unwrap();
+            app.session.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
+            let typed = app.session.doc().unwrap().doc.clone();
 
-        crate::menus::invoke(&mut app, "object.repeat.mirror", json!({}));
-        assert_eq!(app.command_dialog_label(), Some("Repeat Options"));
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 2, "a step for the typing and one for the make");
-        answer_cancel(&mut app);
-        assert_eq!(app.session.doc().unwrap().doc, typed, "Cancel keeps the typing");
-        assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1);
+            crate::menus::invoke(&mut app, make, json!({}));
+            assert_eq!(app.command_dialog_label(), Some("Repeat Options"));
+            let made = app.session.doc().unwrap().history.undo.len();
+            assert_eq!(made, steps + 1 + make_steps, "{make}: a step for the typing and one for a make that changes the repeat");
+            answer_cancel(&mut app);
+            assert_eq!(app.session.doc().unwrap().doc, typed, "{make}: Cancel keeps the typing");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), steps + 1, "{make}");
+            let journaled = app.session.journal.since(start).iter().filter(|(id, _)| id == make || id == "edit.undo").count();
+            assert_eq!(journaled, 0, "{make}: neither the make nor Cancel's Undo stays in the journal");
+        }
+    }
+
+    /// Cancel after a make that changed nothing leaves the earlier steps and their Redo alone, and takes the make out
+    /// of the journal while it is the last entry. The status bar tells when a recording keeps the make.
+    #[test]
+    fn repeat_make_cancel_after_an_unchanged_make_keeps_the_earlier_steps() {
+        use crate::panels::actions::{START_RECORDING, STOP_RECORDING};
+
+        let kept = "Cancel did not undo the repeat because an Action has recorded it.";
+        // Whether a recording runs during the make, the command run after it, how many makes stay in the journal and
+        // what the status bar shows.
+        let cases = [
+            (false, None, 0, ""),
+            (true, None, 0, ""),
+            (false, Some(START_RECORDING), 1, ""),
+            (true, Some(STOP_RECORDING), 1, kept),
+            (true, Some("select.none"), 1, kept),
+            (false, Some("select.none"), 1, ""),
+        ];
+        for (recording, after_make, makes, status) in cases {
+            let case = format!("recording: {recording}, then {after_make:?}");
+            let mut app = windowed();
+            app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+            app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+            let source = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let mirror = app.run("object.repeat.mirror", json!({"ids": [source["id"]]})).unwrap();
+            app.run("select.set", json!({"ids": [mirror["id"]]})).unwrap();
+            app.run("object.nudge", json!({"dx": 3, "dy": 0})).unwrap();
+            app.run("edit.undo", json!({})).unwrap();
+            let before = app.session.doc().unwrap().doc.clone();
+            let step = app.session.active().unwrap().history.step();
+            let start = app.session.journal.len();
+            if recording {
+                app.run(START_RECORDING, json!({})).unwrap();
+            }
+
+            crate::menus::invoke(&mut app, "object.repeat.mirror", json!({}));
+            assert_eq!(app.command_dialog_label(), Some("Repeat Options"));
+            if let Some(command) = after_make {
+                app.run(command, json!({})).unwrap();
+            }
+            app.ui.status.clear();
+            answer_cancel(&mut app);
+
+            assert_eq!(app.session.doc().unwrap().doc, before, "{case}");
+            assert_eq!(app.session.active().unwrap().history.step(), step, "{case}");
+            let journaled = app.session.journal.since(start).iter().filter(|(id, _)| id == "object.repeat.mirror").count();
+            assert_eq!((journaled, app.ui.status.as_str()), (makes, status), "{case}");
+        }
     }
 
     /// A make while another dialog previews takes that preview off first, so the repeat stays when Repeat Options
@@ -1138,6 +1195,37 @@ mod tests {
         set(&mut app, "angle", json!(30.0));
         answer_ok(&mut app);
         assert_eq!(fold_angle(&mut app, a), Some(30.0), "a dialog opened after the revert sets the angle");
+    }
+
+    /// A dialog with a preview, opened on the selection, changes nothing in another document that became active.
+    #[test]
+    fn a_previewing_dialog_s_ok_changes_nothing_in_another_document() {
+        let command = crate::addons::pathtools::BOUNDING_RECTANGLE;
+        for previewed in [false, true] {
+            let (mut app, _) = prepared(command);
+            let first = app.session.doc().unwrap().doc.clone();
+            app.run("ui.paramDialog", json!({"command": command, "params": {"offset": 5}})).unwrap();
+            set(&mut app, "preview", json!(previewed));
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap();
+            let (other, undo) = (app.session.doc().unwrap().doc.clone(), app.session.doc().unwrap().history.undo.len());
+            answer_ok(&mut app);
+            assert!(app.command_dialog_id().is_none(), "OK closes the dialog");
+            assert_eq!(app.session.doc().unwrap().doc, other, "previewed: {previewed}");
+            assert_eq!(app.session.doc().unwrap().history.undo.len(), undo);
+            assert!(app.session.set_active(0));
+            assert_eq!(app.session.doc().unwrap().doc, first, "previewed: {previewed}");
+            assert!(!app.session.in_interaction(), "previewed: {previewed}");
+        }
+    }
+
+    /// `ui.paramDialog` opens on a command that only a panel's menu lists.
+    #[test]
+    fn param_dialog_knows_the_commands_of_panel_menus() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("ui.paramDialog", json!({"command": "ui.artboards.duplicate", "label": "Duplicate Artboards"})).unwrap();
+        assert_eq!(app.command_dialog_label(), Some("Duplicate Artboards"));
     }
 
     /// The dialogs `ui.inspect` lists, by id and key.

@@ -118,7 +118,7 @@ pub(super) fn read_folder(path: &str) -> Result<ReadSource, String> {
         Ok(Some(bytes))
     };
     let font = craft_font_source::read_package(read, Limits::default()).map_err(|error| unreadable(&error))?;
-    Ok(ReadSource { font, sha256: format!("{:x}", hash.finalize()), size })
+    Ok(ReadSource { font, sha256: vectorcraft_engine_base::to_hex(&hash.finalize()), size })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -244,6 +244,13 @@ impl SourcePart<'_> {
 
     pub(super) fn family(&self) -> String {
         family_name(self.source.font_info.get("familyName").and_then(Value::as_str).unwrap_or_default())
+    }
+
+    /// The embedding that the font allows. A source lists the numbers of the bits that are set.
+    pub(super) fn fs_type(&self) -> u16 {
+        let bits = self.source.font_info.get("openTypeOS2Type").and_then(Value::as_array).unwrap_or_default();
+        let bit = |value: &Value| value.as_int().and_then(|bit| u32::try_from(bit).ok()).and_then(|bit| 1_u16.checked_shl(bit));
+        bits.iter().filter_map(bit).fold(0, |all, bit| all | bit)
     }
 
     /// The first glyph that a drawing with this `ascender` cannot hold, with the reason. `error` is the reason for a glyph

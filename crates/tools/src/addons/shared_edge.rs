@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::builder::HIGHLIGHT_RED;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, BrushCircle, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub use craft_pathops::addons::pathtools::{COINCIDENCE, MAX_COINCIDENCE};
 
@@ -25,7 +25,6 @@ pub const DIAMETER_RANGE: (f64, f64) = (0.25, 200.0);
 const MAX_PATHS: usize = 6;
 const BLUE: [u8; 3] = [0x4f, 0x9d, 0xff];
 const GREEN: [u8; 3] = [0x2e, 0xb8, 0x6a];
-const GREY: [u8; 3] = [0x80, 0x80, 0x80];
 const EDGE_PX: f32 = 2.0;
 const ANCHOR_PX: f32 = 7.0;
 
@@ -49,14 +48,15 @@ pub struct SharedEdgeTool {
     diameter: f64,
     tolerance: f64,
     together: bool,
-    at: Option<Point>,
+    /// The pointer is over the canvas.
+    hovers: bool,
     target: Option<Target>,
     pressed: bool,
 }
 
 impl Default for SharedEdgeTool {
     fn default() -> Self {
-        Self { diameter: DIAMETER, tolerance: COINCIDENCE, together: false, at: None, target: None, pressed: false }
+        Self { diameter: DIAMETER, tolerance: COINCIDENCE, together: false, hovers: false, target: None, pressed: false }
     }
 }
 
@@ -142,7 +142,7 @@ impl Tool for SharedEdgeTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        self.at = Some(ev.pos);
+        self.hovers = true;
         self.target = self.look(cx, ev.pos, ev.mods);
         match ev.kind {
             PointerKind::Down => self.pressed = true,
@@ -168,15 +168,18 @@ impl Tool for SharedEdgeTool {
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {
-        self.at = None;
+        self.hovers = false;
         self.target = None;
     }
 
+    /// The brush round the pointer.
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
+        self.hovers.then(|| BrushCircle::new(self.diameter / 2.0))
+    }
+
+    /// What a click would merge.
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let Some(at) = self.at else { return vec![] };
-        let r = self.diameter / 2.0;
-        let ring = kurbo::Shape::to_path(&kurbo::Circle::new(at, r), 0.1 * r);
-        let mut out = vec![Overlay::Path { path: ring, color: GREY, width: 1.0, dashed: false }];
+        let mut out = vec![];
         let curve = |chain: &[kurbo::CubicBez], color, dashed| Overlay::Path { path: outline(chain), color, width: EDGE_PX, dashed };
         let anchor = |p, color, filled| Overlay::Anchor { p, color, filled, size: ANCHOR_PX };
         match self.target.as_ref().filter(|t| t.revision == cx.revision).map(|t| &t.preview) {
@@ -297,10 +300,14 @@ mod tests {
         assert!(t.pointer(&cx, &ev(PointerKind::Move, 100.0, 50.0, false, false)).is_empty());
         // They are one edge already: it shows green and a click has nothing to do.
         let shows = t.overlays(&cx);
-        assert!(matches!(shows.as_slice(), [Overlay::Path { color: GREY, .. }, Overlay::Path { color: GREEN, dashed: false, .. }]), "{shows:?}");
+        assert!(matches!(shows.as_slice(), [Overlay::Path { color: GREEN, dashed: false, .. }]), "{shows:?}");
+        assert_eq!(t.pointer_circle(&cx), Some(BrushCircle::new(DIAMETER / 2.0)), "the pointer has the brush");
         assert_eq!(click(&mut t, &cx, 100.0, 50.0, false, false), None);
         assert!(!t.busy());
         assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::SharedEdge);
+        t.hover_ended(&cx);
+        assert_eq!(t.pointer_circle(&cx), None, "the pointer left the canvas");
+        assert_eq!(t.overlays(&cx), vec![]);
     }
 
     #[test]
@@ -317,7 +324,6 @@ mod tests {
             matches!(
                 shows.as_slice(),
                 [
-                    _,
                     Overlay::Path { color: BLUE, dashed: true, .. },
                     Overlay::Path { color: BLUE, dashed: true, .. },
                     Overlay::Path { dashed: false, .. }
@@ -343,7 +349,7 @@ mod tests {
         let mut t = SharedEdgeTool::default();
         t.pointer(&cx, &ev(PointerKind::Move, 102.0, 1.0, false, false));
         let shows = t.overlays(&cx);
-        assert!(matches!(shows.as_slice(), [_, Overlay::Anchor { .. }, Overlay::Anchor { .. }, Overlay::Anchor { filled: true, .. }]), "{shows:?}");
+        assert!(matches!(shows.as_slice(), [Overlay::Anchor { .. }, Overlay::Anchor { .. }, Overlay::Anchor { filled: true, .. }]), "{shows:?}");
         assert_eq!(click(&mut t, &cx, 102.0, 1.0, false, false).expect("an end")["ends"], json!(false));
         // One path alone, and empty canvas.
         assert_eq!(click(&mut t, &cx, 0.0, 50.0, false, false), None);

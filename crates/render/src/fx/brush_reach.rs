@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{BezPath, FillRule, PathData, PathEl, union_opt};
@@ -177,15 +177,21 @@ fn clip_brush_parts(clip: &Node) -> [Option<Node>; 2] {
     [paint.background, paint.stroke]
 }
 
-/// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
-/// effects around its whole art ([`effects::outer_effects`]).
-pub(super) fn brush_art_bounds_before_raster(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// `n`, shown even where it is hidden, without the raster effects around its whole art
+/// ([`effects::outer_effects`]).
+pub(super) fn before_raster(n: &Node) -> Node {
     let at = n.appearance.effects.len() - effects::outer_effects(n).len();
     let mut bare = n.clone();
     bare.visible = true;
     let outer = bare.appearance.effects.split_off(at);
     bare.appearance.effects.extend(outer.into_iter().filter(|e| !effects::is_raster(&e.id)));
-    brush_art_bounds(symbols, &bare)
+    bare
+}
+
+/// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
+/// effects around its whole art ([`before_raster`]).
+pub(super) fn brush_art_bounds_before_raster(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    brush_art_bounds(symbols, &before_raster(n))
 }
 
 /// The bounds of the brush art that the painted brushed strokes of path or compound path `n` draw
@@ -564,17 +570,26 @@ impl BrushedStrokes<'_> {
         if self.three_d(n, place, source, paints) {
             return;
         }
-        match n.kind {
-            NodeKind::Group { .. } | NodeKind::Layer { .. } => return self.container(n, place, paints),
-            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) => {}
-            _ => return,
+        let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        if !container && !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_)) {
+            return;
         }
         // The image of a Rasterize effect is made of the art before the Transform effects that place it.
         if let Some(group) = effects::placed_image_group(n) {
+            if container {
+                // The strokes are those of the group or layer that the image is made of.
+                if let Some([image]) = group.children().map(|c| &c[..]) {
+                    self.node(image, place, budgeted, source, paints);
+                }
+                return;
+            }
             return each_brushed_piece(&group, paints, &mut |piece, paints| self.node(piece, place, budgeted, source, paints));
         }
         if let Some((stage, _)) = rasterize_stage(self.doc, n) {
             return self.node(&stage, place, budgeted, source, paints);
+        }
+        if container {
+            return self.container(n, place, paints);
         }
         if matches!(n.kind, NodeKind::Text(_) | NodeKind::Image(_)) {
             return self.type_or_image(n, place, budgeted, source, paints);
@@ -803,7 +818,7 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
     let path = effected_path(doc, n, &node_bezpath(n)?);
     let brushed = measured(symbols, |m| {
         let brush = m.brushes.stroke(doc, st)?;
-        let pieces = vectorcraft_brush::stroke_pieces(doc, &brush, &path, st);
+        let pieces = vectorcraft_brush::without_counting_cuts(|| vectorcraft_brush::stroke_pieces(doc, &brush, &path, st));
         Some(pieces_outline(symbols, &pieces, pieces_bounds(symbols, &pieces)?, false).0)
     });
     let outline = brushed.unwrap_or_else(|| {
@@ -811,6 +826,96 @@ pub(super) fn stroke_outline(symbols: &SymbolBoxes, n: &Node) -> Option<(BezPath
         crate::stroke::painted_outline(&path, GeomContext::of(n).rule, st, width, effects::stroke::OUTLINE_TOL)
     });
     Some((outline, FillRule::NonZero))
+}
+
+/// The brush art bounds of objects by their address, `None` for one that is not measured yet.
+type LiveBrushArt = BTreeMap<*const Node, Option<Option<Rect>>>;
+
+thread_local! {
+    /// The objects of the measure under way whose brush art [`keep_live_brush_art`] keeps. Empty outside
+    /// [`keeping_live_brush_art`].
+    static LIVE_BRUSH_ART: RefCell<LiveBrushArt> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What `measure` returns, with the brush art of the blends, envelopes, repeats and objects with effects in
+/// `objects` made once for both parts of an output's bounds: the bounds of what the objects draw
+/// ([`super::export_cull_bounds`]), measured first, and those of all their brush art
+/// ([`brush_art_bounds_each`]). Only objects reached through plain groups and layers count, as both parts
+/// measure those where they lie in the document.
+pub(crate) fn keeping_live_brush_art<'n, T>(objects: impl IntoIterator<Item = &'n Node>, measure: impl FnOnce() -> T) -> T {
+    fn list(n: &Node, art: &mut LiveBrushArt) {
+        if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
+            return;
+        }
+        if holds_plain_members(n) {
+            if !n.clips() {
+                n.children().into_iter().flatten().for_each(|c| list(c, art));
+            }
+        } else if super::bounds::draws_as_live(n) {
+            art.insert(std::ptr::from_ref(n), None);
+        }
+    }
+
+    struct Around(LiveBrushArt);
+    impl Drop for Around {
+        fn drop(&mut self) {
+            LIVE_BRUSH_ART.set(std::mem::take(&mut self.0));
+        }
+    }
+    let mut art = LiveBrushArt::new();
+    objects.into_iter().for_each(|n| list(n, &mut art));
+    // The objects outlive `measure`, so nothing made in it has one of their addresses.
+    let _around = Around(LIVE_BRUSH_ART.replace(art));
+    measure()
+}
+
+/// Keeps `art`, the bounds of all the brush art of `n`, when [`keeping_live_brush_art`] lists `n`.
+pub(super) fn keep_live_brush_art(n: &Node, art: Option<Rect>) {
+    LIVE_BRUSH_ART.with_borrow_mut(|kept| {
+        if let Some(slot) = kept.get_mut(&std::ptr::from_ref(n)) {
+            *slot = Some(art);
+        }
+    });
+}
+
+/// What `measure` returns, which measures `drawn`, a copy of `n` without the hidden objects, guides and
+/// template layers in it, or `n` itself. The brush art of the two is the same, so what [`keep_live_brush_art`]
+/// keeps for the copy goes to `n` when [`keeping_live_brush_art`] lists `n`. The copy is listed only while
+/// `measure` runs, so no address of a dropped copy stays in the list.
+pub(crate) fn keeping_brush_art_for<T>(n: &Node, drawn: &Node, measure: impl FnOnce() -> T) -> T {
+    /// Takes the copy off the list when dropped, and gives its brush art to the object it stands for.
+    struct StandIn {
+        of: *const Node,
+        copy: *const Node,
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            LIVE_BRUSH_ART.with_borrow_mut(|kept| {
+                if let Some(art) = kept.remove(&self.copy).flatten() {
+                    kept.insert(self.of, Some(art));
+                }
+            });
+        }
+    }
+
+    let (of, copy) = (std::ptr::from_ref(n), std::ptr::from_ref(drawn));
+    let listed = of != copy && LIVE_BRUSH_ART.with_borrow(|kept| kept.contains_key(&of));
+    let _stand_in = listed.then(|| {
+        LIVE_BRUSH_ART.with_borrow_mut(|kept| kept.insert(copy, None));
+        StandIn { of, copy }
+    });
+    measure()
+}
+
+/// Is `n` a group or layer without effects, whose brush art is that of its members?
+fn holds_plain_members(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`Measure::live`] has measured an object on this thread.
+    pub(crate) static LIVE_OBJECTS_MEASURED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// What `f` measures with a new [`Measure`] of the document of `symbols`.
@@ -966,9 +1071,11 @@ impl Measure<'_, '_> {
         }
         let doc = self.symbols.document();
         // Plain groups and layers are looked into; everything below evaluates art to measure it.
-        let plain_group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !has_object_fx(n) && !effects::has_pathfinder(n);
-        if plain_group {
+        if holds_plain_members(n) {
             return self.members(n);
+        }
+        if let Some(art) = LIVE_BRUSH_ART.with_borrow(|kept| kept.get(&std::ptr::from_ref(n)).copied().flatten()) {
+            return art;
         }
         if !self.may_draw_brush(n) {
             return None;
@@ -1001,13 +1108,21 @@ impl Measure<'_, '_> {
             // This measures that art, the brush art of its strokes included.
             return painted_reach(self.symbols, n);
         }
-        if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
-            return self.live(n);
-        }
-        // A group of reshaped art whose image its Transform effects place is measured in those places.
-        let places_art = stages_art(n) && (effects::placed_image_group(n).is_some() || effects::rasterize_stage(n).is_some());
-        if effects::has_container_appearance(n) && !places_art {
-            return self.container(n);
+        let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+        if live || effects::has_container_appearance(n) {
+            // A group, layer or live object whose image its Transform effects place is measured in those
+            // places, which are found from its evaluated art.
+            if stages_art(n) {
+                if let Some(group) = effects::placed_image_group(n) {
+                    return self.art(&group);
+                }
+                if effects::rasterize_stage(n).is_some()
+                    && let Some((stage, maps)) = self.made_counting(|| rasterize_stage(doc, n), |(stage, _)| stage.count_with_masks())?
+                {
+                    return self.staged(&stage, &maps);
+                }
+            }
+            return if live { self.live(n) } else { self.container(n) };
         }
         self.painted_object(n)
     }
@@ -1017,7 +1132,9 @@ impl Measure<'_, '_> {
     /// strokes and members.
     fn painted_object(&self, n: &Node) -> Option<Rect> {
         let doc = self.symbols.document();
+        // Copies that carry raster effects are measured below, each with its own.
         if effects::has_painted_effects(n)
+            && !effects::copies_carry_raster(n)
             && let Some(art) = self.made(|| painted_art(self.symbols, n))?
         {
             // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
@@ -1118,6 +1235,8 @@ impl Measure<'_, '_> {
     /// [`Self::object`] of `n`, a blend, envelope or repeat: the brush art of its evaluated art, or an
     /// estimate from its source members and a blend's steps where that art is not made.
     fn live(&self, n: &Node) -> Option<Rect> {
+        #[cfg(test)]
+        LIVE_OBJECTS_MEASURED.set(LIVE_OBJECTS_MEASURED.get() + 1);
         let doc = self.symbols.document();
         if self.take_placement() {
             if has_object_fx(n)
@@ -1545,10 +1664,11 @@ impl Measure<'_, '_> {
                 return acc;
             }
             let raster = item_raster(ran, drawn);
-            let pieces = match self.contours.borrow_mut().as_mut().and_then(|(whole, values)| Some((whole, values.get_mut(i)?))) {
+            let make = || match self.contours.borrow_mut().as_mut().and_then(|(whole, values)| Some((whole, values.get_mut(i)?))) {
                 Some((whole, values)) => vectorcraft_brush::contour_pieces(doc, &brush, whole, &along, stroke, values),
                 None => vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke),
             };
+            let pieces = vectorcraft_brush::without_counting_cuts(make);
             let art = pieces_bounds(self.symbols, &pieces).map(|b| spread(self.symbols, &raster, b));
             let frame = along.bounding_box();
             let past = |b: Rect| (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
@@ -1560,7 +1680,7 @@ impl Measure<'_, '_> {
             let most = Some(room.past()).filter(|p| *p > 0.0).map(|p| spread(self.symbols, &raster, frame.inflate(p + effects, p + effects)));
             // The same stroke placed elsewhere takes other random values, which can paint farther than
             // these do, or paint where these draw nothing.
-            let random = vectorcraft_brush::random_reach(&brush, &along, stroke, |art| pieces_bounds(self.symbols, &[art]));
+            let random = vectorcraft_brush::random_reach_in(doc, &brush, &along, stroke, |art| pieces_bounds(self.symbols, &[art]));
             let random = random.map(|r| spread(self.symbols, &raster, frame.inflate(r, r)));
             let past = [most, random, art].into_iter().flatten().map(past).fold(0.0, f64::max);
             // An instance that lengthens the path can enlarge the art along it, and its effects with it.
@@ -2103,6 +2223,59 @@ mod tests {
         let image = brush_art_bounds(&symbols, &solid).unwrap();
         assert!((image.x0 - plain.x0).abs() < 1e-6 && (image.y0 - plain.y0).abs() < 1e-6, "{image:?} of {plain:?}");
         assert!(image.x1 > plain.x1 + 1.0, "{image:?} of {plain:?}");
+    }
+
+    /// The bounds of what a repeat, or a group or symbol instance with a Drop Shadow that holds one, draws
+    /// leave the bounds of all its brush art for the second measure. A repeat past the limit of
+    /// [`PLACEMENTS`] objects, or in a group with a placed file, leaves none.
+    #[test]
+    fn only_brush_art_that_is_made_in_full_is_kept_for_the_second_measure() {
+        let (mut doc, _) = inline_nib_file();
+        let (file, _) = inline_nib_file();
+        let line = file.symbols[0].art.clone();
+        let grid = |side: u32| {
+            let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![line.clone()], 10.0, 10.0);
+            let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+            (*rows, *cols) = (side, side);
+            Node::new(NodeId(3), NodeKind::Repeat(spec))
+        };
+        doc.symbols.push(Symbol { dynamic: false, name: "Grid".into(), art: Arc::new(grid(2)) });
+        let placed = PlacedDocument {
+            link: LinkInfo::new("/art/nib.vectorcraft"),
+            key: "nib-beside-a-repeat".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 200.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        doc.keep_placed_read(&placed, Arc::new(b"nib".to_vec()), (file, (*line).clone(), Rect::new(0.0, 0.0, 200.0, 100.0)));
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let shadowed = |mut n: Node| {
+            n.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 8, "y": 0, "blur": 0})));
+            n
+        };
+        let group = |members: Vec<Node>| shadowed(Node::group(NodeId(5), members.into_iter().map(Arc::new).collect()));
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Grid".into(), xf: Affine::IDENTITY });
+        let file = Node::new(NodeId(6), NodeKind::PlacedDocument(Box::new(placed)));
+        for (what, n, made) in [
+            ("a repeat", grid(2), true),
+            ("a group", group(vec![grid(2)]), true),
+            ("an instance", shadowed(instance), true),
+            // 46 × 46 copies and their groups are 4,232 objects.
+            ("a repeat past the limit", grid(46), false),
+            ("a group with a placed file", group(vec![grid(2), file]), false),
+        ] {
+            let kept = keeping_live_brush_art([&n], || {
+                assert!(crate::fx::export_cull_bounds(&symbols, &n).is_some(), "{what} draws");
+                LIVE_BRUSH_ART.with_borrow(|art| art[&std::ptr::from_ref(&n)])
+            });
+            let all = brush_art_bounds(&symbols, &n);
+            assert!(all.is_some(), "{what} has brush art");
+            assert_eq!(kept, made.then_some(all), "{what}");
+        }
     }
 
     /// A document with the pattern brush Dots: a 4 pt dot in the middle of each 20 pt tile.
@@ -2838,19 +3011,22 @@ mod tests {
     #[test]
     fn copies_past_the_budget_hold_brush_art_in_an_enlarged_image() {
         let d = scatter_doc();
-        let (mut line, _) = least_scattered(&d);
-        for (id, params) in [("rasterize", serde_json::json!({})), ("distort.transform", serde_json::json!({"scaleH": 500, "scaleV": 500}))] {
-            line.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        let (line, _) = least_scattered(&d);
+        let group = Node::group(NodeId(4), vec![Arc::new(line.clone())]);
+        for (what, mut source) in [("a line", line), ("a group", group)] {
+            for (id, params) in [("rasterize", serde_json::json!({})), ("distort.transform", serde_json::json!({"scaleH": 500, "scaleV": 500}))] {
+                source.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+            }
+            assert!(rasterize_stage(&d, &source).is_some(), "{what}: the Transform effect places an image");
+            let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 100.0, 100.0);
+            let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
+            (*rows, *cols) = (1, 64);
+            let (exact, estimate) = exact_and_estimate(&d, &Node::new(NodeId(3), NodeKind::Repeat(spec)));
+            // A copy lies up to 100 pt off its line, five times as far in the enlarged image.
+            let far = off_path(exact.unwrap());
+            assert!(far > 400.0, "{what}: a copy draws {far} pt away");
+            assert_holds(estimate.unwrap(), exact.unwrap(), what);
         }
-        assert!(rasterize_stage(&d, &line).is_some(), "the Transform effect places an image");
-        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 100.0, 100.0);
-        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
-        (*rows, *cols) = (1, 64);
-        let (exact, estimate) = exact_and_estimate(&d, &Node::new(NodeId(3), NodeKind::Repeat(spec)));
-        // A copy lies up to 100 pt off its line, five times as far in the enlarged image.
-        let far = off_path(exact.unwrap());
-        assert!(far > 400.0, "a copy draws {far} pt away");
-        assert_holds(estimate.unwrap(), exact.unwrap(), "the repeat");
     }
 
     /// The effects of a brush's art are measured once for all the strokes the brush paints.

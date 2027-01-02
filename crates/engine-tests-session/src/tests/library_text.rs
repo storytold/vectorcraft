@@ -185,6 +185,34 @@ fn scaled_text_placed_without_styles_shows_at_the_default_size() {
     assert!((shown - CharStyle::default().size).abs() < 1e-6, "{shown}");
 }
 
+/// The pattern that new type of the document is filled with shows at its own size in scaled type placed
+/// without styles.
+#[test]
+fn scaled_text_placed_without_styles_shows_the_normal_pattern_at_its_size() {
+    let mut s = session();
+    let id = text(&mut s, "Sale");
+    let shape = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(&mut s, "object.pattern.make", json!({"ids": [shape], "name": "Dots", "edit": false}));
+    let dots = vectorcraft_doc::pattern::pattern_paint("Dots");
+    run(&mut s, "charStyle.setAttrs", json!({"name": "[Normal Character Style]", "attrs": {"fill": dots}}));
+    s.edit("Scale", |d, _| {
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { panic!("not text") };
+        t.xf = craft_geom::Affine::scale(3.0) * t.xf;
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "library.create", json!({"name": "Copy"}));
+    run(&mut s, "library.add", json!({"kind": "text", "ids": [id.0]}));
+    let new = placed(&run(&mut s, "library.use", json!({"kind": "text", "item": "Sale", "place": "withoutStyles"})));
+    let t = obj(&s, new);
+    let vectorcraft_color::Paint::Pattern { pattern, xf } = &t.runs[0].style.fill else { panic!("{:?}", t.runs[0].style.fill) };
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let scale = t.xf.as_coeffs()[0];
+    assert!((scale - 3.0).abs() < 1e-6, "{scale}");
+    assert_eq!((pattern.as_str(), b, c), ("Dots", 0.0, 0.0));
+    assert!((a * scale - 1.0).abs() < 1e-6 && (d * scale - 1.0).abs() < 1e-6, "{xf:?}");
+}
+
 /// Dynamic Text goes with the formatting, so the characters keep the default size.
 #[test]
 fn text_placed_without_styles_is_not_sized_by_dynamic_text() {

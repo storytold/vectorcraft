@@ -43,7 +43,8 @@
 //! converted again at each use with the resources in it, which are; so what a kept one uses counts
 //! at each of its uses, unless it holds a plain shape and can't come out empty. usvg converts a
 //! paint for a `<use>` too, but makes nothing of it: that counts as read. A pattern whose units
-//! aren't all `userSpaceOnUse` is copied at each use.
+//! aren't all `userSpaceOnUse` is copied at each use. What has percentages of the viewport is
+//! converted once for each size of viewport it is used in (`viewports`).
 //! Both are counted here without converting anything ([`Reuse`]): the elements made
 //! converting resources, copies included, and the elements read in them at each use. Each part's
 //! uses are added up once, after those of all the parts that lead to it. The import makes a pattern
@@ -86,11 +87,13 @@ use crate::{MAX_ELEMENT_DEPTH, chunks};
 use curves::Curves;
 use searches::Held;
 use values::Reads;
+use viewports::Viewports;
 
 mod curves;
 pub(super) mod outside;
 mod searches;
 mod values;
+pub(super) mod viewports;
 
 /// The properties read of each element, by index.
 const PROPS: [&str; 10] = ["fill", "stroke", "marker-start", "marker-mid", "marker-end", "clip-path", "mask", "filter", "display", "text-decoration"];
@@ -563,6 +566,10 @@ struct Reader<'a, 'i, 'm> {
     simple: Vec<bool>,
     /// The same of the content of each pattern looked at for it.
     simple_in: HashMap<roxmltree::NodeId, bool>,
+    viewports: Viewports,
+    /// Whether each part read has lengths that may be percentages of the viewport
+    /// ([`Reader::reads_viewport`]).
+    relative: Vec<bool>,
     /// Whether nothing but an element itself and those around it can drop it from what is drawn.
     plain: bool,
     /// In the part being read, what gives a property around an element, or a copy of it, that gives
@@ -679,6 +686,8 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Result<Reuse, Vec<roxmltree:
         plain_in: HashMap::new(),
         simple: vec![],
         simple_in: HashMap::new(),
+        viewports: Viewports::new(&measure, &held),
+        relative: vec![],
         // Markers may be painted in place of a shape without paints.
         plain: !markers && !moves,
         outer: HashMap::new(),
@@ -1310,7 +1319,9 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Links the part at index `at` to the parts usvg converts while it converts this one.
     fn read(&mut self, at: usize, part: Part<'a, 'i>) {
+        let mut relative = self.reads_viewport(at, part.node);
         if !part.shown && is_gradient(part.node) {
+            self.relative.push(relative);
             self.read_gradient(part.node);
             return;
         }
@@ -1330,6 +1341,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
             size.made = size.made.saturating_add(all.made - all.read + all.read / FILTER_ELEMENTS);
             size.read = size.read.saturating_add(all.read);
             images.extend(part.node.children().filter(|n| svg_name(*n) == Some("feImage")).map(|n| (n, 1)));
+            relative |= part.node.descendants().any(|n| self.reads_viewport(at, n));
         }
         // The elements at one depth, each with how many times the part shows it there, then those
         // inside them: each is read once, after all that lead to it.
@@ -1355,6 +1367,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 let shown = at != 0 || step.copied;
                 let [.., filter] = step.taken;
                 let own = self.size(step.node, filter);
+                relative |= self.reads_viewport(at, step.node);
                 size = size.add(own, times);
                 self.add_more(&mut more, step.node, filter, times);
                 // usvg passes over the others by their names, such as a resource among what is drawn. A
@@ -1430,6 +1443,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         self.sizes.push(size);
         self.more.push(more);
         self.images.push(images);
+        self.relative.push(relative);
         // From what gives each value outward, past those that also give `inherit`: at most one at
         // each depth, and what is around the part.
         for _ in 0..height {
@@ -1894,7 +1908,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
                 }
             }
         }
-        Ok(self.count(&groups, &uses))
+        Ok(self.count(&groups, &uses, &self.most_kept(&back)))
     }
 
     /// How deep the elements in the part at index `at` are, with the part itself.
@@ -1949,8 +1963,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// The conversions of the parts in `groups`, each group after all that lead to it. `uses` holds
-    /// what each part leads to, and how many times.
-    fn count(&self, groups: &[Vec<usize>], uses: &[Vec<(Link, Times)>]) -> Reuse {
+    /// what each part leads to, and how many times; `most` is that of [`Reader::most_kept`].
+    fn count(&self, groups: &[Vec<usize>], uses: &[Vec<(Link, Times)>], most: &[u64]) -> Reuse {
         let mut reuse = Reuse::default();
         let mut images: HashMap<XNode, Usage> = HashMap::new();
         // The uses of each part by name, and those of its content ([`Kind::Content`]).
@@ -1968,7 +1982,10 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         // What counts in [`SHARES`] of an element.
         let mut shares = Size::default();
         for group in groups {
-            let times = |at: &usize| (*at, found.get(*at).map_or(Uses::default(), |(named, content)| self.kept(*at, *named).add(*content)));
+            let times = |at: &usize| {
+                let most = most.get(*at).copied().unwrap_or(1);
+                (*at, found.get(*at).map_or(Uses::default(), |(named, content)| self.kept(*at, *named, most).add(*content)))
+            };
             let mut all: HashMap<usize, Uses> = group.iter().map(times).collect();
             if all.len() > 1 {
                 all = nested_uses(&all, uses, &mut left);
@@ -2089,19 +2106,20 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         lent.reduce(|a, b| Size { made: a.made.max(b.made), read: a.read.max(b.read) })
     }
 
-    /// What `uses` of the part at index `at` by name come to, when usvg keeps what it made of it. It
-    /// keeps any pattern or gradient, and copies it at each use when [`Reader::keeps`] doesn't hold.
-    fn kept(&self, at: usize, uses: Uses) -> Uses {
+    /// What `uses` of the part at index `at` by name come to, when usvg keeps what it made of it, after
+    /// converting it at most `most` times. It keeps any pattern or gradient, and copies it at each use
+    /// when [`Reader::keeps`] doesn't hold.
+    fn kept(&self, at: usize, uses: Uses, most: u64) -> Uses {
         let pattern = self.parts.get(at).is_some_and(|p| !p.shown && (svg_name(p.node) == Some("pattern") || is_gradient(p.node)));
-        let once = |keeps: bool, n: u64| if keeps { n.min(1) } else { n };
+        let kept = |keeps: bool, n: u64| if keeps { n.min(most) } else { n };
         let keeps = self.keeps(at);
         let filled = self.filled.get(at).copied().unwrap_or(false);
         let simple = self.simple.get(at).copied().unwrap_or(false);
         Uses {
-            made: once(keeps, uses.made),
-            asked: once(keeps || pattern, uses.asked),
-            inside: once(filled && (keeps || pattern), uses.inside),
-            reread: if simple && keeps { uses.read.saturating_sub(1) } else { 0 },
+            made: kept(keeps, uses.made),
+            asked: kept(keeps || pattern, uses.asked),
+            inside: kept(filled && (keeps || pattern), uses.inside),
+            reread: if simple && keeps { uses.read.saturating_sub(most) } else { 0 },
             ..uses
         }
     }
@@ -2206,12 +2224,16 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
     }
 
     /// Attribute `name` of resource `n`, or for a pattern, filter or gradient without it, of the
-    /// first one that has it along its `href`s.
+    /// first one that has it along its `href`s. A gradient takes its lengths only from gradients of its
+    /// own kind.
     fn linked_attribute(&self, n: XNode<'a, 'i>, name: &str) -> Option<&'a str> {
-        let linked = matches!(svg_name(n), Some("pattern" | "filter")) || is_gradient(n);
+        let kind = svg_name(n);
+        let linked = matches!(kind, Some("pattern" | "filter")) || is_gradient(n);
+        let is_length = kind.and_then(viewports::lengths).is_some_and(|(_, lengths)| lengths.iter().any(|(length, _)| *length == name));
+        let may_give = |e: XNode| if is_length { svg_name(e) == kind } else { is_kin(e, n) };
         let mut seen = HashSet::new();
         let mut next = Some(n);
-        while let Some(e) = next.filter(|e| is_kin(*e, n) && self.look() && seen.insert(e.id())) {
+        while let Some(e) = next.filter(|e| may_give(*e) && self.look() && seen.insert(e.id())) {
             if let Some(value) = attribute(e, name) {
                 return Some(value);
             }

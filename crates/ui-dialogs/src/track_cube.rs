@@ -295,7 +295,7 @@ impl Component for TrackCube<'_> {
 
     fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
         cx.part(CUBE, rect)
-            .sense(Sense::DRAG | Sense::CLICK)
+            .sense(Sense::DRAG | Sense::CLICK | Sense::HOLD_DRAGS)
             .tooltip(tl!("Drag a face, an edge or the ring to rotate. Shift turns about one screen axis."))
             .focusable();
     }

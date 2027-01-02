@@ -38,7 +38,7 @@
 //! gradient or pattern fills) and type with rotated characters are always outlines.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
@@ -199,10 +199,27 @@ fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result<(See
     Ok((mode, hidden, outline_text, boards))
 }
 
+/// Adds to `warnings` what expanding the appearances left as it was or lost, as `raster` counted it.
+fn note_expansion_losses(warnings: &mut Vec<String>, raster: &super::super::effectcmd::RasterBudget) {
+    use super::super::effectcmd::{EFFECTS_LEFT, PATTERNS_LEFT, RASTER_EFFECTS_LEFT, STROKES_LEFT};
+
+    let losses = [
+        (raster.left > 0, RASTER_EFFECTS_LEFT),
+        (raster.strokes_left > 0, STROKES_LEFT),
+        (raster.patterns_left > 0, PATTERNS_LEFT),
+        (raster.effects_left > 0, EFFECTS_LEFT),
+        (raster.blends_lost, super::super::rasterfx::BLENDS_LOST),
+        (raster.random_blend_refused, vectorcraft_flatten::placed::RANDOM_BLEND_REFUSED),
+    ];
+    for (_, warning) in losses.into_iter().filter(|(lost, _)| *lost) {
+        note(warnings, warning);
+    }
+}
+
 /// Encode `doc` as legacy `.ai` files of version 7: one per chosen artboard (`artboard`, `artboards` or
 /// `range`; default all). The document's links are looked for from `base`.
 pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
-    use super::super::rasterfx::{contour_counts, contour_warnings, image_keys, rasterize_band_warning};
+    use super::super::rasterfx::{LeftOut, contour_counts, contour_warnings, image_keys, rasterize_band_warning};
     use vectorcraft_render::addons::halftone::uncut_strokes;
 
     let (mode, hidden, outline_text, boards) = save_options(cmd, f, doc, p)?;
@@ -213,13 +230,15 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     let created = vectorcraft_doc::metadata::output_time();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let left_out = super::super::rasterfx::LeftOut::so_far();
+    let mut left_out = LeftOut::so_far();
+    let mut incomplete = false;
     let mut contours = contour_counts();
     let mut uncut = None;
     let mut fonts = BTreeSet::new();
     let drawn = super::save::DrawnBoxes::of(doc);
     for b in boards {
         let uncut_before = uncut_strokes();
+        let board_left_out = LeftOut::so_far();
         let one = super::save::artboard_doc(doc, b, &drawn);
         // Before its appearances are expanded: an open path without a fill is written without one.
         let one = one.with_open_fills_hidden();
@@ -229,11 +248,14 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
         let mut d = vectorcraft_brush::with_placed_brushes(&source).with_placed_art().into_owned();
         let (lost, omitted) = vectorcraft_eps::keep_hidden_members(&mut d, hidden);
-        let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d, hidden));
-        if lost {
+        let mut sources = HashMap::new();
+        let ((raster, symbols), fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| {
+            expand_appearances_with_sources(&mut d, hidden, (!outline_text).then_some(&mut sources))
+        });
+        if lost || symbols.hidden_lost {
             note(&mut enc.warnings, vectorcraft_eps::HIDDEN);
         }
-        if omitted {
+        if omitted || symbols.hidden_omitted {
             enc.add_setting_notes([vectorcraft_eps::HIDDEN.to_string()]);
         }
         // The expanded art is where the effects drew it.
@@ -241,21 +263,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
             let drawn = super::save::DrawnBoxes::of(&d);
             super::save::keep_art_on(&mut d, page, &drawn);
         }
-        if raster.left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);
-        }
-        if raster.strokes_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::STROKES_LEFT);
-        }
-        if raster.patterns_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::PATTERNS_LEFT);
-        }
-        if raster.effects_left > 0 {
-            note(&mut enc.warnings, super::super::effectcmd::EFFECTS_LEFT);
-        }
-        if raster.blends_lost {
-            note(&mut enc.warnings, super::super::rasterfx::BLENDS_LOST);
-        }
+        note_expansion_losses(&mut enc.warnings, &raster);
         symbols.warnings(&mut enc.warnings);
         if fallback {
             note(&mut enc.warnings, vectorcraft_render::effects::stroke::STROKE_OUTLINE_LOBES);
@@ -302,9 +310,15 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
         let art = || Cow::Owned(with_plain_templates(expanded.as_ref().unwrap_or(&d).clone()));
-        let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art };
+        let kept = crate::cmd::fonts::KeptType { written: &out.written_type, art: &art, sources: &sources };
         fonts.extend(written_fonts(source.clone(), hidden, &omitted, (!outline_text).then_some(&kept)));
+        // Expanding makes the brushed strokes the art of their brushes, whose effects only `d` has.
+        incomplete =
+            incomplete || board_left_out.left_incomplete() && [&source, &d].into_iter().any(|art| writes_incomplete_effect(art, hidden, &omitted));
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
+    }
+    if !incomplete {
+        left_out = left_out.without_incomplete_effects();
     }
     // Expanding raster effects and flattening images draw the art, and an image the renderer
     // couldn't decode drew nothing there.
@@ -329,6 +343,21 @@ fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> O
     super::export::uncut_strokes_warning_over(&d, &[], super::export::HiddenArtwork::Included, before)
 }
 
+/// Whether an effect that expanding the appearances of `d` left incomplete is in the art that its file
+/// holds, without the objects `omitted`, whose images are left out. Expanding also applies the effects of
+/// the hidden objects that `hidden` leaves out.
+fn writes_incomplete_effect(d: &Document, hidden: HiddenObjects, omitted: &[NodeId]) -> bool {
+    let all = with_plain_templates(vectorcraft_brush::with_placed_brushes(d).into_owned());
+    let page = all.artboards.first().map(|a| [a.rect]);
+    let mut on_page = super::export::raster_art_over_any(&all, page.as_ref().map_or(&[], |page| &page[..])).into_owned();
+    for id in omitted {
+        let _ = on_page.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    let held = super::export::HeldArt::with_hidden(super::export::HiddenArtwork::Included);
+    let (written, visible) = written_art(on_page, hidden, false);
+    [Some(written), visible].iter().flatten().any(|written| super::export::loses_effect_in(&all, written, held))
+}
+
 /// The layers of both documents of [`written_art`] in the first, for the checks that count the art of
 /// a whole file once.
 fn in_one_document((mut d, visible): (Document, Option<Document>)) -> Document {
@@ -343,7 +372,8 @@ fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjec
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
     let d = in_one_document(written_art_with_templates(d, hidden, false));
-    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, super::export::HiddenArtwork::Included)
+    let held = (super::HeldArt::with_hidden(super::HiddenArtwork::Included), crate::cmd::fonts::EffectImages::RasterEffects);
+    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, held)
 }
 
 /// [`written_art`] with its template layers as ordinary layers, which the file holds too.
@@ -352,9 +382,10 @@ fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type
     (with_plain_templates(d), visible.map(with_plain_templates))
 }
 
-/// `d` with its template layers, those in symbols included, as ordinary layers.
+/// `d` with its template layers, those in symbols and pattern tiles included, as ordinary layers.
 fn with_plain_templates(mut d: Document) -> Document {
-    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+    let tiles = d.patterns.iter_mut().flat_map(|p| &mut p.art);
+    for art in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(tiles) {
         make_templates_plain(Arc::make_mut(art));
     }
     d
@@ -446,12 +477,24 @@ fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool, keep_clip_type: bool)
     }
 }
 
+/// Expand appearances without collecting source ids.
+#[cfg(test)]
+pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
+    expand_appearances_with_sources(d, hidden, None)
+}
+
 /// Expand Appearance of every layer's art whose appearance the format can't hold.
 /// Art that an appearance reads from symbols, graph designs, pattern tiles and mounted brush art is
 /// read without its template sublayers ([`Document::without_template_sublayers`]).
 /// The instances of symbols whose art has such appearances then become that art ([`symbols::place`]).
 /// `hidden`: what the file does with hidden objects. The budget counts objects left as they are.
-pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
+/// `sources` collects original object IDs by fresh ID in the expanded symbol art, including
+/// the instance IDs its roots stand for. `None` collects nothing.
+pub(super) fn expand_appearances_with_sources(
+    d: &mut Document,
+    hidden: HiddenObjects,
+    sources: Option<&mut HashMap<NodeId, Vec<NodeId>>>,
+) -> (super::super::effectcmd::RasterBudget, symbols::Placed) {
     let brushes = vectorcraft_brush::library(d);
     // Expand the layers first so their appearances can read the symbol instances they contain.
     let apart = match d.with_read_symbols_apart() {
@@ -487,7 +530,7 @@ pub(super) fn expand_appearances(d: &mut Document, hidden: HiddenObjects) -> (su
     }
     // The art of the symbols as the writer writes it.
     let art = held.as_ref().map_or_else(|| d.symbols.clone(), |held| held.symbols.clone());
-    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster, symbols::Limits::FILE);
+    let placed = symbols::place(d, &art, hidden, &brushes, &mut raster, symbols::Limits::FILE, sources);
     if let Some(held) = held {
         // The document keeps this art as it holds it, and the writer draws that of symbols and
         // pattern tiles so.
@@ -1055,7 +1098,8 @@ const SMOOTH: f64 = 0.35;
 
 /// The image `id` (the `at`th node in paint order of `src`) flattened: `src` drawn up to and
 /// including it, over white, cropped and clipped to the cells where drawing it changes the
-/// result. `None` when it changes nothing.
+/// result. `None` when it changes nothing. An image on a template layer is drawn with the art of the
+/// template layers, which the file holds, and none of it dimmed. Other images are drawn without it.
 fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<UsedFont>>) -> Result<Option<Flat>> {
     let (Some(n), Some(bounds)) = (src.node(id), src.bounds_of(&[id], true)) else { return Ok(None) };
     let NodeKind::Image(im) = &n.kind else { return Ok(None) };
@@ -1078,9 +1122,13 @@ fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<
     let mut with = src.clone();
     let mut i = 0;
     with.layers = src.layers.iter().filter_map(|l| up_to(l, at, &mut i)).map(Arc::new).collect();
+    let around = src.ancestry(id).unwrap_or_default();
+    if around.iter().any(|a| src.node(*a).is_some_and(Node::is_template)) {
+        with = with_plain_templates(with);
+    }
     let mut without = with.clone();
     without.remove(id)?;
-    let mut r = vectorcraft_render::Renderer::new();
+    let mut r = vectorcraft_render::Renderer::for_pictures();
     let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
     let shown = r.render_region_with(&with.without_template_sublayers(), region, scale, &opts);
     let under = r.render_region_with(&without.without_template_sublayers(), region, scale, &opts);
@@ -1132,7 +1180,8 @@ fn flattened(src: &Document, at: usize, id: NodeId, fonts: Option<&mut BTreeSet<
         }
     }
     if let Some(fonts) = fonts {
-        fonts.extend(flattened_image_fonts(&without, &clip));
+        // With the image, whose opacity mask can hold type.
+        fonts.extend(flattened_image_fonts(&with, &clip));
     }
     let xf = Affine::translate(at(px0, py0).to_vec2()) * Affine::scale(1.0 / scale);
     Ok(Some(Flat { png, width: crop.width, height: crop.height, xf, clip }))

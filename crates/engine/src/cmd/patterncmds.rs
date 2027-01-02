@@ -120,7 +120,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pattern Options",
             ["Window", "Pattern Options"],
             None,
-            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
+            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool (the tile fits the art plus the spacing, and fits it again when an edit gives a symbol in it another size), moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
             has_doc,
             pattern_options
         ),
@@ -388,7 +388,7 @@ pub(crate) fn set_pattern(
     }
     let mut art: Option<Vec<Arc<Node>>> = art.map(|art| {
         let parts: Vec<Arc<Node>> = art.iter().filter(|n| !n.is_ruler_guide()).cloned().map(Arc::new).collect();
-        vectorcraft_flatten::repeats::copies(d, &parts).into_iter().map(Arc::new).collect()
+        d.reid_stored_parts(&parts).into_iter().map(Arc::new).collect()
     });
     for n in art.iter_mut().flatten() {
         Document::drop_ruler_guides(n);
@@ -448,11 +448,11 @@ pub(crate) fn set_pattern(
     Ok(())
 }
 
-/// Copies of `art` with new ids. An error when they would copy the opacity masks its objects share into
-/// too many objects ([`check_shared_masks`]).
+/// Copies of tile art `art` with new ids ([`Document::reid_stored_parts`]). An error when they would copy
+/// the opacity masks its objects share into too many objects ([`check_shared_masks`]).
 fn copies(d: &mut Document, art: &[Arc<Node>]) -> Result<Vec<Node>> {
     check_shared_masks(art.iter().map(|n| &**n))?;
-    Ok(vectorcraft_flatten::repeats::copies(d, art))
+    Ok(d.reid_stored_parts(art))
 }
 
 /// Enter pattern editing mode for `name`: a top layer with copies of the tile art.
@@ -514,6 +514,8 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     if editing(s).is_some() {
         return Err(bad(C, "already in pattern editing mode"));
     }
+    // The tile is made of the type as typed.
+    super::variablecmds::settle_typing(s)?;
     let roots = readable_roots(s, p, C)?;
     if roots.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
@@ -618,11 +620,45 @@ pub(crate) fn pattern_done(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// `edited`, art of the editing layer, with the [`Connector::keep_copied_route`] of `stored`, the tile art it
+/// was copied from, on each connector that is still drawn and attached as there: [`enter_edit`] set it to keep
+/// the drawn route, and the same art from a library is the same tile. `None` when nothing changes.
+///
+/// [`Connector::keep_copied_route`]: vectorcraft_doc::connector::Connector::keep_copied_route
+fn with_stored_routes(edited: &Arc<Node>, stored: &Node) -> Option<Arc<Node>> {
+    let mut copy: Option<Node> = None;
+    if let (Some(now), Some(was)) = (edited.extras().connector, stored.extras().connector)
+        && now.keep_copied_route != was.keep_copied_route
+        && now.route == was.route
+        && [now.start, now.end].map(|end| end.map(|b| b.port)) == [was.start, was.end].map(|end| end.map(|b| b.port))
+        && edited.path_data() == stored.path_data()
+    {
+        let mut connector = now;
+        connector.keep_copied_route = was.keep_copied_route;
+        copy.get_or_insert_with(|| Node::clone(edited)).extras_mut().connector = Some(connector);
+    }
+    if let (Some(now), Some(was)) = (edited.children(), stored.children()) {
+        for (i, (child, was)) in now.iter().zip(was).enumerate() {
+            if let Some(kept) = with_stored_routes(child, was)
+                && let Some(children) = copy.get_or_insert_with(|| Node::clone(edited)).children_mut()
+            {
+                children[i] = kept;
+            }
+        }
+    }
+    copy.map(Arc::new)
+}
+
 /// Leave pattern editing mode in `d`, storing the editing layer's art as the pattern's tile art
 /// (resizing the tile to the art when the pattern does so) → the pattern's name.
 pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<String> {
-    let (pe, art) = leave_edit(d, sel)?;
+    let (pe, mut art) = leave_edit(d, sel)?;
     if let Some(mut def) = d.pattern(&pe.pattern).cloned() {
+        for (edited, stored) in art.iter_mut().zip(&def.art) {
+            if let Some(kept) = with_stored_routes(edited, stored) {
+                *edited = kept;
+            }
+        }
         def.art = art;
         if def.size_tile_to_art {
             def.fit_tile_to_art(d);
@@ -645,6 +681,8 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
 fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.replaceArt";
     let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
+    // The tile is made of the type as typed.
+    super::variablecmds::settle_typing(s)?;
     let roots = readable_roots(s, p, C)?;
     let d = &s.doc()?.doc;
     let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
@@ -1852,7 +1890,7 @@ mod expansion_tests {
         let options = vectorcraft_flatten::FlattenOptions { text_to_outlines: true, ..Default::default() };
         let mut placed = HashSet::new();
         let mut work = RepeatExpansion::new(&mut placed);
-        let copies = vectorcraft_flatten::place_selected_repeat_sources(&mut doc, vec![text_id], &options, &mut work).unwrap();
+        let copies = vectorcraft_flatten::place_selected_repeat_sources(&mut doc, vec![text_id], &mut vec![], &options, &mut work).unwrap();
         let mut instances = vec![];
         let envelope = doc.node(envelope_id).unwrap();
         envelope.walk(&mut |n| {

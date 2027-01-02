@@ -1,6 +1,6 @@
 use super::writer::Writer;
 use super::{
-    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Document, GlyphForm, Gradient, GradientKind,
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, Color, CompositeFont, Cow, Document, GlyphForm, Gradient, GradientKind,
     JAPANESE, LeadingModel, Paint, ParaDirection, ParaStyle, PathAlign, PathData, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write,
     japanese_code, latin, ps, stroke, with_selectors,
 };
@@ -106,6 +106,16 @@ pub(super) fn writable(doc: &Document, t: &TextObject) -> bool {
     holds_as_text(t) && !rotated(t) && !t.runs.iter().any(|r| CompositeFont::named(&doc.composite_fonts, &r.style.font_family).is_some())
 }
 
+/// Type `t` of document `doc` as a text object holds it, and whether it can be written as text that way
+/// ([`writable`]). A text object holds a story of its own, so a frame of threaded type is type that shows the
+/// same without the frames before it ([`vectorcraft_text::thread::alone`]).
+pub(super) fn own_story<'a>(doc: &Document, t: &'a TextObject) -> (Cow<'a, TextObject>, bool) {
+    let alone = vectorcraft_text::thread::alone(vectorcraft_text::FontDb::global(), t);
+    let own = alone.map_or(Cow::Borrowed(t), Cow::Owned);
+    let as_text = writable(doc, &own);
+    (own, as_text)
+}
+
 /// Has type `t` visible characters with Character Rotation? A legacy `.ai` text object's character
 /// attributes have none that turns a character (§15), so such type is written as its outlines.
 pub(super) fn rotated(t: &TextObject) -> bool {
@@ -121,9 +131,10 @@ pub(super) fn shown_text(r: &TextRun) -> String {
 }
 
 /// Is run text `text` ([`shown_text`]) set in its font's Japanese form ([`japanese_code`]), as any
-/// character outside Windows-1252 makes it?
+/// character outside Windows-1252 makes it? A forced line break (U+2028) is written as a control
+/// byte in either form.
 pub(super) fn in_japanese(text: &str) -> bool {
-    text.chars().any(|c| latin::encode(c).is_none())
+    text.chars().any(|c| c != '\u{2028}' && latin::encode(c).is_none())
 }
 
 /// Can the strings of a run in style `st` hold its characters `text`? Each is in Windows-1252, or
@@ -136,10 +147,12 @@ fn encodable(text: &str, st: &CharStyle, japanese_family: bool) -> bool {
     if !in_japanese(text) {
         return true;
     }
-    if !with_selectors(text).all(|(c, selector)| (selector.is_none() && latin::encode(c).is_some()) || japanese_code(c, selector).is_some()) {
+    if !with_selectors(text)
+        .all(|(c, selector)| c == '\u{2028}' || (selector.is_none() && latin::encode(c).is_some()) || japanese_code(c, selector).is_some())
+    {
         return false;
     }
-    let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| latin::encode(c).is_none());
+    let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| c != '\u{2028}' && latin::encode(c).is_none());
     match named_face(st) {
         Some(face) => (face.covers('あ') || face.covers('ア')) && others.all(|c| c.is_whitespace() || face.covers(c)),
         None => japanese_family,
@@ -177,6 +190,8 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
     let run_lost = |s: &CharStyle| {
         s.underline
             || s.strikethrough
+            || (!s.fill.is_none() && s.fill_opacity < 1.0)
+            || (s.has_stroke() && s.stroke_opacity < 1.0)
             || s.optical_kerning
             || s.small_caps.is_some()
             || s.position != CharPosition::Normal
@@ -358,9 +373,8 @@ pub(super) fn language_id(tag: Option<&str>) -> Option<usize> {
 }
 
 /// Has type `t` settings that change only Japanese type and that the file is written without:
-/// Proportional Metrics, a paragraph's mojikumi, kinsoku and Regular burasagari, which
-/// [`bind_repeat`] has no value for, and a repeated character of the frame before
-/// ([`repeats_frame_before`])?
+/// Proportional Metrics, a paragraph's mojikumi and kinsoku, and Regular burasagari, which
+/// [`bind_repeat`] has no value for?
 fn lost_japanese_attributes(t: &TextObject) -> bool {
     let default = ParaStyle::default();
     let settings = |p: &ParaStyle| {
@@ -369,19 +383,7 @@ fn lost_japanese_attributes(t: &TextObject) -> bool {
             (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi),
         )
     };
-    t.runs.iter().any(|r| r.style.proportional_metrics)
-        || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
-        || repeats_frame_before(t)
-}
-
-/// Does threaded type `t` start with a repeat mark that Kurikaeshi Moji Shori may draw as a
-/// character of the frame before ([`TextObject::first_para_lead`])? Each frame is written as a text
-/// object of its own, where no character comes before that mark.
-fn repeats_frame_before(t: &TextObject) -> bool {
-    t.first_para_continues
-        && t.first_para_lead.is_some()
-        && t.para_at(0).kurikaeshi_moji_shori
-        && t.runs.iter().find_map(|r| r.text.chars().next()).is_some_and(|c| matches!(c, '々' | 'ゝ' | 'ゞ' | 'ヽ' | 'ヾ'))
+    t.runs.iter().any(|r| r.style.proportional_metrics) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
 }
 
 /// The operand of paragraph `p`'s `Ta`: 0 left, 1 center, 2 right, 3 justified with the last line on the

@@ -1,6 +1,6 @@
 //! The cut, crease and other roles of a blank's lines, and their swatches.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
@@ -124,16 +124,57 @@ impl RoleTable {
         self.role_of(n)
     }
 
-    pub fn to_value(&self) -> Value {
-        Value::Object(Role::ALL.into_iter().map(|r| (r.id().to_string(), json!(self.swatch(r)))).collect::<Map<_, _>>())
+    /// Makes this the role table that `d` stores. The entries of other roles, which this version
+    /// doesn't have, stay as they are stored, and so does the entry of each role that keeps its
+    /// swatch, also one that can't be read. When the table would then be read as another one, all
+    /// four roles are written.
+    pub fn store(&self, d: &mut Document) {
+        let was = RoleTable::of(d);
+        let stored = d.unknown.get(ROLES_KEY).and_then(Value::as_object).cloned().unwrap_or_default();
+        for all in [false, true] {
+            let mut table = stored.clone();
+            for r in Role::ALL {
+                if all || self.swatch(r) != was.swatch(r) || !table.contains_key(r.id()) {
+                    table.insert(r.id().to_string(), json!(self.swatch(r)));
+                }
+            }
+            d.unknown.insert(ROLES_KEY.to_string(), Value::Object(table));
+            if RoleTable::of(d) == *self {
+                return;
+            }
+        }
+    }
+}
+
+/// The names of the swatches that the table stored in `d` gives to roles that this version doesn't have.
+fn unknown_role_swatches(d: &Document) -> impl Iterator<Item = &str> {
+    let stored = d.unknown.get(ROLES_KEY).and_then(Value::as_object).into_iter().flatten();
+    stored.filter(|(id, _)| Role::from_id(id).is_none()).filter_map(|(_, swatch)| swatch.as_str())
+}
+
+/// Whether the table stored in `d` gives swatch `name` to a role that this version doesn't have.
+pub fn carries_unknown_role(d: &Document, name: &str) -> bool {
+    unknown_role_swatches(d).any(|swatch| swatch == name)
+}
+
+/// The roles of the table stored in `d` that this version doesn't have move from swatch `from` to
+/// swatch `to`.
+pub fn move_unknown_roles(d: &mut Document, from: &str, to: &str) {
+    if from == to || !carries_unknown_role(d, from) {
+        return;
+    }
+    let Some(table) = d.unknown.get_mut(ROLES_KEY).and_then(Value::as_object_mut) else { return };
+    for (_, swatch) in table.iter_mut().filter(|(id, swatch)| swatch.as_str() == Some(from) && Role::from_id(id).is_none()) {
+        *swatch = json!(to);
     }
 }
 
 /// Swatch `from` of `d` is now named `to`, and `global` says whether it is still a global color.
 /// A role it carried keeps it under the new name, as the strokes linked to it do; when it stopped
 /// being global, which unlinks those strokes, the role moves to a new name that `setRole` makes a
-/// swatch for. Another role that named `to` without such a swatch moves to a new name too, so no
-/// two roles share a swatch.
+/// swatch for. Another role that named `to` without such a swatch moves to a new name too, so no two
+/// roles share a swatch. The stored roles that this version doesn't have do the same, but one whose
+/// swatch stopped being global stays as it is stored.
 pub fn role_swatch_edited(d: &mut Document, from: &str, to: &str, global: bool) {
     let before = RoleTable::of(d);
     let mut table = before.clone();
@@ -151,16 +192,29 @@ pub fn role_swatch_edited(d: &mut Document, from: &str, to: &str, global: bool) 
         }
     }
     if table != before {
-        d.unknown.insert(ROLES_KEY.to_string(), table.to_value());
+        table.store(d);
+    }
+    if from != to && carries_unknown_role(d, to) {
+        // `from` is not free for them, since the roles that have it move to `to` next.
+        let free = free_name(d, to, |n| n == from || table.role_of_swatch(n).is_some());
+        move_unknown_roles(d, to, &free);
+    }
+    if global {
+        move_unknown_roles(d, from, to);
     }
 }
 
-/// A name for `role`'s swatch that no swatch, color group or other role of `table` uses: the
-/// role's name, else "Cut 2", "Cut 3"… The document holds finitely many names, so the search
-/// always ends at a free one.
+/// A name for `role`'s swatch that no other role of `table` uses ([`free_name`]): the role's name, else
+/// "Cut 2", "Cut 3"…
 fn free_role_name(d: &Document, table: &RoleTable, role: Role) -> String {
-    let free = |n: &str| !d.swatch_name_taken(n) && Role::ALL.into_iter().all(|r| r == role || table.swatch(r) != n);
-    let base = role.name();
+    free_name(d, role.name(), |n| Role::ALL.into_iter().any(|r| r != role && table.swatch(r) == n))
+}
+
+/// The first of `base`, "`base` 2", "`base` 3"… that no swatch or color group of `d` has, nor a stored
+/// role that this version doesn't have, and that `taken` doesn't hold for. The document holds finitely
+/// many names, so the search always ends at a free one.
+fn free_name(d: &Document, base: &str, taken: impl Fn(&str) -> bool) -> String {
+    let free = |n: &str| !d.swatch_name_taken(n) && !carries_unknown_role(d, n) && !taken(n);
     if free(base) {
         return base.to_string();
     }
@@ -268,7 +322,7 @@ pub fn role_paint(d: &mut Document, role: Role) -> Result<Paint> {
         if let Some(slot) = table.0.get_mut(role.index()) {
             *slot = free;
         }
-        d.unknown.insert(ROLES_KEY.to_string(), table.to_value());
+        table.store(d);
     }
     let name = table.swatch(role);
     if d.swatch(name).is_none() {

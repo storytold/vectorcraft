@@ -260,9 +260,9 @@ fn drawn_parts(n: &Node, id: &str, params: &Value) -> Vec<(Facet, usize, bool)> 
     let (path, rule) = profile(n).unwrap();
     let shapes = [Profile::new(path, rule, solid_paints(n))];
     let p = crate::merged_params(id, params);
-    let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
+    let (parts, bounds) = beveled_parts(id, &p, &shapes, union_bounds(&shapes).unwrap());
     let mut solids = vec![];
-    for (part, ((item, _, _, _, _, member), f)) in parts.iter().zip(built_solids(id, &p, &parts, bounds, MAX_OBJECT_FACES)).enumerate() {
+    for (part, ((item, _, _, _, _, member, _), f)) in parts.iter().zip(built_solids(id, &p, &parts, bounds, MAX_OBJECT_FACES)).enumerate() {
         let Some(f) = f.unwrap() else { continue };
         let closed = holds_edge(id, &shapes[*member].path);
         solids.push((Paints::of(item, closed), *member, f, part, matches!(item, AppearanceItem::Stroke(_))));
@@ -1525,7 +1525,7 @@ fn a_stroke_past_the_limits_is_left_out() {
 fn solid_faces(id: &str, n: &Node, limit: usize) -> Vec<Result<Option<usize>, String>> {
     let shapes = [Profile::new(profile(n).unwrap().0, FillRule::NonZero, solid_paints(n))];
     let p = crate::merged_params(id, &json!({}));
-    let (parts, bounds) = solid_parts(&shapes, union_bounds(&shapes).unwrap());
+    let (parts, bounds) = beveled_parts(id, &p, &shapes, union_bounds(&shapes).unwrap());
     built_solids(id, &p, &parts, bounds, limit).map(|r| r.map(|f| f.map(|f| f.len()))).collect()
 }
 

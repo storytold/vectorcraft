@@ -36,6 +36,13 @@ pub(crate) struct PopupViews {
     pub(crate) graphic_styles: graphic_styles::PopupView,
 }
 
+impl PopupViews {
+    /// Drops what the pop-ups keep about the closed document `uid`.
+    pub(crate) fn forget_document(&mut self, uid: u64) {
+        self.stroke.forget_document(uid);
+    }
+}
+
 /// Exchanges the panels' settings with the pop-ups'.
 fn exchange(ui: &mut UiState) {
     let popup = &mut ui.popup_views;

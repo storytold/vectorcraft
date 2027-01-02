@@ -45,6 +45,7 @@ use vectorcraft_color::Paint;
 
 use crate::coverage::draws_color;
 use crate::node::Looked;
+use crate::symbol_variants::VariantLookup;
 use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 
 /// The geometry effect that keeps the closed subpaths of the art a fill paints. It exists only in
@@ -451,9 +452,9 @@ struct Asked {
 
 impl Asked {
     /// Does the operation still act as it did, given the art of `doc`? The object is searched again
-    /// only when some of that art is other art now.
-    fn holds(&mut self, doc: &Document) -> bool {
-        if self.looked.iter().all(|art| art.is_current(doc)) {
+    /// only when some of that art is other art now. `variants` looks up the symbols of `doc`.
+    fn holds(&mut self, doc: &Document, variants: &VariantLookup) -> bool {
+        if self.looked.iter().all(|art| art.is_current(doc, variants)) {
             return true;
         }
         let Some(n) = self.of.upgrade() else { return false };
@@ -480,6 +481,8 @@ struct Kept {
     prune_at: usize,
     /// What the objects looked at so far in this call add to [`Entry::asked`].
     asked: Vec<Asked>,
+    /// The symbols of the document, looked up once for all the entries of this call.
+    variants: VariantLookup,
 }
 
 /// The least weight at which entries of dropped objects are let go.
@@ -509,6 +512,7 @@ impl Kept {
     fn of(doc: &Document) -> MutexGuard<'_, Self> {
         let mut kept = doc.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner);
         kept.asked.clear();
+        kept.variants = VariantLookup::default();
         kept
     }
 
@@ -516,7 +520,7 @@ impl Kept {
     fn shared(&mut self, doc: &Document, n: &Arc<Node>, at: Within) -> Option<Arc<Node>> {
         let key = (Arc::as_ptr(n) as usize, at);
         if let Some(entry) = self.made.get_mut(&key)
-            && entry.asked.iter_mut().all(|asked| asked.holds(doc))
+            && entry.asked.iter_mut().all(|asked| asked.holds(doc, &self.variants))
         {
             self.asked.extend_from_slice(&entry.asked);
             return entry.made.clone();
@@ -1876,6 +1880,51 @@ mod tests {
         keeps_fill(&d.with_open_fills_hidden_in(n).children().unwrap()[1])
     }
 
+    /// A live object with more objects than the 3D effect takes draws flat, so its Pathfinder effect has no
+    /// faces to join and the open path loses its fill. At the limit the effect still builds faces. Hidden
+    /// members and those without paint are not counted.
+    #[test]
+    fn more_objects_than_a_3d_effect_takes_leave_no_faces_to_join() {
+        use crate::{BlendSpacing, BlendSpec, MAX_THREE_D_MEMBERS, RepeatSpec};
+        let member = |count: usize, change: &dyn Fn(&mut Node)| {
+            let mut one = path(21, &[true], filled());
+            change(&mut one);
+            Arc::new(Node::group(NodeId(20), std::iter::repeat_n(Arc::new(one), count).collect()))
+        };
+        let with_member = |count: usize, change: &dyn Fn(&mut Node)| {
+            let mut children = closed_and_open();
+            children.push(member(count, change));
+            children
+        };
+        let keep = |_: &mut Node| {};
+        let intertwine = |children| NodeKind::Intertwine { children };
+        // `keys` paths and the two before them, with 1,000 steps between each two neighbors.
+        let blend = |keys: usize| {
+            let mut children = closed_and_open();
+            children.extend(std::iter::repeat_n(Arc::new(path(21, &[true], filled())), keys));
+            NodeKind::Blend { children, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() }) }
+        };
+        // Eight copies of `count` paths and the two before them.
+        let repeat = |count| NodeKind::Repeat(RepeatSpec::radial(with_member(count, &keep), 8, None));
+        let most = MAX_THREE_D_MEMBERS;
+        let cases = [
+            ("an Intertwine at the limit", intertwine(with_member(most - 2, &keep)), true),
+            ("an Intertwine past the limit", intertwine(with_member(most - 1, &keep)), false),
+            ("hidden members", intertwine(with_member(most, &|n| n.visible = false)), true),
+            ("members without paint", intertwine(with_member(most, &|n| n.appearance = Appearance::default().into())), true),
+            ("a repeat at the limit", repeat(most / 8 - 2), true),
+            ("a repeat past the limit", repeat(most / 8 - 1), false),
+            ("a blend of 3,004 objects", blend(2), true),
+            ("a blend of 5,006 objects", blend(4), false),
+        ];
+        let d = doc(vec![]);
+        for (what, kind, joined) in cases {
+            let mut n = Node::new(NodeId(10), kind);
+            n.appearance.effects = vec![effect("threeD.extrude"), effect("pathfinder.add")];
+            assert_eq!(open_member_keeps(&d, &n), joined, "{what}");
+        }
+    }
+
     /// The art of a symbol instance counts as the instance shows it: an image in it leaves the 3D effect
     /// without faces, so the open path loses its fill.
     #[test]
@@ -1900,6 +1949,50 @@ mod tests {
             ("an image outside a clipping path in the symbol", instance(20, "Outside", Affine::IDENTITY), true),
             ("an image that the instance moves out of a clipping path", clipped(20, 0.0, instance(22, "Photo", moved)), true),
             ("an image that the instance moves into a clipping path", clipped(20, 40.0, instance(22, "Photo", moved)), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The paints that an instance gives a compound shape in its symbol decide whether that shape is built from
+    /// the area of its members, which leaves an image out, or as a group.
+    #[test]
+    fn the_paints_of_an_instance_decide_whether_an_image_leaves_no_faces() {
+        let shape = |look: Appearance| {
+            let mut shape = Node::group(NodeId(30), vec![Arc::new(path(31, &[true], filled())), Arc::new(picture(32))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = look.into();
+            shape
+        };
+        let d = with_symbols(doc(vec![]), vec![("Bare", shape(Appearance::default())), ("Painted", shape(filled()))]);
+        let painted_by = |symbol: &str, fill: Paint| {
+            let mut n = instance(20, symbol, Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill: Some(fill), ..Default::default() }];
+            n
+        };
+        for (what, member, joined) in [
+            ("no paint", instance(20, "Bare", Affine::IDENTITY), false),
+            ("a paint of the instance", painted_by("Bare", red()), true),
+            ("a paint", instance(20, "Painted", Affine::IDENTITY), true),
+            ("a paint that the instance takes away", painted_by("Painted", Paint::None), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The boundary of a Repeater only clips the copies, so an image there leaves the faces of the copies to
+    /// join. One that is repeated does not.
+    #[test]
+    fn an_image_as_the_boundary_of_a_repeater_is_not_drawn() {
+        let repeat = |member: Node, boundary: Node| {
+            Node::new(NodeId(20), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![Arc::new(member)], Arc::new(boundary))))
+        };
+        let square = || path(21, &[true], filled());
+        let d = doc(vec![]);
+        for (what, member, joined) in [
+            ("an image as the boundary", repeat(square(), picture(22)), true),
+            ("an image that is repeated", repeat(picture(21), path(22, &[true], filled())), false),
+            ("no image", repeat(square(), path(22, &[true], filled())), true),
         ] {
             assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
         }
@@ -1987,6 +2080,58 @@ mod tests {
             let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
             assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
             assert!(Arc::ptr_eq(&group, &d.layers[0].children().unwrap()[0]), "{what}: the object is unchanged");
+        }
+    }
+
+    /// The copies of a Repeat in the opacity mask of a repeated object count toward the limit on the copies of the
+    /// Repeat around it. An edit of a symbol in that mask can take the outer Repeat past the most objects that a 3D
+    /// effect takes or below it, so it changes what the unchanged Repeat draws.
+    #[test]
+    fn an_edited_symbol_in_an_opacity_mask_changes_the_fills_of_the_repeat_around_it() {
+        use crate::{OpacityMask, RepeatKind, RepeatSpec};
+        let plain = || path(30, &[true], filled());
+        let ring = || Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![Arc::new(plain())], 100, None)));
+        let mut open = path(12, &[false], filled());
+        open.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(20, "Art", Affine::IDENTITY), true)));
+        let mut repeat = RepeatSpec::grid(vec![Arc::new(open)], 2.0, 2.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+        (*rows, *cols) = (100, 100);
+        let mut n = Node::new(NodeId(10), NodeKind::Repeat(repeat));
+        n.appearance.effects = vec![effect("threeD.extrude"), effect("pathfinder.add")];
+        let mut d = with_symbols(doc(vec![Node::group(NodeId(9), vec![Arc::new(n)])]), vec![("Art", plain())]);
+        for (what, art, copies, joined) in
+            [("a path", plain(), 10_000, false), ("a repeat of 100 copies", ring(), 2_500, true), ("a path again", plain(), 10_000, false)]
+        {
+            d.symbols[0].art = Arc::new(art);
+            let NodeKind::Repeat(repeat) = &d.layers[0].children().unwrap()[0].children().unwrap()[0].kind else { panic!("a repeat") };
+            assert_eq!(repeat.instances(Some(&d)), copies, "{what}");
+            let drawn = d.with_open_fills_hidden();
+            let repeat = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&repeat.children().unwrap()[0]), joined, "{what}");
+        }
+    }
+
+    /// An area of a Template takes an unnamed instance of a variant by the name of the variant's symbol. Making a
+    /// symbol a variant, or no longer one, changes what the unchanged live object draws, though no art changed.
+    #[test]
+    fn a_symbol_made_a_variant_changes_the_fills_of_the_template_that_draws_it() {
+        use crate::repeater::RepeaterGeometry;
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        use crate::{RepeatKind, RepeatSpec, SymbolVariant};
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(21, "Photo", Affine::IDENTITY))], Arc::new(path(22, &[true], filled())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+        let blend = solid_blend(Node::new(NodeId(20), NodeKind::Repeat(repeat)));
+        let layer = doc(vec![Node::group(NodeId(9), vec![Arc::new(blend)])]);
+        let mut d = with_symbols(layer, vec![("Tile", path(30, &[true], filled())), ("Photo", picture(31))]);
+        let variant = SymbolVariant { of: "Tile".into(), swaps: vec![] };
+        for (what, made, joined) in [("no variant", None, true), ("a variant of Tile", Some(&variant), false), ("no variant again", None, true)] {
+            d.set_symbol_variant("Photo", made);
+            let drawn = d.with_open_fills_hidden();
+            let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
         }
     }
 

@@ -5,20 +5,22 @@ use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
+use vectorcraft_color::GradientPaint;
 use vectorcraft_doc::image_quad::max_stretch;
 use vectorcraft_doc::overprint::mode_overprints;
-use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
+use vectorcraft_doc::{FillLayer, MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{
     ElementSeams, PeriodCopies, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams,
 };
 
 use crate::tags::{Around, Tag, Tagging};
 
-use super::clip::ArtClip;
+use super::clip::{ArtClip, fills_its_outline};
 use super::exporter::{
-    UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
+    UNDECODED, address, alpha_mask, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path,
+    writable, xf,
 };
-use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
+use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, NO_INK, SliceSpots, opacities, process_ink};
 use super::parts::{Whole, in_quadrants};
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
@@ -89,10 +91,31 @@ pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool,
     overprints && !paint.is_none() && (plate || !discards_white(paint))
 }
 
+/// The paint by which the art that a brush draws for stroke `st` overprints: that of the stroke, or one with ink
+/// for a stroke in a white that Discard White Overprint knocks out (`discards_white`) where the art paints
+/// anything else (`has_ink`, as [`vectorcraft_brush::has_ink`] tells). Each paint of the art then overprints or
+/// knocks out by itself ([`Exporter::brush_white_knocks_out`]).
+pub(super) fn art_overprint_paint<'a>(
+    st: &'a StrokeLayer,
+    discards_white: &mut dyn FnMut(&Paint) -> bool,
+    has_ink: impl FnOnce(&mut dyn FnMut(&Paint) -> bool) -> bool,
+) -> Cow<'a, Paint> {
+    if discards_white(&st.paint) && has_ink(discards_white) {
+        Cow::Owned(Paint::solid(vectorcraft_color::Color::BLACK))
+    } else {
+        Cow::Borrowed(&st.paint)
+    }
+}
+
 impl PaintOverprint {
     /// The overprint `on` of a fill or stroke at `opacity`. A clear one paints nothing that could overprint.
     pub(super) fn object(on: bool, opacity: f32) -> Self {
         Self::Object(on && opacity > 0.0)
+    }
+
+    /// The same for the characters of type.
+    pub(super) fn character(on: bool, opacity: f32) -> Self {
+        Self::Character(on && opacity > 0.0)
     }
 
     /// Whether the fill or stroke is set to overprint.
@@ -332,6 +355,20 @@ struct KnockoutArea {
     area: Option<Rect>,
 }
 
+/// What the hidden layers of a knockout group miss of its knockout when a reader turns them on
+/// ([`Exporter::hidden_layers_knock_out`]).
+#[derive(Clone, Copy, Default)]
+struct HiddenKnockout {
+    /// A hidden layer knocks out more of the art below it than it does drawn over that.
+    below: bool,
+    /// An element of the group knocks out more of a hidden layer below it than it does drawn over that.
+    hidden: bool,
+}
+
+/// The soft mask of the elements above it that each hidden layer of a knockout group still to be drawn is
+/// drawn through, the lowest first ([`Exporter::mask_unshown`]). `None` for one without a mask.
+type HiddenMasks = std::vec::IntoIter<Option<krilla::mask::Mask>>;
+
 /// An image whose opacity mask shares its corners.
 struct MaskedImage {
     /// The image with the mask written into it as its alpha, when it could be, and that alpha.
@@ -395,6 +432,8 @@ struct ClipPaints {
     open: Option<Rect>,
     /// The fill to draw as the lowest element of the knockout group of the artwork.
     fill: Option<Arc<Node>>,
+    /// The fill that is drawn already, below the artwork.
+    painted: Option<Arc<Node>>,
     /// The strokes to draw over the artwork.
     stroke: Option<Arc<Node>>,
     /// The opacity masks that the parts share.
@@ -416,6 +455,14 @@ struct ClipFill<'a> {
     shared: &'a mut SharedMasks,
     /// How the strokes of the clipping path are tagged, once its fill is drawn.
     stroke_tagging: Option<StrokeTags>,
+}
+
+/// The fill of the clipping path that a knockout group is in ([`Exporter::knockout_children`]).
+enum GroupFill<'f, 'n> {
+    /// Drawn already, below the group.
+    Painted(&'f Node),
+    /// To draw as the lowest element of the group.
+    Lowest(&'f mut ClipFill<'n>),
 }
 
 /// How the type in the strokes that a clipping path paints is tagged, after its fills.
@@ -793,9 +840,9 @@ impl Exporter<'_> {
     }
 
     /// The children of a knockout group ([`Self::measured_children`]), over `fill`, the fill of the
-    /// clipping path they are in, as its lowest element.
+    /// clipping path they are in.
     #[inline(never)]
-    fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
+    fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<GroupFill>) {
         let mut members = vec![];
         self.knockout_members(children, &mut vec![], &mut members);
         let (mut elements, mut hidden) = (vec![], vec![]);
@@ -827,6 +874,22 @@ impl Exporter<'_> {
             }
             self.in_pdf_layers(s, node, measured, &mut |ex, s| ex.measured_node(s, node, page, false, Some(measured)));
             if unit {
+                s.pop();
+            }
+        }
+    }
+
+    /// Draw `hidden` ([`Self::hidden_layers`]), each through the next of `masks` when that is a mask.
+    #[inline(never)]
+    fn masked_hidden_layers(&mut self, s: &mut Surface, hidden: &[HiddenLayer], masks: &mut HiddenMasks, page: Rect) {
+        for layer in hidden {
+            let mask = masks.next().flatten();
+            let masked = mask.is_some();
+            if let Some(mask) = mask {
+                s.push_mask(mask);
+            }
+            self.hidden_layers(s, std::slice::from_ref(layer), page, false);
+            if masked {
                 s.pop();
             }
         }
@@ -890,11 +953,15 @@ impl Exporter<'_> {
         mut hidden: Vec<HiddenLayer>,
         page: Rect,
         isolated: bool,
-        fill: Option<&mut ClipFill>,
+        fill: Option<GroupFill>,
     ) {
         let mut elements: Vec<(&Node, Measured)> = elements;
         let pieces = !elements.is_empty() && elements.iter().all(|(c, _)| c.knockout_outline().is_some());
-        let mut fill = fill.filter(|f| f.node.visible);
+        let (painted, mut fill) = match fill {
+            Some(GroupFill::Painted(node)) => (Some(node).filter(|n| n.visible), None),
+            Some(GroupFill::Lowest(fill)) => (None, Some(fill).filter(|f| f.node.visible)),
+            None => (None, None),
+        };
         if !pieces {
             let lowest = fill.as_deref().map(|f| (f.node, self.measure(f.node))).filter(|(_, m)| on_page(m, page));
             match lowest {
@@ -906,7 +973,8 @@ impl Exporter<'_> {
             }
         }
         let fill_below = fill.as_deref().filter(|_| pieces).map(|f| f.node);
-        if self.hidden_layers_knock_out(&elements, &hidden, fill_below) {
+        let knocks_out = self.hidden_layers_knock_out(&elements, &hidden, fill_below.or(painted));
+        if knocks_out.below {
             self.warn(KNOCKOUT_HIDDEN);
         }
         let around = isolated && hidden.iter().any(|h| self.mixes_below(h.node));
@@ -925,19 +993,24 @@ impl Exporter<'_> {
             let above = hidden.split_off(hidden.partition_point(|h| h.at < elements.len()));
             // The fill under the pieces of an image is no element, and the hidden layers go over it.
             let lowest = if pieces && fill.is_some() { 0 } else { hidden.partition_point(|h| h.at == 0) };
-            let between = hidden.split_off(lowest);
-            self.hidden_layers(s, &hidden, page, false);
+            let none_between = hidden.len() == lowest;
             // An import puts an isolated group on one layer and leaves out the art of the hidden ones in it,
             // so a group that isolates nothing is not isolated around hidden layers.
             let isolates = || elements.iter().map(|(c, _)| *c).chain(fill_below).any(|c| self.mixes_below(c));
-            let isolated = isolated && !around && (between.is_empty() || isolates());
-            if isolated && !between.is_empty() && !self.in_knockout_mask {
+            let isolated = isolated && !around && (none_between || isolates());
+            if isolated && !none_between && !self.in_knockout_mask {
                 self.warn(KNOCKOUT_ONE_LAYER);
             }
-            if pieces {
+            let masked = if pieces {
+                let between = hidden.split_off(lowest);
+                self.hidden_layers(s, &hidden, page, false);
                 self.image_pieces(s, elements, &between, page, isolated, fill);
+                false
             } else {
-                self.shown_elements(s, elements, between, page, isolated, fill);
+                self.shown_elements(s, elements, hidden, page, isolated, fill)
+            };
+            if knocks_out.hidden && !masked {
+                self.warn(KNOCKOUT_HIDDEN);
             }
             self.hidden_layers(s, &above, page, false);
         }
@@ -953,13 +1026,14 @@ impl Exporter<'_> {
     }
 
     /// Whether one of the `hidden` layers of a knockout group, turned on in a reader, would knock out more
-    /// of the art below it than it does drawn over that, or one of the `elements` above would knock out more
-    /// of it. Art is below other art where their boxes meet ([`PartsBelow`]). The visible clipping path fill
-    /// under pieces of a mesh-warped image (`fill_below`) counts as art below all the elements.
+    /// of the art below it than it does drawn over that, and whether one of the `elements` above would knock
+    /// out more of it. Art is below other art where their boxes meet ([`PartsBelow`]). The visible clipping
+    /// path fill that is no element of the group (`fill_below`), under pieces of a mesh-warped image or drawn
+    /// before the group, counts as art below all the elements.
     #[inline(never)]
-    fn hidden_layers_knock_out(&self, elements: &[(&Node, Measured)], hidden: &[HiddenLayer], fill_below: Option<&Node>) -> bool {
+    fn hidden_layers_knock_out(&self, elements: &[(&Node, Measured)], hidden: &[HiddenLayer], fill_below: Option<&Node>) -> HiddenKnockout {
         if hidden.is_empty() {
-            return false;
+            return HiddenKnockout::default();
         }
         let mut parts: Vec<GroupPart> = vec![];
         if let Some(node) = fill_below {
@@ -989,7 +1063,8 @@ impl Exporter<'_> {
             shows_through || self.mixes_below(part.node)
         };
         let below = PartsBelow::new(&parts);
-        parts.iter().enumerate().any(|(i, part)| below.meets(i) && more(part))
+        let any = |of_hidden: bool| parts.iter().enumerate().any(|(i, part)| part.hidden_from.is_some() == of_hidden && below.meets(i) && more(part));
+        HiddenKnockout { below: any(true), hidden: any(false) }
     }
 
     /// Whether a piece of a mesh-warped image among `pieces` can show what is below it inside its outline.
@@ -1015,7 +1090,9 @@ impl Exporter<'_> {
     }
 
     /// Draw the `elements` of a knockout group ([`Self::knockout_on_page`]), the lowest one as `fill` when
-    /// it is that one, and the `hidden` layers between them.
+    /// it is that one, and the `hidden` layers below and between them. The lowest hidden layers, below all the
+    /// elements, are drawn outside the group. Whether the hidden layers have the soft masks that they need, or
+    /// a warning for it.
     #[inline(never)]
     fn shown_elements(
         &mut self,
@@ -1025,7 +1102,7 @@ impl Exporter<'_> {
         page: Rect,
         isolated: bool,
         mut fill: Option<&mut ClipFill>,
-    ) {
+    ) -> bool {
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
         let several = elements.len() > 1 && !self.stack_in_flat_file(&elements);
@@ -1036,20 +1113,28 @@ impl Exporter<'_> {
         // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
         // Elements with hidden layers between them are drawn so too, where they can, or without masks where
         // none needs one: an import keeps the art of a transparency group on one layer, and would have to
-        // leave the hidden art out.
-        let plain = !hidden.is_empty() && !elements.iter().skip(1).any(|(c, _)| self.knocks_out_more(c));
+        // leave the hidden art out. So are hidden layers below a translucent element, also a single one: each
+        // is drawn through a soft mask of the elements above it.
+        let under = hidden.partition_point(|h| h.at == 0);
+        let between = hidden.len() > under;
+        let plain = between && !elements.iter().skip(1).any(|(c, _)| self.knocks_out_more(c));
         let needed = several && !plain && self.needs_element_masks(s, &elements, fill.is_some());
-        if needed || (!plain && !hidden.is_empty() && !self.in_knockout_mask) {
+        let for_hidden = (between && !plain) || self.needs_hidden_masks(&elements, &hidden[..under]);
+        if needed || (for_hidden && !self.in_knockout_mask) {
             let warned = self.warnings.len();
-            if let Some(masks) = self.element_masks(s, (elements.as_slice(), hidden.as_slice()), &areas, page) {
+            if let Some(mut masks) = self.element_masks(s, (elements.as_slice(), hidden.as_slice()), &areas, page) {
+                let (lowest, hidden) = hidden.split_at(under);
+                if !lowest.is_empty() {
+                    self.leaving_tiles(&masks.tiled, |ex| ex.masked_hidden_layers(s, lowest, &mut masks.hidden, page));
+                }
                 if isolated {
                     s.push_isolated();
                 }
-                self.draw_masked(s, (elements.as_slice(), hidden.as_slice()), &areas, masks, page, fill);
+                self.draw_masked(s, (elements.as_slice(), hidden), &areas, masks, page, fill);
                 if isolated {
                     s.pop();
                 }
-                return;
+                return true;
             }
             if !needed || fill.is_some() {
                 // Art that is written once warns only the first time, so those warnings stay.
@@ -1066,13 +1151,16 @@ impl Exporter<'_> {
                 elements.remove(0);
                 hidden.iter_mut().for_each(|h| h.at = h.at.saturating_sub(1));
                 self.knockout_on_page(s, elements, hidden, page, isolated, None);
-                return;
+                // That gave the warnings for the hidden layers.
+                return true;
             }
         }
         let knockout = several && !plain;
-        if knockout && !hidden.is_empty() && !self.in_knockout_mask {
+        if knockout && between && !self.in_knockout_mask {
             self.warn(KNOCKOUT_ONE_LAYER);
         }
+        let (lowest, hidden) = hidden.split_at(under);
+        self.hidden_layers(s, lowest, page, false);
         let group = knockout || isolated;
         if group {
             s.push_group(krilla::blend::GroupOptions { isolated, knockout });
@@ -1083,7 +1171,7 @@ impl Exporter<'_> {
             // mask), so that its own fills and strokes don't knock each other out; its opacity
             // or opacity mask makes it one already.
             let unit = knockout && !one_paint(c) && draws_ungrouped(c);
-            self.hidden_layers(s, hidden_at(&hidden, i), page, knockout);
+            self.hidden_layers(s, hidden_at(hidden, i), page, knockout);
             if unit {
                 let all = constant_mask(s, page, 1.0);
                 s.push_mask(all);
@@ -1096,6 +1184,7 @@ impl Exporter<'_> {
         if group {
             s.pop();
         }
+        false
     }
 
     /// Draw element `i` of the knockout group of `elements`, as `fill` when it is that one. One that is
@@ -1165,6 +1254,16 @@ impl Exporter<'_> {
             || (over_fill && elements.iter().any(|(c, _)| self.may_need_parts_mask(s, c)))
     }
 
+    /// Whether a layer of `lowest`, the hidden layers below all the `elements` of a knockout group, needs a
+    /// soft mask of those above it: the box of one that knocks out more than it paints over
+    /// ([`Self::knocks_out_more`]) meets theirs.
+    #[inline(never)]
+    fn needs_hidden_masks(&self, elements: &[(&Node, Measured)], lowest: &[HiddenLayer]) -> bool {
+        let Some(around) = lowest.iter().fold(None, |around, h| craft_geom::union_opt(around, h.measured.bounds)) else { return false };
+        let meets = |bounds: Option<Rect>| bounds.is_none_or(|b| rects_overlap(b, around));
+        elements.iter().any(|(c, m)| meets(m.bounds) && self.knocks_out_more(c))
+    }
+
     /// Whether the brush of `st` paints opaquely where it paints, when the paint of `st` is opaque. A
     /// stroke whose brush the export does not have is drawn plain.
     fn brush_paints_opaque(&self, st: &StrokeLayer) -> bool {
@@ -1175,7 +1274,8 @@ impl Exporter<'_> {
     }
 
     /// Draw the elements of a knockout group (with their boxes, and what they show in `areas`) through
-    /// `masks`, the lowest one as `fill` when it is that one, and the `hidden` layers between them.
+    /// `masks`, the lowest one as `fill` when it is that one, and the `hidden` layers between them, each
+    /// through its own mask of the elements above it when it has one.
     ///
     /// No mask holds the shape of one of the `hidden` layers. A program that draws the file with every
     /// layer on, or one that does not read optional content in masks, would cut it out of the visible art.
@@ -1190,11 +1290,11 @@ impl Exporter<'_> {
         page: Rect,
         mut fill: Option<&mut ClipFill>,
     ) {
-        let ElementMasks { masks, tiled } = masks;
+        let ElementMasks { masks, tiled, hidden: mut hidden_masks } = masks;
         for (i, mask) in masks.into_iter().enumerate() {
             let below = hidden_at(hidden, i);
             if !below.is_empty() {
-                self.leaving_tiles(tiled.get(i..).unwrap_or_default(), |ex| ex.hidden_layers(s, below, page, false));
+                self.leaving_tiles(tiled.get(i..).unwrap_or_default(), |ex| ex.masked_hidden_layers(s, below, &mut hidden_masks, page));
             }
             let masked = mask.is_some();
             if let Some(mask) = mask {
@@ -1451,7 +1551,8 @@ impl Exporter<'_> {
 
     /// The soft mask each element of a knockout group is drawn through (`None` for one that needs
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group. The `hidden`
-    /// layers between the elements are in no mask ([`Self::draw_masked`]).
+    /// layers below and between the elements are in no mask ([`Self::draw_masked`]), and get the masks they
+    /// need too ([`Self::mask_unshown`]).
     #[inline(never)]
     fn element_masks(
         &mut self,
@@ -1464,7 +1565,7 @@ impl Exporter<'_> {
             let under = self.piece_image.as_ref().and_then(super::images::PieceImage::piece_alpha);
             knockout_masks(self.brush_search(), elements, under.as_ref(), self.downsampled())
         };
-        let MaskedElements { above, mixes, mut objects } = match planned {
+        let MaskedElements { above, plan, mut objects } = match planned {
             Ok(masks) => masks,
             Err(warning) => {
                 self.warn(warning);
@@ -1472,23 +1573,16 @@ impl Exporter<'_> {
             }
         };
         let mut search = self.brush_search();
-        let mut held: Vec<Option<KnockoutShape>> = vec![None; elements.len()];
-        let mut mask_art = vec![0; elements.len()];
-        let mut hides = false;
+        let layers = elements.iter().map(|(c, m)| self.layers_with_own(c, m)).collect();
+        let mut held = HeldShapes { plan, shapes: vec![None; elements.len()], layers, hides: false };
         for &j in above.iter().flatten() {
-            let (node, measured) = &elements[j];
-            held[j].get_or_insert_with(|| {
-                let whole = KnockoutShape { node, measured, level: 0, mask: None, layers: &[] };
-                let shown = if mixes[j] { None } else { whole.shown(&mut search) };
-                hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node, &|_| false);
-                let shape = shown.unwrap_or(whole);
-                mask_art[j] = shape.mask.map_or(0, |m| m.art.count_with_masks());
-                shape
-            });
-            objects = objects.saturating_add(mask_art[j]);
+            objects = objects.saturating_add(held.hold(&mut search, j));
         }
         // A group inside art a mask draws is drawn again with each of its copies.
         let outer = if self.in_knockout_mask { self.mask_objects } else { 0 };
+        if let Some(room) = self.unshown_mask_room.as_mut().filter(|_| !self.in_knockout_mask) {
+            room.objects = 0;
+        }
         self.mask_objects = outer.saturating_add(objects);
         if self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS {
             // The mask this group is drawn in no longer matches what it masks.
@@ -1500,24 +1594,19 @@ impl Exporter<'_> {
         // one would leave out or change art its element covers, and the group is written as a PDF
         // knockout group instead.
         let outer = std::mem::take(&mut self.mask_art_left_out);
-        let before = *self.mask_counter();
-        let (tiles_before, nested_before) = (self.mask_tiles().left(), self.nested_mask_tiles);
+        let room = self.mask_room();
         let budget = vectorcraft_doc::live::generation_left();
-        let undrawn: Vec<MaskId> = self.shared_masks.iter().filter(|(_, mask)| mask.drawn.is_none()).map(|(id, _)| *id).collect();
         // In opacity mask art, what a mask leaves out matters where the element it is for shows.
         let mask_art = self.image_left_out.is_some();
-        // The copy of an element that is a layer has no mark of its own.
-        let layers: Vec<Vec<usize>> = elements.iter().map(|(c, m)| m.layers.iter().copied().chain(self.pdf_layer_of(c)).collect()).collect();
         let mut masks = Vec::with_capacity(above.len());
         let mut tiled = vec![Tiled::default(); elements.len()];
         for (i, above) in above.into_iter().enumerate() {
-            let shape = |j: usize| Some((j, KnockoutShape { layers: layers_past(&layers[i], &layers[j]), ..held[j]? }));
-            let (at, shapes): (Vec<usize>, Vec<_>) = above.into_iter().filter_map(shape).unzip();
+            let shapes = held.shapes_of(&above, &held.layers[i]);
             let area = areas[i].area.filter(|_| mask_art);
             masks.push((!shapes.is_empty()).then(|| {
                 let (mask, sizes) =
                     self.with_unseen(mask_art && areas[i].clear, |ex| ex.with_shown_in(s, area, |ex, s| ex.knockout_mask(s, &shapes, page)));
-                at.into_iter().zip(sizes).for_each(|(j, size)| tiled[j] = tiled[j].max(size));
+                above.into_iter().zip(sizes).for_each(|(j, size)| tiled[j] = tiled[j].max(size));
                 mask
             }));
             if self.mask_art_left_out {
@@ -1540,20 +1629,112 @@ impl Exporter<'_> {
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || art > self.tile_work.left() || inner > self.mask_tile_work.left();
         if left_out {
             self.mask_art_left_out |= self.in_knockout_mask && self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS;
-            *self.mask_counter() = before;
-            self.mask_tiles().give_back(tiles_before);
-            self.nested_mask_tiles = nested_before;
-            // A shared opacity mask first drawn for these masks may lack part of its art.
-            for (_, mask) in self.shared_masks.iter_mut().filter(|(id, _)| undrawn.contains(id)) {
-                mask.drawn = None;
-            }
+            self.give_back_masks(&room);
             self.warn(KNOCKOUT_SHAPES);
             return None;
         }
-        if hides {
+        let hidden = self.mask_unshown(s, &mut held, hidden, page).into_iter();
+        if held.hides {
             self.warn(KNOCKOUT_HIDES);
         }
-        Some(ElementMasks { masks, tiled })
+        Some(ElementMasks { masks, tiled, hidden })
+    }
+
+    /// The PDF layers that element `c` of a knockout group is written in below the group, its own included:
+    /// the copy of an element that is a layer has no mark of its own.
+    fn layers_with_own(&self, c: &Node, measured: &Measured) -> Vec<usize> {
+        measured.layers.iter().copied().chain(self.pdf_layer_of(c)).collect()
+    }
+
+    /// The soft mask that each of the `hidden` layers of a knockout group is drawn through, so that a reader
+    /// that shows it paints it as the elements above it leave it. The page does not show it, so its mask takes
+    /// nothing from what the visible art and its masks may hold ([`UnshownMaskRoom`]), and one whose mask
+    /// can't be made gets none, with a warning.
+    #[inline(never)]
+    fn mask_unshown(&mut self, s: &mut Surface, held: &mut HeldShapes, hidden: &[HiddenLayer], page: Rect) -> Vec<Option<krilla::mask::Mask>> {
+        if hidden.is_empty() {
+            return vec![];
+        }
+        // Inside such a mask, that room is in use already.
+        let mut room = self.unshown_mask_room.take();
+        if let Some(room) = &mut room {
+            self.swap_mask_room(room);
+        }
+        let mut left_out = false;
+        let mut masks = Vec::with_capacity(hidden.len());
+        for under in hidden {
+            let mut search = self.brush_search();
+            let above = held.plan.elements_over(&mut search, under.at, under.measured.bounds);
+            left_out |= above.is_err();
+            let above = above.unwrap_or_default();
+            if above.is_empty() {
+                masks.push(None);
+                continue;
+            }
+            let objects = above.iter().fold(self.mask_objects, |sum, &j| sum.saturating_add(held.objects_of(&mut search, j)));
+            let mask = if objects <= MAX_KNOCKOUT_MASK_OBJECTS {
+                self.mask_objects = objects;
+                let layers = self.layers_with_own(under.node, &under.measured);
+                self.unshown_mask(s, &held.shapes_of(&above, &layers), page)
+            } else {
+                None
+            };
+            left_out |= mask.is_none();
+            masks.push(mask);
+        }
+        if let Some(mut room) = room {
+            self.swap_mask_room(&mut room);
+            self.unshown_mask_room = Some(room);
+        }
+        if left_out {
+            self.warn(KNOCKOUT_UNSHOWN);
+        }
+        masks
+    }
+
+    /// The soft mask of elements with the knockout shapes `shapes`, for art below them that the page does
+    /// not show. `None` when it would lack some of their art, or hold pattern tiles that the page has no room
+    /// for, where it paints one color instead. No room is kept back for them: that could change the page.
+    fn unshown_mask(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> Option<krilla::mask::Mask> {
+        let room = self.mask_room();
+        let outer = std::mem::take(&mut self.mask_art_left_out);
+        let (mask, tiled) = self.knockout_mask(s, shapes, page);
+        let [art, _] = self.tiles_needed(&tiled);
+        let flat = !self.in_knockout_mask && art > self.tile_work.left();
+        let left_out = std::mem::replace(&mut self.mask_art_left_out, outer) || flat;
+        if left_out {
+            self.give_back_masks(&room);
+        }
+        (!left_out).then_some(mask)
+    }
+
+    /// Exchange what the art in knockout masks may still hold with `room`.
+    fn swap_mask_room(&mut self, room: &mut UnshownMaskRoom) {
+        std::mem::swap(&mut self.mask_objects, &mut room.objects);
+        std::mem::swap(self.mask_counter(), &mut room.symbol_nodes);
+        std::mem::swap(self.mask_tiles(), &mut room.tiles);
+        std::mem::swap(&mut self.nested_mask_tiles, &mut room.nested_tiles);
+    }
+
+    /// The room for art in knockout masks, for [`Self::give_back_masks`].
+    fn mask_room(&mut self) -> MaskRoom {
+        MaskRoom {
+            symbol_nodes: *self.mask_counter(),
+            tiles: self.mask_tiles().left(),
+            nested: self.nested_mask_tiles,
+            undrawn: self.shared_masks.iter().filter(|(_, mask)| mask.drawn.is_none()).map(|(id, _)| *id).collect(),
+        }
+    }
+
+    /// Set the room for art in knockout masks back to `room`: the masks made since are not used.
+    fn give_back_masks(&mut self, room: &MaskRoom) {
+        *self.mask_counter() = room.symbol_nodes;
+        self.mask_tiles().give_back(room.tiles);
+        self.nested_mask_tiles = room.nested;
+        // A shared opacity mask first drawn for these masks may lack part of its art.
+        for (_, mask) in self.shared_masks.iter_mut().filter(|(id, _)| room.undrawn.contains(id)) {
+            mask.drawn = None;
+        }
     }
 
     /// What [`Self::mounted_document`] charges for the placed documents in `n` that draw on `page`, those
@@ -1849,19 +2030,24 @@ impl Exporter<'_> {
     /// art can paint past the brushed strokes of `n` and of the objects in it
     /// ([`vectorcraft_brush::reach_within`]), and by how far the type in it can paint past it
     /// ([`vectorcraft_effects::type_reach_within`]), as the renderer culls it. Brush art along glyphs
-    /// starts where they end, so the box grows by both together. The box of a piece of a mesh-warped
+    /// starts where they end, so the box grows by both together, and by what live effects in brush art
+    /// add ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped
     /// image also holds the outline it can knock out ([`vectorcraft_effects::knockout_outline_box`]).
     fn measure(&self, n: &Node) -> Measured {
+        let effects = || self.brush_effects.reach(&self.symbols, &self.brushes, n);
         if !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
             #[cfg(test)]
             MEASURES.with(|m| m.set(m.get() + 1));
-            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n) + effects();
             let painted = grown(n.visual_bounds_with(&self.symbols), reach);
             let bounds = craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n));
             return Measured { bounds, members: vec![], layers: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n));
+        // The members' boxes have the room for their own brush art.
+        let own = vectorcraft_brush::reach(&self.symbols, n);
+        let reach = if own > 0.0 { own + effects() } else { own };
+        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), reach);
         Measured { bounds, members, layers: vec![] }
     }
 
@@ -1937,7 +2123,9 @@ impl Exporter<'_> {
         }
         // Its painted parts use its link state. The clipped art uses the enclosing state.
         let own = self.linked.enter(outside);
-        let Some(ClipPaints { open, fill, stroke, mut shared, mut stroke_tagging }) = self.open_clip(s, (clip, own), &rest, page) else { return };
+        let Some(ClipPaints { open, fill, painted, stroke, mut shared, mut stroke_tagging }) = self.open_clip(s, (clip, own), &rest, page) else {
+            return;
+        };
         if let Some(area) = open {
             // Opacity mask art shows only in the clip, so only what the page shows there matters. An
             // object whose brush art can reach into the clip from outside it isn't left out.
@@ -1952,8 +2140,10 @@ impl Exporter<'_> {
                 let page = if narrow { page.intersect(area) } else { page };
                 if let Some(fill) = &fill {
                     let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
-                    self.knockout_children(s, &rest, page, false, Some(&mut fill));
+                    self.knockout_children(s, &rest, page, false, Some(GroupFill::Lowest(&mut fill)));
                     stroke_tagging = fill.stroke_tagging;
+                } else if let Some(fill) = painted.as_deref().filter(|_| self.knockout) {
+                    self.knockout_children(s, &rest, page, false, Some(GroupFill::Painted(fill)));
                 } else {
                     self.children(s, &rest, page);
                 }
@@ -2027,8 +2217,10 @@ impl Exporter<'_> {
     /// and clip what is drawn next to it. Returns what is left to paint. In a knockout group whose
     /// elements knock out more of the fill than they cover ([`Self::knocks_out_fill`]), that includes
     /// the fill. An open clip is added to [`Exporter::art_clips`]. The clip is not open when the artwork
-    /// `rest` was drawn here, in the parts of a long clipping path ([`Self::clipped_in_parts`]). `None`,
-    /// with nothing clipped, when the object has no outline or one that can't be written.
+    /// `rest` was drawn here, over the fill, in the parts of a long clipping path
+    /// ([`Self::clipped_in_parts`]). Where a mask can hold those parts ([`Self::masks_parts`]), a clipping
+    /// path with a fill is opened through one instead. `None`, with nothing clipped, when the object has
+    /// no outline or one that can't be written.
     #[inline(never)]
     fn open_clip(&mut self, s: &mut Surface, (clip, own): (&Node, Around), rest: &[Arc<Node>], page: Rect) -> Option<ClipPaints> {
         let paint = clip.clip_paint();
@@ -2055,28 +2247,42 @@ impl Exporter<'_> {
             }
             return None;
         };
-        if fill.is_none() {
+        let mut stroke_tagging = None;
+        if fill.is_none() || !self.masks_parts(s) {
             self.art_clips.push(art_clip.clone());
-            let drawn = self.clipped_in_parts(s, &outline, rest, page);
+            let drawn = self.clipped_in_parts(s, &outline, rest, page, |ex, s| {
+                let Some(fill) = &fill else { return };
+                // The writer draws a long fill in parts of its own. Only one that can paint outside the
+                // clipping path needs the whole path around it.
+                let clipped = !fills_its_outline(fill);
+                if clipped {
+                    ex.push_clip(s, (&outline.0, &p), rule(outline.1), page);
+                }
+                let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
+                ex.clip_fill(s, &mut fill, page, None);
+                stroke_tagging = fill.stroke_tagging;
+                if clipped {
+                    s.pop();
+                }
+            });
             self.art_clips.pop();
             if drawn {
-                return Some(ClipPaints { open: None, fill: None, stroke, shared, stroke_tagging: None });
+                return Some(ClipPaints { open: None, fill: None, painted: None, stroke, shared, stroke_tagging });
             }
         }
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
         let open = Some(outline.0.bounding_box());
         if fill.is_some() && self.knockout && self.knocks_out_fill(rest) {
             self.art_clips.push(art_clip);
-            return Some(ClipPaints { open, fill, stroke, shared, stroke_tagging: None });
+            return Some(ClipPaints { open, fill, painted: None, stroke, shared, stroke_tagging: None });
         }
-        let mut stroke_tagging = None;
         if let Some(fill) = &fill {
             let mut fill = ClipFill { node: fill, own, clip, stroked: stroke.is_some(), shared: &mut shared, stroke_tagging: None };
             self.clip_fill(s, &mut fill, page, None);
             stroke_tagging = fill.stroke_tagging;
         }
         self.art_clips.push(art_clip);
-        Some(ClipPaints { open, fill: None, stroke, shared, stroke_tagging })
+        Some(ClipPaints { open, fill: None, painted: fill, stroke, shared, stroke_tagging })
     }
 
     /// Whether `clip` clips opacity mask art and is past the coordinates `s` can hold. It is noted
@@ -2958,24 +3164,32 @@ impl Exporter<'_> {
                     self.warn_raster(&fl.effects, || "fills".into());
                     let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
-                        if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
-                            ex.warn_mesh_ink_loss(n);
-                            return;
-                        }
-                        let Some(paint) = ex.fill_paint(s, fl, bounds) else {
-                            ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
-                            return;
-                        };
-                        let bl = fl.blend != BlendMode::Normal;
-                        if bl {
-                            s.push_blend_mode(blend(fl.blend));
-                        }
-                        let fill = Fill { paint, opacity: norm(fl.opacity), rule: rule(r) };
-                        ex.fill_path(s, (bp, &path), fill, opaque_paint(&fl.paint), page);
-                        ex.warn_mesh_ink_loss(n);
-                        if bl {
-                            s.pop();
-                        }
+                        ex.without_ink(
+                            s,
+                            &fl.paint,
+                            |ex, ms, g| ex.fade(ms, g, bounds, bounds, true, page),
+                            |ex, s, paint| {
+                                let fl = filled_as(fl, paint);
+                                if ex.area(s, (&path, bp), rule(r), paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
+                                    ex.warn_mesh_ink_loss(n);
+                                    return;
+                                }
+                                let Some(paint) = ex.fill_paint(s, &fl, bounds) else {
+                                    ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
+                                    return;
+                                };
+                                let bl = fl.blend != BlendMode::Normal;
+                                if bl {
+                                    s.push_blend_mode(blend(fl.blend));
+                                }
+                                let fill = Fill { paint, opacity: norm(fl.opacity), rule: rule(r) };
+                                ex.fill_path(s, (bp, &path), fill, opaque_paint(&fl.paint), page);
+                                ex.warn_mesh_ink_loss(n);
+                                if bl {
+                                    s.pop();
+                                }
+                            },
+                        );
                     });
                 }
                 AppearanceItem::Stroke(st) => {
@@ -3025,6 +3239,19 @@ impl Exporter<'_> {
     /// Whether a fill or stroke of `paint` marked to overprint (`overprint`) does.
     pub(super) fn overprints(&mut self, overprint: bool, paint: &Paint) -> bool {
         overprint && !paint.is_none() && !self.discards_white(paint)
+    }
+
+    /// [`Self::overprints`] for fill or stroke `item` of `n`, which a brush can draw with art of its own
+    /// ([`art_overprint_paint`]).
+    pub(super) fn item_overprints(&mut self, n: &Node, item: &AppearanceItem) -> bool {
+        let brush = match item {
+            AppearanceItem::Stroke(st) => {
+                let (doc, brush) = (self.doc, self.brushes.stroke(self.doc, st));
+                brush.map(|b| art_overprint_paint(st, &mut |p| self.discards_white(p), |white| b.marks_overprint(doc, n, st, white)))
+            }
+            AppearanceItem::Fill(_) => None,
+        };
+        self.overprints(item.overprint(), brush.as_deref().unwrap_or(item.paint()))
     }
 
     /// [`Self::overprinting`] for a character fill or stroke, which has no blend mode of its own:
@@ -3158,24 +3385,108 @@ impl Exporter<'_> {
         outer
     }
 
-    /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller.
-    #[inline(never)]
-    fn gradient_area(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
-        if let Some(color) = self.inkless_blend(g)
-            && let Some(path) = to_path(s, &area.to_path(0.1))
-        {
-            s.set_stroke(None);
-            s.set_fill(Some(Fill { paint: color.into(), opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
-            s.draw_path(&path);
-            s.set_fill(None);
-            return;
+    /// Draw a fill or stroke with `draw`, which is given its paint `p`, or in place of a gradient without ink
+    /// in an object with a blend mode ([`Self::inkless_blend`]) a solid color without ink. That keeps the inks
+    /// below, so that the object blends them with themselves (ISO 32000-1, 11.7.4.3). See-through stops are a
+    /// soft mask around it, which `mask` paints with a gradient of their opacities. Where `mask` gives false,
+    /// having painted nothing, or the file holds no masks, `draw` is given `p`.
+    pub(super) fn without_ink(
+        &mut self,
+        s: &mut Surface,
+        p: &Paint,
+        mask: impl FnOnce(&mut Self, &mut Surface, &GradientPaint) -> bool,
+        draw: impl FnOnce(&mut Self, &mut Surface, &Paint),
+    ) {
+        let Paint::Gradient(g) = p else { return draw(self, s, p) };
+        let Some(fades) = self.inkless_blend(g) else { return draw(self, s, p) };
+        if fades && !self.push_fade(s, |ex, ms| mask(ex, ms, &opacities(g))) {
+            return draw(self, s, p);
         }
+        // A gradient is no white that Discard White Overprint lets knock out in brush art.
+        let brush = std::mem::take(&mut self.brush_overprints);
+        draw(self, s, &Paint::solid(NO_INK));
+        self.brush_overprints = brush;
+        if fades {
+            s.pop();
+        }
+    }
+
+    /// Open a soft mask that shows what is drawn next as opaque as what `draw` paints. Its art is a picture of
+    /// its own, without inks to overprint. False, with nothing opened, when `draw` gives false or the file
+    /// can't hold the mask.
+    fn push_fade(&mut self, s: &mut Surface, draw: impl FnOnce(&mut Self, &mut Surface) -> bool) -> bool {
+        if !self.holds_groups() {
+            return false;
+        }
+        let tagging = std::mem::take(&mut self.tagging);
+        let outer = (std::mem::take(&mut self.overprint), std::mem::take(&mut self.knockout));
+        let inkless = (std::mem::take(&mut self.inkless_covers), std::mem::take(&mut self.inkless_blends));
+        let mut drawn = false;
+        let mask = alpha_mask(s, |ms| drawn = draw(self, ms));
+        (self.inkless_covers, self.inkless_blends) = inkless;
+        (self.overprint, self.knockout) = outer;
+        self.tagging = tagging;
+        if drawn {
+            s.push_mask(mask);
+            self.masked = true;
+        }
+        drawn
+    }
+
+    /// Fill `area` and a margin around it with gradient `g`, placed on `bounds`, of a fill (`fill`) or a stroke,
+    /// for a mask of its opacities. False, with nothing drawn, for an area or a gradient PDF can't hold, and for
+    /// an image of the gradient of which the page shows nothing.
+    pub(super) fn fade(&mut self, ms: &mut Surface, g: &GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) -> bool {
+        let area = area.inflate(1.0, 1.0);
+        let Some(path) = to_path(ms, &area.to_path(0.1)) else { return false };
+        let paint = Paint::Gradient(Box::new(g.clone()));
+        if self.area_paint(&paint, fill) {
+            return self.gradient_area(ms, g, bounds, area, fill, page);
+        }
+        let Some(paint) = self.paint(ms, &paint, bounds) else { return false };
+        ms.set_stroke(None);
+        ms.set_fill(Some(Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero }));
+        ms.draw_path(&path);
+        ms.set_fill(None);
+        true
+    }
+
+    /// [`Self::fade`] for stroke `st` of the shape `bp` (`path`), whose geometric bounds are `bounds`. A gradient
+    /// along or across the stroke is painted as the stroke is, at full opacity.
+    fn stroke_fade(
+        &mut self,
+        ms: &mut Surface,
+        (bp, path): (&BezPath, &Path),
+        r: FillRule,
+        (st, g): (&StrokeLayer, &GradientPaint),
+        bounds: Rect,
+        page: Rect,
+    ) -> bool {
+        let paint = Paint::Gradient(Box::new(g.clone()));
+        if st.path_gradient().is_none() {
+            // An image or repeated stops cover no more than the stroke paints, where that can be outlined.
+            let outlined = self.area_paint(&paint, false).then(|| craft_geom::PathData::from_bezpath(bp));
+            let region = outlined.and_then(|path| stroke::try_outline_region_placed(&path, r, st, self.tile_placement).ok());
+            let area = match region {
+                Some(region) if region.is_empty() => return false,
+                Some(region) => region.to_bezpath().bounding_box(),
+                None => bp.control_box().inflate(st.reach(), st.reach()),
+            };
+            return self.fade(ms, g, st.paint_bounds(bounds), area, false, page);
+        }
+        let st = StrokeLayer { paint, opacity: 1.0, ..st.clone() };
+        self.stroke_path(ms, (bp, path), r, (&st, PaintOverprint::Object(false)), bounds, page);
+        true
+    }
+
+    /// [`Self::area`] of gradient `g`, which has no contours, clipped by the caller. False when nothing was drawn.
+    #[inline(never)]
+    fn gradient_area(&mut self, s: &mut Surface, g: &GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) -> bool {
         let pixels = g.draws_as_pixels(fill) && !self.perceptual_spot(g, fill);
         // A linear or radial gradient that repeats or reflects is drawn by `padded`.
-        let drawn = !pixels && self.padded(s, g, bounds, area, page);
-        if !drawn && (pixels || g.gradient.kind != GradientKind::Diamond || !self.diamond(s, g, bounds, area, page)) {
-            self.field_image(s, g, bounds, area, fill, page);
-        }
+        (!pixels && self.padded(s, g, bounds, area, page))
+            || (!pixels && g.gradient.kind == GradientKind::Diamond && self.diamond(s, g, bounds, area, page))
+            || self.field_image(s, g, bounds, area, fill, page)
     }
 
     /// [`Self::area`] of pattern `name` placed by `at`; nothing, with a warning, when it is missing.
@@ -3306,10 +3617,12 @@ impl Exporter<'_> {
             ..TileWriter::default()
         }
         .drawn_under(self.tile_placement * at);
-        let brushes = &self.brushes;
+        let (brushes, effects) = (&self.brushes, &self.brush_effects);
         let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| {
             let (brush, path) = (brushes.stroke(doc, st)?, path?);
-            Some(vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left))
+            let pieces = vectorcraft_brush::stroke_pieces_within(doc, &brush, path, st, left);
+            // Pieces that already hold too much are measured as they are.
+            Some(if *left == 0 { pieces } else { effects.measure(doc, pieces) })
         };
         let placed = self.tile_placement * at;
         let mut work = std::mem::take(&mut self.tile_work);
@@ -3354,8 +3667,8 @@ impl Exporter<'_> {
     /// Fill `clip` with one paint for pattern `def`, whose tiles aren't written: it is nested too deep,
     /// needs more tiles than a fill places, or has too much art in its tiles. The first warning is
     /// for the paint, and the second for a fill left out of a plate. Neither is given for
-    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint and takes
-    /// its blend mode for an opaque Normal fill.
+    /// [unseen art](Self::unseen_art). With `keeps_mixing`, the paint keeps the art's overprint
+    /// ([`Self::stand_in_overprints`]) and takes its blend mode for an opaque Normal fill.
     #[inline(never)]
     fn one_paint_pattern(
         &mut self,
@@ -3384,7 +3697,7 @@ impl Exporter<'_> {
         if !self.unseen_art {
             self.warn(written);
         }
-        let overprint = found.overprint && keeps_mixing;
+        let overprint = keeps_mixing && self.stand_in_overprints(&found);
         // Only the modes of the two fills or strokes themselves take the overprint away
         // ([`PaintOverprint::draw`]).
         let marked = overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
@@ -3621,7 +3934,15 @@ impl Exporter<'_> {
             if let Some(transform) = transform {
                 s.push_transform(transform);
             }
-            ex.stroke_path(s, (bp, path), r, (st, overprint), bounds, page);
+            ex.without_ink(
+                s,
+                &st.paint,
+                |ex, ms, g| ex.stroke_fade(ms, (bp, path), r, (st, g), bounds, page),
+                |ex, s, paint| {
+                    let st = stroked_as(st, paint);
+                    ex.stroke_path(s, (bp, path), r, (&*st, overprint), bounds, page);
+                },
+            );
             if transform.is_some() {
                 s.pop();
             }
@@ -3782,17 +4103,21 @@ impl Exporter<'_> {
         }
         let region = region.to_bezpath();
         if let Some(clip) = to_path(s, &region) {
-            let area = region.bounding_box();
-            self.area(
+            let (area, bounds) = (region.bounding_box(), st.paint_bounds(bounds));
+            let rule = krilla::paint::FillRule::NonZero;
+            self.without_ink(
                 s,
-                (&clip, &region),
-                krilla::paint::FillRule::NonZero,
                 &st.paint,
-                (st.opacity, st.blend, overprint),
-                st.paint_bounds(bounds),
-                area,
-                false,
-                page,
+                |ex, ms, g| ex.fade(ms, g, bounds, area, false, page),
+                |ex, s, paint| {
+                    let style = (st.opacity, st.blend, overprint);
+                    if !ex.area(s, (&clip, &region), rule, paint, style, bounds, area, false, page)
+                        && let Some(paint) = ex.paint(s, paint, bounds)
+                    {
+                        ex.fill_path(s, (&region, &clip), Fill { paint, opacity: norm(st.opacity), rule }, true, page);
+                        s.set_fill(None);
+                    }
+                },
             );
         } else if contour {
             self.contour_stroke_left_out(s, bp, st);
@@ -3943,25 +4268,31 @@ impl Exporter<'_> {
         paint
     }
 
-    /// Fill the slices of a gradient along or across a stroke below 100% opacity (`translucent`) or not,
-    /// inside the current clip: in the process inks `inks` of the whole gradient where it overprints, and
-    /// otherwise in the inks of each slice. `shown` is as in [`Self::art_path`].
+    /// Fill the slices `ws` of a gradient along or across a stroke below 100% opacity (`translucent`) or not,
+    /// inside the current clip: in the process inks `inks` of the whole gradient where it overprints, in the
+    /// inks `spots` of one with a spot ink, and otherwise in the inks of each slice. `shown` is as in
+    /// [`Self::art_path`].
     fn gradient_slices(
         &mut self,
         s: &mut Surface,
-        slices: &[(BezPath, Paint)],
-        (inks, translucent): (Option<[bool; 4]>, bool),
+        ws: &stroke::WrittenSlices,
+        (inks, mut spots, translucent): (Option<[bool; 4]>, Option<SliceSpots>, bool),
         page: Rect,
         shown: Option<Rect>,
     ) {
         let outer = std::mem::replace(&mut self.shown_colors, true);
         self.slice_inks = inks.unwrap_or_default();
-        for (shape, slice) in slices {
+        for ((shape, slice), span) in ws.slices.iter().zip(&ws.spans) {
             let b = shape.bounding_box();
             let Some(p) = self.art_path(s, shape, 0.0, shown) else { continue };
             let outer_overprint = self.tiles_overprint;
-            self.slice_overprint(slice, inks.is_none(), translucent);
-            if let Some(paint) = self.paint(s, slice, b) {
+            let stops = spots.as_mut().and_then(|spots| self.slice_stops(spots, *span));
+            self.slice_overprint(slice, inks.is_none() && stops.is_none(), translucent);
+            let paint = match stops {
+                Some(stops) => self.slice_shading(s, slice, stops),
+                None => self.paint(s, slice, b),
+            };
+            if let Some(paint) = paint {
                 let fill = Fill { paint, opacity: NormalizedF32::ONE, rule: krilla::paint::FillRule::NonZero };
                 self.fill_path(s, (shape, &p), fill, opaque_paint(slice), page);
             } else {
@@ -4050,10 +4381,11 @@ impl Exporter<'_> {
 
     /// Draw stroke `st` of `bp`, whose gradient `g` runs along or across it: slices clipped to its
     /// `outlines`, under the stroke's opacity as a group. Where a gradient of process colors overprints,
-    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]). One with a spot
-    /// ink overprints in the slices that print that ink; its other slices are in process colors and
-    /// knock out the process inks below them, with a warning. `overprints` is whether the stroke does
-    /// ([`Self::overprints_on`]).
+    /// every slice is written in the inks of the whole gradient ([`Self::slice_inks`]), and so is every
+    /// slice of one with a spot ink ([`Self::slice_spots`]). When one color space can't hold those, each
+    /// slice is written in the inks of its own piece, and one without a spot ink is in process colors and
+    /// knocks out the process inks below it, with a warning. `overprints` is whether the stroke
+    /// overprints ([`Self::overprints_on`]).
     fn stroke_slices(
         &mut self,
         s: &mut Surface,
@@ -4089,6 +4421,7 @@ impl Exporter<'_> {
             if let Some(inks) = &mut inks {
                 self.union_slice_inks(inks, &ws.slices);
             }
+            let mut spots = if inks.is_none() { self.slice_spots(&g.gradient) } else { None };
             let mut masked = false;
             if translucent {
                 let mask_area = opaque_paint(&st.paint).then_some(page);
@@ -4097,14 +4430,19 @@ impl Exporter<'_> {
             let several = ws.slices.len() > 1;
             let mut pushes = if several { self.push_whole(s, page, self.in_overprint()) } else { 0 };
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
-            // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            let opaque = overprints && !translucent && inks.is_none() && self.holds_groups() && opaque_paint(&st.paint);
-            if several && (masked || (opaque && self.slices_differ_in_inks(&ws.slices))) {
+            // Opaque slices overlap and would add their inks there, unless they share one color space.
+            let one_space = inks.is_some() || spots.as_ref().is_some_and(SliceSpots::share_a_space);
+            let opaque = overprints && !translucent && !one_space && self.holds_groups() && opaque_paint(&st.paint);
+            let different_inks = several
+                && !masked
+                && opaque
+                && (spots.as_mut().is_some_and(|spots| self.parts_differ(spots, &ws.spans)) || self.slices_differ_in_inks(&ws.slices));
+            if several && (masked || different_inks) {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
                 self.masked = true;
                 pushes += 1;
             }
-            self.gradient_slices(s, &ws.slices, (inks, translucent), page, shown);
+            self.gradient_slices(s, &ws, (inks, spots, translucent), page, shown);
             for _ in 0..pushes {
                 s.pop();
             }
@@ -4161,21 +4499,28 @@ impl Exporter<'_> {
     ) -> bool {
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        let unseen = self.unseen_art || st.opacity <= 0.0;
+        let effects = |pieces| {
+            if unseen { self.brush_effects.measure(doc, pieces) } else { self.brush_effects.bake(doc, pieces) }
+        };
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut self.symbol_nodes, self.symbol_limit);
+        budget.effects = Some(&effects);
         // Brush colors converted here convert once, from the paint the stroke was given.
         let given = self.brush_colors.and(st.plate_source.as_deref()).map(|p| StrokeLayer { paint: p.clone(), ..st.clone() });
         let drawn = given.as_ref().unwrap_or(st);
         let (mut art, blend_mode) =
-            vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
+            vectorcraft_effects::drawn_brush_pieces(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
         let left_out = budget.left_out;
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
-        let brush_overprints = self.overprints(st.overprint, &st.paint);
-        overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
+        let paint = art_overprint_paint(st, &mut |p| self.discards_white(p), |white| vectorcraft_brush::has_ink(doc, &art, white));
+        let brush_overprints = self.overprints(st.overprint, &paint);
+        overprint.draw(self, s, &paint, blend_mode, |ex, s| {
             let mut pushes = 0;
-            let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
-            let overprints = st.opacity < 1.0 && !plate && ex.overprints_on(s, blend_mode);
+            // On a plate and where overprints print simulated, the paints of the art darken one by one.
+            let darkens = (ex.brush_plate.is_some() && st.overprint || st.darkened) && blend_mode == BlendMode::Normal;
+            let overprints = st.opacity < 1.0 && !darkens && ex.overprints_on(s, blend_mode);
             // In a mask each paint of the art overprints the ones below it, as in an opaque stroke. The mask is
             // a rectangle over `page`, which is in the space `transform` places the stroke in.
             let masked = overprints && ex.holds_groups() && covers(s, page) && !ex.pieces_blend(&art);
@@ -4199,18 +4544,20 @@ impl Exporter<'_> {
             let outer_brush = std::mem::replace(&mut ex.brush_overprints, brush_overprints);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
-                if plate {
-                    // The individual brush paints blend against the plate below the stroke.
-                    let alpha = constant_mask(s, page, st.opacity);
-                    s.push_mask(alpha);
+                if darkens && covers(s, page) {
+                    // The individual brush paints blend with what is below the stroke.
+                    ex.push_constant_mask(s, page, st.opacity);
                 } else {
+                    if darkens {
+                        ex.warn(OPACITY_KNOCKS_OUT);
+                    }
                     s.push_opacity(norm(st.opacity));
                     ex.gradients_in_group = true;
                 }
                 pushes += 1;
             }
-            // On a plate, a Darken that stands for the overprint applies to each paint of the art too.
-            if !plate && blend_mode == st.blend && s.compositing().blends && !art.is_empty() {
+            // A Darken that stands for the overprint applies to each paint of the art too.
+            if !darkens && blend_mode == st.blend && s.compositing().blends && !art.is_empty() {
                 // Art that blends would blend with the art below in a group that keeps the inks there.
                 let keeps_below = ex.in_overprint() && !ex.pieces_blend(&art);
                 pushes += ex.push_whole(s, page, keeps_below);
@@ -4342,6 +4689,22 @@ fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, wh
     (pushes, isolation)
 }
 
+/// Fill `fl` with `paint`, which is its own or a solid color in its place ([`Exporter::without_ink`]).
+fn filled_as<'f>(fl: &'f FillLayer, paint: &Paint) -> Cow<'f, FillLayer> {
+    if std::ptr::eq(paint, &fl.paint) {
+        return Cow::Borrowed(fl);
+    }
+    Cow::Owned(FillLayer { paint: paint.clone(), mesh_source: None, ..fl.clone() })
+}
+
+/// [`filled_as`] for stroke `st`.
+fn stroked_as<'s>(st: &'s StrokeLayer, paint: &Paint) -> Cow<'s, StrokeLayer> {
+    if std::ptr::eq(paint, &st.paint) {
+        return Cow::Borrowed(st);
+    }
+    Cow::Owned(StrokeLayer { paint: paint.clone(), ..st.clone() })
+}
+
 /// Write `path`, filled under `r`, without painting it ([`crate::unpainted`]).
 fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
     let Some(clip) = to_path(s, &crate::unpainted::written(path)) else { return };
@@ -4402,6 +4765,11 @@ pub(crate) const KNOCKOUT_HIDDEN: &str = "hidden sublayers of knockout layers ar
 pub(crate) const KNOCKOUT_ONE_LAYER: &str = "some hidden sublayers of knockout layers are written inside a PDF transparency group: opening the PDF \
      does not keep them as layers of their own";
 
+/// The warning for hidden layers in a knockout group that are written without a soft mask of the elements
+/// above them, which has too much to draw or would draw a brushed stroke ([`Exporter::mask_unshown`]).
+pub(crate) const KNOCKOUT_UNSHOWN: &str = "hidden layers in knockout groups under elements with brushed strokes, or with too many objects or too \
+     detailed patterns to mask, are not knocked out: when a reader shows them, they show through translucent elements above them";
+
 /// The warning for pieces of a mesh-warped image that are drawn without soft masks because too many
 /// others overlap them ([`PieceBoxes::above`]).
 pub(crate) const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
@@ -4412,6 +4780,74 @@ struct ElementMasks {
     masks: Vec<Option<krilla::mask::Mask>>,
     /// What the pattern tiles of each element hold in a mask of one below it; nothing for one in no mask.
     tiled: Vec<Tiled>,
+    /// The mask each hidden layer among the elements is drawn through.
+    hidden: HiddenMasks,
+}
+
+/// The room for art in knockout masks before some are made ([`Exporter::mask_room`]).
+struct MaskRoom {
+    /// [`Exporter::mask_counter`].
+    symbol_nodes: u64,
+    /// What [`Exporter::mask_tiles`] has left.
+    tiles: usize,
+    /// [`Exporter::nested_mask_tiles`].
+    nested: usize,
+    /// The shared opacity masks that are not drawn yet.
+    undrawn: Vec<MaskId>,
+}
+
+/// What the knockout masks of art that the page does not show may hold, counted apart from the masks of
+/// visible art so that these stay the same with and without them ([`Exporter::mask_unshown`]).
+#[derive(Default)]
+pub(super) struct UnshownMaskRoom {
+    /// As [`Exporter::mask_objects`].
+    objects: usize,
+    /// As [`Exporter::mask_symbol_nodes`].
+    symbol_nodes: u64,
+    /// As [`Exporter::mask_tile_work`].
+    tiles: vectorcraft_effects::TileWork,
+    /// As [`Exporter::nested_mask_tiles`].
+    nested_tiles: usize,
+}
+
+/// The knockout shapes of a knockout group's elements as its masks draw them.
+struct HeldShapes<'a> {
+    plan: MaskPlan<'a>,
+    /// The shape of each element that a mask holds, with the objects in the opacity mask it is drawn with.
+    shapes: Vec<Option<(KnockoutShape<'a>, usize)>>,
+    /// The PDF layers each element is in, its own included ([`Exporter::layers_with_own`]).
+    layers: Vec<Vec<usize>>,
+    /// Whether a mask hides more below one of them than the element does ([`KNOCKOUT_HIDES`]).
+    hides: bool,
+}
+
+impl<'a> HeldShapes<'a> {
+    /// Hold the shape of element `j` for a mask → how many objects its opacity mask adds to that mask.
+    fn hold(&mut self, search: &mut BrushSearch, j: usize) -> usize {
+        if let Some((_, objects)) = self.shapes[j] {
+            return objects;
+        }
+        let elements = self.plan.elements;
+        let (node, measured) = &elements[j];
+        let whole = KnockoutShape { node, measured, level: 0, mask: None, layers: &[] };
+        let shown = if self.plan.mixes(j) { None } else { whole.shown(search) };
+        self.hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node, &|_| false);
+        let shape = shown.unwrap_or(whole);
+        let objects = shape.mask.map_or(0, |m| m.art.count_with_masks());
+        self.shapes[j] = Some((shape, objects));
+        objects
+    }
+
+    /// Hold the shape of element `j` for a mask → how many objects its copy there holds in all.
+    fn objects_of(&mut self, search: &mut BrushSearch, j: usize) -> usize {
+        self.plan.counts[j].saturating_add(self.hold(search, j))
+    }
+
+    /// The shapes of the elements `above`, which are all held, for a mask of art in the PDF layers `below`.
+    fn shapes_of(&self, above: &[usize], below: &[usize]) -> Vec<KnockoutShape<'_>> {
+        let shape = |&j: &usize| self.shapes[j].map(|(shape, _)| KnockoutShape { layers: layers_past(below, &self.layers[j]), ..shape });
+        above.iter().filter_map(shape).collect()
+    }
 }
 
 /// What the pattern tiles of an element hold.
@@ -4439,15 +4875,59 @@ fn keep_back(work: &mut vectorcraft_effects::TileWork, count: usize) -> usize {
 }
 
 /// What the soft masks of a knockout group's elements hold ([`knockout_masks`]).
-struct MaskedElements {
+struct MaskedElements<'a> {
     /// For each element, the indices of the elements above it that its mask holds.
     above: Vec<Vec<usize>>,
-    /// Whether each element a mask holds can blend with or overprint what is below it.
-    mixes: Vec<bool>,
-    /// How many objects the copies of the elements in the masks hold. An element's own opacity mask
-    /// counts only where it defines the knockout shape: [`Exporter::element_masks`] adds the ones
-    /// that [`KnockoutShape::mask`] draws.
+    plan: MaskPlan<'a>,
+    /// How many objects the copies of the elements in the masks hold ([`MaskPlan::counts`]).
     objects: usize,
+}
+
+/// What decides which elements of a knockout group the mask of art below them holds.
+struct MaskPlan<'a> {
+    elements: &'a [(&'a Node, Measured)],
+    /// The box of each element's knockout shape ([`shape_box`]).
+    boxes: Vec<Option<Rect>>,
+    /// How many objects a copy of each element in a mask holds. An element's own opacity mask
+    /// counts only where it defines the knockout shape: [`HeldShapes::hold`] gives the ones
+    /// that [`KnockoutShape::mask`] draws.
+    counts: Vec<usize>,
+    /// Whether each element can blend with or overprint what is below it, once it was looked through for a
+    /// mask, or the warning to give because no mask can hold it.
+    looked_through: Vec<Option<Result<bool, &'static str>>>,
+}
+
+impl MaskPlan<'_> {
+    /// Whether element `j`, which a mask holds, can blend with or overprint what is below it.
+    fn mixes(&self, j: usize) -> bool {
+        self.looked_through[j] == Some(Ok(true))
+    }
+
+    /// The elements from `first` on that a mask for art in the box `below` them holds, as
+    /// [`knockout_masks`] says, opaque pieces of an image included.
+    fn elements_over(&mut self, search: &mut BrushSearch, first: usize, below: Option<Rect>) -> Result<Vec<usize>, &'static str> {
+        let mut above = vec![];
+        let Some(below) = below.map(|b| b.inflate(1.0, 1.0)) else { return Ok(above) };
+        for (j, over) in self.boxes.iter().enumerate().skip(first) {
+            if !over.is_some_and(|b| rects_overlap(below, b.inflate(1.0, 1.0))) {
+                continue;
+            }
+            let node = self.elements[j].0;
+            // The mask draws a copy of the element without its own opacity mask, unless the mask defines
+            // its knockout shape.
+            let looked_through = self.looked_through[j].get_or_insert_with(|| {
+                search.mixes = false;
+                let brushed = search.node(node, node.knockout_shape, 0);
+                if brushed { Err(if search.exhausted { KNOCKOUT_SHAPES } else { KNOCKOUT_BRUSHES }) } else { Ok(search.mixes) }
+            });
+            (*looked_through)?;
+            above.push(j);
+        }
+        while above.last().is_some_and(|&j| paints_as_shape(self.elements[j].0) && !self.mixes(j)) {
+            above.pop();
+        }
+        Ok(above)
+    }
 }
 
 /// The elements that the mask of each element of a knockout group (with its box) holds: those above
@@ -4460,12 +4940,12 @@ struct MaskedElements {
 /// would draw more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when an
 /// element that overlaps one below it draws a brushed stroke ([`BrushSearch`]), whose brush art the
 /// object count leaves out.
-fn knockout_masks(
+fn knockout_masks<'a>(
     mut search: BrushSearch,
-    elements: &[(&Node, Measured)],
+    elements: &'a [(&'a Node, Measured)],
     under: Option<&vectorcraft_effects::PieceAlpha>,
     resampled: bool,
-) -> Result<MaskedElements, &'static str> {
+) -> Result<MaskedElements<'a>, &'static str> {
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
@@ -4477,44 +4957,30 @@ fn knockout_masks(
         let left_out = c.extras().mask.as_deref().filter(|m| m.disabled || !c.knockout_shape);
         c.count_with_masks() - left_out.map_or(0, |m| m.art.count_with_masks())
     };
-    let counts: Vec<usize> = elements.iter().map(|(c, _)| count(c)).collect();
-    let shapes: Vec<Option<Rect>> = elements.iter().map(|(c, m)| shape_box(c, m)).collect();
-    let (mut searched, mut mixes) = (vec![false; elements.len()], vec![false; elements.len()]);
+    let mut plan = MaskPlan {
+        elements,
+        boxes: elements.iter().map(|(c, m)| shape_box(c, m)).collect(),
+        counts: elements.iter().map(|(c, _)| count(c)).collect(),
+        looked_through: vec![None; elements.len()],
+    };
     let mut objects = 0usize;
     let mut out = Vec::with_capacity(elements.len());
     for (i, (_, below)) in elements.iter().enumerate() {
-        let mut above = vec![];
-        for (j, ((over_node, _), over)) in elements.iter().zip(&shapes).enumerate().skip(i + 1) {
-            if let (Some(a), Some(b)) = (below.bounds, *over)
-                && rects_overlap(a.inflate(1.0, 1.0), b.inflate(1.0, 1.0))
-            {
-                // The mask draws a copy of the element without its own opacity mask, unless the
-                // mask defines its knockout shape.
-                if !std::mem::replace(&mut searched[j], true) {
-                    search.mixes = false;
-                    if search.node(over_node, over_node.knockout_shape, 0) {
-                        return Err(if search.exhausted { KNOCKOUT_SHAPES } else { KNOCKOUT_BRUSHES });
-                    }
-                    mixes[j] = search.mixes;
-                }
-                above.push(j);
-            }
-        }
-        while above.last().is_some_and(|&j| paints_as_shape(elements[j].0) && !mixes[j]) {
-            above.pop();
-        }
+        let above = plan.elements_over(&mut search, i + 1, below.bounds)?;
         // Where the mask of element `k` leaves part of both pieces, the lower one shows through `j`. A
         // third piece does that along its edge only, while a held `j` leaves a light line along its own.
         let fades = |j: usize, k: usize| {
-            clear[k] && (mixes[k] || !paints_as_shape(elements[k].0)) && shapes[j].zip(shapes[k]).is_none_or(|(a, b)| rects_overlap(a, b))
+            clear[k]
+                && (plan.mixes(k) || !paints_as_shape(elements[k].0))
+                && plan.boxes[j].zip(plan.boxes[k]).is_none_or(|(a, b)| rects_overlap(a, b))
         };
-        let above = seams.masking(i, above, |j| mixes[j], fades);
+        let above = seams.masking(i, above, |j| plan.mixes(j), fades);
         for &j in &above {
-            objects = objects.checked_add(counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
+            objects = objects.checked_add(plan.counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
         }
         out.push(above);
     }
-    Ok(MaskedElements { above: out, mixes, objects })
+    Ok(MaskedElements { above: out, plan, objects })
 }
 
 /// The art a [`BrushSearch`] looks through once: a symbol's or a pattern's, by name, or a
@@ -4690,8 +5156,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             && let NodeKind::Text(t) = &n.kind
         {
             self.overprinting |= t.runs.iter().map(|r| &r.style).any(|c| {
-                (c.overprint_fill && self.overprinted_character(&c.fill))
-                    || (c.overprint_stroke && c.has_stroke() && self.overprinted_character(&c.stroke))
+                (c.overprint_fill && c.fill_opacity > 0.0 && self.overprinted_character(&c.fill))
+                    || (c.overprint_stroke && c.stroke_opacity > 0.0 && c.has_stroke() && self.overprinted_character(&c.stroke))
             });
         }
         self.mixes = mixes || self.overprinting;
@@ -4803,8 +5269,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                 }
             }
             NodeKind::Text(t) => t.runs.iter().any(|r| {
-                let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, 1.0, depth);
-                stroke || self.paint(&r.style.fill, 1.0, depth) || r.inline.as_ref().is_some_and(|ig| self.symbol(&ig.symbol, depth))
+                let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, r.style.stroke_opacity, depth);
+                stroke || self.paint(&r.style.fill, r.style.fill_opacity, depth) || r.inline.as_ref().is_some_and(|ig| self.symbol(&ig.symbol, depth))
             }),
             NodeKind::Compound { .. } => false,
             // Live objects are drawn as their evaluated art, as `Exporter::measured_node` draws them.
@@ -4866,7 +5332,10 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         {
             let blends = opacity >= 1.0 && found.blend != BlendMode::Normal;
             self.blends |= blends;
-            let overprinting = found.overprint && self.overprinted(&found.paint);
+            // The overprint of art that isolates blending stays inside it where the file has a group for it
+            // ([`Exporter::stand_in_overprints`]).
+            let kept_inside = found.isolated && !self.ungrouped;
+            let overprinting = found.overprint && !kept_inside && self.overprinted(&found.paint);
             self.overprinting |= overprinting;
             self.mixes |= blends || overprinting;
         }
@@ -5239,6 +5708,39 @@ mod tests {
         assert!(exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
     }
 
+    #[test]
+    fn a_clear_brush_stroke_counts_no_incomplete_effects() {
+        use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, store};
+        use vectorcraft_color::Color;
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)), Appearance::default_art());
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "plugin.test.effects.absent".into(),
+            params: serde_json::json!({}),
+            visible: true,
+        });
+        let brush = Brush { name: "Stamp".into(), kind: BrushKind::Art(ArtBrush { art, scale: ArtScale::Stretch, ..Default::default() }) };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some(brush.name.clone());
+        store(&mut doc, &[brush]);
+        let path = shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()).to_bezpath();
+        let bounds = doc.artboards[0].rect;
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(page.surface(), 100.0);
+        let before = vectorcraft_effects::incomplete_brush_art();
+        for (opacity, count) in [(0.0, before), (1.0, before + 1)] {
+            stroke.opacity = opacity;
+            assert!(exporter.brush_art(&mut surface, (&path, None), &stroke, bounds, PaintOverprint::Object(false), None));
+            assert_eq!(vectorcraft_effects::incomplete_brush_art(), count, "opacity: {opacity}");
+        }
+        surface.finish();
+        page.finish();
+    }
+
     /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file
     /// has room for what they hold, and as its art's color, with a warning, once it has not.
     #[test]
@@ -5312,6 +5814,41 @@ mod tests {
             // Between the stripes, only the one color paints.
             vectorcraft_testkit::raster::assert_rgb(&pixels, 40, 47, if flat { [255, 0, 0] } else { [255; 3] }, 4);
         }
+    }
+
+    /// What the effects in brush art make in a pattern's tile counts toward the room for its tiles.
+    #[test]
+    fn the_effects_in_brush_art_count_toward_the_tiles_limit() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let warned = |copies: usize| {
+            let mut art = square(Rect::new(0.0, 0.0, 10.0, 10.0), red.clone());
+            let params = serde_json::json!({"moveH": 0.1, "copies": copies});
+            art.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+            let mut doc = Document::new(100.0, 100.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Copies".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+            let mut line =
+                Node::path(NodeId(0), shapes::line((30.0, 40.0).into(), (45.0, 40.0).into()), Appearance::basic(Paint::None, red.clone(), 1.0));
+            line.appearance.stroke_mut().unwrap().brush = Some("Copies".into());
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![Arc::new(line)]) });
+            let filled = square(Rect::new(20.0, 20.0, 60.0, 60.0), Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+            let settings = crate::PdfSettings::default();
+            let mut exporter = Exporter::new(&doc, &settings);
+            // Room for a few squares of one object and four points, not for fifty.
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(60);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &filled, page, false);
+            surface.finish();
+            written.finish();
+            exporter.warnings.iter().any(|w| w == TILES_TOO_DETAILED)
+        };
+        assert_eq!([0, 50].map(warned), [false, true]);
     }
 
     /// A document with a stripe that crosses 50 tiles of "Wide" and a square that crosses too many of
@@ -5548,8 +6085,8 @@ mod tests {
     }
 
     /// Type in a pattern's tile counts by its text, with the outlines drawn beside it: those of ruby and
-    /// the characters under it, of characters with a stroke or with no size text can be written at, and of
-    /// a dashed stroke of the object's own.
+    /// the characters under it, of characters with a stroke or with no size text can be written at, of a run
+    /// with color glyphs in a fading gradient without ink, and of a dashed stroke of the object's own.
     #[test]
     fn type_drawn_as_outlines_counts_toward_the_tiles_limit() {
         use vectorcraft_doc::{CharStyle, Dash, FillLayer, RubySpan, TextObject};
@@ -5590,13 +6127,42 @@ mod tests {
         crate::tests::read_svg_glyphs();
         let (drawn, gid) = ("Pdftiles Svg", test_fonts::source_sans_gid(test_fonts::SVG_CHAR).unwrap());
         fonts.add_font(test_fonts::svg_font(drawn, &[(gid, gid, "<svg/>")]).unwrap());
-        let colored = |family: &str, glyph: char| {
-            let style = CharStyle { fill: red.clone(), font_family: family.into(), ..CharStyle::default() };
+        let colored = |family: &str, glyph: char, fill: &Paint| {
+            let style = CharStyle { fill: fill.clone(), font_family: family.into(), ..CharStyle::default() };
             of(TextObject::point(craft_geom::Point::new(20.0, 50.0), &glyph.to_string(), style))
         };
+        // A gradient without ink whose last stop has `opacity`.
+        let inkless = |opacity: f32| {
+            use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
+            let stop =
+                |offset: f32, opacity: f32| GradientStop { opacity, ..GradientStop::new(offset, Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 }) };
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![stop(0.0, 1.0), stop(1.0, opacity)]))))
+        };
+        let mut faded_letters = plain.clone();
+        faded_letters.runs[0].style.fill = inkless(0.0);
+        let fits = |art: &Node, archival: bool, limit: usize| {
+            let mut doc = Document::new(100.0, 100.0);
+            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art.clone())]) });
+            let mut settings = crate::PdfSettings::default();
+            if archival {
+                settings.standard = crate::Standard::PdfA2b;
+                settings.compatibility = settings.standard.version();
+            }
+            let mut exporter = Exporter::new(&doc, &settings);
+            // An exporter gets the standard of its file from the writer.
+            Arc::get_mut(&mut exporter.out).unwrap().standard = settings.standard;
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
+            exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
+        };
+        // In PDF/A no soft mask keeps the inks below, so the glyph stays text.
+        assert!(fits(&colored(layers, test_fonts::COLOUR_CHAR, &inkless(0.0)), true, 6), "PDF/A");
         for (name, art, outlines) in [
-            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR), false),
-            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR), true),
+            ("a glyph of layers", colored(layers, test_fonts::COLOUR_CHAR, &red), false),
+            ("a glyph of layers in a gradient without ink", colored(layers, test_fonts::COLOUR_CHAR, &inkless(1.0)), false),
+            ("a glyph of layers in a fading gradient without ink", colored(layers, test_fonts::COLOUR_CHAR, &inkless(0.0)), true),
+            ("letters in a fading gradient without ink", of(faded_letters), false),
+            ("an SVG glyph", colored(drawn, test_fonts::SVG_CHAR, &red), true),
             ("see-through", faded(false), false),
             ("see-through and underlined", faded(true), true),
             ("plain", of(plain.clone()), false),
@@ -5606,17 +6172,8 @@ mod tests {
             ("filled and stroked", painted(None), false),
             ("filled and dashed", painted(Some(dash)), true),
         ] {
-            let mut doc = Document::new(100.0, 100.0);
-            let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
-            doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Type", vec![Arc::new(art)]) });
-            let settings = crate::PdfSettings::default();
-            let fits = |limit: usize| {
-                let mut exporter = Exporter::new(&doc, &settings);
-                exporter.tile_work = vectorcraft_effects::TileWork::with_limit(limit);
-                exporter.tiles_fit(&doc.patterns[0], Affine::IDENTITY, area)
-            };
             // The tile, the type, its three bytes and the group of what is drawn beside it.
-            assert_eq!([fits(6), fits(10_000)], [!outlines, true], "{name}");
+            assert_eq!([6, 10_000].map(|limit| fits(&art, false, limit)), [!outlines, true], "{name}");
         }
     }
 
@@ -5786,6 +6343,66 @@ mod tests {
         }
     }
 
+    /// The mask that a hidden sublayer of a knockout layer is drawn through has its own room for tiles: it
+    /// takes none from the page or from the masks of visible art. Without enough of it, or on a page without
+    /// room for the tiles, the sublayer has no mask, with a warning. A visible fill below the one in the mask
+    /// keeps the tiles it has without it.
+    #[test]
+    fn the_mask_of_a_hidden_sublayer_takes_no_room_from_the_visible_tiles() {
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let square = |r: Rect, fill: Paint| Node::path(NodeId(0), shapes::rectangle(r), Appearance::basic(fill, Paint::None, 0.0));
+        let layer = |children: Vec<Node>| {
+            let mut layer = Node::layer(NodeId(0), "Layer", vectorcraft_doc::LayerColor::Preset(0));
+            layer.children_mut().unwrap().extend(children.into_iter().map(Arc::new));
+            layer
+        };
+        let mut doc = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 2e9, 2e9);
+        let art = Arc::new(square(Rect::new(30.0, 30.0, 50.0, 50.0), red.clone()));
+        doc.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Large", vec![art]) });
+        let tiled = |r: Rect| square(r, Paint::Pattern { pattern: "Large".into(), xf: Affine::IDENTITY });
+        let mut above = tiled(Rect::new(20.0, 42.0, 60.0, 60.0));
+        above.opacity = 0.5;
+        let hidden = Node { visible: false, ..layer(vec![square(Rect::new(10.0, 45.0, 70.0, 70.0), red)]) };
+        let settings = crate::PdfSettings::default();
+        // One tile takes 6: one for the page and one for the mask of the hidden sublayer. The second visible
+        // fill is below the other and beside it.
+        for (visible, hidden_room, beside, left_out) in [(6, 6, false, false), (6, 5, false, true), (5, 6, false, true), (6, 6, true, false)] {
+            let case = format!("{visible}, {hidden_room}, a second fill: {beside}");
+            let mut members = vec![hidden.clone(), above.clone()];
+            if beside {
+                members.insert(1, tiled(Rect::new(20.0, 20.0, 60.0, 38.0)));
+            }
+            let mut main = layer(members);
+            main.knockout = vectorcraft_doc::Knockout::On;
+            doc.layers = vec![main.into()];
+            let mut exporter = Exporter::new(&doc, &settings);
+            exporter.layers = true;
+            exporter.tile_work = vectorcraft_effects::TileWork::with_limit(visible);
+            exporter.mask_tile_work = vectorcraft_effects::TileWork::with_limit(6);
+            let tiles = vectorcraft_effects::TileWork::with_limit(hidden_room);
+            exporter.unshown_mask_room = Some(UnshownMaskRoom { tiles, ..Default::default() });
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            exporter.node(&mut surface, &doc.layers[0], page, true);
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings.iter().any(|w| w == KNOCKOUT_UNSHOWN), left_out, "{case}: {:?}", exporter.warnings);
+            assert!(!exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{case}: {:?}", exporter.warnings);
+            assert_eq!(exporter.tile_work.left(), visible % 6, "{case}: the visible tile is written where it fits");
+            assert_eq!(exporter.mask_tile_work.left(), 6, "{case}: the room of the visible masks");
+            let left = exporter.unshown_mask_room.as_ref().map(|room| room.tiles.left());
+            assert_eq!(left, Some(if left_out { hidden_room } else { 0 }), "{case}");
+            if beside {
+                // Around the tile's art, a fill that has no tiles paints its one color.
+                let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+                vectorcraft_testkit::raster::assert_rgb(&pixels, 25, 25, [255; 3], 4);
+            }
+        }
+    }
+
     /// With room for one tile on the page and one in the masks, a pattern fill below another one in a
     /// knockout group is the one written in one color: its mask is cut to the tile of the other. With
     /// room for two, both keep their tiles, also where the upper one is in the masks of two elements.
@@ -5886,6 +6503,78 @@ mod tests {
             surface.finish();
             written.finish();
             assert_eq!(exporter.warnings.contains(&OPACITY_KNOCKS_OUT.to_string()), !masked, "shear {shear}");
+        }
+    }
+
+    /// An overprinting gradient without ink that fades, in an object with a blend mode, is a color without ink
+    /// where its mask is painted. Where the mask holds nothing, the gradient is drawn itself, with a warning.
+    #[test]
+    fn a_fading_inkless_gradient_without_a_mask_is_drawn_itself_and_knocks_out() {
+        use vectorcraft_color::{Gradient, GradientStop};
+
+        let mut d = Document::new(20.0, 20.0);
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        let stops = [1.0, 0.0].map(|opacity| GradientStop { opacity, ..GradientStop::new(1.0 - opacity, NO_INK) });
+        let own = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))));
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let settings = crate::PdfSettings::default();
+        for (paints, expected) in [(true, (Some(Paint::solid(NO_INK)), true, false)), (false, (Some(own.clone()), false, true))] {
+            let mut exporter = Exporter::new(&d, &settings);
+            exporter.overprint = true;
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 20.0);
+            surface.push_blend_mode(blend(BlendMode::Screen));
+            let mut drawn = None;
+            PaintOverprint::Object(true).draw(&mut exporter, &mut surface, &own, BlendMode::Normal, |ex, s| {
+                ex.without_ink(
+                    s,
+                    &own,
+                    |ex, ms, g| paints && ex.fade(ms, g, page, page, true, page),
+                    |ex, s, paint| drawn = ex.paint(s, paint, page).map(|_| paint.clone()),
+                );
+            });
+            surface.pop();
+            surface.finish();
+            written.finish();
+            let warned = exporter.warnings.iter().any(|w| w == GRADIENTS_KNOCK_OUT);
+            assert_eq!((drawn, exporter.masked, warned), expected, "{:?}", exporter.warnings);
+        }
+    }
+
+    /// On a plate, the paints of a see-through overprinting brush stroke whose art has a white that knocks out
+    /// darken one by one through a mask of the stroke's opacity. In a space sheared so far that no mask can cover
+    /// the page, they are in a group of that opacity, with a warning, because the mask would hide them.
+    #[test]
+    fn a_see_through_brush_stroke_on_a_plate_is_drawn_where_a_mask_cannot_cover_the_page() {
+        use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+        let mut doc = Document::new(100.0, 100.0);
+        doc.setup.discard_white_overprint = true;
+        let [black, white] = [1.0, 0.0].map(|k| Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, k)));
+        let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-8.0, -8.0, 8.0, 8.0)), Appearance::basic(black.clone(), white, 2.0));
+        store(&mut doc, &[Brush { name: "Stamp".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let mut look = Appearance::basic(Paint::None, black, 4.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.overprint, stroke.opacity) = (Some("Stamp".into()), true, 0.5);
+        let line = Node::path(doc.alloc_id(), shapes::line((10.0, 40.0).into(), (90.0, 40.0).into()), look);
+        let id = line.id;
+        doc.insert(doc.default_layer(), 0, line).unwrap();
+        let plate = crate::print::plate_document(&doc, &Default::default(), "Black");
+        let line = plate.node(id).unwrap();
+        let (path, stroke) = (line.path_data().unwrap().to_bezpath(), line.appearance.stroke().unwrap());
+        let settings = crate::PdfSettings::default();
+        for (shear, warned) in [(1.0, false), (1e8, true)] {
+            let mut exporter = Exporter::new(&plate, &settings);
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 100.0);
+            surface.push_transform(&xf(Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0])));
+            let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+            assert!(exporter.brush_art(&mut surface, (&path, None), stroke, page, PaintOverprint::Object(true), None));
+            surface.pop();
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings.contains(&OPACITY_KNOCKS_OUT.to_string()), warned, "shear {shear}: {:?}", exporter.warnings);
         }
     }
 
@@ -6447,18 +7136,22 @@ mod tests {
         }
     }
 
-    /// The brush search counts stand-in mixing and still finds brushes in the tiles.
+    /// The brush search counts how the one paint that a tiling pattern may be written as mixes with the art
+    /// below it: not at all where the art of the tile isolates its blending. It still finds brushes in the
+    /// tiles.
     #[test]
-    fn a_tiling_patterns_stand_in_can_mix_when_its_cell_cannot() {
+    fn the_one_paint_of_isolated_tile_art_mixes_with_nothing_below() {
         let mut doc = Document::new(100.0, 100.0);
         let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
-        for (name, width, height) in [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)] {
+        for (name, width, height) in
+            [("Near", 10.0, 4.0), ("Wide", 500.0, 4.0), ("Open", 500.0, 4.0), ("Refused", 6_000.0, 6_000.0), ("Brushed", 500.0, 4.0)]
+        {
             let mut art = Node::path(
                 doc.alloc_id(),
                 shapes::rectangle(Rect::new(0.0, 0.0, width, height)),
                 Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0),
             );
-            art.isolate = true;
+            art.isolate = name != "Open";
             let fill = art.appearance.fill_mut().unwrap();
             (fill.blend, fill.overprint) = (BlendMode::Screen, true);
             let mut art = vec![Arc::new(art)];
@@ -6470,14 +7163,17 @@ mod tests {
         let settings = crate::PdfSettings::default();
         let mut ex = Exporter::new(&doc, &settings);
         ex.overprint = true;
-        for (name, mixes) in [("Near", false), ("Wide", true), ("Refused", true), ("Brushed", true)] {
+        for name in ["Near", "Wide", "Refused", "Brushed"] {
             let pattern = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
             for opacity in [0.5, 1.0] {
                 let mut search = ex.brush_search();
                 assert_eq!(search.paint(&pattern, opacity, 0), name == "Brushed", "{name} at {opacity}");
-                assert_eq!((search.mixes, search.blends), (mixes, mixes && opacity == 1.0), "{name} at {opacity}");
+                assert_eq!((search.mixes, search.blends), (false, false), "{name} at {opacity}");
             }
         }
+        let mut search = ex.brush_search();
+        assert!(!search.paint(&Paint::Pattern { pattern: "Open".into(), xf: Affine::IDENTITY }, 1.0, 0));
+        assert_eq!((search.mixes, search.blends), (true, true), "without Isolate Blending");
     }
 
     /// A symbol whose art draws no patterns is looked through once, however deep under tiling

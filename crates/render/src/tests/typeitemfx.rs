@@ -152,6 +152,26 @@ fn type_with_a_row_shadow_snaps_to_pixels_as_type_without_one() {
     }
 }
 
+#[test]
+fn snapping_type_leaves_the_shared_layout_unchanged() {
+    use crate::text_geom::{laid_out_geom, text_geom_snapped};
+    use vectorcraft_text::{FontDb, OutputLayouts, TextLayout, laid_out, test_fonts::steady_fonts};
+
+    let _steady = steady_fonts(FontDb::global());
+    let _layouts = OutputLayouts::begin();
+    let t = TextObject::point(Point::new(40.37, 80.61), "HI", CharStyle::default());
+    let before = laid_out(&t);
+    let origins = |layout: &TextLayout| layout.glyphs.iter().map(|g| g.origin).collect::<Vec<_>>();
+    let original_origins = origins(&before);
+    let outline = laid_out_geom(&t, &before).all;
+    let snapped = text_geom_snapped(&t, Some(t.xf)).all;
+    let after = laid_out(&t);
+
+    assert_ne!(snapped, outline);
+    assert!(Arc::ptr_eq(&before, &after));
+    assert_eq!(origins(&after), original_origins);
+}
+
 /// The Type Optimized image of a Rasterize effect that a Transform effect then enlarges snaps type
 /// with a raster effect on its own fill to the pixels of the image, as it snaps type without one. The
 /// shadow here is clear, so both images show the same letters.

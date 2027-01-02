@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use craft_geom::{Point, SubPath};
+use craft_geom::{BezPath, CubicBez, Line, ParamCurve as _, Point, Shape as _, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
@@ -12,7 +12,7 @@ use vectorcraft_doc::overprint::DiscardWhite;
 use crate::spots::stops_need_color_mix;
 
 use super::analysis::{container_carry, draws_image, has_effects, has_outward_contour, masked, reach};
-use super::reach::{CLOSE, ClipReach, meet};
+use super::reach::{CLOSE, ClipReach, meet, spend};
 use super::replaced::{ClipArea, ReplacedArt};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, blends_inks, cmyk_planes, composite, effects, node_path,
@@ -313,32 +313,60 @@ pub(super) struct RegionSpots {
 
 impl RegionSpots {
     /// The inks in `spots` and the Registration in the region of `elems` that `sources` cover; `None`
-    /// without either.
+    /// without either. What an opaque fill covers is left out.
     pub(super) fn of(elems: &[Elem], sources: &[usize], spots: &SpotInks) -> Option<Self> {
-        fn visit(elems: &[Elem], sources: &[usize], inks: &mut BTreeSet<usize>, found: &mut RegionSpots) {
-            for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
-                let inside = |shape: &usize| sources.binary_search(shape).is_ok();
-                match &e.body {
-                    Body::Fills { shape, fills } if inside(shape) => {
-                        for f in fills.iter().filter(|f| f.opacity > 0.0) {
-                            found.by_plate &= blends_inks(f.blend) && f.plates.as_ref().is_none_or(|p| p.by_plate);
-                            found.registration |= f.plates.as_ref().is_some_and(|p| p.registration.is_some());
-                            inks.extend(f.plates.iter().flat_map(|p| &p.spots).map(|(i, _)| *i));
-                        }
-                    }
-                    Body::Group { clip, children } if clip.as_ref().is_none_or(inside) => visit(children, sources, inks, found),
-                    _ => continue,
+        /// What the fills of a stack have, those under the last one that covers them left out.
+        struct Stack {
+            inks: BTreeSet<usize>,
+            registration: bool,
+            by_plate: bool,
+            covers: bool,
+        }
+        impl Stack {
+            const EMPTY: Stack = Stack { inks: BTreeSet::new(), registration: false, by_plate: true, covers: false };
+
+            fn put(&mut self, over: Stack) {
+                if over.covers {
+                    *self = over;
+                    return;
                 }
-                found.by_plate &= blends_inks(e.blend);
+                self.inks.extend(over.inks);
+                self.registration |= over.registration;
+                self.by_plate &= over.by_plate;
             }
         }
-        let mut found = RegionSpots { inks: vec![], registration: false, others: vec![], by_plate: true };
-        let mut inks = BTreeSet::new();
-        visit(elems, sources, &mut inks, &mut found);
-        if found.registration {
-            found.others = spots.unprinted(&inks);
+        fn fill(f: &Fill) -> Stack {
+            let plates = f.plates.as_ref();
+            Stack {
+                inks: plates.iter().flat_map(|p| &p.spots).map(|(i, _)| *i).collect(),
+                registration: plates.is_some_and(|p| p.registration.is_some()),
+                by_plate: blends_inks(f.blend) && plates.is_none_or(|p| p.by_plate),
+                covers: f.covers() && !f.leaves_inks,
+            }
         }
-        found.inks = inks.into_iter().collect();
+        fn visit(elems: &[Elem], sources: &[usize]) -> Stack {
+            let mut found = Stack::EMPTY;
+            let inside = |shape: &usize| sources.binary_search(shape).is_ok();
+            for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
+                let mut drawn = match &e.body {
+                    Body::Fills { shape, fills } if inside(shape) => {
+                        let mut drawn = Stack::EMPTY;
+                        fills.iter().filter(|f| f.opacity > 0.0).for_each(|f| drawn.put(fill(f)));
+                        drawn
+                    }
+                    Body::Group { clip, children } if clip.as_ref().is_none_or(inside) => visit(children, sources),
+                    _ => continue,
+                };
+                drawn.by_plate &= blends_inks(e.blend);
+                // A clear member of a knockout group opens what the ones under it cover.
+                drawn.covers &= e.knockout != Knockout::On && !e.masked && e.opacity >= 1.0 && e.blend == BlendMode::Normal;
+                found.put(drawn);
+            }
+            found
+        }
+        let Stack { inks, registration, by_plate, .. } = visit(elems, sources);
+        let others = if registration { spots.unprinted(&inks) } else { vec![] };
+        let found = RegionSpots { inks: inks.into_iter().collect(), registration, others, by_plate };
         (found.registration || !found.inks.is_empty()).then_some(found)
     }
 
@@ -842,7 +870,7 @@ impl Builder<'_> {
             shapes: &self.shapes,
             wraps: &self.wraps,
             holds_wraps: &holds_wraps,
-            covers: vec![],
+            covers: Covers::default(),
             hidden: none.clone(),
             unwrapped: none.clone(),
             work: HIDING_WORK,
@@ -1004,10 +1032,20 @@ impl Builder<'_> {
     /// are not cut by each other as [`po::regions`] cuts them, so art too complex for an
     /// arrangement has a silhouette too. Empty when nothing painted has an area. A canceled
     /// operation leaves shapes out. Also returns the bounds of each outline that can cover more
-    /// than its shape paints ([`Outline::exact`]). The shapes before `first` are left out.
+    /// than its shape paints ([`Outline::exact`]). The shapes before `first` are left out, and so are
+    /// those inside one of the [`BACKGROUNDS`] largest upright rectangles that no clipping path cuts:
+    /// the outline of that rectangle covers them.
     pub(super) fn silhouette(&self, elems: &[Elem], first: usize) -> (PathData, Vec<PathData>) {
         let paints = self.painting(elems);
-        let shapes = (first..self.shapes.len()).filter(|&i| paints[i]).take_while(|_| !vectorcraft_doc::cancel::is_cancelled());
+        let bounds = |i: usize| self.shapes[i].path.bounds();
+        let painting = || (first..self.shapes.len()).filter(|&i| paints[i]);
+        let boxes = painting().filter(|&i| self.clip_of[i].is_none() && is_box(&self.shapes[i].path));
+        let mut largest: Vec<(usize, Rect)> = boxes.filter_map(|i| bounds(i).map(|b| (i, b))).collect();
+        largest.sort_by(|(_, a), (_, b)| b.area().total_cmp(&a.area()));
+        largest.truncate(BACKGROUNDS);
+        // A rectangle is covered by those before it only, so one of two equal ones stays.
+        let covered = |i: usize| bounds(i).is_some_and(|b| largest.iter().take_while(|(k, _)| *k != i).any(|(_, over)| over.union(b) == *over));
+        let shapes = painting().take_while(|_| !vectorcraft_doc::cancel::is_cancelled()).filter(|&i| !covered(i));
         let (mut silhouette, mut loose) = (PathData::default(), vec![]);
         for outline in shapes.map(|i| self.outline(i)) {
             if !outline.exact {
@@ -1229,6 +1267,25 @@ const CLIP_LINES: usize = 1 << 21;
 /// The comparisons that count as much work as one anchor in the path operations.
 const ANCHOR_WORK: usize = 256;
 
+/// The comparisons that count as much work as one anchor in the tests [`lies_in`] makes before a path
+/// operation.
+const TESTED_WORK: usize = 32;
+
+/// Where the level lines are that [`sticks_out`] looks at, in shares of the height of a shape.
+const TESTED_LEVELS: [f64; 3] = [0.5, 0.125, 0.875];
+
+/// How many places it looks at on each of them.
+const TESTED_PLACES: usize = 4;
+
+/// How many covers in a row [`Covers`] passes over with one comparison.
+const COVER_BLOCK: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// The path operations that [`lies_in`] made on this thread.
+    static COVER_OPERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An opaque fill that hides what lies under it.
 struct Cover {
     /// Its arrangement shape.
@@ -1239,6 +1296,39 @@ struct Cover {
     bounds: Rect,
 }
 
+/// Opaque fills, in the order they were found.
+#[derive(Default)]
+struct Covers {
+    list: Vec<Cover>,
+    /// For each [`COVER_BLOCK`] of them in a row, a rectangle that holds their bounds.
+    blocks: Vec<Rect>,
+}
+
+impl Covers {
+    fn push(&mut self, cover: Cover) {
+        if self.list.len().is_multiple_of(COVER_BLOCK) {
+            self.blocks.push(cover.bounds);
+        } else if let Some(block) = self.blocks.last_mut() {
+            *block = block.union(cover.bounds);
+        }
+        self.list.push(cover);
+    }
+
+    /// Leaves only the first `len` of them.
+    fn truncate(&mut self, len: usize) {
+        self.list.truncate(len);
+        self.update_blocks(len);
+    }
+
+    /// Makes [`Self::blocks`] anew from the one that cover `first` is in.
+    fn update_blocks(&mut self, first: usize) {
+        let whole = first / COVER_BLOCK;
+        self.blocks.truncate(whole);
+        let around = |covers: &[Cover]| covers.iter().map(|c| c.bounds).reduce(|a, b| a.union(b));
+        self.blocks.extend(self.list[whole * COVER_BLOCK..].chunks(COVER_BLOCK).filter_map(around));
+    }
+}
+
 /// Finds the shapes that lie wholly under an opaque fill ([`Builder::leave_out_hidden`]).
 struct Hiding<'a> {
     shapes: &'a [po::Shape],
@@ -1247,7 +1337,7 @@ struct Hiding<'a> {
     /// The same, with the clipping paths around those shapes.
     holds_wraps: &'a [bool],
     /// The opaque fills over the art being looked at.
-    covers: Vec<Cover>,
+    covers: Covers,
     /// Per shape, whether one of them hides it.
     hidden: Vec<bool>,
     /// Per hidden shape in [`Self::holds_wraps`], whether no fill that hides it is part of a wrap
@@ -1298,7 +1388,7 @@ impl Hiding<'_> {
             self.unwrapped[e.shapes.clone()].fill(unwrapped);
             return true;
         }
-        let over = self.covers.len();
+        let over = self.covers.list.len();
         let knocks_out = e.knockout.resolve(enclosing);
         let hidden = self.visit(children, knocks_out);
         if let Some(c) = clip
@@ -1311,49 +1401,140 @@ impl Hiding<'_> {
             self.covers.truncate(over);
         } else if let Some(c) = clip {
             let within = self.shapes[*c].path.bounds().unwrap_or_default();
-            for cover in &mut self.covers[over..] {
+            for cover in &mut self.covers.list[over..] {
                 cover.clips.push(*c);
                 cover.bounds = cover.bounds.intersect(within);
             }
+            self.covers.update_blocks(over);
         }
         hidden
     }
 
     /// Whether shape `shape` lies wholly under one of [`Self::covers`].
     fn is_hidden(&mut self, shape: usize) -> bool {
-        let (shapes, wraps) = (self.shapes, self.wraps);
-        let Some(bounds) = shapes[shape].path.bounds() else { return false };
-        let work = &mut self.work;
-        *work = work.saturating_sub(self.covers.len());
-        let around = |c: &Cover| {
-            let within = c.bounds.inflate(THIN, THIN);
-            within.union(bounds) == within
-        };
-        let mut under = |c: &Cover| around(c) && std::iter::once(&c.shape).chain(&c.clips).all(|&over| lies_in(&shapes[shape], &shapes[over], work));
-        let hidden = self.covers.iter().any(&mut under);
-        self.unwrapped[shape] = hidden && self.holds_wraps[shape] && !self.covers.iter().any(|c| wraps[c.shape] && under(c));
+        let Some(bounds) = self.shapes[shape].path.bounds() else { return false };
+        let hidden = self.is_under(shape, bounds, false);
+        self.unwrapped[shape] = hidden && self.holds_wraps[shape] && !self.is_under(shape, bounds, true);
         hidden
+    }
+
+    /// Whether shape `shape`, whose bounds are `bounds`, lies wholly under one of [`Self::covers`], of
+    /// which only those that are part of a wrap object count with `of_wraps`.
+    fn is_under(&mut self, shape: usize, bounds: Rect, of_wraps: bool) -> bool {
+        let (shapes, wraps, work) = (self.shapes, self.wraps, &mut self.work);
+        for (block, covers) in self.covers.blocks.iter().zip(self.covers.list.chunks(COVER_BLOCK)) {
+            *work = work.saturating_sub(1);
+            if !rect_holds(*block, bounds) {
+                continue;
+            }
+            *work = work.saturating_sub(covers.len());
+            let mut around = covers.iter().filter(|c| (!of_wraps || wraps[c.shape]) && rect_holds(c.bounds, bounds));
+            if around.any(|c| std::iter::once(&c.shape).chain(&c.clips).all(|&over| lies_in(&shapes[shape], bounds, &shapes[over], work))) {
+                return true;
+            }
+        }
+        false
     }
 }
 
-/// Whether `shape`, whose bounds lie in those of `over`, lies in `over` itself. `false` when that
-/// can't be resolved, or when there is less than the needed `work` left, which is then used up.
-fn lies_in(shape: &po::Shape, over: &po::Shape, work: &mut usize) -> bool {
+/// Whether `outer`, made larger by [`THIN`] on each side, holds `inner`.
+fn rect_holds(outer: Rect, inner: Rect) -> bool {
+    let outer = outer.inflate(THIN, THIN);
+    outer.union(inner) == outer
+}
+
+/// Whether `shape`, whose bounds `bounds` lie in those of `over`, lies in `over` itself. `false` when
+/// that can't be resolved, or when there is less than the needed `work` left, which is then used up.
+fn lies_in(shape: &po::Shape, bounds: Rect, over: &po::Shape, work: &mut usize) -> bool {
     if is_box(&over.path) {
         return true;
     }
-    let needed = shape.path.anchor_count().saturating_add(over.path.anchor_count()).saturating_mul(ANCHOR_WORK);
-    let enough = *work >= needed;
-    *work = work.saturating_sub(needed);
-    enough && po::try_boolean_checked(&shape.path, shape.rule, &over.path, over.rule, po::BoolOp::Difference, THIN).is_ok_and(|rest| rest.is_empty())
+    let anchors = shape.path.anchor_count().saturating_add(over.path.anchor_count());
+    if !spend(work, anchors.saturating_mul(TESTED_WORK)) {
+        return false;
+    }
+    let outline = filled_outline(&over.path);
+    if encloses(&outline, over.rule, bounds) == Some(true) {
+        return true;
+    }
+    if sticks_out(shape, bounds, &outline, over.rule) || !spend(work, anchors.saturating_mul(ANCHOR_WORK)) {
+        return false;
+    }
+    #[cfg(test)]
+    COVER_OPERATIONS.set(COVER_OPERATIONS.get() + 1);
+    po::try_boolean_checked(&shape.path, shape.rule, &over.path, over.rule, po::BoolOp::Difference, THIN).is_ok_and(|rest| rest.is_empty())
 }
 
-/// Whether `path` is an upright rectangle: one contour of four anchors that fills its bounds.
+/// The outline of the area that a fill of `path` paints: open contours are closed with a line.
+fn filled_outline(path: &PathData) -> BezPath {
+    let mut outline = BezPath::new();
+    for sp in &path.subpaths {
+        sp.closed_for_fill().to_bezpath_into(&mut outline);
+    }
+    outline
+}
+
+/// Whether `outline` encloses all of `r` by the fill rule `rule`, or none of it. `None` when it can come as
+/// near `r` as [`THIN`].
+fn encloses(outline: &BezPath, rule: FillRule, r: Rect) -> Option<bool> {
+    let near = r.inflate(THIN, THIN);
+    let clear = outline.segments().all(|s| passes_by(s.to_cubic(), near));
+    clear.then(|| {
+        let winding = outline.winding(r.center());
+        if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 }
+    })
+}
+
+/// Whether the control points of `c` lie beside `r`, or all on one side of it across the line between the
+/// ends of `c`. The curve keeps out of `r` then.
+fn passes_by(c: CubicBez, r: Rect) -> bool {
+    let hull = Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
+    let apart = || {
+        let across = |p: Point| (c.p3 - c.p0).cross(p - c.p0);
+        let own = [c.p0, c.p1, c.p2, c.p3].map(across);
+        let corners = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|p| across(p.into()));
+        let all = |side: fn(f64, f64) -> bool| own.iter().all(|&a| corners.iter().all(|&b| side(a, b)));
+        all(|a, b| a < b) || all(|a, b| a > b)
+    };
+    c.is_finite() && (!meet(r, hull) || apart())
+}
+
+/// Whether a place in `shape`, whose bounds are `bounds`, is seen outside the area that `over` encloses by
+/// the fill rule `rule`. The places looked at lie halfway between two crossings of a level line with the
+/// outline of `shape`.
+fn sticks_out(shape: &po::Shape, bounds: Rect, over: &BezPath, rule: FillRule) -> bool {
+    let outline = filled_outline(&shape.path);
+    TESTED_LEVELS.into_iter().any(|at| {
+        let y = bounds.y0 + at * bounds.height();
+        let level = Line::new((bounds.x0 - 1.0, y), (bounds.x1 + 1.0, y));
+        let hits = outline.segments().flat_map(|s| s.intersect_line(level));
+        let mut crossings: Vec<f64> = hits.map(|hit| level.eval(hit.line_t).x).collect();
+        crossings.sort_unstable_by(f64::total_cmp);
+        let wide = crossings.windows(2).filter(|w| w[1] - w[0] > 4.0 * THIN);
+        wide.take(TESTED_PLACES).any(|w| {
+            let place = Rect::from_center_size(((w[0] + w[1]) / 2.0, y), (2.0 * THIN, 2.0 * THIN));
+            encloses(over, rule, place) == Some(false) && encloses(&outline, shape.rule, place) == Some(true)
+        })
+    })
+}
+
+/// Whether `path` is an upright rectangle: one contour of four anchors with straight sides that fills
+/// its bounds.
 pub(super) fn is_box(path: &PathData) -> bool {
     let [sp] = path.subpaths.as_slice() else { return false };
     let area = path.bounds().map_or(0.0, |b| b.area());
-    sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area
+    // The handles of a straight side lie on it.
+    let upright = |from: usize, to: usize| {
+        let (a, b) = (&sp.anchors[from], &sp.anchors[to]);
+        let side = Rect::from_points(a.p, b.p);
+        let on_side = |p: Point| side.x0 <= p.x && p.x <= side.x1 && side.y0 <= p.y && p.y <= side.y1;
+        side.width().min(side.height()) <= 1e-9 * side.width().max(side.height()) && on_side(a.h_out) && on_side(b.h_in)
+    };
+    sp.anchors.len() == 4 && area > 0.0 && (sp.signed_area().abs() - area).abs() <= 1e-9 * area && (0..4).all(|i| upright(i, (i + 1) % 4))
 }
+
+/// How many rectangles [`Builder::silhouette`] compares each shape with.
+const BACKGROUNDS: usize = 8;
 
 /// The precision for resolving silhouette outlines and intersecting them with clipping paths.
 /// It preserves hairlines that the default precision would drop.
@@ -1376,36 +1557,8 @@ const CLIP_WORK: usize = 1 << 22;
 /// The windings of the pieces add up to the product of the two outlines' windings, so holes stay open.
 /// Returns an empty exact outline when no mask contour meets the path, or `None` when a piece is
 /// refused or takes more than [`CLIP_WORK`].
-pub(super) fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule) -> Option<Outline> {
-    let Some(bounds) = path.bounds() else { return Some(Outline { path: PathData::default(), exact: true }) };
-    let near = contours_in_bounds(mask, bounds);
-    let mask = near.as_ref().unwrap_or(mask);
-    if mask.is_empty() {
-        return Some(Outline { path: PathData::default(), exact: true });
-    }
-    let is_hole = |sp: &SubPath| sp.signed_area() < 0.0;
-    let mut holes = path.subpaths.iter().any(is_hole);
-    let mut work = CLIP_WORK;
-    let mut clipped = if let Ok(path) = clip_contours(path, mask, rule, &mut work) {
-        Outline { path, exact: true }
-    } else {
-        let mask = clockwise_outline(mask, rule);
-        if mask.path.is_empty() {
-            return None;
-        }
-        holes |= mask.path.subpaths.iter().any(is_hole);
-        work = CLIP_WORK;
-        let mut out = PathData::default();
-        for sp in mask.path.subpaths {
-            let hole = is_hole(&sp);
-            let mut inside = clip_contours(path, &PathData::single(sp), FillRule::NonZero, &mut work).ok()?;
-            if hole {
-                inside.reverse();
-            }
-            out.subpaths.extend(inside.subpaths);
-        }
-        Outline { path: out, exact: mask.exact }
-    };
+fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule) -> Option<Outline> {
+    let (mut clipped, holes) = clipped_pieces(path, mask, rule, None)?;
     if holes {
         // An outer piece and the piece of its hole can share an edge along the mask. Growing the
         // clip would open a strip between them, so the pieces are joined where they can be.
@@ -1415,6 +1568,114 @@ pub(super) fn clip_by_contours(path: &PathData, mask: &PathData, rule: FillRule)
         }
     }
     Some(clipped)
+}
+
+/// The most pairs of overlapping edges ([`overlaps_within`]) in one sweep that finds where art shows.
+/// A path operation takes far more, but a sweep of millions of crossings takes minutes.
+pub(super) const MAX_SHOWN_PAIRS: usize = 1 << 16;
+
+/// [`clip_by_contours`] for finding where art shows: `mask` is not resolved as a whole when that
+/// takes more than [`MAX_SHOWN_PAIRS`], and pieces that share an edge are not joined. The area can
+/// then take in gaps of `mask`.
+pub(super) fn clip_shown(path: &PathData, mask: &PathData, rule: FillRule) -> Option<PathData> {
+    clipped_pieces(path, mask, rule, Some(MAX_SHOWN_PAIRS)).map(|(clipped, _)| clipped.path)
+}
+
+/// The pieces of [`clip_by_contours`] before they are joined, and whether some of them can be holes.
+/// With `most`, the sweeps of the whole mask take at most that many pairs of overlapping edges
+/// together, and a mask with more is covered by its contours ([`cover_by_contours`]).
+fn clipped_pieces(path: &PathData, mask: &PathData, rule: FillRule, most: Option<usize>) -> Option<(Outline, bool)> {
+    let nothing = || Some((Outline { path: PathData::default(), exact: true }, false));
+    let Some(bounds) = path.bounds() else { return nothing() };
+    let near = contours_in_bounds(mask, bounds);
+    let mask = near.as_ref().unwrap_or(mask);
+    if mask.is_empty() {
+        return nothing();
+    }
+    let is_hole = |sp: &SubPath| sp.signed_area() < 0.0;
+    let holes = path.subpaths.iter().any(is_hole);
+    // Each contour of `path` takes a sweep of the whole mask, and resolving the mask takes one.
+    let (clips_whole, resolves) = most.map_or((true, true), |most| {
+        let pairs = overlaps_within(mask, most);
+        (pairs.is_some_and(|pairs| pairs.saturating_mul(path.subpaths.len()) <= most), pairs.is_some())
+    });
+    if clips_whole && let Ok(path) = clip_contours(path, mask, rule, &mut { CLIP_WORK }) {
+        return Some((Outline { path, exact: true }, holes));
+    }
+    let mask = if resolves { clockwise_outline(mask, rule) } else { cover_by_contours(mask, rule) };
+    if mask.path.is_empty() {
+        return None;
+    }
+    let holes = holes || mask.path.subpaths.iter().any(is_hole);
+    let mut work = CLIP_WORK;
+    let mut out = PathData::default();
+    for sp in mask.path.subpaths {
+        let hole = is_hole(&sp);
+        let mut inside = clip_contours(path, &PathData::single(sp), FillRule::NonZero, &mut work).ok()?;
+        if hole {
+            inside.reverse();
+        }
+        out.subpaths.extend(inside.subpaths);
+    }
+    Some((Outline { path: out, exact: mask.exact }, holes))
+}
+
+/// The most boxes that [`overlaps_within`] compares.
+const MAX_COMPARED: usize = 1 << 24;
+
+/// The pairs of edges of `path`, closed for a fill, whose boxes overlap or touch, which is the most
+/// places where they cross but for curves that cross more than once. `None` for more than `most`,
+/// and when counting them takes more than [`MAX_COMPARED`].
+pub(super) fn overlaps_within(path: &PathData, most: usize) -> Option<usize> {
+    let hull = |c: craft_geom::CubicBez| Rect::from_points(c.p0, c.p3).union_pt(c.p1).union_pt(c.p2);
+    let closed = path.subpaths.iter().map(SubPath::closed_for_fill);
+    let mut boxes: Vec<Rect> = closed.flat_map(|sp| (0..sp.segment_count()).map(|i| hull(sp.segment(i))).collect::<Vec<_>>()).collect();
+    // Going across the shorter sides of the boxes keeps few of them open at a time.
+    if boxes.iter().map(Rect::width).sum::<f64>() > boxes.iter().map(Rect::height).sum::<f64>() {
+        for b in &mut boxes {
+            *b = Rect::new(b.y0, b.x0, b.y1, b.x1);
+        }
+    }
+    boxes.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let (mut open, mut overlaps, mut compared): (Vec<Rect>, usize, usize) = (vec![], 0, 0);
+    for b in boxes {
+        compared += open.len();
+        open.retain(|o| o.x1 >= b.x0);
+        overlaps += open.iter().filter(|o| o.y0 <= b.y1 && b.y0 <= o.y1).count();
+        if overlaps > most || compared > MAX_COMPARED {
+            return None;
+        }
+        open.push(b);
+    }
+    Some(overlaps)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The pairs of overlapping edges in the intersections that [`intersect`] made on this thread,
+    /// `None` while nothing counts them ([`swept_pairs`]).
+    static SWEPT_PAIRS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// What `find` returns, and how many pairs of overlapping edges the intersections it makes sweep.
+#[cfg(test)]
+pub(super) fn swept_pairs<T>(find: impl FnOnce() -> T) -> (T, usize) {
+    SWEPT_PAIRS.set(Some(0));
+    let found = find();
+    (found, SWEPT_PAIRS.take().unwrap())
+}
+
+/// The part of `a` inside `b`, each filled by its rule.
+pub(super) fn intersect(a: (&PathData, FillRule), b: (&PathData, FillRule), precision: f64) -> Result<PathData, po::PathOpsError> {
+    let inside = po::try_boolean(a.0, a.1, b.0, b.1, po::BoolOp::Intersect, precision);
+    #[cfg(test)]
+    if inside.is_ok()
+        && let Some(swept) = SWEPT_PAIRS.get()
+    {
+        let both = PathData::new(a.0.subpaths.iter().chain(&b.0.subpaths).cloned().collect());
+        SWEPT_PAIRS.set(Some(swept + overlaps_within(&both, MAX_COMPARED).unwrap_or(MAX_COMPARED)));
+    }
+    inside
 }
 
 /// Each contour of outline `path` inside `mask`, running the way it does in `path`. Takes the
@@ -1437,7 +1698,7 @@ fn clip_contours(path: &PathData, mask: &PathData, rule: FillRule, work: &mut us
         }
         // A sweep of a few anchors costs about as much as one of 16.
         *work = work.checked_sub(anchors + 16).ok_or(po::PathOpsError::TooComplex)?;
-        let mut inside = clockwise(po::try_boolean(&one, FillRule::NonZero, mask, rule, po::BoolOp::Intersect, THIN)?);
+        let mut inside = clockwise(intersect((&one, FillRule::NonZero), (mask, rule), THIN)?);
         *work = work.checked_sub(inside.anchor_count()).ok_or(po::PathOpsError::TooComplex)?;
         if hole {
             inside.reverse();
@@ -1613,16 +1874,20 @@ fn is_simple(sp: &SubPath, resolved: &PathData) -> bool {
 }
 
 /// The area `path` fills by `rule`, as closed non-zero contours, the outer ones clockwise. A path
-/// that crosses itself too often to resolve is covered by its subpaths, each resolved on its own
-/// (holes are filled). A subpath that cannot be resolved is covered by its bounds. Empty for a
-/// path without an area at [`THIN`] precision or with a coordinate that isn't finite. A canceled
-/// operation leaves subpaths out.
+/// that crosses itself too often to resolve is covered by its subpaths ([`cover_by_contours`]).
+/// Empty for a path without an area at [`THIN`] precision or with a coordinate that isn't finite.
 fn clockwise_outline(path: &PathData, rule: FillRule) -> Outline {
     match po::try_unite_all_with(&[(path, rule)], THIN) {
-        Ok(p) => return Outline { path: clockwise(p), exact: true },
-        Err(po::PathOpsError::NonFinite) => return Outline { path: PathData::default(), exact: true },
-        Err(_) => {}
+        Ok(p) => Outline { path: clockwise(p), exact: true },
+        Err(po::PathOpsError::NonFinite) => Outline { path: PathData::default(), exact: true },
+        Err(_) => cover_by_contours(path, rule),
     }
+}
+
+/// The area `path` fills by `rule`, covered by its subpaths, each resolved on its own (holes are
+/// filled). A subpath that cannot be resolved is covered by its bounds. A canceled operation leaves
+/// subpaths out.
+fn cover_by_contours(path: &PathData, rule: FillRule) -> Outline {
     // Under the non-zero rule, simple contours that all run the same way cancel nowhere: together
     // they cover what the path fills.
     let (mut left, mut right) = (false, false);
@@ -1652,7 +1917,7 @@ fn clockwise_outline(path: &PathData, rule: FillRule) -> Outline {
 }
 
 /// Keeps contours whose bounds overlap `bounds` with positive area. Returns `None` if all overlap.
-fn contours_in_bounds(path: &PathData, bounds: Rect) -> Option<PathData> {
+pub(super) fn contours_in_bounds(path: &PathData, bounds: Rect) -> Option<PathData> {
     let meets = |sp: &&SubPath| PathData::single((*sp).clone()).bounds().is_some_and(|b| b.intersect(bounds).area() > 0.0);
     let near: Vec<SubPath> = path.subpaths.iter().filter(meets).cloned().collect();
     (near.len() < path.subpaths.len()).then(|| PathData::new(near))
@@ -2124,7 +2389,7 @@ mod tests {
     use super::*;
     use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK};
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientMethod, GradientStop};
-    use vectorcraft_doc::{Appearance, ImageObject, NodeId, OpacityMask};
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, ImageObject, NodeId, OpacityMask};
 
     include!("../../engine/src/tests/support/cmd/flatten/compose/tests.rs");
 
@@ -2445,6 +2710,48 @@ mod tests {
         }
     }
 
+    /// Registration that an opaque fill or object covers is not in the region, and neither is its blending
+    /// mode. A see-through or overprinting one leaves both.
+    #[test]
+    fn a_region_has_no_registration_that_an_opaque_fill_covers() {
+        let doc = super::super::Document::new(10.0, 10.0);
+        let (placed, converted) = Default::default();
+        let marks = || {
+            let mut marks = FillLayer::new(Paint::registration());
+            marks.blend = BlendMode::Hue;
+            AppearanceItem::Fill(marks)
+        };
+        let cyan = |opacity: f32, overprint: bool| {
+            let cyan = FillLayer::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+            AppearanceItem::Fill(FillLayer { opacity, overprint, ..cyan })
+        };
+        let node = |id: u64, items: Vec<AppearanceItem>| {
+            let look = Appearance { items, ..Default::default() };
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        for (opacity, overprint, shows) in [(1.0, false, false), (0.5, false, true), (1.0, true, true)] {
+            let apart = vec![node(1, vec![marks()]), node(2, vec![cyan(opacity, overprint)])];
+            for art in [vec![node(1, vec![marks(), cyan(opacity, overprint)])], apart] {
+                let inks = SpotInks {
+                    doc: &doc,
+                    placed: &placed,
+                    converted: &converted,
+                    converts_all: true,
+                    images: false,
+                    names: vec![],
+                    separated: 0,
+                    conflicting_plates: true,
+                };
+                let mut builder = Builder { cmyk: true, overprints: Some(DiscardWhite::new(false)), spots: Some(inks), ..Default::default() };
+                let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
+                let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+                let found = RegionSpots::of(&elems, &sources, builder.spots.as_ref().unwrap());
+                let found = found.map(|f| (f.registration, f.by_plate));
+                assert_eq!(found, shows.then_some((true, false)), "{} objects, {opacity} {overprint}", art.len());
+            }
+        }
+    }
+
     /// Whether see-through or blended art shows in a region that all of the art covers.
     #[test]
     fn see_through_art_shows_unless_opaque_art_covers_it() {
@@ -2753,6 +3060,140 @@ mod tests {
         }
     }
 
+    const DIAMOND: &str = "M50 0L100 50L50 100L0 50Z";
+    const CIRCLE: &str = "M100 50C100 77.6 77.6 100 50 100C22.4 100 0 77.6 0 50C0 22.4 22.4 0 50 0C77.6 0 100 22.4 100 50Z";
+
+    fn arranged(d: &str, rule: FillRule) -> po::Shape {
+        po::Shape::new(PathData::from_bezpath(&BezPath::from_svg(d).unwrap()), rule, 0)
+    }
+
+    /// Whether a shape lies in another one is told without a path operation where the other outline encloses its
+    /// bounds without coming near them, and where a place in the shape is seen outside the other one. The answer
+    /// is that of the path operation.
+    #[test]
+    fn a_path_operation_tells_only_of_outlines_that_come_near_each_other() {
+        const STROKE: &str = "M50 -3L103 50L50 103L-3 50ZM50 3L3 50L50 97L97 50Z";
+        const ONE_WAY: &str = "M50 -3L103 50L50 103L-3 50ZM50 3L97 50L50 97L3 50Z";
+        let (non_zero, even_odd) = (FillRule::NonZero, FillRule::EvenOdd);
+        let cases = [
+            ("a fill under its stroke", DIAMOND, STROKE, non_zero, false, 0),
+            ("an opening by the even-odd rule", DIAMOND, ONE_WAY, even_odd, false, 0),
+            ("no opening by the non-zero rule", DIAMOND, ONE_WAY, non_zero, true, 1),
+            ("a thinner stroke", "M50 -2L102 50L50 102L-2 50ZM50 2L2 50L50 98L98 50Z", STROKE, non_zero, true, 1),
+            ("well inside a circle", "M40 40H60V60H40Z", CIRCLE, non_zero, true, 0),
+            ("near the edge of a circle", "M70 70H80V80H70Z", CIRCLE, non_zero, true, 1),
+            ("beside a diamond", "M2 2H12V12H2Z", DIAMOND, non_zero, false, 0),
+            ("contours that cancel, beside a diamond", "M2 2H12V12H2ZM2 2V12H12V2Z", DIAMOND, non_zero, true, 1),
+            ("a second part that sticks out", "M45 12H55V28H45ZM80 12H90V28H80Z", DIAMOND, non_zero, false, 0),
+            ("an upper end that sticks out", "M55 5H75V55H55Z", DIAMOND, non_zero, false, 0),
+            ("a lower end that sticks out", "M55 45H75V95H55Z", DIAMOND, non_zero, false, 0),
+            ("a corner that sticks out", "M40 40H78V78H40Z", DIAMOND, non_zero, false, 1),
+            ("the same outline", DIAMOND, DIAMOND, non_zero, true, 1),
+            ("beside the line that closes an open outline", "M40 30H60V45H40Z", "M50 0L100 50L50 100L0 50", non_zero, true, 0),
+        ];
+        for (what, shape, over, rule, inside, operations) in cases {
+            let (shape, over) = (arranged(shape, non_zero), arranged(over, rule));
+            let (before, mut work) = (COVER_OPERATIONS.get(), HIDING_WORK);
+            let found = lies_in(&shape, shape.path.bounds().unwrap(), &over, &mut work);
+            assert_eq!((found, COVER_OPERATIONS.get() - before), (inside, operations), "{what}");
+            let rest = po::try_boolean_checked(&shape.path, shape.rule, &over.path, over.rule, po::BoolOp::Difference, THIN);
+            assert_eq!(rest.is_ok_and(|rest| rest.is_empty()), inside, "the path operation: {what}");
+        }
+    }
+
+    /// A contour that another one cancels paints nothing, so it is not seen outside the shape over it.
+    #[test]
+    fn a_contour_that_paints_nothing_does_not_stick_out() {
+        let over = filled_outline(&arranged(DIAMOND, FillRule::NonZero).path);
+        for (beside, out) in [("M2 2H12V12H2Z", true), ("M2 2H12V12H2ZM2 2V12H12V2Z", false)] {
+            let shape = arranged(&format!("M40 40H60V60H40Z{beside}"), FillRule::NonZero);
+            assert_eq!(sticks_out(&shape, shape.path.bounds().unwrap(), &over, FillRule::NonZero), out, "{beside}");
+        }
+    }
+
+    /// A shape that only a path operation can tell of keeps its outline when too little work is left for it.
+    #[test]
+    fn a_shape_near_an_edge_needs_the_work_of_a_path_operation() {
+        let (shape, over) = (arranged("M70 70H80V80H70Z", FillRule::NonZero), arranged(CIRCLE, FillRule::NonZero));
+        let anchors = shape.path.anchor_count() + over.path.anchor_count();
+        let needed = anchors * (TESTED_WORK + ANCHOR_WORK);
+        for (left, inside) in [(anchors * TESTED_WORK - 1, false), (needed - 1, false), (needed, true)] {
+            let mut work = left;
+            let found = lies_in(&shape, shape.path.bounds().unwrap(), &over, &mut work);
+            assert_eq!((found, work), (inside, 0), "{left} of {needed}");
+        }
+    }
+
+    /// The one cover over a shape is found wherever it is among many others, with a see-through group between
+    /// them whose own fills hide nothing below it.
+    #[test]
+    fn a_cover_is_found_among_many() {
+        let square = |id: u64, x: f64, y: f64, size: f64| {
+            let path = shapes::rectangle(Rect::new(x, y, x + size, y + size));
+            Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let in_row = |id: u64, y: f64| square(id, 1000.0 + 10.0 * id as f64, y, 5.0);
+        for at in [1, 2, 64, 65, 66, 128, 129, 150] {
+            // From the top down.
+            let mut art: Vec<Node> = (1..=150).map(|i| if i == at { square(i, 0.0, 0.0, 100.0) } else { in_row(i, 0.0) }).collect();
+            let mut see_through = Node::group(NodeId(1000), (200..270).map(|i| Arc::new(in_row(i, 500.0))).collect());
+            see_through.opacity = 0.5;
+            art.insert(30, see_through);
+            art.push(square(2000, 40.0, 40.0, 20.0));
+            let mut builder = Builder::default();
+            let elems: Vec<Elem> = art.iter().rev().filter_map(|n| builder.elem(n)).collect();
+            builder.leave_out_hidden(&elems);
+            let left_out: Vec<usize> = (0..builder.shapes.len()).filter(|&i| builder.shapes[i].path.is_empty()).collect();
+            assert_eq!((left_out, builder.shapes.len()), (vec![0], 221), "the cover is number {at}");
+        }
+    }
+
+    /// Covers that are away from a shape take one comparison for each [`COVER_BLOCK`] of them in a row.
+    #[test]
+    fn covers_away_from_a_shape_are_passed_over_together() {
+        let square = |i: usize| po::Shape::new(shapes::rectangle(Rect::new(10.0 * i as f64, 0.0, 10.0 * i as f64 + 5.0, 5.0)), FillRule::NonZero, 0);
+        let all: Vec<po::Shape> = (0..=10 * COVER_BLOCK).map(square).collect();
+        let none = vec![false; all.len()];
+        let mut covers = Covers::default();
+        for (shape, over) in all.iter().enumerate().skip(1) {
+            covers.push(Cover { shape, clips: vec![], bounds: over.path.bounds().unwrap() });
+        }
+        let mut hiding = hiding(&all, &none, covers);
+        assert!(!hiding.is_hidden(0));
+        assert_eq!(HIDING_WORK - hiding.work, 10);
+    }
+
+    fn hiding<'a>(shapes: &'a [po::Shape], none: &'a [bool], covers: Covers) -> Hiding<'a> {
+        let (hidden, unwrapped) = (none.to_vec(), none.to_vec());
+        Hiding { shapes, wraps: none, holds_wraps: none, covers, hidden, unwrapped, work: HIDING_WORK }
+    }
+
+    /// Covers in a see-through group hide nothing below it, and those in a clip group only what its clipping
+    /// path shows. The art below is passed over with one comparison then, as it is beside all other covers.
+    #[test]
+    fn covers_that_hide_nothing_below_them_take_no_comparisons() {
+        let square = |id: u64, at: f64, size: f64| {
+            let path = shapes::rectangle(Rect::new(at, at, at + size, at + size));
+            Node::path(NodeId(id), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))
+        };
+        let mut see_through = Node::group(NodeId(2), vec![Arc::new(square(3, 0.0, 10_000.0))]);
+        see_through.opacity = 0.5;
+        let mut mask = square(5, 8000.0, 5.0);
+        mask.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        let children = vec![Arc::new(mask), Arc::new(square(6, 0.0, 10_000.0))];
+        let clipped = Node::new(NodeId(4), NodeKind::Group { children, clip: true });
+        let art = [square(7, 40.0, 20.0), clipped, see_through, square(1, 9000.0, 5.0)];
+        let mut builder = Builder::default();
+        let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
+        let none = vec![false; builder.shapes.len()];
+        let mut hiding = hiding(&builder.shapes, &none, Covers::default());
+        hiding.visit(&elems, false);
+        // One for each shape but the topmost, which has no covers over it: both large squares, the clipping
+        // path and the small square at the bottom.
+        assert_eq!((HIDING_WORK - hiding.work, hiding.covers.list.len()), (4, 3));
+        assert_eq!(hiding.hidden, none);
+    }
+
     /// Type runs around the parts of a wrap object under opaque art while another part shows: their
     /// outlines, inside their clipping paths, are returned and do not cut the art over them. Those
     /// under a fill that is part of a wrap object too are not needed.
@@ -3012,6 +3453,52 @@ mod tests {
         }
     }
 
+    /// A rectangle is a box, also with handles on its sides. A path with a curved side is none, even when
+    /// it has the bounds and the area of one.
+    #[test]
+    fn only_a_rectangle_with_straight_sides_is_a_box() {
+        let with_top = |out: Point, back: Point| {
+            let mut path = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+            let anchors = &mut path.subpaths[0].anchors;
+            let at = |p: Point| (0..4).find(|&i| anchors[i].p == p).unwrap();
+            let (left, right) = (at(Point::ORIGIN), at(Point::new(1.0, 0.0)));
+            assert_eq!(right, (left + 1) % 4, "the top side runs to the right");
+            anchors[left].h_out = out;
+            anchors[right].h_in = back;
+            path
+        };
+        assert!(is_box(&with_top(Point::ORIGIN, Point::new(1.0, 0.0))));
+        assert!(is_box(&with_top(Point::new(0.25, 0.0), Point::new(0.75, 0.0))));
+        let curved = with_top(Point::new(2.0, 1.0), Point::new(-1.0, 1.0));
+        let area = curved.subpaths[0].signed_area().abs();
+        assert!((area - curved.bounds().unwrap().area()).abs() <= 1e-9 && !is_box(&curved), "an area of {area}");
+    }
+
+    /// The outline of a background stands for the shapes inside it, an equal background included. A shape
+    /// that reaches past the background keeps its own outline, and so does each shape when a clipping path
+    /// cuts the background.
+    #[test]
+    fn a_silhouette_leaves_out_the_shapes_inside_a_background() {
+        let square = |id: u64, x: f64, size: f64| {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, x, x + size, x + size)), look))
+        };
+        let art = || vec![square(1, 0.0, 100.0), square(2, 10.0, 20.0), square(3, 0.0, 100.0), square(4, 90.0, 20.0)];
+        let mut clip = (*square(5, 0.0, 40.0)).clone();
+        clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        let clipped = std::iter::once(Arc::new(clip)).chain(art()).collect();
+        for (group, contours) in [
+            (Node::group(NodeId(10), art()), 2),
+            // The square at (90, 90) lies outside the clipping path.
+            (Node::new(NodeId(10), NodeKind::Group { children: clipped, clip: true }), 3),
+        ] {
+            let mut builder = Builder::default();
+            let elem = builder.elem(&group).unwrap();
+            let (outline, loose) = builder.silhouette(&[elem], 0);
+            assert_eq!((outline.subpaths.len(), loose.len()), (contours, 0));
+        }
+    }
+
     /// The silhouette of `art`, filled black, in a clip group with the clipping path `clip`.
     fn clipped_silhouette(clip: PathData, art: PathData) -> (PathData, Vec<PathData>) {
         let children = vec![
@@ -3138,6 +3625,68 @@ mod tests {
                 assert_eq!(shown_on(&shown, Some(&[page]), usize::MAX), painted, "{page:?}");
             }
         }
+    }
+
+    /// The 900 bars across and 1,000 down that a clipping path shows have 3.6 million crossing pairs of
+    /// edges. Finding where they show, and that they do, sweeps a small part of those.
+    #[test]
+    fn finding_where_complex_art_shows_sweeps_few_of_its_crossings() {
+        let clip = ClipArea::new(shapes::rectangle(Rect::new(100.0, 100.0, 2000.0, 1000.0)), FillRule::NonZero);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let shown = clip.cut(vec![ReplacedArt::filling(crossing_bars(false), rule).unwrap()]);
+            let ((), pairs) = swept_pairs(|| assert_shows_in(&shown, Rect::new(100.0, 100.0, 1100.0, 1000.0)));
+            assert!(pairs > 0 && pairs < 2 * MAX_SHOWN_PAIRS, "{rule:?}: {pairs} pairs for the bounds");
+            let (on_page, pairs) = swept_pairs(|| shown_on(&shown, None, usize::MAX));
+            assert!(on_page, "{rule:?}");
+            assert!(pairs > 0 && pairs < 2 * MAX_SHOWN_PAIRS, "{rule:?}: {pairs} pairs for the page");
+        }
+    }
+
+    /// Edges whose boxes overlap or touch are counted up to the limit: 4 pairs at the corners of each
+    /// bar and 4 where two bars cross. Bars side by side count alike in both directions.
+    #[test]
+    fn overlapping_edges_are_counted_up_to_a_limit() {
+        let bars = |down: bool, count: u32| {
+            let bar = |i: u32| {
+                let at = f64::from(2 * i);
+                shapes::rectangle(if down { Rect::new(at, 0.0, at + 1.0, 9000.0) } else { Rect::new(-9000.0, at, -1.0, at + 1.0) }).subpaths
+            };
+            PathData::new((0..count).flat_map(bar).collect())
+        };
+        let mut cross = shapes::rectangle(Rect::new(0.0, 4.0, 10.0, 6.0));
+        cross.subpaths.extend(shapes::rectangle(Rect::new(4.0, 0.0, 6.0, 10.0)).subpaths);
+        assert_eq!(overlaps_within(&cross, 12), Some(12));
+        assert_eq!(overlaps_within(&cross, 11), None);
+        let (mut across, down) = (bars(false, 3000), bars(true, 3000));
+        assert_eq!(overlaps_within(&across, usize::MAX), Some(12_000));
+        assert_eq!(overlaps_within(&down, usize::MAX), Some(12_000));
+        // Side by side, one of the two sets stays open in either direction: too many boxes to compare.
+        across.subpaths.extend(down.subpaths);
+        assert_eq!(overlaps_within(&across, usize::MAX), None);
+    }
+
+    /// A clipping path with few crossings is resolved, so a hole in it stays open for art of one
+    /// contour and for art of so many contours that each cannot take a sweep of the whole path.
+    #[test]
+    fn a_shown_clip_with_few_crossings_keeps_its_holes() {
+        use craft_geom::{Point, Shape};
+
+        let mut mask = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        mask.subpaths.extend(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)).subpaths);
+        let one = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let mut many = one.clone();
+        many.subpaths.extend((0..60).flat_map(|i| shapes::rectangle(Rect::new(10.0, 10.0 + f64::from(i), 90.0, 11.0 + f64::from(i))).subpaths));
+        for (art, most) in [(&one, MAX_SHOWN_PAIRS), (&many, 100)] {
+            let (inside, _) = clipped_pieces(art, &mask, FillRule::EvenOdd, Some(most)).unwrap();
+            assert!(inside.exact);
+            let inside = inside.path.to_bezpath();
+            assert_ne!(inside.winding(Point::new(15.5, 50.5)), 0, "the ring, {most} pairs");
+            assert_eq!(inside.winding(Point::new(50.5, 50.5)), 0, "the hole, {most} pairs");
+        }
+        // With more crossings than the limit, the contours stand in for the path and fill its hole.
+        let (covered, _) = clipped_pieces(&one, &mask, FillRule::EvenOdd, Some(7)).unwrap();
+        assert!(!covered.exact);
+        assert_ne!(covered.path.to_bezpath().winding(Point::new(50.5, 50.5)), 0);
     }
 
     /// A gradient path with a ring beside bars too complex to resolve does not show in the hole of the

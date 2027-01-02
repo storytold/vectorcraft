@@ -26,7 +26,7 @@
 //! found. The app never makes such a node (paste and duplicate give new ids, undo restores whole
 //! trees); duplicated ids come from damaged files, which are cached afresh when opened.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, RwLock};
 
@@ -47,6 +47,9 @@ impl Hasher for IdHasher {
     fn write_u64(&mut self, v: u64) {
         self.0 = (self.0 ^ v).wrapping_mul(multiplier());
     }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
     fn finish(&self) -> u64 {
         self.0 ^ (self.0 >> 29)
     }
@@ -60,6 +63,8 @@ fn multiplier() -> u64 {
 
 /// A map keyed by node id with [`IdHasher`].
 pub type IdMap<V> = HashMap<NodeId, V, BuildHasherDefault<IdHasher>>;
+/// A set of node ids with [`IdHasher`].
+pub type IdSet = HashSet<NodeId, BuildHasherDefault<IdHasher>>;
 
 /// The children removed from each parent since the table was built: the parent's entry (`u32::MAX`
 /// for the top-level layers) and the removed children's indices in the table, sorted.
@@ -115,6 +120,15 @@ impl Paths {
     /// when the table does not have one place for `id`, its path is deeper than [`NODE_IN_DEPTH`], or the node there
     /// does not have the id (the tree changed). The caller then looks it up as [`crate::Document::index_path`] does.
     pub(crate) fn node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
+        self.placed_in(layers, id).map(|(_, node)| node)
+    }
+    /// The parent of `id` using either cached path: `Some(None)` for a top-level layer, or `None` if neither path works.
+    pub(crate) fn parent_in(&self, layers: &[Arc<Node>], id: NodeId) -> Option<Option<NodeId>> {
+        self.placed_in(layers, id).or_else(|| self.added_place_in(layers, id)).map(|(parent, _)| parent.map(|p| p.id))
+    }
+    /// The node of [`Paths::node_in`] and, before it, the node that holds it: `Some((None, node))` for a top-level layer.
+    /// `None` as for `node_in`.
+    fn placed_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<(Option<&'a Node>, &'a Node)> {
         let mut cur = (*self.table.ids.get(&id)?)?;
         let mut steps = [0u32; NODE_IN_DEPTH];
         let mut depth = 0;
@@ -129,10 +143,12 @@ impl Paths {
         }
         let mut path = steps[..depth].iter().rev();
         let mut node: &Node = layers.get(*path.next()? as usize)?;
+        let mut parent = None;
         for &i in path {
+            parent = Some(node);
             node = node.children()?.get(i as usize)?;
         }
-        (node.id == id).then_some(node)
+        (node.id == id).then_some((parent, node))
     }
     /// Where the table has `id` as it was built: its parent's entry and its index among its
     /// siblings then; `None` when the id isn't in the table or appears more than once.
@@ -176,13 +192,19 @@ impl Paths {
     /// The node with `id` in `layers` at the path [`Paths::added`] has for it, found without copying
     /// the path: `None` when there is none or the node there does not have the id.
     pub(crate) fn added_node_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<&'a Node> {
+        self.added_place_in(layers, id).map(|(_, node)| node)
+    }
+    /// The added node and its parent, found by borrowing the cached path.
+    fn added_place_in<'a>(&self, layers: &'a [Arc<Node>], id: NodeId) -> Option<(Option<&'a Node>, &'a Node)> {
         let added = self.added.read().ok()?;
         let (first, rest) = added.get(&id)?.split_first()?;
         let mut node: &Node = layers.get(*first)?;
+        let mut parent = None;
         for &i in rest {
+            parent = Some(node);
             node = node.children()?.get(i)?;
         }
-        (node.id == id).then_some(node)
+        (node.id == id).then_some((parent, node))
     }
     /// Keep `path`, which a walk found for `id`, when the table doesn't have `id`. Past
     /// [`ADDED_PATHS`] ids, the kept paths are let go first.

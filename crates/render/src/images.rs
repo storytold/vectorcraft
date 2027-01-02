@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 
+use craft_image_codecs::PngRestarts;
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::Inks;
 use vello_cpu::Pixmap;
@@ -304,7 +305,17 @@ pub(crate) struct ImageStore {
     bilevel: HashMap<ImageKey, bool>,
     /// The windows of tiles read from files that frames hold ([`Self::note_window`]).
     windows: Vec<Weak<Pixmap>>,
+    /// The places from which PNG files can be read without the rows above them, by the file's buffer, the
+    /// one used last at the end ([`Self::restarts`]). They come on top of the budget and take at most a
+    /// [`RESTARTS_SHARE`]th of it.
+    restarts: Vec<(Weak<Vec<u8>>, PngRestarts)>,
 }
+
+/// The most bytes of places kept of one PNG file: about 80 of them in an RGB image 10,000 pixels wide.
+pub(crate) const FILE_RESTARTS: usize = 8 << 20;
+
+/// What part of the budget the places of all files take at most.
+const RESTARTS_SHARE: usize = 16;
 
 fn pixmap_bytes(pm: &Pixmap) -> usize {
     pm.width() as usize * pm.height() as usize * 4
@@ -323,7 +334,57 @@ impl ImageStore {
             noted: 0,
             bilevel: HashMap::new(),
             windows: Vec::new(),
+            restarts: Vec::new(),
         }
+    }
+
+    /// The places known in the PNG `file` from which it can be read without the rows above them.
+    pub(crate) fn restarts(&self, file: &Arc<Vec<u8>>) -> PngRestarts {
+        self.restarts
+            .iter()
+            .find(|(of, _)| of.as_ptr() == Arc::as_ptr(file))
+            .map_or_else(|| PngRestarts::new(FILE_RESTARTS), |(_, known)| known.clone())
+    }
+
+    /// [`Self::restarts`] for a read of `file`, which is now the file read last.
+    pub(crate) fn use_restarts(&mut self, file: &Arc<Vec<u8>>) -> PngRestarts {
+        if let Some(at) = self.restarts.iter().position(|(of, _)| of.as_ptr() == Arc::as_ptr(file)) {
+            let known = self.restarts.remove(at);
+            self.restarts.push(known);
+        }
+        self.restarts(file)
+    }
+
+    /// Keep the places `made` that a read of `file` knows, beside those that other reads have found, and
+    /// drop the ones of the files read longest ago over the [`RESTARTS_SHARE`]. When the places of `file` would
+    /// be over it alone, `made` isn't kept.
+    pub(crate) fn keep_restarts(&mut self, file: &Arc<Vec<u8>>, made: PngRestarts) {
+        let before = self.restarts(file);
+        let mut known = before.clone();
+        known.merge(made);
+        if known.bytes() > self.budget / RESTARTS_SHARE {
+            known = before;
+        }
+        self.restarts.retain(|(of, _)| of.as_ptr() != Arc::as_ptr(file));
+        if known.bytes() > 0 {
+            self.restarts.push((Arc::downgrade(file), known));
+        }
+        self.drop_restarts();
+    }
+
+    /// Drop the places of `file`, as another thread's reads can.
+    #[cfg(test)]
+    pub(crate) fn forget_restarts(&mut self, file: &Arc<Vec<u8>>) {
+        self.restarts.retain(|(of, _)| of.as_ptr() != Arc::as_ptr(file));
+    }
+
+    /// Drop the places of files that are gone, and then those of the files read longest ago until the rest are within the [`RESTARTS_SHARE`].
+    fn drop_restarts(&mut self) {
+        self.restarts.retain(|(of, _)| of.strong_count() > 0);
+        let mut left = self.budget / RESTARTS_SHARE;
+        let kept =
+            self.restarts.iter().rev().take_while(|(_, places)| left.checked_sub(places.bytes()).inspect(|rest| left = *rest).is_some()).count();
+        self.restarts.drain(..self.restarts.len() - kept);
     }
 
     /// How many entries and undecodable notes have been added to the store.
@@ -522,9 +583,11 @@ impl ImageStore {
         !ids.is_empty() && self.entries.values().any(|e| ids.binary_search(&e.id).is_ok())
     }
 
+    /// Set the byte budget, and drop images and places in files ([`Self::restarts`]) that are over it.
     pub(crate) fn set_budget(&mut self, budget: usize) {
         self.budget = budget;
         self.evict();
+        self.drop_restarts();
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -644,7 +707,9 @@ pub(crate) fn store() -> MutexGuard<'static, ImageStore> {
     STORE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Set the byte budget of the decoded images all renderers share (see [`IMAGE_CACHE_MAX`]).
+/// Set the byte budget of the decoded images all renderers share (see [`IMAGE_CACHE_MAX`]). On top of it,
+/// a sixteenth of it is kept of what lets the tiles of large PNG files be read again without their upper
+/// rows.
 pub fn set_image_cache_budget(bytes: usize) {
     store().set_budget(bytes);
 }

@@ -169,14 +169,16 @@ fn erasing_and_slicing_a_key_keeps_one_key() {
     });
 }
 
-/// Divide Objects Below leaves a key its id, its name and its axes.
+/// Divide Objects Below leaves a key its id, its name, its axes and a gradient that fits it.
 #[test]
 fn dividing_a_key_below_a_path_keeps_one_key() {
     let mut s = session();
     let (g, keys) = blend_of_three(&mut s, BOX);
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
     s.edit("Name", |d, _| {
         let n = d.node_mut(keys[1]).unwrap();
         (n.name, n.bbox_angle) = (Some("Key".into()), 30.0);
+        n.appearance.set_fill(gradient.clone());
         Ok(())
     })
     .unwrap();
@@ -192,6 +194,7 @@ fn dividing_a_key_below_a_path_keeps_one_key() {
     let key = node(&s, keys[1]);
     assert_eq!((key.name.as_deref(), key.bbox_angle), (Some("Key"), 30.0));
     assert_eq!(key.path_data().unwrap().subpaths.len(), 2);
+    assert_eq!(key.appearance.fill_paint(), gradient);
 }
 
 /// A trim or a split where other paths cross a key keeps the key, and the key anchor on it follows

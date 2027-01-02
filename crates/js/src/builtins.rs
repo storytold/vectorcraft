@@ -25,7 +25,7 @@ mod json;
 mod math;
 pub(crate) mod object;
 pub(crate) mod promise;
-mod reflect;
+pub(crate) mod reflect;
 mod symbol;
 
 use std::rc::Rc;

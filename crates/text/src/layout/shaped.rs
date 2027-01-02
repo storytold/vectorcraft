@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::breaking::{KinsokuRules, Metrics, Pen, largest_em, word_width};
+use super::breaking::{KinsokuRules, Metrics, Pen, first_word_width, largest_em};
 use super::flow::line_indents;
 use super::{ParaStyle, SGlyph};
 use crate::composer::{Exhausted, Measure};
@@ -132,8 +132,9 @@ fn key(pos: usize, first: bool, pen: &Pen<'_>, span: Option<f64>, past: bool) ->
 /// What placing a line reads from the paragraph.
 struct Para<'a> {
     sg: &'a [SGlyph],
-    /// How much narrower a line ending with each glyph is set (`ParagraphData::line_end`).
-    line_end: &'a [f64],
+    /// How much narrower a line ending with each glyph is set (`ParagraphData::line_end`), and a line
+    /// with that glyph alone ([`first_word_width`]).
+    line_end: (&'a [f64], &'a [f64]),
     para: &'a ParaStyle,
     /// The width a line starting with each glyph gives back (Mojikumi's flush opening bracket).
     start_credit: &'a dyn Fn(usize) -> f64,
@@ -165,14 +166,14 @@ pub(super) struct Shaped<'a, 'r> {
 
 impl<'a, 'r> Shaped<'a, 'r> {
     /// The measures of the lines of glyphs `sg` of paragraph `para`, set from `pen`. `line_end`
-    /// and `start_credit` are how much narrower a line ending with each glyph is set and how much
-    /// a line starting with it gives back; `continued`: the paragraph's first line is in the
+    /// and `start_credit` are how much narrower a line ending with each glyph is set (then a line
+    /// with that glyph alone, empty when it is the same) and how much a line starting with it gives back; `continued`: the paragraph's first line is in the
     /// frame before; `mirror`: its indents are mirrored. The search places its lines with a copy
     /// of `pen` and takes its baseline steps from the layout's search budget ([`Pen::search`]),
     /// so the frame's layout keeps its own steps.
     pub(super) fn new(
         sg: &'a [SGlyph],
-        line_end: &'a [f64],
+        line_end: (&'a [f64], &'a [f64]),
         para: &'a ParaStyle,
         start_credit: &'a dyn Fn(usize) -> f64,
         continued: bool,
@@ -314,7 +315,7 @@ fn past_end<'r>(p: &Para<'_>, start: &Start<'r>) -> Option<Placed<'r>> {
 /// frame's end ([`past_end`]) when no frame cell has room for it.
 fn place<'r>(p: &Para<'_>, start: &Start<'r>, m: Metrics) -> Result<Option<Placed<'r>>, Exhausted> {
     let (ind_l, ind_r) = line_indents(p.para, start.first, p.mirror);
-    let word = word_width(p.sg, start.pos, p.line_end, KinsokuRules::of(p.para), p.para.burasagari) - (p.start_credit)(start.pos);
+    let word = first_word_width(p.sg, start.pos, p.line_end, KinsokuRules::of(p.para), p.para.burasagari) - (p.start_credit)(start.pos);
     let mut pen = start.pen.clone();
     loop {
         match pen.place(m, ind_l, ind_r, word) {

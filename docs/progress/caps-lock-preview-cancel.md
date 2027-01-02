@@ -1,0 +1,1 @@
+Canceling a preview that ran `view.capsLock` puts back the Caps Lock state from before the preview. A call outside the preview, such as the one the desktop app makes when the key changes, keeps its state. Undo groups and journal playback follow the same rule.

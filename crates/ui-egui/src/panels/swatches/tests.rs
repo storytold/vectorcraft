@@ -1263,6 +1263,24 @@ fn a_color_alt_dropped_on_registration_becomes_a_new_swatch() {
     assert_eq!(d.swatch(REGISTRATION).map(|w| w.paint.clone()), registration, "Registration is unchanged");
 }
 
+/// Rows of one kind share one slot for their secondary press: a new press replaces the press of a row that is gone, and
+/// a row forgets only its own.
+#[test]
+fn chip_rows_share_one_slot_for_a_secondary_press() {
+    use super::super::{keep_secondary_press, secondary_press};
+
+    let ctx = egui::Context::default();
+    let (gone, row) = (egui::Id::unique("gone"), egui::Id::unique("row"));
+    keep_secondary_press(&ctx, gone, Some(1_usize));
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!((secondary_press(&ctx, gone), secondary_press::<usize>(&ctx, row)), (Some(1_usize), None));
+    keep_secondary_press(&ctx, row, Some(2_usize));
+    assert_eq!((secondary_press::<usize>(&ctx, gone), secondary_press(&ctx, row)), (None, Some(2_usize)));
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 1);
+    keep_secondary_press::<usize>(&ctx, row, None);
+    assert_eq!(ctx.data(|data| data.count::<(egui::Id, usize)>()), 0);
+}
+
 /// A measuring pass shares the row's ID and input, but must leave its press for the drawing pass.
 #[test]
 fn recent_colors_keep_a_secondary_press_through_a_measuring_pass() {
@@ -1996,6 +2014,27 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
 }
 
+/// A pattern swatch shows pure CMYK black as the canvas does.
+#[test]
+fn a_pattern_swatch_follows_the_black_on_screen() {
+    use crate::testing::black_on_screen;
+    use craft::ui::primitives::textures::ThumbRender;
+    use vectorcraft_doc::pattern::PatternDef;
+
+    if !crate::testing::in_own_process("panels::swatches::tests::a_pattern_swatch_follows_the_black_on_screen") {
+        return;
+    }
+    let mut doc = black_on_screen::page();
+    let mut def = PatternDef::new("Black", vec![doc.layers[0].children().unwrap()[0].clone()]);
+    def.tile = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+    doc.patterns.push(def);
+    let (doc, cms) = (Arc::new(doc), vectorcraft_color::cms::active());
+    black_on_screen::assert_followed(|| {
+        let key = pattern_key(&doc, &cms, "Black", 24).expect("a key").0;
+        (key, ThumbRender::Ready(pattern_image(&doc, "Black", 24).expect("the pattern draws")))
+    });
+}
+
 /// A swatch library's tiles show out-of-gamut colors as printable ones while a CMYK document is active. They repaint
 /// when the document's color mode or the CMYK profile changes.
 #[test]
@@ -2305,7 +2344,7 @@ fn a_replayed_panel_keeps_its_pattern_pictures_past_the_limit() {
     let shown = drawn_patterns(&mut panel);
     for px in 0..4 {
         // As another view asks for a pattern swatch it has no picture of.
-        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), (0, 0), 0, px);
+        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), 0, 0, px);
         PATTERN_IMAGES.with(|c| assert!(c.borrow_mut().get(&ctx, &other, |_| true).is_none()));
         assert_eq!(drawn_patterns(&mut panel), shown, "frame {px}");
     }

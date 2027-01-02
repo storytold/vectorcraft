@@ -357,27 +357,32 @@ impl Server {
         })
     }
 
-    /// Run the queued jobs, one at a time, until the reader is done and the queue empty.
-    fn work(&mut self, shared: &Shared, out: &SyncSender<String>) {
+    /// Run the queued jobs, one at a time, until the reader is done and the queue empty, or until
+    /// the output fails.
+    pub(crate) fn work(&mut self, shared: &Shared, out: &SyncSender<String>) {
         while let Some(job) = shared.next() {
             match job {
                 Job::Canned(line) => {
                     let _ = out.send(line);
                 }
-                Job::Message(m) => self.run(m, out),
+                Job::Message(m) => self.run(m, shared, out),
             }
             for note in self.take_notifications() {
                 let _ = out.send(note);
             }
-            shared.finished();
         }
     }
 
-    fn run(&mut self, m: Message, out: &SyncSender<String>) {
+    /// Run one message, mark it finished and then send its reply.
+    fn run(&mut self, m: Message, shared: &Shared, out: &SyncSender<String>) {
         let Message { value, key, token, .. } = m;
         let sink = key.is_some().then(|| progress_sink(out.clone(), &value, self.clock.clone())).flatten();
         let warnings_reported = self.font_folder_warnings_reported;
         let reply = cancel::scope(&token, sink, || self.handle_parsed(value));
+        // Before the reply goes out: the client may send its next request as soon as it has the
+        // reply, and that request must not be refused because of this call. From here on
+        // `notifications/cancelled` no longer raises the token.
+        shared.finished();
         // A cancelled request gets no reply (MCP: the receiver should not answer it). A call that
         // finished before it noticed is dropped the same way: the client has stopped waiting.
         if key.is_some() && token.is_cancelled() {

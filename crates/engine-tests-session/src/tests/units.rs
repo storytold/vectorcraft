@@ -318,15 +318,65 @@ fn workspace_units_take_the_place_of_the_preferences_while_set() {
     assert_eq!(units(&s), Unit::Points, "the document's units are untouched");
 }
 
-/// Only the Stroke and Type units can be set, each to a unit their preferences offer: Ha is East
-/// Asian Type's alone, General is the document's, and an unknown name is refused, each leaving the
+/// A workspace's General unit is the one lengths show in, with a document open or none, and the
+/// document and the preference keep theirs.
+#[test]
+fn a_workspaces_general_unit_leaves_the_documents_units() {
+    let mut s = session();
+    s.unit_overrides.set(Measure::General, Some("Millimeters")).unwrap();
+    assert_eq!((s.general_unit(), units(&s)), (Unit::Millimeters, Unit::Points));
+    assert_eq!(s.prefs.units_general, "points");
+    s.execute("document.setUnits", &json!({"units": "Inches"})).unwrap();
+    assert_eq!((s.general_unit(), units(&s)), (Unit::Millimeters, Unit::Inches));
+    s.unit_overrides.set(Measure::General, None).unwrap();
+    assert_eq!(s.general_unit(), Unit::Inches, "the document's again");
+    let mut empty = Session::new();
+    empty.unit_overrides.set(Measure::General, Some("Picas")).unwrap();
+    assert_eq!(empty.general_unit(), Unit::Picas);
+}
+
+/// A nudge moves art by the workspace's Keyboard Increment while it sets one, and by the preference again once it does
+/// not.
+#[test]
+fn a_workspaces_keyboard_increment_moves_art_and_leaves_the_preference() {
+    let mut s = session();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("prefs.set", &json!({"key": "keyboardIncrement", "value": 3})).unwrap();
+    let left = |s: &Session| {
+        let st = s.doc().unwrap();
+        st.doc.bounds_of(&st.selection.objects, false).unwrap().x0
+    };
+    let start = left(&s);
+    s.keyboard_increment_override = Some(8.0);
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert!((left(&s) - start - 8.0).abs() < 1e-9, "{} from {start}", left(&s));
+    assert_eq!(s.prefs.keyboard_increment, 3.0);
+    s.keyboard_increment_override = None;
+    s.execute("object.nudge", &json!({"dx": 1, "dy": 0})).unwrap();
+    assert!((left(&s) - start - 11.0).abs() < 1e-9, "{} from {start}", left(&s));
+}
+
+#[test]
+fn tool_context_uses_the_workspace_increment() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    s.prefs.keyboard_increment = 3.0;
+    s.keyboard_increment_override = Some(8.0);
+    assert_eq!(s.with_tool_context(view, |cx| cx.keyboard_increment), 8.0);
+    s.keyboard_increment_override = None;
+    assert_eq!(s.with_tool_context(view, |cx| cx.keyboard_increment), 3.0);
+}
+
+/// The General, Stroke and Type units can be set, each to a unit their preferences offer: Ha is East
+/// Asian Type's alone, which follows its preference, and an unknown name is refused, each leaving the
 /// units as they were.
 #[test]
 fn workspace_units_refuse_a_unit_the_preference_does_not_offer() {
     let mut o = units::UnitOverrides::default();
     assert!(o.set(Measure::Type, Some("Ha")).is_err());
     assert!(o.set(Measure::Stroke, Some("furlongs")).is_err());
-    assert!(o.set(Measure::General, Some("Millimeters")).is_err());
+    assert!(o.set(Measure::General, Some("Q")).is_err());
     assert!(o.set(Measure::AsianType, Some("Q")).is_err());
     assert!(o.is_empty());
     o.set(Measure::Stroke, Some("mm")).unwrap();
@@ -336,9 +386,9 @@ fn workspace_units_refuse_a_unit_the_preference_does_not_offer() {
 /// Saved as the preference keys; a saved name that is no unit the preference offers reads as unset.
 #[test]
 fn workspace_units_save_as_preference_keys_and_read_bad_values_as_unset() {
-    let o = units::UnitOverrides { stroke: Some(Unit::FeetInches), type_size: Some(Unit::Millimeters) };
+    let o = units::UnitOverrides { general: Some(Unit::Inches), stroke: Some(Unit::FeetInches), type_size: Some(Unit::Millimeters) };
     let saved = serde_json::to_value(o).unwrap();
-    assert_eq!(saved, json!({"stroke": "feetInches", "type": "millimeters"}));
+    assert_eq!(saved, json!({"general": "inches", "stroke": "feetInches", "type": "millimeters"}));
     assert_eq!(serde_json::from_value::<units::UnitOverrides>(saved).unwrap(), o);
     let bad: units::UnitOverrides = serde_json::from_value(json!({"stroke": "furlongs", "type": 3})).unwrap();
     assert!(bad.is_empty(), "{bad:?}");

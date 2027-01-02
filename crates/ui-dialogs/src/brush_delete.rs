@@ -131,7 +131,7 @@ pub(crate) fn confirmation_is_current(app: &mut VectorcraftApp, opening: Option<
     if let (Some((document, _)), Some((active, _))) = (opening, current)
         && document == active
     {
-        app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+        app.status("The document was reverted. Reopen this dialog to continue.");
     }
     false
 }

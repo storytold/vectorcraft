@@ -1,11 +1,20 @@
 //! Linux pen tablets: winit reports barrel buttons as [`winit::event::MouseButton::Other`]
 //! (for example `BTN_STYLUS`), and egui-winit drops those before they reach the UI (#3632).
+//!
+//! The app therefore runs eframe through its own event loop, where eframe logs the error that ends
+//! the run and doesn't return it. [`End`] notices that the run ended that way.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::AppCreator;
 use winit::application::ApplicationHandler;
+use winit::error::OsError;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::WindowId;
+use winit::platform::x11::ActiveEventLoopExtX11 as _;
+use winit::window::{Window, WindowId};
 
 use eframe::UserEvent;
 
@@ -15,7 +24,80 @@ const BTN_STYLUS: u16 = 0x014b;
 const BTN_STYLUS2: u16 = 0x014c;
 const BTN_STYLUS3: u16 = 0x014d;
 
+/// Whether the app was told that its window closes ([`eframe::App::on_exit`]).
+static APP_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// The app's window closes: the event loop's end after this is not a failure.
+pub fn app_closed() {
+    APP_CLOSED.store(true, Ordering::Relaxed);
+}
+
+/// eframe ended the event loop because the graphics could not show or draw the window. eframe logged
+/// the reason.
+#[derive(Debug)]
+pub struct WindowFailed;
+
+impl std::fmt::Display for WindowFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the window failed with the error logged before this one")
+    }
+}
+
+impl std::error::Error for WindowFailed {}
+
+/// How the event loop ended. eframe closes the app before it ends the loop, except when an error
+/// ends the run: then it ends the loop first.
+#[derive(Default)]
+struct End {
+    /// Whether the app was still open when eframe ended the loop, once it has.
+    window_failed: Option<bool>,
+    /// Whether eframe got as far as creating the app, which it does once the graphics have started.
+    started: Rc<Cell<bool>>,
+    /// Why the app could not be created.
+    creation: Rc<RefCell<Option<String>>>,
+    /// Why the X server creates no window.
+    no_window: Option<OsError>,
+}
+
+impl End {
+    /// `creator`, noting that it ran and keeping its error for [`Self::result`].
+    fn watch<'a>(&self, creator: AppCreator<'a>) -> AppCreator<'a> {
+        let (started, creation) = (self.started.clone(), self.creation.clone());
+        Box::new(move |cc| {
+            started.set(true);
+            creator(cc).inspect_err(|e| *creation.borrow_mut() = Some(e.to_string()))
+        })
+    }
+
+    /// After eframe handled an event: whether the loop is now ending, and whether the app was closed.
+    /// True when the run just failed before the app was created: the window system or the graphics
+    /// can be the cause.
+    fn note(&mut self, ending: bool, app_closed: bool) -> bool {
+        if !ending || self.window_failed.is_some() {
+            return false;
+        }
+        self.window_failed = Some(!app_closed);
+        !app_closed && !self.started.get()
+    }
+
+    /// The result [`eframe::run_native`] would return, with [`WindowFailed`] for the errors of the
+    /// graphics, which eframe only logs.
+    fn result(self) -> eframe::Result {
+        if let Some(why) = self.creation.take() {
+            return Err(eframe::Error::AppCreation(why.into()));
+        }
+        if let Some(why) = self.no_window {
+            return Err(eframe::Error::Winit(why));
+        }
+        if self.window_failed == Some(true) {
+            return Err(eframe::Error::AppCreation(Box::new(WindowFailed)));
+        }
+        Ok(())
+    }
+}
+
 /// Like [`eframe::run_native`], but turns pen barrel buttons into mouse buttons egui understands.
+/// An error of the window's graphics is [`WindowFailed`] in an [`eframe::Error::AppCreation`].
 pub fn run_native(app_name: &str, mut native_options: eframe::NativeOptions, app_creator: AppCreator<'_>) -> eframe::Result {
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     if let Some(hook) = native_options.event_loop_builder.take() {
@@ -23,45 +105,67 @@ pub fn run_native(app_name: &str, mut native_options: eframe::NativeOptions, app
     }
     let event_loop = builder.build().map_err(eframe::Error::WinitEventLoop)?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let inner = eframe::create_native(app_name, native_options, app_creator, &event_loop);
-    let mut app = Forwarder { inner };
+    let end = End::default();
+    let inner = eframe::create_native(app_name, native_options, end.watch(app_creator), &event_loop);
+    let mut app = Forwarder { inner, end };
     event_loop.run_app(&mut app).map_err(eframe::Error::WinitEventLoop)?;
-    Ok(())
+    app.end.result()
 }
 
 struct Forwarder<'a> {
     inner: eframe::EframeWinitApplication<'a>,
+    end: End,
+}
+
+impl Forwarder<'_> {
+    /// After eframe handled an event: note whether it ended the loop ([`End::note`]). When that was
+    /// before the graphics started, a hidden window tells whether the X server creates windows at
+    /// all; the graphics failed when it does. On Wayland a new window waits for the compositor, so
+    /// none is made there, and the failure counts as one of the graphics.
+    fn handled(&mut self, event_loop: &ActiveEventLoop) {
+        if self.end.note(event_loop.exiting(), APP_CLOSED.load(Ordering::Relaxed)) && event_loop.is_x11() {
+            self.end.no_window = event_loop.create_window(Window::default_attributes().with_visible(false)).err();
+        }
+    }
 }
 
 impl ApplicationHandler<UserEvent> for Forwarder<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.inner.resumed(event_loop);
+        self.handled(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         self.inner.window_event(event_loop, window_id, map_window_event(event));
+        self.handled(event_loop);
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         self.inner.new_events(event_loop, cause);
+        self.handled(event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         self.inner.user_event(event_loop, event);
+        self.handled(event_loop);
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent) {
         self.inner.device_event(event_loop, device_id, event);
+        self.handled(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.inner.about_to_wait(event_loop);
+        self.handled(event_loop);
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
         self.inner.suspended(event_loop);
+        self.handled(event_loop);
     }
 
+    // The loop has ended, and eframe closes an app that is still open.
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         self.inner.exiting(event_loop);
     }
@@ -112,5 +216,41 @@ mod tests {
         assert!(matches!(mapped, WindowEvent::MouseInput { button: MouseButton::Right, state: ElementState::Pressed, .. }));
         let release = map_window_event(WindowEvent::MouseInput { device_id, state: ElementState::Released, button: MouseButton::Other(BTN_STYLUS2) });
         assert!(matches!(release, WindowEvent::MouseInput { button: MouseButton::Right, state: ElementState::Released, .. }));
+    }
+
+    /// Without a graphics driver, eframe ended the loop as the window opened and `run_native`
+    /// returned `Ok`: the app ended with exit code 0 and didn't try the software renderer.
+    #[test]
+    fn a_loop_that_ends_with_the_app_open_is_a_failure_of_the_window() {
+        let mut failed = End::default();
+        assert!(!failed.note(false, false));
+        assert!(failed.note(true, false), "the window system can be the cause");
+        // eframe closes the app as the loop ends.
+        assert!(!failed.note(true, true));
+        let Err(eframe::Error::AppCreation(e)) = failed.result() else { panic!("the failure is not returned") };
+        assert!(e.is::<WindowFailed>(), "{e}");
+        // Once the app was created, only the graphics can fail this way.
+        let mut drawing = End::default();
+        drawing.started.set(true);
+        assert!(!drawing.note(true, false));
+        assert!(matches!(drawing.result(), Err(eframe::Error::AppCreation(e)) if e.is::<WindowFailed>()));
+        // A normal quit closes the app first, and events may follow before the loop ends.
+        let mut closed = End::default();
+        assert!(!closed.note(false, true));
+        assert!(!closed.note(true, true));
+        if let Err(e) = closed.result() {
+            panic!("a normal quit is an error: {e}");
+        }
+    }
+
+    #[test]
+    fn an_app_that_could_not_be_created_keeps_its_own_error() {
+        let mut end = End::default();
+        *end.creation.borrow_mut() = Some("no fonts".into());
+        end.started.set(true);
+        assert!(!end.note(true, false));
+        let Err(eframe::Error::AppCreation(e)) = end.result() else { panic!("the failure is not returned") };
+        assert_eq!(e.to_string(), "no fonts");
+        assert!(!e.is::<WindowFailed>(), "a failure of the app counts as one of the window");
     }
 }

@@ -3,7 +3,7 @@
 #
 #   $DIST/vectorcraft-<version>-freebsd-<arch>.tar.gz   a /usr/local-style tree:
 #       vectorcraft-<version>-freebsd-<arch>/{bin, share/applications, share/icons, share/mime,
-#       share/metainfo, share/doc/vectorcraft, share/vectorcraft/fonts}
+#       share/thumbnailers, share/metainfo, share/doc/vectorcraft, share/vectorcraft/fonts}
 #
 # Install by copying the tree's contents into /usr/local, e.g.
 #   tar -xzf vectorcraft-*-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
@@ -56,10 +56,10 @@ rm -rf "$WORK"
 
 # ---- stage a /usr/local-style tree ---------------------------------------------------------------
 mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/mime/packages" "$STAGE/share/metainfo" \
-  "$STAGE/share/icons" "$STAGE/share/doc/vectorcraft"
+  "$STAGE/share/thumbnailers" "$STAGE/share/icons" "$STAGE/share/doc/vectorcraft"
 install -m 755 "$BIN/vectorcraft" "$BIN/vectorcraft-cli" "$STAGE/bin/"
 strip "$STAGE/bin/vectorcraft" "$STAGE/bin/vectorcraft-cli" 2>/dev/null || true
-# The desktop entry, MIME type and metainfo are the freedesktop files the Linux packages use.
+# The desktop entry, MIME type, thumbnailer entry and metainfo are the freedesktop files the Linux packages use.
 install -m 644 "$LINUX/$APP_ID.desktop" "$STAGE/share/applications/$APP_ID.desktop"
 # The aarch64 build has no DWG decoder (`DECODES` in crates/cad/src/dwg.rs), so its entry doesn't list DWG types.
 if [[ "$ARCH" = aarch64 ]]; then
@@ -67,6 +67,7 @@ if [[ "$ARCH" = aarch64 ]]; then
     "$LINUX/$APP_ID.desktop" >"$STAGE/share/applications/$APP_ID.desktop"
 fi
 install -m 644 "$LINUX/$APP_ID.mime.xml" "$STAGE/share/mime/packages/$APP_ID.xml"
+install -m 644 "$LINUX/$APP_ID.thumbnailer" "$STAGE/share/thumbnailers/$APP_ID.thumbnailer"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$VECTORCRAFT_BUILD_DATE/g" \
   "$LINUX/$APP_ID.metainfo.xml.in" >"$STAGE/share/metainfo/$APP_ID.metainfo.xml"
 cp -R "$ROOT/assets/app-icon/hicolor" "$STAGE/share/icons/"

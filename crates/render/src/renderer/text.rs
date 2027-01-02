@@ -91,9 +91,25 @@ impl Renderer {
             };
             let source = f.source_symbol(&art.symbol).map(|sym| crate::frame::SourceArt::inline(&sym.art, f.unseparated_art));
             let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes).or(f.unseparated_art), ..*f };
-            self.draw_placed_art(ctx, &frame, &node, kept);
+            // One with a blend mode of its own keeps that mode.
+            if node.blend == vectorcraft_color::BlendMode::Normal {
+                self.draw_type_picture(ctx, &frame, &mut |r, ctx, f| r.draw_placed_art(ctx, f, &node, kept));
+            } else {
+                self.draw_placed_art(ctx, &frame, &node, kept);
+            }
         }
         self.inline_depth -= 1;
+    }
+
+    /// `draw` an inline graphic or a color glyph of type, which has paints of its own. In the art of a brush on an
+    /// overprinting stroke it darkens what is below it as one picture, as a symbol instance in that art does.
+    fn draw_type_picture(&mut self, ctx: &mut RenderContext, f: &Frame, draw: &mut crate::group::Content) {
+        if self.brush_overprints {
+            let darken = crate::group::Composite { blend: vectorcraft_color::BlendMode::Darken, ..Default::default() };
+            self.group(ctx, f, darken, draw);
+        } else {
+            draw(self, ctx, f);
+        }
     }
 
     /// Symbol art `art` as an instance or an inline graphic draws it ([`place`]), and whether it is
@@ -144,16 +160,18 @@ impl Renderer {
     /// for the most objects placing can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), so
     /// whether an instance fits does not depend on the art kept from earlier frames. Both are
     /// charged by the placed art's own object count, the art of its opacity masks included
-    /// ([`Node::count_with_masks`]).
+    /// ([`Node::count_with_masks`]). `symbols` are the frame's quick boxes, which measure the
+    /// instances in the art once for all instances that show it.
     pub(super) fn sliced_art(
         &mut self,
-        doc: &vectorcraft_doc::Document,
+        symbols: &vectorcraft_doc::SymbolBoxes,
         art: &Arc<Node>,
         map: &vectorcraft_doc::NineSliceMap,
         xf: Affine,
         inst: &Node,
         used: &mut u64,
     ) -> Option<(Arc<Node>, bool)> {
+        let doc = symbols.document();
         let kept_kind = matches!(art.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || vectorcraft_doc::live::is_live(art);
         let stain = stain_bits(vectorcraft_brush::stain(inst));
         let stains = StainPaints::of(Some(inst));
@@ -184,9 +202,9 @@ impl Renderer {
             }
         }
         let stained = crate::brush_fx::instance_art(art, inst);
-        let most = map.most_placed(&stained, doc);
+        let most = map.most_placed_with(&stained, symbols);
         let placed = vectorcraft_doc::charge_symbol_art(used, most, || {
-            let placed = Arc::new(map.place(&stained, doc));
+            let placed = Arc::new(map.place_with(&stained, symbols));
             let count = placed.count_with_masks() as u64;
             (placed, count)
         })?;
@@ -323,10 +341,13 @@ impl Renderer {
         let tb = t.xf.transform_rect_bbox(g.bounds);
         // Overprinting characters darken per draw, like overprinting fills and strokes
         // ([`proof`]); the object blend mode is Normal here or applied by an enclosing layer.
-        let overprints = f.brush_plate.is_some() || proof::overprints(f.opts);
+        let overprints = f.brush_plate.is_some() || self.brush_overprints || proof::overprints(f.opts);
         let source_doc = f.unseparated.map(crate::SymbolBoxes::document).unwrap_or(f.doc);
         let white = self.proof_art.as_ref().and_then(|prepared| prepared.discard_white_for(source_doc));
-        let overprints_for_run = character_overprints(f, n.id, white, overprints);
+        // The type of a brush can have the id of the object it was made from, whose characters overprint or not on
+        // their own.
+        let id = if self.brush_overprints { crate::NodeId(0) } else { n.id };
+        let overprints_for_run = character_overprints(f, id, white, overprints);
         if t.anti_alias != TypeAntiAlias::Sharp
             && !(overprints && t.runs.iter().enumerate().map(&overprints_for_run).any(|(fill, stroke)| fill || stroke))
             && self.draw_type_edges(ctx, f, n, t, g, kept)
@@ -367,17 +388,22 @@ impl Renderer {
             // Colour bitmap glyphs paint themselves: the run's fill and stroke don't.
             for (image, to_text) in images.of(i) {
                 overprint(ctx, false);
-                self.draw_glyph_image(ctx, f, image, t.xf * *to_text);
+                self.draw_type_picture(ctx, f, &mut |r, ctx, f| r.draw_glyph_image(ctx, f, image, t.xf * *to_text));
             }
             for art in colours.of(i) {
                 overprint(ctx, false);
-                self.draw_colour_glyph(ctx, f, art, t.xf);
+                self.draw_type_picture(ctx, f, &mut |r, ctx, f| r.draw_colour_glyph(ctx, f, art, t.xf));
             }
             let path = g.run(i);
             let path = path.as_ref();
             if path.elements().is_empty() {
                 continue;
             }
+            let fill_opacity = if f.opts.coverage_opacity {
+                vectorcraft_doc::coverage::composite(run.style.fill_opacity, vectorcraft_color::BlendMode::Normal).0
+            } else {
+                run.style.fill_opacity
+            };
             ctx.set_transform(xf);
             ctx.set_fill_rule(peniko::Fill::NonZero);
             let normalized = f.opts.coverage_opacity.then(|| {
@@ -386,15 +412,23 @@ impl Renderer {
                 fill
             });
             let fill = normalized.as_ref().unwrap_or(&run.style.fill);
+            let blend = darken(overprint_fill);
+            let probed = f.probes_paint(fill, blend);
+            // For translucent overprinting type, darken the backdrop at the layer boundary,
+            // not just the transparent pixels inside the layer. A probe owns its own layer.
+            let layered = fill_opacity < 1.0 && !fill.is_none() && !probed;
+            if layered {
+                overprint(ctx, false);
+                ctx.set_transform(Affine::IDENTITY);
+                ctx.push_layer(None, Some(blend_mode(blend)), Some(fill_opacity), None, None);
+                ctx.set_transform(xf);
+            }
+            overprint(ctx, overprint_fill && !probed && !layered);
             if let vectorcraft_color::Paint::Gradient(gradient) = fill
                 && gradient.contour().is_some()
             {
-                overprint(ctx, run.style.overprint_fill);
-                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false));
+                self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, (true, false, false));
             } else {
-                let blend = darken(overprint_fill);
-                let probed = f.probes_paint(fill, blend);
-                overprint(ctx, overprint_fill && !probed);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     ctx.set_transform(f.view * t.xf);
                     if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
@@ -403,16 +437,18 @@ impl Renderer {
                     }
                 };
                 if probed {
-                    self.paint_probe(ctx, f, (1.0, blend), t.xf.transform_rect_bbox(path.bounding_box()), &mut draw);
+                    self.paint_probe(ctx, f, (fill_opacity, blend), t.xf.transform_rect_bbox(path.bounding_box()), &mut draw);
                 } else {
                     draw(self, ctx, &f.paint_frame(fill, blend));
                 }
+            }
+            if layered {
+                ctx.pop_layer();
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
                 let blend = darken(overprint_stroke);
                 let probed = f.probes_paint(&run.style.stroke, blend);
-                overprint(ctx, overprint_stroke && !probed);
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 let mut layer = run.style.stroke_layer();
@@ -420,13 +456,20 @@ impl Renderer {
                     (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
                     vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
                 }
+                let opacity = layer.opacity;
+                if probed {
+                    layer.opacity = 1.0;
+                } else if opacity < 1.0 {
+                    layer.blend = blend;
+                }
+                overprint(ctx, overprint_stroke && !probed && opacity >= 1.0);
                 let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
                     r.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
                 };
                 if probed {
                     let reach = super::paint::stroke_probe_reach(&layer, f.px, t.xf);
                     let area = t.xf.transform_rect_bbox(stroke.bounding_box().inflate(reach, reach));
-                    self.paint_probe(ctx, f, (1.0, blend), area, &mut draw);
+                    self.paint_probe(ctx, f, (opacity, blend), area, &mut draw);
                 } else {
                     draw(self, ctx, &f.paint_frame(&run.style.stroke, blend));
                 }
@@ -674,6 +717,10 @@ impl Renderer {
             for r in &mut ink.runs {
                 black(&mut r.style.fill);
                 black(&mut r.style.stroke);
+                // Paint at 0% opacity covers nothing.
+                for opacity in [&mut r.style.fill_opacity, &mut r.style.stroke_opacity] {
+                    *opacity = if *opacity > 0.0 { 1.0 } else { 0.0 };
+                }
             }
             for item in &mut inked.appearance.items {
                 black(item.paint_mut());
@@ -749,7 +796,7 @@ impl Renderer {
                         if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                             && g.contour().is_some()
                         {
-                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false));
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, (true, false, false));
                         } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
                             r.fill_shown(ctx, f, Cow::Borrowed(all), Outline::Fill(FillRule::NonZero));
                         }
@@ -875,8 +922,9 @@ fn character_overprints<'a>(
     let composite = f.opts.proof.as_ref().is_none_or(|p| p.separations.is_none());
     let white = std::cell::OnceCell::new();
     move |(i, run)| {
-        let fill = !run.style.fill.is_none();
-        let stroke = run.style.has_stroke();
+        // Paint at 0% opacity prints over nothing.
+        let fill = !run.style.fill.is_none() && run.style.fill_opacity > 0.0;
+        let stroke = run.style.has_stroke() && run.style.stroke_opacity > 0.0;
         if !(enabled && (fill || stroke)) {
             return (false, false);
         }
@@ -953,10 +1001,10 @@ fn type_paints(n: &Node, t: &TextObject, g: &TextGeom, opaque: bool) -> Option<V
         if g.run(i).elements().is_empty() {
             continue;
         }
-        let fill = (!run.style.fill.is_none()).then_some((TypePaint::Fill(i), &run.style.fill));
-        let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke));
-        for (p, paint) in [fill, stroke].into_iter().flatten() {
-            let solid = opaque && matches!(paint, vectorcraft_color::Paint::Solid { .. });
+        let fill = (!run.style.fill.is_none()).then_some((TypePaint::Fill(i), &run.style.fill, run.style.fill_opacity));
+        let stroke = run.style.has_stroke().then_some((TypePaint::Stroke(i), &run.style.stroke, run.style.stroke_opacity));
+        for (p, paint, opacity) in [fill, stroke].into_iter().flatten().filter(|(_, _, opacity)| *opacity > 0.0) {
+            let solid = opaque && opacity >= 1.0 && matches!(paint, vectorcraft_color::Paint::Solid { .. });
             // A run's fill and stroke overlap along every outline, so they never share a group. The
             // fill, when there is one, was added just before the stroke.
             let own_fill = matches!(p, TypePaint::Stroke(_)) && groups.last().is_some_and(|last| last.last() == Some(&TypePaint::Fill(i)));

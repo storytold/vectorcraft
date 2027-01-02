@@ -133,7 +133,7 @@ The producer and signer call into this repository:
 
 | Platform | Compile step (no secrets) | Trusted signing step (release checkout) | Check |
 |---|---|---|---|
-| Windows x86_64 | `pwsh packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly` | `packaging/windows/sign.ps1 -Required` | `nightly.ps1`'s PE, ProductName and version checks |
+| Windows x86_64 | `pwsh packaging/windows/package.ps1 -Arch x64 -Nightly -BuildOnly` | the shared craft-common-actions `sign.ps1 -Required` | `nightly.ps1`'s PE, ProductName and version checks |
 | macOS aarch64 | `bash packaging/macos/nightly.sh --arch aarch64` | `packaging/macos/nightly-sign.sh` (with `import-cert.sh`, `entitlements.plist`, `nightly.sh`) | `packaging/macos/nightly-verify.sh --expect signed --team` |
 | macOS x86_64 | `bash packaging/macos/nightly.sh --arch x86_64` | `packaging/macos/nightly-sign.sh` (with `import-cert.sh`, `entitlements.plist`, `nightly.sh`) | `packaging/macos/nightly-verify.sh --expect signed --team` |
 | Linux x86_64 | `bash packaging/linux/nightly.sh --arch x86_64` | the shared Linux signer | the shared `nightly_unix.py` isolation checks |
@@ -169,7 +169,9 @@ The build switch is `VECTORCRAFT_BUILD_CHANNEL=nightly-v1`, which `apps/vectorcr
 into `cfg(vectorcraft_nightly_v1)`; the identity is `VECTORCRAFT_VERSION`
 (`X.Y.Z-nightly.YYYYMMDD.<run>.<attempt>.g<sha12>`), also accepted from
 `VECTORCRAFT_OVERRIDE_VERSION`, which is the name this repository's packaging scripts already pass
-to cargo. A nightly build without that identity refuses to build.
+to cargo. A nightly build without that identity refuses to build. `apps/vectorcraft-cli/build.rs` reads
+the same variables, so the `vectorcraft-cli` of the Linux packages answers `--version` with
+`vectorcraft-cli <version>`.
 
 The executable answers `--version`, `-V` and the Launcher's `--launch-profile nightly-v1
 --profile-root <abs> --version` before root validation, logging, IPC or any window, with exactly

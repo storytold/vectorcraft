@@ -157,6 +157,18 @@ pub fn begin(root: Option<&Path>, version: &str, commit: Option<&str>) -> Result
     Ok(previous_unclean)
 }
 
+/// Shows the interruption notice in the status bar, unless a graphics, plug-in or hang message is up
+/// already. That message stays, and the next launch shows the notice.
+pub fn show_notice(app: &mut vectorcraft_ui_egui::VectorcraftApp) -> bool {
+    if !app.ui.status.is_empty() {
+        return false;
+    }
+    app.status(
+        "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
+    );
+    true
+}
+
 /// A window showed the interruption notice: a controlled return now clears the record.
 pub fn mark_notice_shown() {
     NOTICE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -212,6 +224,17 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn the_notice_waits_for_a_launch_without_another_message() {
+        let mut app = vectorcraft_ui_egui::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("A plug-in was turned off");
+        assert!(!show_notice(&mut app), "a notice that did not show is not marked as shown");
+        assert_eq!(app.ui.status, "A plug-in was turned off");
+        app.ui.status.clear();
+        assert!(show_notice(&mut app));
+        assert_ne!(app.ui.status, "");
     }
 
     #[test]

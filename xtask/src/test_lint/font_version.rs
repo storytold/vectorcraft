@@ -9,15 +9,15 @@
 //!
 //! The rule reads `assert_eq!` calls whose operands are both a read of such a value: the call, a
 //! local that starts as one, or a function or closure of the file that gives one. The value can be in
-//! `Some(..)`, or taken out with `unwrap()` or `expect(..)`. An `assert_ne!` counts for the versions of
-//! a view only ([`VIEWS`]): a test that changes the fonts itself says with `layout_inputs` that it did.
-//! A test is not reported when it, or a function of its file that it calls, holds the fonts or waits
-//! for them before the first read.
+//! `Some(..)` or `Option::Some(..)`, taken out with `unwrap()` or `expect(..)`, or the last expression of
+//! a plain block. An `assert_ne!` counts for the versions of a view only ([`VIEWS`]): a test that changes
+//! the fonts itself says with `layout_inputs` that it did. A test is not reported when it, or a function
+//! of its file that it calls, holds the fonts or waits for them before the first read.
 
 use std::cell::LazyCell;
 
-use super::flow::{Callable, Source, Span, callables, called, locals, receiver, source, unborrowed, value_of, whole_call};
-use super::{File, Hit, Rule, calls_at, closure_body_start, enclosing_open, macro_calls, matching, norm, skip_ws, split_args};
+use super::flow::{Callable, Source, Span, callables, called, closure_body, is_some, locals, receiver, source, unborrowed, value_of, whole_call};
+use super::{File, Hit, Rule, block_tail, calls_at, enclosing_open, macro_calls, matching, norm, skip_turbofish, skip_ws, split_args, words};
 
 /// The functions whose value holds the generation of the shared font database.
 const READS: &[&str] = &["body_version", "control_version", "layout_inputs", "shared_layout_inputs"];
@@ -48,43 +48,59 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             }
             let (Some(first), Some(last)) = (read(file, &all, left, 0), read(file, &all, right, 0)) else { continue };
             // The same local on both sides is one read.
-            if first.0 == last.0 || first.1 != last.1 || !equal && !VIEWS.contains(&first.1) {
+            if first.at == last.at || first.name != last.name || !equal && !VIEWS.contains(&first.name) {
                 continue;
             }
             // Fonts held after the first read can have changed since it.
-            if holds(file, &all, (t.open, first.0.min(last.0).max(t.open)), &mut vec![]) {
+            if holds(file, &all, (t.open, first.at.min(last.at).max(t.open)), &mut vec![]) {
                 continue;
             }
-            let note = format!("two reads of `{}`, which the scan of the system's fonts can change between them", first.1);
+            let note = format!("two reads of `{}`, which the scan of the system's fonts can change between them", first.name);
             let mut hit = file.hit(a.at, Rule::FontVersion, &t.name, note);
             hit.last = file.lines.of(right.1);
-            hit.gates.extend([first.0, last.0].map(|at| file.lines.of(at)));
+            hit.gates.extend([first.call, first.at, last.call, last.at].map(|at| file.lines.of(at)));
             hits.push(hit);
         }
     }
     hits
 }
 
-/// Where the operand reads one of [`READS`], and which.
-fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<(usize, &'static str)> {
+/// A read of one of [`READS`].
+struct Read {
+    name: &'static str,
+    /// What the test calls for it: the read itself, a function or closure of the file, or one of [`RUNS`].
+    call: usize,
+    /// Where the value is read: inside the callback for one of [`RUNS`], else at `call`.
+    at: usize,
+}
+
+/// The read of one of [`READS`] that the operand gets its value from.
+fn read(file: &File, all: &[Callable], span: Span, depth: usize) -> Option<Read> {
     let m = &file.m;
     if depth > DEPTH {
         return None;
     }
+    // `{ version(app) }`
+    let (from, to) = unborrowed(m, span);
+    let span = block_tail(m, from, to);
     if let Some(value) = optional(m, span) {
         return read(file, all, value, depth + 1);
     }
     if let Some((at, name)) = whole_call(m, span) {
         if let Some(own) = READS.iter().find(|own| **own == name) {
-            return Some((at, *own));
+            return Some(Read { name: own, call: at, at });
         }
-        let value = match called(file, all, &name, at)[..] {
-            [callee] => value_of(m, &all[callee]),
-            [] if RUNS.contains(&name.as_str()) => callback(m, span),
-            _ => None,
-        }?;
-        let (place, own) = read(file, all, value, depth + 1)?;
-        return Some((if (value.0..value.1).contains(&place) { at } else { place }, own));
+        let (value, is_callback) = match called(file, all, &name, at)[..] {
+            [callee] => (value_of(m, &all[callee])?, false),
+            [] if RUNS.contains(&name.as_str()) => (callback(m, span)?, true),
+            _ => return None,
+        };
+        let inner = read(file, all, value, depth + 1)?;
+        if !(value.0..value.1).contains(&inner.at) {
+            return Some(inner);
+        }
+        // Each call of a function of the file reads the value once more. A callback is a part of the code around the call.
+        return Some(Read { name: inner.name, call: at, at: if is_callback { inner.at } else { at } });
     }
     let names = locals(m, span);
     let [(at, name)] = names.as_slice() else { return None };
@@ -102,8 +118,8 @@ fn optional(m: &[u8], span: Span) -> Option<Span> {
     let (from, to) = unborrowed(m, span);
     let ends = |open: usize| matching(m, open).is_some_and(|close| close + 1 == to);
     // `calls_at` leaves `Some` out.
-    if m[from..to].starts_with(b"Some") {
-        let open = skip_ws(m, from + "Some".len());
+    if let Some(end) = words(m, b"Some", from, to).first().map(|at| at + "Some".len()).filter(|&end| is_some(&norm(&m[from..end]))) {
+        let open = skip_turbofish(m, skip_ws(m, end));
         if m.get(open) == Some(&b'(') && ends(open) {
             // A comma can follow the value.
             return split_args(m, open + 1, to - 1).into_iter().next();
@@ -115,20 +131,12 @@ fn optional(m: &[u8], span: Span) -> Option<Span> {
     Some(receiver(m, at)).filter(|value| value.0 == from)
 }
 
-/// The value of the closure without parameters that the call in `span` ends with (`in_language(lang, || version(app))`),
-/// when its body is one expression.
+/// The body of the closure that the call in `span` ends with: `in_language(lang, || version(app))`.
 fn callback(m: &[u8], span: Span) -> Option<Span> {
     let (_, to) = unborrowed(m, span);
     let open = enclosing_open(m, to - 1)?;
-    let (from, end) = split_args(m, open + 1, to - 1).into_iter().rfind(|&(from, end)| !m[from..end].trim_ascii().is_empty())?;
-    let from = skip_ws(m, from);
-    if !m[from..end].starts_with(b"||") {
-        return None;
-    }
-    let body = closure_body_start(m, from + 1, end);
-    let last = from + m[from..end].trim_ascii_end().len() - 1;
-    let (body, end) = if m.get(body) == Some(&b'{') && matching(m, body) == Some(last) { (body + 1, last) } else { (body, end) };
-    (!m[body..end].contains(&b';')).then_some((body, end))
+    let last = split_args(m, open + 1, to - 1).into_iter().rfind(|&(from, end)| !m[from..end].trim_ascii().is_empty())?;
+    Some((closure_body(m, last)?, last.1))
 }
 
 /// Whether the code in `span`, or a function of the file that it calls, calls one of [`HOLDS`].
@@ -206,6 +214,15 @@ mod tests {
             (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), Some(7))"), 0),
             (test("", "assert_eq!(before.is_some(), true)"), 0),
             (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), Some(before,))"), 1),
+            (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), Option::Some(before))"), 1),
+            (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), ::std::option::Option::Some::<u64>(before))"), 1),
+            (test(".unwrap()", "assert_eq!(super::control_version(&app, &ctx), Option::Some(7))"), 0),
+            // The value of a block is its last expression.
+            (test(".unwrap()", "assert_eq!({ super::control_version(&app, &ctx) }.unwrap(), before)"), 1),
+            (test(".unwrap()", "assert_eq!((super::control_version(&app, &ctx)).unwrap(), before)"), 1),
+            (test("", "assert_eq!(&{ app.draw(); super::control_version(&app, &ctx) }, &before)"), 1),
+            (test(".unwrap()", "assert_eq!({ super::control_version(&app, &ctx); 7 }, before)"), 0),
+            (test(".unwrap()", "assert_eq!(if ready { super::control_version(&app, &ctx) } else { shown }.unwrap(), before)"), 0),
             (test("", "assert_eq!(in_language(lang, || before), before)"), 0),
             (test("", "let saved = || in_language(lang, || before);\nassert_eq!(saved(), before)"), 0),
             (format!("let before = {has_version};\nassert_eq!({has_version}, before);"), 0),
@@ -215,10 +232,31 @@ mod tests {
             (format!("let _steady = crate::testing::steady_inputs();\n{in_language}assert_eq!(version(Lang::EN), english);"), 0),
             (in_language.replace("control_version", "title_version") + "assert_eq!(version(Lang::EN), english);", 0),
             (in_language.replace("|| ", "|| { ").replace("\"))", "\") })") + "assert_eq!(version(Lang::EN), english);", 1),
+            (test("", "assert_eq!(in_language(lang, || { app.draw(); super::control_version(&app, &ctx) }), before)"), 1),
+            (in_language.replace("|| ", "move || ") + "assert_eq!(version(Lang::EN), english);", 1),
+            (in_language.replace("|| ", "move || -> u64 { ").replace("\"))", "\") })") + "assert_eq!(version(Lang::EN), english);", 1),
             // A closure that another function gets does not have to run at each call.
             (in_language.replace("in_language(lang, ", "cell.get_or_init(") + "assert_eq!(version(Lang::EN), english);", 0),
             (in_language.replace("in_language(lang, ", "OnceLock::get_or_init(&cell, ") + "assert_eq!(version(Lang::EN), english);", 0),
         ] {
+            assert_eq!(in_test(&body), hits, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_wait_in_a_callback_counts_for_the_reads_after_it() {
+        let read = "control_version(&app, &ctx)";
+        let wait = "app.fonts.family_list();";
+        for (first, second, hits) in [
+            (format!("in_language(lang, || {{ {wait} {read} }})"), read.to_owned(), 0),
+            (format!("in_language(lang, || {{ {wait} let version = {read}; version }})"), read.to_owned(), 0),
+            (format!("in_language(lang, || in_language(other, || {{ {wait} {read} }}))"), read.to_owned(), 0),
+            (format!("in_language(lang, || {{ app.draw(); {read} }})"), read.to_owned(), 1),
+            // The wait comes after the first read.
+            (format!("in_language(lang, || {{ let version = {read}; {wait} version }})"), read.to_owned(), 1),
+            (read.to_owned(), format!("in_language(lang, || {{ {wait} {read} }})"), 1),
+        ] {
+            let body = format!("let before = {first};\nassert_eq!({second}, before);");
             assert_eq!(in_test(&body), hits, "{body}");
         }
     }
@@ -262,5 +300,9 @@ mod tests {
         let allowed = src.replace("assert_eq!(", "// test-lint: allow font-version the scan has ended\nassert_eq!(");
         assert_ne!(src, allowed);
         assert!(hits(&allowed).is_empty());
+        let callback = "#[test]\nfn t() {\nlet before = in_language(lang, || {\n    app.draw();\n    control_version(&app, &ctx)\n});\nassert_eq!(control_version(&app, &ctx), before);\n}\n";
+        let found = hits(callback);
+        let touched: Vec<usize> = (1..=8).filter(|&line| touches(&found[0], Some(&[line].into()))).collect();
+        assert_eq!(touched, [3, 5, 7], "the call with the callback, the read in it and the assertion");
     }
 }

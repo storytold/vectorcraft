@@ -8,6 +8,7 @@ use vectorcraft_doc::appearance::{MAX_RASTERIZE, effects_paint_without_input};
 use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::random_transform::RASTER_BEFORE;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
+use vectorcraft_doc::symbol_overrides::shared_art_in_images;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, ImageMarks, Node, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Vec2};
@@ -1277,9 +1278,8 @@ impl ImageRoom {
     /// The room for a list of effects that no other image is around.
     const WHOLE: Self = Self { draws: MAX_IMAGE_DRAWS, each: 1, images: 0 };
 
-    /// The room for the images that the own effects of `n` place, next to those around the symbol
-    /// instances and inline graphics whose art `n` is in ([`ImageMarks::symbol_images`]). All of it when
-    /// no such image is around `n`: the list `n` had before its images were placed was counted as a whole.
+    /// Room for `n`'s own images, including placements around the art that contains it.
+    /// Placements from `n`'s own list already count together.
     fn in_symbols(n: &Node) -> Self {
         match n.extras().image_marks.as_deref().filter(|marks| marks.symbol_images > 0) {
             Some(marks) => Self { draws: MAX_IMAGE_DRAWS, each: marks.draws.max(1), images: marks.symbol_images },
@@ -1615,6 +1615,17 @@ pub fn staged(n: &Node, at: &[usize]) -> Node {
     marks.images = marks.images.saturating_add(usize::from(!at.is_empty()));
     let mut stage = n.clone();
     hide(&mut stage.appearance.effects, at);
+    if !at.is_empty()
+        && crate::reshape::images_as_whole(n)
+        && let Some(children) = n.children()
+    {
+        // Members already count any enclosing placements. Add this one.
+        stage.extras_mut().image_marks = Some(Box::new(ImageMarks { draws: places, images: 1, ..Default::default() }));
+        let children = children.iter().map(|c| shared_art_in_images(c, &stage).map_or_else(|| Arc::clone(c), Arc::new)).collect();
+        if let Some(slot) = stage.children_mut() {
+            *slot = children;
+        }
+    }
     stage.extras_mut().image_marks = Some(Box::new(marks));
     stage
 }

@@ -603,6 +603,38 @@ mod unchanged_tests {
 
     include!("../tests/support/dialogs/three_d/unchanged_tests.rs");
 
+    /// The dialog opens with the numbers and switches that the effect draws with, whichever way a file stores
+    /// them. Opening it and its OK without an edit keep the stored values and record no undo step.
+    #[test]
+    fn the_three_d_dialog_opens_with_the_values_that_the_effect_draws_with() {
+        let effect = vectorcraft_effects::EXTRUDE;
+        for (depth, cap) in [(json!(30.0), json!(false)), (json!("30 pt"), json!(0))] {
+            let mut h = existing_effect(effect);
+            let node = h.app().session.active().unwrap().selection.objects[0];
+            {
+                let mut app = h.app();
+                let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+                let stored = &mut doc.node_mut(node).unwrap().appearance.effects[0].params;
+                stored["depth"] = depth.clone();
+                stored["cap"] = cap.clone();
+            }
+            h.app().run("effect.dialog", json!({"effect": effect, "index": 0, "item": null})).unwrap();
+            let fields = h.fields();
+            assert_eq!((fields.number("depth"), fields.bool("cap")), (Some(30.0), Some(false)), "{depth} {cap}");
+            let state = |h: &ThreeD| {
+                let app = h.app();
+                let st = app.session.active().unwrap();
+                (st.doc.node(node).unwrap().appearance.effects[0].params.clone(), st.history.undo.len())
+            };
+            let opened = state(&h);
+            assert_eq!((&opened.0["depth"], &opened.0["cap"]), (&depth, &cap));
+            h.settle();
+            h.ok();
+            assert!(h.app().three_d_dialog.is_none(), "OK closes the dialog");
+            assert_eq!(state(&h), opened, "{depth} {cap}");
+        }
+    }
+
     #[test]
     fn refused_three_d_preview_confirmation_retries_the_same_draft() {
         let effect = vectorcraft_effects::CLASSIC_EXTRUDE;

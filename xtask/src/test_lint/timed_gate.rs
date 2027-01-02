@@ -32,7 +32,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     }
     let waits = calls_at(m, 0, m.len()).into_iter().filter(|(_, name, method)| *method && name == "recv_timeout");
     waits
-        .filter(|&(at, ..)| in_regions(&file.regions, at) && in_a_fake(m, at) && fails(m, at))
+        .filter(|&(at, ..)| in_regions(&file.regions, at) && reports(m, at))
         .map(|(at, ..)| {
             let (from, _) = receiver(m, at);
             let mut hit = file.hit(from, Rule::TimedGate, file.test_at(at), "a fake holds a thread for the test with a time limit".to_owned());
@@ -40,6 +40,11 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             hit
         })
         .collect()
+}
+
+/// Whether the rule reports the call at `at` when it is in test code.
+pub(super) fn reports(m: &[u8], at: usize) -> bool {
+    m[at..].starts_with(b"recv_timeout") && in_a_fake(m, at) && fails(m, at)
 }
 
 /// Whether the code at `at` is in an `impl Trait for Type`, other than one of `Drop`.

@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 use craft::font_catalog::{Catalog, FontEnv, Limits, Os, Source};
@@ -10,7 +9,7 @@ use super::*;
 /// Inter, Source Serif 4 and JetBrains Mono, and no font of the computer.
 fn catalog() -> Arc<Catalog> {
     let catalog = Arc::new(Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false));
-    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    let fonts = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
     for file in ["Inter-Regular.ttf", "SourceSerif4-Regular.ttf", "JetBrainsMono-Regular.ttf"] {
         catalog.add_bytes(std::fs::read(fonts.join(file)).unwrap(), Source::Bundled, &Limits::default()).unwrap();
     }
@@ -118,7 +117,8 @@ fn a_family_the_font_list_leaves_out_is_no_member() {
     let mut rig = Rig::new();
     let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
     let (name, private) = (utf16("JetBrains"), utf16(".etBrains"));
-    let mut font = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
+    let mut font =
+        std::fs::read(vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
     while let Some(at) = font.windows(name.len()).position(|bytes| bytes == name) {
         font[at..at + name.len()].copy_from_slice(&private);
     }

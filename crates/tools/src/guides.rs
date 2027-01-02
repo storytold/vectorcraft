@@ -82,7 +82,9 @@ pub(crate) use snap::DRAWING_GATHERS;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
+pub(crate) use snap::{
+    SnapSettings, SnappedObject, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point, snap_reference_point_onto,
+};
 use targets::Kind;
 pub(crate) use targets::{ArtWithoutGuides, PIXEL_ALIGNED, ShownTargets, is_whole};
 pub use targets::{SnapArt, SnapScope, Targets};

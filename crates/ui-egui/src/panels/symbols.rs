@@ -317,22 +317,22 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
+    // A shortcut does not edit a nested instance's symbol.
+    let edit_name = tl!("Edit Symbol");
+    let edit_tip = if nested.is_none() { crate::menus::name_with_keys(app, edit_name, "symbol.edit") } else { edit_name.to_owned() };
+    let reset_tip = crate::menus::name_with_keys(app, tl!("Reset Transformation"), "symbol.instance.resetTransform");
     // PLAN: assumed `crate::chrome::rank::GROUP: u8` (ch.P9, chrome-w16).
     let mut shown = craft::ui::layout_components::Row::new().fit_rank(crate::chrome::rank::GROUP).show(ui, |ui, _| {
         Divider::vertical().show(ui);
         // Edit Symbol: the instances' symbol in symbol editing mode, when they share one.
         let edit = !shared.is_empty()
-            && IconButton::new(IconSpec::svg(IconId::new("dc-place-symbol")))
-                .label(tl!("Edit Symbol"))
-                .tooltip(tl!("Edit Symbol"))
-                .show(ui)
-                .clicked();
+            && IconButton::new(IconSpec::svg(IconId::new("dc-place-symbol"))).label(edit_name).tooltip(edit_tip.clone()).show(ui).clicked();
         // The select reports a pick of another symbol only.
         let replace = Field::new(tl!("Replace:"))
             .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), entries.as_slice()).show(ui))
             .inner
             .and_then(|out| out.events.committed().cloned());
-        let reset = Button::new(tl!("Reset")).tooltip(tl!("Reset Transformation")).enabled(transformed).show(ui).clicked();
+        let reset = Button::new(tl!("Reset")).tooltip(reset_tip.clone()).enabled(transformed).show(ui).clicked();
         (edit, replace, reset)
     });
     let (edit, replace, reset) = shown.settle(|_, picked| std::mem::take(picked)).unwrap_or_default();
@@ -354,7 +354,7 @@ struct SymbolSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
-    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    /// What the thumbnails show besides the document ([`super::picture_key`]).
     pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's symbols are fixed")]
     doc: &'a Document,
@@ -419,6 +419,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let browser_id = ui.make_persistent_id(("symbols-browser", in_place));
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
+    crate::graphics::note_drawing(ui.ctx(), list);
     // A symbol dragged from this panel's list, of the contents of the document it shows.
     let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
     let svg = |name: &'static str| IconSpec::svg(IconId::new(name));
@@ -769,7 +770,7 @@ fn select_unused(app: &mut VectorcraftApp) -> Result<Value, String> {
     let r = app.run("symbol.unused", json!({}))?;
     let unused: Vec<String> = serde_json::from_value(r["names"].clone()).unwrap_or_default();
     if unused.is_empty() {
-        app.status(tl!("No unused symbols"));
+        app.status("No unused symbols");
     }
     set_picks(app, unused);
     Ok(Value::Null)

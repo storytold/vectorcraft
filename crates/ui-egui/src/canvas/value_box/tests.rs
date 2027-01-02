@@ -221,9 +221,46 @@ fn a_failed_copy_after_the_paste_was_pressed_leaves_its_read_alone() {
     let (mut app, _ctx) = after_a_failed_copy();
     let failed = FailedCopy::latest(&app);
     assert!(failed.is_some(), "the copy's formats were not written");
-    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), None).as_deref(), Some("99"));
-    assert_eq!(read_text(&mut app, Some(b"77".to_vec()), None).as_deref(), Some("77"));
-    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), failed).as_deref(), Some("25"));
+    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), None, false).as_deref(), Some("99"));
+    assert_eq!(read_text(&mut app, Some(b"77".to_vec()), None, false).as_deref(), Some("77"));
+    assert_eq!(read_text(&mut app, Some(b"99".to_vec()), failed, false).as_deref(), Some("25"));
+}
+
+/// The hosts give a paste event's text LF line ends: a clipboard text with CRLF line ends still counts as the one that a
+/// failed Copy found, so the paste takes that copy's text. Another line stays another text.
+#[test]
+fn a_paste_event_with_other_line_ends_takes_the_failed_copy_s_text() {
+    for (delivered, expected) in [("99\n7", "25"), ("99\r\n7", "25"), ("99\n8", "99\n8")] {
+        let services = crate::Services { clipboard: Some(Box::new(HeldOpen("99\r\n7".into()))), ..Default::default() };
+        let (mut app, _ctx) = after_a_failed_copy_with(services);
+        let failed = FailedCopy::latest(&app);
+        assert!(failed.is_some(), "the copy's formats were not written");
+        assert_eq!(read_text(&mut app, Some(delivered.as_bytes().to_vec()), failed, true).as_deref(), Some(expected), "{delivered:?}");
+        assert_eq!(app.unwritten_copy_unchecked().is_some(), expected == "25", "{delivered:?}");
+    }
+}
+
+/// After a failed Copy over a text with CRLF line ends, a paste event brings that text with LF line ends and types the
+/// copy's text. A read of the clipboard that finds LF line ends finds another app's copy: it types that text and drops
+/// the failed Copy.
+#[test]
+fn other_line_ends_are_another_copy_only_in_a_read_of_the_clipboard() {
+    for (event, text, expected) in [(true, "99\n7", "125"), (false, "99\r\n7", "125"), (false, "99\n7", "199")] {
+        let services = crate::Services { clipboard: Some(Box::new(HeldOpen("99\r\n7".into()))), ..Default::default() };
+        let (mut app, ctx) = after_a_failed_copy_with(services);
+        place_first_point(&mut app, &ctx);
+        let jobs = manual_jobs(&ctx);
+        step(&mut app, &ctx, key(Key::Num1, "1"));
+        if event {
+            step(&mut app, &ctx, vec![Event::Paste(text.into())]);
+        } else {
+            press_paste(&mut app, &ctx, 10.0, text, vec![]);
+            assert!(jobs.run_all() > 0, "the clipboard read was queued");
+            step(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(shown(&mut app).unwrap()[0].text, expected, "event {event}, {text:?}");
+        assert_eq!(app.unwritten_copy_unchecked().is_some(), expected == "125", "event {event}, {text:?}");
+    }
 }
 
 /// A paste queued behind a running read still types the text of the failed Copy it was pressed after, when another Copy
@@ -356,7 +393,7 @@ fn a_waiting_paste_types_the_same_text_copied_as_its_read_starts() {
     press_paste(&mut app, &ctx, 10.0, "42", vec![]);
     app.clipboard = craft::platform::clipboard::Clipboard::new(CopiedAgain(changes.clone()));
     let latest = app.clipboard_publishing.latest();
-    app.canvas.value_reads.pending.push(PendingPaste { stage: Stage::Waiting(latest), failed: None, canceled: false });
+    app.canvas.value_reads.pending.push(PendingPaste { stage: Stage::Waiting(latest), failed: None, delivered: false, canceled: false });
     start_reads(&mut app, &ctx);
     assert!(changes.load(Ordering::SeqCst) > 7, "another app copied as the read started");
     assert!(app.canvas.value_reads.pending[1].failed.is_none(), "the paste does not take the failed Copy's text");

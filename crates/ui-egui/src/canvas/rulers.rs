@@ -3,7 +3,7 @@
 
 use craft::behavior::{Axis, CanvasView, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabels, Ticks};
 use craft::ui::canvas::{CanvasRulers, GuideDrag, LABEL_STEP_MIN, RulerText, Rulers, RulersOutput};
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, Entry};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft_geom::{Point, Vec2};
 use egui::{Context, Ui};
@@ -35,13 +35,18 @@ const UNITS: [UnitKind; Unit::ALL.len()] = [
 ];
 
 /// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
-fn unit_of(kind: UnitKind) -> Option<Unit> {
+pub(crate) fn unit_of(kind: UnitKind) -> Option<Unit> {
     Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
 }
 
 /// The units the rulers' menu lists.
 pub(crate) fn units() -> &'static [UnitKind] {
     &UNITS
+}
+
+/// The same choices on W and H, named as in the document's Units list.
+pub(crate) fn size_units() -> Vec<Entry<UnitKind>> {
+    Unit::ALL.into_iter().map(|unit| Entry::new(unit_kind(unit), tl!(unit.label()))).collect()
 }
 
 /// The Units ▸ Type unit as the lengths type fields show.
@@ -59,10 +64,14 @@ fn axis(unit: Unit, per_doc: f64) -> RulerText {
     RulerText::new(RulerUnits::new(per_doc, Ticks::decimal(unit == Unit::Pixels)).with_labels(TickLabels::Signed), unit_kind(unit))
 }
 
+/// An axis of a length field, measured in `unit` against the document's points.
+pub(crate) fn length_axis(unit: Unit) -> RulerText {
+    axis(unit, 1.0 / unit.points())
+}
+
 /// Both axes in the General unit, from the ruler origin.
 fn document(app: &VectorcraftApp) -> (RulerText, RulerText, Point) {
-    let unit = app.session.general_unit();
-    let text = axis(unit, 1.0 / unit.points());
+    let text = length_axis(app.session.general_unit());
     (text, text, app.ruler_origin())
 }
 
@@ -224,8 +233,10 @@ pub(super) fn apply(app: &mut VectorcraftApp, ui: &Ui, out: &RulersOutput, snapp
         // The button went up with no release or cancel reported (the canvas it began on is gone).
         zero_cancel(app, ui);
     }
-    if let Some(unit) = out.unit_picked.and_then(unit_of) {
-        run(app, "document.setUnits", json!({ "units": unit.label() }));
+    if let Some(unit) = out.unit_picked.and_then(unit_of)
+        && let Err(e) = crate::workspaces::options::pick_general_unit(app, unit)
+    {
+        app.status(e);
     }
 }
 

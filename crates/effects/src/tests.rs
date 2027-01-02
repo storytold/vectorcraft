@@ -2856,9 +2856,12 @@ fn outline_stroke_uses_context_stroke() {
     let out = apply_geometry_with(&[fx("path.outlineStroke", json!({}))], &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
     let b = out.bounds().unwrap();
     assert!(close(b.width(), 110.0, 0.1), "{b:?}");
-    // An explicit width overrides the weight; without a stroke a plain 1 pt one is outlined.
-    let out = apply_geometry_with(&[fx("path.outlineStroke", json!({"width": 4}))], &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
-    assert!(close(out.bounds().unwrap().width(), 104.0, 0.1));
+    // An explicit width overrides the weight, as text too; without a stroke a plain 1 pt one is outlined.
+    for width in [json!(4), json!("4 pt")] {
+        let effects = [fx("path.outlineStroke", json!({"width": width}))];
+        let out = apply_geometry_with(&effects, &square(), Rect::new(0.0, 0.0, 100.0, 100.0), &ctx);
+        assert!(close(out.bounds().unwrap().width(), 104.0, 0.1), "{width}");
+    }
     let out = run("path.outlineStroke", json!({}), &square());
     assert!(close(out.bounds().unwrap().width(), 101.0, 0.1));
 }
@@ -3145,6 +3148,19 @@ fn scribble_does_not_cross_holes() {
     }
     // The bar below the notch is still hatched.
     assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
+    // An arch (opening at the bottom, the notch x 30..70 from y 10): the third row (y 12.5) is the
+    // first with two spans. The line of the bar goes on in one of them, and not across to the other.
+    let arch = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (70.0, 100.0), (70.0, 10.0), (30.0, 10.0), (30.0, 100.0), (0.0, 100.0)];
+    let arch = PathData::single(SubPath::polyline(&arch.map(|(x, y)| Point::new(x, y)), true));
+    let params = json!({"angle": 0, "variation": 0, "curviness": 0, "strokeWidth": 2, "spacing": 5});
+    let out = run("stylize.scribble", params, &arch).to_bezpath();
+    assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(0.0, 10.0)), 0, "the bar's line goes on in the left side");
+    for x in [15.0, 85.0] {
+        assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(x, 12.5)), 0, "the side at x {x} is hatched");
+    }
+    for y in [12.5, 17.5, 52.5] {
+        assert_eq!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, y)), 0, "scribble covers the notch at y {y}");
+    }
 }
 
 /// Scribble stops at the count that passes the steps left for 3D geometry, in the middle of a row
@@ -3169,10 +3185,36 @@ fn scribble_stops_at_the_steps_left() {
     let (nothing, row) = within(0);
     assert!(nothing && row >= u64::from(COLUMNS) * 4, "{row}");
     // The first span of the second row looks at the lines of the first row, then at every edge for
-    // each of them. Refused at either count, it is the last span that counts.
+    // the nearest of them. Refused at either count, it is the last span that counts.
     let lines = u64::from(COLUMNS);
     assert_eq!(within(2 * row + lines - 1), (true, 2 * row + lines));
     assert_eq!(within(2 * row + lines), (true, 3 * row + lines));
+    // That line fits, so the second span looks at no edge for the others: it looks at the lines again,
+    // and then at every edge for the line of its own column.
+    assert_eq!(within(3 * row + lines), (true, 3 * row + 2 * lines));
+    assert_eq!(within(3 * row + 2 * lines), (true, 4 * row + 2 * lines));
+}
+
+/// A span joins the nearest line whose join stays inside the shape, the earlier of two at the same
+/// distance, and the lines farther away than that one are not tested.
+#[test]
+fn scribble_joins_the_nearest_line_that_fits() {
+    use std::cell::RefCell;
+    let lines = [(9.0, 0), (4.0, 3), (1.0, 2), (4.0, 1), (6.0, 4)];
+    let join = |blocked: &[usize]| {
+        let tested = RefCell::new(vec![]);
+        let pick = crate::stylize::nearest_join(&mut lines.to_vec(), 7, |k| {
+            tested.borrow_mut().push(k);
+            blocked.contains(&k)
+        });
+        (pick, tested.into_inner())
+    };
+    assert_eq!(join(&[]), (Ok(Some(2)), vec![2]));
+    assert_eq!(join(&[2]), (Ok(Some(1)), vec![2, 1]));
+    assert_eq!(join(&[2, 1, 3]), (Ok(Some(4)), vec![2, 1, 3, 4]));
+    assert_eq!(join(&[0, 1, 2, 3, 4]), (Ok(None), vec![2, 1, 3, 4, 0]));
+    // Each test counts every edge: with room for two, the third is refused.
+    assert_eq!(vectorcraft_three_d::within_geometry_work(14, || join(&[2, 1])), (Err(()), vec![2, 1]));
 }
 
 #[test]
@@ -3208,6 +3250,20 @@ fn scribble_keeps_its_outline_when_normalization_exceeds_the_budget() {
         assert_ne!(outline.winding(Point::from(p)), 0, "missing wide stroke at {p:?}");
     }
     assert_eq!(outline.winding(Point::new(-600.0, 100.0)), 0);
+}
+
+/// Measuring an object and then painting it cleans up the outline of its scribble, or of its outlined
+/// stroke, once.
+#[test]
+fn an_effect_cleans_up_the_same_outline_once() {
+    use vectorcraft_doc::stroke_geometry::regions_made;
+    for (id, params) in [("stylize.scribble", json!({"seed": 7103})), ("path.outlineStroke", json!({"width": 7.103}))] {
+        let before = regions_made();
+        let measured = run(id, params.clone(), &square());
+        assert_eq!(regions_made() - before, 1, "{id}");
+        assert_eq!(run(id, params, &square()), measured, "{id}");
+        assert_eq!(regions_made() - before, 1, "{id} again");
+    }
 }
 
 #[test]
@@ -3299,9 +3355,47 @@ fn scribble_angle_is_stored_above_minus_180_and_up_to_180() {
     for (given, stored) in [(270.0, -90.0), (-180.0, 180.0), (180.0, 180.0), (540.0, 180.0), (-270.0, 90.0), (-200.0, 160.0)] {
         assert_eq!(new_effect("stylize.scribble", &json!({"angle": given})).unwrap().params["angle"].as_f64(), Some(stored), "{given}");
     }
+    assert_eq!(upgrade_params("stylize.scribble", &json!({"angle": "270 deg"})), json!({"angle": -90.0}));
     // An angle in range is kept as given; other effects' angles are not changed.
     assert_eq!(upgrade_params("stylize.scribble", &json!({"angle": 45})), json!({"angle": 45}));
     assert_eq!(upgrade_params("distort.twist", &json!({"angle": 270})), json!({"angle": 270}));
+}
+
+/// The earlier perspective and light of a 3D effect are upgraded from text as from numbers: a light 60°
+/// up in front of the eye, and the perspective of full strength.
+#[test]
+fn earlier_3d_values_stored_as_text_are_upgraded_as_numbers() {
+    for params in [
+        json!({"lightAzimuth": 0, "lightElevation": 60, "perspective": 100}),
+        json!({"lightAzimuth": "0", "lightElevation": "60 deg", "perspective": "100 %"}),
+    ] {
+        let p = upgrade_params(crate::REVOLVE, &params);
+        let read = |key: &str| p[key].as_f64().unwrap();
+        assert!(close(read("lightRotation"), 90.0, 1e-9) && close(read("lightHeight"), 30.0, 1e-9), "{p}");
+        assert!(close(read("perspectiveAngle"), 51.3178, 1e-3), "{p}");
+    }
+}
+
+/// Text that an effect reads as a number becomes that number, and a number that it reads as a switch the
+/// switch. A value that the effect draws with its default for stays as it is.
+#[test]
+fn drawn_params_hold_the_numbers_and_switches_that_the_effect_draws_with() {
+    for (id, key, stored, drawn) in [
+        ("blur.gaussian", "radius", json!("8 pt"), json!(8.0)),
+        ("blur.gaussian", "radius", json!(8), json!(8)),
+        ("blur.gaussian", "radius", json!("wide"), json!("wide")),
+        ("blur.gaussian", "linear", json!(1), json!(true)),
+        ("path.outlineStroke", "width", json!("30 pt"), json!(30.0)),
+        ("path.outlineStroke", "onArt", json!(0), json!(false)),
+        ("distort.transform", "objects", json!(0), json!(false)),
+        ("pathfinder.divide", "removeUnpainted", json!(1), json!(true)),
+        ("pathfinder.subtract", "afterPaint", json!(0), json!(false)),
+        ("pathfinder.divide", "precision", json!("5 pt"), json!("5 pt")),
+        (crate::EXTRUDE, "depth", json!("30 pt"), json!(30.0)),
+        (crate::EXTRUDE, "environmentRotation", json!("90"), json!("90")),
+    ] {
+        assert_eq!(drawn_params(id, &json!({ key: stored }))[key], drawn, "{id} {key}: {stored}");
+    }
 }
 
 /// A Warp or Twist with `strokeBounds` bends the path in the box of what its strokes paint, and one on
@@ -3548,6 +3642,7 @@ fn rasterize_compose_leaves_the_raster_alone_when_the_sizes_do_not_fit() {
         px: 1.0,
         center: Point::new(1.0, 1.0),
         size: craft_geom::Vec2::new(2.0, 2.0),
+        painted: None,
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::SQRT_2,
@@ -3597,6 +3692,7 @@ fn rasterize_compose_samples_the_grid_it_is_given() {
         px: 1.0,
         center: Point::new(0.5, 0.5),
         size: craft_geom::Vec2::new(1.0, 1.0),
+        painted: None,
         channels: pixel::Channels::Rgb,
         line: 1.0,
         extent: std::f64::consts::FRAC_1_SQRT_2,
@@ -3637,6 +3733,7 @@ fn rasterize_compose_reads_a_part_far_from_the_corner() {
             px: 1.0,
             center: Point::new(0.5, 0.5),
             size: craft_geom::Vec2::new(1.0, 1.0),
+            painted: None,
             channels: pixel::Channels::Rgb,
             line: 1.0,
             extent: std::f64::consts::FRAC_1_SQRT_2,
@@ -3668,6 +3765,7 @@ fn rasterize_bitmap_on_nothing_is_black_and_clear_at_any_zoom() {
             px,
             center: bounds.center(),
             size: bounds.size().to_vec2(),
+            painted: None,
             channels: pixel::Channels::Rgb,
             line: 1.0,
             extent: std::f64::consts::SQRT_2,

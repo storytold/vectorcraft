@@ -1,11 +1,14 @@
 //! Production preflight: the existing output-aware type walk, linked-file probes and image
 //! resolution calculation, returned as findings that the interface can locate and recheck.
 
+use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::{FontDb, FontMatch};
 
-use super::links::{LinkBase, PlateChecks, check_plate_links, plate_links};
+use super::links::{LinkBase, LinkContents, PlateChecks, Scanned, check_plate_links, document_statuses, plate_links, unread_links};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, number_or, text_param};
 
 const COMMAND: &str = "document.preflight";
@@ -24,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
-    check_with_plates(s, p, None, None)
+    check_with_plates(s, p, None, None, None)
 }
 
 impl Session {
@@ -38,10 +41,12 @@ impl Session {
         self.preflight_print_art.poll_link_check()
     }
 
-    /// Refresh the desktop panel using its cached print artwork and the link worker's plate checks.
+    /// Refresh the desktop panel using its cached print artwork and the link worker's content checks. A
+    /// linked file that the worker has not compared yet counts as not checked.
     /// Cached print sources are checked by metadata here and by fingerprint in the panel's job.
     pub fn preflight_panel_report(&mut self, p: &Value) -> Result<Value> {
-        self.plate_scan_requested = true;
+        self.link_checks_requested = true;
+        let contents = self.link_contents();
         let checks = if let Some(checks) = self.scanned_plate_links() {
             checks.clone()
         } else {
@@ -54,17 +59,53 @@ impl Session {
         };
         if p.get("output").and_then(Value::as_str) == Some("print") {
             let mut cache = std::mem::take(&mut self.preflight_print_art);
-            let report = check_with_plates(self, p, Some(checks), Some(&mut cache));
+            let report = check_with_plates(self, p, Some(checks), Some(contents.as_ref()), Some(&mut cache));
             self.preflight_print_art = cache;
             report
         } else {
             self.preflight_print_art = Default::default();
-            check_with_plates(self, p, Some(checks), None)
+            check_with_plates(self, p, Some(checks), Some(contents.as_ref()), None)
         }
     }
 }
 
-fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, cache: Option<&mut super::print::PreviewArtCache>) -> Result<Value> {
+/// Adds the statuses of the links of `art`, prepared from the document `doc`, to `statuses`, those of `doc`.
+/// An object whose file was not compared for the art keeps its status in the document, unless its file was
+/// read only for the art: the art then shows that file. `uncompared`, the objects of `doc` whose files were
+/// not compared, gets those that only the art has and loses those whose status the art gives.
+fn add_art_statuses(
+    statuses: &mut LinkStatuses,
+    doc: &Document,
+    art: &Document,
+    base: LinkBase,
+    scanned: Scanned,
+    uncompared: &mut BTreeSet<NodeId>,
+) {
+    let mut unknown = BTreeSet::new();
+    let found = document_statuses(art, base, Some(scanned), &mut unknown);
+    let unread = if unknown.is_empty() { BTreeSet::new() } else { unread_links(doc) };
+    for (id, status) in found {
+        // The document shows its preview, and the art the file.
+        let read_for_art = !status.2 && statuses.get(&id).is_some_and(|own| own.2);
+        if !unknown.contains(&id) || unread.contains(&id) || read_for_art {
+            statuses.insert(id, status);
+            uncompared.remove(&id);
+        } else if let Entry::Vacant(new) = statuses.entry(id) {
+            new.insert(status);
+            uncompared.insert(id);
+        }
+    }
+}
+
+/// The report. `checks` and `contents` are what the link watch's worker found of plate files and of linked
+/// files. Without them the files are read now.
+fn check_with_plates(
+    s: &mut Session,
+    p: &Value,
+    checks: Option<PlateChecks>,
+    contents: Option<&LinkContents>,
+    cache: Option<&mut super::print::PreviewArtCache>,
+) -> Result<Value> {
     let output = text_param(p, "output", COMMAND)?.unwrap_or("pdf");
     if !matches!(output, "pdf" | "print" | "screen") {
         return Err(bad(COMMAND, "output must be pdf, print or screen"));
@@ -92,12 +133,15 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
     };
     let st = s.doc()?;
     let checks = checks.unwrap_or_else(|| check_plate_links(&plate_links(&st.doc), LinkBase::of(st), None));
-    let mut statuses = super::links::statuses_with_plates(st, Some(&checks.changed));
+    let scanned = Scanned { plates: &checks.changed, contents };
+    // The links whose plate files wait for their check are in `checks.pending`, whatever the art shows.
+    let mut uncompared = BTreeSet::new();
+    let mut statuses = document_statuses(&st.doc, LinkBase::of(st), Some(scanned), &mut uncompared);
     let context = if output == "print" {
         let context = super::print::preflight_context(s, (!saved_scope).then_some(indices.as_slice()), cache, &checks.changed)?;
         // A placement reduced to its preview no longer carries a link in the prepared art.
         // Its original status still explains the fallback.
-        statuses.extend(super::links::document_statuses(&context.art, LinkBase::of(st), Some(&checks.changed)));
+        add_art_statuses(&mut statuses, &st.doc, &context.art, LinkBase::of(st), scanned, &mut uncompared);
         context
     } else {
         let pages = indices.iter().filter_map(|i| st.doc.artboards.get(*i).map(|a| (a.rect, craft_geom::Affine::IDENTITY))).collect();
@@ -150,7 +194,7 @@ fn check_with_plates(s: &mut Session, p: &Value, checks: Option<PlateChecks>, ca
                 let mut f = finding("links", code, owner, &doc);
                 f["sourceId"] = json!(doc.variant_source(source).unwrap_or(source).0);
                 findings.push(f);
-            } else if checks.pending.contains(&source) {
+            } else if uncompared.contains(&source) || checks.pending.contains(&source) {
                 links_unchecked += 1;
             }
         }

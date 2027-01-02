@@ -1,7 +1,6 @@
 //! What the dialogs and panels of this crate use of the app's `panels::repeater`.
 
 use super::attributes::side_name;
-use crate::VectorcraftApp;
 use craft::ui::contract::{Bind, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::form::Field;
 use craft::ui::pickers::Select;
@@ -9,9 +8,11 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::MIN_FIXED_SEGMENT_GAP;
 
+pub mod sources;
+
 /// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
 /// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
-/// icon and description follow the grid's Angle (`flip_look`).
+/// icon and description follow the grid's Rotation (`flip_look`).
 pub const FLIPS: [(&str, &str, bool, bool); 4] = [
     ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", true, true),
     ("flipRowsVertical", "Flip Alternate Rows Vertically", true, false),
@@ -35,6 +36,27 @@ pub const MATCH_SHAPE: &str = "matchShape";
 
 /// The Grid option that makes a resize change the number of copies.
 pub const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");
+
+/// The label of `angle`, which turns the layout.
+pub const ROTATION: &str = tl_later!("Rotation:");
+
+/// The label of `scaleMin`, the size of the copies over white.
+pub const MINIMUM_SCALE: &str = tl_later!("Minimum Scale:");
+
+/// The label of `scaleMax`, the size of the copies over black.
+pub const MAXIMUM_SCALE: &str = tl_later!("Maximum Scale:");
+
+/// The label of `toneRotation`, the turn of the copies over black.
+pub const TONE_ROTATION: &str = tl_later!("Tone Rotation:");
+
+/// The reason [`RESIZE_COUNT`] gives while the Repeater has template areas.
+pub const RESIZE_COUNT_TEMPLATE_NOTE: &str = tl_later!("Resizing a Repeater that has a template always stretches its copies.");
+
+/// Whether the copies follow the boundary's own path: Along Path with the Default shape. In Along Path,
+/// Scaled Path and Rotation are enabled for the other shapes. `path` is the Repeater's `pathOptions`.
+pub fn follows_boundary_path(layout: &str, path: &Value) -> bool {
+    layout == "alongPath" && path["shape"].as_str().unwrap_or("default") == "default"
+}
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
@@ -109,8 +131,4 @@ pub fn layout_option(ui: &mut Ui, layout: &str, path: &Value, has_template: bool
         }
     });
     choice
-}
-
-pub(crate) fn selected_template(app: &VectorcraftApp) -> Option<u64> {
-    app.panels_repeater_selected_template()
 }

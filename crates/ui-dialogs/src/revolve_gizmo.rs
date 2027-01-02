@@ -461,7 +461,11 @@ impl<'a> RevolveGizmo<'a> {
     }
 
     fn declare(cx: &mut PartsCx<'_, Self>, part: PartRef, shape: HitShape, level: HitLevel) {
-        cx.part(part, shape).sense(Sense::DRAG | Sense::CLICK).priority(HitPriority::new(level, 0)).cursor(CursorIcon::Grab).pointer_only(BY_FIELDS);
+        cx.part(part, shape)
+            .sense(Sense::DRAG | Sense::CLICK | Sense::HOLD_DRAGS)
+            .priority(HitPriority::new(level, 0))
+            .cursor(CursorIcon::Grab)
+            .pointer_only(BY_FIELDS);
     }
 }
 

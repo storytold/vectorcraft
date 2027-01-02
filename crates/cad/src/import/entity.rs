@@ -251,12 +251,25 @@ pub(crate) struct Item {
     /// For one of several parts of an entity: the entity's number. Its parts follow each other,
     /// and are drawn as one group.
     pub entity: Option<u32>,
+    /// A solid hatch in the form the DXF export writes ([`is_plain_hatch`]).
+    pub plain_hatch: bool,
 }
 
 impl Item {
     pub fn new(props: &Props, geom: Geom) -> Self {
-        Self { props: props.clone(), geom, entity: None }
+        Self { props: props.clone(), geom, entity: None, plain_hatch: false }
     }
+}
+
+/// Whether `kind` is a solid hatch like the ones the DXF export writes after the outlines of a fill:
+/// polyline loops filled by the even-odd rule that follow no other entities.
+fn is_plain_hatch(kind: &model::EntityKind) -> bool {
+    let model::EntityKind::Hatch(h) = kind else { return false };
+    h.solid
+        && !h.associative
+        && h.style == 0
+        && h.gradient.is_none()
+        && h.loops.iter().all(|l| l.sources.is_empty() && matches!(l.path, HatchPath::Polyline { .. }))
 }
 
 /// The tags (upper case) and texts of attributes, each with whether it is multiline text.
@@ -391,7 +404,7 @@ impl Converter {
             }
             match self.geom(e, &m).map(usable_paint) {
                 Some(geom) if !in_range(&geom) => self.warn(FAR_AWAY),
-                Some(geom) => out.push(Item::new(&Props::read(&m.common), geom)),
+                Some(geom) => out.push(Item { plain_hatch: is_plain_hatch(&m.kind), ..Item::new(&Props::read(&m.common), geom) }),
                 None if is_known(e.kind) => {}
                 None => self.skip(e.kind),
             }

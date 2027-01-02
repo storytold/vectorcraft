@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use vectorcraft_doc::{Document, Node, NodeKind};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::*;
 
@@ -59,6 +59,28 @@ fn a_chosen_artboard_s_svg_keeps_brush_art_reaching_in() {
         let svgz = s.execute("document.serialize", &json!({"format": "svgz", "artboard": 0})).unwrap();
         let svgz = vectorcraft_format::base64_decode(svgz["dataBase64"].as_str().unwrap()).unwrap();
         assert_eq!(vectorcraft_svg::text_of(&svgz).unwrap(), svg, "the SVGZ is the SVG gzipped");
+    }
+}
+
+/// A path beside a chosen artboard is in that artboard's SVG when only a live effect in the art of its
+/// brush paints onto the artboard, and is left out when the effect is hidden.
+#[test]
+fn a_chosen_artboard_s_svg_keeps_brush_art_whose_live_effects_reach_in() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    for visible in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let x0 = d.artboards[0].rect.x0;
+        let look = vectorcraft_doc::Appearance::basic(black(), vectorcraft_color::Paint::None, 0.0);
+        let mut art = Node::path(NodeId(0), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 150}), visible });
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Stamps".into(), kind }]);
+        let mut line = nib_line(&mut d, x0 - 100.0, black(), true);
+        line.appearance.stroke_mut().unwrap().brush = Some("Stamps".into());
+        let layer = d.layers[0].id;
+        let line = d.insert(Some(layer), 0, line).unwrap();
+        let kept = export::art_over(&d, d.artboards[0].rect, &mut vectorcraft_render::Renderer::new());
+        assert_eq!(kept.node(line).is_some(), visible);
     }
 }
 

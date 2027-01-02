@@ -85,7 +85,7 @@ pub(super) fn warning_literals() -> BTreeSet<String> {
 
 /// The warnings of [`warning_literals`] in the crates `names` alone.
 fn warning_literals_in(names: &[&str]) -> BTreeSet<String> {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("..");
     let sources: Vec<(usize, String)> = names
         .iter()
         .enumerate()
@@ -131,7 +131,7 @@ fn warnings_of(sources: &[(usize, String)]) -> BTreeSet<String> {
 /// The messages that the desktop and the browser app show: the statuses they set ([`statuses_of`]), and the errors in the
 /// files of [`SHOWN_ERRORS`].
 pub(super) fn app_messages() -> BTreeSet<String> {
-    let apps = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps");
+    let apps = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../apps");
     let mut sources = Vec::new();
     let mut messages = BTreeSet::new();
     for (krate, app) in APPS.iter().enumerate() {
@@ -807,6 +807,16 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("engine", vectorcraft_engine::cmd::bristle_strokes::WARNING),
         ("engine", "the CMYK profile the image embeds can't be used ({why}), so its colors were not converted"),
         ("engine", "the RGB profile the image embeds can't be used ({why}), so its colors were not converted"),
+        ("engine", "the image was not given the document's RGB profile: {why}"),
+        ("engine", "the linked image keeps its file's colors: {why}"),
+        (
+            "engine",
+            concat!(
+                "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: ",
+                "its own could not be used",
+            ),
+        ),
+        ("engine", "the {space} profile “{named}” of the linked image is not loaded: its colors were made with the working {space} space"),
         ("eps-read", "an image VectorCraft can't read was left out"),
         ("eps-read", "art in a part of the file that VectorCraft doesn't know (`{ty}`) was left out"),
         ("eps-read", "it decompresses to more than {_1} MB"),
@@ -875,6 +885,7 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("svg", "CSS variables without a usable value were left out: {names} and others"),
         ("svg", "CSS variables set on or around a <use> don't change what it shows: {names}"),
         ("svg", "CSS variables set on or around a <use> don't change what it shows: {names} and others"),
+        ("svg", "SVG holds the saved preview of a linked image whose file is missing, unreadable or changed (relink or update it)"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
     for (krate, warning) in listed {

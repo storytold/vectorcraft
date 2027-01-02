@@ -94,6 +94,30 @@ fn a_source_keeps_its_metrics_and_information_at_1000_units_per_em() -> Result<(
     Ok(())
 }
 
+/// A source lists the numbers of the bits of its embedding restriction. Bits without a meaning are left out.
+#[test]
+fn a_source_keeps_its_embedding_restriction() -> Result<(), String> {
+    for (bits, fs_type, written) in [
+        ("<integer>1</integer>", 0x2, Some(vec![1])),
+        ("<integer>8</integer><integer>2</integer>", 0x104, Some(vec![2, 8])),
+        ("<integer>0</integer><integer>40</integer><string>1</string>", 0, None),
+        ("", 0, None),
+    ] {
+        let info = format!("<dict><key>openTypeOS2Type</key><array>{bits}</array></dict>");
+        let doc = import(&read(&font(&[("A", "0041", BOX)], &[("fontinfo.plist", info.as_str())]))?, "A", &[])?;
+        for format in ["ttf", "otf"] {
+            let bytes = export_saved(&doc, format)?;
+            let font = skrifa::FontRef::new(&bytes).map_err(|error| error.to_string())?;
+            let os2 = skrifa::raw::TableProvider::os2(&font).map_err(|error| error.to_string())?;
+            assert_eq!(os2.fs_type(), fs_type, "{format} {bits}");
+        }
+        let exported = from_archive(&export_saved(&doc, "ufoz")?).ok_or("The export was not recognized.")??;
+        let values = exported.font.font_info.get("openTypeOS2Type").and_then(Value::as_array);
+        assert_eq!(values.map(|values| values.iter().filter_map(Value::as_int).collect::<Vec<_>>()), written, "{bits}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_source_keeps_its_localized_names() -> Result<(), String> {
     let encoded = |id: u16, platform: u16, encoding: u16, language: u32, text: &str| {

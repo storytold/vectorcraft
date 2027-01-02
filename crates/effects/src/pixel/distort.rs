@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Vec2};
+use craft_geom::{Affine, Point, Vec2};
 
 use super::loaded::{LOADED, LoadedTexture, texture};
 use super::paper::tones;
@@ -172,27 +172,40 @@ pub(super) fn glass(
 
 /// Ocean Ripple: the object as if under rippling water. Patches that grow with `size` (1..15) take
 /// their colors from up to [`ripple_shift`] away. The shift runs into the object, so near its left
-/// side the colors come from the right and near its top from below.
-pub(super) fn ocean_ripple(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, magnitude: f64) {
+/// side the colors come from the right and near its top from below. `turn` turns the patches and the
+/// directions they shift in.
+pub(super) fn ocean_ripple(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace, size: f64, magnitude: f64, turn: Affine) {
     let Some(place) = Place::new(space, w, h) else { return };
     let most = ripple_shift(size, magnitude);
     // Patches are about twice as long across the direction they shift in as along it.
     let grown = (size.clamp(1.0, 15.0) / 9.0).powf(0.25);
     let (along, across) = (4.2 * grown, 8.0 * grown);
-    let shift = |n: f64, at: f64, length: f64| {
+    let ripple = |n: f64| {
         // Noise around the middle leaves the object in place.
         let n = 2.0 * n - 1.0;
-        let n = (2.2 * (n.abs() - 0.12).max(0.0)).min(1.0).copysign(n);
-        // How far across the object the pixel lies.
-        let u = if length > 0.0 { (at / length + 0.5).clamp(0.0, 1.0) } else { 0.5 };
-        n * most.min(length) * if n > 0.0 { 1.0 - u } else { u }
+        (2.2 * (n.abs() - 0.12).max(0.0)).min(1.0).copysign(n)
     };
+    let back = turn.inverse();
+    let sheet = space.on_paint();
+    let middle = sheet.center - space.center;
     bend(px, &place, most * std::f64::consts::SQRT_2, |q| {
-        Vec2::new(
-            shift(value_noise(SALT_RIPPLE, q.x / along, q.y / across), q.x, space.size.x),
-            shift(value_noise(SALT_RIPPLE + 1, q.x / across, q.y / along), q.y, space.size.y),
-        )
+        let f = back * q;
+        let x = ripple(value_noise(SALT_RIPPLE, f.x / along, f.y / across));
+        let y = ripple(value_noise(SALT_RIPPLE + 1, f.x / across, f.y / along));
+        // The object's painted bounds lie along the page's axes.
+        let (way, at) = (turn * Point::new(x, y), q - middle);
+        Vec2::new(inward(way.x, at.x, sheet.size.x, most), inward(way.y, at.y, sheet.size.y, most))
     });
+}
+
+/// The shift of Ocean Ripple along one side of the object's painted bounds, `length` long, for a pixel
+/// `at` from their middle: the share `n` (-1..1, and as much for one beyond) of `most`, and less the
+/// nearer the side it runs to, so that it ends within the bounds.
+pub(super) fn inward(n: f64, at: f64, length: f64, most: f64) -> f64 {
+    let n = n.clamp(-1.0, 1.0);
+    // How far across the object the pixel lies.
+    let u = if length > 0.0 { (at / length + 0.5).clamp(0.0, 1.0) } else { 0.5 };
+    n * most.min(length) * if n > 0.0 { 1.0 - u } else { u }
 }
 
 /// Diffuse Glow: the object as seen through a soft diffusion filter. Its light, on white paper

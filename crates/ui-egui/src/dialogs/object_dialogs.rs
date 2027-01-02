@@ -6,9 +6,9 @@ use super::path_ops::PathOp;
 use super::preview::LivePreview;
 use super::simplify_slider::StripKind;
 use super::{
-    blend_options, dimension, flare_options, graph_data, graph_design, graph_type, indexed_color, live_paint_gaps, object_mosaic, option_form,
-    path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, smooth_slider, step_repeat, transform, transform_each,
-    width_point,
+    blend_options, dimension, flare_options, graph_data, graph_design, graph_type, guide_grid, indexed_color, live_paint_gaps, object_mosaic,
+    option_form, path_ops, perspective_grid, perspective_presets, saved_names, shapes, simplify_slider, smooth_slider, step_repeat, transform,
+    transform_each, width_point,
 };
 use crate::VectorcraftApp;
 
@@ -86,6 +86,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     object_mosaic::pump(app, ctx);
     width_point::pump(app, ctx);
     indexed_color::pump(app, ctx);
+    guide_grid::pump(app, ctx);
 }
 
 /// Opens the dialog of menu command `id` when it is an object dialog; `false` when `id` is not one.

@@ -1702,6 +1702,31 @@ impl Tool for QuickPenTool {
         vec![]
     }
 
+    /// The path a click continues, or the object a new path's first point snaps to. While a path is drawn,
+    /// only another path that a click joins: the point a press places can lie on a tick away from the
+    /// snapped one. None during a press.
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<crate::HoverTarget> {
+        if self.busy() {
+            return None;
+        }
+        let tol = point_tol(cx);
+        if let Some((_, sp)) = self.active(cx) {
+            self.snap.end_places(cx, p, tol).next()?;
+            // Also on a length handle, where a press that does not drag is a click.
+            let end = self.join_end(cx, &sp, p, self.snap.landed(cx, p).unwrap_or(p))?;
+            return end.other.map(|(id, ..)| crate::HoverTarget::object(id));
+        }
+        let snapped = self.snap.hover_object(cx, p);
+        if snapped.is_none() && !self.snap.may_have_anchor_near(cx, p, tol) {
+            return None;
+        }
+        crate::pen::placed_or_continued(self.cursor(cx, p, mods), snapped, || match edit::grab_at(cx, p, tol) {
+            // A Shift-click on an anchor of a selected path only changes which anchors are selected.
+            Some(Grab::Anchor { id, .. }) => (!mods.shift).then_some(id),
+            _ => open_end_at(cx, p, tol, None).map(|(id, ..)| id),
+        })
+    }
+
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.hover = None;
         self.pointer = None;

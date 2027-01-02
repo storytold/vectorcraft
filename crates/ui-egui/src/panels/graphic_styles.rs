@@ -339,8 +339,8 @@ impl<'a> Paints<'a> {
     }
 }
 
-/// Hash the appearance, transparency, referenced patterns, color mode, active color settings
-/// and profiles, and installed plug-ins of `g`. For a style that draws with a brush ([`Paints::draws_with_brush`]), include
+/// Hash the appearance, transparency, referenced patterns and color mode of `g`, and what pictures show besides
+/// the document ([`super::picture_key`]). For a style that draws with a brush ([`Paints::draws_with_brush`]), include
 /// the hash of the entire brush list that [`render`] makes available to pattern tiles and brush
 /// artwork. For a style that can mix two spot inks ([`may_mix_inks`]), include the hash of the
 /// document's inks.
@@ -364,7 +364,7 @@ fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -
     h.finish()
 }
 
-/// [`look_hash`] of every style of the active document, computed once per revision, color context and set of plug-ins.
+/// [`look_hash`] of every style of the active document, computed once per revision and [`super::picture_key`].
 fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<u64>> {
     let Some(st) = app.session.active() else { return Arc::default() };
     let key = (st.uid, st.revision, super::picture_key());
@@ -382,8 +382,9 @@ fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<
 }
 
 /// Style `g` applied (as `graphicStyle.apply` applies it) to the preview shape, rendered `px`
-/// pixels square on white, with `paints`. A style with no fill and no stroke ([`paints_nothing`])
-/// is shown on the shape outlined in black and filled with white, under a red slash.
+/// pixels square on white, with `paints` and with pure CMYK black as the canvas shows it. A style with
+/// no fill and no stroke ([`paints_nothing`]) is shown on the shape outlined in black and filled with
+/// white, under a red slash.
 fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<egui::ColorImage> {
     const SIDE: f64 = 100.0;
     let empty = paints_nothing(g);
@@ -425,7 +426,8 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     };
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, styled_node(&shape, g, look.override_chars)).ok()?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
+    let (page, opts) = (craft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), vectorcraft_render::RenderOptions::for_region_preview(true));
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, page, px as f64 / SIDE, &opts));
     let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
@@ -446,7 +448,7 @@ fn thumb_revision(hash: u64, look: ThumbLook) -> Revision {
 pub(crate) struct StyleThumbs<'a> {
     uid: u64,
     revision: u64,
-    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    /// What the thumbnails show besides the document ([`super::picture_key`]).
     pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's styles are fixed")]
     d: &'a Document,
@@ -555,7 +557,8 @@ fn render_object(app: &VectorcraftApp, doc: &Document, n: &Node, g: &GraphicStyl
     } else {
         styled_node(n, g, app.session.prefs.override_char_color)
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words(doc, &styled, px, Some([255; 4])))?;
+    let opts = vectorcraft_render::RenderOptions::for_preview();
+    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words_with(doc, &styled, px, Some([255; 4]), &opts))?;
     let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
@@ -685,6 +688,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
     // own, so a rename open in a row does not move into a tile.
     let browser_id = ui.make_persistent_id(("graphic-styles-browser", uid, reverts, in_place));
     let list = PresetBrowser::<StyleKey>::list_id(browser_id);
+    crate::graphics::note_drawing(ui.ctx(), list);
     let takes_object = move |drag: &PanelDrag, _: &DropAt<StyleKey>| dropped_object(drag, uid, reverts).is_some();
     // A style dragged from this panel's list.
     let ours = move |drag: &ListDrag<StyleKey>| drag.list == list;
@@ -1025,7 +1029,9 @@ fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<Butto
         Some(name) => chip.description(name),
         None => chip,
     };
-    Some(chip.show(ui))
+    let chip = chip.show(ui);
+    crate::graphics::note_drawing(ui.ctx(), chip.response.id);
+    Some(chip)
 }
 
 /// A new style from the selection, first asking for its name (`ask`) in Graphic Style Options.
@@ -1601,6 +1607,7 @@ mod tests {
 
     #[test]
     fn thumbnails_are_versioned_by_look_and_change_when_a_style_changes() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut app = app();
         let mut panel = GraphicStylesPanel::default();
         let request = ThumbRequest::for_cell(40.0, 1.0);
@@ -1682,6 +1689,7 @@ mod tests {
 
     #[test]
     fn a_library_style_with_a_brushed_stroke_tracks_the_whole_brush_list() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
         let plain = GraphicStyle::new("Plain", Appearance { items: vec![AppearanceItem::Stroke(stroke.clone())], ..Default::default() });
         stroke.brush = Some("Nib".into());

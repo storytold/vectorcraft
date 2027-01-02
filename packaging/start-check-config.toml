@@ -1,0 +1,512 @@
+schema_version = 1
+
+[ui]
+action_button_mode = false
+action_sets = [{ actions = [{ name = "Duplicate and Offset 10 pt", steps = [["object.move", { copy = true, dx = 10, dy = 10 }]] }, { name = "Unite and Simplify", steps = [["object.pathfinder.unite", {}], ["object.path.simplify", { tolerance = 0.5 }]] }, { name = "Center on Artboard", steps = [["object.align", { horizontal = "center", to = "artboard", vertical = "center" }]] }, { name = "Outline Text", steps = [["type.createOutlines", {}]] }, { name = "Rotate 90° CW", steps = [["object.rotate", { angle = -90 }]] }, { name = "Reflect Horizontal", steps = [["object.reflect", { axis = "vertical", basis = "box" }]] }], name = "Default Actions" }]
+align_to = "selection"
+brightness = "MediumDark"
+color_guide_limit = ""
+control_bar = false
+control_bar_bottom = false
+control_bar_floating = false
+control_bar_hidden_groups = []
+draw_mode = 0
+favorite_fonts = []
+group_tool = ["selection", "directSelection", "magicWand", "lasso", "pen", "curvature", "type", "lineSegment", "rectangle", "circle", "paintbrush", "shaper", "eraser", "rotate", "scale", "width", "freeTransform", "shapeBuilder", "perspectiveGrid", "mesh", "gradient", "eyedropper", "blend", "dimension", "symbolSprayer", "columnGraph", "artboard", "hand", "zoom"]
+help_bar = true
+image_trace_advanced = true
+image_trace_preview = true
+library_panels = []
+palette_open = false
+palette_query = ""
+place_import_options = true
+place_link = true
+recent_commands = []
+recent_files = ["/start-check/start-check.svg"]
+recent_fonts = []
+shape_modes_compound = false
+status = ""
+status_bar = true
+status_bar_show = "currentTool"
+swatches_popup_show_recent_colors = true
+swatches_show_recent_colors = true
+task_bar = true
+task_bar_hidden_actions = []
+toolbar_advanced = false
+toolbar_compact = false
+
+[ui.action_playback]
+seconds = 1
+speed = "accelerated"
+
+[ui.attributes_panel]
+recentUrls = 10
+
+[ui.color_guide]
+amount = 50.0
+steps = 4
+variation = "tintsShades"
+
+[ui.color_panel]
+background = false
+hideOptions = false
+mode = "hueCube"
+ramp = "rgbSpectrum"
+recentColors = true
+rgbPercent = false
+webSafeRamp = false
+
+[ui.color_popup]
+hideOptions = false
+recentColors = true
+
+[ui.color_wheel]
+channel = "hue"
+contrast = false
+contrastFor = "normalText"
+documentColors = false
+gamut = false
+harmony = false
+harmonyRule = "complementary"
+hexField = false
+opacity = false
+sliders = "none"
+view = "wheel"
+vision = false
+
+[ui.command_uses]
+pick = 0
+
+[ui.command_uses.uses]
+
+[ui.dock]
+hidden = []
+version = 4
+
+[ui.dock.layout]
+floating = []
+
+[ui.dock.layout.root]
+
+[ui.dock.layout.root.Split]
+axis = "X"
+
+[ui.dock.layout.root.Split.first]
+
+[ui.dock.layout.root.Split.first.Dock]
+columns = [{ groups = [{ active = 0, minimized = false, panels = ["tools"] }], iconic = false, steps = 1 }]
+side = "Start"
+
+[ui.dock.layout.root.Split.second]
+
+[ui.dock.layout.root.Split.second.Split]
+axis = "X"
+
+[ui.dock.layout.root.Split.second.Split.first]
+
+[ui.dock.layout.root.Split.second.Split.first.Tabs]
+active = 0
+panels = ["canvas"]
+
+[ui.dock.layout.root.Split.second.Split.second]
+
+[ui.dock.layout.root.Split.second.Split.second.Dock]
+columns = [{ groups = [{ active = 0, minimized = false, panels = ["properties", "layers", "libraries"] }], iconic = false }, { groups = [{ active = 0, minimized = false, panels = ["color", "colorGuide"] }, { active = 0, minimized = false, panels = ["swatches", "brushes", "symbols", "patternOptions"] }, { active = 0, minimized = false, panels = ["stroke", "gradient", "transparency"] }, { active = 0, minimized = false, panels = ["appearance", "graphicStyles"] }, { active = 0, minimized = false, panels = ["artboards"] }, { active = 0, minimized = false, panels = ["transform", "align", "pathfinder"] }, { active = 0, minimized = false, panels = ["character", "paragraph", "glyphs"] }, { active = 0, minimized = false, panels = ["history", "actions", "info", "navigator"] }, { active = 0, minimized = false, panels = ["variables"] }], iconic = true }]
+side = "End"
+
+[ui.dock.layout.root.Split.second.Split.size]
+Ratio = 0.5
+
+[ui.dock.layout.root.Split.size]
+Ratio = 0.5
+
+[ui.engine_prefs]
+aicbMode = "preserveAppearance"
+alignGlyphBoundsArea = false
+alignGlyphBoundsPoint = false
+alignOpticalCenters = false
+alignmentGuides = true
+altSelectsMenuBar = false
+anchorPathLabels = true
+anchorSize = 3
+animatedZoom = true
+antiAliasedArtwork = true
+antiAliasedBitmaps = false
+appTitleBar = false
+appendConverted = true
+artboardUpdateWhileDragging = true
+autoCollapseIconPanels = false
+autoSizeAreaType = false
+autosaveInterval = 2
+autosaveRecovery = true
+backgroundExport = true
+backgroundSave = true
+baselineShiftIncrement = 2.0
+blackOnScreen = "accurate"
+blackOutput = "accurate"
+boundingBoxWhileMovingAndDrawing = false
+canvasColor = "matchUi"
+cmdRulerDragArtboardGuides = false
+constrainAngle = 0.0
+constrainProportions = false
+constructionAngles = "90° & 45° Angles"
+constructionGuides = true
+copyAicb = false
+copyAsPdf = true
+copyAsSvg = true
+cornerRadius = 12.0
+ctrlClickSelectsBehind = true
+ctrlWheelScrollsSideways = true
+curvatureRubberBand = true
+deleteKeepsPathsJoined = false
+disableAutoAddDelete = false
+displayPrintSize = true
+distanceGuides = true
+doubleClickAddsAnchorPoints = false
+doubleClickToIsolate = true
+drawingSpacingGuides = false
+easeArcEnds = false
+editOriginalSystemDefaults = true
+escapeDeselects = false
+exportForScreensExtended = false
+fadeRegionOutsideArtboard = true
+fontNamesInEnglish = true
+fontPreview = true
+fontPreviewSize = "medium"
+fontSamplesOnWhite = false
+fontsFolder = ""
+forceSnapToGrid = true
+gpuPerformance = true
+gpuPreference = "automatic"
+gridColor = "#c8c8c8"
+gridStyle = "lines"
+gridSubdivisions = 8
+gridlineEvery = 72.0
+gridsInBack = true
+guideColor = "#4affff"
+guideStyle = "lines"
+handleStyle = "solid"
+hideCornerWidgetAbove = 177.0
+highlightAlternateGlyphs = false
+highlightAnchorsOnHover = true
+highlightSimilarObjects = true
+highlightSubstitutedFonts = true
+historyStates = 500
+holdShortcuts = false
+holdToolKeys = true
+hostSaveInPlace = false
+hyphenationExceptions = ""
+hyphenationLanguage = "en-US"
+identifyObjectsBy = "objectName"
+interfaceLanguage = "auto"
+interpolateControlPoints = false
+japaneseCropMarks = false
+keepDrawingToolDuringSelectionHold = false
+keepPointTypeInPlace = false
+keyHoldDelay = 0.35
+keyboardIncrement = 1.0
+largeTabs = false
+linuxDisplayServer = "automatic"
+lockGuidesByDefault = false
+lowLatencyDrawing = false
+lowResProxyEps = false
+marqueeSelection = "touching"
+measurementLabels = true
+missingGlyphProtection = true
+monitorProfileDisplay = true
+moveLockedWithArtboard = false
+newArtBasic = true
+numbersWithoutUnitsArePoints = true
+objectHighlighting = true
+objectSelectionByPathOnly = false
+openDocumentsAsTabs = true
+overrideCharColor = true
+paintbrushClickDrawsDot = false
+panWithSpaceWithoutClick = false
+pasteOffset = 10.0
+pasteTextFormatting = "keep"
+patternTileEdgeColor = "#4f80ff"
+pdfImportEmbeddedFonts = true
+pdfTextAs = "text"
+penRubberBand = true
+placeholderText = true
+pluginInstructionBudget = "normal"
+pluginsFolder = ""
+radialRepeatCenterHandle = false
+realTimeDrawing = true
+recentFilesCount = 20
+recentFontsCount = 10
+recoveryFolder = ""
+recoveryOffForComplex = false
+regularWidthTabTitles = false
+renderThreads = -1
+reshapeKeepsHandleAngles = false
+rotationAngleTicks = false
+runStartupScripts = false
+saveToFileAutomatically = false
+saveToFileInterval = 5
+scaleCorners = false
+scaleCursorWithUi = false
+scaleStrokes = false
+scratchPrimary = "Startup"
+scratchSecondary = "None"
+scrubNumericFields = true
+selectInsideUnfilledShapes = false
+selectNewlyDrawnObjects = true
+selectSameTintPercent = false
+selectWidthEditedPaths = false
+selectionTolerance = 3.0
+showArtboardShadows = true
+showCenterlineCommand = false
+showCharacterAlternates = true
+showContourGradient = false
+showEastAsianOptions = false
+showExternalScriptWarning = true
+showHandlesMultipleAnchors = true
+showHomeScreen = true
+showIndicOptions = false
+showOnShapeCreation = false
+showPixelGrid = true
+showSliceNumbers = true
+showToolCards = false
+showToolTips = true
+singleCornerRadius = true
+sliceLineColor = "#ff3f3f"
+smartGuideColor = "#ff3dfc"
+smoothBitmaps = true
+snapPerpendicular = true
+snapTangent = true
+snapToLastLocation = false
+snapToPointTolerance = 2.0
+snappingTolerance = 4.0
+spacingGuides = true
+svgImportStandardSizing = false
+systemTitleBar = false
+templatesFolder = ""
+toolGroupLabels = false
+touchGestures = true
+touchWorkspace = true
+trackingIncrement = 20.0
+trackpadRotateView = true
+transformAgainFollowsHistory = false
+transformPanelPatterns = "default"
+transformPatternTiles = false
+transformToolsGuides = true
+transparencyGridColor1 = "#ffffff"
+transparencyGridColor2 = "#cccccc"
+transparencyGridOverride = false
+transparencyGridSize = "medium"
+trimInnerStrokeLobes = false
+typeGlyphBounds = false
+typePathAngleTicks = false
+typeSelectionByPathOnly = false
+typeSizeIncrement = 2.0
+typedLists = true
+uiAccent = "coral"
+uiBrightness = "mediumDark"
+uiColorScheme = "classic"
+uiContrast = "standard"
+uiDirection = "language"
+uiScaling = 1.0
+uiToolIcons = "classic"
+ungroupKeepsClippingMasks = false
+unitsAsianType = "points"
+unitsGeneral = "points"
+unitsStroke = "points"
+unitsType = "points"
+updateLinks = "askWhenModified"
+useCompression = false
+usePreciseCursors = false
+usePreviewBounds = false
+useRegistrationPointForSymbol = false
+warichuPreview = false
+wholeInkPercents = false
+zoomToSelection = true
+zoomWithMouseWheel = false
+
+[ui.engine_prefs.eyedropper]
+sampleSize = 1
+
+[ui.engine_prefs.eyedropper.apply]
+character = true
+paragraph = true
+
+[ui.engine_prefs.eyedropper.apply.appearance]
+transparency = true
+
+[ui.engine_prefs.eyedropper.apply.appearance.fill]
+color = true
+overprint = true
+transparency = true
+
+[ui.engine_prefs.eyedropper.apply.appearance.stroke]
+cap = true
+color = true
+dash = true
+join = true
+miter = true
+overprint = true
+transparency = true
+weight = true
+
+[ui.engine_prefs.eyedropper.pickUp]
+character = true
+paragraph = true
+
+[ui.engine_prefs.eyedropper.pickUp.appearance]
+transparency = true
+
+[ui.engine_prefs.eyedropper.pickUp.appearance.fill]
+color = true
+overprint = true
+transparency = true
+
+[ui.engine_prefs.eyedropper.pickUp.appearance.stroke]
+cap = true
+color = true
+dash = true
+join = true
+miter = true
+overprint = true
+transparency = true
+weight = true
+
+[ui.engine_prefs.glyphSnap]
+anchors = true
+angular = true
+baseline = true
+bounds = true
+proximity = true
+xHeight = true
+
+[ui.engine_prefs.pathfinder]
+precision = 0.01
+removeRedundantPoints = false
+removeUnpainted = false
+
+[ui.engine_prefs.perspectiveWidget]
+anchorPoint = true
+gridlineIntersection = true
+position = "topLeft"
+show = true
+
+[ui.engine_prefs.pixelSnap]
+drawing = true
+moving = true
+scaling = true
+
+[ui.flattener_preview]
+highlight = "none"
+overprints = "preserve"
+preset = "Medium Resolution"
+showOptions = false
+
+[ui.flattener_preview.options]
+antiAlias = true
+balance = 75.0
+clipComplexRegions = false
+gradientPpi = 300.0
+lineArtPpi = 300.0
+preserveAlpha = false
+preserveOverprints = true
+strokesToOutlines = false
+textToOutlines = false
+
+[ui.fold_preview]
+amount = 1.0
+inside = ""
+pan = [0.0, 0.0]
+perspective = 0.0
+rotateX = 25.0
+rotateY = 35.0
+showFoldLines = false
+zoom = 1.0
+
+[ui.glyphs_panel]
+category = ""
+recent = []
+zoom = 0.0
+
+[ui.last_folders]
+
+[ui.layers_panel]
+layersOnly = false
+locateSelected = false
+otherSize = 26
+rowSize = "medium"
+thumbGroups = true
+thumbLayers = true
+thumbObjects = true
+
+[ui.learn_progress]
+finished = []
+
+[ui.learn_progress.steps]
+
+[ui.navigator_panel]
+color = "#ff3030"
+solidDashes = false
+viewArtboardContentsOnly = true
+
+[ui.original_editor]
+
+[ui.shortcut_sets]
+active = ""
+sets = []
+version = 1
+
+[ui.strips_hidden_with]
+
+[ui.toolbar_edits]
+version = 1
+
+[ui.toolbar_show]
+coloring = true
+draw_mode = true
+fill_stroke = true
+screen_mode = true
+
+[ui.tools_last_used]
+tools = [[0, "selection"]]
+
+[ui.view]
+artboards = true
+auto_spell_check = false
+bounding_box = true
+corner_widgets = true
+curvature_comb = false
+edges = true
+gradient_annotator = true
+grid = false
+guides = true
+hidden_chars = false
+live_paint_gaps = false
+pixel_preview = false
+rulers = false
+shape_widgets = true
+smart_guides = true
+snap_to_glyph = false
+snap_to_grid = false
+snap_to_pixel = false
+snap_to_point = true
+templates = true
+text_threads = true
+trim_view = false
+video_rulers = false
+
+[ui.workspaces]
+edit_order = []
+
+[ui.workspaces.edited]
+
+[ui.workspaces.records]
+
+[ui.workspaces.set]
+current = "essentials"
+locked = false
+saved = []
+
+[ui.workspaces.set.edited]
+
+[ui.recent_keys]
+"/start-check/start-check.svg" = "/start-check/start-check.svg"

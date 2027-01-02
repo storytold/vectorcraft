@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
 use vectorcraft_color::BlendMode;
+use vectorcraft_doc::random_transform::{self, flag, num};
 use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_effects::EffectWork;
 
 use super::envelope::{Shared, Spent, copied_alike, copies, warped_alike};
 
-/// `object`, an image, with `appearance` as its drawn look shows it: with its geometry effects and
-/// without its opacity mask and its shadows, glows, feathers and blurs, which a drawn look doesn't
-/// hold. Its Transform effects keep the reference points they have with those effects.
+/// `object`, an image, with `appearance` as a drawn look without its shadows, glows, feathers and blurs
+/// shows it: with its geometry effects and without its opacity mask and those effects. Its Transform
+/// effects keep the reference points they have with those effects.
 pub fn without_raster_effects(object: &Node, appearance: &Appearance) -> Node {
     let mut n = object.clone();
     n.appearance = appearance.clone().into();
@@ -64,8 +65,8 @@ pub(super) fn can_compare(appearance: &Appearance, look: &Node) -> bool {
     if stores_too_many(appearance) {
         return false;
     }
-    let copying = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false));
-    let asked = copying.fold(1_u64, |n, e| n.saturating_mul(e.params["copies"].as_u64().unwrap_or(0).saturating_add(1)));
+    let transforms = appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+    let asked = transforms.fold(1_u64, |n, e| n.saturating_mul(random_transform::copies(&e.params) as u64 + 1));
     asked <= 1 || asked <= images_in(look)
 }
 
@@ -162,35 +163,33 @@ fn reach_in_turns(mut along: (f64, f64), mut across: (f64, f64), copies: i32) ->
     longest
 }
 
-/// Does VectorCraft draw each Gaussian Blur, shadow, glow and Feather of `appearance` on `object`, an
-/// image, moved, turned and scaled with the art by the Transforms listed after it, as the file does? It
-/// doesn't for a blur before a Transform that makes copies when the image has a linked opacity mask, one
-/// that is turned off too, as it then blurs the copies together, each by the same radius, or for an effect
-/// whose lengths the Transforms scale past the largest ones drawn. The style's reader checks that each
-/// Transform after a Gaussian Blur scales by one factor in every direction (`style`'s `scales_evenly`).
-pub fn blurs_follow(object: &Node, appearance: &Appearance) -> bool {
+/// Does VectorCraft draw each Gaussian Blur, shadow, glow and Feather of `appearance`, that of an image,
+/// moved, turned and scaled with the art by the Transforms listed after it, as the file does? It doesn't
+/// for an effect whose lengths the Transforms scale past the largest ones drawn. The style's reader checks
+/// that each Transform after a Gaussian Blur scales by one factor in every direction (`style`'s
+/// `scales_evenly`).
+pub fn blurs_follow(appearance: &Appearance) -> bool {
     /// The longest blur of a shadow or glow and the largest radius of a Feather drawn.
     const MAX_BLUR: f64 = 1000.0;
     const MAX_SHADOW_OFFSET: f64 = 1e4;
-    let masked = object.extras().mask.as_ref().is_some_and(|m| m.linked);
     // How much larger the Transforms after the effect at hand make its largest copy.
     let mut grown = 1.0_f64;
     let mut later = LaterTransforms::default();
     for e in appearance.effects.iter().rev().filter(|e| e.visible) {
-        let number = |key: &str, default: f64| e.params[key].as_f64().unwrap_or(default);
+        let number = |key: &str, default: f64| num(&e.params, key, default);
         // The file rounds a length, so one read back can pass its limit by a little.
         let fits = |key: &str, largest: f64| grown <= 1.0 || number(key, 0.0).abs() * grown <= largest * (1.0 + 1e-4);
         let follows = match e.id.as_str() {
-            "distort.transform" if e.params["objects"].as_bool() != Some(false) => {
+            "distort.transform" if flag(&e.params, "objects", true) => {
                 let scale = (number("scaleH", 100.0) * number("scaleV", 100.0)).abs().sqrt() / 100.0;
                 let copies = number("copies", 0.0).clamp(0.0, 1000.0) as i32;
                 grown *= if copies > 0 { scale.max(1.0).powi(copies) } else { scale };
-                let flip = |key: &str| if e.params[key].as_bool() == Some(true) { -0.01 } else { 0.01 };
+                let flip = |key: &str| if flag(&e.params, key, false) { -0.01 } else { 0.01 };
                 let scales = [number("scaleH", 100.0) * flip("reflectX"), number("scaleV", 100.0) * flip("reflectY")];
                 later.add(scales, number("rotate", 0.0), copies);
                 true
             }
-            "blur.gaussian" => !(masked && later.copied) && fits("radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
+            "blur.gaussian" => fits("radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
             "stylize.feather" => fits("radius", MAX_BLUR),
             "stylize.innerGlow" | "stylize.outerGlow" => fits("blur", MAX_BLUR),
             "stylize.dropShadow" => {
@@ -299,15 +298,13 @@ fn clear_effects(n: &mut Node) {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use vectorcraft_doc::{ImageObject, OpacityMask};
 
     use super::*;
 
-    /// A blur follows the Transforms after it, unless they copy an image under a linked opacity mask
-    /// or make the largest copy's radius larger than the largest one drawn, as they can the lengths of a
-    /// shadow, a glow or a Feather. A hidden effect, a Transform before the blur and one with Transform
-    /// Objects off don't keep a blur from following, nor does a radius past the largest one that no
-    /// Transform makes larger.
+    /// A blur follows the Transforms after it, unless they make the largest copy's radius larger than the
+    /// largest one drawn, as they can the lengths of a shadow, a glow or a Feather. Crop Marks, a hidden
+    /// effect, a Transform before the blur and one with Transform Objects off don't keep a blur from
+    /// following, nor does a radius past the largest one that no Transform makes larger.
     #[test]
     fn a_blur_follows_the_transforms_after_it() {
         let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
@@ -321,90 +318,81 @@ mod tests {
         let turned = |h: f64, v: f64, copies: i64| effect("distort.transform", json!({"rotate": 90.0, "scaleH": h, "scaleV": v, "copies": copies}));
         let off = effect("distort.transform", json!({"scaleH": 300.0, "scaleV": 300.0, "copies": 2, "objects": false}));
         let hidden = Effect { visible: false, ..blur(600.0) };
-        let unlinked = |mut mask: OpacityMask| {
-            mask.linked = false;
-            mask
-        };
-        // The effects, and whether they follow without a mask, under a linked one and under another.
+        let marks = || effect(vectorcraft_effects::CROP_MARKS, json!({}));
+        // The effects, and whether they follow.
         let cases = [
-            (vec![blur(5.0), scaled(50.0, 0)], (true, true, true)),
-            (vec![blur(5.0), scaled(100.0, 1)], (true, false, true)),
-            (vec![blur(5.0), scaled(100.0, 1), scaled(50.0, 0)], (true, false, true)),
-            (vec![scaled(100.0, 1), blur(5.0)], (true, true, true)),
-            (vec![blur(5.0), off], (true, true, true)),
-            (vec![blur(500.0), scaled(200.0, 0)], (true, true, true)),
-            (vec![blur(501.0), scaled(200.0, 0)], (false, false, false)),
-            (vec![blur(300.0), scaled(200.0, 2)], (false, false, false)),
-            (vec![blur(600.0), scaled(50.0, 2)], (true, false, true)),
-            (vec![blur(600.0), scaled(200.0, 0), scaled(50.0, 0)], (true, true, true)),
-            (vec![scaled(200.0, 0), blur(600.0)], (true, true, true)),
-            (vec![blur(500.000_016), scaled(200.0, 0)], (true, true, true)),
-            (vec![scaled(200.0, 0), blur(1500.0)], (true, true, true)),
-            (vec![blur(1500.0), scaled(100.0, 0)], (true, true, true)),
-            (vec![effect("warp.arc", json!({"bend": 40.0})), blur(1500.0)], (true, true, true)),
-            (vec![hidden, scaled(200.0, 1)], (true, true, true)),
-            // A mask with copies keeps only a blur from following, and a length over its limit keeps any.
-            (vec![blur(1.0), feather(600.0), scaled(200.0, 0)], (false, false, false)),
-            (vec![blur(1.0), feather(500.0), scaled(200.0, 0)], (true, true, true)),
-            (vec![feather(5.0), scaled(200.0, 1)], (true, true, true)),
-            (vec![feather(1500.0), scaled(100.0, 0)], (true, true, true)),
-            (vec![shadow(501.0, 0.0, 0.0), scaled(200.0, 0)], (false, false, false)),
-            (vec![shadow(0.0, 5001.0, 0.0), scaled(200.0, 0)], (false, false, false)),
-            (vec![shadow(0.0, 0.0, -5001.0), scaled(200.0, 0)], (false, false, false)),
-            (vec![shadow(500.0, 5000.0, -5000.0), scaled(200.0, 0)], (true, true, true)),
+            (vec![blur(5.0), scaled(50.0, 0)], true),
+            (vec![blur(5.0), scaled(100.0, 1)], true),
+            (vec![blur(5.0), scaled(100.0, 1), scaled(50.0, 0)], true),
+            (vec![blur(5.0), marks(), scaled(100.0, 1)], true),
+            (vec![marks(), blur(501.0), scaled(200.0, 1)], false),
+            (vec![scaled(100.0, 1), blur(5.0)], true),
+            (vec![blur(5.0), off], true),
+            (vec![blur(500.0), scaled(200.0, 0)], true),
+            (vec![blur(501.0), scaled(200.0, 0)], false),
+            (vec![blur(300.0), scaled(200.0, 2)], false),
+            (vec![blur(600.0), scaled(50.0, 2)], true),
+            (vec![blur(600.0), scaled(200.0, 0), scaled(50.0, 0)], true),
+            (vec![scaled(200.0, 0), blur(600.0)], true),
+            (vec![blur(500.000_016), scaled(200.0, 0)], true),
+            (vec![scaled(200.0, 0), blur(1500.0)], true),
+            (vec![blur(1500.0), scaled(100.0, 0)], true),
+            (vec![effect("warp.arc", json!({"bend": 40.0})), blur(1500.0)], true),
+            (vec![hidden, scaled(200.0, 1)], true),
+            // A length over its limit keeps every effect from following.
+            (vec![blur(1.0), feather(600.0), scaled(200.0, 0)], false),
+            (vec![blur(1.0), feather(500.0), scaled(200.0, 0)], true),
+            (vec![feather(5.0), scaled(200.0, 1)], true),
+            (vec![feather(1500.0), scaled(100.0, 0)], true),
+            (vec![shadow(501.0, 0.0, 0.0), scaled(200.0, 0)], false),
+            (vec![shadow(0.0, 5001.0, 0.0), scaled(200.0, 0)], false),
+            (vec![shadow(0.0, 0.0, -5001.0), scaled(200.0, 0)], false),
+            (vec![shadow(500.0, 5000.0, -5000.0), scaled(200.0, 0)], true),
             // An offset of 8485 pt that is turned onto one axis.
-            (vec![shadow(5.0, 6000.0, 6000.0), rotated(45.0, 150.0)], (false, false, false)),
-            (vec![shadow(5.0, 6000.0, 6000.0), rotated(90.0, 150.0)], (true, true, true)),
-            (vec![shadow(5.0, 6000.0, 6000.0), rotated(45.0, 100.0)], (true, true, true)),
-            (vec![shadow(5.0, 8000.0, 8000.0), rotated(45.0, 100.0)], (false, false, false)),
+            (vec![shadow(5.0, 6000.0, 6000.0), rotated(45.0, 150.0)], false),
+            (vec![shadow(5.0, 6000.0, 6000.0), rotated(90.0, 150.0)], true),
+            (vec![shadow(5.0, 6000.0, 6000.0), rotated(45.0, 100.0)], true),
+            (vec![shadow(5.0, 8000.0, 8000.0), rotated(45.0, 100.0)], false),
             // One of 12,728 pt whose parts stay under the limit, turned a little, and one along an axis turned off it.
-            (vec![shadow(5.0, 9000.0, 9000.0), rotated(1.0, 100.0)], (true, true, true)),
-            (vec![shadow(5.0, 8000.0, 0.0), rotated(45.0, 150.0)], (true, true, true)),
-            (vec![shadow(5.0, 8000.0, 8000.0), rotated(30.0, 100.0), rotated(-30.0, 100.0)], (true, true, true)),
+            (vec![shadow(5.0, 9000.0, 9000.0), rotated(1.0, 100.0)], true),
+            (vec![shadow(5.0, 8000.0, 0.0), rotated(45.0, 150.0)], true),
+            (vec![shadow(5.0, 8000.0, 8000.0), rotated(30.0, 100.0), rotated(-30.0, 100.0)], true),
             // A turned copy can have it along an axis.
-            (vec![shadow(5.0, 8000.0, 8000.0), rotated(1.0, 100.0), scaled(100.0, 1)], (false, false, false)),
+            (vec![shadow(5.0, 8000.0, 8000.0), rotated(1.0, 100.0), scaled(100.0, 1)], false),
             // Each part of an offset has the scale of its own axis: 4 and 0.5 times, with a mean of 1.41.
-            (vec![shadow(0.0, 0.0, 9000.0), stretched(400.0, 50.0, 0)], (true, true, true)),
-            (vec![shadow(0.0, 3000.0, 0.0), stretched(400.0, 50.0, 0)], (false, false, false)),
-            (vec![shadow(0.0, 0.0, 9000.0), stretched(400.0, 50.0, 1)], (true, true, true)),
-            (vec![shadow(0.0, 3000.0, 0.0), stretched(400.0, 50.0, 1)], (false, false, false)),
+            (vec![shadow(0.0, 0.0, 9000.0), stretched(400.0, 50.0, 0)], true),
+            (vec![shadow(0.0, 3000.0, 0.0), stretched(400.0, 50.0, 0)], false),
+            (vec![shadow(0.0, 0.0, 9000.0), stretched(400.0, 50.0, 1)], true),
+            (vec![shadow(0.0, 3000.0, 0.0), stretched(400.0, 50.0, 1)], false),
             // A mean scale under 1 does not keep one axis from passing the limit.
-            (vec![shadow(0.0, 9000.0, 0.0), stretched(400.0, 5.0, 0)], (false, false, false)),
+            (vec![shadow(0.0, 9000.0, 0.0), stretched(400.0, 5.0, 0)], false),
             // A right turn before the copies takes each part to the other axis.
-            (vec![shadow(0.0, 9000.0, 0.0), rotated(90.0, 100.0), stretched(200.0, 50.0, 1)], (true, true, true)),
-            (vec![shadow(0.0, 0.0, 9000.0), rotated(90.0, 100.0), stretched(200.0, 50.0, 1)], (false, false, false)),
+            (vec![shadow(0.0, 9000.0, 0.0), rotated(90.0, 100.0), stretched(200.0, 50.0, 1)], true),
+            (vec![shadow(0.0, 0.0, 9000.0), rotated(90.0, 100.0), stretched(200.0, 50.0, 1)], false),
             // Right turns of copies scale it along each axis in turn: by 0.5, then 2, then 0.5 again.
-            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 200.0, 1)], (true, true, true)),
-            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 200.0, 3)], (true, true, true)),
-            (vec![shadow(0.0, 0.0, 8000.0), turned(50.0, 200.0, 1)], (false, false, false)),
-            (vec![shadow(0.0, 0.0, 4000.0), turned(50.0, 200.0, 3)], (true, true, true)),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 200.0, 1)], true),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 200.0, 3)], true),
+            (vec![shadow(0.0, 0.0, 8000.0), turned(50.0, 200.0, 1)], false),
+            (vec![shadow(0.0, 0.0, 4000.0), turned(50.0, 200.0, 3)], true),
             // The second copy is 1.5 times longer, the first one shorter.
-            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 300.0, 1)], (true, true, true)),
-            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 300.0, 2)], (false, false, false)),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 300.0, 1)], true),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 300.0, 2)], false),
             // A later Transform makes what the turn points down longer.
-            (vec![shadow(0.0, 8000.0, 0.0), turned(100.0, 100.0, 1), stretched(100.0, 200.0, 0)], (false, false, false)),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(100.0, 100.0, 1), stretched(100.0, 200.0, 0)], false),
             // One past the limit that nothing makes longer.
-            (vec![shadow(0.0, 12_000.0, 0.0), stretched(100.0, 50.0, 1)], (true, true, true)),
+            (vec![shadow(0.0, 12_000.0, 0.0), stretched(100.0, 50.0, 1)], true),
             // One whose shorter part passes the limit, while its longer part shrinks below it.
-            (vec![shadow(0.0, 12_000.0, 5000.0), stretched(50.0, 220.0, 0)], (false, false, false)),
-            (vec![glow("stylize.innerGlow"), scaled(200.0, 0)], (false, false, false)),
-            (vec![glow("stylize.outerGlow"), scaled(200.0, 0)], (false, false, false)),
+            (vec![shadow(0.0, 12_000.0, 5000.0), stretched(50.0, 220.0, 0)], false),
+            (vec![glow("stylize.innerGlow"), scaled(200.0, 0)], false),
+            (vec![glow("stylize.outerGlow"), scaled(200.0, 0)], false),
+            // The same lengths and scales as text, and a switch as a number.
+            (vec![effect("blur.gaussian", json!({"radius": "501 px"})), scaled(200.0, 0)], false),
+            (vec![blur(501.0), effect("distort.transform", json!({"scaleH": "200 %", "scaleV": "200 %"}))], false),
+            (vec![blur(501.0), effect("distort.transform", json!({"scaleH": 200.0, "scaleV": 200.0, "objects": 0}))], true),
         ];
-        let image =
-            ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-        let plain = Node::new(NodeId(1), NodeKind::Image(Box::new(image)));
-        let under = |mask: OpacityMask| {
-            let mut n = plain.clone();
-            n.extras_mut().mask = Some(Box::new(mask));
-            n
-        };
-        let mask = || OpacityMask::new(Node::group(NodeId(2), vec![]), true);
-        let (linked, apart) = (under(mask()), under(unlinked(mask())));
-        let off = under(OpacityMask { disabled: true, ..mask() });
         for (effects, want) in cases {
             let ap = Appearance { effects, ..Appearance::default() };
-            assert_eq!(blurs_follow(&off, &ap), want.1, "a linked mask turned off, {:?}", ap.effects);
-            assert_eq!((blurs_follow(&plain, &ap), blurs_follow(&linked, &ap), blurs_follow(&apart, &ap)), want, "{:?}", ap.effects);
+            assert_eq!(blurs_follow(&ap), want, "{:?}", ap.effects);
         }
     }
 
@@ -478,5 +466,21 @@ mod tests {
         assert!(can_compare(&then_transforms(glow(true), 100), &look));
         assert!(can_compare(&then_transforms(glow(false), 4_000), &look));
         assert!(can_compare(&then_transforms(vec![], 4_000), &look));
+    }
+
+    /// Copies count as the Transform makes them, whichever way the file stores their number: a look without
+    /// an image is not what an image with copies draws.
+    #[test]
+    fn copies_stored_as_text_count_in_what_is_compared() {
+        let look = Node::group(NodeId(1), vec![]);
+        for (params, compared) in [
+            (json!({"copies": 0}), true),
+            (json!({"copies": 2.0}), false),
+            (json!({"copies": "2"}), false),
+            (json!({"copies": "2", "objects": 0}), true),
+        ] {
+            let ap = Appearance { effects: vec![Effect { params, ..effect("distort.transform", true) }], ..Appearance::default() };
+            assert_eq!(can_compare(&ap, &look), compared, "{:?}", ap.effects);
+        }
     }
 }

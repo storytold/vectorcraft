@@ -266,7 +266,7 @@ pub static FORMATS: &[Format] = &[
 
     #[test]
     fn the_lists_apply_only_to_the_repository_that_has_them() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::root();
         assert!(root.join(LISTS).is_file(), "the check does nothing when {LISTS} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         let found = check(&root, &[LISTS.to_owned()]);

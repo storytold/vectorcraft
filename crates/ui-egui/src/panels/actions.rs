@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::{UiState, VectorcraftApp};
 
 pub(crate) mod edits;
+pub(crate) mod effect_values;
 pub(crate) mod files;
 use vectorcraft_ui_dialogs::panels::actions::keys;
 pub(crate) mod menu;
@@ -27,7 +28,6 @@ pub(crate) mod playback;
 pub(crate) use model::prefs;
 use vectorcraft_ui_dialogs::panels::actions::recorded;
 mod recording;
-pub(crate) mod scribble;
 mod step_dialogs;
 #[cfg(test)]
 pub(crate) mod tests_support;
@@ -69,6 +69,8 @@ pub use playback::{
     waiting_at_stop,
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, shown_text, step_place, stop_params, unknown_commands};
+#[cfg(test)]
+pub(crate) use recording::STILL_READING;
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
 pub(crate) use recording::{
     WriteSnapshot, WrittenStep, WrittenSteps, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
@@ -206,7 +208,7 @@ fn apply(app: &mut VectorcraftApp, event: ActionsEvent) {
         ActionsEvent::BeginRecording { into, .. } => begin_recording(app, into),
         ActionsEvent::StopRecording => run(app, STOP_RECORDING, json!({})),
         ActionsEvent::PlaySet(_) => {
-            app.status(tl!("Select an action to play"));
+            app.status("Select an action to play");
             Ok(())
         }
         ActionsEvent::NewAction => command(app, ActionsPanelCommands::NewAction),

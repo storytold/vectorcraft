@@ -10,8 +10,9 @@ include!("../../../ui-egui/src/tests/support/app/tests.rs");
 
 /// The app's state is at most 96 KB. A debug build gives every window a test makes its own room on a
 /// test thread's 2 MB stack, so a large part of the state is kept behind a pointer: what the canvas
-/// keeps between frames, the renderer of the Flattener Preview panel, and in the session the
-/// interaction a command set aside and the filter run that calls commands.
+/// keeps between frames, the renderer of the Flattener Preview panel, the Stroke panel's state, the
+/// records of the Print dialogs, and in the session the interaction a command set aside and the
+/// filter run that calls commands.
 #[test]
 fn the_app_state_stays_small_enough_for_the_stack() {
     let size = std::mem::size_of::<VectorcraftApp>();

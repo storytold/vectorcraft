@@ -6,7 +6,7 @@
 //! it touches the path and one every 90° from there; Use the Radius of Circular Arcs off gives the
 //! curve's own curvature on the curve of a circular arc too. OK sets them with
 //! `tool.setOption {tool: "curvatureCircle", values}`; they last across tool switches and are saved
-//! with the preferences.
+//! with the preferences. Reset puts the defaults back in the fields.
 
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
@@ -44,16 +44,17 @@ pub fn rows(app: &VectorcraftApp) -> ToolRows {
 /// Open the tool's options with their current values; an error when there is no window to show them in.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ToolRows { params, fields, .. } = rows(app);
-    let (title, shown) = (tool_options::title(TOOL), params.clone());
+    let (title, shown, defaults) = (tool_options::title(TOOL), params.clone(), tool_options::default_fields(TOOL, &params));
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| tool_options::set_options(app, TOOL, form::json_of(&params, &result.fields));
     let opened = app.ui_ctx().and_then(|ctx| {
-        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)));
+        let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| {
+            ParamDialog::new(KIND, title.clone(), shown.clone()).values(Bind::bound(f)).reset_to(defaults.clone()).reset_button(true)
+        });
         host::open_held(app, dialog, ok)
     });
     if opened.is_none() {
-        let message = tl!("No window to show the dialog in.").to_string();
-        app.status(message.clone());
-        return Err(message);
+        app.status("No window to show the dialog in.");
+        return Err(tl!("No window to show the dialog in.").to_string());
     }
     Ok(json!({ "dialog": KIND }))
 }

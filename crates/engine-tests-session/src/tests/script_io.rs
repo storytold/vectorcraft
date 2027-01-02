@@ -1086,8 +1086,9 @@ fn script_file_grants_file_stays_within_its_size_limit() {
 /// well formed, or no list of grants) is not written over: a grant picked with Always is not kept, and a revoke fails, so the grants it holds stay.
 #[test]
 fn script_file_grants_file_that_cannot_be_read_is_left_as_it_is() {
+    let newer = json!({"version": crate::script::files::GRANTS_VERSION + 1, "grants": [{"script": "x"}]}).to_string();
     let cases = [
-        ("newer", br#"{"version": 2, "grants": [{"script": "x"}]}"#.as_slice()),
+        ("newer", newer.as_bytes()),
         ("broken", b"{ not json".as_slice()),
         ("malformed", br#"{"version": 1, "grants": [{"script": "x"}]}"#.as_slice()),
         ("nolist", br#"{"version": 1, "grants": {}}"#.as_slice()),
@@ -1119,7 +1120,7 @@ fn script_grants_fails_on_a_grants_file_that_cannot_be_read() {
     let mut big = b"{\"version\": 1, \"grants\": []}".to_vec();
     big.resize((4 << 20) + 1, b' ');
     let cases = [
-        ("list-newer", br#"{"version": 2, "grants": []}"#.to_vec()),
+        ("list-newer", json!({"version": crate::script::files::GRANTS_VERSION + 1, "grants": []}).to_string().into_bytes()),
         ("list-broken", b"{ not json".to_vec()),
         ("list-nolist", br#"{"version": 1, "grants": {}}"#.to_vec()),
         ("list-big", big),

@@ -1,0 +1,1 @@
+With Discard White Overprint on, a blend between type that overprints white stays live when a print simulates overprints, because none of its steps leaves ink. It no longer uses the limit for simulated artwork. A blend from white to a color is still simulated.

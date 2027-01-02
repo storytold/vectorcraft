@@ -26,6 +26,26 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
     }
 }
 
+/// The reply of the Image Trace that `id` made: the command's own, or that of the first of its trace steps with
+/// notes, else of its first trace step. `None` without a trace, and for a batch that undoes its steps.
+fn trace_reply<'a>(id: &str, params: &'a Value, v: &'a Value) -> Option<&'a Value> {
+    let traces = |id: &str| matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand");
+    let steps = match id {
+        "command.batch" if params["discard"] != true => params["commands"].as_array()?,
+        "actionStudio.play" => v["stepCommands"].as_array()?,
+        _ => return traces(id).then_some(v),
+    };
+    let results = v["results"].as_array()?;
+    let traced: Vec<&Value> = results
+        .iter()
+        .zip(steps)
+        .filter(|(_, step)| step.as_str().or_else(|| step["command"].as_str()).is_some_and(traces))
+        .map(|(result, _)| result)
+        .collect();
+    let with_notes = traced.iter().find(|result| result["warnings"].as_array().is_some_and(|notes| !notes.is_empty()));
+    with_notes.or(traced.first()).copied()
+}
+
 /// The warnings and notes of the reply `v` that the status bar shows. `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Engine open,
@@ -36,9 +56,15 @@ fn pastes(id: &str, params: &Value, reply: &Value) -> bool {
 /// build cannot show the imported Regular-Width Tab Titles setting. Direct saves include warnings from the save and
 /// any omitted draft. `file.place` lists import and placement warnings. `library.use` lists placement
 /// warnings, including when saved wrap shapes are kept. `swatch.library.save` names the gradients that a CSS file
-/// holds without some of their stops. Deleting a library or its items warns when the file of a linked graphic stays.
+/// holds without some of their stops. `graphicStyle.saveLibrary` warns about styles that earlier apps draw differently. Deleting a library or its items warns when the file of a linked graphic stays.
 fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
     let mut warnings = panels::primary_warnings(v);
+    // A pending warning about the fonts joins `warning` also when the command lists it itself.
+    let primary = warnings.clone();
+    let added = |list: &'a Value| {
+        let notes = list.as_array().into_iter().flatten().filter_map(Value::as_str);
+        notes.filter(|note| !note.is_empty() && !primary.iter().any(|shown| shown.contains(*note))).collect::<Vec<_>>()
+    };
     if matches!(
         id,
         "cut.export"
@@ -52,6 +78,7 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "file.newProfiles.applyDefaults"
             | "file.place"
             | "file.revert"
+            | "graphicStyle.saveLibrary"
             | "library.delete"
             | "library.editGraphic"
             | "library.editText"
@@ -65,10 +92,10 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
             | "swatch.library.save"
     ) || id.starts_with("edit.paste")
     {
-        warnings.extend(v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+        warnings.extend(added(&v["warnings"]));
     }
     if id == "text.useDocumentFonts" {
-        warnings.extend(v["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|note| !note.is_empty()));
+        warnings.extend(added(&v["notes"]));
     }
     (!warnings.is_empty()).then_some(warnings)
 }
@@ -78,6 +105,11 @@ const FONT_RESELECTION: &str = vectorcraft_engine::FONT_REFLOW_SELECTION_WARNING
 
 fn is_type_reflow_warning(note: &str) -> bool {
     matches!(note, FONT_RESELECTION | vectorcraft_engine::KEPT_SHAPES | vectorcraft_engine::NOT_WRAPPED_AGAIN)
+}
+
+/// Whether `note` is a Type reflow warning or one that the engine joined with others.
+fn holds_type_reflow_warning(note: &str) -> bool {
+    [FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES, vectorcraft_engine::NOT_WRAPPED_AGAIN].iter().any(|warning| note.contains(warning))
 }
 
 fn append_unique_warnings<'a>(warnings: &mut Vec<&'a str>, notes: impl IntoIterator<Item = &'a str>) {
@@ -115,9 +147,8 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &'a Value) -> O
                 match &mut first {
                     // An undone paste or placement leaves no art. Report a lost text selection anyway.
                     None if discard && (source_id == "file.place" || source_id.starts_with("edit.paste")) => {
-                        let mut warnings = reply_warnings(source_id, result).unwrap_or_default();
-                        warnings.retain(|note| *note == FONT_RESELECTION);
-                        first = (!warnings.is_empty()).then_some((warnings, id));
+                        let lost = reply_warnings(source_id, result).into_iter().flatten().any(|note| note.contains(FONT_RESELECTION));
+                        first = lost.then(|| (vec![FONT_RESELECTION], id));
                     }
                     None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
                     Some((warnings, _)) if vectorcraft_engine::refreshes_fonts(source_id) => {
@@ -162,6 +193,20 @@ fn command_status_warning_keeps_preview_and_listed_warnings() {
     }
 }
 
+/// A warning that the reply has in both places, alone or joined with another one, shows once.
+#[cfg(test)]
+#[test]
+fn command_status_warning_shows_a_warning_listed_twice_once() {
+    let kept = vectorcraft_engine::KEPT_SHAPES;
+    let joined = format!("Preview warning {kept}");
+    for (id, list) in [("edit.paste", "warnings"), ("file.place", "warnings"), ("text.useDocumentFonts", "notes")] {
+        for warning in [kept, joined.as_str()] {
+            let reply = serde_json::json!({"warning": warning, list: [kept, "Font warning"]});
+            assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec![warning, "Font warning"], id)));
+        }
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn command_status_warning_reads_preferences_import_warnings() {
@@ -175,6 +220,17 @@ fn command_status_warning_reads_preferences_import_warnings() {
 
 #[cfg(test)]
 #[test]
+fn a_saved_style_library_shows_its_warnings_alone_and_in_a_batch() {
+    let id = "graphicStyle.saveLibrary";
+    let reply = serde_json::json!({"count": 1, "warnings": ["W"]});
+    assert_eq!(command_status_warning(id, &Value::Null, &reply), Some((vec!["W"], id)));
+    let batch = serde_json::json!({"results": [reply]});
+    let params = serde_json::json!({"commands": [{"command": id}]});
+    assert_eq!(command_status_warning("command.batch", &params, &batch), Some((vec!["W"], id)));
+}
+
+#[cfg(test)]
+#[test]
 fn a_discarded_batch_does_not_report_placed_art_warnings() {
     let params = serde_json::json!({
         "discard": true,
@@ -182,6 +238,33 @@ fn a_discarded_batch_does_not_report_placed_art_warnings() {
     });
     let reply = serde_json::json!({"results": [{"warnings": ["Placement warning"]}, {"warnings": ["Library note"]}]});
     assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Library note"], "library.use")));
+}
+
+/// A Type reflow warning that a paste joins with another one keeps the paste's notes in the status bar, and a
+/// batch that undoes the paste still reports the lost text selection.
+#[cfg(test)]
+#[test]
+fn a_joined_type_reflow_warning_of_a_paste_stays_in_sight() {
+    use serde_json::json;
+
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    for kept in [FONT_RESELECTION, vectorcraft_engine::KEPT_SHAPES, vectorcraft_engine::NOT_WRAPPED_AGAIN] {
+        let joined = format!("Preview warning; {kept}");
+        let reply = json!({"warning": joined, "warnings": [kept, "Font warning"]});
+        let before = app.ui.status_sets;
+        app.report_command_reply_status("edit.paste", &Value::Null, &reply, before, false);
+        assert_eq!(app.ui.status, format!("{joined}; Font warning"));
+
+        let params = json!({"discard": true, "commands": [{"command": "edit.paste"}]});
+        let batch = json!({"results": [reply]});
+        let expected = (kept == FONT_RESELECTION).then(|| (vec![FONT_RESELECTION], "command.batch"));
+        assert_eq!(command_status_warning("command.batch", &params, &batch), expected);
+    }
+    // Other notes of a paste still show as the first of them with a count.
+    let reply = json!({"warning": "Preview warning", "warnings": ["Font warning"]});
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("edit.paste", &Value::Null, &reply, before, false);
+    assert_eq!(app.ui.status, crate::sysclip::pasted_with_notes(2, "Preview warning"));
 }
 
 #[cfg(test)]
@@ -205,6 +288,31 @@ fn a_clean_played_paste_clears_only_the_previous_paste_warning() {
     app.status("New status");
     app.clear_command_status(id, &params, &clean_paste);
     assert_eq!(app.ui.status, "New status");
+}
+
+/// A batch or a played action reports the first of its trace steps that has notes. A trace step without notes
+/// is reported too, since it clears an earlier trace's message. A batch that undoes its steps reports none.
+#[cfg(test)]
+#[test]
+fn a_batch_reports_the_notes_of_its_trace_steps() {
+    use serde_json::json;
+
+    let clean = json!({"paths": 4, "warnings": []});
+    let noted = json!({"paths": 3, "warnings": ["Trace note"]});
+    let other = json!({"paths": 2, "warnings": ["Not a trace"]});
+    let ids = ["cut.preview", "imageTrace.make", "imageTrace.makeAndExpand"];
+    let batch = |discard: bool| json!({"discard": discard, "commands": ids.map(|id| json!({"command": id}))});
+    for (results, expected) in
+        [([&other, &clean, &noted], Some(&noted)), ([&other, &noted, &clean], Some(&noted)), ([&other, &clean, &clean], Some(&clean))]
+    {
+        let reply = json!({"results": results, "stepCommands": ids});
+        assert_eq!(trace_reply("command.batch", &batch(false), &reply), expected);
+        assert_eq!(trace_reply("actionStudio.play", &json!({"id": 1}), &reply), expected);
+        assert_eq!(trace_reply("command.batch", &batch(true), &reply), None);
+    }
+    assert_eq!(trace_reply("imageTrace.make", &Value::Null, &noted), Some(&noted));
+    let no_trace = json!({"results": [other], "stepCommands": ["cut.preview"]});
+    assert_eq!(trace_reply("actionStudio.play", &Value::Null, &no_trace), None);
 }
 
 /// A batch keeps warnings from completed commands and skips the list from `cut.preview`.
@@ -600,12 +708,16 @@ impl VectorcraftApp {
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
+        let cleared_picks = (id == "command.batch").then(|| panels::tabs::picks_batch_clears(self, &params));
         let mut ended = Vec::new();
         let result = self.run_now(id, params, for_download, saving_draft, &mut ended);
         // A refused command changed no setting, so the keys that are still down keep inverting theirs.
         crate::shortcuts::switches::after_command(self, &ended, result.is_err());
         self.note_clipboard_import();
         menus::reveal_changed(self, covered);
+        if let Some(cleared) = cleared_picks.filter(|_| result.is_ok()) {
+            panels::tabs::retire_picks(self, cleared);
+        }
         panels::tabs::retire_replaced_pick(self);
         panels::links::drop_stale_picks(self);
         panels::three_d::drop_stale_pick(self);
@@ -811,10 +923,16 @@ impl VectorcraftApp {
             self.set_command_error(id, &e);
             return Err(e);
         }
+        // It waits for running saves, so the session gets the files of those still running after it.
+        io::own_file::before_engine_command(self, id);
+        io::save::tell_saving_files(self);
         let draft_note = if id == "document.save" {
-            let note =
-                panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
-                    .map_err(|error| error.to_string())?;
+            let note = panels::svg_source::prepare_for_save(self, |session| {
+                let plan = fileio::save_plan(session, fileio::SaveMode::Save, &params)?;
+                plan.validate(session)?;
+                fileio::check_not_open_elsewhere(session, &plan)
+            })
+            .map_err(|error| error.to_string())?;
             if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
                 self.set_command_error(id, &e);
                 return Err(e);
@@ -848,8 +966,9 @@ impl VectorcraftApp {
         match &r {
             Err(e) => self.set_command_error(id, e),
             Ok(v) => {
-                if matches!(id, "imageTrace.make" | "imageTrace.makeAndExpand") {
-                    self.show_trace_notes(v);
+                // A warning of the reply or of one of its steps takes the place of these notes below.
+                if let Some(traced) = trace_reply(id, &params, v) {
+                    self.show_trace_notes(traced);
                 }
                 // A renamed spot color swatch stays the Color Guide's base; a deleted one ends the link.
                 panels::color_guide::after_command(self, id, &params, v, spot_base);
@@ -995,7 +1114,7 @@ impl VectorcraftApp {
         // Paste shows the first note and a count, with the rest on hover. Type reflow warnings stay in sight.
         let paste = source_id.starts_with("edit.paste");
         if paste
-            && !warnings.iter().copied().any(is_type_reflow_warning)
+            && !warnings.iter().copied().any(holds_type_reflow_warning)
             && let [first, _, ..] = warnings
         {
             let notes = warnings.iter().map(|note| (*note).to_owned()).collect();

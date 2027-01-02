@@ -3,9 +3,11 @@
 
 use std::collections::BTreeSet;
 
+use super::loops::is_word;
 use super::shared_process::{Scope, type_head};
+use super::thread_spawn::ends_with_word;
 use super::{
-    File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
+    File, angle_end, annotation_start, arm_binding, block_close, block_like_close, calls_at, closure_binding, closure_body_end, closure_body_start,
     closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
     matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
 };
@@ -104,6 +106,21 @@ pub(super) fn unborrowed(m: &[u8], (from, to): Span) -> Span {
         }
     }
     (from, from + m[from..to].trim_ascii_end().len())
+}
+
+/// The expression without the `&` in front of it and the parentheses around it.
+pub(super) fn bare(m: &[u8], span: Span) -> Span {
+    let (mut from, mut to) = unborrowed(m, span);
+    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) {
+        (from, to) = unborrowed(m, (from + 1, to - 1));
+    }
+    (from, to)
+}
+
+/// Whether the name at `at` is the one that a `fn` declares, which [`calls_at`] also gives.
+pub(super) fn is_declared(m: &[u8], at: usize) -> bool {
+    let head = m[..at].trim_ascii_end();
+    head.len() < at && head.strip_suffix(b"fn").is_some_and(|before| !before.last().copied().is_some_and(is_ident))
 }
 
 /// The index in `all` of the function or named closure that has `at` in its body. A closure that
@@ -219,6 +236,16 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
     if found.len() == 1 { found } else { vec![] }
 }
 
+/// The `for` between the trait and the type in the head of an `impl`. The `for<'a>` of a bound or of a function
+/// type is not one.
+pub(super) fn trait_end(m: &[u8], (from, open): Span) -> Option<usize> {
+    let names_lifetimes = |at: usize| {
+        let list = skip_ws(m, at + "for".len());
+        m.get(list) == Some(&b'<') && m.get(skip_ws(m, list + 1)) == Some(&b'\'')
+    };
+    words(m, b"for", from, open).into_iter().rfind(|&at| !names_lifetimes(at))
+}
+
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
 pub(super) fn type_name(m: &[u8], head: Span) -> String {
     type_path(m, head).rsplit(':').next().unwrap_or_default().to_owned()
@@ -227,7 +254,8 @@ pub(super) fn type_name(m: &[u8], head: Span) -> String {
 /// The type of [`type_name`] with the modules that the head gives it: `a::Kit`.
 pub(super) fn type_path(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
-    let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
+    let of_trait = trait_end(m, (from, open)).map(|at| at + "for".len());
+    let after = of_trait.or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
     let mut path = String::new();
     let mut at = start.min(open);
@@ -553,9 +581,91 @@ pub(super) fn whole_call(m: &[u8], span: Span) -> Option<(usize, String)> {
     (matching(m, open) == Some(to - 1)).then_some((at, name))
 }
 
-/// The expression that the method at `at` is called on: `app.panels[0].rows()` in `app.panels[0].rows().len()`.
+/// Whether `path` is written as the `Some` of an `Option`: alone, after the type, or with the modules of the standard
+/// library in front of the type.
+pub(super) fn is_some(path: &str) -> bool {
+    matches!(path.strip_prefix("::").unwrap_or(path), "Some" | "Option::Some" | "std::option::Option::Some" | "core::option::Option::Some")
+}
+
+/// Where the body of the closure in `span` starts: `read()` in `|| read()` and in `move |from| read()`. `None` for
+/// everything else.
+pub(super) fn closure_body(m: &[u8], (from, to): Span) -> Option<usize> {
+    let from = skip_ws(m, from);
+    let pipe = if is_word(m, from, b"move") { skip_ws(m, from + "move".len()) } else { from };
+    let end = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|')?;
+    Some(closure_body_start(m, end, to))
+}
+
+/// The `=>` of the `match` arm whose body has `at`, when it comes after `from`. One in brackets that close before `at`
+/// belongs to another `match`.
+pub(super) fn arm_arrow(m: &[u8], from: usize, at: usize) -> Option<usize> {
+    let mut at = at;
+    while at > from {
+        at = match m[at - 1] {
+            b')' | b']' | b'}' => enclosing_open(m, at - 1)?,
+            b'(' | b'[' | b'{' => return None,
+            _ if m[from..at].ends_with(b"=>") => return Some(at - "=>".len()),
+            _ => at - 1,
+        };
+    }
+    None
+}
+
+/// Where the expression starts that ends with the braces from `open`: at the `if`, the `match`, the loop or the
+/// `unsafe` of a block, at the path of a struct or the name of a macro, or at the `{` of a plain block.
+fn braced_start(m: &[u8], open: usize) -> usize {
+    let close = matching(m, open);
+    let mut start = open;
+    // `unsafe { … }`, `async move { … }`
+    while let Some(word) = ["async", "const", "loop", "move", "unsafe"].iter().find(|word| ends_with_word(m[..start].trim_ascii_end(), word)) {
+        start = m[..start].trim_ascii_end().len() - word.len();
+    }
+    // Back to the start of the statement or of the arm. An `if` ends with the last of its `else` blocks.
+    let mut at = start;
+    while at > 0 && !matches!(m[at - 1], b';' | b'(' | b'[' | b'{') && !m[..at].ends_with(b"=>") {
+        at = match m[at - 1] {
+            b')' | b']' | b'}' => match enclosing_open(m, at - 1) {
+                Some(open) => open,
+                None => break,
+            },
+            _ => at - 1,
+        };
+        if [&b"for"[..], b"if", b"match", b"while"].iter().any(|word| is_word(m, at, word)) && block_like_close(m, at) == close {
+            start = at;
+        }
+    }
+    if start < open {
+        return start;
+    }
+    // `kit::Kit { … }`, `json! { … }`
+    let head = m[..open].trim_ascii_end();
+    name_before(head.strip_suffix(b"!").unwrap_or(head)).map_or(open, |name| path_start(m, name))
+}
+
+/// Where the name that `head` ends with starts. `None` for a keyword.
+pub(super) fn name_before(head: &[u8]) -> Option<usize> {
+    let name = head.len() - head.iter().rev().take_while(|&&c| name_byte(c)).count();
+    (name < head.len() && !KEYWORDS.iter().any(|word| word.as_bytes() == &head[name..])).then_some(name)
+}
+
+/// The whole expression that has the block or the braces from `open`, with all the blocks of an `if`.
+pub(super) fn block_expression(m: &[u8], open: usize) -> Option<Span> {
+    let close = matching(m, open)?;
+    let next = skip_ws(m, close + 1);
+    if !is_word(m, next, b"else") {
+        return Some((braced_start(m, open), close + 1));
+    }
+    let close = block_like_close(m, skip_ws(m, next + "else".len()))?;
+    Some((braced_start(m, enclosing_open(m, close)?), close + 1))
+}
+
+/// The expression that the method at `at` is called on: `app.panels[0].rows()` in `app.panels[0].rows().len()`, and
+/// the whole of `if a { b } else { c }` in `if a { b } else { c }.len()`. The start of a range is no part of it:
+/// `rows` in `0..rows.len()`.
 pub(super) fn receiver(m: &[u8], at: usize) -> Span {
-    let end = m[..at].trim_ascii_end().strip_suffix(b".").map_or(at, |before| before.trim_ascii_end().len());
+    let dotted = |code: &[u8]| code.ends_with(b".") && !code.ends_with(b"..");
+    let head = m[..at].trim_ascii_end();
+    let end = if dotted(head) { head[..head.len() - 1].trim_ascii_end().len() } else { at };
     let mut from = end;
     while let Some(&c) = m[..from].last() {
         let before = m[..from].trim_ascii_end();
@@ -566,12 +676,17 @@ pub(super) fn receiver(m: &[u8], at: usize) -> Span {
                 Some(open) => open,
                 None => break,
             },
-            b'.' | b'?' => from - 1,
+            // The `}` of a statement before the name has no `.` after it.
+            b'}' if matches!(m.get(skip_ws(m, from)), Some(b'.' | b'?')) => match enclosing_open(m, from - 1) {
+                Some(open) => braced_start(m, open),
+                None => break,
+            },
+            b'.' | b'?' if !m[..from].ends_with(b"..") => from - 1,
             b':' if m[..from].ends_with(b"::") => from - 2,
             // A name can have letters outside ASCII or be raw (`r#type`).
             _ if is_ident(c) || c >= 0x80 || m[..from].ends_with(b"r#") => from - 1,
             // A chain over several lines.
-            _ if c.is_ascii_whitespace() && (before.ends_with(b".") || m[from..end].starts_with(b".")) => before.len(),
+            _ if c.is_ascii_whitespace() && (dotted(before) || m[from..end].starts_with(b".")) => before.len(),
             _ => break,
         };
     }
@@ -1010,10 +1125,42 @@ mod tests {
             ("!vec![a].contains()", "vec![a]"),
             ("!(a).contains()", "(a)"),
             ("= r#type.größe.contains()", "r#type.größe"),
+            // The start of a range.
+            ("for i in 0..a.rows().contains()", "a.rows()"),
+            ("= a .. b\n    .contains()", "b"),
+            ("= a..contains()", ""),
         ] {
             let (start, end) = receiver(text.as_bytes(), text.find("contains").unwrap());
             assert_eq!(&text[start..end], from, "{text}");
         }
+    }
+
+    #[test]
+    fn a_receiver_can_end_with_a_block() {
+        for (text, from) in [
+            ("= { a(); b }.contains()", "{ a(); b }"),
+            ("return { a }?.b().contains()", "{ a }?.b()"),
+            ("|a| { b }\n    .contains()", "{ b }"),
+            ("= if a { b } else if (c) == d { e } else { f }.contains()", "if a { b } else if (c) == d { e } else { f }"),
+            ("= if match a { B => c, _ => d } { e } else { f }.contains()", "if match a { B => c, _ => d } { e } else { f }"),
+            ("match a { B => c, _ => { d } }\n.contains()", "match a { B => c, _ => { d } }"),
+            ("match a { B if c => D { d }.contains() }", "D { d }"),
+            ("= for a in b { c }.contains()", "for a in b { c }"),
+            ("= while let Some(a) = b { c }.contains()", "while let Some(a) = b { c }"),
+            ("= loop { break a; }.contains()", "loop { break a; }"),
+            ("!unsafe { a }.contains()", "unsafe { a }"),
+            ("= async move { a }.await.contains()", "async move { a }.await"),
+            ("const A: u8 = { b }.contains()", "{ b }"),
+            ("== a::Kit { b }.contains()", "a::Kit { b }"),
+            ("(json! { a }.contains())", "json! { a }"),
+            // Statements before the one with the method.
+            ("if a { b } { c }.contains()", "{ c }"),
+            ("if a { b }\nc.contains()", "c"),
+        ] {
+            let (start, end) = receiver(text.as_bytes(), text.find("contains").unwrap());
+            assert_eq!(&text[start..end], from, "{text}");
+        }
+        assert_eq!(receiver(b"if a { b }\ncontains()", 11), (11, 11), "a function after a block");
     }
 
     #[test]
@@ -1068,6 +1215,10 @@ mod tests {
             ("impl Case for ::a::Kit ", "::a::Kit", "Kit"),
             ("impl Kit::<T> ", "Kit", "Kit"),
             ("trait Kit: Case ", "Kit", "Kit"),
+            ("impl<F> Case for a::Kit<F> where F: for<'a> Fn(&'a ()) ", "a::Kit", "Kit"),
+            ("impl<F: for<'a> Fn(&'a ())> Kit<F> ", "Kit", "Kit"),
+            ("impl Case for Kit<for < 'a> fn(&'a ())> ", "Kit", "Kit"),
+            ("trait Kit: for<'a> Case<'a> ", "Kit", "Kit"),
         ] {
             let m = format!("{head}{{}}").into_bytes();
             let span = (0, head.len());

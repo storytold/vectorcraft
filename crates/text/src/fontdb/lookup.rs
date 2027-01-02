@@ -1,7 +1,7 @@
 use craft::font_catalog::{FaceInfo, Match, Source};
 use craft::font_instructions::FaceOutlines;
 #[cfg(not(target_arch = "wasm32"))]
-use craft_font_cmap::CharacterMap;
+use unicode_script::{Script, UnicodeScript};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::{StyleAsked, rank_order};
@@ -10,12 +10,14 @@ use super::document::{find_in, names_style};
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
+#[cfg(not(target_arch = "wasm32"))]
+use super::file_coverage::{FileCoverage, file_covers, file_has_face, file_shapes};
 use super::glyph_pen::{FlipPen, svg_drawn};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SYSTEM_FALLBACKS;
-use super::names::{norm, norm_chars, script_families};
+use super::names::{norm, norm_chars, script_families, script_gsub_tags};
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::{cataloged_face_names, cataloged_fonts, enumerate_faces, faces_by_file};
+use super::scan::{cataloged_face_names, cataloged_fonts, faces_by_file};
 use super::traits::{Alias, FontMatch, FontTraits, regular_rank};
 use super::{Arc, BezPath, CANONICAL_CACHE_MAX, Color, ColourContent, FontDb, GlyphImage, NEXT_ID, OUTLINE_CACHE_MAX, Ordering};
 
@@ -25,8 +27,9 @@ fn has_file_fonts(n: &vectorcraft_doc::Node) -> bool {
         || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child)))
 }
 
-/// The most faces [`FontDb::postscript_faces`] gives, and the most families it loads.
-const MAX_POSTSCRIPT_FACES: usize = 16;
+/// The longest font file searched for a missing character.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SEARCHED: u64 = 40 << 20;
 
 /// Keeps `other`'s variable flag in `traits`, and its likeness when it is nearer an upright
 /// Regular.
@@ -312,30 +315,7 @@ impl FontDb {
     /// only in case. Each family that has one is loaded from the system fonts whole, as
     /// [`versions`](Self::versions) loads one. Empty when no face has the name.
     pub fn postscript_faces(&self, name: &str) -> Vec<Arc<FontFace>> {
-        let key = norm(name);
-        if key.is_empty() {
-            return vec![];
-        }
-        let first = self.find_postscript(name).filter(|f| !self.is_document_face(f.id));
-        let mut families: Vec<String> = first.iter().map(|f| f.family.clone()).collect();
-        let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
-        for f in self.lookup_catalog().faces().iter().filter(named) {
-            if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
-                families.push(f.family.clone());
-            }
-        }
-        for family in &families {
-            self.load_family_files(family);
-        }
-        let named = |f: &Arc<FontFace>| f.keys.postscript.contains(&key);
-        let faces = self.read_faces();
-        let others = faces.iter().filter(|f| first.as_ref().is_none_or(|first| f.id != first.id)).cloned();
-        let mut out: Vec<_> = first.iter().cloned().chain(others.filter(named)).take(MAX_POSTSCRIPT_FACES).collect();
-        drop(faces);
-        if out.len() < MAX_POSTSCRIPT_FACES {
-            out.extend(self.document_faces().into_iter().filter(named).take(MAX_POSTSCRIPT_FACES - out.len()));
-        }
-        out
+        self.postscript_candidates(name).faces().to_vec()
     }
 
     /// The (family, style) of the installed face whose PostScript name is `name` (ignoring ASCII
@@ -504,11 +484,11 @@ impl FontDb {
 
     /// Load the installed files of `family` once (other versions of faces already loaded from
     /// elsewhere); a no-op on wasm, where no fonts are installed.
-    fn load_family_files(&self, family: &str) {
+    pub(super) fn load_family_files(&self, family: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             // The family's files are not known yet: a later lookup loads them.
-            if self.answers_without_installed() {
+            if self.lacks_installed() {
                 return;
             }
             let key = family.to_ascii_lowercase();
@@ -599,7 +579,8 @@ impl FontDb {
 
     /// The face of character style `st`: [`Self::face_version`] of its font, instanced at its
     /// Variable Font settings ([`Self::instance`]). Where type takes its face: when a host's font
-    /// index lists the face and it isn't drawn, it is asked of the host (RFC-0034). A lookup that
+    /// index lists the face and it isn't drawn, it is asked of the host (RFC-0034), and a family that
+    /// the web build serves on demand is asked of the app ([`Self::take_demand_faces`]). A lookup that
     /// must ask nothing (a font menu's sample, a check) uses [`Self::face_version`].
     pub fn style_face(&self, st: &vectorcraft_doc::CharStyle) -> Option<Arc<FontFace>> {
         if let Some(id) = st.file_font_id
@@ -614,6 +595,7 @@ impl FontDb {
         if !self.answers_without_installed() {
             self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
         }
+        self.ask_for_family(st, face.as_deref());
         Some(self.instance(&face?, &st.font_axes))
     }
 
@@ -768,12 +750,13 @@ impl FontDb {
         self.fallback_for_style(c, exclude, 400.0, false)
     }
 
-    /// First family (fallback family first, then load order) with a face that covers `c`, in that
-    /// family's face nearest `weight` and `italic`; on native, system fonts are loaded lazily the
-    /// first time no loaded face covers a character (#2491).
+    /// The face that draws `c` when face `exclude` lacks it, nearest `weight` and `italic` in its
+    /// family. Script-specific families come first, followed by [`Self::loaded_fallback`]. On
+    /// native, search for an installed shaping face if the script needs shaping and the loaded
+    /// choice provides none. If no loaded face covers `c`, search for any installed face that does.
     pub(crate) fn fallback_for_style(&self, c: char, exclude: u32, weight: f32, italic: bool) -> Option<Arc<FontFace>> {
-        // Thai (Lao, Khmer, Myanmar) takes a font made for it, when one is installed, rather than
-        // whichever face covering it happened to load first (a display face, say).
+        // Complex scripts take a font made for them, when one is installed, rather than whichever
+        // face covering them happened to load first (a display or bitmap face, say).
         let prefer = script_families(c);
         if let Some(f) = self.family_fallback(c, exclude, prefer, weight, italic) {
             return Some(f);
@@ -784,14 +767,31 @@ impl FontDb {
         {
             return Some(f);
         }
-        if let Some(f) = self.loaded_fallback(c, exclude, weight, italic) {
-            return Some(f);
+        let tags = script_gsub_tags(c);
+        let loaded = self.loaded_fallback(c, exclude, weight, italic);
+        if loaded.as_ref().is_some_and(|f| tags.is_empty() || f.has_gsub_script(tags)) {
+            return loaded;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.system_fallback(c);
-        // Another lookup may have loaded the face while this one searched. Loading no new
-        // faces does not mean no face covers the character (as with `face`'s catalog lookup).
-        self.loaded_fallback(c, exclude, weight, italic)
+        {
+            // Another lookup may have loaded the face while this one searched. Loading no new faces
+            // does not mean no face covers the character (as with `face`'s catalog lookup).
+            let again = || self.loaded_fallback(c, exclude, weight, italic);
+            let mut found = loaded;
+            if !tags.is_empty() {
+                let shapes = |face: &FontFace| face.id != exclude && face.has_gsub_script(tags);
+                self.search_installed(c, &shapes, Some(c.script()));
+                found = again().or(found);
+            }
+            found.or_else(|| {
+                self.system_fallback(c);
+                again()
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            loaded
+        }
     }
 
     /// The glyph of the first of `characters` that a fallback face covers with a glyph that `draws`,
@@ -821,9 +821,10 @@ impl FontDb {
         found
     }
 
-    /// A face that covers `c`, for text drawn outside the canvas (the app's own UI): the loaded
-    /// fonts first, then (native) an installed one, loaded on demand. Characters no font covers
-    /// are remembered, so they are looked for once.
+    /// A face that covers `c` for the app's UI. A family made for the script comes first, loaded
+    /// or installed, followed by loaded fonts and then installed fonts. An installed shaping face
+    /// can take precedence over a loaded face that lacks shaping. Searches are limited between
+    /// font scans. Characters no font covers are searched for again after a rescan.
     pub fn face_covering(&self, c: char) -> Option<Arc<FontFace>> {
         self.fallback_for(c, 0)
     }
@@ -850,27 +851,14 @@ impl FontDb {
         families.iter().any(|fam| !self.is_loaded(fam) && self.load_cataloged(fam) && self.family_fallback(c, 0, &[fam], 400.0, false).is_some())
     }
 
-    /// The first loaded family (the fallback family, then load order) with a face covering `c`,
-    /// and in it the face nearest `weight` and `italic`.
+    /// The nearest face covering `c` in the first eligible family. Faces that shape the script
+    /// come first. In each pass, the fallback family comes first, followed by families in load order.
     fn loaded_fallback(&self, c: char, exclude: u32, weight: f32, italic: bool) -> Option<Arc<FontFace>> {
-        let faces = self.read_faces();
-        let mut families: Vec<&str> = Vec::new();
-        for f in faces.iter().filter(|f| f.id != exclude && f.covers(c)) {
-            if !families.iter().any(|fam| fam.eq_ignore_ascii_case(&f.family)) {
-                families.push(&f.family);
-            }
-        }
-        // Stable: the fallback family first, the others in load order.
-        families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
-        let fam = families.first()?;
-        faces
-            .iter()
-            .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
-            .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
-            .cloned()
+        self.loaded_fallback_matching(c, exclude, weight, italic, &|_| true)
     }
 
-    fn loaded_fallback_matching(
+    /// [`Self::loaded_fallback`] among the faces that `accepts` takes. Each face is tried once.
+    pub(crate) fn loaded_fallback_matching(
         &self,
         c: char,
         exclude: u32,
@@ -879,20 +867,34 @@ impl FontDb {
         accepts: &dyn Fn(&FontFace) -> bool,
     ) -> Option<Arc<FontFace>> {
         let faces = self.read_faces().clone();
-        // Each family once, whatever the case of its name.
-        let mut seen = std::collections::HashSet::new();
-        let covering = faces.iter().filter(|f| f.id != exclude && f.covers(c)).map(|f| f.family.as_str());
-        let mut families: Vec<&str> = covering.filter(|fam| seen.insert(fam.to_ascii_lowercase())).collect();
-        // Stable: the fallback family first, the others in load order.
-        families.sort_by_key(|fam| !fam.eq_ignore_ascii_case(FALLBACK_FAMILY));
-        families.into_iter().find_map(|fam| {
-            faces
-                .iter()
-                .filter(|f| f.id != exclude && f.family.eq_ignore_ascii_case(fam) && f.covers(c))
-                .filter(|f| accepts(f))
-                .min_by(|a, b| style_distance(a, weight, italic).total_cmp(&style_distance(b, weight, italic)))
-                .cloned()
-        })
+        let tags = script_gsub_tags(c);
+        // The covering faces of each family, whatever the case of its name, with whether they shape
+        // the script; the families in load order.
+        let mut places = std::collections::HashMap::new();
+        let mut families: Vec<Vec<(&Arc<FontFace>, bool)>> = Vec::new();
+        for f in faces.iter().filter(|f| f.id != exclude && f.covers(c)) {
+            let at = *places.entry(f.family.to_ascii_lowercase()).or_insert(families.len());
+            let face = (f, f.has_gsub_script(tags));
+            match families.get_mut(at) {
+                Some(family) => family.push(face),
+                None => families.push(vec![face]),
+            }
+        }
+        let distance = |f: &FontFace| style_distance(f, weight, italic);
+        for family in &mut families {
+            family.sort_by(|(a, a_shapes), (b, b_shapes)| b_shapes.cmp(a_shapes).then_with(|| distance(a).total_cmp(&distance(b))));
+        }
+        if let Some(&at) = places.get(&FALLBACK_FAMILY.to_ascii_lowercase()) {
+            let fallback = families.remove(at);
+            families.insert(0, fallback);
+        }
+        if !tags.is_empty()
+            && let Some((face, _)) = families.iter().flat_map(|family| family.iter().take_while(|(_, shapes)| *shapes)).find(|(f, _)| accepts(f))
+        {
+            return Some((*face).clone());
+        }
+        // Shaping faces have already been tried.
+        families.into_iter().flatten().find(|(f, shapes)| !shapes && accepts(f)).map(|(f, _)| f.clone())
     }
 
     /// Load a system font covering `c` (preferred fallback families first, then any cataloged
@@ -907,60 +909,140 @@ impl FontDb {
     /// later search for any face covering `c` finds none that isn't.
     #[cfg(not(target_arch = "wasm32"))]
     fn system_fallback_matching(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool) -> bool {
+        self.search_installed(c, accepts, None)
+    }
+
+    /// [`Self::system_fallback_matching`], or with `script`, a search for a shaping face when no
+    /// loaded choice shapes `c`. The search has a separate limit and loads files with a face that
+    /// covers `c` and shapes the script, plus the family's other styles. Misses are kept by script
+    /// when the search confirms no installed font lists it, or by character otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn search_installed(&self, c: char, accepts: &dyn Fn(&FontFace) -> bool, script: Option<Script>) -> bool {
         // Without the installed fonts, nothing is found and no miss is remembered.
         if c.is_control() || c.is_whitespace() || self.answers_without_installed() {
             return false;
         }
         {
             let sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            if !sys.enabled || sys.misses.contains(&c) {
+            let unshaped = script.is_some_and(|s| sys.unshaped_scripts.contains(&s) || sys.unshaped.contains(&c));
+            if !sys.enabled || sys.misses.contains(&c) || unshaped {
                 return false;
             }
+        }
+        if self.lacks_installed() {
+            return false;
         }
         let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
         let covered = |db: &FontDb| {
             let faces = db.read_faces().clone();
             faces.iter().any(|f| f.covers(c) && accepts(f))
         };
-        for fam in SYSTEM_FALLBACKS {
+        // These families are loaded whole, whether or not they shape a script.
+        for fam in SYSTEM_FALLBACKS.iter().filter(|_| script.is_none()) {
             if !self.is_loaded(fam) && self.load_cataloged(fam) && covered(self) {
                 return true;
             }
         }
         {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            if sys.file_searches >= super::names::MAX_FILE_SEARCHES {
+            let counter = if script.is_some() { &mut sys.shaping_searches } else { &mut sys.file_searches };
+            if *counter >= super::names::MAX_FILE_SEARCHES {
                 return false;
             }
-            sys.file_searches += 1;
+            *counter += 1;
         }
-        /// The longest file searched.
-        const MAX_SEARCHED: u64 = 40 << 20;
         let catalog = self.lookup_catalog();
         // The files of the listed faces, each with all its faces: a suitcase font is read by them.
         let listed: std::collections::HashSet<_> = catalog.faces().iter().filter_map(|f| f.path.clone()).collect();
         let faces = catalog.faces_with_versions().into_iter().filter(|f| f.path.as_ref().is_some_and(|p| listed.contains(p)));
+        // Does an installed font list `script`, or could one that was not read whole do so?
+        let mut may_list_script = false;
         for (p, faces) in faces_by_file(faces) {
-            if std::fs::metadata(&p).map(|m| m.len() > MAX_SEARCHED).unwrap_or(true) {
+            let Ok(meta) = std::fs::metadata(&p) else {
+                may_list_script = true;
+                continue;
+            };
+            if meta.len() > MAX_SEARCHED {
                 continue;
             }
             let stamp = file_stamp(&p);
-            // A suitcase font's fork is read as far as the catalog reads one.
-            let max = if crate::suitcase::is_suitcase(&p) { u64::MAX } else { MAX_SEARCHED };
-            for data in cataloged_fonts(catalog, &faces, max).fonts {
-                let hit = enumerate_faces(&data)
-                    .iter()
-                    .any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| CharacterMap::new(&f).map(c).is_some()));
-                if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
+            let known = self.sys.lock().unwrap_or_else(|e| e.into_inner()).coverage.get(&p, stamp);
+            if let Some(known) = &known {
+                let shapes = script.is_none_or(|s| known.shapes(s));
+                may_list_script |= shapes;
+                if !shapes || !known.covers(c) {
+                    continue;
+                }
+            }
+            let (fonts, whole) = self.searched_fonts(catalog, &p, &faces, stamp, scans);
+            may_list_script |= !whole;
+            for data in fonts {
+                may_list_script |= script.is_some_and(|s| file_shapes(&data, s));
+                if file_covers(&data, c, script) && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
+                    if script.is_some() {
+                        self.load_families_in(&p);
+                    }
                     return true;
                 }
             }
         }
         let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
         if sys.scans == scans {
-            sys.misses.insert(c);
+            match script {
+                None => sys.misses.insert(c),
+                Some(_) if may_list_script => sys.unshaped.insert(c),
+                Some(script) => sys.unshaped_scripts.insert(script),
+            };
         }
         false
+    }
+
+    /// Load the other files of the families that have a loaded face from the file at `path`, so that
+    /// type takes the family's nearest style and not the first one found.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_families_in(&self, path: &std::path::Path) {
+        let families: std::collections::BTreeSet<String> =
+            self.read_faces().iter().filter(|f| f.path.as_deref() == Some(path)).map(|f| f.family.clone()).collect();
+        for family in families {
+            self.load_cataloged(&family);
+        }
+    }
+
+    /// The font files in the installed file at `path`, which holds `faces` and had `stamp`, read for
+    /// [`Self::search_installed`], and whether it was read whole. What a file read whole covers is
+    /// kept for the next searches.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn searched_fonts(
+        &self,
+        catalog: &craft::font_catalog::Catalog,
+        path: &std::path::Path,
+        faces: &[FaceInfo],
+        stamp: Option<super::face::FileStamp>,
+        scans: u64,
+    ) -> (Vec<Vec<u8>>, bool) {
+        // A suitcase font's fork is read as far as the catalog reads one, a font at a time.
+        let (max, count) = if crate::suitcase::is_suitcase(path) {
+            (u64::MAX, faces.iter().map(|f| f.index).collect::<std::collections::HashSet<_>>().len())
+        } else {
+            (MAX_SEARCHED, 1)
+        };
+        let fonts = cataloged_fonts(catalog, faces, max).fonts;
+        let whole = fonts.len() == count && fonts.iter().all(|data| file_has_face(data));
+        let sys = || self.sys.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        {
+            sys().coverage.reads += 1;
+        }
+        let wanted = whole && sys().coverage.wants(path, stamp);
+        if wanted {
+            // Read without the lock: a large font takes a while.
+            let coverage = FileCoverage::of(&fonts);
+            let mut sys = sys();
+            if sys.scans == scans {
+                sys.coverage.keep(path.to_path_buf(), stamp, coverage);
+            }
+        }
+        (fonts, whole)
     }
 
     /// Glyph outline in font units, y-down (flipped), cached per (face, glyph).
@@ -1013,6 +1095,23 @@ impl FontDb {
         face.skrifa().is_some_and(|f| svg_drawn(&face, &f, gid) && crate::svg_glyph::has_document(&f, gid))
     }
 
+    /// Does face `face_id` hold COLR layers or a PNG bitmap for glyph `gid`, which a writer that
+    /// draws a font's own glyphs tries before the outline? Only the glyph's own PNG in the font's
+    /// first bitmap table counts. A PNG named by an `sbix` dupe or flip record is excluded.
+    /// This check leaves reading to the layout, which keeps the outline if the layers or PNG exceed
+    /// its limits or can't be read. False for glyphs from an SVG document ([`Self::is_svg_glyph`])
+    /// and for an unknown face.
+    pub fn has_layers_or_bitmap(&self, face_id: u32, gid: u32) -> bool {
+        let Some(face) = self.face_by_id(face_id) else { return false };
+        if !face.colour_layers && !face.colour_bitmaps {
+            return false;
+        }
+        face.skrifa().is_some_and(|f| {
+            crate::colr::has_colour_glyph(&f, gid)
+                || (crate::bitmap::has_png(&f, gid) && !(face.svg_glyphs && crate::svg_glyph::has_document(&f, gid)))
+        })
+    }
+
     /// Glyph `gid`'s colour content in `face`, from its COLR layers or else its SVG document, in
     /// the text's `foreground` (fill) and `stroke` colours where it uses them; cached per (face,
     /// glyph), and per text colours for the glyphs that paint with them.
@@ -1049,6 +1148,24 @@ impl FontDb {
         let key = (face.id, gid, if used { coloured } else { None });
         self.colours.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(key, content.clone());
         content
+    }
+
+    /// What type draws for glyph `gid` of `face` in place of its outline: its COLR layers or its SVG
+    /// document ([`Self::glyph_colour`]), else its colour bitmap.
+    pub(crate) fn drawn_colour(
+        &self,
+        face: &FontFace,
+        gid: u32,
+        foreground: crate::colr::Foreground<'_>,
+        stroke: Option<Color>,
+    ) -> Option<ColourContent> {
+        self.glyph_colour(face, gid, foreground, stroke).or_else(|| self.glyph_image(face, gid).map(ColourContent::Image))
+    }
+
+    /// What glyph `gid` of `face` draws in place of its outline in type of the colour `text`, without
+    /// a stroke: its layers, its SVG document or its bitmap. `None` for a glyph drawn as its outline.
+    pub fn colour_content(&self, face: &FontFace, gid: u32, text: Color) -> Option<ColourContent> {
+        self.drawn_colour(face, gid, text.into(), None)
     }
 
     /// Admit a font resource, sharing its bytes. Its blob and returned face own the admission.

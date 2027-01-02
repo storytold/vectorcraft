@@ -26,6 +26,31 @@ fn a_complementary_marker_sits_opposite_and_a_click_applies_it() {
     assert_eq!(undo_len(&p.app()), undo + 1);
 }
 
+/// For black the markers show the harmony of its hue at full saturation and brightness. A click on one with the
+/// pointer sets that color, as it does for a red fill.
+#[test]
+fn a_marker_click_with_the_pointer_applies_a_full_color_from_black_too() {
+    for fill_color in ["#ff0000", "#000000"] {
+        let mut p = Panel::new(app(json!(fill_color), "complementary"));
+        assert_eq!(p.value("Harmony color").as_deref(), Some("#00ffff"), "{fill_color}");
+        let undo = undo_len(&p.app());
+        p.point("Harmony color");
+        assert_eq!(fill(&p.app()).to_hex(), "#00ffff", "{fill_color}");
+        assert_eq!(undo_len(&p.app()), undo + 1, "{fill_color}: one undo step");
+    }
+}
+
+#[test]
+fn turning_off_harmony_while_a_marker_is_held_drops_its_color() {
+    let mut p = Panel::new(app(json!("#ff0000"), "highContrast"));
+    let marker = p.node("Harmony color");
+    // The marker is darker than the cyan picked on the ring at the same spot.
+    p.fx.press(&marker);
+    p.run("ui.colorWheel", json!({"harmony": false}));
+    p.fx.release(&marker).idle(2);
+    assert_eq!(fill(&p.app()).to_hex(), "#00ffff");
+}
+
 /// No markers show with Show Harmony off, in the box view, or with no color to edit.
 #[test]
 fn markers_show_only_on_the_wheel_with_a_color() {

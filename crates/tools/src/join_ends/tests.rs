@@ -541,6 +541,46 @@ fn an_end_below_one_in_a_turned_key_is_taken() {
         // From the other path's lower end.
         let (v, _) = drag(tool("lineSegment", true).as_mut(), &cx, &[(300.0, 200.0), (200.0, 180.0), (100.0, 100.0)], Mods::default());
         assert_eq!(v["joinEnd"], end, "{v}");
+        // Object Highlighting names the path that the press continues.
+        let cx = crate::testutil::cx(&d, &s, &p);
+        for id in ["lineSegment", "arc"] {
+            let mut t = tool(id, true);
+            send(t.as_mut(), &cx, PointerKind::Move, (100.0, 100.0), Mods::default());
+            assert_eq!(t.hover_object(&cx, (100.0, 100.0).into(), Mods::default()).map(|h| h.id), Some(a), "{id}");
+        }
+    }
+}
+
+/// The path a press continues is outlined also where the pointer snaps to nothing, and by an end within
+/// reach of an artboard's center that the press snaps to. With Alt or the option off, and during a press,
+/// nothing is.
+#[test]
+fn an_open_end_in_reach_is_outlined_without_a_snapped_object() {
+    let (mut d, [a, _]) = two_paths();
+    let (layer, by_center) = (d.layers[0].id, d.alloc_id());
+    let line = craft_geom::shapes::line((254.0, 250.0).into(), (354.0, 250.0).into());
+    d.insert(Some(layer), 0, Node::path(by_center, line, Appearance::default_art())).unwrap();
+    let p = paint();
+    let mut s = Selection::default();
+    s.set([a, by_center]);
+    let near = crate::testutil::cx(&d, &s, &p);
+    let near = ToolContext { snapping_tolerance: 1.0, ..near };
+    let far = ToolContext { snapping_tolerance: 4.0, ..near };
+    let alt = Mods { alt: true, ..Mods::default() };
+    for id in ["lineSegment", "arc"] {
+        for (cx, at, join, m, want) in [
+            (&near, (96.0, 98.0), true, Mods::default(), Some(a)),
+            (&near, (96.0, 98.0), false, Mods::default(), None),
+            (&near, (96.0, 98.0), true, alt, None),
+            (&far, (247.0, 250.0), true, Mods::default(), Some(by_center)),
+            (&near, (247.0, 250.0), true, Mods::default(), None),
+        ] {
+            let mut t = tool(id, join);
+            send(t.as_mut(), cx, PointerKind::Move, at, m);
+            assert_eq!(t.hover_object(cx, at.into(), m).map(|h| h.id), want, "{id} at {at:?}, join {join}, {m:?}");
+            send(t.as_mut(), cx, PointerKind::Down, at, m);
+            assert!(t.hover_object(cx, at.into(), m).is_none(), "{id} pressed at {at:?}");
+        }
     }
 }
 

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind, TextObject, TextWrap};
+use vectorcraft_doc::{ChangedMasks, Document, IdMap, Node, NodeId, NodeKind, TextObject, TextWrap};
 use vectorcraft_tools::builder::{is_live_paint, sources};
 
 use super::edit::{outermost, selected_roots};
@@ -326,7 +326,7 @@ pub(crate) fn stands_in_for_children(n: &Node) -> bool {
 /// from container `from` to container `to` (`None`: into no container of the document), before or
 /// after the move: those of the innermost live object or compound path it leaves that has some,
 /// looking out from `from` as far as the first plain group, layer or hidden object. The boundary of a
-/// Repeater takes none.
+/// Repeater takes none, and neither does a guide that leaves artwork ([`Node::gives_text_wrap_to`]).
 pub(crate) fn wrap_to_take_along(d: &Document, id: NodeId, from: NodeId, to: Option<NodeId>) -> Option<TextWrap> {
     wrap_to_take_along_among(d, id, from, to, &mut HashMap::new())
 }
@@ -389,7 +389,11 @@ pub(crate) fn wrap_holder_left(d: &Document, id: NodeId, from: NodeId, to: Optio
                 return None;
             }
             if holder.extras().wrap.is_some() {
-                return Some(holder);
+                // The paths of a Live Paint group are artwork beside a guide drawn in it, also while its faces
+                // and edges are hidden.
+                let paints_art = || is_live_paint(holder) && sources(holder).is_some_and(|s| !s.holds_only_guides());
+                let takes = |n: &&Node| holder.gives_text_wrap_to(n) && !(n.holds_only_guides() && paints_art());
+                return d.node(id).filter(takes).map(|_| holder);
             }
             // Type does not wrap around what a hidden object holds, so the options of an object around
             // that one do not apply to it.
@@ -421,6 +425,43 @@ pub(crate) fn leaves_live_object(d: &Document, from: NodeId, to: Option<NodeId>)
     d.ancestry(from).unwrap_or_default().iter().any(|at| !stays_in.contains(at) && d.node(*at).is_some_and(hides))
 }
 
+/// [`leaves_live_object`] for objects of `d` that leave together for container `to`. Each container they are
+/// in is read once.
+pub(crate) struct Leaving<'a> {
+    d: &'a Document,
+    to: Option<NodeId>,
+    known: IdMap<bool>,
+}
+
+impl<'a> Leaving<'a> {
+    /// For objects of `d` that go to container `to` (`None`: into no container of the document), before the move.
+    pub(crate) fn new(d: &'a Document, to: Option<NodeId>) -> Self {
+        Self { d, to, known: IdMap::default() }
+    }
+    /// The container of object `id`, and whether the object leaves a live object or compound path with it.
+    /// `None` for a top-level layer.
+    pub(crate) fn from(&mut self, id: NodeId) -> Option<(NodeId, bool)> {
+        let from = self.d.parent_of(id)?;
+        let live = *self.known.entry(from).or_insert_with(|| {
+            #[cfg(test)]
+            CONTAINERS_LEFT.with(|c| c.set(c.get() + 1));
+            leaves_live_object(self.d, from, self.to)
+        });
+        Some((from, live))
+    }
+    /// The container of object `id` when the object leaves a live object or compound path with it. An object
+    /// for which this is `None` takes no text wrap options along ([`wrap_to_take_along`]).
+    pub(crate) fn live_from(&mut self, id: NodeId) -> Option<NodeId> {
+        self.from(id).and_then(|(from, live)| live.then_some(from))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many containers [`Leaving`] read on this thread.
+    pub(crate) static CONTAINERS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Object `id`, before it moves, with the text wrap options it takes along to container `to`
 /// ([`wrap_to_take_along`]).
 pub(crate) fn taken_to(d: &Document, id: NodeId, to: Option<NodeId>) -> Option<Cow<'_, Node>> {
@@ -434,6 +475,7 @@ pub(crate) fn taken_to(d: &Document, id: NodeId, to: Option<NodeId>) -> Option<C
 /// Give `made`, the one object that takes the place of objects `ids` where the last of them is, the
 /// text wrap options they share ([`Node::take_shared_text_wrap`]), each with those it takes along
 /// ([`taken_to`]). Returns whether the outline limit drops the options.
+#[must_use = "a command warns when the outline limit drops the options"]
 pub(crate) fn share_wrap(d: &Document, made: &mut Node, ids: &[NodeId]) -> bool {
     let to = ids.last().and_then(|id| d.parent_of(*id));
     let taken: Vec<Cow<'_, Node>> = ids.iter().filter_map(|id| taken_to(d, *id, to)).collect();
@@ -449,7 +491,9 @@ pub(crate) fn wrap_objects(
     make: impl FnOnce(Vec<Arc<Node>>) -> Node,
 ) -> std::result::Result<NodeId, vectorcraft_doc::DocError> {
     let to = ids.last().and_then(|id| d.parent_of(*id));
-    let wraps: Vec<Option<TextWrap>> = ids.iter().map(|id| wrap_to_take_along(d, *id, d.parent_of(*id)?, to)).collect();
+    let mut leaving = Leaving::new(d, to);
+    let mut outlines = HashMap::new();
+    let wraps: Vec<_> = ids.iter().map(|id| wrap_to_take_along_among(d, *id, leaving.live_from(*id)?, to, &mut outlines)).collect();
     d.wrap(ids, |nodes| {
         let taken = nodes.into_iter().zip(wraps).map(|(n, wrap)| if wrap.is_some() { Node::with_text_wrap(&n, wrap) } else { n });
         make(taken.collect())
@@ -896,6 +940,12 @@ pub(crate) fn wrapped_as_stored(doc: &Document) -> bool {
     })
 }
 
+/// Whether all wrapped type of `doc` is known to have the shapes the wrap objects give it now. False also
+/// when there is too much of it to tell, or some of it in stored art or opacity masks.
+pub(crate) fn wrapped_now(doc: &Document) -> bool {
+    !super::repeater::stored_art_has_wrap(doc) && (vectorcraft_doc::text::wrap_copy_units(doc) == 0 || wrapped_as_stored(doc))
+}
+
 /// Re-resolve the wrap shapes of every area text object (called after each edit). False when some type
 /// keeps shapes that no longer fit ([`lay_out_wrapped`]).
 pub(crate) fn refresh(before: &Document, doc: &mut Document) -> bool {
@@ -994,6 +1044,46 @@ mod tests {
         let mask = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
         s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
         s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    /// Group looks once at each container that its objects are in, for the text wrap options and the live objects
+    /// they leave: twice at the layer here, and at nothing for each object.
+    #[test]
+    fn group_reads_each_container_once() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let ids: Vec<u64> = (0..20)
+            .map(|i| s.execute("shape.rectangle", &json!({"x": 10 * i, "y": 50, "width": 8, "height": 80})).unwrap()["id"].as_u64().unwrap())
+            .collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        super::CONTAINERS_LEFT.set(0);
+        s.execute("object.group", &json!({})).unwrap();
+        assert_eq!(super::CONTAINERS_LEFT.get(), 2);
+    }
+
+    /// The objects of one selection that leave a compound path take its text wrap options along, and those
+    /// beside it take none.
+    #[test]
+    fn only_the_objects_that_leave_a_live_object_take_its_wrap() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let mut rectangle =
+            |x: i32| s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": 30, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let (beside, parts) = (rectangle(0), [rectangle(100), rectangle(150), rectangle(200)]);
+        s.execute("select.set", &json!({"ids": parts})).unwrap();
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        let st = s.doc().unwrap();
+        let compound = st.selection.objects[0];
+        s.execute("object.textWrap.make", &json!({"ids": [compound.0]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let layer = d.layers[0].id;
+        let members: Vec<NodeId> = d.children(Some(compound)).unwrap().iter().map(|n| n.id).collect();
+        let mut leaving = super::Leaving::new(d, Some(layer));
+        assert_eq!(leaving.live_from(NodeId(beside)), None);
+        assert_eq!(members.iter().map(|id| leaving.live_from(*id)).collect::<Vec<_>>(), [Some(compound); 3]);
+        assert!(super::wrap_to_take_along(d, members[0], compound, Some(layer)).is_some());
+        let mut staying = super::Leaving::new(d, Some(compound));
+        assert_eq!(staying.live_from(members[0]), None, "it stays in the compound path");
     }
 
     #[test]

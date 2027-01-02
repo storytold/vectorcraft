@@ -59,6 +59,66 @@ fn near(a: Rect, b: Rect) -> bool {
     [(a.x0, b.x0), (a.y0, b.y0), (a.x1, b.x1), (a.y1, b.y1)].iter().all(|(p, q)| (p - q).abs() < 1e-9)
 }
 
+#[test]
+fn only_the_first_circle_point_names_its_snap_target() {
+    let (d, id) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let mut t = CircleTool::default();
+    let mods = Mods::default();
+    let (first, second) = ((100.0, 100.0), (200.0, 100.0));
+    t.pointer(&cx, &ev(PointerKind::Move, first, mods));
+    assert_eq!(t.hover_object(&cx, first.into(), mods).map(|h| h.id), Some(id));
+    assert!(click(&mut t, &cx, first).is_empty());
+
+    t.pointer(&cx, &ev(PointerKind::Move, second, mods));
+    assert_eq!(t.snap.hover_object(&cx, second.into()).map(|h| h.id), Some(id));
+    assert!(t.hover_object(&cx, second.into(), mods).is_none());
+}
+
+/// With Tangent to Start Path a press moves the first point onto the path near it, so the object whose
+/// center it snapped to is not outlined. A path the point already lies on is.
+#[test]
+fn a_first_point_moved_onto_a_path_names_only_the_path_it_lies_on() {
+    let (mut d, rect) = doc_with_rect();
+    let (layer, line) = (d.layers[0].id, d.alloc_id());
+    let path = craft_geom::shapes::line((130.0, 152.0).into(), (170.0, 152.0).into());
+    d.insert(Some(layer), usize::MAX, vectorcraft_doc::Node::path(line, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let (center, edge, end) = ((150.0, 150.0), (130.0, 101.0), (170.0, 152.0));
+    let mods = Mods::default();
+    for (tangent, from_center, at, want) in [
+        (false, false, center, Some(rect)),
+        (true, true, center, Some(rect)),
+        (true, false, center, None),
+        (true, false, edge, Some(rect)),
+        (true, false, end, Some(line)),
+    ] {
+        let mut t = CircleTool::default();
+        (t.options.tangent_to_start_path, t.options.from_center) = (tangent, from_center);
+        t.pointer(&cx, &ev(PointerKind::Move, at, mods));
+        assert_eq!(t.hover_object(&cx, at.into(), mods).map(|h| h.id), want, "{tangent} {from_center} at {at:?}");
+        t.pointer(&cx, &ev(PointerKind::Down, at, mods));
+        let first = t.first.unwrap();
+        let lands = if want.is_none() { Point::new(150.0, 152.0) } else { t.snap.landed(&cx, at.into()).unwrap() };
+        assert!(first.distance(lands) < 1e-9, "{first:?}, not {lands:?}");
+    }
+    // With no path near its center, or a locked one, the press leaves the point there.
+    let mut locked = d.clone();
+    locked.node_mut(line).unwrap().locked = true;
+    let (alone, _) = doc_with_rect();
+    for d in [&locked, &alone] {
+        let cx = ToolContext { doc: d, ..cx };
+        let mut t = CircleTool::default();
+        t.options.tangent_to_start_path = true;
+        t.pointer(&cx, &ev(PointerKind::Move, center, mods));
+        assert_eq!(t.hover_object(&cx, center.into(), mods).map(|h| h.id), Some(rect));
+        t.pointer(&cx, &ev(PointerKind::Down, center, mods));
+        assert_eq!(t.first, Some(center.into()));
+    }
+}
+
 /// A drag from one point to another draws the circle with those two as the ends of a diameter.
 #[test]
 fn a_drag_draws_the_circle_on_its_diameter() {

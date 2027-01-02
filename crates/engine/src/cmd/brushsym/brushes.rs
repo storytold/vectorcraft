@@ -298,13 +298,78 @@ fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Opt
 /// Stores `lib` and applies `renames` as one undo step named `label`.
 fn save_library(s: &mut Session, label: &str, mut lib: Vec<Brush>, renames: &[(String, Option<String>)]) -> Result<()> {
     s.edit(label, |d, _| {
-        store_library(d, &mut lib, renames);
+        store_library(d, &mut lib, renames, None);
         Ok(())
     })
 }
 
-/// Stores `lib` in `d` and applies `renames` to its strokes and its current brush.
-fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)]) {
+/// [`save_library`] with a new brush at `at`, or with one that was the brush in `was` before. The fields in `was` are
+/// those where the command put other art ([`brush::MadeFrom::new_art`]). The symbol sets in art that the brush did not
+/// have before get ids of their own ([`own_symbol_sets`]).
+fn save_brush_art(
+    s: &mut Session,
+    label: &str,
+    mut lib: Vec<Brush>,
+    (at, was): (usize, Option<(&Brush, &[&str])>),
+    renames: &[(String, Option<String>)],
+) -> Result<()> {
+    s.edit(label, |d, _| {
+        let mut new_art = None;
+        if let Some(b) = lib.get_mut(at) {
+            new_art = was.map(|(_, fields)| (b.name.clone(), fields));
+            own_symbol_sets(d, b, was.map(|(was, _)| was));
+        }
+        store_library(d, &mut lib, renames, new_art.as_ref().map(|(name, fields)| (name.as_str(), *fields)));
+        Ok(())
+    })
+}
+
+/// Gives the symbol sets in the art that `b` did not have as `was` ids of their own. The art of a new brush has
+/// the ids of the objects it was made of, whose sets keep their Symbol Set Densities under those ids; the
+/// brush's sets take the densities they have then. The densities of all art are found before a set takes a new
+/// id, which can be the id of a set in art after it.
+fn own_symbol_sets(d: &mut Document, b: &mut Brush, was: Option<&Brush>) {
+    let kept = was.map(Brush::art).unwrap_or_default();
+    let new_art = b.art_mut().into_iter().filter(|art| !kept.contains(&&**art));
+    let new_art: Vec<_> = new_art.map(|art| (d.set_densities_for_brush(art), art)).collect();
+    for (densities, art) in new_art {
+        if let Some(own) = d.with_own_symbol_sets(art, &densities) {
+            *art = own;
+        }
+    }
+}
+
+/// Gives `b`, the brush `was` of `d` with other options, the art of `was` where its art differs in ids only: a
+/// pattern chosen again as a tile has the ids that [`own_symbol_sets`] replaced in the tile. Art whose symbol
+/// sets have other densities stays.
+fn keep_same_art(d: &Document, b: &mut Brush, was: &Brush) {
+    let had = was.art();
+    for art in b.art_mut() {
+        if had.contains(&&*art) {
+            continue;
+        }
+        let densities = d.set_densities_for_brush(art);
+        let same = had.iter().find(|had| same_brush_art(had, art) && d.has_set_densities([(**had, &*art)], &densities));
+        if let Some(same) = same {
+            *art = Node::clone(same);
+        }
+    }
+}
+
+/// Is `had`, the art of a brush, what the brush would store for `art`, whatever ids the objects of each have? Both
+/// draw the same, and their effects have the same settings once the symbol sets of `art` have the values that
+/// [`own_symbol_sets`] gives them. A Transform effect with Random off is not the same as a random one that draws
+/// with its values.
+fn same_brush_art(had: &Node, art: &Node) -> bool {
+    use crate::cmd::clipboard::resources::{same_but_ids, same_definition, same_wrapped_now};
+    let [had, art] = [had, art].map(|n| [Arc::new(n.clone())]);
+    let same_settings = |art: &[Arc<Node>]| same_but_ids(&had, art) || same_wrapped_now(&had, art, same_but_ids);
+    same_definition(&had, &art) && (same_settings(&art) || same_settings(&vectorcraft_doc::with_settled_symbol_sets(&art)))
+}
+
+/// Stores `lib` in `d` ([`brush::store_from`]) and applies `renames` to its strokes and its current brush. `new_art`
+/// has the name of a brush that got other art and [`brush::MadeFrom::new_art`] for it.
+fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option<String>)], new_art: Option<(&str, &[&str])>) {
     for (from, to) in renames {
         rename_brush_strokes(d, lib, from, to.as_deref());
         if brush::current(d).as_deref() == Some(from.as_str()) {
@@ -314,7 +379,15 @@ fn store_library(d: &mut Document, lib: &mut [Brush], renames: &[(String, Option
             };
         }
     }
-    brush::store(d, lib);
+    let renamed = renames.iter().filter_map(|(from, to)| Some((from.as_str(), to.as_deref()?)));
+    let mut made_from: Vec<brush::MadeFrom<'_>> = renamed.map(|(stored, name)| brush::MadeFrom { stored, name, new_art: &[] }).collect();
+    if let Some((name, new_art)) = new_art {
+        match made_from.iter_mut().find(|made| made.name == name) {
+            Some(made) => made.new_art = new_art,
+            None => made_from.push(brush::MadeFrom { stored: name, name, new_art }),
+        }
+    }
+    brush::store_from(d, lib, &made_from);
 }
 
 pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -328,10 +401,11 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Checked for a brush that takes no art from the document too.
     given_objects(s, p, C)?;
-    let mut lib = brush::library(&s.doc()?.doc);
+    let d = &s.doc()?.doc;
+    let mut lib = brush::library(d);
     let given = trimmed_param(p, "name", C)?;
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
-    let name = brush::unique_name(&lib, &base_name);
+    let name = brush::unique_name(d, &lib, &base_name);
     if ty == "bristle" {
         bristle_name_fits(C, &name)?;
     }
@@ -351,7 +425,8 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
         v[k] = brush::art_json(art);
     }
     lib.push(parse_brush(C, v)?);
-    save_library(s, "New Brush", lib, &[])?;
+    let at = lib.len() - 1;
+    save_brush_art(s, "New Brush", lib, (at, None), &[])?;
     Ok(json!({ "name": name }))
 }
 
@@ -404,10 +479,11 @@ fn expand_and_delete(s: &mut Session, names: &[String], mut lib: Vec<Brush>, ren
     let before = global_edit.is_some().then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
     // Pixels are drawn when an object with raster effects expands.
     let (expanded, mut warnings) = crate::cmd::rasterfx::with_render_warnings(|| {
+        // test-lint: allow kept-box the strokes of objects in an envelope do not expand
         s.edit("Delete Brush", |d, _| {
             let wrap_dropped = crate::cmd::effectcmd::expand_brush_strokes(d, names)?;
             let plain = referenced_brush_names(d, &lib).filter(|n| names.contains(n)).count();
-            store_library(d, &mut lib, renames);
+            store_library(d, &mut lib, renames, None);
             Ok((plain, wrap_dropped))
         })
     });
@@ -485,17 +561,23 @@ pub(super) fn brush_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "brush.duplicate";
     let names = names_param(p, C)?;
     let given = trimmed_param(p, "newName", C)?.filter(|_| p.get("names").is_none());
-    let before = brush::library(&s.doc()?.doc);
+    let d = &s.doc()?.doc;
+    let before = brush::library(d);
     let mut lib = before.clone();
     let mut out = vec![];
     for name in &names {
         let mut b = before.iter().find(|b| &b.name == name).cloned().ok_or_else(|| bad(C, format!("no brush named `{name}`")))?;
         let new_name = given.map_or_else(|| format!("{} copy", name.trim()), str::to_string);
-        b.name = brush::unique_name(&lib, &new_name);
+        b.name = brush::unique_name(d, &lib, &new_name);
         out.push(b.name.clone());
         lib.push(b);
     }
-    save_library(s, "Duplicate Brush", lib, &[])?;
+    s.edit("Duplicate Brush", |d, _| {
+        lib.iter_mut().skip(before.len()).for_each(|b| own_symbol_sets(d, b, None));
+        let copies: Vec<brush::MadeFrom<'_>> = names.iter().zip(&out).map(|(stored, name)| brush::MadeFrom { stored, name, new_art: &[] }).collect();
+        brush::store_from(d, &lib, &copies);
+        Ok(())
+    })?;
     Ok(if p.get("names").is_some() { json!({ "names": out }) } else { json!({ "name": out.first() }) })
 }
 
@@ -537,36 +619,20 @@ fn brush_unused_in(d: &Document, lib: &[Brush]) -> Vec<String> {
 
 /// Delete the brushes no stroke paints with ([`brush_unused`]) → how many went. The art of an unused
 /// symbol counts as a use, as it does in the panel, so unused symbols go first. The other stored
-/// entries stay as they are, those that can't be read as brushes included.
+/// entries stay as they are, those that can't be read as brushes included ([`brush::store`]).
 pub(in crate::cmd) fn delete_unused_brushes(d: &mut Document) -> usize {
-    let (lib, slots) = match d.unknown.get(brush::DOC_KEY) {
-        Some(stored) => brush::parse_library_with_slots(stored),
-        None => (brush::library(d), vec![]),
-    };
+    let mut lib = brush::library(d);
     let used = brushes_in_use(d, &lib);
-    let count = lib.iter().filter(|b| !used.contains(&b.name)).count();
+    let all = lib.len();
+    lib.retain(|b| used.contains(&b.name));
+    let count = all - lib.len();
     if count == 0 {
         return 0;
     }
     if brush::current(d).is_some_and(|name| !used.contains(&name)) {
         d.unknown.remove(brush::CURRENT_KEY);
     }
-    if let Some(stored) = d.unknown.get_mut(brush::DOC_KEY).and_then(Value::as_array_mut) {
-        let mut gone = BTreeSet::new();
-        for (b, slot) in lib.iter().zip(slots) {
-            if !used.contains(&b.name) {
-                gone.insert(slot);
-            } else if let Some(entry) = stored.get_mut(slot).filter(|e| e.get("name").and_then(Value::as_str) != Some(&b.name)) {
-                // A repeated name is numbered when read; without the brush it repeats it would not be.
-                entry["name"] = json!(b.name);
-            }
-        }
-        let mut slot = 0..;
-        stored.retain(|_| slot.next().is_some_and(|i: usize| !gone.contains(&i)));
-    } else {
-        let kept: Vec<Brush> = lib.into_iter().filter(|b| used.contains(&b.name)).collect();
-        brush::store(d, &kept);
-    }
+    brush::store(d, &lib);
     count
 }
 
@@ -605,6 +671,18 @@ fn document_stroke_brushes(d: &Document) -> Vec<String> {
     trees.chain(patterns.flat_map(|p| &p.art)).for_each(|n| art_brushes(n, &mut names));
     d.graphic_styles.iter().for_each(|g| stroke_brushes(&g.appearance.items, &mut names));
     names
+}
+
+/// Refuses `nn` as the new name of a brush of `d` when another brush in `lib`, the library, has it, or a
+/// stored one that can't be read ([`brush::stored_names`]).
+fn name_is_free(cmd: &str, d: &Document, lib: &[Brush], nn: &str) -> Result<()> {
+    if lib.iter().any(|b| b.name == nn) {
+        return Err(bad(cmd, format!("a brush named `{nn}` exists")));
+    }
+    if brush::stored_names(d).any(|name| name == nn) {
+        return Err(bad(cmd, format!("the document has a brush named `{nn}` that this version can't read")));
+    }
+    Ok(())
 }
 
 pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -688,9 +766,7 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let new_name = trimmed_param(p, "newName", C)?.filter(|n| *n != name).map(str::to_string);
     if let Some(nn) = &new_name {
-        if lib.iter().any(|b| &b.name == nn) {
-            return Err(bad(C, format!("a brush named `{nn}` exists")));
-        }
+        name_is_free(C, &s.doc()?.doc, &lib, nn)?;
         // A `newName` that only trims the white space around the saved name is taken at any length.
         if matches!(lib[i].kind, BrushKind::Bristle(_)) && nn != name.trim() {
             bristle_name_fits(C, nn)?;
@@ -700,15 +776,17 @@ pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
         v["name"] = json!(name);
     }
     v["type"] = json!(lib[i].kind.type_id());
-    let edited = parse_brush(C, v)?;
+    let mut edited = parse_brush(C, v)?;
+    keep_same_art(&s.doc()?.doc, &mut edited, &lib[i]);
     let out = edited.name.clone();
     // Options that leave the brush as it is change nothing and add no undo step.
     if new_name.is_none() && edited == lib[i] {
         return Ok(json!({ "name": out }));
     }
-    lib[i] = edited;
+    let was = std::mem::replace(&mut lib[i], edited);
+    let new_art = lib[i].new_art(&was);
     let rename = new_name.map(|nn| (name, Some(nn)));
-    save_library(s, "Brush Options", lib, rename.as_slice())?;
+    save_brush_art(s, "Brush Options", lib, (i, Some((&was, new_art.as_slice()))), rename.as_slice())?;
     Ok(json!({ "name": out }))
 }
 
@@ -1001,17 +1079,24 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = art.geometric_bounds_with(&symbols) {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
+    let densities = b.art().into_iter().flat_map(|art| d.set_densities_for_brush(art)).collect();
     let parent = s.doc()?.target_parent()?;
     let tiles = matches!(b.kind, BrushKind::Pattern(_));
     let id = s.edit("Place Brush Art", |d, sel| {
+        // The copied symbol sets take the densities of those in the brush.
+        let copy = |d: &mut Document, art: &Node| {
+            let copy = d.reid_with_connectors(art);
+            d.carry_set_densities(art, &copy, &densities);
+            copy
+        };
         if tiles {
             // Tiles made of the same art have the same ids, which each tile's connectors name.
             for tile in art.children_mut().into_iter().flatten() {
-                *tile = Arc::new(d.reid_with_connectors(tile));
+                *tile = Arc::new(copy(d, tile));
             }
             d.set_fresh_id(&mut art);
         } else {
-            art = d.reid_with_connectors(&art);
+            art = copy(d, &art);
         }
         art.keep_connector_routes();
         let id = art.id;
@@ -1105,35 +1190,41 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = d.symbol_boxes();
     let check = |n: &Node| if has_width(n, &symbols) { Ok(()) } else { Err(bad(C, "the selected art has no width")) };
     let mut b = lib[i].clone();
+    // The fields of the stored brush whose art is replaced.
+    let mut new_art = vec![];
     match &mut b.kind {
         BrushKind::Scatter(sc) => {
             check(&art)?;
             sc.art = art;
+            new_art.push(brush::ART_FIELD);
         }
         BrushKind::Art(a) => {
             check(&art)?;
             a.art = art;
+            new_art.push(brush::ART_FIELD);
         }
         BrushKind::Pattern(pb) => {
             for (t, art, frame) in tiles_of(art) {
                 check(&art)?;
                 set_tile(pb, t, art, frame);
+                new_art.push(brush::TILE_FIELDS[t]);
             }
         }
         BrushKind::Calligraphic(_) | BrushKind::Bristle(_) => return Err(bad(C, no_art(&name))),
     }
     let used = !brush_unused_in(d, &lib).contains(&name);
     if apply || !used {
-        lib[i] = b;
-        save_library(s, "Replace Brush Art", lib, &[])?;
+        let was = std::mem::replace(&mut lib[i], b);
+        save_brush_art(s, "Replace Brush Art", lib, (i, Some((&was, new_art.as_slice()))), &[])?;
         return Ok(json!({ "name": name }));
     }
-    b.name = brush::unique_name(&lib, &format!("{} copy", name.trim()));
+    b.name = brush::unique_name(d, &lib, &format!("{} copy", name.trim()));
     let copy = b.name.clone();
-    lib.insert(i + 1, b);
     s.edit("Replace Brush Art", |d, _| {
+        own_symbol_sets(d, &mut b, None);
+        lib.insert(i + 1, b);
         d.unknown.insert(brush::CURRENT_KEY.into(), json!(copy));
-        brush::store(d, &lib);
+        brush::store_from(d, &lib, &[brush::MadeFrom { stored: &name, name: &copy, new_art: &new_art }]);
         Ok(())
     })?;
     Ok(json!({ "name": copy }))
@@ -1441,7 +1532,7 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
     let (out, wrap_dropped) = with_dropped(|| {
         s.edit("Expand", |d, sel| {
             let before = d.clone();
-            let out = replace_with_brush_art(d, &ids)?;
+            let out = d.keep_envelope_sources(&ids, |d| replace_with_brush_art(d, &ids))?;
             fit_made_wraps(&before, d, out.iter().copied())?;
             sel.set(out.iter().copied());
             Ok(out)
@@ -1461,7 +1552,7 @@ fn replace_with_brush_art(d: &mut Document, ids: &[NodeId]) -> Result<Vec<NodeId
         let Some(n) = d.node(*id).cloned() else { continue };
         let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
         let Some(g) = expanded else { continue };
-        let mut g = d.reid_drawn(g);
+        let mut g = brush::reid_drawn(d, g);
         let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
         crate::cmd::object::mark_replacement(d, &[*id], &mut g);
         if let Some(wrap) = n.extras().wrap

@@ -390,14 +390,12 @@ impl Document {
         out
     }
     /// The name web output gives slice `area`: its options' name, else `<document>_<number>`
-    /// (two digits at least, `Untitled-1_03`).
-    pub fn slice_name(&self, area: &SliceArea) -> String {
+    /// (two digits at least, `Untitled-1_03`), where `document` is the document's name without a
+    /// file extension.
+    pub fn slice_name(&self, area: &SliceArea, document: &str) -> String {
         match area.id.and_then(|id| self.slice_options(id)).filter(|o| !o.name.is_empty()) {
             Some(o) => o.name.clone(),
-            None => {
-                let stem = self.title.rsplit_once('.').map_or(self.title.as_str(), |(s, _)| s);
-                format!("{stem}_{:02}", area.number)
-            }
+            None => format!("{document}_{:02}", area.number),
         }
     }
 }
@@ -436,25 +434,35 @@ pub fn auto_slices(region: Rect, cut: &[Rect]) -> Vec<Rect> {
         if region.x1 - x > EPS {
             free.push((x, region.x1));
         }
-        // Spans continuing an open slice extend it; the others close.
+        // Spans continuing an open slice extend it; the others close. The open slices are in
+        // left-to-right order and do not overlap, so the one a span continues is found by its
+        // left edge, not by looking at every open slice for every span.
         let mut next = Vec::with_capacity(free.len());
+        let mut continued = vec![false; open.len()];
+        let mut count = done.len() + open.len();
         for (a, b) in free {
-            if done.len() + open.len() + next.len() >= MAX_AUTO_SLICES {
-                break;
-            }
-            match open.iter().position(|r: &Rect| (r.x0 - a).abs() <= EPS && (r.x1 - b).abs() <= EPS) {
+            let from = open.partition_point(|r: &Rect| r.x0 < a - EPS);
+            let found = (from..open.len())
+                .take_while(|&i| open[i].x0 <= a + EPS)
+                .find(|&i| !continued[i] && (open[i].x1 - b).abs() <= EPS && (open[i].x0 - a).abs() <= EPS);
+            match found {
                 Some(i) => {
-                    let mut r = open.swap_remove(i);
+                    continued[i] = true;
+                    let mut r = open[i];
                     r.y1 = y1;
                     next.push(r);
                 }
-                None => next.push(Rect::new(a, y0, b, y1)),
+                None if count < MAX_AUTO_SLICES => {
+                    next.push(Rect::new(a, y0, b, y1));
+                    count += 1;
+                }
+                None => continue,
             }
         }
-        done.append(&mut open);
+        done.extend(open.iter().zip(&continued).filter(|(_, c)| !**c).map(|(r, _)| *r));
         open = next;
         // Crossing strips make a cell of every crossing: the layout stops, short, past a bound.
-        if done.len() + open.len() >= MAX_AUTO_SLICES {
+        if count >= MAX_AUTO_SLICES {
             break;
         }
     }

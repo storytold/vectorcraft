@@ -793,7 +793,7 @@ arrowhead	Target	Diana
 	Close Library	Tanca la biblioteca
 	Close Panel	Tanca el panell
 	Close Path	Tanca el traçat
-	Close paths when ends are within:	Tanca els traçats quan els extrems siguin a menys de:
+	Close paths when ends are within	Tanca els traçats quan els extrems siguin a menys de
 	Close the circular ends of open profiles. Partial sweeps also close their cut sides.	Tanca els extrems circulars dels perfils oberts. Els escombrats parcials també tanquen els costats tallats.
 	Closed	Tancat
 	Closing bracket with no opening one	Delimitador de tancament sense un d’obertura
@@ -1581,7 +1581,9 @@ page-box	Trim	Format final
 	Edit PDF Preset	Edita el preajust de PDF
 	Edit Perspective Grid	Edita la quadrícula de perspectiva
 	Edit Print Preset	Edita el preajust d’impressió
-	Edit selected paths within:	Edita els traçats seleccionats dins de:
+	Edit selected paths	Edita els traçats seleccionats
+	Edit selected paths within	Edita els traçats seleccionats dins de
+	Within:	A menys de:
 	Edit Selection	Edita la selecció
 	Edit Selection…	Edita la selecció…
 	Edit Symbol	Edita el símbol
@@ -2667,10 +2669,10 @@ digits	Malayalam	Malaiàlam
 	Justification…	Justificació…
 	Justify	Justifica
 	Justify all lines	Justifica totes les línies
-	Align Top	Alinea a dalt
-	Align Center	Alinea al mig
-	Align Bottom	Alinea a baix
-	Justify Vertically	Justifica verticalment
+	Align Text to Top	Alinea a dalt
+	Center Text Vertically	Alinea al mig
+	Align Text to Bottom	Alinea a baix
+	Justify Text Vertically	Justifica verticalment
 	Justify with last line aligned center	Justifica amb l’última línia centrada
 	Justify with last line aligned left	Justifica amb l’última línia alineada a l’esquerra
 	Justify with last line aligned right	Justifica amb l’última línia alineada a la dreta

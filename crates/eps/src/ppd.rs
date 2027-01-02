@@ -98,9 +98,10 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
     let mut dims = std::collections::HashMap::new();
     let mut areas = std::collections::HashMap::new();
     let mut seen = std::collections::HashSet::new();
-    let mut lines = text.split_inclusive(['\n', '\r']).enumerate();
+    // A carriage return and the line feed after it end one line.
+    let one_ending = |line| str::strip_suffix(line, '\n').map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+    let mut lines = text.split_inclusive('\n').flat_map(|line| one_ending(line).split('\r')).enumerate();
     while let Some((n, line)) = lines.next() {
-        let line = line.trim_end_matches(['\n', '\r']);
         let Some(head) = line.strip_prefix('*') else { continue };
         if head.starts_with('%') || head.trim() == "End" {
             continue;
@@ -121,7 +122,7 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
                     return Err(format!("line {}: a quoted value never ends", n + 1));
                 }
                 match lines.next() {
-                    Some((_, next)) => tail = next.trim_end_matches(['\n', '\r']),
+                    Some((_, next)) => tail = next,
                     None => return Err(format!("line {}: a quoted value never ends", n + 1)),
                 }
             }
@@ -329,6 +330,11 @@ mod tests {
         assert!(parse_ppd(b"%!PS-Adobe-3.0\n").unwrap_err().contains("not a PPD file"));
         let open = parse_ppd(b"*PPD-Adobe: \"4.3\"\n*NickName: \"never ends\n").unwrap_err();
         assert!(open.contains("line 2") && open.contains("never ends"), "{open}");
+        // The line is the same however the file ends its lines.
+        for end in ["\r\n", "\r"] {
+            let text = ["*PPD-Adobe: \"4.3\"", "*% A comment", "*NickName: \"never ends", "more"].join(end);
+            assert_eq!(parse_ppd(text.as_bytes()).unwrap_err(), "line 3: a quoted value never ends", "{end:?}");
+        }
         let big = vec![b' '; MAX_PPD_BYTES + 1];
         assert!(parse_ppd(&big).unwrap_err().contains("larger than"));
     }

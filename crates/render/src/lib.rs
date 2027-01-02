@@ -9,6 +9,7 @@
 
 pub mod addons;
 mod brush_fx;
+pub mod carry;
 mod changed;
 mod contour;
 #[doc(hidden)]
@@ -247,6 +248,8 @@ pub struct Renderer {
     letters_grids: FrameCache<frame::ArtInTypeGrid, (std::sync::Weak<Node>, (Affine, AntiAlias))>,
     /// Worker threads for the multithreaded rasterizer (0 = single-threaded).
     pub threads: u16,
+    /// Whether small frames are rasterized on the calling thread ([`Self::for_pictures`]).
+    for_pictures: bool,
     geom: PtrMap<usize, GeomEntry>,
     /// Objects with effects as Outline view draws and measures them, without those effects, by the
     /// address of the object (see [`Self::plain_in`]): the object, its copy and the frame stamp
@@ -335,6 +338,9 @@ pub struct Renderer {
     /// How many outlines of such art `strokes` has been given since they were last let go
     /// ([`Self::forget_made`]).
     made_strokes: usize,
+    /// Whether the art being drawn is that of a brush on a stroke that shows overprinting: the inline graphics
+    /// and color glyphs of its type then darken what is below them ([`Self::draw_type_picture`]).
+    brush_overprints: bool,
     /// Whether the art being drawn was made by a live object or an effect.
     in_made_art: bool,
     /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].
@@ -673,6 +679,8 @@ pub struct Renderer {
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.
     hairline: f64,
+    /// The object being drawn, when it is a thin strip that lies beside another ([`thin::side_by_side`]).
+    beside_strip: Option<NodeId>,
     /// The colorized images stacked on one pixel grid in the document last drawn
     /// ([`Self::stack_of`]).
     stacks: Option<stacked::Stacks>,
@@ -732,6 +740,7 @@ impl Default for Renderer {
 #[cfg(test)]
 use tests::fontchange as tests_fontchange;
 
+mod black_on_screen;
 mod blobs;
 mod bounds;
 mod clock;
@@ -749,13 +758,15 @@ mod thin;
 mod threads;
 mod view_items;
 
+pub use black_on_screen::{rich_black_on_screen, save_rich_black_on_screen, set_rich_black_on_screen_by, take_back_rich_black_on_screen};
 pub use bounds::with_path_brush_hits;
 pub use bounds::{
     bounds_within_limit, brush_art_bounds_with, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art,
-    drawn_bounds_with_brush_art_each, drawn_bounds_without_guides_with, drawn_outline, drawn_outline_on_pixels, drawn_outline_with, drawn_outlines,
-    effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, evaluated_within_limit, export_bounds, export_bounds_each,
-    export_bounds_without_brush_art_each, measured_within_limit, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with,
-    painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
+    drawn_bounds_with_brush_art_apart, drawn_bounds_with_brush_art_each, drawn_bounds_without_guides_with, drawn_outline, drawn_outline_on_pixels,
+    drawn_outline_with, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, evaluated_within_limit, export_bounds,
+    export_bounds_each, export_bounds_without_brush_art_each, measured_within_limit, output_bounds, output_bounds_each, painted_bounds,
+    painted_bounds_with, painted_bounds_within_limit, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage,
+    rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{
@@ -768,6 +779,7 @@ pub use geometry::{may_overlap, region_pixels};
 pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
+pub use node_checks::draws_type;
 #[cfg(test)]
 use node_checks::painted_items;
 use node_checks::{holds_placed_document, holds_plugin_effect, holds_type};

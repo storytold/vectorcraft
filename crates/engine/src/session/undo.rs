@@ -355,7 +355,8 @@ impl Session {
                 {
                     self.active_appearance_item = changed.before;
                 }
-                if st.discard_interaction().is_some() {
+                if let Some(it) = st.discard_interaction() {
+                    self.caps_lock = it.caps_lock.unwrap_or(self.caps_lock);
                     self.pending_paint = None;
                     st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
@@ -580,6 +581,7 @@ impl Session {
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
             .map(|e| (e.appearance_item.clone(), e.appearance_item_changed));
         let row_remaps = st.history.undo.last().map_or(0, |e| e.appearance_item_remaps);
+        let edited_after_entry = st.history.undo.last().is_some_and(|e| e.edited_after_entry);
         let subject = st
             .undo_group
             .as_ref()
@@ -624,6 +626,7 @@ impl Session {
             preview_moved_row,
             row_metadata,
             row_remaps,
+            edited_after_entry,
             journal,
             joined,
             symbol_edit_return,
@@ -657,8 +660,8 @@ impl Session {
     /// back. That needs the scope to have opened its own undo group, no interaction in progress, the document to be back
     /// at its start ([`Document::is_back_at`]), and the paint state, the active Appearance row and the character settings
     /// for new type to equal those the scope began with; otherwise the scope keeps its edits. The document's content stays
-    /// the same, so
-    /// [`crate::DocState::history_restores`] does too. Other session state is not compared, so a scope that ran a
+    /// the same, so [`crate::DocState::history_restores`] does too, and so does [`crate::DocState::selections`] when the
+    /// selection is as it was when this is called. Other session state is not compared, so a scope that ran a
     /// journaled command that changes any, such as Copy, ends with [`Session::end_undo_scope`]. Returns whether the step
     /// was dropped.
     pub fn end_undo_scope_dropping_unchanged(&mut self, scope: UndoScope) -> bool {
@@ -667,10 +670,13 @@ impl Session {
             return false;
         }
         let (uid, paint, item, marks) = (scope.uid, scope.paint.clone(), scope.appearance_item.clone(), self.gradient_marks());
-        let restores = self.document_mut(uid).map(|st| st.history_restores);
+        let before = self.document_mut(uid).map(|st| (st.history_restores, st.selections, st.selection.clone()));
         self.end_undo_scope(scope, true);
-        if let (Some(st), Some(restores)) = (self.document_mut(uid), restores) {
+        if let (Some(st), Some((restores, selections, selection))) = (self.document_mut(uid), before) {
             st.history_restores = restores;
+            if st.selection == selection {
+                st.selections = selections;
+            }
         }
         self.paint = paint;
         self.active_appearance_item = item;
@@ -950,6 +956,7 @@ impl Session {
                     }
                     e.color_mode_paints = scope.color_mode_paints;
                     e.subject = scope.subject;
+                    e.edited_after_entry = scope.edited_after_entry;
                     e.recost_paints();
                 }
                 // The newest steps line up, as the history may have let go of its oldest ones.
@@ -992,6 +999,7 @@ impl Session {
             st.new_type_attrs.clone_from(&scope.new_type.chosen);
         }
         let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
+        let caps_lock = interaction.as_ref().and_then(|it| it.caps_lock);
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
@@ -1007,6 +1015,7 @@ impl Session {
         st.revision += 1;
         if discarded_preview {
             self.pending_paint = None;
+            self.caps_lock = caps_lock.unwrap_or(self.caps_lock);
         }
         if active == Some(scope.uid) {
             if scope.preview_moved_row == Some(self.appearance_item_writes) {

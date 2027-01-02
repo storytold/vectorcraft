@@ -181,7 +181,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
     if app.ui.status_bar_show == StatusBarShow::DateTime || message.as_ref().is_some_and(|message| message.crash_notice) {
         return None;
     }
-    let held = crate::canvas::held_mods(ctx);
+    let held = crate::canvas::held_mods_for(app, ctx);
     let lang = crate::i18n::current();
     let artboards = artboard_names_version(app, ctx);
     Some(crate::dock::inputs::generation(
@@ -190,6 +190,7 @@ pub(crate) fn status_version(app: &VectorcraftApp, ctx: &egui::Context) -> Optio
         (
             (Navigation::of(app), app.session.prefs.constrain_angle, crate::theme::panel_rules(&app.session.prefs)),
             artboards,
+            (app.ui.status_bar, app.files_outside_folders()),
             // The readouts show in their own rooms (`status_readouts`), so a new time or pointer position replays the
             // bar. Language and number format changes can resize their reserved rooms.
             lang,
@@ -259,6 +260,31 @@ fn constrain_angle_button(angle: f64, ui: &mut Ui) -> bool {
         .clicked()
 }
 
+/// The button that shows while “Let agents use files outside their folders” is on. Returns whether it was clicked, which
+/// opens Preferences › AI Integrations (`prefs.agents`).
+fn agent_files_button(ui: &mut Ui) -> bool {
+    Button::new(tl!("Agents Can Use All Your Files"))
+        .icon(IconId::new("dc-prefs-integrations"))
+        .tooltip(tl!(
+            "“Let agents use files outside their folders” is on: an agent can open, change and replace any file that you can. Click to open Preferences › AI Integrations."
+        ))
+        .show(ui)
+        .response()
+        .clicked()
+}
+
+/// The bar in place of the hidden status bar while “Let agents use files outside their folders” is on: only its button.
+pub(crate) fn agent_files_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let mut clicked = false;
+    Bar::new(tl!("AI Agents"), BarKind::Status).rules(rules).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
+        clicked = agent_files_button(ui);
+    });
+    if clicked {
+        crate::menus::invoke(app, "prefs.agents", json!({}));
+    }
+}
+
 /// The context menu on the bar's empty space, outside the rects in `occupied`: Hide Status Bar, and the check that
 /// shows or hides the timings (`showStatusBarTimings`), which this saves. Returns whether Hide Status Bar was chosen.
 fn empty_space_menu(app: &mut VectorcraftApp, ui: &mut Ui, bar: &egui::Response, occupied: &[egui::Rect]) -> bool {
@@ -274,7 +300,8 @@ fn empty_space_menu(app: &mut VectorcraftApp, ui: &mut Ui, bar: &egui::Response,
     hide
 }
 
-/// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, artboard navigator, the info field with its
+/// Shows the status bar: zoom, rotation, Constrain Angle while it is not 0, the button that says agents can use all files
+/// while they can, artboard navigator, the info field with its
 /// Show menu, Stop, the background-work progress and the message. While work runs, the start's notices and any new
 /// message show after the progress. The bar ends with the pointer position, the timings while Show Render Times in the
 /// Status Bar is on, and the snapping controls, which leave a narrow bar before the message is elided.
@@ -284,7 +311,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !craft::ui::testing::in_audit_run(ui.ctx()) {
         tests::BAR_RUNS.with(|n| n.set(n.get() + 1));
     }
-    let held = crate::canvas::held_mods(ui.ctx());
+    let held = crate::canvas::held_mods_for(app, ui.ctx());
     let (info, next) = info_text(app, &held);
     if let Some(secs) = next {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(secs));
@@ -296,7 +323,8 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         StatusBarShow::ALL.into_iter().map(|s| Entry::new(s, s.label()).checked(app.ui.status_bar_show == s)).collect();
     let busy = busy_labels(app);
 
-    let (mut show_pick, mut stop, mut reset_angle) = (None, false, false);
+    let (mut show_pick, mut stop, mut reset_angle, mut open_agents) = (None, false, false, false);
+    let agent_files = app.files_outside_folders();
     let constrain_angle = app.session.prefs.constrain_angle;
     let mut snapping = Vec::new();
     let checks = super::control_bar::SnapChecks::of(app);
@@ -363,6 +391,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         if constrain_angle != 0.0 {
             reset_angle = constrain_angle_button(constrain_angle, ui);
         }
+        if agent_files {
+            open_agents = agent_files_button(ui);
+        }
         // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
         // centers it on its line.
         Divider::vertical().show(ui);
@@ -413,6 +444,9 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if reset_angle {
         crate::menus::invoke(app, "view.resetConstrainAngle", json!({}));
+    }
+    if open_agents {
+        crate::menus::invoke(app, "prefs.agents", json!({}));
     }
     // The menu reports after the toggles, and the last choice counts.
     if let Some((id, params)) = snapping.pop() {

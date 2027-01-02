@@ -68,8 +68,8 @@ const ICONS: &[(&str, &str)] = &[
     ("edit.copy", "copy"),
     ("edit.paste", "clipboard-paste"),
     ("edit.clear", "trash-2"),
-    ("object.group", "group"),
-    ("object.ungroup", "ungroup"),
+    ("object.group", "dc-group"),
+    ("object.ungroup", "dc-ungroup"),
     ("object.path.smooth", "dc-smooth"),
     ("object.objectsOnPath.attach", "dc-objects-on-path"),
     ("path.join", "dc-join"),
@@ -79,16 +79,16 @@ const ICONS: &[(&str, &str)] = &[
     ("view.grid", "grid-3x3"),
     ("view.rulers", "ruler"),
     ("view.guides.lock", "lock"),
-    ("view.fitArtboard", "maximize-2"),
+    ("view.fitArtboard", "dc-fit-artboard"),
     ("artboard.new", "file-plus"),
     ("artboard.duplicate", "copy"),
     ("artboard.copy", "copy"),
     ("artboard.cut", "scissors"),
     ("artboard.delete", "trash-2"),
     ("artboard.rearrange", "dc-rearrange"),
-    ("file.exportSelection", "share-2"),
-    ("file.exportSelectionMultiple", "share-2"),
-    ("file.exportForScreens", "share-2"),
+    ("file.exportSelection", "dc-export-selection"),
+    ("file.exportSelectionMultiple", "dc-export-selection-multiple"),
+    ("file.exportForScreens", "dc-export-for-screens"),
 ];
 
 /// The icons of rows whose command alone doesn't say what they do: Artboard Options (`tool.options` for the
@@ -122,7 +122,7 @@ fn prepare(app: &mut VectorcraftApp, space: &CanvasSpace, at: Pos2) {
         .session
         .active()
         .filter(|_| app.session.tool_id() == "intertwine")
-        .and_then(|st| vectorcraft_tools::intertwine::menu_target(&st.doc, &st.selection.objects, p).map(|(g, m)| (st.uid, g, p, m)));
+        .and_then(|st| Some((st.uid, vectorcraft_tools::intertwine::menu_target(&st.doc, &st.selection.objects, p, app.outline_view())?)));
     // Auto Spell Check: the underlined word right-clicked, for its suggestions.
     app.ui.context_spelling = if app.ui.view.auto_spell_check { marks::misspelled_word_at(app, p) } else { None };
     let on_artboards = app.session.tool_id() == "artboard";

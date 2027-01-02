@@ -162,7 +162,7 @@ fn the_tiling_pages_follow_the_ppd_edges() {
     let mut s = session();
     let path = temp_file(&dir, "tiling.ppd", ppd_text(3).as_bytes());
     s.execute("print.setup", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
-    let pages = crate::cmd::printtiling::pages(&s.doc().unwrap().doc).unwrap();
+    let pages = crate::cmd::printtiling::pages(&s, &s.doc().unwrap().doc).unwrap();
     let edges = |p: &vectorcraft_pdf::TilingPage| {
         let (page, im) = (p.page, p.imageable);
         [im[0] - page[0], im[1] - page[1], page[2] - im[2], page[3] - im[3]]
@@ -172,7 +172,7 @@ fn the_tiling_pages_follow_the_ppd_edges() {
     // Full-page tiles of a flipped page: the edges turn back onto the art with the page.
     let flipped = json!({"ppd": {"path": path}, "autoRotate": false, "orientation": "portraitFlipped", "scaling": "tileFull", "scale": {"width": 400, "height": 400}});
     s.execute("print.setup", &json!({"settings": flipped})).unwrap();
-    let pages = crate::cmd::printtiling::pages(&s.doc().unwrap().doc).unwrap();
+    let pages = crate::cmd::printtiling::pages(&s, &s.doc().unwrap().doc).unwrap();
     assert!(pages.len() > 1);
     // At 400% each document point is 4 pt on the paper; turned half a turn, the right edge is on the left.
     assert!(near(edges(&pages[0]), [42.0 / 4.0, 36.0 / 4.0, 18.0 / 4.0, 72.0 / 4.0]), "{:?}", edges(&pages[0]));

@@ -262,6 +262,11 @@ fn over_background_composites_premultiplied_pixels() {
     assert_eq!(over(SOLID, 255), SOLID);
 }
 
+/// An opaque rectangle filled with the given RGB color.
+fn rect(d: &mut Document, r: Rect, (red, green, blue): (f32, f32, f32)) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb(red, green, blue)), Paint::None, 0.0))
+}
+
 #[test]
 fn page_knockout_looks_the_same_when_another_object_blends() {
     // With Page Knockout Group on, a Multiply square on the page makes the renderer draw the page
@@ -270,9 +275,6 @@ fn page_knockout_looks_the_same_when_another_object_blends() {
     // whose opacity defines its knockout shape, a 50% blue square, and an isolated group of a green
     // square and a 50% group holding a Multiply square, which draws its middle half transparent.
     // Each looks the same with and without the Multiply square.
-    let rect = |d: &mut Document, r: Rect, (red, green, blue): (f32, f32, f32)| {
-        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb(red, green, blue)), Paint::None, 0.0))
-    };
     let page = |blending: bool| {
         let mut d = Document::new(100.0, 100.0);
         d.page_knockout = true;
@@ -385,6 +387,37 @@ fn opaque_knockout_fills_keep_pixels_without_per_element_backdrop_rasters() {
             }
         }
     }
+}
+
+/// A smooth sliver in an isolated knockout group uses the same passes as a fill with a disabled mask.
+#[test]
+fn a_smooth_knockout_sliver_keeps_partial_coverage() {
+    let draw = |masked| {
+        let mut d = Document::new(100.0, 100.0);
+        let lower = rect(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), (1.0, 0.0, 0.0));
+        let mut sliver = rect(&mut d, Rect::new(20.0, 50.08, 80.0, 50.18), (0.0, 0.0, 1.0));
+        if masked {
+            let art = rect(&mut d, Rect::new(10.0, 10.0, 90.0, 90.0), (1.0, 1.0, 1.0));
+            let mut mask = vectorcraft_doc::OpacityMask::new(art, false);
+            mask.disabled = true;
+            sliver.extras_mut().mask = Some(Box::new(mask));
+        }
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(lower), Arc::new(sliver)]);
+        g.knockout = Knockout::On;
+        g.isolate = true;
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let opts = RenderOptions { supersample: true, supersample_by: Some(4), precise: true, ..Default::default() };
+        let mut r = Renderer::new();
+        r.threads = 0;
+        let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        (img, r.stats.drawn)
+    };
+    let (sliver, draws) = draw(false);
+    let (reference, reference_draws) = draw(true);
+    let [red, _, blue, _] = sliver.pixel(50, 50);
+    assert!(red > blue && blue > 0, "both paints show in the same pixel");
+    assert!(sliver.pixels == reference.pixels, "the sliver matches the general knockout path");
+    assert_eq!(draws, reference_draws, "the sliver is drawn in both knockout passes");
 }
 
 #[test]
@@ -552,6 +585,41 @@ fn deeply_nested_translucent_knockouts_release_offscreen_pixels() {
     let mut renderer = Renderer::new();
     renderer.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
     assert_eq!(renderer.offscreen_live, 0);
+}
+
+/// A see-through fill or stroke of a knockout group itself knocks out the members below it as far as it
+/// paints, over several of them as over one: it mixes with the red square below it either way, and with
+/// the white page beside the square.
+#[test]
+fn a_see_through_paint_of_a_knockout_group_looks_the_same_over_one_member_or_two() {
+    let red = Rect::new(10.0, 10.0, 60.0, 60.0);
+    let apart = Rect::new(75.0, 75.0, 90.0, 90.0);
+    for stroked in [false, true] {
+        for members in [vec![red], vec![red, apart]] {
+            let count = members.len();
+            let (r, _) = draw_new(|d| {
+                let squares = members.iter().map(|&at| square(d, at, [1.0, 0.0, 0.0])).collect();
+                let mut g = group_of(d, Knockout::On, squares);
+                let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+                let (fill, stroke) = if stroked { (Paint::None, blue) } else { (blue, Paint::None) };
+                let mut look = Appearance::basic(fill, stroke, 8.0);
+                if let Some(fill) = look.fill_mut() {
+                    fill.opacity = 0.5;
+                }
+                if let Some(stroke) = look.stroke_mut() {
+                    stroke.opacity = 0.5;
+                }
+                g.appearance = look.into();
+                g
+            });
+            // Inside the first square: on its fill, or on the half of its stroke that is inside it.
+            let over = if stroked { r.pixel(12, 35) } else { r.pixel(35, 35) };
+            assert!(close(over, [128, 0, 128, 255]), "stroked: {stroked}, {count} members: {over:?}");
+            if stroked {
+                assert!(close(r.pixel(8, 35), BLUE_OVER_WHITE), "beside the square, {count} members: {:?}", r.pixel(8, 35));
+            }
+        }
+    }
 }
 
 /// A group of a blue square over a red one, both opaque, knocks out the same inside seven more

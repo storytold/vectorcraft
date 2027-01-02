@@ -737,8 +737,9 @@ impl Interp {
     }
 
     /// CreateArrayFromList (section 7.3.16) of the arguments a trap is given, checked against the
-    /// heap limit and kept rooted.
+    /// heap limit and kept rooted. Each argument takes fuel.
     fn trap_array(&mut self, args: &[Value]) -> JsResult<Value> {
+        crate::regexp_vm::use_fuel_n(self, args.len() as u64)?;
         self.reserve_heap(OBJECT_BYTES.saturating_add(args.len().saturating_mul(PROP_BYTES + string_bytes(10))))?;
         let a = Value::Object(self.array_of(args)?);
         self.temp_roots.push(a.clone());

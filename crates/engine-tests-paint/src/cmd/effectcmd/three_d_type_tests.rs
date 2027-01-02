@@ -44,6 +44,34 @@ fn unchanged_three_d_parameters_preserve_the_document_revision_and_history() {
     }
 }
 
+/// The values that the effect draws with are no edit where a file stores a number as text and a switch as a number.
+#[test]
+fn drawn_three_d_values_over_stored_text_record_no_undo_step() {
+    let (mut s, id) = setup("threeD.extrude", json!({}));
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["depth"] = json!("30 pt");
+    node.appearance.effects[0].params["cap"] = json!(0);
+    let before = s.doc().unwrap().doc.clone();
+    let history = undo_len(&s);
+    let same = s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"depth": 30, "cap": false}})).unwrap();
+    assert_eq!((same["ids"].clone(), undo_len(&s)), (json!([]), history));
+    assert_eq!(s.doc().unwrap().doc, before, "the stored values stay");
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"depth": 30, "cap": true}})).unwrap();
+    assert_eq!((effect(&s, id).1["cap"].clone(), undo_len(&s)), (json!(true), history + 1), "another value is an edit");
+}
+
+/// Revolve takes a cap of `true` or `false` only. A file can store it as a number, which does not refuse an edit of
+/// another value.
+#[test]
+fn a_stored_cap_of_zero_leaves_the_other_revolve_values_editable() {
+    let (mut s, id) = setup("threeD.revolve", json!({}));
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["cap"] = json!(0);
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"rotationX": 25.0}})).unwrap();
+    let params = effect(&s, id).1;
+    assert_eq!((&params["cap"], &params["rotationX"]), (&json!(0), &json!(25.0)));
+}
+
 #[test]
 fn three_d_type_turns_the_effect_in_place_keeping_shared_settings_in_one_undo_step() {
     let types = [("plane", "threeD.rotate"), ("extrude", "threeD.extrude"), ("revolve", "threeD.revolve"), ("inflate", "threeD.inflate")];

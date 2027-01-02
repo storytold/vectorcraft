@@ -295,7 +295,7 @@ pub(in crate::cmd) fn released_text(t: &TextObject) -> Option<TextObject> {
     out.path_align = Default::default();
     out.path_spacing = 0.0;
     // Point type is in no thread: its first paragraph starts in it.
-    out.first_para_continues = false;
+    out.set_first_para_continues(false);
     // Where the point type puts that glyph; the origin moves so it lands at `at`, whatever the
     // paragraph's alignment and direction.
     let own_lay = vectorcraft_text::layout(db, &out);

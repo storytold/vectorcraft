@@ -597,6 +597,9 @@ fn a_revert_while_a_save_runs_keeps_what_it_left_out() {
         let plan = save_plan(&s, SaveMode::Save, &json!({"acknowledgeLoss": true})).unwrap();
         let job = save_job(&mut s, plan).unwrap();
         write_job(&job);
+        // The window records the version that its background save wrote.
+        let uid = s.doc().unwrap().uid;
+        s.note_own_file(uid, &path, vectorcraft_engine::cmd::fileio::OwnFile::now(&path).unwrap());
         if reverts {
             write_as(&path, &lossy);
             s.execute("file.revert", &json!({})).unwrap();

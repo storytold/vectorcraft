@@ -180,12 +180,14 @@ fn wrapped(angle: f64) -> f64 {
     if a.is_finite() { a } else { 0.0 }
 }
 
-/// What the print raster shows: the document, its revision, whether the fold lines are drawn, and
-/// the region and size.
+/// What the print raster shows: the document, its revision, what pictures show besides it, whether
+/// the fold lines are drawn, and the region and size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PrintKey {
     uid: u64,
     revision: u64,
+    /// What the print shows besides the document ([`crate::panels::picture_key`]).
+    pictures: u64,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
     fold_lines: bool,
@@ -383,6 +385,7 @@ impl View {
         let pkey = PrintKey {
             uid: key.0,
             revision: key.1,
+            pictures: crate::panels::picture_key(),
             trim: trim_key(),
             fold_lines,
             region: [region.x0.to_bits(), region.y0.to_bits(), region.x1.to_bits(), region.y1.to_bits()],
@@ -422,19 +425,21 @@ impl View {
         if have && !self.settle.settled(ui.ctx(), key.uid, key.revision, now) {
             return;
         }
+        // The job shows colors and pure black as they are now.
         let opts = vectorcraft_render::RenderOptions {
             skip_templates: true,
             image_mips: true,
             hidden: vectorcraft_engine::cmd::print_hidden(doc, key.fold_lines).into_iter().collect(),
-            ..Default::default()
+            ..vectorcraft_render::RenderOptions::for_preview()
         };
-        let doc = doc.clone();
+        let (doc, cms) = (doc.clone(), vectorcraft_color::cms::active());
         let Some(queue) = &self.prints else { return };
         // A render of an older revision is of no use once this one is wanted.
         queue.reprioritize(|_, _| None);
         queue.submit(key, Priority::VISIBLE, move |_| {
             let doc = doc.without_template_sublayers();
-            let img = with_trim_inner_lobes(key.trim & 1 != 0, || vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts));
+            let draw = || vectorcraft_render::Renderer::new().render_region_with(&doc, region, scale, &opts);
+            let img = vectorcraft_color::cms::with_active(cms, || with_trim_inner_lobes(key.trim & 1 != 0, draw));
             Print::new(region, img.width, img.height, img.pixels)
         });
         self.pending = Some(key);
@@ -444,7 +449,8 @@ impl View {
     }
 
     /// The print to draw for `want`: the one shown when it is of the same document, blank region and
-    /// Show Fold Lines and stroke trimming settings, including an older revision while the new one renders.
+    /// Show Fold Lines and stroke trimming settings, including an older revision, or one with the colors or the
+    /// pure black of before, while the new one renders.
     fn print_for(&self, want: &PrintKey) -> Option<(PrintKey, Arc<Print>)> {
         let same = |k: &PrintKey| (k.uid, k.fold_lines, k.region, k.trim & 1) == (want.uid, want.fold_lines, want.region, want.trim & 1);
         self.print.as_ref().filter(|(k, _)| same(k)).map(|(k, p)| (*k, p.clone()))
@@ -798,14 +804,20 @@ impl Component for FoldView {
     }
 
     fn sense(&self) -> Sense {
-        Sense::CLICK | Sense::DRAG | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL
+        Sense::CLICK | Sense::DRAG | Sense::HOLD_DRAGS | Sense::FOCUS | Sense::TAKE_FOCUS | Sense::WHEEL
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
         let (phase, mods) = (cx.press().phase, cx.press().mods);
+        // How far the pointer went in this pass; the pass that starts a drag counts from the press point.
+        let moved = match phase {
+            PressPhase::DragStart { start, pos, .. } => pos - start.origin,
+            PressPhase::Drag { delta, .. } => delta,
+            _ => Vec2::ZERO,
+        };
         match phase {
-            PressPhase::Drag { start, delta, .. } => {
-                let (mut dx, mut dy) = (f64::from(delta.x), f64::from(delta.y));
+            PressPhase::DragStart { start, .. } | PressPhase::Drag { start, .. } => {
+                let (mut dx, mut dy) = (f64::from(moved.x), f64::from(moved.y));
                 let space = keys::held(&cx.response.ctx).contains(&Key::Space);
                 if start.button == PointerButton::Middle || (start.button == PointerButton::Primary && space) {
                     self.set.pan[0] += dx;

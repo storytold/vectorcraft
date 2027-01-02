@@ -246,7 +246,7 @@ impl Told<'_> {
         }
         let ink = lines.iter().flat_map(|line| {
             let upright = if line.ink_turned.is_empty() { line.ink.as_slice() } else { &[] };
-            line.ink_turned.iter().copied().chain(upright.iter().copied().map(OrientedBox::aligned))
+            line.ink_turned.iter().copied().chain(upright.iter().chain(&line.undrawn_ink).copied().map(OrientedBox::aligned))
         });
         let painted = has_paint(n, text);
         let widths = text.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_width);
@@ -300,6 +300,32 @@ fn group_sizes(elements: &[Option<Element<'_>>]) -> Vec<usize> {
     starts.iter().zip(ends).map(|(start, end)| end - start).collect()
 }
 
+/// May type `n` show what is below it?
+fn may_show(n: &Arc<Node>) -> bool {
+    n.opacity < OPAQUE || n.blend != BlendMode::Normal || n.knockout == Knockout::On || n.appearance.items.iter().any(is_see_through)
+}
+
+/// The lines among `nodes`, not joined yet, that go in a knockout group with others of their text object
+/// ([`knock_out_text_objects`]). Joined with a line of another text object they could not.
+pub(super) fn lines_that_knock_out(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, strokes: &FilledStrokes) -> HashSet<NodeId> {
+    if !nodes.iter().any(may_show) {
+        return HashSet::new();
+    }
+    let told = Told { lines, joined: &HashMap::new(), strokes };
+    let elements: Vec<Option<Element<'_>>> = nodes.iter().map(|n| told.element(n)).collect();
+    let mut rest = nodes.iter();
+    let mut found = HashSet::new();
+    for size in group_sizes(&elements) {
+        let members = rest.by_ref().take(size).map(|n| n.id);
+        if size > 1 {
+            found.extend(members);
+        } else {
+            members.for_each(drop);
+        }
+    }
+    found
+}
+
 /// The type among `nodes` of one text object with text knockout on that shows other type of it below goes
 /// in one knockout group with that, in the order drawn. The art of a knockout group of such type goes in
 /// it too. `lines`: what the lines tell. `joined`: the lines of each object that lines joined in.
@@ -313,9 +339,6 @@ pub(super) fn knock_out_text_objects(
     clips: &mut PageClips,
     ids: &mut dyn FnMut() -> Option<NodeId>,
 ) {
-    let may_show = |n: &Arc<Node>| {
-        n.opacity < OPAQUE || n.blend != BlendMode::Normal || n.knockout == Knockout::On || n.appearance.items.iter().any(is_see_through)
-    };
     if !nodes.iter().any(may_show) {
         return;
     }

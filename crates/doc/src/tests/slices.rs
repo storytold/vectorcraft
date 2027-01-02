@@ -67,7 +67,7 @@ fn an_object_slice_follows_its_object_and_numbers_run_by_rows() {
     assert_eq!(lay.len(), 5);
     assert_eq!(lay.iter().map(|s| s.number).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     assert_eq!(own.number, 3);
-    assert_eq!(d.slice_name(own), "Untitled-1_03");
+    assert_eq!(d.slice_name(own, "project.v2"), "project.v2_03");
     // Moving the object moves its slice.
     d.node_mut(a).unwrap().transform(craft_geom::Affine::translate((-50.0, 0.0)), crate::Scaling::default());
     assert_eq!(layout(&d).iter().find(|s| s.id == Some(a)).unwrap().rect, Rect::new(50.0, 50.0, 150.0, 150.0));
@@ -679,4 +679,53 @@ proptest! {
             }
         }
     }
+}
+
+/// Many columns of cuts that start and end at different heights leave many spans that continue
+/// from one band to the next: each is matched to the slice above it by its left edge, and the
+/// slices still cover exactly what the cuts leave.
+#[test]
+fn auto_slices_match_many_continuing_spans() {
+    let n = 1500;
+    let cut: Vec<Rect> = (0..n).map(|i| Rect::new(4.0 * i as f64 + 1.0, i as f64, 4.0 * i as f64 + 2.0, i as f64 + 600.0)).collect();
+    let region = Rect::new(0.0, 0.0, 4.0 * n as f64, n as f64 + 600.0);
+    let autos = auto_slices(region, &cut);
+    assert!(!autos.is_empty() && autos.len() < 10_000, "{}", autos.len());
+    let area = |r: &Rect| r.width() * r.height();
+    let covered: f64 = autos.iter().map(area).sum::<f64>() + cut.iter().map(area).sum::<f64>();
+    assert!((covered - area(&region)).abs() < 1e-3, "{covered} of {}", area(&region));
+}
+
+#[test]
+fn continued_spans_only_count_once_against_the_slice_limit() {
+    // 999 columns in ten rows. A cut inside an existing strip divides the last
+    // row into two bands with the same spans, all of which must continue.
+    let mut cuts: Vec<_> = (1..999).map(|i| Rect::new(2.0 * i as f64 - 1.0, 0.0, 2.0 * i as f64, 20.0)).collect();
+    cuts.extend((1..10).map(|i| Rect::new(0.0, 2.0 * i as f64 - 1.0, 1997.0, 2.0 * i as f64)));
+    cuts.push(Rect::new(1.0, 19.0, 2.0, 20.0));
+    let slices = auto_slices(Rect::new(0.0, 0.0, 1997.0, 20.0), &cuts);
+    assert_eq!(slices.len(), 9990);
+    assert_eq!(slices.iter().filter(|r| r.y1 == 20.0).count(), 999);
+    // The shortened last column starts another slice after all earlier spans continued.
+    cuts.push(Rect::new(1996.5, 19.0, 1997.0, 20.0));
+    let split = auto_slices(Rect::new(0.0, 0.0, 1997.0, 20.0), &cuts);
+    assert_eq!(split.len(), 9991);
+    assert!(split.contains(&Rect::new(1996.0, 19.0, 1996.5, 20.0)));
+}
+
+#[test]
+fn a_grid_covers_the_region_until_the_band_that_fills_the_slice_limit() {
+    let region = Rect::new(0.0, 0.0, 201.0, 201.0);
+    let mut cuts: Vec<_> = (0..100).map(|i| Rect::new(f64::from(2 * i + 1), 0.0, f64::from(2 * i + 2), 201.0)).collect();
+    cuts.extend((0..98).map(|i| Rect::new(0.0, f64::from(2 * i + 1), 201.0, f64::from(2 * i + 2))));
+    cuts.push(Rect::new(1.25, 197.0, 1.75, 198.0));
+    let slices = auto_slices(region, &cuts);
+    assert_eq!(slices.len(), 9999);
+    assert_eq!(slices.iter().map(|r| r.area()).sum::<f64>(), (201.0 - 100.0) * (201.0 - 98.0));
+
+    // The shorter last column starts the final slice in the band that ends at 198.
+    cuts.push(Rect::new(200.5, 197.0, 201.0, 198.0));
+    let slices = auto_slices(region, &cuts);
+    assert_eq!(slices.len(), 10_000);
+    assert!(slices.iter().all(|r| r.y1 <= 198.0));
 }

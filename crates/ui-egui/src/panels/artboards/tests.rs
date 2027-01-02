@@ -597,6 +597,20 @@ fn the_artboard_tools_menu_deletes_empty_artboards_and_opens_dialogs() {
     assert_eq!(selected(&app, 1), 0);
 }
 
+/// Transform Again after a copy of artboards selects the new copies for the Artboard tool, and after a move it leaves
+/// the tool's selection as it is.
+#[test]
+fn transform_again_selects_the_artboards_it_copies() {
+    let mut app = menu_app(1);
+    app.run("artboard.move", json!({"index": 0, "dx": 200, "dy": 0, "copy": true})).unwrap();
+    crate::menus::invoke(&mut app, "object.transformAgain", json!({}));
+    assert_eq!((board_names(&app).len(), picked(&app, 3)), (3, vec![2]));
+    app.run("artboard.move", json!({"index": 0, "dx": 0, "dy": 200})).unwrap();
+    crate::menus::invoke(&mut app, "object.transformAgain", json!({}));
+    assert_eq!((board_names(&app).len(), picked(&app, 3)), (3, vec![2]));
+    assert_eq!(app.session.active().unwrap().doc.artboards[0].rect.y0, 400.0);
+}
+
 /// The panel menu's Rearrange… lays out the artboards the Artboard tool has selected, once each and
 /// in document order; with another tool nothing is selected by it, so Rearrange… is off and opens
 /// nothing, while the other entries still act on the active artboard. The list's Rearrange button

@@ -33,19 +33,22 @@
 //!   `if let Ok(state) = state.lock()` takes;
 //! - a guard after which an inner block drops another local of the same name, or a condition holds a
 //!   block of its own;
-//! - a guard that a helper takes for itself.
+//! - a guard that a helper takes for itself, except for the lock of the image store, which a function gives.
+//!   `images::store().remove(&blobs::blob_key(&blob).0)` waits for itself: `blob_key` locks the store too
+//!   ([`RELOCKS`]).
 //!
 //! `message-borrow` reports the message of an `assert_eq!` that takes a guard which its operands hold.
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
+use super::fill_presence::repeats;
 use super::flow::{Callable, Span, binding, callables, destructured, locals, path_start, place_end, plain_let, unborrowed};
 use super::message_borrow::{COMPARING, GUARDS, Guard, guard_end, guards, shared_app};
 use super::name_scopes::binders;
 use super::{
-    File, Hit, Rule, closure_body_end, closure_params_end, contains, enclosing_open, in_regions, is_assignment, is_ident, item_at, let_pattern_end,
-    matching, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, calls_at, closure_body_end, closure_params_end, contains, enclosing_open, in_regions, is_assignment, is_ident, item_at,
+    let_pattern_end, matching, norm, skip_ws, split_args, statement_end, words,
 };
 
 /// The macros that drop the temporary values of their condition before they write the message.
@@ -57,6 +60,28 @@ const FORMATTING: &[&str] = &["eprint", "eprintln", "format", "panic", "print", 
 /// The macros whose arguments live as long as those of a call.
 const PLAIN: &[&str] = &["format_args", "matches", "vec", "write", "writeln"];
 
+/// The functions of `crates/render` that lock the image store, which `images::store()` gives locked.
+const RELOCKS: &[&str] = &[
+    "blob_id",
+    "blob_key",
+    "blob_key_with",
+    "blob_pixmap",
+    "blob_pixmap_with",
+    "forget_closed_images",
+    "image_cache_bytes",
+    "image_cached",
+    "image_decodable",
+    "image_known_decodable",
+    "image_mip",
+    "keep_decoded_image",
+    "lookup",
+    "newly_undecodable",
+    "remember_size",
+    "set_image_cache_budget",
+    "store",
+    "undecodable_images_noted",
+];
+
 /// The words that start a statement which ends with its block.
 const BLOCKS: &[&str] = &["async", "enum", "extern", "fn", "for", "if", "impl", "loop", "match", "mod", "pub", "struct", "trait", "unsafe", "while"];
 
@@ -66,7 +91,7 @@ const BEFORE_VALUE: &[&str] = &["async", "break", "else", "if", "in", "match", "
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
     if !GUARDS.iter().any(|&(name, exclusive)| exclusive && contains(m, format!(".{name}").as_bytes())) {
-        return vec![];
+        return relocked(file);
     }
     let mut taken = guards(m, (0, m.len()), shared_app(file));
     taken.retain(|g| !g.of.contains('(') && in_regions(&file.regions, g.at) && is_guard(m, g));
@@ -92,7 +117,35 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             hit.gates.extend(first..hit.line);
         }
     }
-    hits.into_values().collect()
+    hits.into_values().chain(relocked(file)).collect()
+}
+
+/// The arguments of a method of `images::store()` that call one of [`RELOCKS`].
+fn relocked(file: &File) -> Vec<Hit> {
+    let m = &file.m;
+    let mut hits = vec![];
+    for at in words(m, b"images", 0, m.len()).into_iter().filter(|&at| in_regions(&file.regions, at)) {
+        let Some(dot) = repeats(m, at, "images::store().") else { continue };
+        let name = skip_ws(m, dot);
+        let open = skip_ws(m, name + m[name..].iter().take_while(|&&c| is_ident(c)).count());
+        let Some(close) = matching(m, open).filter(|_| m[open] == b'(') else { continue };
+        // A name alone can be a function of the file, and a path can lead to another module.
+        let is_render = |call: usize, name: &str| {
+            let path = norm(&m[path_start(m, call)..call]);
+            if path.is_empty() { !contains(m, format!("fn {name}(").as_bytes()) } else { path.ends_with("images::") || path.ends_with("blobs::") }
+        };
+        let again = |(call, name, method): &(usize, String, bool)| {
+            !method && RELOCKS.contains(&name.as_str()) && is_render(*call, name) && !runs_later(m, open, *call)
+        };
+        if let Some((call, name, _)) = calls_at(m, open, close).into_iter().find(again) {
+            let first = file.lines.of(at);
+            let note = format!("`{name}` locks the image store while the `images::store()` of line {first} is held");
+            let mut hit = file.hit(call, Rule::DoubleBorrow, file.test_at(call), note);
+            hit.gates.extend(first..hit.line);
+            hits.push(hit);
+        }
+    }
+    hits
 }
 
 /// Whether the call surely gives a guard. A `write()` or a `read()` whose result nobody unwraps can be
@@ -547,6 +600,38 @@ mod tests {
         ] {
             assert_eq!(in_test(body), 1, "{body}");
         }
+    }
+
+    #[test]
+    fn a_function_that_locks_the_image_store_again_is_reported() {
+        for body in [
+            // As it was in the tests of placed documents.
+            "crate::images::store().remove(&blobs::blob_key(blob).0);",
+            "let kept = images::store()\n    .peek(&crate::blobs::blob_key_with(&blob, true).0);",
+            "images::store().insert(key, make(images::blob_id(&blob)));",
+            "images::store().remove(&blobs::blob_pixmap(&blob, false).unwrap().0);",
+            "images::store().remove(&blobs::blob_pixmap_with(&blob, false, true).unwrap().0);",
+            "images::store().insert(key, blobs::image_mip(&key, 2));",
+            "images::store().remove(&blob_key(&blob).0);\nlog.lock().unwrap().push(1);",
+        ] {
+            assert_eq!(in_test(body), 1, "{body}");
+        }
+        for body in [
+            "let (key, _, _) = blobs::blob_key(&blob);\nimages::store().remove(&key);",
+            "images::store().remove(&key);\nlet (key, _, _) = blobs::blob_key(&blob);",
+            "images::store().retain(|key| *key != blob_key(&blob).0);",
+            "plans::store().remove(&blobs::blob_key(&blob).0);",
+            "images::store_size().max(blobs::blob_key(&blob).0);",
+            "images::store().remove(&keys.blob_key(&blob).0);",
+            "images::store().remove(&keys::lookup(id));",
+            "fn blob_key(id: u32) -> Key {\n    Key(id)\n}\nimages::store().remove(&blob_key(3));",
+            "let note = \"images::store().remove(&blob_key(blob).0)\";",
+        ] {
+            assert_eq!(in_test(body), 0, "{body}");
+        }
+        let split = "#[test]\nfn t() {\nimages::store()\n.remove(\n&blob_key(&blob).0);\n}\n";
+        let shown: Vec<_> = hits(split).into_iter().map(|h| (h.line, h.gates, h.note)).collect();
+        assert_eq!(shown, [(5, vec![3, 4], "`blob_key` locks the image store while the `images::store()` of line 3 is held".to_owned())]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use super::analysis::painted;
 use super::apply::{
     Applied, OverprintReport, Plan, apply_with_repeat_placement, drops_shown_overprint, flattened_clip_layers, flattens_own_look, group_clip_layers,
     group_flattened_layers, holds_visible_objects, knocks_out_nothing, needs_selected_repeat_placement, normalize_own_transparency, opaque,
-    paints_its_art, place_selected_repeat_sources, plan, plan_placed_sources, stroked,
+    open_knockout_groups, paints_its_art, place_selected_repeat_sources, plan, plan_placed_sources, stroked,
 };
 use super::clear_art::{drawn_root, without_clear_art};
 use super::files::Files;
@@ -696,7 +696,7 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
     let mut expansion = RepeatExpansion::new(&mut placed);
     if needs_selected_repeat_placement(doc, roots, o) {
         let mut prepared = doc.clone();
-        let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
+        let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), &mut vec![], o, &mut expansion)?;
         let mut result = report_with_plan(&prepared, o, &mut expansion, || changed(plan_placed_sources(&prepared, &roots, o, false)?, &prepared))?;
         result.prepared = Some(prepared);
         return Ok(result);
@@ -709,13 +709,18 @@ fn report_with_groups(doc: &Document, roots: &[NodeId], groups: &HashMap<NodeId,
 pub fn report_targets(doc: &Document, targets: Targets, groups: &HashMap<NodeId, LayerGroup>, o: &FlattenOptions) -> Result<FlattenReport> {
     let mut o = FlattenOptions { target_clip_layers: targets.clip_layers, ..o.clone() };
     let layers = flattened_clip_layers(doc, &o.target_clip_layers, &targets.roots, &o, None)?;
+    // Objects flatten in their layers as Object › Flatten Transparency takes them out of their groups.
+    let opened = |d: &Document, roots: Vec<NodeId>, o: &FlattenOptions| -> Result<Vec<NodeId>> {
+        // The report warns of a stroke outline fallback in its own plan.
+        if o.in_layers { Ok(effects::stroke::without_lobe_fallback(|| open_knockout_groups(d, roots, o))?.0) } else { Ok(roots) }
+    };
     let mut r = if layers.is_empty() {
-        report_with_groups(doc, &targets.roots, groups, &o)?
+        report_with_groups(doc, &opened(doc, targets.roots, &o)?, groups, &o)?
     } else {
         let mut prepared = doc.clone();
         let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
         o.clip_layer_groups = clip_groups.iter().map(|(group, _)| *group).collect();
-        let mut r = report_with_groups(&prepared, &roots, groups, &o)?;
+        let mut r = report_with_groups(&prepared, &opened(&prepared, roots, &o)?, groups, &o)?;
         let prepared = r.prepared.get_or_insert(prepared);
         if !r.affected.is_empty() {
             // Flattening moves the clipping layers' art into clip groups when the plan changes the document.

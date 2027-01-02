@@ -2017,23 +2017,21 @@ fn focus_painted(app: &mut VectorcraftApp) {
 
 /// The fill colors of the meshes and rectangles, and the texts, one pass of the dialog host paints.
 fn painted(app: &VectorcraftApp) -> (Vec<egui::Color32>, Vec<String>) {
-    fn walk(shape: &egui::Shape, out: &mut (Vec<egui::Color32>, Vec<String>)) {
-        match shape {
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
-            egui::Shape::Mesh(mesh) => out.0.extend(mesh.vertices.iter().map(|v| v.color)),
-            egui::Shape::Rect(rect) => out.0.push(rect.fill),
-            egui::Shape::Text(text) => out.1.push(text.galley.text().to_string()),
-            _ => {}
-        }
-    }
     let ctx = app.ui_ctx.clone().unwrap();
     let dialogs = app.dialogs().unwrap();
     let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0)));
     let mut out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| dialogs.with(|host| host.run(ui)));
     out.textures_delta.clear();
-    let mut found = (Vec::new(), Vec::new());
-    out.shapes.iter().for_each(|c| walk(&c.shape, &mut found));
-    found
+    let (mut fills, mut texts) = (Vec::new(), Vec::new());
+    for (shape, _, _) in crate::testing::labels::painted_shapes(&out.shapes) {
+        match shape {
+            egui::Shape::Mesh(mesh) => fills.extend(mesh.vertices.iter().map(|v| v.color)),
+            egui::Shape::Rect(rect) => fills.push(rect.fill),
+            egui::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+            _ => {}
+        }
+    }
+    (fills, texts)
 }
 
 fn painted_fills(app: &VectorcraftApp) -> Vec<egui::Color32> {

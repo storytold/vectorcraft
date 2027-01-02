@@ -3616,6 +3616,64 @@ fn transform_rejects_moving_completely_off_drawing_area() {
     assert_eq!(s.doc().unwrap().doc, before_bend, "rejected bend leaves document unchanged");
 }
 
+/// A curve that lies off the drawing area bends wherever it is taken, back onto the area too.
+#[test]
+fn a_curve_off_the_drawing_area_bends_back_onto_it() {
+    let mut s = session();
+    let edge = s.doc().unwrap().doc.drawing_area().x1;
+    let made = s.execute("path.create", &json!({"d": "M 9000 0 C 9100 0 9100 100 9000 100"})).unwrap();
+    let curve = NodeId(made["id"].as_u64().unwrap());
+    s.execute("select.segments", &json!({"id": curve.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+    for (by, off_area) in [(50, true), (-3000, false)] {
+        s.execute("object.nudge", &json!({"dx": by, "dy": 0})).unwrap();
+        assert_eq!(bounds(&s, curve).x0 > edge, off_area, "bent by {by}: {:?}", bounds(&s, curve));
+    }
+}
+
+/// Moves object `id` right by `by`, which leaves it on the drawing area, and then checks that a move by `past`
+/// more is refused and changes nothing.
+fn check_edge_of_drawing_area(s: &mut Session, what: &str, id: NodeId, by: f64, past: f64) {
+    s.execute("object.move", &json!({"ids": [id.0], "dx": by, "dy": 0})).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let on_area = s.doc().unwrap().doc.clone();
+    let e = s.execute("object.move", &json!({"ids": [id.0], "dx": past, "dy": 0})).unwrap_err().to_string();
+    assert_eq!(e, crate::OFF_DRAWING_AREA_ERR, "{what}");
+    assert_eq!(s.doc().unwrap().doc, on_area, "{what}");
+}
+
+/// A symbol instance counts at the edge of the drawing area by the art it draws, and not by the square that
+/// stands for it, and area type counts by its frame.
+#[test]
+fn symbol_art_and_type_frames_count_at_the_edge_of_the_drawing_area() {
+    let mut s = symbol_session();
+    let da = s.doc().unwrap().doc.drawing_area();
+    // The art lies 200 to 300 pt to the right of the instance's origin, where the square is.
+    let right = add_node(&mut s, |d| symbol_instance(d, "Art", Vec2::new(da.x1 - 250.0, 0.0)));
+    check_edge_of_drawing_area(&mut s, "art past the right edge, its square on the area", right, 40.0, 20.0);
+    let left = add_node(&mut s, |d| symbol_instance(d, "Art", Vec2::new(da.x0 - 250.0, 0.0)));
+    check_edge_of_drawing_area(&mut s, "art across the left edge, its square off the area", left, -40.0, -20.0);
+
+    // The letter stands at the left end of the frame.
+    let area = json!({"x": da.x0, "y": 100, "text": "A", "size": 12, "area": {"width": 300, "height": 50}});
+    let frame = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    check_edge_of_drawing_area(&mut s, "a type frame across the left edge", frame, -290.0, -20.0);
+}
+
+/// A pixel-aligned path counts at the edge of the drawing area where the pixel grid puts it. This area ends at
+/// 8592, where a path that touches it is still on it.
+#[test]
+fn a_pixel_aligned_path_counts_at_the_edge_of_the_drawing_area_once_it_is_snapped() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 801, "height": 600})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.drawing_area().x1, 8592.0);
+    let path = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let past = json!({"ids": [path.0], "dx": 8492.3, "dy": 0});
+    assert_eq!(s.execute("object.move", &past).unwrap_err().to_string(), crate::OFF_DRAWING_AREA_ERR, "without the pixel grid");
+    s.execute("object.setPixelAligned", &json!({"ids": [path.0], "on": true})).unwrap();
+    check_edge_of_drawing_area(&mut s, "a pixel-aligned path", path, 8492.3, 0.6);
+    assert_eq!(bounds(&s, path).x0, 8592.0);
+}
+
 /// `object.transformEach`, `addon.arrange.offset` and `addon.cutting.nest` reject moving on-canvas
 /// objects completely outside the drawing area without modifying the document.
 #[test]
@@ -3887,4 +3945,52 @@ fn undo_succeeds_after_refused_drag_preview() {
     assert!(s.preview("object.move", &json!({"dx": 25_000.0, "dy": 0.0})).is_err());
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// A transform that gives one anchor of a path no finite place is refused, also for a path inside a group.
+#[test]
+fn a_transform_that_loses_an_anchor_is_refused() {
+    for grouped in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let line = s.execute("path.create", &json!({"d": "M0 0L100 100"})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [line]})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let refused = s.execute("object.transform", &json!({"matrix": [1e308, 1e308, -1e308, -1e308, 0, 0]}));
+        assert!(refused.is_err(), "grouped {grouped}: {refused:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "grouped {grouped}");
+    }
+}
+
+/// `path.setAnchors` with the geometry a live shape or a plain path has already records no undo step and
+/// changes nothing.
+#[test]
+fn setting_the_anchors_a_path_has_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
+    let square = [[10, 20], [60, 20], [60, 60], [10, 60]].map(|[x, y]| json!({"x": x, "y": y}));
+    let own = json!({"id": id, "subpaths": [{"anchors": square, "closed": true}]});
+    let mut moved = own.clone();
+    moved["subpaths"][0]["anchors"][0]["x"] = json!(5);
+    let state = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.clone());
+    let live = state(&s);
+    s.execute("path.setAnchors", &own).unwrap();
+    assert_eq!(state(&s), live, "the live rectangle");
+    s.execute("path.setAnchors", &moved).unwrap();
+    let plain = state(&s);
+    assert_eq!(plain.0, live.0 + 1);
+    s.execute("path.setAnchors", &moved).unwrap();
+    assert_eq!(state(&s), plain, "the plain path");
+    // Selected anchors the path does not have leave the selection all the same, and the path with the last one.
+    for (anchors, objects, left) in [(json!([[0, 1], [0, 99]]), 1, vec![(0, 1)]), (json!([[0, 99]]), 0, vec![])] {
+        s.execute("select.anchors", &json!({"id": id, "anchors": anchors})).unwrap();
+        s.execute("path.setAnchors", &moved).unwrap();
+        let sel = &s.doc().unwrap().selection;
+        assert_eq!((sel.objects.len(), sel.anchors.values().flatten().copied().collect::<Vec<_>>()), (objects, left), "{anchors}");
+        assert_eq!(state(&s), plain, "{anchors}");
+    }
 }

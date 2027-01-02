@@ -21,6 +21,18 @@ $tables = @{
 }
 # Root 0 is HKEY_CLASSES_ROOT. The component PolicyCase does not exist, so it is not a permanent one.
 $refusals = @(
+  @{ name = 'desktop-shortcut-default'; table = 'Property'; message = 'INSTALLDESKTOPSHORTCUT must have no default value'
+     insert = 'INSERT INTO `Property` (`Property`, `Value`) VALUES (''INSTALLDESKTOPSHORTCUT'', ''1'')' }
+  @{ name = 'desktop-shortcut-search'; table = 'RegLocator'; message = 'The search UserDesktopLink for EXISTINGDESKTOPSHORTCUT_USER must look for'
+     insert = 'UPDATE `RegLocator` SET `Name` = ''Personal'' WHERE `Signature_` = ''UserDesktopLink''' }
+  @{ name = 'old-desktop-shortcut-search'; table = 'RegLocator'; message = 'The search OldUserDesktopShortcut for OLDUSERDESKTOPSHORTCUT must look for'
+     insert = 'UPDATE `RegLocator` SET `Name` = ''Personal'' WHERE `Signature_` = ''OldUserDesktopShortcut''' }
+  @{ name = 'desktop-shortcut-search-off'; table = 'InstallExecuteSequence'; message = 'The desktop shortcut needs the action AppSearch in both sequences'
+     insert = 'UPDATE `InstallExecuteSequence` SET `Condition` = ''0'' WHERE `Action` = ''AppSearch''' }
+  @{ name = 'desktop-shortcut-owner'; table = 'Shortcut'; message = 'The desktop shortcut must be in the component'
+     insert = 'UPDATE `Shortcut` SET `Component_` = ''VectorcraftApp'' WHERE `Shortcut` = ''DesktopShortcut''' }
+  @{ name = 'desktop-shortcut-removal'; table = 'RemoveFile'; message = 'An update without a desktop shortcut must delete the one of the old version'
+     insert = 'UPDATE `RemoveFile` SET `Component_` = ''DesktopShortcut'' WHERE `DirProperty` = ''OLDDESKTOPSHORTCUT''' }
   @{ name = 'classes-root-type'; table = 'Registry'; message = "The package registers the file type '.ai'"
      insert = 'INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Value`, `Component_`) VALUES (''PolicyCase'', 0, ''.ai'', ''VectorCraft.Document'', ''PolicyCase'')' }
   @{ name = 'system-type'; table = 'Registry'; message = "The package registers the file type '.ai'"
@@ -46,7 +58,7 @@ $refusals = @(
   @{ name = 'install-removes-other-value'; table = 'RemoveRegistry'; message = "The package removes a value of the file type '.ai'"
      insert = 'INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Component_`) VALUES (''PolicyCase'', 0, ''.ai'', ''PolicyCase'')' }
 )
-# Add one row to a package, and its table when the package does not have it.
+# Add or change one row of a package, and add its table when the package does not have it.
 function Add-PackageRow([string] $Path, [string] $Table, [string] $Insert) {
   $installer = $null; $database = $null
   try {
@@ -119,7 +131,7 @@ foreach ($arch in $Architectures) {
   $shell = (Get-Process -Id $PID).Path
   & $shell -NoProfile -ExecutionPolicy Bypass -File $checker -MsiPath $msi
   if ($LASTEXITCODE -ne 0) { throw "Compiled installer policy failed for $arch (exit $LASTEXITCODE)." }
-  # Copies of the package with one added row. The check must refuse each copy with the message of the rule that it breaks.
+  # Copies of the package with one added or changed row. The check must refuse each copy with the message of the rule that it breaks.
   foreach ($case in $refusals) {
     $copy = Join-Path $stage "$($policy.id)-REFUSED-$($case.name)-NOT-INSTALLABLE.msi"
     Copy-Item -LiteralPath $msi -Destination $copy -Force

@@ -106,7 +106,12 @@ impl<'a> Mixes<'a> {
         if !self.seen.insert((source.name.as_str(), format!("{:?}", (&n.extras().symbol_overrides, stain)))) {
             return None;
         }
-        self.objects_left = self.objects_left.checked_sub(source.art.count_with_masks().max(1))?;
+        let Some(left) = self.objects_left.checked_sub(source.art.count_with_masks().max(1)) else {
+            // Art that is not looked at can mix them.
+            self.found = true;
+            return None;
+        };
+        self.objects_left = left;
         Some(Cow::Owned(symbol_overrides::instance_art(&source.art, n)))
     }
 
@@ -118,6 +123,11 @@ impl<'a> Mixes<'a> {
         }
         let partly = |amount: f32| amount > 0.0 && amount < 1.0;
         let Some(source) = self.d.symbol(symbol) else { return false };
+        // A full stain covers the solid paints that a tint mixes. Those of an instance in the art are looked
+        // at with the art that it shows.
+        if self.key_fill(n).is_some_and(|f| f.visible && f.opacity >= 1.0) {
+            return false;
+        }
         let mut mixed = false;
         symbol_overrides::each_tint(&source.art, &n.extras().symbol_overrides, &mut |o, below| {
             let tint = o.fill.as_ref().filter(|_| !mixed && o.tint.is_some_and(partly)).and_then(|p| self.ink(p));

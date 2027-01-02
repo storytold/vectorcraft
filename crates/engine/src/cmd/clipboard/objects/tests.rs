@@ -553,6 +553,22 @@ fn type_round_trips_through_craft_objects() {
     assert_eq!(o.plain_text(), "Along");
 }
 
+/// Independent character fill and stroke opacities survive a shared clipboard round trip.
+#[test]
+fn character_paint_opacity_round_trips_through_craft_objects() {
+    let fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let stroke = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let style =
+        CharStyle { fill: fill.clone(), fill_opacity: 0.3, stroke: stroke.clone(), stroke_width: 2.0, stroke_opacity: 0.6, ..Default::default() };
+    let point = TextObject::point(Point::new(200.0, 100.0), "Label", style);
+    let clip = Clipboard { nodes: vec![text_node(1, point)], source_artboard: Some(ARTBOARD), ..Clipboard::default() };
+    let (back, report) = round_trip(&clip);
+    assert!(!report.dropped().contains(&Feature::Opacity), "{:?}", report.dropped());
+    let st = &text_of(&back.nodes[0]).runs[0].style;
+    assert_eq!((&st.fill, &st.stroke, st.stroke_width), (&fill, &stroke, 2.0));
+    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.6));
+}
+
 /// Area frames keep their shared story and its order through the clipboard, even when their
 /// paint order differs from their thread order.
 #[test]
@@ -4594,6 +4610,53 @@ fn pngs_count_the_anchor_points_that_paired_contours_give_the_steps_of_a_blend()
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 1 + 1 + 2 * (1 + 324 / 32) + 60 * (1 + 648 / 32), "an instance");
 }
 
+/// A step that stretches a blend unevenly can flatten a corner of its keys, after which the steps of that
+/// blend take more anchor points than those between the keys as drawn. They count at the most they can have.
+#[test]
+fn pngs_count_the_anchor_points_of_a_blend_that_a_step_stretches() {
+    use craft_geom::{Anchor, AnchorKind, SubPath};
+    use vectorcraft_doc::BlendSpacing;
+    use vectorcraft_doc::blend::blend_expand;
+
+    // The anchor points of the first step of `blend`.
+    let step_anchors = |blend: &Node| {
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("a blend: {:?}", blend.kind) };
+        let drawn = blend_expand(children, spec);
+        assert_eq!(drawn.len(), 202);
+        let NodeKind::Path { path, .. } = &drawn[1].kind else { panic!("a path") };
+        path.anchor_count()
+    };
+    let at = Point::new;
+    let corner = |p: Point, h_in: Point, h_out: Point| Anchor { p, h_in, h_out, kind: AnchorKind::Corner };
+    let bent = SubPath::new(
+        vec![
+            corner(at(0.0, 0.0), at(0.0, 0.0), at(30.0, 0.0)),
+            corner(at(100.0, 10.0), at(70.0, 9.67), at(130.0, 9.67)),
+            corner(at(200.0, 0.0), at(170.0, 0.0), at(200.0, 0.0)),
+        ],
+        false,
+    );
+    let line = SubPath::polyline(&[at(0.0, 100.0), at(60.0, 100.0), at(130.0, 100.0), at(200.0, 100.0)], false);
+    let black = || vec![fill(Paint::solid(Color::BLACK))];
+    let inner = blend(3, vec![path(1, PathData::single(bent), black()), path(2, PathData::single(line), black())], BlendSpacing::Steps(200));
+    assert_eq!(step_anchors(&inner), 5);
+
+    let wide = path(4, shapes::rectangle(Rect::new(1000.0, 0.0, 3000.0, 100.0)), black());
+    let outer = blend(5, vec![wide, inner], BlendSpacing::Steps(1));
+    let NodeKind::Blend { children, spec } = &outer.kind else { panic!("a blend") };
+    let drawn = blend_expand(children, spec);
+    assert_eq!(drawn.len(), 3);
+    let stretched = step_anchors(&drawn[1]);
+    // Each of the 4 intervals between the 5 anchor points can split into 32.
+    let most = 4 * 32 + 1;
+    assert!(stretched > 5 && stretched <= most, "{stretched} anchor points");
+
+    // The blend, its keys and its steps.
+    let inner = |anchors: u64| 1 + 2 + 200 * (1 + anchors / 32);
+    let doc = Clipboard::default().to_document();
+    assert_png_objects(&doc, &outer, true, 1 + 1 + inner(5) + inner(most as u64), "stretched by a step");
+}
+
 /// A PNG counts the steps of a blend in a symbol at the size the symbol is placed at, rounded up to a
 /// quarter power of two, so never fewer than it draws.
 #[test]
@@ -4649,6 +4712,25 @@ fn pngs_count_the_steps_that_a_smooth_color_blend_makes_in_a_turned_symbol() {
     clip.nodes[0].kind = NodeKind::SymbolInstance { symbol: "S0".into(), xf: back };
     // The instance, the blend, its two keys and the most steps that Smooth Color makes.
     assert_png_objects(&clip.to_document(), &clip.nodes[0], false, 4 + 1000, "turned");
+}
+
+/// The counts of symbol art are kept by its address, so the budget holds the art: a later document's art can not
+/// take the address and count as this art.
+#[test]
+fn the_budget_holds_the_symbol_art_that_it_counted_by_address() {
+    use super::budget::SymbolBudget;
+    use vectorcraft_doc::BlendSpacing;
+
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::SmoothColor));
+    clip.nodes[0].appearance.items.push(fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))));
+    let art = Arc::downgrade(&clip.symbols[0].art);
+    let mut budget = SymbolBudget::with_room(1_000_000);
+    assert!(budget.room_for(&clip.to_document(), &clip.nodes[0]).is_ok_and(|objects| objects > 3));
+    drop(clip);
+    assert!(art.upgrade().is_some(), "the budget holds the art");
+    drop(budget);
+    assert!(art.upgrade().is_none(), "nothing else does");
 }
 
 /// Repeats and Align to Path turn the blends in them, whose bars then make the most steps there can be.
@@ -5487,6 +5569,50 @@ fn a_dropped_fallback_on_a_perspective_plane_leaves_no_swatch_in_the_copy() {
         let [node] = &payload.nodes[..] else { panic!("one object: {:?}", payload.nodes) };
         assert_eq!(matches!(node.fallback, Some(Fallback::Image { .. })), lost, "lost {lost}");
         assert_eq!(swatch_names(&payload), if lost { vec![] } else { vec!["Brand"] }, "lost {lost}");
+    }
+}
+
+/// The type and bytes that a copied image of one pixel is written with, whose file is `bytes` labeled `mime`.
+fn copied_pixel(mime: &str, bytes: &[u8]) -> (String, Vec<u8>) {
+    let image =
+        ImageObject { key: "pic".into(), width: 1, height: 1, xf: Affine::scale(20.0), link: None, placement: Default::default(), pixels: None };
+    let clip = Clipboard {
+        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image)))],
+        images: [("pic".into(), ImageBlob::new(mime, bytes.to_vec()))].into(),
+        ..Clipboard::default()
+    };
+    let payload = to_objects(&clip);
+    let CoKind::Image(copied) = &payload.nodes[0].kind else { panic!("{mime}: {:?}", payload.nodes[0].kind) };
+    assert_eq!((copied.width, copied.height), (1, 1), "{mime}");
+    let (_, asset) = payload.assets.iter().find(|(id, _)| *id == copied.asset).expect("the copied image");
+    (asset.mime.clone(), asset.bytes.clone())
+}
+
+#[test]
+fn a_bigtiff_labeled_png_or_jpeg_copies_as_png() {
+    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+
+    let mut file = std::io::Cursor::new(Vec::new());
+    TiffEncoder::new_big(&mut file).unwrap().new_image::<RGB8>(1, 1).unwrap().write_data(&[20, 40, 60]).unwrap();
+    let bytes = file.into_inner();
+    for label in ["image/png", "image/jpeg"] {
+        let (mime, copied) = copied_pixel(label, &bytes);
+        assert_eq!((mime.as_str(), image::guess_format(&copied).unwrap()), ("image/png", image::ImageFormat::Png), "{label}");
+        assert_eq!(image::load_from_memory(&copied).unwrap().to_rgb8().get_pixel(0, 0).0, [20, 40, 60], "{label}");
+    }
+}
+
+/// A PNG that is labeled as a JPEG keeps its bytes, and so its 16 bits, and a JPEG labeled as a PNG keeps its own.
+#[test]
+fn a_png_or_jpeg_labeled_as_the_other_copies_as_it_is() {
+    let deep = image::DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(1, 1, image::Rgb([1000, 2001, 3002])));
+    let flat = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(1, 1, image::Rgb([20, 40, 60])));
+    for (picture, format, own, label) in
+        [(deep, image::ImageFormat::Png, "image/png", "image/jpeg"), (flat, image::ImageFormat::Jpeg, "image/jpeg", "image/png")]
+    {
+        let mut bytes = vec![];
+        picture.write_to(&mut std::io::Cursor::new(&mut bytes), format).unwrap();
+        assert_eq!(copied_pixel(label, &bytes), (own.to_string(), bytes), "{label}");
     }
 }
 

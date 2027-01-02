@@ -22,7 +22,9 @@ use crate::{
 
 mod corner_axes;
 mod drawn;
-pub use drawn::{HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, outermost, placed_within};
+pub use drawn::{
+    HeldKeys, drawn_as_stored, drawn_document, drawn_object, drawn_transforms, held_by_placing_blends, outermost, placed_within, transform_each_key,
+};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2556,7 +2558,10 @@ fn placed_blend(n: &Node) -> Option<Rc<PlacedBlend>> {
     let transforms = crate::blend::blend_key_transforms(children, spec);
     let placed = (!transforms.iter().all(|m| *m == craft_geom::Affine::IDENTITY)).then(|| {
         let mut placed = n.clone();
-        if let NodeKind::Blend { children, .. } = &mut placed.kind {
+        if let NodeKind::Blend { children, spec } = &mut placed.kind {
+            if spec.turns_steps() {
+                spec.stored_keys.clone_from(children);
+            }
             for (key, &m) in children.iter_mut().zip(&transforms) {
                 if m != craft_geom::Affine::IDENTITY {
                     Arc::make_mut(key).transform(m, false);
@@ -7162,19 +7167,14 @@ impl<'a> StrokeTest<'a> {
     }
 }
 
-/// `bp` with every open subpath closed, as a fill draws it.
-pub(crate) fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
+/// `bp` with every open subpath closed, as a fill draws it. A line or a curve after a `ClosePath` opens the closed
+/// subpath again at its start.
+pub fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
     let mut open = false;
     let mut needs = false;
     for el in bp.elements() {
-        match el {
-            PathEl::MoveTo(_) => {
-                needs |= open;
-                open = true;
-            }
-            PathEl::ClosePath => open = false,
-            _ => {}
-        }
+        needs |= open && matches!(el, PathEl::MoveTo(_));
+        open = !matches!(el, PathEl::ClosePath);
     }
     if !(needs || open) {
         return Cow::Borrowed(bp);
@@ -7182,16 +7182,10 @@ pub(crate) fn close_open_subpaths(bp: &BezPath) -> Cow<'_, BezPath> {
     let mut out = BezPath::new();
     let mut open = false;
     for &el in bp.elements() {
-        match el {
-            PathEl::MoveTo(_) => {
-                if open {
-                    out.close_path();
-                }
-                open = true;
-            }
-            PathEl::ClosePath => open = false,
-            _ => {}
+        if open && matches!(el, PathEl::MoveTo(_)) {
+            out.close_path();
         }
+        open = !matches!(el, PathEl::ClosePath);
         out.push(el);
     }
     if open {

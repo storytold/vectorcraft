@@ -533,6 +533,91 @@ fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
     (d, id, t)
 }
 
+#[test]
+fn quick_pen_names_no_snap_target_while_drawing() {
+    let (mut d, id, mut t) = drawing_line(pt(300.0, 300.0), pt(400.0, 350.0));
+    let target = d.alloc_id();
+    let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0));
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(target, rect, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let cx = cx(&d, &s, &p);
+    assert!(t.active(&cx).is_some());
+    let at = pt(130.0, 100.0);
+    let ev = PointerEvent::new(PointerKind::Move, at.x, at.y);
+    t.pointer(&cx, &ev);
+    assert_eq!(t.snap.hover_object(&cx, at).map(|h| h.id), Some(target));
+    assert!(t.hover_object(&cx, at, Mods::default()).is_none());
+}
+
+/// The object that the hover outline names with the pointer at `at` and `m` held.
+fn named(t: &mut QuickPenTool, cx: &ToolContext, at: Point, m: Mods) -> Option<NodeId> {
+    t.pointer(cx, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(m));
+    t.hover_object(cx, at, m).map(|h| h.id)
+}
+
+/// While a path is drawn, the path a click joins is outlined and the path a click closes is not. Once the
+/// drawing is no longer active, the object a new path's first point snaps to is outlined again.
+#[test]
+fn quick_pen_names_the_path_a_click_joins_and_not_the_one_it_closes() {
+    let (first, last) = (pt(300.0, 300.0), pt(400.0, 350.0));
+    let (mut d, id, mut t) = drawing_line(first, last);
+    let (other, end) = (d.alloc_id(), pt(150.0, 100.0));
+    let line = craft_geom::shapes::line(pt(60.0, 60.0), end);
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (none, s, p) = (Selection::default(), Selection { objects: vec![id], ..Selection::default() }, paint());
+    let on = cx(&d, &s, &p);
+    assert!(t.active(&on).is_some());
+    let no = Mods::default();
+    for (at, want) in [(end, Some(other)), (first, None), (last, None), (pt(105.0, 80.0), None)] {
+        assert_eq!(named(&mut t, &on, at, no), want, "at {at:?}");
+    }
+    t.pointer(&on, &PointerEvent::new(PointerKind::Down, end.x, end.y));
+    assert_eq!(t.waiting_end().and_then(|e| e.other), Some((other, 0, false)));
+    assert!(t.hover_object(&on, end, no).is_none(), "during the press");
+
+    let (_, _, mut t) = drawing_line(first, last);
+    let off = cx(&d, &none, &p);
+    assert!(t.drawing.is_some() && t.active(&off).is_none());
+    assert_eq!(named(&mut t, &off, pt(105.0, 80.0), no), Some(other));
+}
+
+/// A click on a length handle that lies on another path's end joins that path, so the path is outlined.
+#[test]
+fn quick_pen_names_the_path_a_click_on_a_length_handle_joins() {
+    let (mut d, id, mut t) = drawing_line(pt(300.0, 300.0), pt(400.0, 350.0));
+    let (s, p) = (Selection { objects: vec![id], ..Selection::default() }, paint());
+    let mut handles = vec![];
+    t.visit_length_handles(&cx(&d, &s, &p), |h| handles.push((h.at_start, h.at)));
+    let [(false, at), (true, _)] = handles[..] else { panic!("a handle at each end: {} found", handles.len()) };
+    let other = d.alloc_id();
+    let line = craft_geom::shapes::line(at, at + Vec2::new(40.0, -90.0));
+    d.insert(Some(d.layers[0].id), 0, vectorcraft_doc::Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let cx = cx(&d, &s, &p);
+    assert_eq!(named(&mut t, &cx, at, Mods::default()), Some(other));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+    assert!(t.length.is_some() && t.hover_object(&cx, at, Mods::default()).is_none(), "during the press");
+    let acts = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+    let joined = acts.iter().find_map(|a| if let Action::Exec(_, v) = a { v.get("connect") } else { None });
+    assert_eq!(joined, Some(&json!({"id": other.0, "subpath": 0, "end": "start"})));
+}
+
+/// A click on an end of a selected path continues it, and a Shift-click there only selects the point. A
+/// path that is not selected goes on from its end with Shift too, also where the pointer snaps to nothing.
+#[test]
+fn quick_pen_names_the_path_a_click_continues() {
+    let (d, id, _) = drawing_line(pt(300.0, 300.0), pt(400.0, 300.0));
+    let (none, s, p) = (Selection::default(), Selection { objects: vec![id], ..Selection::default() }, paint());
+    let shift = Mods { shift: true, ..Mods::default() };
+    for (selection, m, want) in [(&s, Mods::default(), Some(id)), (&s, shift, None), (&none, Mods::default(), Some(id)), (&none, shift, Some(id))] {
+        let c = cx(&d, selection, &p);
+        let narrow = ToolContext { snapping_tolerance: 1.0, ..c };
+        for (c, at) in [(&c, pt(400.0, 300.0)), (&narrow, pt(401.5, 301.5))] {
+            let mut t = QuickPenTool::default();
+            assert_eq!(named(&mut t, c, at, m), want, "at {at:?} with {m:?}, selected: {}", !selection.objects.is_empty());
+        }
+    }
+}
+
 /// The next piece's label stays right of and below the pointer in a view turned with Rotate View.
 #[test]
 fn the_measurement_label_stays_beside_the_pointer_in_a_turned_view() {

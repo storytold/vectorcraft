@@ -437,6 +437,23 @@ fn insert_aki_is_saved_only_when_set() {
     assert_eq!((d.char_styles[0].attrs["akiLeft"].as_f64(), d.char_styles[0].attrs["akiRight"].as_f64()), (Some(MAX_AKI), Some(0.0)));
 }
 
+/// Characters from a file without paint opacities, as earlier versions saved them, are opaque. An opacity is
+/// saved only below 100%, and one out of range is brought into it.
+#[test]
+fn paint_opacity_is_saved_only_when_set() {
+    let old = serde_json::to_value(CharStyle::default()).unwrap();
+    assert!(old.get("fill_opacity").is_none() && old.get("stroke_opacity").is_none(), "{old}");
+    let read = serde_json::from_value::<CharStyle>(old).unwrap();
+    assert_eq!((read.fill_opacity, read.stroke_opacity), (1.0, 1.0));
+    let set = CharStyle { fill_opacity: 0.25, stroke_opacity: 0.0, ..CharStyle::default() };
+    let saved = serde_json::to_value(&set).unwrap();
+    assert_eq!((saved["fill_opacity"].as_f64(), saved["stroke_opacity"].as_f64()), (Some(0.25), Some(0.0)));
+    assert_eq!(serde_json::from_value::<CharStyle>(saved).unwrap(), set);
+    let mut damaged = CharStyle { fill_opacity: 7.0, stroke_opacity: f32::NAN, ..CharStyle::default() };
+    damaged.keep_dimensions_in_range();
+    assert_eq!((damaged.fill_opacity, damaged.stroke_opacity), (1.0, 1.0));
+}
+
 /// Adjust Horizontal and Vertical Diacritic Position are 0 by default and saved only when not 0,
 /// each on its own; styles written before them read as 0, and a value out of range from a file is
 /// kept within one em either way.
@@ -889,6 +906,20 @@ fn a_frame_saves_its_polytonic_ends_only_when_set() {
     }
 }
 
+/// A frame saves that its first paragraph goes on from another frame, and the character before it that a
+/// repeat mark can stand for, only when they are set.
+#[test]
+fn a_frame_saves_its_continued_paragraph_only_when_set() {
+    let mut t = TextObject::point(Point::ZERO, "\u{3005}", CharStyle::default());
+    let plain = serde_json::to_value(&t).unwrap();
+    assert_eq!([plain.get("firstParaContinues"), plain.get("firstParaLead")], [None, None]);
+    (t.first_para_continues, t.first_para_lead) = (true, Some('\u{6642}'));
+    let saved = serde_json::to_value(&t).unwrap();
+    assert_eq!((&saved["firstParaContinues"], &saved["firstParaLead"]), (&serde_json::json!(true), &serde_json::json!("\u{6642}")));
+    let opened = serde_json::from_value::<TextObject>(saved).unwrap();
+    assert_eq!((opened.first_para_continues, opened.first_para_lead), (true, Some('\u{6642}')));
+}
+
 /// A numbered paragraph given a number shows it, and the numbered paragraphs after it at its level
 /// count on from it; deeper levels still count from 1 after it, a bulleted or empty paragraph does
 /// not use the number, and a paragraph in no list still starts the count again. The file saves the
@@ -1123,6 +1154,41 @@ fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
         let clip = Node::new(NodeId(6), NodeKind::Group { children: vec![mask, Arc::new(square(7, 0.0))], clip: true });
         assert_eq!(wrap_outline(&clip).subpaths, shape.path_data().unwrap().subpaths);
     }
+}
+
+/// A guide with text wrap options keeps no text away, and one in a group with options adds nothing to the
+/// group's outline, also when that group is the clipping path of a clip group.
+#[test]
+fn a_guide_keeps_no_text_away() {
+    use crate::{Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let mut guide = clip_member(102, Rect::new(100.0, 40.0, 120.0, 60.0));
+    assert_eq!((wrap_outline(&guide).subpaths.len(), crate::text::wrap_outline_units(&guide)), (1, 5), "before it is a guide");
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    assert!(wrap_outline(&guide).is_empty());
+    assert_eq!(crate::text::wrap_outline_units(&guide), 0);
+
+    // A live object wraps by its bounds, but not when it holds only guides.
+    let art = Arc::new(clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)));
+    let guide_and = |other: Option<Arc<Node>>| {
+        let children = std::iter::once(Arc::new(guide.clone())).chain(other).collect();
+        Node::new(NodeId(111), NodeKind::Intertwine { children })
+    };
+    for (live, units) in [(guide_and(None), 0), (guide_and(Some(art)), 5)] {
+        assert_eq!((wrap_outline(&live).is_empty(), crate::text::wrap_outline_units(&live)), (units == 0, units));
+    }
+
+    let shape = Rect::new(60.0, 40.0, 80.0, 60.0);
+    let group = Node::group(NodeId(110), vec![Arc::new(clip_member(101, shape)), Arc::new(guide)]);
+    assert_eq!(wrap_outline(&group).bounds(), Some(shape));
+    assert_eq!(wrap_members(&group).len(), 1);
+
+    let (mut d, frame, _) = mask_with_options(group, false, 0);
+    assert_eq!(resolve_wrap(None, &mut d), [frame]);
+    assert_eq!(wrap_shapes(&d, frame).iter().map(|s| s.path.subpaths.len()).collect::<Vec<_>>(), [1]);
 }
 
 /// Each object that clips in a clip group's clipping path is a member of the wrap shape of its own,

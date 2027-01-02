@@ -85,6 +85,25 @@ fn exported_png_of_a_red_square_is_red() {
 }
 
 #[test]
+fn exported_png_reports_the_dimensions_of_the_file() {
+    for (width, height, scale) in [(200, 100, 0.005), (30, 30, 0.45)] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 20, "width": width, "height": height}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "edit.copy", json!({}));
+
+        let r = run(&mut s, "clipboard.exportPng", json!({"scale": scale}));
+        let (width, height) = craft_image_codecs::decode(&decode(&r)).unwrap().dimensions();
+        if scale < 0.01 {
+            assert_eq!((width, height), (2, 1));
+        }
+        assert_eq!(r["width"], json!(width), "scale {scale}");
+        assert_eq!(r["height"], json!(height), "scale {scale}");
+    }
+}
+
+#[test]
 fn exported_pdf_pastes_back_as_vectors() {
     let mut s = session();
     assert!(run(&mut s, "clipboard.exportPdf", json!({}))["dataBase64"].is_null());
@@ -761,6 +780,17 @@ fn type_only_copies_offer_their_text() {
     run(&mut s, "select.all", json!({}));
     run(&mut s, "edit.copy", json!({}));
     assert!(run(&mut s, "clipboard.exportText", json!({}))["text"].is_null());
+}
+
+/// A forced line break (U+2028) is a line feed in the plain text other apps get; the copy's own
+/// text keeps it.
+#[test]
+fn copied_plain_text_writes_forced_line_breaks_as_line_feeds() {
+    let mut s = session();
+    copy_text(&mut s, &["One\u{2028}Two"]);
+    let flavours = s.clipboard_flavours();
+    assert_eq!(flavours.iter().find(|f| f.mime == TEXT).map(|f| f.data.as_slice()), Some("One\nTwo".as_bytes()));
+    assert_eq!(run(&mut s, "clipboard.exportText", json!({}))["text"], "One\u{2028}Two");
 }
 
 /// Art too large to fit the clipboard's PNG side at the encoder's smallest scale gets no PNG,

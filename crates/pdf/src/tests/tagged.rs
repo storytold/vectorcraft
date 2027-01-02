@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::text::{Bullet, ParaList};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan, SliceKind,
-    SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
+    Appearance, AppearanceItem, CharStyle, ColorMode, Document, Effect, FillLayer, InlineArt, Node, NodeId, NodeKind, OpacityMask, RubySpan,
+    SliceKind, SliceOptions, StrokeLayer, Symbol, TextKind, TextObject, TextRun,
 };
 
 use crate::encrypt::{Lexer, Obj, Tok};
@@ -1008,12 +1008,14 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
     for (font, family) in [(colour_bitmap_font(true), colour_bitmap_family(true)), (colr_font(false), colr_family(false))] {
         vectorcraft_text::FontDb::global().add_font(font.unwrap());
         let text = format!("{COLOUR_CHAR} F");
-        for (fill, actual) in [
-            (Paint::solid(Color::BLACK), None),
-            (Paint::None, Some(text.as_str())),
-            (vectorcraft_doc::pattern::pattern_paint("Tile"), Some(text.as_str())),
+        for (fill, fill_opacity, actual) in [
+            (Paint::solid(Color::BLACK), 1.0, None),
+            // A see-through fill doesn't fade the glyphs.
+            (Paint::solid(Color::BLACK), 0.5, Some(text.as_str())),
+            (Paint::None, 1.0, Some(text.as_str())),
+            (vectorcraft_doc::pattern::pattern_paint("Tile"), 1.0, Some(text.as_str())),
         ] {
-            let st = CharStyle { font_family: family.into(), fill, ..style() };
+            let st = CharStyle { font_family: family.into(), fill, fill_opacity, ..style() };
             let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
             let mut d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]);
             d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(rect(10.0))]));
@@ -1021,6 +1023,73 @@ fn color_glyphs_drawn_as_art_have_actual_text() {
             let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
             assert_eq!(p.actual.as_deref(), actual, "{family}: {p:?}");
         }
+        // They are drawn after the soft mask of a gradient without ink that fades.
+        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
+        for (opacity, actual) in [(1.0, None), (0.0, Some(text.as_str()))] {
+            let stops = vec![GradientStop::new(0.0, none), GradientStop { opacity, ..GradientStop::new(1.0, none) }];
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+            let st = CharStyle { font_family: family.into(), fill, overprint_fill: true, ..style() };
+            let t = TextObject::point(Point::new(20.0, 60.0), &text, st);
+            let mut d = doc(vec![Node { blend: BlendMode::Multiply, ..Node::new(NodeId(0), NodeKind::Text(Box::new(t))) }]);
+            d.color_mode = ColorMode::Cmyk;
+            let pdf = tagged(&d, json!({}));
+            let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
+            assert_eq!(p.actual.as_deref(), actual, "{family}, second stop at {opacity}: {p:?}");
+        }
+    }
+}
+
+/// The character of a bitmap glyph that is another glyph's picture is written after the rest of its
+/// run: the paragraph gives the reading order.
+#[test]
+fn a_mirrored_bitmap_glyph_before_other_text_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_LARGE, COLOUR_PPEM, SbixRecord, sbix_font, solid_png};
+    const FAMILY: &str = "Pdftagged Flip";
+    let png = solid_png(COLOUR_PPEM.into(), COLOUR_LARGE);
+    let records = [('E', SbixRecord::Png(&png, (0, 0))), ('F', SbixRecord::Named(b"flip", 'E'))];
+    vectorcraft_text::FontDb::global().add_font(sbix_font(FAMILY, &[(COLOUR_PPEM, &records)]).unwrap());
+    for (text, actual) in [("FG", Some("FG")), ("EG", None)] {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), text, st))))]);
+        let paragraphs = read(&tagged(&d, json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text}");
+    }
+}
+
+/// The character of a glyph drawn as its outline, its bitmap past the size cap, is in no text: the
+/// paragraph spells it out.
+#[test]
+fn a_glyph_with_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_as, solid_png};
+    const FAMILY: &str = "Pdftagged Oversized";
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font_as(FAMILY, true, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let text = format!("{COLOUR_CHAR}F");
+    let st = CharStyle { font_family: FAMILY.into(), ..style() };
+    let d = doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), &text, st))))]);
+    let paragraphs = read(&tagged(&d, json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some(text.as_str())]);
+}
+
+/// So does one whose glyph has no outline to draw instead. A joiner, which draws nothing whatever its
+/// glyph's bitmap is, leaves the paragraph as written, on its own or in the cluster of a letter that shows.
+#[test]
+fn a_glyph_without_an_outline_and_a_bitmap_past_the_size_cap_has_actual_text() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLOUR_LARGE, colour_bitmap_font_without_outline, solid_png};
+    const FAMILY: &str = "Pdftagged Bare";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(colour_bitmap_font_without_outline(FAMILY, &solid_png(1025, COLOUR_LARGE)).unwrap());
+    let spelled = format!("{COLOUR_CHAR}F");
+    let joined = format!("{COLOUR_CHAR}\u{200D}F");
+    for (text, actual, bare_glyphs) in
+        [(spelled.as_str(), Some(spelled.as_str()), 1), (&joined, Some(&joined), 2), ("\u{200D}F", None, 1), ("F\u{200D}", None, 1)]
+    {
+        let st = CharStyle { font_family: FAMILY.into(), ..style() };
+        let t = TextObject::point(Point::new(20.0, 60.0), text, st);
+        let glyphs = vectorcraft_text::layout(db, &t).glyphs;
+        let bare = glyphs.iter().filter(|g| g.outline.elements().is_empty() && db.has_layers_or_bitmap(g.font_id, g.gid));
+        assert_eq!((glyphs.len(), bare.count()), (bare_glyphs + 1, bare_glyphs), "{text:?}: glyphs with a bitmap alone beside F");
+        let paragraphs = read(&tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({})));
+        assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [actual], "{text:?}");
     }
 }
 

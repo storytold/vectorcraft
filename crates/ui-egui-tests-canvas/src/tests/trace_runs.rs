@@ -162,6 +162,26 @@ fn a_trace_shows_how_many_notes_it_has() {
     }
 }
 
+/// A batch that traces shows the trace's notes as the command alone does, and one whose trace has none clears
+/// them. A batch that undoes its steps leaves the status bar as it was.
+#[test]
+fn a_batch_shows_the_notes_of_its_trace() {
+    let mut app = app();
+    let note = "keepColors: none of the colors the trace found matches #00ffff, so nothing of it is traced.";
+    let traced = json!({"params": {"mode": "color", "palette": "limited", "colors": 2, "keepColors": ["#000000", "#00ffff"]}});
+    let batch =
+        |discard: bool, params: &serde_json::Value| json!({"discard": discard, "commands": [{"command": "imageTrace.make", "params": params}]});
+    app.ui.status.clear();
+    app.run("command.batch", batch(true, &traced)).unwrap();
+    assert_eq!(app.ui.status, "", "undone");
+    app.run("command.batch", batch(false, &traced)).unwrap();
+    let status = format!("Traced with 1 note: {note}");
+    assert_eq!(app.ui.status, status);
+    assert_eq!(app.ui.status_notes, Some((status, vec![note.to_string()])));
+    app.run("command.batch", batch(false, &json!({"preset": "Default"}))).unwrap();
+    assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None), "a trace without notes");
+}
+
 /// Nothing to trace fails at once, before anything runs.
 #[test]
 fn nothing_to_trace_fails_at_once() {

@@ -642,6 +642,24 @@ fn missing_link_embed_reports_error() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A gray PNG with a transparent color, which its header's color type does not tell, is transparent.
+#[test]
+fn an_image_with_a_transparent_color_is_transparent() {
+    let base = folder("transparent-color");
+    let (plain, keyed) = (base.join("main/plain.png"), base.join("main/keyed.png"));
+    let png = gray_png(6, 4);
+    std::fs::write(&plain, &png).unwrap();
+    // The chunk after `IHDR`: its length, name, the gray value 128 and its checksum.
+    let chunk = [&[0, 0, 0, 2][..], b"tRNS", &[0, 0x80], &[0x9b, 0x2b, 0x4e, 0x18]].concat();
+    std::fs::write(&keyed, [&png[..33], &chunk[..], &png[33..]].concat()).unwrap();
+    let mut s = session();
+    place(&mut s, &plain, false);
+    place(&mut s, &keyed, false);
+    let out = log(&mut s, &base, "var r = app.activeDocument.rasterItems; vc.log([r.length, r[0].transparent, r[1].transparent]);");
+    assert_eq!(out, [json!([2, true, false])]);
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn raster_metadata_uses_encoded_header_not_rgb_fallback() {
     let base = folder("meta");

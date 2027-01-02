@@ -70,7 +70,10 @@ pub(super) fn painted(tp: &TracedPath) -> BezPath {
 /// Outlines as short segments in a grid, for nearest-distance queries.
 pub struct Outline {
     segs: Vec<(Point, Point)>,
+    /// The short pieces of `segs`, by the cell their middle is in.
     grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Long pieces outside the image and one NaN piece per non-finite path.
+    long: Vec<(Point, Point)>,
 }
 
 const CELL: f64 = 4.0;
@@ -82,23 +85,116 @@ fn seg_dist(p: Point, a: Point, b: Point) -> f64 {
     p.distance(a + ab * t)
 }
 
+/// The longest edge cut into half-pixel pieces over its whole length ([`pieces`]). The images
+/// measured are a few thousand pixels wide.
+const MAX_SEGMENT: f64 = 1.0e6;
+
+/// The edge from finite `a` to finite `b` in pieces at most half a pixel long. Of an edge longer than
+/// [`MAX_SEGMENT`] only the part in the `size` × `size` image is cut up: what lies before and after
+/// it is one piece each.
+fn pieces(a: Point, b: Point, size: f64) -> impl Iterator<Item = (Point, Point)> {
+    // What is one piece, what is cut up, and what is one piece after that.
+    let (before, cut, after) = if a.distance(b) <= MAX_SEGMENT {
+        (None, Some((a, b)), None)
+    } else if let Some((from, to)) = clip_to_image(a, b, size) {
+        (Some((a, from)), Some((from, to)), Some((to, b)))
+    } else {
+        (Some((a, b)), None, None)
+    };
+    let halves = |(a, b): (Point, Point)| {
+        let n = (a.distance(b) / 0.5).ceil().max(1.0) as usize;
+        (0..n).map(move |k| (a.lerp(b, k as f64 / n as f64), a.lerp(b, (k + 1) as f64 / n as f64)))
+    };
+    before.into_iter().chain(cut.into_iter().flat_map(halves)).chain(after)
+}
+
+/// The part of the edge from `a` to `b` that lies in the `size` × `size` image, if any does.
+fn clip_to_image(a: Point, b: Point, size: f64) -> Option<(Point, Point)> {
+    let (mut lo, mut hi) = (0.0f64, 1.0f64);
+    for (start, end) in [(a.x, b.x), (a.y, b.y)] {
+        if start == end {
+            if !(0.0..=size).contains(&start) {
+                return None;
+            }
+            continue;
+        }
+        let (t, u) = (-start / (end - start), (size - start) / (end - start));
+        lo = lo.max(t.min(u));
+        hi = hi.min(t.max(u));
+    }
+    (lo < hi).then(|| (a.lerp(b, lo), a.lerp(b, hi)))
+}
+
+#[test]
+fn a_long_edge_is_measured_across_the_image() {
+    let mut path = BezPath::new();
+    path.move_to((-500001.0, 128.0));
+    path.line_to((500001.0, 128.0));
+    let outline = Outline::new([&path], 256, false);
+    assert!(outline.dist(Point::new(128.0, 128.0)) < 1e-6);
+    assert!(outline.segs.len() < 1100);
+}
+
+#[test]
+fn an_edge_outside_the_image_or_without_an_end_is_measured() {
+    let edge = |a: (f64, f64), b: (f64, f64)| {
+        let mut path = BezPath::new();
+        path.move_to(a);
+        path.line_to(b);
+        path
+    };
+    let truth = Outline::new([&edge((0.0, 128.0), (256.0, 128.0))], 256, false);
+    // Long, and 144 px below the image: its middle is 272 px from the true edge, and its ends are far away.
+    let outside = Outline::new([&edge((-600_000.0, 400.0), (600_000.0, 400.0))], 256, false);
+    let (mean, max) = outside.distance_to(&truth);
+    assert!((mean - 272.0).abs() < 1e-6, "{mean}");
+    assert!(max > 599_000.0, "{max}");
+    // Just above the image, with a short edge near it that is farther from the point measured.
+    let above = Outline::new([&edge((-600_000.0, -0.5), (600_000.0, -0.5)), &edge((120.0, 3.5), (136.0, 3.5))], 256, false);
+    assert!((above.dist(Point::new(128.0, 1.0)) - 1.5).abs() < 1e-6);
+    // Broken paths count as infinitely far even when pieces at the frame are left out.
+    for end in [f64::NAN, f64::INFINITY] {
+        let broken = Outline::new([&edge((10.0, 10.0), (end, 10.0))], 256, true);
+        assert_eq!(broken.distance_to(&truth), (f64::INFINITY, f64::INFINITY), "{end}");
+    }
+    let infinite = edge((f64::INFINITY, 10.0), (f64::INFINITY, 20.0));
+    let mut quad = BezPath::new();
+    quad.move_to((10.0, 10.0));
+    quad.quad_to((15.0, f64::NAN), (20.0, 20.0));
+    for path in [&infinite, &quad] {
+        let broken = Outline::new([path], 256, true);
+        assert_eq!(broken.distance_to(&truth), (f64::INFINITY, f64::INFINITY));
+    }
+}
+
 impl Outline {
-    /// The outlines of `paths`, cut into pieces at most half a pixel long. With `inside`, pieces
-    /// within a pixel of the edge of an image that size are left out (the background's frame).
-    pub fn new<'a>(paths: impl IntoIterator<Item = &'a BezPath>, inside: Option<f64>) -> Self {
-        let mut out = Self { segs: vec![], grid: HashMap::new() };
+    /// The outlines of `paths`, cut into short pieces ([`pieces`]). With `skip_frame`, pieces less than
+    /// a pixel inside the edge of the `size` × `size` image, or outside it, are left out (the background's frame).
+    /// A non-finite path adds one NaN piece, which is infinitely far from every outline.
+    pub fn new<'a>(paths: impl IntoIterator<Item = &'a BezPath>, size: u32, skip_frame: bool) -> Self {
+        let mut out = Self { segs: vec![], grid: HashMap::new(), long: vec![] };
+        let s = f64::from(size);
         for path in paths {
+            if !path.is_finite() {
+                let nan = Point::new(f64::NAN, f64::NAN);
+                out.segs.push((nan, nan));
+                out.long.push((nan, nan));
+                continue;
+            }
             for line in polylines(path, 0.02) {
                 for i in 0..line.len() {
                     let (a, b) = (line[i], line[(i + 1) % line.len()]);
-                    let n = (a.distance(b) / 0.5).ceil().max(1.0) as usize;
-                    for k in 0..n {
-                        let (p, q) = (a.lerp(b, k as f64 / n as f64), a.lerp(b, (k + 1) as f64 / n as f64));
+                    for (p, q) in pieces(a, b, s) {
                         let m = p.midpoint(q);
-                        if inside.is_some_and(|s| m.x < 1.0 || m.y < 1.0 || m.x > s - 1.0 || m.y > s - 1.0) || p == q {
+                        let at_frame = m.x < 1.0 || m.y < 1.0 || m.x > s - 1.0 || m.y > s - 1.0;
+                        if (skip_frame && at_frame) || p == q {
                             continue;
                         }
-                        out.grid.entry(cell(m)).or_default().push(out.segs.len() as u32);
+                        if p.distance(q) < 1.0 {
+                            out.grid.entry(cell(m)).or_default().push(out.segs.len() as u32);
+                        } else {
+                            out.long.push((p, q));
+                        }
                         out.segs.push((p, q));
                     }
                 }
@@ -109,13 +205,16 @@ impl Outline {
     pub fn is_empty(&self) -> bool {
         self.segs.is_empty()
     }
-    /// The distance from `p` to the nearest outline (infinite when there is none).
+    /// The distance from `p` to the nearest outline (infinite when there is none, or `p` is not finite).
     pub fn dist(&self, p: Point) -> f64 {
+        if !p.is_finite() {
+            return f64::INFINITY;
+        }
         let (cx, cy) = cell(p);
-        let mut best = f64::INFINITY;
+        let mut best = self.long.iter().map(|&(a, b)| seg_dist(p, a, b)).fold(f64::INFINITY, f64::min);
         for dy in -1..=1 {
             for dx in -1..=1 {
-                for &i in self.grid.get(&(cx + dx, cy + dy)).into_iter().flatten() {
+                for &i in self.grid.get(&(cx.saturating_add(dx), cy.saturating_add(dy))).into_iter().flatten() {
                     let (a, b) = self.segs[i as usize];
                     best = best.min(seg_dist(p, a, b));
                 }
@@ -127,7 +226,8 @@ impl Outline {
         }
         best
     }
-    /// (mean, max) distance from this outline's pieces to `other`.
+    /// (mean, max) distance from the middles of this outline's pieces to `other`. The ends of its long
+    /// pieces count for the maximum too.
     pub fn distance_to(&self, other: &Outline) -> (f64, f64) {
         if self.is_empty() {
             return (f64::NAN, f64::NAN);
@@ -137,6 +237,9 @@ impl Outline {
             let d = other.dist(a.midpoint(b));
             sum += d;
             max = max.max(d);
+        }
+        for &(a, b) in &self.long {
+            max = max.max(other.dist(a)).max(other.dist(b));
         }
         (sum / self.segs.len() as f64, max)
     }
@@ -236,6 +339,56 @@ fn draw_order(res: &TraceResult) -> Vec<usize> {
     order
 }
 
+/// Compare each stroke to the true line nearest its middle.
+fn stroke_metrics(stroked: &[&TracedPath], truth: &[(Point, Point, f64)], size: u32) -> (f64, f64, f64) {
+    let (mut off, mut samples, mut width) = (0.0, 0.0, 0.0);
+    for tp in stroked {
+        let path = tp.path.to_bezpath();
+        let line = Outline::new([&path], size, false);
+        let Some(middle) = line.segs.get(line.segs.len() / 2).map(|s| s.0.midpoint(s.1)) else { continue };
+        let Some((a, b, w)) = truth.iter().copied().min_by(|p, q| seg_dist(middle, p.0, p.1).total_cmp(&seg_dist(middle, q.0, q.1))) else {
+            continue;
+        };
+        samples += line.segs.len() as f64;
+        width += (tp.stroke.unwrap_or(0.0) - w).abs();
+        if !path.is_finite() {
+            off = f64::INFINITY;
+            continue;
+        }
+        // Measure to the line through the true ends. Caps can change the length.
+        let d = b - a;
+        for s in &line.segs {
+            off += (s.0.midpoint(s.1) - a).cross(d).abs() / d.hypot().max(1e-9);
+        }
+    }
+    if samples > 0.0 {
+        let anchors = stroked.iter().map(|tp| tp.path.anchor_count()).sum::<usize>() as f64;
+        (off / samples, width / stroked.len() as f64, anchors / stroked.len() as f64)
+    } else {
+        (f64::NAN, f64::NAN, f64::NAN)
+    }
+}
+
+#[test]
+fn a_non_finite_stroke_has_infinite_centre_error() {
+    let start = Point::new(10.0, 10.0);
+    let end = Point::new(20.0, 10.0);
+    let mut path = BezPath::new();
+    path.move_to(start);
+    path.line_to((f64::NAN, end.y));
+    let stroke = TracedPath {
+        path: craft_geom::PathData::from_bezpath(&path),
+        color: [0; 3],
+        pixels: 1,
+        stroke: Some(1.0),
+        widths: vec![],
+        shape: None,
+        gradient: None,
+        square_caps: false,
+    };
+    assert_eq!(stroke_metrics(&[&stroke], &[(start, end, 1.0)], 32).0, f64::INFINITY);
+}
+
 /// Measure `res`, the trace of `src` (`input` drawn `size` px square as `variant`) with `params`.
 pub fn measure(input: &Input, variant: Variant, size: u32, src: &Raster, params: &TraceParams, res: &TraceResult) -> Metrics {
     let n = size as usize;
@@ -283,13 +436,15 @@ pub fn measure(input: &Input, variant: Variant, size: u32, src: &Raster, params:
     let mut false_shapes = if params.shapes { 0.0 } else { nan };
     if !matches!(input.class, Class::Tone | Class::Ramp) {
         let truth_shapes = input.scaled(size);
-        let truth = Outline::new(truth_shapes.iter().map(|(p, _)| p), None);
-        let traced = Outline::new(shapes.iter().map(|(p, _)| p), Some(f64::from(size)));
+        let truth = Outline::new(truth_shapes.iter().map(|(p, _)| p), size, false);
+        let traced = Outline::new(shapes.iter().map(|(p, _)| p), size, true);
         (geo_mean, geo_max) = traced.distance_to(&truth);
         // Shapes that are not the art's: a path made a shape that strays more than 0.6 px from it.
-        false_shapes =
-            res.paths.iter().filter(|tp| tp.shape.is_some() && Outline::new([&tp.path.to_bezpath()], None).distance_to(&truth).1 > 0.6).count()
-                as f64;
+        false_shapes = res
+            .paths
+            .iter()
+            .filter(|tp| tp.shape.is_some() && Outline::new([&tp.path.to_bezpath()], size, false).distance_to(&truth).1 > 0.6)
+            .count() as f64;
         miss_max = truth.distance_to(&traced).1;
 
         let true_corners = input.scaled_corners(size);
@@ -346,40 +501,18 @@ pub fn measure(input: &Input, variant: Variant, size: u32, src: &Raster, params:
         }
     }
 
-    // Stroked paths against the lines they trace: each against the true line nearest its middle.
-    let (mut centre_off, mut width_off, mut stroke_anchors) = (nan, nan, nan);
     let truth = input.scaled_strokes(size);
     let stroked: Vec<&TracedPath> = res.paths.iter().filter(|tp| tp.stroke.is_some()).collect();
-    if !truth.is_empty() && !stroked.is_empty() {
-        let (mut off, mut samples, mut width) = (0.0, 0.0, 0.0);
-        for tp in &stroked {
-            let line = Outline::new([&tp.path.to_bezpath()], None);
-            let Some(middle) = line.segs.get(line.segs.len() / 2).map(|s| s.0.midpoint(s.1)) else { continue };
-            let Some((a, b, w)) = truth.iter().copied().min_by(|p, q| seg_dist(middle, p.0, p.1).total_cmp(&seg_dist(middle, q.0, q.1))) else {
-                continue;
-            };
-            for s in &line.segs {
-                // The distance to the line through the true ends: a centre line may be shorter or
-                // longer than the true one by how its caps are drawn.
-                let d = b - a;
-                off += (s.0.midpoint(s.1) - a).cross(d).abs() / d.hypot().max(1e-9);
-                samples += 1.0;
-            }
-            width += (tp.stroke.unwrap_or(0.0) - w).abs();
-        }
-        if samples > 0.0 {
-            (centre_off, width_off) = (off / samples, width / stroked.len() as f64);
-            stroke_anchors = stroked.iter().map(|tp| tp.path.anchor_count()).sum::<usize>() as f64 / stroked.len() as f64;
-        }
-    }
+    let (centre_off, width_off, stroke_anchors) = if truth.is_empty() { (nan, nan, nan) } else { stroke_metrics(&stroked, &truth, size) };
 
     // Plain shapes: each is found when some path that is a shape lies on it.
     let plain = input.scaled_plain(size);
     let mut shapes_found = nan;
     if !plain.is_empty() {
-        let made: Vec<Outline> = res.paths.iter().filter(|tp| tp.shape.is_some()).map(|tp| Outline::new([&tp.path.to_bezpath()], None)).collect();
+        let made: Vec<Outline> =
+            res.paths.iter().filter(|tp| tp.shape.is_some()).map(|tp| Outline::new([&tp.path.to_bezpath()], size, false)).collect();
         let found = plain.iter().filter(|p| {
-            let truth = Outline::new([*p], None);
+            let truth = Outline::new([*p], size, false);
             made.iter().any(|m| m.distance_to(&truth).1 <= 0.6 && truth.distance_to(m).1 <= 0.6)
         });
         shapes_found = 100.0 * found.count() as f64 / plain.len() as f64;

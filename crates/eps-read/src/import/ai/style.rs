@@ -69,7 +69,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, WidthProfile};
+use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, WidthProfile, random_transform};
 use vectorcraft_effects::{PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
 
 use super::brush::PathBrush;
@@ -324,6 +324,10 @@ pub(super) struct ArtStyle {
     /// What can be read of a style that isn't [`Self::plain`], or whose [`Self::one_paint`] isn't read,
     /// which the Graphic Styles panel takes (`read::ops`' `part_of_art_style`). `None` for the others.
     pub partial: Option<Box<PartialStyle>>,
+    /// Its fills, strokes and effects, as what makes the style counts them ([`Self::parts`]).
+    pub counted: usize,
+    /// Its effects on the object have a Transform that makes copies ([`transforms_copies`]).
+    pub copied: bool,
 }
 
 /// What a fill that isn't read is called in [`PartialStyle::left_out`].
@@ -366,6 +370,11 @@ pub(super) struct PartialStyle {
 }
 
 impl ArtStyle {
+    /// How many fills, strokes and effects an object that takes it holds, one at least.
+    pub fn parts(&self) -> usize {
+        self.counted.max(1)
+    }
+
     /// Do its effects move the object's outline (Transform, Twist, Free Distort)?
     pub fn moves_outline(&self) -> bool {
         self.effects.iter().any(moves_outline)
@@ -812,6 +821,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                 st.one_paint = Some(items);
                 st.partial = one.partial(&st).map(Box::new);
             }
+            (st.counted, st.copied) = (part_count(&st), transforms_copies(&st.effects));
             styles.insert(name, st);
         }
         filters.clear();
@@ -2160,7 +2170,7 @@ fn paint_item(f: &Filter) -> Result<Option<StyleItem>, ()> {
             (None, None, Some(p)) => Ok(Some(StyleItem::Fill(p.clone()))),
             (None, None, None) => Err(()),
         },
-        FREEFORM if f.on_stroke => Err(()),
+        FREEFORM if f.on_stroke || f.repeated => Err(()),
         FREEFORM => f.freeform.clone().unwrap_or(Err(())).map(|fill| Some(StyleItem::Freeform(fill))),
         STROKE => stroke_item(f, StrokeAlign::Center),
         CALLIGRAPHIC => calligraphic_stroke(f).map(Some).ok_or(()),
@@ -2769,10 +2779,10 @@ pub fn path_row_takes(id: &str, params: &serde_json::Value) -> bool {
         | "distort.puckerBloat"
         | "distort.twist"
         | "distort.zigZag" => true,
-        "convertToShape.ellipse" => params["relative"].as_bool() == Some(false),
+        "convertToShape.ellipse" => !random_transform::flag(params, "relative", true),
         "path.outlineStroke" => params["width"].is_null(),
-        "stylize.scribble" => params["seed"].as_f64().unwrap_or(0.0) == 0.0,
-        "distort.transform" => params["copies"].as_f64() == Some(0.0) && params["random"].as_bool() != Some(true),
+        "stylize.scribble" => random_transform::num(params, "seed", 0.0) == 0.0,
+        "distort.transform" => random_transform::number(params, "copies") == Some(0.0) && !random_transform::flag(params, "random", false),
         "distort.freeDistort" => affine(params),
         id => id.starts_with("warp."),
     }
@@ -2782,7 +2792,7 @@ pub fn path_row_takes(id: &str, params: &serde_json::Value) -> bool {
 /// ([`ArtStyle::path_warp`]): each one that [`path_row_takes`], or Offset Path and Transforms alone,
 /// which may then make copies? Another effect beside the copies would reshape or bend each of them.
 fn row_takes(effects: &[Effect]) -> bool {
-    let copied = |e: &Effect| e.id == "path.offsetPath" || (e.id == "distort.transform" && e.params["random"].as_bool() != Some(true));
+    let copied = |e: &Effect| e.id == "path.offsetPath" || (e.id == "distort.transform" && !random_transform::flag(&e.params, "random", false));
     effects.iter().all(|e| path_row_takes(&e.id, &e.params)) || effects.iter().all(copied)
 }
 
@@ -2826,9 +2836,9 @@ fn row_effects_unread(st: &ArtStyle) -> bool {
 /// at all with Transform Objects off? VectorCraft scales a blur's radius by one factor, and what the
 /// blur painted scaled more one way than the other isn't such a blur.
 fn scales_evenly(e: &Effect) -> bool {
-    let size = |key: &str| e.params[key].as_f64().unwrap_or(100.0).abs();
+    let size = |key: &str| random_transform::num(&e.params, key, 100.0).abs();
     let (h, v) = (size("scaleH"), size("scaleV"));
-    e.params["objects"].as_bool() == Some(false) || (h - v).abs() <= 1e-6 * h.max(v)
+    !random_transform::flag(&e.params, "objects", true) || (h - v).abs() <= 1e-6 * h.max(v)
 }
 
 /// Does every Bas Relief filter in `filters` have a settings block, so that it reads from its
@@ -2890,6 +2900,17 @@ fn read_alone(e: &Effect) -> bool {
 /// How many effects `st` has, on the object and on its fills and strokes.
 fn effect_count(st: &ArtStyle) -> usize {
     st.effects.len() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>()
+}
+
+/// Do `effects` have a visible Transform that makes copies?
+pub(super) fn transforms_copies(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && e.params["copies"].as_f64().is_some_and(|n| n >= 1.0))
+}
+
+/// How many fills, strokes and effects `st` has.
+fn part_count(st: &ArtStyle) -> usize {
+    let one_paint = st.one_paint.as_ref().and_then(|items| items.as_ref().ok()).map_or(0, Vec::len);
+    st.items.len() + one_paint + effect_count(st)
 }
 
 /// Does `st` have a stroke with a paint?

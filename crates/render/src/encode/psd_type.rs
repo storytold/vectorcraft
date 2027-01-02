@@ -49,7 +49,7 @@ pub(super) fn editable(n: &Node) -> Option<&TextObject> {
         // Caps) would be drawn with another. Breaks, joiners and variation selectors draw no glyph
         // of their own, nor does a mark that its letter composes with into a letter the font has.
         && runs.all(|r| face(&r.style).is_some())
-        && vectorcraft_text::undrawn_in_runs(&t.runs, face).is_empty();
+        && vectorcraft_text::undrawn_in_text(t, face).is_empty();
     plain.then_some(&**t)
 }
 
@@ -114,6 +114,7 @@ fn carried(s: &CharStyle) -> bool {
         v_scale: s.v_scale,
         fill: s.fill.clone(),
         stroke: s.stroke.clone(),
+        stroke_opacity: s.stroke_opacity,
         stroke_width: s.stroke_width,
         stroke_cap: s.stroke_cap,
         stroke_join: s.stroke_join,
@@ -370,11 +371,17 @@ fn anti_alias(aa: TypeAntiAlias) -> (&'static str, i64) {
     }
 }
 
+/// The text of `t` as a type layer holds it: a `\r` ends a paragraph and `\x03` is a forced line
+/// break inside one.
+fn layer_text(t: &TextObject) -> String {
+    t.plain_text().replace('\n', "\r").replace('\u{2028}', "\u{3}")
+}
+
 /// The `EngineData` of `t` at `px` pixels per point, drawn with anti-aliasing `aa`: the text with a
 /// `\r` after each paragraph, a style run per text run and a paragraph run per paragraph (lengths in
 /// UTF-16 units), point type's shape, and the fonts.
 fn engine_data(t: &TextObject, px: f64, aa: TypeAntiAlias) -> Vec<u8> {
-    let text = t.plain_text().replace('\n', "\r");
+    let text = layer_text(t);
     let mut fonts: Vec<String> = vec![];
     let (mut styles, mut lengths) = (vec![], vec![]);
     let runs: Vec<_> = t.runs.iter().filter(|r| !r.text.is_empty()).collect();
@@ -523,7 +530,7 @@ pub(super) fn type_block(t: &TextObject, origin: Point, px: f64, ink: Rect, aa: 
         &mut out,
         "TxLr",
         &[
-            ("Txt ", V::Text(t.plain_text().replace('\n', "\r"))),
+            ("Txt ", V::Text(layer_text(t))),
             ("textGridding", V::Enum("textGridding", "None")),
             ("Ornt", V::Enum("Ornt", orientation)),
             ("AntA", V::Enum("Annt", anti_alias(aa).0)),

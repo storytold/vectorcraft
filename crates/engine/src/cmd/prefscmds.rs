@@ -282,6 +282,14 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("actionStudioAutoRecord", "General", "Options", "Start Action Studio Recording Automatically", bool),
     p!("newDocumentClipboardPreset", "General", "New Document", "Offer a Clipboard Preset Sized to Copied Art", bool),
     p!("usePreviewBounds", "General", "Options", "Use Preview Bounds", bool),
+    p!(
+        at "Control bar with a key object: Transform Each",
+        "transformKeyObjectEach",
+        "General",
+        "Options",
+        "Transform Each with Key Object",
+        bool
+    ),
     p!("alignOpticalCenters", "General", "Options", "Align by Optical Center", bool),
     p!("alignOutsideEdges", "General", "Options", "Show Outside Edge Align Buttons", bool),
     p!("alignPushTogether", "General", "Options", "Show Push Together Buttons", bool),
@@ -417,6 +425,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         bool
     ),
     p!(
+        "markPathStart",
+        "Selection & Anchor Display",
+        "Anchor Points, Handle, and Bounding Box Display",
+        "Mark the First Anchor of Selected Paths",
+        bool
+    ),
+    p!(
         "hideCornerWidgetAbove",
         "Selection & Anchor Display",
         "Anchor Points, Handle, and Bounding Box Display",
@@ -456,6 +471,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("unitsAsianType", "Units", "", "East Asian Type", choice(EAST_ASIAN_UNITS)),
     p!("numbersWithoutUnitsArePoints", "Units", "", "Numbers Without Units Are Points", bool),
     p!("transformUnitSteps", "Units", "", "Smaller Steps for X, Y, W and H in Large Units", bool),
+    p!("sizeUnitMenu", "Units", "", "Right-Click W or H to Choose a Unit", bool),
     p!("dimensionOptionsPerDocument", "Units", "", "Keep Dimension Tool Options with Each Document", bool),
     p!("identifyObjectsBy", "Units", "", "Identify Objects By", choice(&[("objectName", "Object Name"), ("xmlId", "XML ID")])),
     // Guides & Grid
@@ -500,6 +516,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
+    p!("rotationCtrlAxisLock", "Smart Guides", "Display Options", "Ctrl Locks the Rotation Line to an Axis", bool),
     p!("rotationTickStep", "Smart Guides", "Display Options", "Angle Tick Step", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationShiftStep", "Smart Guides", "Display Options", "Shift Step While Rotating", num(rotation_step::MIN, rotation_step::MAX, "°")),
     p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),
@@ -1107,13 +1124,17 @@ impl Session {
     }
 
     /// Replace the preferences and push the ones with engine-side consumers into open documents
-    /// and the renderer (grid, history depth, render threads).
+    /// and the renderer (grid, history depth, render threads). The pure black that previews show is
+    /// published only when `p` has another choice than the session: a caller that changes another
+    /// preference leaves the choice that another session made.
     pub fn apply_prefs(&mut self, p: Prefs) {
-        self.apply_prefs_with_trimming(p, true);
+        self.apply_named_prefs(p, &|key| key == "trimInnerStrokeLobes");
     }
 
-    /// Apply preferences, publishing stroke trimming only when the request includes it.
-    fn apply_prefs_with_trimming(&mut self, mut p: Prefs, publish: bool) {
+    /// Apply preferences. `named` says which ones the request names, by their keys. The stroke trimming
+    /// and the pure black that previews show are the whole process's: a named one is published also when
+    /// this session has the value already, because another session can have set another one since.
+    fn apply_named_prefs(&mut self, mut p: Prefs, named: &dyn Fn(&str) -> bool) {
         // However they are set (a dialog driven by automation too), the folders stay inside the
         // automation roots in force: a refused one keeps its value.
         let (refused, allowed) = self.prefs.keep_folders(&mut p);
@@ -1121,10 +1142,11 @@ impl Session {
             log::warn!("{e}");
         }
         self.prefs.note_confined_folders(&mut p, &allowed);
-        self.install_prefs(p, publish);
+        self.install_prefs(p, named);
     }
 
-    fn install_prefs(&mut self, mut p: Prefs, publish: bool) {
+    /// [`Self::apply_named_prefs`] with folders that were checked before.
+    fn install_prefs(&mut self, mut p: Prefs, named: &dyn Fn(&str) -> bool) {
         // Tool settings and defaults saved by an earlier version are updated once.
         p.migrate_tool_settings();
         p.migrate_defaults();
@@ -1145,7 +1167,7 @@ impl Session {
             super::plugin::forget_prefs_folder(self);
         }
         let lock_guides_changed = p.lock_guides_by_default != self.prefs.lock_guides_by_default;
-        if publish {
+        if named("trimInnerStrokeLobes") {
             vectorcraft_render::effects::stroke::set_trim_inner_lobes_by(p.trim_inner_stroke_lobes, self.setter);
         } else {
             p.trim_inner_stroke_lobes = vectorcraft_render::effects::stroke::trims_inner_lobes_globally();
@@ -1167,6 +1189,7 @@ impl Session {
         }
         self.follow_prefs(&was);
         self.publish_type_prefs(&was);
+        self.publish_black_on_screen(&was, named("blackOnScreen"));
         vectorcraft_render::set_default_threads_by(u16::try_from(self.prefs.render_threads).ok(), self.setter);
         for st in &mut self.docs {
             if history_changed {
@@ -1241,6 +1264,16 @@ impl Session {
         }
     }
 
+    /// Hand Appearance of Black › On Screen to the previews of art
+    /// ([`vectorcraft_render::RenderOptions::for_preview`]), which the whole process shares, when the
+    /// request names it (`named`) or it is another choice than that of `was`.
+    fn publish_black_on_screen(&self, was: &Prefs, named: bool) {
+        let rich = |prefs: &Prefs| prefs.black_on_screen == "rich";
+        if named || rich(&self.prefs) != rich(was) {
+            vectorcraft_render::set_rich_black_on_screen_by(rich(&self.prefs), self.setter);
+        }
+    }
+
     /// Once the fonts were scanned, scan again now: the fonts of the folder set last appear (or go) in
     /// the font menus, and type in them lays out again. The first scan reads it anyway. The web has no
     /// font folders.
@@ -1265,13 +1298,14 @@ impl Session {
 }
 
 /// A time that a session can take what it sets from then on back to, of the settings the whole process shares: the
-/// stroke trimming, the render thread count, the fonts folder and the hyphenation exceptions. Another session can have
-/// changed them since this one read its own copies.
+/// stroke trimming, the render thread count, the fonts folder, the hyphenation exceptions and the pure black that
+/// previews show. Another session can have changed them since this one read its own copies.
 struct SavedShared {
     stroke_trimming: SavedSetting,
     render_threads: SavedSetting,
     fonts_folder: vectorcraft_text::SavedFontDirs,
     hyphenation_exceptions: SavedSetting,
+    black_on_screen: SavedSetting,
 }
 
 impl SavedShared {
@@ -1281,6 +1315,7 @@ impl SavedShared {
             render_threads: vectorcraft_render::save_default_threads(s.setter),
             fonts_folder: vectorcraft_text::save_user_font_dirs(s.setter),
             hyphenation_exceptions: vectorcraft_text::save_hyphenation_exceptions(s.setter),
+            black_on_screen: vectorcraft_render::save_rich_black_on_screen(s.setter),
         }
     }
 
@@ -1289,6 +1324,7 @@ impl SavedShared {
     fn take_back(&self, s: &mut Session) {
         vectorcraft_render::effects::stroke::take_back_trim_inner_lobes(&self.stroke_trimming);
         vectorcraft_render::take_back_default_threads(&self.render_threads);
+        vectorcraft_render::take_back_rich_black_on_screen(&self.black_on_screen);
         if vectorcraft_text::take_back_user_font_dirs(&self.fonts_folder) {
             s.fonts_folder_changed();
         }
@@ -1473,7 +1509,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match path {
         Some(path) => {
-            super::fileio::write_file(path, text.as_bytes())?;
+            super::fileio::write_data_file(s, path, text.as_bytes(), C)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
@@ -1534,7 +1570,7 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
     let values = read_prefs_file(&bytes).map_err(|e| bad(C, e))?;
     let mut next = s.prefs.clone();
     next.set_values(&values).map_err(|e| bad(C, e))?;
-    s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
+    s.apply_named_prefs(next, &|key| values.contains_key(key));
     let mut out = json!({ "imported": values.len() });
     let warnings: Vec<&str> = values
         .keys()
@@ -1663,7 +1699,7 @@ pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web
     }
     s.prefs.check_folders(&values).map_err(EngineError::Other)?;
     s.prefs.note_confined_folders(&mut next, &allowed);
-    s.install_prefs(next, values.contains_key("trimInnerStrokeLobes"));
+    s.install_prefs(next, &|key| values.contains_key(key));
     // A grid set to the size the preferences already have still replaces the one a document was saved with.
     if values.contains_key("gridlineEvery") || values.contains_key("gridSubdivisions") {
         s.apply_grid_to_documents();
@@ -1692,7 +1728,7 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     let category = cat.map(known).transpose()?;
     let mut next = s.prefs.clone();
     next.reset(category);
-    s.apply_prefs_with_trimming(next, category.is_none_or(|c| c == "General"));
+    s.apply_named_prefs(next, &|key| category.is_none_or(|c| spec(key).is_some_and(|sp| sp.category == c)));
     if !s.prefs_resets.contains(&category) {
         s.prefs_resets.push(category);
     }

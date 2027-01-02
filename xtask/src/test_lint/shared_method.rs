@@ -45,6 +45,8 @@ const STEPS: usize = 8;
 struct Row {
     /// What goes around the method:
     /// - `a::b::name`: a function or a constant, called or passed on as a value;
+    /// - `a::b::Type { ..Default::default() }`: a literal of that type that takes the fields it does not name from
+    ///   `Default::default()`;
     /// - `.name()`: a call of a method of that name, whatever its type is;
     /// - `.name(_, _)`: such a call with as many arguments as there are `_`;
     /// - `a.b`: any use of that field, and not a call of a method of that name;
@@ -228,7 +230,7 @@ const ROWS: &[Row] = &[
             },
             Keep {
                 file: "crates/engine/src/cmd/fileio/svg.rs",
-                function: "padding_sources_report_outline",
+                function: "padding_sources_report_warning",
                 why: "the copy is searched for warnings",
             },
         ],
@@ -394,8 +396,45 @@ const ROWS: &[Row] = &[
         within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
         tests: false,
         instead: "`panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object",
-        reason: "art can hold plug-in effects, so a picture kept under the color settings alone stays as it is when a plug-in is installed or removed",
+        reason: "art can hold plug-in effects and pure CMYK black, so a picture kept under the color settings alone stays as it is when a plug-in is installed or removed, or when the canvas shows that black in another way",
         keeps: COLOR_KEYS,
+        older: &[],
+    },
+    Row {
+        calls: &[
+            "vectorcraft_render::RenderOptions::default",
+            "vectorcraft_render::RenderOptions { ..Default::default() }",
+            ".render_region()",
+            ".render_region_words()",
+            ".render_node()",
+            ".render_node_words()",
+            ".render_node_thumbnail()",
+            ".render_node_thumbnail_words()",
+            ".render_thumbnail()",
+            ".render_thumbnail_words()",
+        ],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`vectorcraft_render::RenderOptions::for_preview()` or `vectorcraft_render::RenderOptions::for_region_preview(white)`, with a method that takes options, such as `render_region_with`",
+        reason: "the defaults show pure CMYK black in the color of its ink, also when the canvas shows it as RGB black",
+        keeps: &[
+            Keep {
+                file: "crates/ui-dialogs/src/graphics.rs",
+                function: "region_image_overprints",
+                why: "it shows a printed sheet, which the setting for the screen does not change",
+            },
+            Keep { file: "crates/ui-egui/src/graphics.rs", function: "transparent_region", why: "it draws the marks of a printed sheet" },
+            Keep {
+                file: "crates/ui-egui/src/canvas/raster.rs",
+                function: "trace_options",
+                why: "`frame_options` sets the black of the canvas, and the other caller reads no colors",
+            },
+            Keep {
+                file: "crates/ui-egui/src/panels/brushes.rs",
+                function: "sample_definition",
+                why: "the color that it reads goes into the document",
+            },
+        ],
         older: &[],
     },
     Row {
@@ -644,6 +683,15 @@ const ROWS: &[Row] = &[
         older: &[],
     },
     Row {
+        calls: &["craft_pathops::trap_band", "vectorcraft_effects::group::po::trap_band", "vectorcraft_engine::cmd::pathops::po::trap_band"],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_pathops::try_trap_band`, and decide what its error means here",
+        reason: "`trap_band` gives no strip for shapes it cannot combine, which looks like shapes that need no trap",
+        keeps: &[],
+        older: &[],
+    },
+    Row {
         calls: &[".extras().clip_intersect", ".clips_by_overlap()"],
         within: &["crates/", "apps/"],
         tests: false,
@@ -695,7 +743,6 @@ const OVERLAP_KEEPS: &[Keep] = &[
         function: "clipping_ancestor_reshapes_runs",
         why: "it looks at the effects of each group around the type by itself",
     },
-    Keep { file: "crates/flatten/src/wraps.rs", function: "clips_in_one_piece", why: "it asks for the groups in it in the same condition" },
     Keep { file: "crates/flatten/src/wraps.rs", function: "wraps_clip_region", why: "it looks at each member by itself" },
     Keep {
         file: "crates/render/src/fx/bounds.rs",
@@ -710,7 +757,7 @@ const OVERLAP_KEEPS: &[Keep] = &[
 const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/addons/src/cleanup/release.rs", function: "Release::split", why: "it copies one path for each subpath" },
     Keep { file: "crates/engine/src/cmd/addons/cleanup/text.rs", function: "replace_with_pieces", why: "it copies one type object" },
-    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "expand_dashes", why: "it copies one path" },
+    Keep { file: "crates/engine/src/cmd/addons/pathtools.rs", function: "put_dashes", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/addons/pathtools/bridge.rs", function: "bridge", why: "it copies one path" },
     Keep { file: "crates/engine/src/cmd/arrowheads.rs", function: "starter", why: "it copies a built-in arrowhead" },
     Keep { file: "crates/engine/src/cmd/bevels.rs", function: "starter", why: "it copies a built-in bevel" },
@@ -719,7 +766,7 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/engine/src/cmd/fileio/legacy_ai.rs", function: "clip_around_templates", why: "it copies one clipping path" },
     Keep {
         file: "crates/engine/src/cmd/fileio/legacy_ai/symbols.rs",
-        function: "Placer::art_of",
+        function: "Placer::copy_art",
         why: "the older file that it writes has no connectors",
     },
     Keep {
@@ -744,18 +791,16 @@ const REID_KEEPS: &[Keep] = &[
     Keep { file: "crates/flatten/src/apply.rs", function: "take_hidden", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/apply.rs", function: "take_unflattened", why: "it copies a layer without its members" },
     Keep { file: "crates/flatten/src/outline.rs", function: "styled_copy", why: "it copies one path" },
-    Keep { file: "crates/graph/src/columns.rs", function: "column_art", why: "it copies the type of a total" },
     Keep { file: "crates/graph/src/labels.rs", function: "shadow_of", why: "it copies one shape that a graph draws" },
 ];
 
-/// The keys that have only the color settings, because no plug-in changes what is kept under them or because the
-/// plug-ins are in the key beside them.
+/// The keys that have only the color settings. What is kept under each does not change with the plug-ins or with the
+/// black that the canvas shows, or the key has what changes it beside the color settings.
 const COLOR_KEYS: &[Keep] = &[
     Keep { file: "crates/ui-dialogs/src/panels.rs", function: "color_key", why: "it is the key for colors without art" },
     Keep { file: "crates/ui-dialogs/src/panels.rs", function: "picture_key_of", why: "it is the shared method" },
     Keep { file: "crates/ui-dialogs/src/panels/color.rs", function: "printable_color", why: "it keeps colors" },
     Keep { file: "crates/ui-egui/src/canvas/task_bar/members.rs", function: "Shown::of", why: "the chips show a paint and no art" },
-    Keep { file: "crates/ui-egui/src/chrome/control_bar.rs", function: "control_version", why: "the plug-ins are in the key" },
     Keep { file: "crates/ui-egui/src/dialogs/brush_options.rs", function: "PreviewDrawing::new", why: "it tells the profiles of a drawing apart" },
     Keep {
         file: "crates/ui-egui/src/dialogs/brush_options.rs",
@@ -767,20 +812,26 @@ const COLOR_KEYS: &[Keep] = &[
     Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "follow_new_profiles", why: "it tells the profiles of a drawing apart" },
     Keep { file: "crates/ui-egui/src/dialogs/dimension.rs", function: "printed_picker_color", why: "it keeps colors" },
     Keep { file: "crates/ui-egui/src/dialogs/shapes.rs", function: "ArcPreviewPrefs::sync", why: "the picture is an arc with a fill and a stroke" },
-    Keep { file: "crates/ui-egui/src/dock.rs", function: "BodyInputs::of", why: "the plug-ins are in the key" },
     Keep { file: "crates/ui-egui/src/font_studio/import_fonts.rs", function: "Sized::revision", why: "it draws a glyph of a font" },
     Keep { file: "crates/ui-egui/src/font_studio/letter_grid.rs", function: "Request::revision", why: "it draws the outlines of a letter" },
     Keep { file: "crates/ui-egui/src/font_studio/preview_well.rs", function: "Request::revision", why: "it draws the outlines of letters" },
     Keep { file: "crates/ui-egui/src/panels.rs", function: "ProxyInputs::of", why: "the wells show a paint and no art" },
-    Keep { file: "crates/ui-egui/src/panels/brushes.rs", function: "library_brushes", why: "`BrushPictures::revision` adds the plug-ins" },
-    Keep { file: "crates/ui-egui/src/panels/brushes.rs", function: "preview_key", why: "`BrushPictures::revision` adds the plug-ins" },
+    Keep {
+        file: "crates/ui-egui/src/panels/brushes.rs",
+        function: "library_brushes",
+        why: "`BrushPictures::revision` adds the plug-ins and the pure black",
+    },
+    Keep {
+        file: "crates/ui-egui/src/panels/brushes.rs",
+        function: "preview_key",
+        why: "`BrushPictures::revision` adds the plug-ins and the pure black",
+    },
     Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "memo_inputs", why: "it keeps the values of a gradient" },
     Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "preset_rows", why: "the faces show gradients" },
     Keep { file: "crates/ui-egui/src/panels/properties/appearance_section.rs", function: "RowInputs::of", why: "the chips show a paint and no art" },
     Keep { file: "crates/ui-egui/src/panels/separations.rs", function: "ink_point", why: "the plug-ins are in the key" },
     Keep { file: "crates/ui-egui/src/panels/separations.rs", function: "panel_plates", why: "it keeps the list of the plates" },
     Keep { file: "crates/ui-egui/src/panels/swatch_strip.rs", function: "display", why: "the chips show solid colors" },
-    Keep { file: "crates/ui-egui/src/panels/swatches.rs", function: "pattern_key", why: "the plug-ins are in the key" },
     Keep {
         file: "crates/ui-egui/src/panels/swatches/libraries.rs",
         function: "SwatchLibraries::thumbs",
@@ -825,7 +876,7 @@ fn check_rows(root: &Path, files: &[String], rows: &[Row]) -> Result<(), String>
     if !paths.is_empty() {
         // A `cfg` on the `mod` of a file is in another file, so those files are read again with it.
         let read = cached_read(|path| read_small(root, path));
-        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read), files));
+        let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
         found.retain(|direct| !cfgs.contains_key(&direct.path));
         found.extend(cfgs.iter().flat_map(|(path, preds)| read(path).map_or(vec![], |src| direct_calls(rows, path, &src, preds))));
         found.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -923,6 +974,8 @@ fn problems(rows: &[Row], found: &[Direct]) -> Vec<String> {
 /// What a text of [`Row::calls`] names.
 enum Call {
     Path(Vec<&'static str>),
+    /// A type whose literal takes its other fields from `Default::default()`.
+    Filled(Vec<&'static str>),
     /// A name, and the number of arguments when the text gives one.
     Method(&'static str, Option<usize>),
     Field(Vec<&'static str>),
@@ -940,6 +993,9 @@ impl Call {
         }
         if let Some(widget) = text.strip_suffix("::new(caption) before its control") {
             return Call::Caption(widget);
+        }
+        if let Some(path) = text.strip_suffix(" { ..Default::default() }") {
+            return Call::Filled(path.split("::").collect());
         }
         match text.strip_prefix('.').and_then(|call| call.strip_suffix(')')).and_then(|call| call.split_once('(')) {
             Some((name, "")) => Call::Method(name, None),
@@ -960,6 +1016,7 @@ impl Call {
                 [.., owner, name] if owner.starts_with(|c: char| c.is_ascii_uppercase()) => vec![owner, name],
                 path => path.last().copied().into_iter().collect(),
             },
+            Call::Filled(path) => path.last().copied().into_iter().collect(),
             Call::Method(name, _) | Call::Caption(name) | Call::Read(name) => vec![name],
             Call::Field(fields) | Call::Assigned(fields) => {
                 fields.iter().map(|field| field.trim_end_matches("()")).filter(|field| !field.is_empty()).collect()
@@ -970,10 +1027,12 @@ impl Call {
     /// The offsets of the call, combined across shipped builds when `cfgs` is given. `instead` is
     /// [`Row::instead`].
     fn places(&self, file: &File, m: &[u8], functions: &[Callable], cfgs: Option<&[CfgSpan]>, instead: &str) -> Vec<usize> {
+        let named = |m: &[u8], target: &[&str]| {
+            Names { m, functions, instead, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
+        };
         let uses = |m: &[u8]| match self {
-            Call::Path(target) => {
-                Names { m, functions, instead, module: file_module(file.path), imports: imports(m), followed: RefCell::default() }.uses(target)
-            }
+            Call::Path(target) => named(m, target),
+            Call::Filled(target) => named(m, target).into_iter().filter(|&at| is_filled(m, at)).collect(),
             Call::Method(name, count) => {
                 let has_count = |at: usize| count.is_none_or(|count| arguments(m, at).len() == count);
                 words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| is_method_call(m, name, at) && has_count(at)).collect()
@@ -1069,6 +1128,18 @@ fn ends_in_angles(m: &[u8], end: usize) -> bool {
         .any(|open| code[open] == b'<' && opens_angle(&code[..open]) && angle_end(m, open) == end && enclosing_open(code, open) == scope)
 }
 
+/// Whether the type named at `at` starts a literal that takes its other fields from `Default::default()`.
+fn is_filled(m: &[u8], at: usize) -> bool {
+    let open = skip_ws(m, at + m[at..].iter().take_while(|&&c| is_ident(c)).count());
+    let close = matching(m, open).filter(|_| m[open] == b'{');
+    close.is_some_and(|close| {
+        let fields = norm(&m[open + 1..close]);
+        fields.strip_suffix("Default::default()").is_some_and(|start| {
+            ["..", "..std::default::", "..::std::default::", "..core::default::", "..::core::default::"].into_iter().any(|path| start.ends_with(path))
+        })
+    })
+}
+
 /// The code before `at` up to the dot of a field or a method; `None` when no dot is before `at`.
 fn before_dot(m: &[u8], at: usize) -> Option<&[u8]> {
     m[..at].trim_ascii_end().strip_suffix(b".").filter(|before| !before.ends_with(b"."))
@@ -1103,11 +1174,12 @@ fn in_assigned_brackets(m: &[u8], at: usize) -> bool {
     let mut inside = at;
     while let Some(open) = enclosing_open(m, inside).filter(|&open| matches!(m[open], b'(' | b'[')) {
         // The arguments of a call and an index are read: `*slot(d.a) = 1;`. A tuple can follow a block.
-        if has_left(m, open) && !m[..open].trim_ascii_end().ends_with(b"}") {
+        let head = m[..open].trim_ascii_end();
+        if has_left(m, open) && !head.ends_with(b"}") || ends_in_angles(m, head.len()) {
             return false;
         }
         let Some(close) = matching(m, open) else { return false };
-        if is_assignment(m, skip_ws(m, close + 1)) {
+        if assigns(m, skip_ws(m, close + 1)) {
             return true;
         }
         inside = open;
@@ -1123,11 +1195,14 @@ fn is_assigned(m: &[u8], fields: &[&str], at: usize) -> bool {
     while m.get(next) == Some(&b')') {
         next = skip_ws(m, next + 1);
     }
-    // `+=`, `|=` and the like; a shift has two characters before the `=`.
-    let operator = m[next..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
-    let assigns =
-        is_assignment(m, next) || (operator == 1 && !matches!(m[next], b'<' | b'>') || operator == 2) && m.get(next + operator) == Some(&b'=');
-    assigns && is_of_owners(m, owners, at)
+    assigns(m, next) && is_of_owners(m, owners, at)
+}
+
+/// Whether an assignment starts at `at`: `=`, or `+=`, `|=` and the like.
+fn assigns(m: &[u8], at: usize) -> bool {
+    // A shift has two characters before the `=`.
+    let operator = m[at.min(m.len())..].iter().take(2).take_while(|c| b"+-*/%&|^<>".contains(c)).count();
+    is_assignment(m, at) || (operator == 1 && !matches!(m[at], b'<' | b'>') || operator == 2) && m.get(at + operator) == Some(&b'=')
 }
 
 /// Whether the field at `at` is reached through `owners`, each a field, or a call with `()`, of the one
@@ -1486,7 +1561,7 @@ mod tests {
             name.as_bytes().first().is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') && name.bytes().all(is_ident)
         }
         match Call::of(text) {
-            Call::Path(parts) => parts.into_iter().all(ident),
+            Call::Path(parts) | Call::Filled(parts) => parts.into_iter().all(ident),
             Call::Method(name, count) => ident(name) && count.is_none_or(|count| text.ends_with(&format!("({})", vec!["_"; count].join(", ")))),
             Call::Caption(name) | Call::Read(name) => ident(name),
             Call::Field(fields) | Call::Assigned(fields) => {
@@ -1510,12 +1585,14 @@ mod tests {
 
     #[test]
     fn malformed_call_forms_are_rejected() {
-        let caption = "Text::new(caption) before its control";
-        for valid in ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".a().b", ".b", "a.b =", ".a.b =", ".b =", caption] {
+        let (caption, filled) = ("Text::new(caption) before its control", "a::B { ..Default::default() }");
+        for valid in
+            ["a::b::name", ".guess()", ".guess(_)", ".guess(_, _)", "a.b", ".a.b", ".a().b", ".b", "a.b =", ".a.b =", ".b =", caption, filled]
+        {
             assert!(has_call_form(valid), "{valid}");
         }
-        let short = "Text::new(caption)";
-        for invalid in ["", ".", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", ".().b", "a.b=", "..a.b", "..a.b =", "a. =", short] {
+        let (short, other) = ("Text::new(caption)", "a::B { ..B::default() }");
+        for invalid in ["", ".", ".guess(_,_)", ".guess(a)", "a.", "a::", "a::2b", ".()", ".().b", "a.b=", "..a.b", "..a.b =", "a. =", short, other] {
             assert!(!has_call_form(invalid), "{invalid}");
         }
     }
@@ -1622,7 +1699,7 @@ mod tests {
         assert_eq!(told("crates/doc/src/document_guides.rs", copy), [(0, ""); 0], "the shared methods are in this crate");
         let attached = "fn stepped(d: &mut Document, n: &Node) -> Node {\n    d.reid_with_connectors(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/edit.rs", attached), [(0, ""); 0]);
-        let dashes = "fn expand_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
+        let dashes = "fn put_dashes(d: &mut Document, n: &Node) -> Node {\n    d.reid(n)\n}\n";
         assert_eq!(told("crates/engine/src/cmd/addons/pathtools.rs", dashes), [(0, ""); 0]);
     }
 
@@ -1666,6 +1743,55 @@ mod tests {
         assert_eq!(told("crates/ui-egui/src/dock.rs", chips), [(3, "vectorcraft_ui_egui::panels::color_key")], "the entry is for one file");
         let raster = "fn color_key() -> u64 {\n    1\n}\nfn key() -> Key {\n    Key { color: color_key() }\n}\n";
         assert_eq!(told("crates/ui-egui/src/canvas/raster.rs", raster), [(0, ""); 0], "another function of that name");
+    }
+
+    /// A preview with the default options shows pure black in the color of its ink.
+    #[test]
+    fn a_preview_is_drawn_with_the_options_of_a_preview() {
+        const PANEL: &str = "crates/ui-egui/src/panels/navigator.rs";
+        const FILLED: &str = "vectorcraft_render::RenderOptions { ..Default::default() }";
+        const DEFAULT: &str = "vectorcraft_render::RenderOptions::default";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let options =
+            "fn options() -> vectorcraft_render::RenderOptions {\n    vectorcraft_render::RenderOptions { trim: true, ..Default::default() }\n}\n";
+        for (src, call) in [
+            (options, FILLED),
+            (
+                "use vectorcraft_render::RenderOptions as Look;\nfn draw(doc: &Document) -> Image { paint(doc, &Look {\n    trim: true,\n    ..Default::default()\n}) }\n",
+                FILLED,
+            ),
+            (
+                "use vectorcraft_render::RenderOptions;\nfn options() -> RenderOptions { RenderOptions { trim: true, ..RenderOptions::default() } }\n",
+                DEFAULT,
+            ),
+            (
+                "fn draw(doc: &Document) -> Image {\n    RENDERER.with(|r| r.borrow_mut().render_region_words(doc, PAGE, 1.0, true))\n}\n",
+                ".render_region_words()",
+            ),
+            (
+                "fn draw(r: &mut Renderer, doc: &Document) -> Image {\n    r.render_node_thumbnail(doc, &doc.art, 32, None)\n}\n",
+                ".render_node_thumbnail()",
+            ),
+        ] {
+            assert_eq!(told(PANEL, src), [(2, call)], "{src}");
+        }
+        for path in ["std::default::", "::std::default::", "core::default::", "::core::default::"] {
+            let qualified = options.replace("..Default::default()", &format!("..{path}Default::default()"));
+            assert_eq!(told(PANEL, &qualified), [(2, FILLED)], "{qualified}");
+        }
+        for src in [
+            "fn options() -> vectorcraft_render::RenderOptions {\n    vectorcraft_render::RenderOptions { trim: true, ..vectorcraft_render::RenderOptions::for_preview() }\n}\n",
+            "use vectorcraft_render::RenderOptions;\nfn options(frame: &RenderOptions) -> RenderOptions {\n    RenderOptions { trim: true, ..frame.clone() }\n}\n",
+            // The literal inside takes the defaults of its own type.
+            "use vectorcraft_render::RenderOptions;\nfn options() -> RenderOptions {\n    RenderOptions { proof: Some(Setup { paper: true, ..Default::default() }), ..RenderOptions::for_preview() }\n}\n",
+            "fn draw(r: &mut Renderer, doc: &Document) -> Image {\n    r.render_region_with_words(doc, PAGE, 1.0, &options())\n}\n",
+        ] {
+            assert_eq!(told(PANEL, src), [(0, ""); 0], "{src}");
+        }
+        assert_eq!(told("crates/engine/src/cmd/fileio/eps.rs", options), [(0, ""); 0], "an export has options of its own");
     }
 
     /// An encoder without a base looks for a linked file by its own path only, and not beside the document.
@@ -1732,6 +1858,27 @@ mod tests {
         assert_eq!(told(FILE, test), [(0, ""); 0], "a test that measures its own paths may use it");
     }
 
+    /// `trap_band` gives no strip for shapes it cannot combine, so shipped code makes strips with `try_trap_band`.
+    #[test]
+    fn a_trap_strip_that_hides_a_failure_is_reported() {
+        const FILE: &str = "crates/effects/src/trap.rs";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        let strip = |import: &str, call: &str| format!("{import}\nfn strip(a: &PathData, b: &PathData) -> PathData {{\n    {call}(a, b)\n}}\n");
+        for (path, import, call, hit) in [
+            (FILE, "use craft_pathops as po;", "po::trap_band", "craft_pathops::trap_band"),
+            (FILE, "use craft_pathops::trap_band;", "trap_band", "craft_pathops::trap_band"),
+            ("crates/effects/src/group/clipped.rs", "use super::*;", "po::trap_band", "vectorcraft_effects::group::po::trap_band"),
+            ("crates/engine/src/cmd/pathops/trap.rs", "use super::po;", "po::trap_band", "vectorcraft_engine::cmd::pathops::po::trap_band"),
+        ] {
+            let src = strip(import, call);
+            assert_eq!(told(path, &src), [(3, hit)], "{src}");
+        }
+        assert_eq!(told(FILE, &strip("use craft_pathops as po;", "po::try_trap_band")), [(0, ""); 0]);
+    }
+
     #[test]
     fn an_assignment_to_the_field_is_found() {
         let src = "fn f(app: &mut App) {\n    app.ui.status = a();\n    app.ui\n        .status = b();\n    app.ui.status += c();\n    (app.ui.status) = d();\n    (app.ui).status = text;\n    ui.status = None;\n    f(app.ui).status = 1;\n    app.ui().status = 1;\n}\n";
@@ -1763,6 +1910,10 @@ mod tests {
         let file = "crates/engine/src/cmd/fileio/outlines.rs";
         let reads = "fn document(doc: &mut Document) {\n    let used = Use { knocks_out: doc.page_knockout };\n    let was = std::mem::take(&mut self.doc\n        .page_knockout);\n    if src.page_knockout == was {}\n    *slot(doc.page_knockout) = 2;\n    let (a, b) = (doc.page_knockout, 1);\n}\n";
         assert_eq!(told(file, reads), [(2, READ), (4, READ), (5, READ), (6, READ), (7, READ)]);
+        let calls = "fn f(doc: &mut Document) {\n    *slot::<bool>(doc.page_knockout) = false;\n    *slot::<Vec<u8>>(doc.page_knockout) |= 1;\n    let on = (doc.page_knockout) == was;\n    let on = (doc.page_knockout) <= was;\n}\n";
+        assert_eq!(told(file, calls), [(2, READ), (3, READ), (4, READ), (5, READ)]);
+        let grouped = "fn f(d: &mut Document) {\n    (d.page_knockout) = true;\n    (d.page_knockout) |= true;\n    ((d.page_knockout)) &= on;\n    d.page_knockout |= true;\n}\n";
+        assert_eq!(told(file, grouped), [(0, ""); 0]);
         let others = "fn f(doc: &mut Document, page_knockout: bool) {\n    doc.page_knockout = page_knockout;\n    (doc.page_isolate, doc.page_knockout) = (false, false);\n    (doc.page_knockout, [doc.page_isolate, on]) = flags;\n    [doc.page_knockout, on] = flags;\n    let on = doc.in_knockout_page(id);\n    doc.page_knockout();\n    Self { page_knockout, on }\n}\n";
         assert_eq!(told(file, others), [(0, ""); 0]);
         let kept = "impl TypeOutliner {\n    fn objects(&mut self, doc: &mut Document) {\n        let was = std::mem::take(&mut doc.page_knockout);\n    }\n    fn document(&mut self, doc: &Document) {\n        self.masks(doc.page_knockout);\n    }\n}\n";
@@ -1987,6 +2138,7 @@ mod tests {
     fn a_kept_call_becomes_unused_when_its_module_moves_to_tests() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
+        git(root, &["init", "--quiet"]).unwrap();
         let parent = "crates/ui-egui/src/lib.rs";
         let kept = ROWS[0].keeps[0].file;
         std::fs::create_dir_all(root.join("crates/ui-egui/src")).unwrap();
@@ -2042,7 +2194,7 @@ mod tests {
 
     #[test]
     fn the_rows_apply_only_to_the_repository_with_the_table() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::root();
         assert!(root.join(TABLE).is_file(), "the check does nothing when {TABLE} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         let found = check(&root, &[TABLE.to_owned()]);

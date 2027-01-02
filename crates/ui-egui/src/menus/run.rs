@@ -169,6 +169,7 @@ pub(crate) fn check_request_path(method: &str, p: &Value) -> Result<(), String> 
 /// Pairs of UI command IDs and params whose values must be strings when supplied and non-null.
 pub(crate) const UI_TEXT_PARAMS: &[(&str, &str)] = &[
     ("edit.preferences", "category"),
+    ("edit.preferences", "setting"),
     ("print.printerSetup", "printer"),
     ("ui.brushOptions", "name"),
     ("ui.flattenerPresetsDialog", "selected"),
@@ -292,7 +293,7 @@ pub(crate) fn hidden_guides_selected(app: &VectorcraftApp) -> bool {
 
 /// Drops the selection when it holds guides that no longer draw ([`hidden_guides_selected`]): their selection overlay
 /// would otherwise reveal the geometry just hidden.
-fn deselect_hidden_guides(app: &mut VectorcraftApp) {
+pub(crate) fn deselect_hidden_guides(app: &mut VectorcraftApp) {
     if hidden_guides_selected(app) {
         // Deselecting a document that is open cannot fail.
         let _ = app.run("select.none", json!({}));
@@ -452,10 +453,8 @@ fn run_ui_part2(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         }
         "file.export.png" => io::export(app, Some("png"), s("path"), p),
         "file.documentSetup" => crate::dialogs::open_document_setup(app),
-        "edit.preferences" => {
-            crate::prefs_dialog::open(app, s("category").as_deref());
-            Ok(Value::Null)
-        }
+        "edit.preferences" => only_params(p, &["category", "setting"])
+            .and_then(|()| crate::prefs_dialog::open_command(app, s("category").as_deref(), s("setting").as_deref())),
         #[cfg(not(target_arch = "wasm32"))]
         "prefs.agents" => crate::agents::command(app, p),
         #[cfg(target_arch = "wasm32")]
@@ -605,6 +604,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Err("view.fontMetricGuides takes no parameters".into())
         }
         "view.fontMetricGuides" => flag(&mut app.ui.view.font_metric_guides),
+        "view.objectCenters" => super::selection_options::takes_no_parameters(id, p).and_then(|()| flag(&mut app.ui.view.object_centers)),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),
@@ -633,6 +633,9 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.guides" | "view.grid" if app.ui.view.trim_view => Err(TRIM_VIEW_HIDES.into()),
         "view.guides" => {
             let r = flag(&mut app.ui.view.guides);
+            if let Some(open) = &mut app.object_dialogs.guide_grid {
+                open.keep_guide_visibility();
+            }
             deselect_hidden_guides(app);
             r
         }
@@ -1047,7 +1050,7 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.switchSelectionTools" => {
             if app.session.prefs.keep_drawing_tool_during_selection_hold
                 && let Some(ctx) = app.ui_ctx.as_ref().filter(|ctx| ctx.input(|input| input.focused))
-                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods(ctx), true)
+                && let Some(tool) = app.session.switch_lent_selection_tool(&crate::canvas::held_mods_for(app, ctx), true)
             {
                 app.canvas.hover_cursor = None;
                 return Some(Ok(json!({"tool": tool})));
@@ -1110,7 +1113,7 @@ fn param_dialog(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if !known(&cmd) && app.session.plugins_loading() && vectorcraft_engine::cmd::plugin::is_command_id(&cmd) {
         app.session.finish_plugin_loads();
     }
-    if !known(&cmd) {
+    if !known(&cmd) && !crate::panels::in_panel_menu(app, &cmd) {
         return Err(format!("unknown command `{cmd}`"));
     }
     // A plug-in command with parameters, given none or only `ids`, opens its own dialog: the manifest's rows at their
@@ -1436,9 +1439,7 @@ fn run_ui_part11(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "links.copyInfo" => crate::panels::links::copy_info(app, p),
         "ui.placementOptionsDialog" => crate::dialogs::placement_options::open(app, p),
         "ui.relinkDialog" => crate::dialogs::relink::open(app, p),
-        "ui.findLinksInFolder" => {
-            crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids").and_then(Value::as_array).cloned())
-        }
+        "ui.findLinksInFolder" => crate::dialogs::find_links::find_in_folder_command(app, s("folder"), p.get("ids")),
         "ui.packageDialog" => crate::dialogs::package::open(app),
         "ui.cutDialog" => crate::dialogs::cut::open(app),
         "ui.cutDryRun" => crate::dialogs::cut::dry_run(app),
@@ -1530,7 +1531,7 @@ fn run_ui_part12(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "print.printerSetup" => {
             let printer = s("printer").filter(|n| !n.is_empty());
             match app.services.print.as_mut() {
-                Some(service) => service.setup(printer.as_deref()).map(|_| Value::Null),
+                Some(service) => service.setup(printer.as_deref()).map(|sheet| crate::print::sheet_json(&sheet)),
                 None => Err("printing isn't available here".into()),
             }
         }

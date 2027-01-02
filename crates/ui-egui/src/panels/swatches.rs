@@ -657,7 +657,7 @@ const POPOVER_COLUMNS: u16 = 8;
 /// width from its content (a popover); 0 where it is given its width (the panel).
 fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     if app.session.active().is_none() {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
+        super::empty_state(ui, "dc-swatches-panel", tl!("No document"), tl!("Open a document to see its swatches."));
         return;
     }
     // A drag whose rows were all replaced or removed since it started (or that started in another
@@ -1090,7 +1090,7 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
 struct Thumbs {
     /// The document's uid and revision.
     revision: (u64, u64),
-    /// The color settings and plug-ins the pattern swatches are drawn with ([`super::picture_key`]).
+    /// What the pattern swatches show besides the document ([`super::picture_key`]).
     pictures: u64,
     /// The selected swatches, those of selected colour groups, or the active paint's swatch.
     lit: BTreeSet<String>,
@@ -1202,9 +1202,9 @@ thread_local! {
 }
 
 /// What a pattern swatch's cached image depends on: the pattern's name, art, the resources the art uses, tiling, the
-/// document's color mode, the active color settings with the plug-ins installed, the stroke trimming generation and the
-/// size in pixels.
-type PatternKey = (String, Vec<usize>, u64, String, (bool, bool), (u64, u64), u64, u32);
+/// document's color mode, what pictures of art show besides the document ([`super::picture_key_of`]), the stroke trimming
+/// generation and the size in pixels.
+type PatternKey = (String, Vec<usize>, u64, String, (bool, bool), u64, u64, u32);
 
 /// The resources a pattern's art uses. It keeps the addresses a [`PatternKey`] counts from being reused: those of the art
 /// and of what the art uses.
@@ -1247,8 +1247,8 @@ fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &st
         // changes, so the same art draws a different swatch in each mode. Don't Fill Open Paths takes fills of the art.
         (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths),
         // The color settings and profiles in use decide how colors show and separate into inks, and the art can hold
-        // plug-in effects.
-        (vectorcraft_render::color_settings_key(cms), vectorcraft_plugins::registry::revision()),
+        // plug-in effects and pure black.
+        super::picture_key_of(cms),
         // Stroke trimming changes how the tile's strokes draw.
         vectorcraft_render::effects::stroke::trim_generation(),
         px,
@@ -1395,7 +1395,7 @@ pub(super) fn kind_icons(paint: &Paint, global: bool, spot: bool) -> Vec<(IconSp
             };
             vec![(svg(icon), describe(paint, global, spot))]
         }
-        Paint::Pattern { .. } => vec![(svg("grid-3x3"), tl!("Pattern").to_string())],
+        Paint::Pattern { .. } => vec![(svg("dc-pattern-panel"), tl!("Pattern").to_string())],
         Paint::None => vec![],
     }
 }

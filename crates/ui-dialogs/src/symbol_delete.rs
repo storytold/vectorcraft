@@ -118,7 +118,7 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         _ => return,
     };
     if app.session().active().is_some_and(|st| st.uid == ask.doc && st.reverts != ask.reverts) {
-        app.status(tl!("The document was reverted. Reopen this dialog to continue."));
+        app.status("The document was reverted. Reopen this dialog to continue.");
         return;
     }
     let r = match expand_instances {

@@ -63,6 +63,7 @@ use craft_geom::kurbo::{ParamCurve, ParamCurveDeriv};
 use craft_geom::{Point, Rect, Vec2, shapes};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::canvas::coord_limit;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::select::past_mark;
@@ -348,6 +349,19 @@ fn start_path_normal(cx: &ToolContext, p: Point) -> Option<(Point, Vec2)> {
     })?;
     let tangent = crate::distort::pathutil::tangent(&hit.curve, hit.t);
     Some((hit.curve.eval(hit.t), crate::distort::pathutil::left_normal(tangent)))
+}
+
+/// Whether `id` is one of the paths [`start_path_normal`] takes.
+fn is_start_path(cx: &ToolContext, id: NodeId) -> bool {
+    cx.doc.node(id).is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: false, .. }))
+        && cx.doc.is_editable(id)
+        && crate::in_isolation(cx.doc, cx.isolation, id)
+}
+
+/// Whether `at` lies on the path `id`, one that [`start_path_normal`] takes, so that a circle started
+/// there stays on it. It measures that path alone, so a hover can ask on every move.
+fn starts_on(cx: &ToolContext, id: NodeId, at: Point) -> bool {
+    is_start_path(cx, id) && crate::draw2::segment_in(cx, [id], at, 1e-6).is_some()
 }
 
 impl CircleTool {
@@ -921,6 +935,21 @@ impl Tool for CircleTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.clear();
         vec![]
+    }
+
+    /// For the first point only: a typed or rounded diameter moves the second off the snapped one. Where
+    /// a press can move the first point onto a path near it, only the path it already lies on is named.
+    fn hover_object(&self, cx: &ToolContext, p: Point, _mods: Mods) -> Option<crate::HoverTarget> {
+        if self.first.is_some() {
+            return None;
+        }
+        let target = self.snap.hover_object(cx, p)?;
+        let at = self.snap.landed(cx, p)?;
+        let moves = self.options.tangent_to_start_path
+            && !self.options.from_center
+            && !starts_on(cx, target.id, at)
+            && self.snap.may_have_segment_near(cx, at, cx.pick_tol(), |id| is_start_path(cx, id));
+        (!moves).then_some(target)
     }
 
     fn hover_ended(&mut self, _cx: &ToolContext) {

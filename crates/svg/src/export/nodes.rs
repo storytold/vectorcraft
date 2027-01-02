@@ -10,7 +10,7 @@ use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 use super::outlined::EffectGroup;
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{
-    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
+    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_halo, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
 };
 use super::text::OUTLINE_TOLERANCE;
 use super::{
@@ -247,14 +247,19 @@ pub(crate) struct Reuse {
 /// Can `art`, with the symbols and patterns it shows, hold the pieces of a mesh-warped image? They
 /// overlap by a set distance along the page's axes, so a def of such art stands only for placements
 /// with the size and the axes it was written for ([`keeps_page_axes`]). `find` finds a symbol of
-/// `doc` by name.
+/// `doc` by name. An envelope or an effect that bends art counts only when some of the art can draw an
+/// image ([`can_draw_image`]) or is painted with a contour gradient. The paints include those that symbol
+/// instances give the objects of their symbols.
 pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: Vec<&'d Node>) -> bool {
-    let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
     let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
+    let (mut bent, mut image) = (false, false);
     while let Some(n) = stack.pop() {
-        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
+        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::PlacedDocument(_)) {
             return true;
         }
+        bent |= matches!(n.kind, NodeKind::Envelope { .. })
+            || node_appearances(n).any(|ap| ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && bends(e)));
+        image |= can_draw_image(n);
         let mut show = |name: &'d str| {
             if symbols.insert(name)
                 && let Some(s) = find(name)
@@ -264,11 +269,10 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
         };
         let mut paints = vec![];
         for ap in node_appearances(n) {
-            if ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(bends) {
-                return true;
-            }
             paints.extend(ap.items.iter().map(|i| i.paint()));
         }
+        // An instance paints the objects of its symbol with its overrides.
+        paints.extend(n.extras().symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten());
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => show(symbol),
             NodeKind::Text(t) => {
@@ -282,6 +286,8 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
             _ => {}
         }
         for p in paints {
+            // A contour gradient is drawn as pixels.
+            image |= matches!(p, Paint::Gradient(g) if g.contour().is_some());
             if let Paint::Pattern { pattern, .. } = p
                 && patterns.insert(pattern.as_str())
                 && let Some(def) = doc.pattern(pattern)
@@ -289,10 +295,29 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
                 stack.extend(def.art.iter().map(|a| &**a));
             }
         }
+        if bent && image {
+            return true;
+        }
         stack.extend(n.extras().mask.as_ref().map(|m| &*m.art));
         stack.extend(n.children().into_iter().flatten().map(|c| &**c));
     }
     false
+}
+
+/// Is `e` an effect that moves the points of the art, as a warp does?
+fn bends(e: &vectorcraft_doc::Effect) -> bool {
+    e.id.starts_with("warp.") || e.id.starts_with("distort.")
+}
+
+/// Can `n` itself, apart from its members, its opacity mask, its paints and the symbols it shows, draw an
+/// image? Besides an image, type can, whose characters can be bitmaps, and so can brushed strokes and the
+/// effects that do not only bend art.
+fn can_draw_image(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Image(_) | NodeKind::Text(_))
+        || node_appearances(n).any(|ap| {
+            ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(|e| e.visible && !bends(e))
+                || ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        })
 }
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
@@ -419,6 +444,12 @@ fn type_shows_below_items(n: &Node) -> bool {
     let (below, _) = n.appearance.split_contents();
     let contents = || t.runs.iter().any(|r| r.inline.is_some() || (!r.text.is_empty() && (!r.style.fill.is_none() || r.style.has_stroke())));
     node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows)) || (!below.iter().any(item_shows) && contents())
+}
+
+/// Whether `n` is type without characters and inline art whose frame or path paints nothing.
+fn is_empty_type(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().all(|r| r.text.is_empty() && r.inline.is_none()))
+        && !node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows))
 }
 
 /// Can a fill or stroke of `n`, or inline art of its type, blend with the art below it? Brush art
@@ -1020,13 +1051,18 @@ fn is_leaf_that_blends(n: &Node) -> bool {
     }
 }
 
-/// The strokes of `look` that draw brush art straight onto the art below. One that is translucent or
-/// has a blend mode draws its brush art in an isolated group.
+/// The strokes of `look` that draw brush art straight onto the art below ([`open_brushed_stroke`]).
 fn open_brushed_strokes(look: &vectorcraft_doc::Appearance) -> impl Iterator<Item = &StrokeLayer> {
-    look.items.iter().filter_map(|i| match i {
+    look.items.iter().filter_map(open_brushed_stroke)
+}
+
+/// `i` when it is a stroke that draws brush art straight onto the art below. One that is translucent or
+/// has a blend mode draws its brush art in an isolated group.
+fn open_brushed_stroke(i: &AppearanceItem) -> Option<&StrokeLayer> {
+    match i {
         AppearanceItem::Stroke(s) if item_paints(i) && s.brush.is_some() && s.opacity >= 1.0 && s.blend == BlendMode::Normal => Some(s),
         _ => None,
-    })
+    }
 }
 
 /// An object to write in a group that SVG isolates, such as a `<g mask>` ([`Writer::lifted`]).
@@ -1189,7 +1225,7 @@ fn take_sole_blend(n: &mut Node, regions: &ClipRegions) -> bool {
         return false;
     }
     let mut brushed = false;
-    for i in n.appearance.items.iter_mut().filter(|i| item_paints(i)) {
+    for i in n.appearance.items.iter_mut().filter(|i| item_shows(i)) {
         match i {
             AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
             AppearanceItem::Stroke(s) => {
@@ -1574,7 +1610,8 @@ impl Writer<'_> {
     fn open_item_filters(&mut self, n: &Node, item: &AppearanceItem) -> (Vec<EffectGroup>, Option<(&'static str, String)>) {
         let blend = (item.blend() != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(item.blend()).to_string()));
         if !self.filter_takes_blend(item) {
-            let (opened, _) = self.open_filters(n, Some(item), &mut None, item_mixes(item));
+            let mixes = if self.filtered_brush_blends(n, item).written { MIXES_ATTR } else { item_mixes(item) };
+            let (opened, _) = self.open_filters(n, Some(item), &mut None, mixes);
             return (opened, blend);
         }
         let mut outer: Option<Props> = Some(blend.into_iter().collect());
@@ -1957,10 +1994,14 @@ impl Writer<'_> {
         let children = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. }));
         let Some(children) = children else {
             // Its own paint, that of a type path and the art it shows by name.
-            let own = node_appearances(n).any(|ap| ap.items.iter().any(|i| item_paints(i) && i.blend() != BlendMode::Normal));
+            // A fully transparent one is in the file and has nothing to blend.
+            let blends = |draws: fn(&AppearanceItem) -> bool| {
+                node_appearances(n).any(|ap| ap.items.iter().any(|i| draws(i) && i.blend() != BlendMode::Normal))
+            };
+            let (own, own_written) = (blends(item_shows), blends(item_paints));
             let shown = self.blends_shown(n);
             let sole = if own && !shown.written { self.sole_blend(n) } else { None };
-            return BlendsInside { any: own || shown.any, written: own || shown.written, sole, ..shown };
+            return BlendsInside { any: own || shown.any, written: own_written || shown.written, sole, ..shown };
         };
         let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         let changed = self.changed_paths.get() || live || !n.appearance.effects.is_empty() || n.extras().shaper.is_some();
@@ -2064,7 +2105,7 @@ impl Writer<'_> {
         }
         let db = vectorcraft_text::FontDb::global();
         let resolved = self.doc.inline_resolved(t);
-        let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
+        let lay = vectorcraft_text::laid_out(&db.font_heights_resolved(&resolved));
         let runs = DrawnRuns {
             inlines: lay.inlines.iter().map(|ig| ig.run).collect(),
             characters: lay.glyphs.iter().chain(&lay.ruby).map(|g| g.run).collect(),
@@ -2110,6 +2151,29 @@ impl Writer<'_> {
             _ => n.stroke_path(),
         });
         if drawn.len() == all.len() { found } else { self.brush_tiles_blend(name, s, &drawn) }
+    }
+
+    /// The blend modes in the brush art of fill or stroke `item` of `n` that reach the art below on the
+    /// canvas and stay in the filter group of the item's own effects in SVG. The canvas draws brush art
+    /// straight onto the art below beside the stroke's shadows and glows, and with a blur or Feather of radius
+    /// 0. Every other raster effect makes a picture of the brush art, which blends with nothing below it.
+    fn filtered_brush_blends(&self, n: &Node, item: &AppearanceItem) -> BlendsInside {
+        use vectorcraft_effects::RasterFx;
+        // The strokes of an instance only stain its art.
+        let Some(stroke) = open_brushed_stroke(item).filter(|_| !matches!(n.kind, NodeKind::SymbolInstance { .. })) else { return NO_BLENDS };
+        let effects = vectorcraft_effects::raster_effects(item.effects());
+        let pictured = |f: &RasterFx| match f {
+            RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius, .. } => *radius > 0.0,
+            _ => f.mode().is_none(),
+        };
+        if effects.is_empty() || effects.iter().any(pictured) { NO_BLENDS } else { self.brush_blends(n, stroke) }
+    }
+
+    /// Whether the brush art of stroke `item` of `n` blends on the canvas with a shadow or outer glow of the
+    /// stroke, which is below the art whatever is below `n`. The filter in SVG draws the art over it
+    /// without the blend mode.
+    fn brush_blends_with_own_shadow(&self, n: &Node, item: &AppearanceItem) -> bool {
+        vectorcraft_effects::raster_effects(item.effects()).iter().any(has_halo) && self.filtered_brush_blends(n, item).any
     }
 
     /// The blend modes in the specified tiles that reach the art below the stroke.
@@ -2216,7 +2280,7 @@ impl Writer<'_> {
     /// where an effect works on more than the blended paint.
     fn sole_blend(&self, n: &Node) -> Option<BlendMode> {
         if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
-            let mut painted = n.appearance.items.iter().filter(|i| item_paints(i));
+            let mut painted = n.appearance.items.iter().filter(|i| item_shows(i));
             let item = painted.next().filter(|_| painted.next().is_none())?;
             let mut effects = n.appearance.effects.iter().chain(item.effects());
             return (item.blend() != BlendMode::Normal && !effects.any(|e| e.visible)).then(|| item.blend());
@@ -2259,22 +2323,27 @@ impl Writer<'_> {
         }
     }
 
-    /// Warns about the fills and strokes of path, compound path or type `n` whose blend mode stays inside
-    /// the filter group of their own effects ([`Self::filter_takes_blend`]). The lowest one, with nothing
-    /// of `n` below it, loses nothing when `n` has nothing below it, and [`Self::warn_lost_blends`] tells
-    /// what it loses when SVG isolates `n`.
+    /// Warns about the fills and strokes of path, compound path or type `n` whose blend mode, or that of
+    /// their brush art ([`Self::filtered_brush_blends`]), stays inside the filter group of their own effects
+    /// ([`Self::filter_takes_blend`]). The lowest one, with nothing of `n` below it, loses nothing when `n`
+    /// has nothing below it, and [`Self::warn_lost_blends`] tells what it loses when SVG isolates `n`. Its brush
+    /// art still loses the blend with its own shadow ([`Self::brush_blends_with_own_shadow`]).
     fn warn_lost_item_blends(&mut self, n: &Node, isolated: bool) {
-        if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) {
+        if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) || is_empty_type(n) {
             return;
         }
         let filtered = |i: &AppearanceItem| {
             let fx = vectorcraft_effects::raster_effects(i.effects());
             fx.iter().any(|f| !matches!(f, vectorcraft_effects::RasterFx::Pixel(_) | vectorcraft_effects::RasterFx::Rasterize(_)))
         };
-        let lost = |i: &AppearanceItem| i.blend() != BlendMode::Normal && !self.filter_takes_blend(i) && filtered(i);
+        let lost = |i: &AppearanceItem| {
+            (i.blend() != BlendMode::Normal && !self.filter_takes_blend(i) && filtered(i)) || self.filtered_brush_blends(n, i).any
+        };
         let mut shown = n.appearance.items.iter().filter(|i| item_shows(i));
-        let lowest = shown.next().is_some_and(lost);
-        if shown.any(lost) || (lowest && type_shows_below_items(n)) {
+        let first = shown.next();
+        let lowest = first.is_some_and(lost);
+        let over_own_shadow = first.is_some_and(|i| self.brush_blends_with_own_shadow(n, i));
+        if over_own_shadow || shown.any(lost) || (lowest && type_shows_below_items(n)) {
             self.warn_blends_of(EFFECT_BLENDS, false);
         } else if lowest && !(isolated || n.isolate || svg_isolates(n) || self.over_nothing()) {
             self.warn_blends(EFFECT_BLENDS);
@@ -2711,12 +2780,13 @@ impl Writer<'_> {
 
     /// The box of what `n` paints in the current user space, as [`Self::region_attrs`] measures
     /// it: `Some(None)` when it has no box, `None` when the box can't be told (type, or nesting
-    /// deeper than [`MAX_REACH_DEPTH`]). The box of a piece of a mesh-warped image also holds the
-    /// outline it can knock out ([`Self::outline_box`]).
+    /// deeper than [`MAX_REACH_DEPTH`]). It has room for the live effects in brush art
+    /// ([`vectorcraft_effects::BrushArtBaker::reach`]). The box of a piece of a mesh-warped image also
+    /// holds the outline it can knock out ([`Self::outline_box`]).
     fn paint_box(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, PaintReach>, n: &Node) -> Option<Option<Rect>> {
         let knocked_out = self.outline_box(n);
         let Some(v) = n.visual_bounds_with(symbols) else { return Some(knocked_out) };
-        let r = self.paint_reach(symbols, art_reach, n, v, 0)?.all;
+        let r = self.paint_reach(symbols, art_reach, n, v, 0)?.all + self.brush_effects.reach(symbols, &self.brushes, n);
         let g = n.geometric_bounds_with(symbols).unwrap_or(v);
         let stroke = [g.x0 - v.x0, g.y0 - v.y0, v.x1 - g.x1, v.y1 - g.y1].into_iter().fold(0.0, f64::max);
         let scaled = self.xf.transform_rect_bbox(v.inflate(r, r));
@@ -2783,6 +2853,7 @@ impl Writer<'_> {
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
         let effects = reach(&n.appearance.effects) + items;
+        // test-lint: allow brush-reach `paint_box` adds the live effects in the brush art of the whole object
         let own = PaintReach { all: effects + vectorcraft_brush::reach(symbols, n), effects };
         if vectorcraft_doc::live::is_live(n) {
             if depth >= MAX_REACH_DEPTH {
@@ -3538,9 +3609,13 @@ impl Writer<'_> {
             }
             Paint::Pattern { .. } => true,
         };
+        let paints_through = |p: &Paint, opacity: f32| see_through(p) || (opacity < 1.0 && !p.is_none());
+        let see_through_style = |st: &vectorcraft_doc::CharStyle| {
+            paints_through(&st.fill, st.fill_opacity) || (st.has_stroke() && paints_through(&st.stroke, st.stroke_opacity))
+        };
         let translucent = |n: &Node| {
             let kind = match &n.kind {
-                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through(&r.style.fill) || see_through(&r.style.stroke)),
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some() || see_through_style(&r.style)),
                 NodeKind::Image(im) => {
                     let e = n.extras();
                     // An image that can't be read here can be partly transparent where the file is
@@ -3811,6 +3886,10 @@ impl Writer<'_> {
     pub(super) fn node(&mut self, n: &Node) {
         // Guides are not written, not even as a link.
         if n.is_ruler_guide() {
+            return;
+        }
+        if self.limit.is_some_and(|limit| self.body.len() + self.defs.len() > limit) {
+            self.stopped = true;
             return;
         }
         // What paints nothing beside the one member a group paints leaves `wrapped` to that one
@@ -5511,6 +5590,41 @@ mod symbol_copy_tests {
         assert_eq!((svg.matches("<rect").count(), warned), (1, true));
     }
 
+    /// An instance in bent art that paints an object of its symbol with a pattern of images, or with a contour
+    /// gradient, can draw a bent image. One that paints it with a plain color cannot.
+    #[test]
+    fn bent_instances_hold_the_images_that_their_overrides_paint() {
+        use vectorcraft_color::{ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+        use vectorcraft_doc::{Effect, ImageObject, PatternDef};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let art = square(&mut doc);
+        add_symbol(&mut doc, "Mark", art);
+        let im =
+            ImageObject { key: "pic".into(), width: 4, height: 4, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)));
+        doc.patterns.push(PatternDef::new("Pictures", vec![Arc::new(image)]));
+        let gradient = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+        let contour = Paint::Gradient(Box::new(GradientPaint { contour: Some(ContourGradient::default()), ..GradientPaint::new(gradient) }));
+        let pattern = Paint::Pattern { pattern: "Pictures".into(), xf: Affine::IDENTITY };
+        let id = doc.alloc_id();
+        let holds = |bent: bool, fill: Option<&Paint>, stroke: Option<&Paint>| {
+            let mut n = placed(id, "Mark", Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { fill: fill.cloned(), stroke: stroke.cloned(), ..Default::default() }];
+            if bent {
+                n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            }
+            let find = |name: &str| doc.symbols.iter().find(|s| s.name == name);
+            holds_warp_pieces(&doc, &find, vec![&n])
+        };
+        for paint in [&pattern, &contour] {
+            assert!(holds(true, Some(paint), None), "fill {paint:?}");
+            assert!(holds(true, None, Some(paint)), "stroke {paint:?}");
+            assert!(!holds(false, Some(paint), None), "without a warp {paint:?}");
+        }
+        assert!(!holds(true, Some(&Paint::solid(Color::BLACK)), None));
+    }
+
     /// A contour gradient is drawn as pixels at each instance's own size: those images count toward
     /// the limit, in the file or next to it. The first of four instances reaches a limit that the
     /// text of all four stays under.
@@ -6155,7 +6269,7 @@ mod placed_art_tests {
     #[test]
     fn a_placed_file_whose_baked_art_does_not_fit_is_written_as_the_file_has_it() {
         let written = |d: &Document, room| {
-            let write = || super::super::write(d, d, &Default::default(), None, "", None).0;
+            let write = || super::super::write(d, d, &Default::default(), None, "", (None, None), None).0;
             let out = vectorcraft_doc::live::with_generation_budget(room, write);
             let warned = out.warnings.iter().any(|w| w == REPEATER_UNDISTORTED);
             (out.svg, warned)

@@ -4029,10 +4029,10 @@ lighting	Light	Lys
 	Home	Home
 	Import Keyboard Shortcuts…	Importér tastaturgenveje…
 	Justify all lines	Justér alle linjer
-	Align Top	Justér mod toppen
-	Align Center	Justér lodret mod midten
-	Align Bottom	Justér mod bunden
-	Justify Vertically	Justér lodret
+	Align Text to Top	Justér mod toppen
+	Center Text Vertically	Justér lodret mod midten
+	Align Text to Bottom	Justér mod bunden
+	Justify Text Vertically	Justér lodret
 	Justify with last line aligned left	Justér med sidste linje venstrejusteret
 	Keyboard Shortcut Conflicts	Konflikter mellem tastaturgenveje
 	Keyboard Shortcut Set	Tastaturgenvejssæt
@@ -5572,8 +5572,10 @@ digits	Malayalam	Malayalam
 	Bevel	Facet
 	A lower value follows the stroke closely; a higher one gives fewer points and smoother curves.	En lavere værdi følger konturen tæt; en højere giver færre punkter og jævnere kurver.
 	Accurate	Nøjagtig
-	Close paths when ends are within:	Luk stier, når enderne er inden for:
-	Edit selected paths within:	Redigér markerede stier inden for:
+	Close paths when ends are within	Luk stier, når enderne er inden for
+	Edit selected paths	Redigér markerede stier
+	Edit selected paths within	Redigér markerede stier inden for
+	Within:	Inden for:
 	Fidelity:	Præcision:
 	Fill new strokes	Udfyld nye konturer
 	Alt key toggles to Smooth Tool	Alt-tasten skifter til Udglatningsværktøj

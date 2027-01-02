@@ -51,11 +51,11 @@ pub(super) fn since(root: &Path, base: &str, files: &[String], lints_off: &Lints
     let read_old = cached_read(|path| if changed.contains(path) { before.get(path).cloned() } else { read(path) });
     let inherited = |paths: &mut dyn Iterator<Item = &String>, read: &dyn Fn(&str) -> Option<String>| {
         let shipping: Vec<String> = paths.filter(|path| !is_test_file(path)).cloned().collect();
-        module_cfgs(&shipping, read, &with_root_routes(discover_path_overrides(root, None, read), files))
+        Ok::<_, String>(module_cfgs(&shipping, read, &with_root_routes(discover_path_overrides(root, None, read)?, files)))
     };
-    let cfgs = inherited(&mut own.iter(), &read);
+    let cfgs = inherited(&mut own.iter(), &read)?;
     let unchanged = || own.iter().filter(|path| !changed.contains(*path));
-    let old_cfgs = inherited(&mut unchanged().chain(before.keys()), &read_old);
+    let old_cfgs = inherited(&mut unchanged().chain(before.keys()), &read_old)?;
     // The change of a `mod` can keep the code of an unchanged file to the tests.
     let regated: Vec<(String, String)> =
         unchanged().filter(|path| cfgs.get(*path) != old_cfgs.get(*path)).filter_map(|path| Some((path.clone(), read(path)?))).collect();

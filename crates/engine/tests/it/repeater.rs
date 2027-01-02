@@ -1242,16 +1242,22 @@ fn repeater_review_work_limit_refuses_make_and_options_atomically() {
     path.close_path();
     *std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(boundary).unwrap() =
         vectorcraft_doc::Node::path(boundary, craft_geom::PathData::from_bezpath(&path), vectorcraft_doc::Appearance::default_art());
-    let dense = json!({"boundary":boundary.0,"extentW":0.0001,"extentH":0.0001,"spaceX":0,"spaceY":0,"clipped":false});
+    let dense = json!({"extentW":0.0001,"extentH":0.0001,"spaceX":0,"spaceY":0,"clipped":false});
+    let mut made = dense.clone();
+    made["boundary"] = json!(boundary.0);
+    let refused = |s: &mut Session, id: &str, params: &Value| {
+        let error = s.execute(id, params).unwrap_err().to_string();
+        assert!(error.contains("layout work limit"), "{id}: {error}");
+    };
     let before = s.doc().unwrap().doc.clone();
     let steps = undo_steps(&s);
-    assert!(s.execute("object.repeater.make", &dense).is_err());
+    refused(&mut s, "object.repeater.make", &made);
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
     s.execute("object.repeater.make", &json!({"boundary":boundary.0})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let steps = undo_steps(&s);
-    assert!(s.execute("object.repeater.options", &dense).is_err());
+    refused(&mut s, "object.repeater.options", &dense);
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(undo_steps(&s), steps);
     assert!(info(&mut s)["copies"].as_u64().unwrap() > 0);

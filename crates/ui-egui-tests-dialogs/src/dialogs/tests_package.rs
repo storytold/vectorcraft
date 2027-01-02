@@ -612,40 +612,51 @@ fn package_confirmation_rechecks_source_aliases_without_recollecting() {
     assert!(!root.join("card.vectorcraft").exists());
 }
 
-/// A file the question allowed that becomes a hard link to the open document while the package is
-/// written is not written over.
+/// A file the question allowed that becomes a hard link to the open document, or to the picture the
+/// document links to, while the package is written is not written over. A picture's name that leads to
+/// the document is refused as for every export, the linked picture by the package's own check.
 #[test]
 fn package_checks_an_allowed_file_right_before_writing_over_it() {
-    let dir = Folder::new("allowed-late-link");
-    let mut app = saved(&dir);
-    app.session.prefs.background_export = true;
-    app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
-    let source = dir.path("card.vectorcraft");
-    let original = std::fs::read(&source).unwrap();
-    let out = dir.path("out");
-    let root = std::path::Path::new(&out).join("card Folder");
-    let (document, image) = (root.join("card.vectorcraft"), root.join("Links/pic.png"));
-    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
-    std::fs::write(&document, b"other document").unwrap();
-    std::fs::write(&image, b"other image").unwrap();
-    let (from, to) = (source.clone(), image.clone());
-    app.services.write_shared = Some(Arc::new(move |path, bytes| {
-        std::fs::write(path, bytes).map_err(|e| e.to_string())?;
-        if path.ends_with("card.vectorcraft") {
-            std::fs::remove_file(&to).map_err(|e| e.to_string())?;
-            std::fs::hard_link(&from, &to).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }));
-    package_dialog(&mut app, &out);
-    assert!(press_ok(&mut app));
-    background::wait_all(&mut app);
-    let ctx = app.ui_ctx().clone().unwrap();
-    crate::tests::picks::draw_dialogs(&mut app, &ctx);
-    assert_eq!(confirm::open_replace_files(&app).map(|files| files.len()), Some(2));
-    crate::tests::picks::answer_replace(&mut app, true);
-    background::wait_all(&mut app);
-    assert!(app.ui.status.contains("would be overwritten by the package"), "{}", app.ui.status);
-    assert_ne!(std::fs::read(&document).unwrap(), b"other document", "the first file is written");
-    assert_eq!(std::fs::read(&source).unwrap(), original);
+    for (linked, refusal) in
+        [("card.vectorcraft", "leads to the file this document was opened from or saved to"), ("pic.png", "would be overwritten by the package")]
+    {
+        let dir = Folder::new("allowed-late-link");
+        let mut app = saved(&dir);
+        app.session.prefs.background_export = true;
+        app.services.exists = Some(Arc::new(|p| std::path::Path::new(p).exists()));
+        let source = dir.path(linked);
+        let original = std::fs::read(&source).unwrap();
+        let out = dir.path("out");
+        let root = std::path::Path::new(&out).join("card Folder");
+        let (document, image) = (root.join("card.vectorcraft"), root.join("Links").join("pic.png"));
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(&document, b"other document").unwrap();
+        std::fs::write(&image, b"other image").unwrap();
+        let (from, to) = (source.clone(), image.clone());
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let started = writes.clone();
+        app.services.write_shared = Some(Arc::new(move |path, bytes| {
+            started.lock().unwrap().push(path.to_string());
+            std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+            if path.ends_with("card.vectorcraft") {
+                std::fs::remove_file(&to).map_err(|e| e.to_string())?;
+                std::fs::hard_link(&from, &to).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }));
+        package_dialog(&mut app, &out);
+        assert!(press_ok(&mut app));
+        background::wait_all(&mut app);
+        let ctx = app.ui_ctx().clone().unwrap();
+        crate::tests::picks::draw_dialogs(&mut app, &ctx);
+        assert_eq!(confirm::open_replace_files(&app).map(|files| files.len()), Some(2), "{linked}");
+        crate::tests::picks::answer_replace(&mut app, true);
+        background::wait_all(&mut app);
+        let status = &app.ui.status;
+        assert!(status.contains(refusal) && status.contains(&*image.to_string_lossy()), "{linked}: {status}");
+        // The packaged picture has the bytes of the linked one, so only the list of writes shows that none started.
+        assert_eq!(*writes.lock().unwrap(), [document.to_string_lossy()], "{linked}");
+        assert_ne!(std::fs::read(&document).unwrap(), b"other document", "{linked}: the first file is written");
+        assert_eq!(std::fs::read(&source).unwrap(), original, "{linked}");
+    }
 }

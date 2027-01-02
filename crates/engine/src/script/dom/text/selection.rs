@@ -198,6 +198,7 @@ pub(in crate::script) fn selects_objects(id: &str, params: &Value, reply: &Value
         "layer.target" => !on("preserveSelection"),
         "document.find" | "art.find" => crate::find_selects(id, params),
         "edit.findNext" => reply["selected"] == true,
+        "edit.searchSelect" => reply["matched"].as_u64().is_some_and(|matched| matched > 0),
         // It selects nothing for issues that are artboards.
         "addon.cleanup.show" => reply["ids"].as_array().is_some_and(|ids| !ids.is_empty()),
         _ => id.starts_with("select.") && !KEEP.contains(&id),

@@ -34,6 +34,48 @@ fn an_effect_name_opens_its_dialog_prefilled_and_ok_edits_it_in_place() {
     assert_eq!(effects(&app, None)[0].params["size"], json!(9));
 }
 
+/// A Feather left at the dialog's default radius and one set to another radius and back in its dialog
+/// are the same Feather. The two objects list as alike, with the Feather row and no "Mixed
+/// Appearances" note, and each effect keeps the number it stored: the default's float and the typed
+/// whole number.
+#[test]
+fn a_feather_typed_back_to_the_default_radius_is_the_same_feather() {
+    fn feather_dialog(app: &mut VectorcraftApp, radius: Option<f64>) {
+        assert_eq!(app.run("effect.dialog", json!({"effect": "stylize.feather", "item": null})).unwrap(), Value::Null);
+        app_frame(app);
+        if let Some(radius) = radius {
+            set_dialog(app, "radius", json!(radius));
+        }
+        confirm_dialog(app);
+    }
+    let mut app = app_with_rect();
+    let a = first_selected(&app).unwrap().id;
+    feather_dialog(&mut app, None);
+    let b = run(&mut app, "shape.rectangle", json!({"x": 120, "y": 10, "width": 60, "height": 60}))["id"].clone();
+    run(&mut app, "select.set", json!({ "ids": [b] }));
+    feather_dialog(&mut app, Some(10.0));
+    // Back to 5 pt from the effect's row, as the user edits an applied effect.
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click_role("Feather", craft::ui::contract::Role::LINK);
+    {
+        let mut app = panel.app();
+        app_frame(&mut app);
+        set_dialog(&mut app, "radius", json!(5));
+        confirm_dialog(&mut app);
+        let default = vectorcraft_effects::default_params("stylize.feather").unwrap()["radius"].clone();
+        let stored = effects(&app, None)[0].params["radius"].clone();
+        assert!(stored.is_u64() && default.is_f64() && stored.as_f64() == default.as_f64(), "{stored} typed, {default} by default");
+        run(&mut app, "select.set", json!({ "ids": [a.0, b] }));
+    }
+    panel.frame();
+    assert!(panel.shows_role("Feather", craft::ui::contract::Role::LINK), "the Feather both objects have");
+    assert!(!panel.shows("Mixed Appearances") && panel.shows("Fill:"), "alike objects list their whole stack");
+    let app = panel.app();
+    let doc = app.session.active().unwrap();
+    let [first, second] = [0, 1].map(|k| doc.doc.node(doc.selection.objects[k]).unwrap().appearance.effects[0].params["radius"].clone());
+    assert!(first.is_f64() && second.is_u64(), "each effect keeps the number it stored: {first}, {second}");
+}
+
 #[test]
 fn choosing_an_applied_effect_asks_to_edit_it_or_add_another() {
     let mut app = app_with_rect();

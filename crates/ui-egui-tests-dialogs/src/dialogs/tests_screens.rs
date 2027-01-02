@@ -1722,15 +1722,11 @@ fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_a
         let tile = find("1  Artboard 1", Role::ListItem);
         // The frame: a filled or outlined rectangle that holds the items view, where it shows inside its clip. With many
         // artboards the dialog's body scrolls, and the items view's bounds end where the body's viewport cuts it.
-        fn rects(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(egui::epaint::RectShape, egui::Rect)>) {
-            match shape {
-                egui::Shape::Rect(r) => out.push((r.clone(), clip)),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, clip, out)),
-                _ => {}
-            }
-        }
-        let mut painted = Vec::new();
-        shapes.iter().for_each(|c| rects(&c.shape, c.clip_rect, &mut painted));
+        let rects = crate::tests_labels::painted_shapes(&shapes).into_iter().filter_map(|(shape, transform, clip)| {
+            let egui::Shape::Rect(r) = shape else { return None };
+            Some((egui::epaint::RectShape { rect: transform * r.rect, ..r.clone() }, clip))
+        });
+        let painted: Vec<_> = rects.collect();
         let near: Vec<_> = painted
             .iter()
             .filter(|(r, clip)| {

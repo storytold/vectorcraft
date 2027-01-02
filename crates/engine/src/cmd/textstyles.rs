@@ -20,7 +20,9 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
-use vectorcraft_doc::{CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_doc::{
+    CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextRun, TextStyleDef, TypeFragment,
+};
 pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 
@@ -163,7 +165,7 @@ macro_rules! style_cmds {
                 concat!($p, ".new"),
                 concat!("New ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
+                concat!("{name? (trimmed, as rename trims `to`), attrs?: {…} (default: selected text), id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $new, "} → {name}; a nonempty character range samples its first selected character; start alone keeps insertion affinity; paragraph styles sample start", $bounds),
                 |s, p| new(s, p, $kind),
                 true,
             ),
@@ -171,7 +173,7 @@ macro_rules! style_cmds {
                 concat!($p, ".apply"),
                 concat!("Apply ", $what, " Style"),
                 &[],
-                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches)} → {count}", $apply),
+                concat!("{name, clearOverrides?, ids?|id?, start?, end? (id with start and end: a Type tool range; character styles style it, paragraph styles apply to the paragraphs it touches), typeSelection?: bool = false (as text.setFormat)} → {count}", $apply),
                 |s, p| apply(s, p, $kind),
                 true,
             ),
@@ -179,7 +181,7 @@ macro_rules! style_cmds {
                 concat!($p, ".redefine"),
                 concat!("Redefine ", $what, " Style"),
                 &["Window", "Type", $menu],
-                concat!("{name, id?, start?: byte, end?: byte", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
+                concat!("{name, id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)", $redefine, "} from selected text; nonempty character ranges sample their first selected character, start alone keeps insertion affinity, paragraph styles sample start, with the character attributes of the text there ([Normal Paragraph Style] takes only those that differ from what [Normal Character Style] gives new type; charAlign, for a paragraph style, as text.create takes it: the alignment new type has where no style sets one, default the interface's); users keep their overrides", $fonts),
                 |s, p| redefine(s, p, $kind),
                 true,
             ),
@@ -321,6 +323,8 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
         ("kerning", json!(v.kerning)),
         ("opticalKerning", json!(v.optical_kerning)),
         ("features", json!(v.features)),
+        ("fill_opacity", json!(v.fill_opacity)),
+        ("stroke_opacity", json!(v.stroke_opacity)),
         ("overprint_fill", json!(v.overprint_fill)),
         ("overprint_stroke", json!(v.overprint_stroke)),
         ("stroke_cap", json!(v.stroke_cap)),
@@ -1092,10 +1096,7 @@ fn selection_attrs_as(
     let cmd = kind.cmd(verb);
     let at = recorded_index(p, "start", &cmd)?.unwrap_or(0);
     let end = recorded_index(p, "end", &cmd)?;
-    let id = match object_param(p, "id", &cmd)? {
-        Some(id) => Some(id),
-        None => text_targets(s, &json!({}), "").ok().and_then(|v| v.first().copied()),
-    };
+    let id = object_param(p, "id", &cmd)?.or_else(|| selected_sample(s));
     let Some(NodeKind::Text(t)) = id.and_then(|i| d.node(i)).map(|n| &n.kind) else { return Ok(None) };
     Ok(Some(match kind {
         Kind::Char => {
@@ -1127,6 +1128,11 @@ fn selection_attrs_as(
             StyleAttrs { attrs: para_attrs(&para), chars }
         }
     }))
+}
+
+/// The first selected text object that style capture samples when no `id` is given.
+pub(super) fn selected_sample(s: &Session) -> Option<NodeId> {
+    text_targets(s, &json!({}), "").ok().and_then(|ids| ids.first().copied())
 }
 
 /// The character attributes that a paragraph style made from the text of `t` at `at` gives its
@@ -1224,14 +1230,22 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
 pub(crate) struct PlainType {
     style: CharStyle,
     pub(crate) para: ParaStyle,
+    /// The type keeps the attributes at their size in the document, whatever the scale of its object
+    /// ([`Self::at_document_size`]).
+    document_size: bool,
 }
 
 impl PlainType {
+    /// This type for objects that show it at its own size, also when they are scaled.
+    pub(crate) fn at_document_size(self) -> Self {
+        Self { document_size: true, ..self }
+    }
+
     /// The plain type of `d`. Attributes of `[Normal Paragraph Style]` that do not read leave the
     /// defaults.
     pub(crate) fn of(d: &Document) -> Self {
         let para = style_attrs(d, true, NORMAL_PARA).and_then(|attrs| with_attrs(&ParaStyle::default(), &attrs, "edit.paste").ok());
-        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default() }
+        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default(), document_size: false }
     }
 
     pub(crate) fn font_family(&self) -> &str {
@@ -1245,11 +1259,17 @@ impl PlainType {
         CharStyle { fill: black(&self.style.fill), stroke: black(&self.style.stroke), ..self.style.clone() }
     }
 
-    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints.
+    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints. The patterns and
+    /// gradients of [`Self::at_document_size`] are stored so that they show at that size in a scaled object.
     pub(crate) fn paint(&self, t: &mut TextObject) {
+        let stored = self.document_size.then(|| {
+            let run = TextRun { text: "x".into(), style: self.style.clone(), inline: None };
+            t.fragment_from_document(TypeFragment { runs: vec![run], paras: vec![], ruby: vec![] })
+        });
+        let style = stored.as_ref().and_then(|f| f.runs.first()).map_or(&self.style, |r| &r.style);
         for r in &mut t.runs {
-            r.style.fill.clone_from(&self.style.fill);
-            r.style.stroke.clone_from(&self.style.stroke);
+            r.style.fill.clone_from(&style.fill);
+            r.style.stroke.clone_from(&style.stroke);
         }
     }
 }
@@ -1898,11 +1918,9 @@ impl LegendFill {
             Some(Kind::Para) => old.is_some(),
             None => false,
         };
-        let own = if new.is_some() {
-            self.own || new == after.fill
-        } else {
-            self.own && !left && self.fill == after.fill && (old.is_none() || old != after.fill)
-        };
+        let same =
+            |given: &Option<vectorcraft_color::Paint>| given.as_ref().zip(after.fill.as_ref()).is_some_and(|(given, fill)| fits_alike(given, fill));
+        let own = if new.is_some() { self.own || same(&new) } else { self.own && !left && self.fill == after.fill && !same(&old) };
         if own {
             l.legend_fill_set |= !l.legend_fill_is_own();
         } else if l.legend_fill_set {
@@ -1982,7 +2000,7 @@ pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept
         let look = styles.layered(para, st.style_name.as_deref());
         for (own, given) in [(&mut st.fill, &look.fill), (&mut st.stroke, &look.stroke)] {
             // A graph of an older file kept the gradient without its aspect ratio and focal point.
-            if super::gradient::unplaced_in_shape(given) == *own || super::gradient::unplaced(given) == *own {
+            if fits_alike(given, own) || super::gradient::unplaced(given) == *own {
                 own.clone_from(given);
             }
         }
@@ -2024,9 +2042,28 @@ fn fit_new_gradients(t: &mut TextObject, before: &[vectorcraft_doc::TextRun]) {
 pub(crate) fn without_new_placement(st: &mut CharStyle, kept: &CharStyle) {
     for (own, was) in [(&mut st.fill, &kept.fill), (&mut st.stroke, &kept.stroke)] {
         if own != was {
-            *own = super::gradient::unplaced_in_shape(own);
+            *own = if fits_alike(own, was) { was.clone() } else { super::gradient::fitted_to_labels(own) };
         }
     }
+}
+
+/// Whether paints `a` and `b` look the same on each label they fit: the same paint, or gradients that differ only in
+/// where they are placed, with the same aspect ratio and focal point.
+fn fits_alike(a: &vectorcraft_color::Paint, b: &vectorcraft_color::Paint) -> bool {
+    use super::gradient::unplaced_in_shape;
+    use vectorcraft_color::Paint;
+
+    let (Paint::Gradient(mut a), Paint::Gradient(mut b)) = (unplaced_in_shape(a), unplaced_in_shape(b)) else { return a == b };
+    // The aspect ratio, and the focal point in the circle that the gradient's ellipse is made from. Without a shape it is
+    // round, with the focal point in the center.
+    let shape = |shape: Option<vectorcraft_color::GradientGeom>| {
+        shape.map_or([1.0, 0.0, 0.0], |shape| {
+            let focal = shape.focal.zip(shape.unit_frame()).map_or(craft_geom::Point::ZERO, |(at, frame)| frame.inverse() * at);
+            [shape.aspect, focal.x, focal.y]
+        })
+    };
+    let (shape_a, shape_b) = (shape(a.shape.take()), shape(b.shape.take()));
+    a == b && shape_a.iter().zip(shape_b).all(|(a, b)| (a - b).abs() < 1e-9)
 }
 
 fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: StyleAttrs, verb: &str) -> Result<Value> {
@@ -2228,13 +2265,13 @@ fn unused(s: &mut Session, kind: Kind) -> Result<Value> {
 /// The styles of `kind` in `src` that load, with their source names so that art in the file keeps
 /// referring to them: not the Normal style, and not one whose attributes don't read, whose sizes,
 /// scales, leading, tracking, kerning, shifts, rotation, Insert Aki, Tsume, diacritic positions, Warichu Settings, Small Caps,
-/// variable font axes or stroke weight, miter limit or dashes are out of the range `charStyle.new` takes ([`CharStyle::check_ranges`]), whose
+/// variable font axes, paint opacity or stroke weight, miter limit or dashes are out of the range `charStyle.new` takes ([`CharStyle::check_ranges`]), whose
 /// indents, spacing, Hyphenation or Justification options or tab stops are out of the range
 /// `paraStyle.new` takes, or whose name is empty, which are skipped. The character attributes of a
 /// paragraph style are checked as those of a character style. → (the styles, the names in
 /// `src` of those skipped)
 fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
-    const RANGED: [&str; 34] = [
+    const RANGED: &[&str] = &[
         "size",
         "h_scale",
         "v_scale",
@@ -2256,6 +2293,8 @@ fn loadable(src: &Document, kind: Kind) -> (Vec<TextStyleDef>, Vec<String>) {
         "warichuCharsAfter",
         "warichuGap",
         "warichuScale",
+        "fill_opacity",
+        "stroke_opacity",
         "stroke_width",
         "stroke_miter_limit",
         "stroke_dash",

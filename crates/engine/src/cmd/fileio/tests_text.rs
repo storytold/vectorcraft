@@ -52,6 +52,15 @@ fn text_export_writes_the_stories_in_stacking_order() {
 }
 
 #[test]
+fn text_export_ends_a_line_at_a_forced_line_break() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    text(&mut s, 10.0, 40.0, "One\u{2028}Two");
+    let file = b64(&s.execute("document.export", &json!({"format": "txt", "lineEndings": "crlf"})).unwrap());
+    assert_eq!(String::from_utf8(file).unwrap(), "One\r\nTwo\r\n");
+}
+
+#[test]
 fn webp_is_lossless_by_default_and_lossy_when_asked() {
     let mut s = varied_art();
     let export = |s: &mut Session, p: Value| -> (Vec<u8>, Value) {

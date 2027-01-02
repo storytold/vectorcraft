@@ -45,7 +45,7 @@ fn edits() -> [(&'static str, &'static str, Value); 5] {
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active() else {
-        empty_state(ui, "spline-pointer", tl!("No document"), tl!("Open a document to draw with the Smart Pen."));
+        empty_state(ui, "dc-smart-pen", tl!("No document"), tl!("Open a document to draw with the Smart Pen."));
         return;
     };
     let selected = !st.selection.is_empty();

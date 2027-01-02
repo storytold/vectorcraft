@@ -1,16 +1,17 @@
 //! The grids that lay fields and buttons out side by side in dialogs and panels, and the fields that fill their places.
 //!
 //! [`field_pair`] is for a dialog, whose fields need a wide place each. [`halves`] is for a panel: its two columns stay
-//! beside each other as long as the fields in them fit. [`controls_line`] keeps buttons at the width of their labels.
+//! beside each other as long as the fields in them fit. [`controls_line`] keeps buttons at the width of their labels, and
+//! [`bar_lines`] does so in a bar.
 
 use craft::behavior::ColumnWidth;
-use craft::ui::contract::{Bind, Entry, FieldLayout, Props as _, Show as _, ShowContainer as _, Sizing, WrapWidth};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, Sizing, WrapWidth};
 use craft::ui::display::Text;
 use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row};
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::Env;
+use craft::ui::runtime::env::{Env, InBar, with_values};
 use craft::ui::text::TextField;
 
 #[cfg(test)]
@@ -53,6 +54,16 @@ fn columns_of(ui: &mut egui::Ui, columns: &'static [ColumnWidth], key: impl egui
 /// line.
 pub(crate) fn controls_line(ui: &mut egui::Ui, key: impl egui::AsIdSalt, mut controls: impl FnMut(&mut egui::Ui)) {
     Row::new().wrap(true).wrap_width(WrapWidth::Room).id_salt(key).show(ui, |ui, _| controls(ui));
+}
+
+/// The `members` of a bar, side by side with their names whole; one that the line has no room for goes to the next line.
+/// A wrapping row in a bar cuts names first, to keep its members on one line. This row is laid out as one outside a bar,
+/// and the members in it keep the look and widths of a bar's. → what `members` returned.
+pub(crate) fn bar_lines<R>(ui: &mut egui::Ui, mut members: impl FnMut(&mut egui::Ui) -> R) -> Option<R> {
+    fn in_bar<R>(ui: &mut egui::Ui, on: bool, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        with_values(ui, |values| _ = values.set(InBar(on)), body)
+    }
+    in_bar(ui, false, |ui| Row::new().wrap(true).gap(Gap::Item).show(ui, |ui, _| in_bar(ui, true, &mut members)).inner)
 }
 
 /// A text field of `lines` lines under its caption, as wide as its place. The text is applied as it is typed, so Escape

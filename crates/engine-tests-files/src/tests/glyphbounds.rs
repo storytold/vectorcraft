@@ -428,6 +428,42 @@ fn optical_center_counts_only_placed_pattern_brush_corners() {
     }
 }
 
+/// The brush on a compound shape follows its combined path: two rectangles that make an L have the inner
+/// corner that neither of them has.
+#[test]
+fn optical_center_finds_pattern_brush_corners_on_the_combined_compound_shape() {
+    use vectorcraft_brush::{Brush, BrushKind, PatternBrush};
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+    run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+    let source = id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})));
+    let mut corner = node_mut(&mut s, source).clone();
+    corner.appearance.set_fill(Paint::solid(Color::BLACK));
+    corner.appearance.set_stroke(Paint::None);
+    let mut side = corner.clone();
+    side.appearance.set_fill(Paint::None);
+    let kind = BrushKind::Pattern(PatternBrush { side, outer_corner: None, inner_corner: Some(corner), ..Default::default() });
+    vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[Brush { name: "Inner".into(), kind }]);
+
+    let bars = [(100.0, 40.0), (40.0, 100.0)]
+        .map(|(width, height)| id(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": width, "height": height}))).0);
+    let shape = id(run(&mut s, "object.compoundShape.make", json!({"ids": bars, "mode": "add"})));
+    let mut appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Inner".into());
+    for bar in bars {
+        node_mut(&mut s, NodeId(bar)).appearance = appearance.clone().into();
+    }
+    node_mut(&mut s, shape).appearance = appearance.into();
+    run(&mut s, "select.set", json!({"ids": [shape.0]}));
+    run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard"}));
+    let bounds = em(&s, shape);
+    // The L is a 100 × 40 bar at (50, 20) and a 40 × 60 bar at (20, 70).
+    let center = craft_geom::Point::new(bounds.x0 + (4000.0 * 50.0 + 2400.0 * 20.0) / 6400.0, bounds.y0 + (4000.0 * 20.0 + 2400.0 * 70.0) / 6400.0);
+    assert!(center.distance(craft_geom::Point::new(300.0, 300.0)) < 1e-6, "{bounds:?}");
+}
+
 #[test]
 fn optical_center_uses_fallback_for_unplaceable_pattern_brush_corner() {
     use craft_geom::{PathData, Point, SubPath};
@@ -557,8 +593,13 @@ fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
     // the 258 pt outline, and 5 pt with 100%.
     vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[brush("Sparse", 10000.0), brush("Dense", 100.0)]);
 
-    let triangle = |s: &mut Session, brush: &str| {
-        let triangle = id(run(s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+    let triangle = |s: &mut Session, brush: &str, compound: bool| {
+        let mut triangle = id(run(s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+        if compound {
+            let hole = id(run(s, "path.create", json!({"d": "M5 5 V15 L15 5 Z"})));
+            run(s, "select.set", json!({"ids": [triangle.0, hole.0]}));
+            triangle = id(run(s, "object.compoundPath.make", json!({})));
+        }
         let node = node_mut(s, triangle);
         node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
         node.appearance.stroke_mut().unwrap().brush = Some(brush.into());
@@ -566,10 +607,48 @@ fn optical_center_uses_bounds_when_scatter_spacing_places_no_copy() {
         em(s, triangle)
     };
 
-    let sparse = triangle(&mut s, "Sparse");
-    assert!(sparse.center().distance(Point::new(300.0, 300.0)) < 1e-6, "{sparse:?}");
-    let dense = triangle(&mut s, "Dense");
-    assert!(dense.center().distance(Point::new(300.0, 300.0)) > 1.0, "{dense:?}");
+    for compound in [false, true] {
+        let sparse = triangle(&mut s, "Sparse", compound);
+        assert!(sparse.center().distance(Point::new(300.0, 300.0)) < 1e-6, "compound {compound}: {sparse:?}");
+        let dense = triangle(&mut s, "Dense", compound);
+        assert!(dense.center().distance(Point::new(300.0, 300.0)) > 1.0, "compound {compound}: {dense:?}");
+    }
+}
+
+/// The strokes of a compound path follow its hidden members too, so a scatter copy that only a hidden
+/// member has the length for still draws, and the optical center counts.
+#[test]
+fn optical_center_counts_a_scatter_copy_on_a_hidden_compound_member() {
+    use craft_geom::{Point, Rect, shapes};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+
+    let place = |hidden: bool| {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+        run(&mut s, "prefs.set", json!({"key": "alignOpticalCenters", "value": true}));
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let art = Node::path(NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        // The first copy sits 50 pt along: past the end of the 34 pt hole, and on the 258 pt triangle.
+        let brush = Brush { name: "Wide".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (1000.0, 1000.0), ..Default::default() }) };
+        vectorcraft_brush::store(Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[brush]);
+        let triangle = id(run(&mut s, "path.create", json!({"d": "M0 0 V90 L60 0 Z"})));
+        let hole = id(run(&mut s, "path.create", json!({"d": "M5 5 V15 L15 5 Z"})));
+        run(&mut s, "select.set", json!({"ids": [triangle.0, hole.0]}));
+        let compound = id(run(&mut s, "object.compoundPath.make", json!({})));
+        let NodeKind::Compound { children, .. } = &mut node_mut(&mut s, compound).kind else { panic!("expected a compound path") };
+        let long = children.iter_mut().max_by(|a, b| a.geometric_bounds().unwrap().area().total_cmp(&b.geometric_bounds().unwrap().area()));
+        Arc::make_mut(long.unwrap()).visible = !hidden;
+        let node = node_mut(&mut s, compound);
+        node.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        node.appearance.stroke_mut().unwrap().brush = Some("Wide".into());
+        run(&mut s, "object.align", json!({"horizontal": "center", "vertical": "center", "to": "artboard", "bounds": "geometric"}));
+        em(&s, compound).center()
+    };
+    let (shown, hidden) = (place(false), place(true));
+    assert!(shown.distance(Point::new(300.0, 300.0)) > 1.0, "{shown:?}");
+    assert!(hidden.distance(shown) < 1e-6, "{hidden:?} is not {shown:?}");
 }
 
 #[test]

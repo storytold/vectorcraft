@@ -1,0 +1,1 @@
+Expand and Release of a blend whose 3D effect builds nothing, for example because a key holds an image, turn Knockout Group off when a visible geometry effect such as Transform also reshapes the blend: the canvas draws its steps without a knockout then.

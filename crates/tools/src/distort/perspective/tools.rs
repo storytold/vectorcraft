@@ -203,7 +203,7 @@ fn persp_handle_at(rect: Rect, h: &Homography, p: Point, tol: f64) -> Option<Box
 }
 
 /// The resize cursor that fits a handle seen in direction `d` from the box's centre.
-pub(super) fn resize_cursor(d: Vec2) -> Cursor {
+pub(crate) fn resize_cursor(d: Vec2) -> Cursor {
     // Counter-clockwise degrees on screen (y down), folded to 0..180.
     let a = (-d.y).atan2(d.x).to_degrees().rem_euclid(180.0);
     match a {

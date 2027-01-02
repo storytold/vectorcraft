@@ -1535,12 +1535,15 @@ fn sitem_set_symbol(h: &Host, _: Kind, a: &[Data]) -> Answer {
 
 // ---- GraphicStyle and Brush ----
 
+/// Refuses an item that is hidden or locked, in a hidden or locked layer or group, or on a locked artboard.
 fn check_editable(h: &Host, item: Item) -> std::result::Result<(), HostError> {
-    if with_doc(h, item.doc, |_, st| editable(&st.doc, item.id)) {
-        Ok(())
-    } else {
-        Err(HostError::Error(format!("Cannot edit page item {}: it, or a layer or group it is in, is hidden or locked", item.id.0)))
-    }
+    let (free, on_locked) = with_doc(h, item.doc, |_, st| (editable(&st.doc, item.id), super::on_locked_artboard(h, st, item.id)));
+    let why = match (free, on_locked) {
+        (true, false) => return Ok(()),
+        (true, true) => "it is on a locked artboard",
+        (false, _) => "it, or a layer or group it is in, is hidden or locked",
+    };
+    Err(HostError::Error(format!("Cannot edit page item {}: {why}", item.id.0)))
 }
 
 /// How many objects the object `id` is, with those inside it.

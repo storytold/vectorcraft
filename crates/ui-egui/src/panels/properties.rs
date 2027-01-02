@@ -412,7 +412,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
 pub(crate) fn pathfinder_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     section(tl!("Pathfinder")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            super::pathfinder::shape_mode_buttons(app, ui, ["squares-unite", "squares-subtract", "squares-intersect", "squares-exclude"]);
+            super::pathfinder::shape_mode_buttons(app, ui, ["dc-pf-unite", "dc-pf-minus-front", "dc-pf-intersect", "dc-pf-exclude"]);
             more_options(ui, "pathfinder", tl!("More Pathfinder options"));
         });
     });
@@ -422,6 +422,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
+    let unite_tip = quick_actions::unite_tip(app, ui.ctx(), &actions);
     crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke", "links.embed"]));
     let rtl = app.ui_direction().is_rtl();
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
@@ -440,7 +441,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl, tools));
+            unite = unite.or(quick_actions::button(ui, action, unite_tip.as_deref(), (i, actions.len()), rtl, tools));
         }
         unite = unite.or(quick_actions::more_button(app, ui, &actions));
     });
@@ -635,7 +636,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/properties-panel-overview.html>).
     // Retype also accepts outlined paths and placed images through its registered command's selection check.
     let retype = crate::menus::enabled(app, "type.retype") || (has_type && crate::menus::enabled(app, "ui.retype"));
-    add(has_type && crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
+    // As in the Type menu, a group that holds type offers it too.
+    add(crate::menus::enabled(app, "type.createOutlines"), tl!("Create Outlines"), "type.createOutlines");
     add(retype, tl!("Retype"), "ui.retype");
     add(has_type, tl!("Find and Replace…"), "ui.findAndReplace");
     add(n_sel > 0, tl!("Offset Path"), "object.path.offsetPath");
@@ -674,7 +676,8 @@ fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
 }
 
 /// Whether one of `roots`, the outermost selected objects, has an outline for Live Paint that its own clipping masks
-/// do not hide; memoised per document revision, which a change of the selection raises too, and per state of the
+/// do not hide. The first Live Paint group among them, which the others are merged into, does not count.
+/// Memoised per document revision, which a change of the selection raises too, and per state of the
 /// plug-ins and of type layout, which an effect on a mask and a mask made of type read.
 fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     let Some(st) = app.session.active() else { return false };
@@ -682,7 +685,9 @@ fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
     if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
         return shows;
     }
-    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(|n| vectorcraft_tools::builder::has_live_paint_outline(&st.doc, n));
+    let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
+    let target = nodes().find(|n| vectorcraft_tools::builder::is_live_paint(n)).map(|n| n.id);
+    let shows = nodes().any(|n| Some(n.id) != target && vectorcraft_tools::builder::has_live_paint_outline(&st.doc, n));
     app.canvas.live_paint_outline.set(Some((key, shows)));
     shows
 }

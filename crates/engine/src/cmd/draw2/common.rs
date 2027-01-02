@@ -878,17 +878,17 @@ pub(in super::super) fn center_strokes(d: &mut Document, id: NodeId) {
 }
 
 /// The geometry of the objects that take the place of path or compound path `id` when it is cut
-/// into `pieces`: one for each piece, or a single one with every contour when `id` is a key of a
-/// blend ([`is_blend_key`]). The contours keep their order.
+/// into `pieces`: one for each piece, or a single one with every contour when `id` is a clipping path
+/// or a key of a blend ([`keeps_pieces_in_one_path`]). The contours keep their order.
 pub(in super::super) fn pieces_in_place(d: &Document, id: NodeId, pieces: Vec<PathData>) -> Vec<PathData> {
-    if pieces.len() < 2 || !is_blend_key(d, id) {
+    if pieces.len() < 2 || !keeps_pieces_in_one_path(d, id) {
         return pieces;
     }
     vec![PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect())]
 }
 
 /// Replace path or compound path `id` with `pieces` (first keeps the id, the rest go right above
-/// it; none removes it). A key of a blend keeps them all ([`pieces_in_place`]). `cut` removes the
+/// it; none removes it). A clipping path or a key of a blend keeps them all ([`pieces_in_place`]). `cut` removes the
 /// path or puts the other pieces above it. Returns ids.
 pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
     let mut it = pieces_in_place(d, id, pieces).into_iter();

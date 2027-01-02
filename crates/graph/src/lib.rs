@@ -20,8 +20,8 @@ use vectorcraft_doc::{
 
 use vectorcraft_engine_art::type_layout::refresh_bounds;
 use vectorcraft_engine_art::{
-    char_stroke_scale, clip_group, default_black, default_white, doc_cms, placed, scale_layer, semicolon_separated_sheet, separator_line, unplaced,
-    unplaced_in_shape, utf16_order_without_mark,
+    char_stroke_scale, clip_group, default_black, default_white, doc_cms, fitted_to_labels, placed, scale_layer, semicolon_separated_sheet,
+    separator_line, unplaced, unplaced_in_shape, utf16_order_without_mark,
 };
 use vectorcraft_engine_base::{EngineError, Result};
 
@@ -53,7 +53,7 @@ pub use edit::{draw_new_lines, drop_default_stroke_overprint, edit_graph_art, gr
 pub use generate::{calculated_axes, column_designs_fit};
 pub use labels::{Defaults, Line, defaults_in_mode, each_kept_paint, kept_line_rows, line_slot};
 pub use markers::markers_fit;
-pub use refit::{Refitted, refit_designs};
+pub use refit::refit_designs;
 pub use series::{
     Bands, LabelTextChange, RestoredMasks, RowWrites, SeriesBands, SeriesCounts, SeriesRef, both_kinds, capture_fold_angle, capture_label_anti_alias,
     capture_label_changes, capture_label_kind_rows, capture_label_object_opacity, capture_label_overprint, capture_label_overprint_changes,

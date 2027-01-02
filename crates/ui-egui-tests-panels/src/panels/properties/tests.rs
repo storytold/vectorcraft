@@ -11,6 +11,19 @@ use crate::tests::synthetic::key_frame;
 
 include!("../../../../ui-egui/src/tests/support/panels/properties/tests.rs");
 
+/// A measuring run of the panel leaves the Eyedropper's options where screen readers read them: inside their group.
+#[test]
+fn a_measured_panel_keeps_the_eyedroppers_options_in_their_group() {
+    let app = || {
+        let mut app = new_app();
+        app.run("tool.select", json!({"tool": "eyedropper"})).unwrap();
+        app
+    };
+    let shown = Panel::new(app(), show).read_out();
+    assert!(shown.iter().any(|line| line.ends_with("Appearance, Eyedropper Picks Up")), "{shown:?}");
+    assert_eq!(Panel::measured(app(), show).read_out(), shown);
+}
+
 #[test]
 fn connect_selected_end_points_follows_join_availability() {
     let mut app = new_app();
@@ -1106,7 +1119,7 @@ fn properties_remove_effect_requires_the_whole_symbol_instance() {
 /// The Properties panel with the Transform panel below it, as when both are open.
 fn properties_and_transform(app: &mut VectorcraftApp, ui: &mut Ui) {
     show(app, ui);
-    ui.separator();
+    craft::ui::contract::Show::show(craft::ui::display::Divider::horizontal(), ui);
     crate::panels::transform::show(app, ui);
 }
 

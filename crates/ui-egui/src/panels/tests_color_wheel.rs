@@ -8,6 +8,7 @@ use craft::ui::testing::focus::AccessActionKind;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Key, Modifiers, vec2};
 use serde_json::{Value, json};
+use vectorcraft_color::Color;
 
 use super::Live;
 use super::color_wheel::show;
@@ -107,6 +108,35 @@ fn a_document_color_refused_while_a_run_holds_the_documents_shows_its_error() {
             let what = format!("document color (linked {}, behind {behind})", used.link.is_some());
             refused_edits_show_their_error(&what, |app, tgt| super::color_wheel::apply_used(app, tgt, &used, behind));
         }
+    }
+}
+
+/// Even RGB channels, black ink alone and a Lab color on the L axis are a gray, whatever tint a profile displays them
+/// with, and so is a CMYK or Lab color that displays as one within the rounding of a conversion. The faintest 8-bit RGB
+/// tint has a hue, and so have equal colored inks that display with one.
+#[test]
+fn a_color_without_a_hue_is_told_by_its_model_and_its_display() {
+    let tinted = [350.0, 0.11, 0.14];
+    let cases = [
+        ("black", Color::BLACK, [0.0, 0.0, 0.0], true),
+        ("white with a remembered hue", Color::WHITE, [120.0, 0.0, 1.0], true),
+        ("RGB gray", Color::rgb8(128, 128, 128), [0.0, 0.0, 0.5], true),
+        ("RGB gray one level blue", Color::rgb8(128, 128, 129), [240.0, 1.0 / 129.0, 129.0 / 255.0], false),
+        ("RGB black with a tint under half an 8-bit level", Color::rgb(0.0019, 0.0, 0.0), [0.0, 1.0, 0.0019], true),
+        ("RGB black with a tint over half an 8-bit level", Color::rgb(0.002, 0.0, 0.0), [0.0, 1.0, 0.002], false),
+        ("dark red", Color::rgb8(64, 0, 0), [0.0, 1.0, 0.25], false),
+        ("CMYK black ink", Color::cmyk(0.0, 0.0, 0.0, 1.0), tinted, true),
+        ("CMYK gray of four inks", Color::cmyk(0.52, 0.43, 0.43, 0.08), [30.0, 2.0 / 128.0, 0.5], true),
+        ("CMYK equal inks with a tint", Color::cmyk(0.5, 0.5, 0.5, 0.0), [10.0, 0.13, 0.55], false),
+        ("CMYK dark red", Color::cmyk(0.3, 1.0, 1.0, 0.5), [0.0, 1.0, 0.3], false),
+        ("Gray", Color::Gray { k: 0.4 }, tinted, true),
+        ("Lab gray", Color::lab(50.0, 0.0, 0.0), tinted, true),
+        ("Lab tint that displays as a gray", Color::lab(50.0, 0.6, 0.0), [340.0, 0.018, 0.47], true),
+        ("Lab tint that displays with a hue", Color::lab(50.0, 0.6, 0.0), [340.0, 0.022, 0.47], false),
+        ("Lab blue", Color::lab(50.0, 0.0, -40.0), [220.0, 0.6, 0.7], false),
+    ];
+    for (name, color, shown, want) in cases {
+        assert_eq!(super::color_wheel::has_no_hue(&color, shown), want, "{name}");
     }
 }
 

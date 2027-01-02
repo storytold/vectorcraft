@@ -13,6 +13,31 @@ fn thread_scans() -> usize {
     super::THREAD_SCANS.with(|c| c.get())
 }
 
+/// A run drawn by an embedded face uses no composite parts, even when its family names a composite.
+#[test]
+fn embedded_faces_leave_composite_parts_unused() {
+    use craft_geom::{Rect, Shape};
+    use vectorcraft_doc::{CharStyle, CompositeFont, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    const FAMILY: &str = "Embedded Composite Cleanup";
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = [CompositeFont::new(FAMILY, "No Such Composite Part", "Regular")];
+    let _fonts = db.lend_document_composite_fonts(&font);
+    let style = CharStyle { font_family: FAMILY.into(), ..Default::default() };
+    let mut t = TextObject::point(Point::ZERO, "x", style);
+    assert!(!super::part_fonts(&db, &t)[0].is_empty());
+
+    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 600.0, 700.0).to_path(0.1), advance: 700.0 };
+    let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap());
+    let file = FileFont { family: FAMILY.into(), style: "Regular".into(), key: "carried".into() };
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![file], "x")));
+    assert!(db.bind_file_fonts(&mut t, |_| Some(&blob)));
+    assert!(db.file_faces(&t)[0].is_some());
+    assert!(super::part_fonts(&db, &t)[0].is_empty());
+}
+
 /// Threaded frames in the selection stay as they are and are reported as skipped; the other type
 /// is broken. The document's threads are gone through once for the whole selection, not once
 /// per object.
@@ -227,8 +252,8 @@ fn text_past_the_frame_starts_a_line_as_point_type() {
         select(&mut s, &[id]);
         s.execute("type.convertToPointType", &json!({})).unwrap();
         let converted = obj(&s, id).plain_text();
-        assert!(converted.ends_with(&format!("{}\n{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
-        assert_eq!(converted.replace("-\n", "").replace('\n', " "), original, "{height} pt");
+        assert!(converted.ends_with(&format!("{}\u{2028}{left}", if in_word { "-" } else { "" })), "{height} pt: {converted:?}");
+        assert_eq!(converted.replace("-\u{2028}", "").replace('\u{2028}', " "), original, "{height} pt");
     }
     assert!(in_words > 0 && at_spaces > 0, "{in_words} frames end inside a word, {at_spaces} at a space");
     // A break of the text's own is the only one there, and the spaces after it stay.
@@ -335,6 +360,6 @@ fn a_wrap_after_an_inline_graphic_keeps_the_next_glyph_choice() {
     select(&mut s, &[id]);
     s.execute("type.convertToPointType", &json!({})).unwrap();
     let t = obj(&s, id);
-    assert_eq!(t.plain_text(), format!("{graphic}\nM"));
+    assert_eq!(t.plain_text(), format!("{graphic}\u{2028}M"));
     assert!(t.runs.iter().any(|r| r.text == "M" && r.style.glyph_alternate.is_some()), "{:?}", t.runs);
 }

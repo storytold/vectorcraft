@@ -1,0 +1,1 @@
+In the Asset Export panel and Export for Screens, + Add Scale scrolls its new row and the button into view. Rows that a preset or a platform button sets leave the view where it is. Headline numbers unchanged. Tests: `crates/ui-egui-tests-panels/src/panels/tests_asset_export.rs`.

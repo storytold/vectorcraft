@@ -66,7 +66,7 @@ pub(crate) fn clip_stroke_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     if !plain {
         return clip_outline(clip);
     }
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let layout = vectorcraft_text::laid_out(t);
     let mut letters = crate::reshape::outline_of_all(&layout, &[], true).into_stroke();
     letters.apply_affine(t.xf);
     (!letters.elements().is_empty()).then_some((letters, FillRule::NonZero))
@@ -572,6 +572,7 @@ fn members_cut(n: &Node) -> Option<Node> {
     let mut extras = m.extras_mut();
     (extras.compound_shape, extras.clip_intersect) = (false, false);
     drop(extras);
+    crate::group::combine_measured_pieces(None, &mut m);
     Some(m)
 }
 
@@ -808,7 +809,7 @@ pub(crate) fn live_clip_shape(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>)
 
 /// Is `e` a visible effect whose result depends on the strokes of the object it is on: Outline Stroke, a
 /// Warp or Twist measured with them, or a live-effect plug-in?
-fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
+pub fn reads_strokes(e: &vectorcraft_doc::Effect) -> bool {
     e.visible
         && (e.id == "path.outlineStroke"
             || crate::geometry::measures_strokes(&e.id, &e.params)
@@ -2449,7 +2450,7 @@ pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Op
 fn flat_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let t = inline_bounds.map_or(std::borrow::Cow::Borrowed(t.as_ref()), |bounds| bounds.resolve(t));
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let layout = vectorcraft_text::laid_out(&t);
     let mut bp = if crate::TypeOnOnePath::is_stroked() {
         crate::reshape::outline_of_all(&layout, &[], true).into_region().into_stroke()
     } else {

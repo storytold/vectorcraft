@@ -9,7 +9,7 @@ use vectorcraft_doc::{Appearance, Arrowhead, ColorMode, Document, Node, NodeId, 
 use super::add;
 use super::pattern_overprint::{CYAN, MAGENTA, isolated_groups, options, square, text};
 use crate::export::OPACITY_KNOCKS_OUT;
-use crate::{ExportReport, export_with_report};
+use crate::{Compatibility, ExportReport, export_with_report};
 
 /// `n` over a yellow page of a CMYK document with spot color "Gold" and scatter brush "Dots" of `dot`.
 /// The page is an isolated group.
@@ -213,27 +213,65 @@ fn brush_art_below_full_opacity_keeps_the_inks_below_an_overprinting_stroke() {
     assert_eq!(knock_outs(&r), 1, "{:?}", r.warnings);
 }
 
-/// Slices of a gradient along an opaque stroke that are written in different inks knock out the parts of
-/// each other that they cover, instead of adding their inks there. Slices in one ink are left alone.
+/// The slices of a gradient along an opaque stroke share one color space, in which each replaces what it
+/// covers of another. They need no knockout group.
 #[test]
-fn slices_in_different_inks_along_an_overprinting_stroke_do_not_mix() {
+fn slices_in_one_color_space_along_an_overprinting_stroke_need_no_group() {
     let magenta = || GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0));
     let spot = |plates: Option<[f32; 4]>, offset: f32| {
         let mut stop = GradientStop::new(offset, gold());
         (stop.swatch, stop.plates) = (Some("Gold".into()), plates);
         stop
     };
-    for (case, stops, overprint, knockout) in [
-        ("a spot ink to magenta", vec![spot(None, 0.0), magenta()], true, true),
-        ("a spot ink to magenta, without overprint", vec![spot(None, 0.0), magenta()], false, false),
-        ("two process inks", vec![GradientStop::new(0.0, gold()), magenta()], true, false),
-        ("a spot ink with magenta to the ink alone", vec![spot(Some([0.0, 1.0, 0.0, 0.0]), 0.0), spot(None, 0.4), spot(None, 1.0)], true, true),
+    for (case, stops, overprint) in [
+        ("a spot ink to magenta", vec![spot(None, 0.0), magenta()], true),
+        ("a spot ink to magenta, without overprint", vec![spot(None, 0.0), magenta()], false),
+        ("two process inks", vec![GradientStop::new(0.0, gold()), magenta()], true),
+        ("a spot ink with magenta to the ink alone", vec![spot(Some([0.0, 1.0, 0.0, 0.0]), 0.0), spot(None, 0.4), spot(None, 1.0)], true),
     ] {
-        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
-        let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(Paint::None, paint, 8.0));
-        let stroke = n.appearance.stroke_mut().unwrap();
-        (stroke.gradient_mode, stroke.overprint) = (StrokeGradientMode::Along, overprint);
-        let (_, pdf) = written(&over_yellow(n, square(0.0, 5.0, CYAN)));
-        assert_eq!(pdf.contains("/Ktrue"), knockout, "{case}: {pdf}");
+        let (_, pdf) = written(&over_yellow(ring(stops, StrokeGradientMode::Along, overprint), square(0.0, 5.0, CYAN)));
+        assert!(pdf.contains("/ShadingType"), "{case}: {pdf}");
+        assert!(!pdf.contains("/Ktrue"), "{case}: {pdf}");
     }
+}
+
+/// The outline of a square in a gradient of `stops`.
+fn ring(stops: Vec<GradientStop>, mode: StrokeGradientMode, overprint: bool) -> Node {
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let mut n = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(Paint::None, paint, 8.0));
+    let stroke = n.appearance.stroke_mut().unwrap();
+    (stroke.gradient_mode, stroke.overprint) = (mode, overprint);
+    n
+}
+
+fn nine_spot_stroke_pdf(mode: StrokeGradientMode, overprint: bool) -> String {
+    let names: Vec<String> = (0..9).map(|i| format!("Spot{i}")).collect();
+    let stops: Vec<_> = names
+        .iter()
+        .zip(0u8..)
+        .map(|(name, i)| GradientStop { swatch: Some(name.clone()), ..GradientStop::new(f32::from(i) / 8.0, gold()) })
+        .collect();
+    let mut d = over_yellow(ring(stops, mode, overprint), square(0.0, 5.0, CYAN));
+    d.swatches.extend(names.into_iter().map(|name| Swatch { name, paint: Paint::solid(gold()), global: true, spot: true }));
+    let mut o = options();
+    o.settings.compatibility = Compatibility::Pdf14;
+    text(&export_with_report(&d, &o).unwrap())
+}
+
+/// A DeviceN space of a PDF 1.4 file holds eight inks. The slices of a gradient of nine use the inks of
+/// their own pieces. With overprinting enabled, each slice knocks out the parts of other slices it covers.
+#[test]
+fn slices_in_different_inks_along_an_overprinting_stroke_do_not_mix() {
+    for overprint in [true, false] {
+        let pdf = nine_spot_stroke_pdf(StrokeGradientMode::Along, overprint);
+        assert!(pdf.matches("[/DeviceN[").count() > 1, "{pdf}");
+        assert_eq!(pdf.contains("/Ktrue"), overprint, "overprint {overprint}: {pdf}");
+    }
+}
+
+/// Each slice across the stroke uses the full nine-ink gradient and falls back to process colors.
+#[test]
+fn slices_in_process_colors_across_an_overprinting_stroke_need_no_knockout_group() {
+    let pdf = nine_spot_stroke_pdf(StrokeGradientMode::Across, true);
+    assert!(!pdf.contains("/Ktrue"), "{pdf}");
 }

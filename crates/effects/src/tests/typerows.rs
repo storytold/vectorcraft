@@ -53,3 +53,26 @@ fn the_fills_of_blanks_have_no_box() {
     });
     assert_eq!(boxes, [true, false], "a letter, blanks");
 }
+
+/// Type that was not laid out yet gives the same answer: a letter has a box and blanks have none, as area type
+/// and as point type, whose box is an estimate until then.
+#[test]
+fn the_fills_of_blanks_without_a_layout_have_no_box() {
+    let doc = Document::new(400.0, 400.0);
+    let symbols = doc.symbol_boxes();
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    let boxes = [("I", false), ("   ", false), ("I", true), ("   ", true)].map(|(text, point)| {
+        let (mut n, _) = framed(text);
+        n.appearance.items = vec![fill.clone()];
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        (t.cached_bounds, t.cached_ink) = (None, None);
+        if point {
+            t.kind = TextKind::Point;
+        }
+        let estimate = t.bounds();
+        let painted = TypeRows::of(&symbols, &n).and_then(|rows| rows.painted(&fill, Rect::ZERO));
+        // Point type keeps the estimate that its art has.
+        (painted.is_some(), !point || painted.is_none_or(|painted| Some(painted) == estimate))
+    });
+    assert_eq!(boxes, [(true, true), (false, true), (true, true), (false, true)]);
+}

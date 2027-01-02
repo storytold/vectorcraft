@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Case",
             ["Type", "Change Case"],
             None,
-            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
+            "{case: \"upper\"|\"lower\"|\"title\"|\"sentence\", ids?|id?, start?, end? (byte offsets between characters; an offset inside a character is refused), selectedText?: {id, start, end}|{ids} (the journal records the Type tool's selection here, for a replay), typeSelection?: bool = false (as text.setFormat)} change the case of the named type. Without ids, id, start and end: of the characters the Type tool has selected, which stay selected, or of every frame of the story after Select All in threaded text, and with no characters selected of the selected type objects → {ids, end? (with a range: where the changed characters end)}",
             has_selected_text,
             change_case
         ),
@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Point Type",
             ["Type"],
             None,
-            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps become line breaks, also the one before text that does not fit, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
+            "{ids?|id? (area type that is hidden, locked or on a locked artboard is refused)} area type → point type; soft line wraps, also the one before text that does not fit, become forced line breaks (U+2028), which keep their paragraphs as they are, the hyphens of hyphenated words become text, a frame of threaded text leaves its thread with the text it holds, and Dynamic Text (Block) is turned off, keeping the sizes it set → {ids}",
             |s| has_selected_text_kind(s, |kinds| kinds.area, "select area type"),
             to_point
         ),
@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find and Replace…",
             ["Edit"],
             None,
-            "{find, replace?: \"\", matchCase?: false, wholeWord?: false, hiddenLayers?: false, lockedLayers?: false, ids?} replace every match in the type the search reaches (or in ids, whatever their layers), as one undo step → {count (every match), replaced (the matches that did not already read as `replace`)}. The search reaches visible, unlocked type on visible, unlocked layers, off locked artboards; hiddenLayers adds the type of hidden layers and sublayers and lockedLayers that of locked ones, while a hidden or locked object or group keeps its type out. Matches never span style runs. When nothing matches, or every match already reads as `replace`, nothing changes and no undo step is recorded.",
+            "{find?, replace?: \"\", matchCase?: false, wholeWord?: false, hiddenLayers?: false, lockedLayers?: false, ids?, query?} replace every match in the type the search reaches (or in ids, whatever their layers), as one undo step → {count (every match), replaced (the matches that did not already read as `replace`)}; or, when `query` is given, run a structured multi-condition Search & Replace query with structured `replace` (text, fill/stroke color or swatch, stroke weight, opacity, font, font size, name, or a fitted shape template) → {matched, updated, skipped}. The structured search has 1 to 5 conditions. When `and` joins a text condition with style conditions, every style run that a text hit touches must meet them. A shape template that is not a plain path is skipped for objects inside compounds. The legacy `find` form keeps each text match inside one style run. The legacy form reaches visible, unlocked type on visible, unlocked layers, off locked artboards; hiddenLayers adds the type of hidden layers and sublayers and lockedLayers that of locked ones, while a hidden or locked object or group keeps its type out. When nothing matches, or every match already reads as `replace`, nothing changes and no undo step is recorded.",
             has_doc,
             find_replace
         ),
@@ -1348,18 +1348,6 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     Some(out)
 }
 
-/// (run, byte within the run) for a byte offset into the plain text.
-fn locate(runs: &[TextRun], byte: usize) -> Option<(usize, usize)> {
-    let mut off = 0;
-    for (i, r) in runs.iter().enumerate() {
-        if byte < off + r.text.len() {
-            return Some((i, byte - off));
-        }
-        off += r.text.len();
-    }
-    None
-}
-
 /// Where the text `plain` that does not fit its frame starts when `lay` wraps the line before it: past
 /// the spaces that end that line. `None` when all the text fits, no line does, or a paragraph return or a
 /// forced line break ends the last line.
@@ -1385,50 +1373,48 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             let TextKind::Area { frame } = &t.kind else { continue };
             let fb = frame.bounds().unwrap_or_default();
             // Point type is in no thread: its first paragraph starts in it.
-            t.first_para_continues = false;
+            t.set_first_para_continues(false);
             let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
             // The lines are in line space; the frame's bounds are taken there too.
             let fb = lay.line_xf.inverse().transform_rect_bbox(fb);
             let plain = t.plain_text();
             let baseline = lay.lines.first().map(|l| l.baseline).unwrap_or(fb.y0 + t.first_style().size * 0.8);
-            // Soft wraps → explicit breaks (replace the space before the wrap when there is one).
+            // Soft wraps → forced line breaks, in place of the spaces that hang past the wrap: before a
+            // forced line break they would count in the width of an aligned line and move it.
             // A line after a paragraph return or a forced line break (U+2028) already starts there.
             let hard = |b: usize| plain.get(..b).is_some_and(|s| s.ends_with(['\n', '\u{2028}']));
-            let mut breaks: Vec<usize> = lay.lines.iter().skip(1).map(|l| l.start).filter(|&b| b > 0 && !hard(b)).collect();
+            // Each wrap with the start of the line before it, which its spaces don't reach past.
+            let starts = lay.lines.iter().zip(lay.lines.iter().skip(1)).map(|(before, l)| (l.start, before.start));
+            let mut breaks: Vec<(usize, usize)> = starts.filter(|&(b, _)| b > 0 && !hard(b)).collect();
             // The first line that the frame has no room for is not among the lines.
-            breaks.extend(overflow_wrap(&lay, &plain));
+            breaks.extend(overflow_wrap(&lay, &plain).zip(lay.lines.last().map(|l| l.start)));
             breaks.sort_unstable();
-            breaks.dedup();
-            for b in breaks.into_iter().rev() {
-                // Each wrapped line becomes a paragraph with its paragraph's attributes.
-                if plain.as_bytes().get(b - 1) == Some(&b' ') {
-                    if let Some((ri, bi)) = locate(&t.runs, b - 1) {
-                        t.splice_paras(b - 1, b, "\n");
-                        t.runs[ri].text.replace_range(bi..bi + 1, "\n");
-                    }
-                } else if let Some((ri, bi)) = locate(&t.runs, b) {
-                    t.splice_paras(b, b, "\n");
-                    // Before a run's first character the break ends the run before, so that character
-                    // stays first and keeps its glyph choice. Never inside an inline graphic's run:
-                    // at the end of the run before it, or a run of its own (also after a graphic).
-                    let inline = t.runs.get(ri).is_some_and(|r| r.inline.is_some());
-                    match ri.checked_sub(1).and_then(|p| t.runs.get_mut(p)) {
-                        Some(prev) if bi == 0 && prev.inline.is_none() => prev.text.push('\n'),
-                        _ if inline || bi == 0 => {
-                            let mut style = t.runs.get(ri).map(|r| r.style.clone()).unwrap_or_default();
-                            style.glyph_alternate = None;
-                            t.runs.insert(ri, TextRun::new("\n", style));
-                        }
-                        _ => t.runs[ri].text.insert(bi, '\n'),
-                    }
-                    // The break is added here, not put in place of a space: ruby after it moves with the text.
-                    t.ruby_after_replace(b, b, 1);
-                }
+            breaks.dedup_by_key(|(b, _)| *b);
+            for (b, line_start) in breaks.into_iter().rev() {
+                // A forced line break keeps the line in its paragraph: no new list number, first-line
+                // indent or paragraph space.
+                // The spaces are those that hang at a wrap (`SGlyph::is_space`): none inside a warichu
+                // or, in vertical type, a tate-chu-yoko block, where only a tab is not set with the block.
+                let space = |c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}');
+                let in_block = |byte: usize| {
+                    let mut end = 0;
+                    let run = t.runs.iter().find(|r| {
+                        end += r.text.len();
+                        byte < end
+                    });
+                    run.is_some_and(|r| r.style.warichu || (t.vertical && r.style.tate_chu_yoko))
+                };
+                let hangs = |(i, c): (usize, char)| space(c) && (c == '\t' || !in_block(line_start + i));
+                let a = plain
+                    .get(line_start..b)
+                    .map_or(b, |line| line_start + line.char_indices().rev().find(|&at| !hangs(at)).map_or(0, |(i, c)| i + c.len_utf8()));
+                vectorcraft_text::edit::replace_range(&mut t.runs, a, b, "\u{2028}");
+                t.ruby_after_replace(a, b, '\u{2028}'.len_utf8());
                 // A word hyphenated there keeps its hyphen, before the break, as text.
                 if lay.hyphenated_at(b) {
-                    vectorcraft_text::edit::replace_range(&mut t.runs, b, b, "-");
-                    vectorcraft_text::edit::clear_hyphen_spacing(&mut t.runs, b);
-                    t.ruby_after_replace(b, b, 1);
+                    vectorcraft_text::edit::replace_range(&mut t.runs, a, a, "-");
+                    vectorcraft_text::edit::clear_hyphen_spacing(&mut t.runs, a);
+                    t.ruby_after_replace(a, a, 1);
                 }
             }
             // Where the lines' room starts and ends in the frame.
@@ -1448,7 +1434,8 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // where it was. After the conversion every line starts a paragraph or follows a forced
             // line break, so the lines of both layouts match one for one. A paragraph whose lines
             // differ (a forced line break after clipped spaces) keeps its indent, so its line with
-            // clipped spaces still moves by its share of them.
+            // clipped spaces still moves by its share of them. That includes the last line of a
+            // wrapped paragraph, as its soft wraps are now forced line breaks.
             let share = |j: Justify| match j {
                 Justify::Center | Justify::JustifyCenter => 0.5,
                 Justify::Right | Justify::JustifyRight => 1.0,
@@ -2497,8 +2484,9 @@ impl Query {
 /// which drops empty runs and joins runs of one style. The paragraph styles and the ruby follow
 /// the edit, as `text.editRange` moves them, and so does the look of the characters that a
 /// paragraph break put in or taken out moves to another paragraph (`styles`: the document's type
-/// styles). The caller refreshes the bounds.
-fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
+/// styles). Text in place of an inline graphic is plain text, without the leading that made room for
+/// the art. The caller refreshes the bounds.
+pub(crate) fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
     let mut base = 0;
     let run = t.runs.iter().position(|r| {
         let holds = start < base + r.text.len();
@@ -2509,6 +2497,10 @@ fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles
     });
     let (Some(run), Some(a), Some(b)) = (run, start.checked_sub(base), end.checked_sub(base)) else { return };
     if !t.runs.get(run).is_some_and(|r| a <= b && r.text.is_char_boundary(a) && r.text.is_char_boundary(b)) {
+        return;
+    }
+    if t.runs.get(run).is_some_and(|r| r.inline.is_some()) {
+        vectorcraft_text::edit::replace_plain(t, start, end, rep, styles);
         return;
     }
     let breaks = rep.contains('\n') || t.runs.get(run).and_then(|r| r.text.get(a..b)).is_some_and(|m| m.contains('\n'));
@@ -2524,6 +2516,9 @@ fn replace_match(t: &mut TextObject, start: usize, end: usize, rep: &str, styles
 }
 
 fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
+    if p.get("query").is_some() {
+        return super::search_replace::run_structured_find_replace(s, p);
+    }
     const C: &str = "edit.findReplace";
     let q = Query::of(p, C)?;
     let rep = text_param(p, "replace", C)?.unwrap_or("").to_string();

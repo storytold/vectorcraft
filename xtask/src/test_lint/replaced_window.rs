@@ -14,17 +14,19 @@
 //!
 //! The rule reports the two calls in a test when an earlier one gave the same app to [`OPENERS`] or to the
 //! `open` of a dialog's module, in the test itself or in a function of the file that the test gives the app
-//! or takes it from. Calls in different branches of the same `if` or arms of the same `match` are skipped.
-//! A function whose name starts with `close` and that gets the app between the two calls
-//! closes the dialog, so the rule reports nothing then. It does not find a dialog that a command (`app.run(…)`) or a function of another file
-//! opens. Another `threaded` or `with_jobs`, one that the file does not take from a `background` module, is
-//! not reported.
+//! or takes it from. Calls in different branches of the same `if` or arms of the same `match` are skipped, unless a
+//! loop around them runs both for one app. A function whose name starts with `close` and that gets the app between the
+//! two calls closes the dialog, so the rule reports nothing then. In an `if` or `else` whose condition does not mention
+//! the app, that call may not run, and counts only with one in another block. The rule does not find a dialog that a
+//! command (`app.run(…)`) or a function of another file opens. Another `threaded` or `with_jobs`, one that the file
+//! does not take from a `background` module, is not reported.
 
 use std::collections::HashSet;
 
-use super::flow::{Callable, arguments, callables, path_start};
+use super::flow::{Callable, arguments, binding, callables, path_start};
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, exclusive_execution, let_pattern_end, matching, norm, statement_end, statement_start, words,
+    File, Hit, Rule, calls_at, contains, enclosing_block, enclosing_open, exclusive_execution, imports, let_pattern_end, matching, norm,
+    statement_end, statement_start, words,
 };
 
 /// The functions that open a file in the app or show a dialog.
@@ -46,16 +48,16 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         for (at, name, _) in calls.iter().filter(|(at, name, method)| !method && REPLACERS.contains(&name.as_str()) && of_background(m, *at, name)) {
             let Some(app) = arguments(m, *at).first().map(|&(from, to)| norm(&m[from..to])) else { continue };
             let Some(app) = app.strip_prefix("&mut") else { continue };
+            // A loop before this binding makes a new app each time.
+            let made = binding(m, &all, app, *at).map_or(t.open, |(bound, _)| bound.max(t.open));
             let opened = calls.iter().find(|(opener, called, method)| {
                 *opener < *at
                     && !method
                     && (opens(m, *opener, called) || helpers.contains(called))
                     && has_app(m, t.open, *opener, app)
-                    && !exclusive_execution(m, t.open, &[*opener], &[*at], false)
+                    && !exclusive_execution(m, made, &[*opener], &[*at], true)
                     && !bound_again(m, app, *opener, *at)
-                    && !calls.iter().any(|(closer, name, method)| {
-                        (*opener..*at).contains(closer) && !method && name.starts_with("close") && has_app(m, t.open, *closer, app)
-                    })
+                    && !is_closed(m, &calls, t.open, (*opener, *at), app)
             });
             if let Some((opener, called, _)) = opened {
                 let mut hit = file.hit(
@@ -104,6 +106,36 @@ fn has_app(m: &[u8], open: usize, at: usize, app: &str) -> bool {
     given || bound()
 }
 
+/// Whether a function closes the dialog of `app` between the calls at `opener` and `at`. Two calls that may each not
+/// run can be in the branches of one `if`, when they are in different blocks.
+fn is_closed(m: &[u8], calls: &[(usize, String, bool)], open: usize, (opener, at): (usize, usize), app: &str) -> bool {
+    let closers = calls
+        .iter()
+        .filter(|(closer, name, method)| (opener..at).contains(closer) && !method && name.starts_with("close") && has_app(m, open, *closer, app));
+    let closers: Vec<usize> = closers.map(|&(closer, ..)| closer).collect();
+    let blocks: HashSet<_> = closers.iter().map(|&closer| enclosing_block(m, closer).map(|(open, _)| open)).collect();
+    blocks.len() > 1 || closers.iter().any(|&closer| !can_be_skipped(m, closer, (opener, at), app))
+}
+
+/// Whether the call at `closer` is in an `if` or `else` that may not run after `opener` and before `at`. A condition
+/// that mentions `app` or takes a value apart asks whether there is something to close.
+fn can_be_skipped(m: &[u8], closer: usize, (opener, at): (usize, usize), app: &str) -> bool {
+    let mut inside = closer;
+    while let Some((open, start)) = enclosing_block(m, inside) {
+        // A block around one of the other two runs when that one does.
+        if open < opener || matching(m, open).is_none_or(|close| close > at) {
+            return false;
+        }
+        let head = &m[start..open];
+        let has = |word: &[u8]| !words(head, word, 0, head.len()).is_empty();
+        if (has(b"if") || has(b"else")) && !has(b"let") && !has(app.as_bytes()) {
+            return true;
+        }
+        inside = open;
+    }
+    false
+}
+
 /// Whether a `let` between `from` and `at` gives the name `app` to another value that `at` uses.
 fn bound_again(m: &[u8], app: &str, from: usize, at: usize) -> bool {
     words(m, b"let", from, at).into_iter().any(|bound| {
@@ -118,7 +150,7 @@ fn of_background(m: &[u8], at: usize, name: &str) -> bool {
     if !path.is_empty() {
         return path.ends_with("background::");
     }
-    words(m, b"use", 0, m.len()).into_iter().any(|from| {
+    imports(m).into_iter().any(|from| {
         let import = norm(&m[from..statement_end(m, from)]);
         let Some((_, names)) = import.split_once("background::") else { return false };
         names == "*" || !words(names.as_bytes(), name.as_bytes(), 0, names.len()).is_empty()
@@ -152,6 +184,13 @@ mod tests {
             // The other app is gone.
             "let (mut app, dir) = opened_app(&root);\n{\n    let mut app = app_for(&root);\n}\ncrate::tests_background::threaded(&mut app);",
             "let mut app = app_for(&root);\nlet id = show_question(&mut app);\ncrate::tests::background::with_jobs(&mut app, Arc::new(InlineJobs));",
+            // The two branches run one after the other for one app.
+            "let mut app = app_for(&root);\nfor first in [true, false] {\n    if first { show_question(&mut app); } else { crate::tests_background::threaded(&mut app); }\n}",
+            "let mut app = app_for(&root);\nfor first in [true, false] {\n    match first { true => show_question(&mut app), false => crate::tests_background::threaded(&mut app), };\n}",
+            // The dialog may stay open.
+            "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif should_close { close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif should_close { close_shown(&mut app, id); close_now(&mut app); }\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif kept { other(); } else { close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
         ] {
             assert_eq!(in_test(body), 1, "{body}");
         }
@@ -171,6 +210,12 @@ mod tests {
             "let (mut app, dir) = opened_app(&root);\nlet mut app = app_for(&root);\ncrate::tests_background::threaded(&mut app);",
             // The dialog is closed again.
             "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nclose_shown(&mut app, id);\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nlet id = show_question(&mut app);\n{ close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nshow_question(&mut app);\nif let Some(id) = shown(&app) { close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nif ready { let id = show_question(&mut app); close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
+            "let mut app = app_for(&root);\nlet id = show_question(&mut app);\nif quick { close_now(&mut app); } else { close_shown(&mut app, id); }\ncrate::tests_background::threaded(&mut app);",
+            // Each time around the loop has an app of its own.
+            "for first in [true, false] {\n    let mut app = app_for(&root);\n    if first { show_question(&mut app); } else { crate::tests_background::threaded(&mut app); }\n}",
             // Nothing opened.
             "let mut app = app_for(&root);\napp.run(\"file.new\", json!({})).unwrap();\ncrate::tests_background::threaded(&mut app);",
             // Another function of the name.

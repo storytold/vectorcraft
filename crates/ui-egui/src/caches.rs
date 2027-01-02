@@ -200,6 +200,8 @@ pub struct CanvasCache {
     /// Measure Type by Glyph Bounds), with the stroke trimming key for preview bounds, and for
     /// Keep Bounding Box Square to the Page.
     pub selection_box: Option<((SelectionBoxKey, bool), Option<vectorcraft_doc::OrientedBox>)>,
+    /// [`VectorcraftApp::key_object_box`], keyed as `selection_box` is.
+    pub(crate) key_object_box: Option<KeyObjectBoxCache>,
     /// [`VectorcraftApp::selection_angle`] for (document uid, revision), while Keep Bounding Box
     /// Square to the Page is on.
     pub(crate) selection_angle: Option<((u64, u64), f64)>,
@@ -216,6 +218,8 @@ pub struct CanvasCache {
     pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
+    /// The object center marks of the current window.
+    pub(crate) object_centers: Option<canvas::selection::ObjectCenters>,
     /// By document uid: what the panes of the documents other than the current one draw their marks from
     /// ([`canvas::marks::PaneMemos`]).
     pub(crate) pane_memos: HashMap<u64, canvas::marks::PaneMemos>,
@@ -296,6 +300,8 @@ pub struct CanvasCache {
     /// Escape cancelled the tool's press while the button is still down: its release still sends the tool its Up,
     /// which gives back a selection tool Cmd lent.
     pub escaped_press: bool,
+    /// Command IDs for the B chords a Rotate drag took. Ignore their repeats until a fresh press.
+    pub drag_took: Vec<String>,
     /// The press of a tool that samples the screen when it is let go outside the window
     /// (`tool_adapter::ScreenPress`), while the button is down.
     pub(crate) screen_press: Option<canvas::ScreenPress>,
@@ -395,9 +401,11 @@ pub struct CanvasCache {
     /// What the Image Trace panel traces, for (document uid, revision).
     pub(crate) trace_target: Option<((u64, u64), Arc<crate::panels::image_trace::Target>)>,
     /// The Repeater panel's information, for its key.
-    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, Option<serde_json::Value>)>,
+    pub(crate) repeater_info: Option<(crate::panels::repeater::InfoKey, crate::panels::repeater::SelectionInfo)>,
     /// Whether Make Repeater can run or why it refuses, for the panel's key.
     pub(crate) repeater_make: Option<(crate::panels::repeater::MakeKey, Result<(), String>)>,
+    /// The source and symbol chosen in the Repeater panel, for the Repeater it shows.
+    pub(crate) repeater_sources: vectorcraft_ui_dialogs::panels::repeater::sources::SourceList,
     /// The Attributes panel's values and whether they apply, for the panel's key.
     pub(crate) attributes_info: Option<(crate::panels::attributes::AttrKey, (Arc<vectorcraft_engine::cmd::AttributesInfo>, bool))>,
     /// The SVG Interactivity panel's values, for the panel's key.
@@ -406,7 +414,8 @@ pub struct CanvasCache {
     pub(crate) css_shown: Option<(crate::panels::css_properties::CssKey, Arc<crate::panels::css_properties::Shown>)>,
     /// The SVG Options dialog's SVG code, for every input it reads (compared with `==`).
     pub(crate) svg_code: Option<(crate::dialogs::svg_options::SvgCodeKey, Arc<str>)>,
-    /// The Export for Screens dialog's artboard thumbnails, by document uid, revision and stroke trimming key.
+    /// The Export for Screens dialog's artboard thumbnails, by
+    /// [`artboards_key`](vectorcraft_ui_dialogs::export_for_screens::artboards_key).
     pub artboard_thumbs: Option<ArtboardThumbsCache>,
     /// The families the document uses, for the document's fonts key.
     pub document_families: Option<(FontsKey, Arc<[String]>)>,
@@ -445,6 +454,9 @@ pub struct CanvasCache {
     /// The revision of the menus' states that `palette` has the panels' options from; none while the palette is closed,
     /// so each opening reads the options again.
     pub(crate) palette_options: Option<craft::tracked::Revision>,
+    /// The preferences that `palette` has the states of its Preferences check boxes from; none while the palette is
+    /// closed or lists no settings.
+    pub(crate) palette_prefs: Option<Box<vectorcraft_engine::Prefs>>,
 }
 
 #[derive(Default)]
@@ -461,6 +473,9 @@ pub(crate) struct PatchCache {
 
 /// Document UID, revision, bounds measure, and the stroke trimming key for preview bounds.
 pub type SelectionBoxKey = (u64, u64, vectorcraft_effects::preview::Measure, Option<u64>);
+
+/// The selection box cache key and the eligible key object with its measured box.
+pub(crate) type KeyObjectBoxCache = ((SelectionBoxKey, bool), Option<(vectorcraft_doc::NodeId, vectorcraft_doc::OrientedBox)>);
 
 /// [`CanvasCache::doc_info`]: (document uid, revision, selection only, whether Objects is shown
 /// (and so the paths' area asked for), the Artboard tool's options, whether the installed fonts are
@@ -636,10 +651,24 @@ pub struct SymbolInstances {
 /// [`CanvasCache::print_tiling`]: pages and the inputs of the completed layout.
 pub type PrintTilingCache = (PrintTilingInputs, Arc<Vec<vectorcraft_pdf::TilingPage>>);
 
+/// A paper with the Width and Height kept beside it.
+pub(crate) type FirstPaper = (vectorcraft_pdf::Media, f64, f64);
+
+/// The paper that `doc`, a document of `session` never set up for printing, takes from the session; `None` for one
+/// with print settings. Printing another document can change it without a revision of this one, so what is kept of a
+/// document's print layout has it in its key.
+pub(crate) fn first_paper(session: &vectorcraft_engine::Session, doc: &vectorcraft_doc::Document) -> Option<FirstPaper> {
+    doc.print_setup.is_none().then(|| {
+        let set = session.first_print_settings();
+        (set.media, set.width, set.height)
+    })
+}
+
 /// Layout inputs and the last comparison of the document's held placed files.
 pub struct PrintTilingInputs {
     /// The document uid and revision, PPD stamp, stroke trimming, plug-ins and font layout.
     pub(crate) key: ((u64, u64), Option<crate::print::PpdStamp>, [u64; 3]),
+    pub(crate) first_paper: Option<FirstPaper>,
     /// The process-wide read revision at which the document's placed reads were last checked.
     pub(crate) checked_reads: u64,
     /// The document's full parsed files, including the files that they place.

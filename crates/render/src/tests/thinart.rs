@@ -1,9 +1,9 @@
-//! Art thinner than a pixel of a supersampled export: it shows wherever it lies, no darker than a hairline.
+//! Art thinner than a pixel of a supersampled export can be drawn as dark as its area.
 
 use super::*;
-use vectorcraft_color::{GradientKind, GradientStop};
+use vectorcraft_color::{ContourDirection, ContourGradient, GradientKind, GradientStop};
 use vectorcraft_doc::text::{CharStyle, TypeAntiAlias};
-use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeGradientMode, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeGradientMode, StrokeLayer, WidthProfile};
 
 /// A 100×100 page with `n` on white, exported at one pixel a point.
 fn exported(path: craft_geom::PathData, appearance: Appearance, opts: &RenderOptions) -> Rendered {
@@ -36,6 +36,47 @@ fn across() -> craft_geom::PathData {
     shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0))
 }
 
+/// The share of ink on a 100×100 page of `nodes` exported at `scale` pixels a point.
+fn tone(nodes: Vec<Node>, scale: f64) -> f64 {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    for (i, mut n) in nodes.into_iter().enumerate() {
+        n.id = d.alloc_id();
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    let side = (100.0 * scale).round() as u32;
+    let r = Renderer::new().render(&d, side, side, Affine::scale(scale), &smooth());
+    let ink: f64 = r.pixels.chunks(4).map(|p| f64::from(255 - p[0]) / 255.0).sum();
+    ink / f64::from(side).powi(2)
+}
+
+/// A node filled black.
+fn filled(shape: impl Shape) -> Node {
+    Node::path(vectorcraft_doc::NodeId(0), craft_geom::PathData::from_bezpath(&shape.to_path(1e-3)), Appearance::basic(black(), Paint::None, 0.0))
+}
+
+/// A black line of this `width` down the page at `x`.
+fn stroked(x: f64, width: f64) -> Node {
+    let path = shapes::line(Point::new(x, 0.0), Point::new(x, 100.0));
+    Node::path(vectorcraft_doc::NodeId(0), path, Appearance::basic(Paint::None, black(), width))
+}
+
+/// Where the copies of a shape start that are repeated every `step` points over a page of 100 points.
+fn places(step: f64) -> impl Iterator<Item = f64> + Clone {
+    (0..(100.0 / step) as u32).map(move |i| (f64::from(i) + 0.31) * step)
+}
+
+/// Make eight lines of body text for comparing exports at different scales.
+fn body_text() -> Vec<Node> {
+    (0..8)
+        .map(|i| {
+            let style = CharStyle { size: 10.0, font_family: "Source Sans 3".into(), fill: black(), ..Default::default() };
+            let t = TextObject::point(Point::new(2.0, 12.0 + 12.0 * f64::from(i)), "quick brown foxes jump", style);
+            Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(t)))
+        })
+        .collect()
+}
+
 /// Every column of a line thinner than a quarter of a point shows, on the edge between two rows of
 /// pixels too, as a fill, a stroke, a gradient along a stroke, brush art and a fill moved by an effect.
 #[test]
@@ -60,20 +101,240 @@ fn a_thin_line_shows_in_a_supersampled_export() {
     let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
     let contour = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
     let cases = [
-        ("fill", sliver(), Appearance::basic(black(), Paint::None, 0.0)),
-        ("contour gradient", sliver(), Appearance::basic(contour, Paint::None, 0.0)),
-        ("inside stroke", shapes::rectangle(Rect::new(20.0, 49.93, 80.0, 150.0)), inside()),
-        ("inside stroke of a sliver", sliver(), inside()),
-        ("stroke", across(), stroke(0.1)),
-        ("wider stroke", across(), stroke(0.2)),
-        ("gradient along a stroke", across(), only(along)),
-        ("brush", across(), only(brushed)),
-        ("effect", sliver(), moved),
+        ("fill", sliver(), Appearance::basic(black(), Paint::None, 0.0), 0.2),
+        ("contour gradient", sliver(), Appearance::basic(contour, Paint::None, 0.0), 0.2),
+        ("inside stroke", shapes::rectangle(Rect::new(20.0, 49.93, 80.0, 150.0)), inside(), 0.15),
+        ("inside stroke of a sliver", sliver(), inside(), 0.2),
+        ("stroke", across(), stroke(0.1), 0.1),
+        ("wider stroke", across(), stroke(0.2), 0.2),
+        ("gradient along a stroke", across(), only(along), 0.1),
+        ("brush", across(), only(brushed), 0.15),
+        ("effect", sliver(), moved, 0.2),
     ];
-    for (what, path, appearance) in cases {
-        let (least, most) = range(&exported(path, appearance, &smooth()));
-        assert!(least > 0.1, "{what}: a column has {least} of a pixel of ink");
-        assert!(most < 0.6, "{what}: a column has {most} of a pixel of ink");
+    for (what, path, appearance, width) in cases {
+        assert_as_wide(range(&exported(path, appearance, &smooth())), width, what);
+    }
+}
+
+/// Every column has as much ink, in pixels, as a line of this `width` covers.
+fn assert_as_wide((least, most): (f64, f64), width: f64, what: &str) {
+    assert!(least > 0.8 * width && most < 1.2 * width, "{what}: between {least} and {most} of a pixel in a column, for {width}");
+}
+
+/// A thin line is as dark wherever it lies between the pixels.
+#[test]
+fn a_thin_line_is_as_dark_in_every_place() {
+    for i in 0..16 {
+        let y = 50.0 + f64::from(i) / 16.0;
+        let sliver = exported(shapes::rectangle(Rect::new(20.0, y, 80.0, y + 0.1)), Appearance::basic(black(), Paint::None, 0.0), &smooth());
+        assert_as_wide(range(&sliver), 0.1, &format!("a fill at {y}"));
+        let path = shapes::line(Point::new(20.0, y), Point::new(80.0, y));
+        assert_as_wide(range(&exported(path, Appearance::basic(Paint::None, black(), 0.1), &smooth())), 0.1, &format!("a stroke at {y}"));
+    }
+}
+
+/// A thin stroke inside or outside a closed path is as dark wherever the edge of the path lies.
+#[test]
+fn a_thin_aligned_stroke_is_as_dark_in_every_place() {
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        for i in 0..16 {
+            // The bottom edge of the shape lies below the page.
+            let y = 50.0 + f64::from(i) / 64.0;
+            for (weight, multiplier) in [(0.05, 1.0), (1.0, 0.1)] {
+                let mut st = StrokeLayer::new(black(), weight);
+                st.align = align;
+                if multiplier < 1.0 {
+                    st.profile = Some(WidthProfile { points: vec![(0.0, multiplier, multiplier), (1.0, multiplier, multiplier)] });
+                }
+                let look = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
+                for right in [80.0, 400_000.0] {
+                    let r = exported(shapes::rectangle(Rect::new(20.0, y, right, 150.0)), look.clone(), &smooth());
+                    // Alignment doubles the stroke before clipping, so the remaining side has this width.
+                    assert_as_wide(range(&r), weight * multiplier, &format!("{align:?}, weight {weight}, at {y}, ending at {right}"));
+                }
+            }
+        }
+    }
+}
+
+/// An inside stroke of a canceled fill has no region and draws through the ordinary stroke clip.
+#[test]
+fn an_empty_aligned_region_falls_back_to_the_stroke_clip() {
+    let rect = Rect::new(20.0, 50.0, 80.0, 85.0).to_path(0.0);
+    let mut doubled = rect.clone();
+    doubled.extend(rect);
+    let path = craft_geom::PathData::from_bezpath(&doubled);
+    let mut st = StrokeLayer::new(black(), 0.1);
+    st.align = StrokeAlign::Inside;
+    let region = vectorcraft_doc::stroke_geometry::contour_region_placed(&path, FillRule::EvenOdd, &st, Affine::scale(4.0)).unwrap();
+    assert!(region.is_empty());
+    let mut d = Document::new(100.0, 100.0);
+    let look = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
+    let mut n = Node::path(d.alloc_id(), path, look);
+    if let NodeKind::Path { rule, .. } = &mut n.kind {
+        *rule = FillRule::EvenOdd;
+    }
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let mut r = Renderer::new();
+    r.threads = 0;
+    let before = crate::renderer::STROKES_OUTLINED.get();
+    let img = r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { supersample_by: Some(4), ..smooth() });
+    assert!(crate::renderer::STROKES_OUTLINED.get() > before, "the ordinary stroke outline is used");
+    assert_eq!(range(&img), (0.0, 0.0));
+}
+
+/// Check the tone of aligned strokes with gradients at different positions between pixels.
+#[test]
+fn a_thin_aligned_stroke_with_a_gradient_along_it_is_as_dark_in_every_place() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let width = 0.1;
+    for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
+        for i in 0..16 {
+            let y = 50.0 + f64::from(i) / 64.0;
+            let mut st = StrokeLayer::new(gradient.clone(), width);
+            st.gradient_mode = StrokeGradientMode::Along;
+            st.align = align;
+            let look = Appearance { items: vec![AppearanceItem::Stroke(st)], ..Default::default() };
+            for bottom in [150.0, 400_000.0] {
+                let r = exported(shapes::rectangle(Rect::new(20.0, y, 80.0, bottom)), look.clone(), &smooth());
+                assert_as_wide(range(&r), width, &format!("{align:?} gradient at {y}, ending at {bottom}"));
+            }
+        }
+    }
+}
+
+/// Small type has the share of ink that it has in a large export.
+#[test]
+fn small_type_is_as_dark_as_large_type() {
+    let _fonts = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").to_vec());
+    let large = tone(body_text(), 8.0);
+    assert!(large > 0.05, "the page has type: {large}");
+    for scale in [0.1, 0.15, 0.2, 0.3, 0.5] {
+        let small = tone(body_text(), scale);
+        assert!((small / large - 1.0).abs() < 0.1, "{small} at {scale} pixels a point, {large} at 8");
+    }
+}
+
+/// Rows of dots and lines thinner than a pixel of the larger frame are as dark as the area they cover.
+#[test]
+fn fine_patterns_are_as_dark_as_the_area_they_cover() {
+    let size = 0.2;
+    let at = places(1.0);
+    let n = at.clone().count() as f64;
+    let dot = |x: f64, y: f64| filled(craft_geom::kurbo::Circle::new((x, y), size / 2.0));
+    let line = |x: f64| filled(Rect::new(x, 0.0, x + size, 100.0));
+    let stroke = |x: f64| stroked(x, size);
+    let dots = at.clone().flat_map(|x| at.clone().map(move |y| dot(x, y))).collect();
+    let cases: [(&str, Vec<Node>, f64); 3] = [
+        ("dots", dots, std::f64::consts::FRAC_PI_4 * (size * n / 100.0).powi(2)),
+        ("fills", at.clone().map(line).collect(), size * n / 100.0),
+        ("strokes", at.clone().map(stroke).collect(), size * n / 100.0),
+    ];
+    for (what, nodes, area) in cases {
+        let drawn = tone(nodes, 1.0);
+        assert!((drawn / area - 1.0).abs() < 0.1, "{what}: {drawn} of the page, for {area}");
+    }
+}
+
+/// Strokes that a small export makes far thinner than a pixel stay as light as they are.
+#[test]
+fn strokes_side_by_side_do_not_darken_a_small_export() {
+    let strokes: Vec<Node> = (0..25).map(|i| stroked(4.0 * f64::from(i) + 2.0, 1.0)).collect();
+    for scale in [0.05, 0.1, 0.2] {
+        let drawn = tone(strokes.clone(), scale);
+        assert!((drawn / 0.25 - 1.0).abs() < 0.1, "{drawn} of the page at {scale} pixels a point, for a quarter");
+    }
+}
+
+/// Thin shapes that meet, as the steps of an expanded gradient do, let nothing show between them, in a
+/// layer of many objects too.
+#[test]
+fn thin_strips_that_meet_leave_no_gap() {
+    for width in [0.05, 0.1, 0.2] {
+        let strip = |i: u32| filled(Rect::new(10.0 + f64::from(i) * width, 0.0, 10.0 + f64::from(i + 1) * width, 100.0));
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for i in 0..(80.0 / width) as u32 {
+            let mut n = strip(i);
+            n.id = d.alloc_id();
+            d.insert(Some(layer), i as usize, n).unwrap();
+        }
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &smooth());
+        let lightest = (12..88).map(|x| r.pixel(x, 50)[0]).max();
+        assert_eq!(lightest, Some(0), "strips {width} wide");
+
+        let mut d = Document::new(100.0, 100.0);
+        let mut first = strip(0);
+        first.id = d.alloc_id();
+        let mut second = strip(1);
+        second.id = d.alloc_id();
+        let nested = Node::group(d.alloc_id(), vec![Arc::new(first)]);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(nested), Arc::new(second)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { supersample_by: Some(4), ..smooth() });
+        assert!(r.pixel(10, 50)[0] <= 192, "knockout strips {width} wide cover a whole sample");
+    }
+}
+
+/// A fill past the device limit keeps its tone when cut, or covers a sample row beside another strip.
+#[test]
+fn an_infinite_canvas_keeps_thin_fills_that_reach_past_the_device_limit() {
+    let opts = RenderOptions { supersample_by: Some(4), ..smooth() };
+    for beside in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        for i in 0..(1 + usize::from(beside)) {
+            let y = 50.08 + i as f64 * 0.05;
+            let mut n = filled(Rect::new(20.0, y, 20_000_000_000.0, y + 0.05));
+            n.id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), i, n).unwrap();
+        }
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_as_wide(range(&r), if beside { 0.25 } else { 0.05 }, "thin fills past the device limit");
+    }
+}
+
+/// Check that neighboring contour fills cover a full sample row, including when cut or drawn with the first stop.
+#[test]
+fn contour_gradients_widen_thin_strips_that_meet() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let opts = RenderOptions { supersample_by: Some(4), ..smooth() };
+    for right in [80.0, 400_000.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for i in 0..2 {
+            let y = 50.08 + i as f64 * 0.05;
+            let path = shapes::rectangle(Rect::new(20.0, y, right, 50.08 + (i + 1) as f64 * 0.05));
+            let n = Node::path(d.alloc_id(), path, Appearance::basic(paint.clone(), Paint::None, 0.0));
+            d.insert(Some(layer), i, n).unwrap();
+        }
+        let render = || Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert_as_wide(range(&render()), 0.25, "contour strips");
+        let before = crate::contour_fallbacks();
+        let fallback = crate::with_contour_work_limit(0, render);
+        assert!(crate::contour_fallbacks() > before, "the contour uses its first stop");
+        assert_as_wide(range(&fallback), 0.25, "contour strips using the first stop");
+    }
+}
+
+/// An outward contour that is still thin after expansion keeps its tone as it moves across sample rows.
+#[test]
+fn a_thin_outward_contour_keeps_its_tone() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::BLACK)];
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
+    let distance = 0.04;
+    paint.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
+    let look = Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0);
+    let opts = RenderOptions { supersample_by: Some(4), ..smooth() };
+    for offset in [0.0, 0.0625, 0.125, 0.1875] {
+        let y = 50.0 + offset;
+        let path = shapes::rectangle(Rect::new(20.0, y, 80.0, y + 0.1));
+        let r = exported(path, look.clone(), &opts);
+        assert_as_wide(range(&r), 0.1 + 2.0 * distance, &format!("outward contour at {y}"));
     }
 }
 
@@ -86,8 +347,8 @@ fn a_thin_fill_at_an_angle_has_no_gaps() {
     path.line_to((80.0, 70.1));
     path.line_to((20.0, 30.1));
     path.close_path();
-    let (least, most) = range(&exported(craft_geom::PathData::from_bezpath(&path), Appearance::basic(black(), Paint::None, 0.0), &smooth()));
-    assert!(least > 0.1 && most < 0.6, "between {least} and {most} of a pixel in a column");
+    let r = exported(craft_geom::PathData::from_bezpath(&path), Appearance::basic(black(), Paint::None, 0.0), &smooth());
+    assert_as_wide(range(&r), 0.1, "a slanted fill");
 }
 
 /// A stroke outside a thin fill leaves the fill's own pixels to it, and an inner glow lies on them.
@@ -105,7 +366,7 @@ fn an_outside_stroke_and_an_inner_glow_follow_a_thin_fill() {
     }
     let r = exported(sliver(), look, &smooth());
     let reddest = (40..60).map(|y| r.pixel(50, y)).map(|p| i32::from(p[0]) - i32::from(p[1])).max();
-    assert!(reddest > Some(30), "the red fill shows between the black sides: {reddest:?}");
+    assert!(reddest > Some(5), "the red fill shows between the black sides: {reddest:?}");
 
     let plain = Appearance::basic(red, Paint::None, 0.0);
     assert_eq!(darkest(&exported(sliver(), plain.clone(), &smooth()), 0), Some(255), "a red line on white");
@@ -118,6 +379,41 @@ fn an_outside_stroke_and_an_inner_glow_follow_a_thin_fill() {
         });
         let glowing = exported(sliver(), look, &smooth());
         assert!(darkest(&glowing, 0) < Some(255), "the glow from the {source} darkens it");
+    }
+}
+
+/// Check that an in-place inner glow leaves hard edges enabled for later shapes.
+#[test]
+fn an_inner_glow_on_a_thin_fill_keeps_later_edges_hard() {
+    let draw = |glow| {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        if glow {
+            look.effects.push(Effect {
+                id: "stylize.innerGlow".into(),
+                params: serde_json::json!({ "mode": "normal", "opacity": 100, "blur": 1, "color": "#000000", "source": "center" }),
+                visible: true,
+            });
+        }
+        let sliver = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 19.9, 80.0, 20.1)), look);
+        d.insert(Some(layer), 0, sliver).unwrap();
+        let mut thick = filled(Rect::new(20.0, 60.0625, 80.0, 80.0));
+        thick.id = d.alloc_id();
+        d.insert(Some(layer), 1, thick).unwrap();
+        let mut renderer = Renderer::new();
+        renderer.threads = 0;
+        let opts = RenderOptions { supersample_by: Some(4), ..smooth() };
+        renderer.render(&d, 100, 100, Affine::IDENTITY, &opts)
+    };
+    let plain = draw(false);
+    let glowing = draw(true);
+    assert!(glowing.pixel(50, 20)[0] < plain.pixel(50, 20)[0], "the glow darkens the sliver");
+    assert_eq!(plain.pixel(50, 60), [0, 0, 0, 255], "the hard edge fills the first row");
+    for y in 59..=80 {
+        for x in 19..=80 {
+            assert_eq!(glowing.pixel(x, y), plain.pixel(x, y), "the rectangle at ({x}, {y})");
+        }
     }
 }
 
@@ -156,11 +452,12 @@ fn a_feathered_image_of_a_thin_fill_keeps_its_edges_with_a_hidden_glow() {
     assert!(actual.pixels == expected.pixels, "{:?} {:?}", range(&actual), range(&expected));
 }
 
-/// A dot far smaller than a pixel shows in the corner between four of them.
+/// A dot smaller than a pixel of the larger frame shows in the corner between four of them.
 #[test]
 fn a_tiny_dot_shows_between_pixels() {
-    let r = exported(shapes::rectangle(Rect::new(49.95, 49.95, 50.05, 50.05)), Appearance::basic(black(), Paint::None, 0.0), &smooth());
-    assert!(ink(&r, 49) + ink(&r, 50) > 0.1);
+    let r = exported(shapes::rectangle(Rect::new(49.9, 49.9, 50.1, 50.1)), Appearance::basic(black(), Paint::None, 0.0), &smooth());
+    let drawn = ink(&r, 49) + ink(&r, 50);
+    assert!((drawn - 0.04).abs() < 0.01, "{drawn} of a pixel, for 0.04");
 }
 
 /// A thin translucent fill is painted once.
@@ -174,7 +471,7 @@ fn a_thin_translucent_fill_is_half_as_dark() {
         ink(&exported(shapes::rectangle(Rect::new(20.0, 49.9, 80.0, 50.1)), look, &smooth()), 50)
     };
     let (full, half) = (sliver(1.0), sliver(0.5));
-    assert!(half > 0.0 && (half * 2.0 - full).abs() < 0.05, "{half} at half opacity, {full} at full");
+    assert!(half > 0.08 && (half * 2.0 - full).abs() < 0.03, "{half} at half opacity, {full} at full");
 }
 
 /// Hard edges that the export asked for keep their rule: a pixel is painted when a shape covers at least
@@ -300,8 +597,7 @@ fn thin_live_text_fills_show_on_the_supersampled_grid() {
         for fill in [black(), gradient.clone()] {
             let d = thin_type(TypeAntiAlias::Sharp, fill, object_fill);
             let rendered = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &smooth());
-            let (least, most) = range(&rendered);
-            assert!(least > 0.1 && most < 0.6, "object fill {object_fill}: {least} to {most} pixels of ink");
+            assert_as_wide(range(&rendered), 0.2, &format!("object fill {object_fill}"));
         }
     }
 }

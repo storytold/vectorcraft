@@ -34,7 +34,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
-use self::knockout::{FilledStrokes, knock_out_text_objects};
+use self::knockout::{FilledStrokes, knock_out_text_objects, lines_that_knock_out};
 use crate::import::OutlinedLines;
 use crate::import_text::{LineFacts, OutlineArea, median, outlines_glyph, same_opacity};
 
@@ -137,7 +137,8 @@ fn rebuild_page(
             set_round_stroke(node, lines, pages);
         }
     }
-    let joined = join_paragraphs(nodes, lines, &mut clips);
+    let knocked_out = if knockout { HashSet::new() } else { lines_that_knock_out(nodes, lines, &strokes) };
+    let joined = join_paragraphs(nodes, lines, &knocked_out, &mut clips);
     if !knockout {
         knock_out_text_objects(nodes, lines, &joined, &mut strokes, &mut clips, ids);
     }
@@ -283,7 +284,7 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
 const OPAQUE: f32 = 0.999;
 
 /// Does `xf` slant type, so that the pen of a stroke on its characters leans too?
-fn slants(xf: Affine) -> bool {
+pub(crate) fn slants(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     (a * c + b * d).abs() > 1e-3
 }
@@ -494,10 +495,12 @@ fn box_round(a: OrientedBox, b: OrientedBox) -> OrientedBox {
 }
 
 /// The box round the ink of the glyphs of a line, strokes left out: along its baseline where the line tells
-/// that ([`LineFacts::ink_turned`]), else upright.
+/// that ([`LineFacts::ink_turned`]), else upright. Replacement text that the file's glyphs don't draw counts
+/// as it is laid out ([`LineFacts::undrawn_ink`]).
 fn ink_box(facts: &LineFacts) -> Option<OrientedBox> {
-    let upright = || facts.ink.iter().copied().reduce(|a, b| a.union(b)).map(OrientedBox::aligned);
-    facts.ink_turned.iter().copied().reduce(box_round).or_else(upright)
+    let upright = |ink: &[Rect]| ink.iter().copied().reduce(|a, b| a.union(b)).map(OrientedBox::aligned);
+    let drawn = facts.ink_turned.iter().copied().reduce(box_round).or_else(|| upright(&facts.ink));
+    drawn.into_iter().chain(upright(&facts.undrawn_ink)).reduce(box_round)
 }
 
 /// The box round what type `t`, which tells `facts`, draws: its ink, with its characters' strokes to half
@@ -970,8 +973,8 @@ struct Block {
 /// The lines from `nodes`' first on that share an edge, its angle, font and size, its look
 /// (opacity, blending, appearance) and steps down by one leading after a wrapped line and by
 /// another (the leading and paragraph spacing) after a line ending a paragraph: the block they
-/// make (`None`: the first isn't a line).
-fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Block> {
+/// make (`None`: the first isn't a line). `knocked_out`: the lines whose knockout group ends it ([`joinable`]).
+fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, knocked_out: &HashSet<NodeId>) -> Option<Block> {
     let (head, (t0, f0)) = nodes.first().and_then(|n| Some((n, line(n, lines)?)))?;
     let st = t0.first_style();
     let size = st.size;
@@ -988,7 +991,8 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
     let mut next_takes_last = false;
     let mut runs = t0.runs.len();
     let mut painted = painted_area(head, lines);
-    for n in nodes.iter().skip(1) {
+    let mut joins = joinable(head, lines, knocked_out);
+    for n in nodes.iter().skip(1).take_while(|n| joins(n)) {
         let Some((t, f)) = line(n, lines) else { break };
         if !wraps && leading.is_none() && runs + t.runs.len() > MAX_POINT_RUNS {
             break;
@@ -1377,10 +1381,31 @@ fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) 
     Some((count, point_type(head, texts, b)?))
 }
 
+/// Tells of each line after `head` in turn whether it may be joined with those before it. It may not where the
+/// lines would then be of more than one text object and one of them goes in a knockout group with others of its
+/// text object (`knocked_out`), which such lines can't.
+fn joinable<'a>(head: &Node, lines: &'a HashMap<NodeId, LineFacts>, knocked_out: &'a HashSet<NodeId>) -> impl FnMut(&Node) -> bool + use<'a> {
+    let object = |id: NodeId| lines.get(&id).and_then(|line| line.knockout_object);
+    let first = object(head.id);
+    let mut knocks_out = knocked_out.contains(&head.id);
+    let mut mixed = false;
+    move |n| {
+        knocks_out |= knocked_out.contains(&n.id);
+        mixed |= object(n.id) != first;
+        !(knocks_out && mixed)
+    }
+}
+
 /// Lines of type in a row among `nodes` that were one type object in the file's editor become one
-/// again (see [`join`]). A line's clip to the page (`clips`) goes to that object.
+/// again (see [`join`]). A line's clip to the page (`clips`) goes to that object. `knocked_out`: the lines
+/// that go in a knockout group with others of their text object ([`lines_that_knock_out`]).
 /// → by the id of each such object, those of its lines.
-fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, clips: &mut PageClips) -> HashMap<NodeId, Vec<NodeId>> {
+fn join_paragraphs(
+    nodes: &mut Vec<Arc<Node>>,
+    lines: &HashMap<NodeId, LineFacts>,
+    knocked_out: &HashSet<NodeId>,
+    clips: &mut PageClips,
+) -> HashMap<NodeId, Vec<NodeId>> {
     let mut lines_of = HashMap::new();
     let old = std::mem::take(nodes);
     nodes.reserve(old.len());
@@ -1388,7 +1413,7 @@ fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts
     while let Some(head) = rest.first() {
         // How many nodes are done: one that isn't a line, or the lines of a block.
         let mut done = 1;
-        if let Some(mut b) = block(rest, lines) {
+        if let Some(mut b) = block(rest, lines, knocked_out) {
             let count = b.ys.len();
             if let Some((joined, text)) = join(rest, lines, &mut b) {
                 let mut head = head.clone();

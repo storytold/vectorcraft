@@ -17,6 +17,7 @@ use super::entries::{
     Content, Drawn, FxGeom, Inputs, Kept, KeptMode, Letters, LettersGrid, Made, PaintedWith, PlacedImages, PlacedReach, Reads, RowImages, Shadow,
     ShadowEntry, StackPart, StagePlaces, fx_raster_budget,
 };
+use super::painted::{art_room, centers_on_all, painted_box, without_idle};
 use super::pixels::{FilterReach, crop_budget, cuts_to_outline, pixel_content_budget};
 use super::predicates::{draws_type_rows, evaluates_live, is_container, rasterize_bounds, reads_outside, shifted, snaps_type_rows};
 use super::raster::{
@@ -969,7 +970,7 @@ impl Renderer {
         }
     }
 
-    /// Draw type, an image or a symbol instance `a` with its Rasterize image in the places that the Transform
+    /// Draw `a`, an object that [`stages_art`] finds, with its Rasterize image in the places that the Transform
     /// effects after it put it in. `false`, with nothing drawn, when no Transform effect places an image
     /// of `a` ([`rasterize_stage`]), and for any other object. With `cache`, `a` is held in its document.
     fn draw_staged_object(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>, cache: bool) -> bool {
@@ -986,7 +987,7 @@ impl Renderer {
         true
     }
 
-    /// Draw `stage`, type, an image or a symbol instance that a Rasterize image is made of, in one of the places of that
+    /// Draw `stage`, an object that a Rasterize image is made of the art of ([`stages_art`]), in one of the places of that
     /// image ([`Self::draw_staged`]): its art with its raster effects, or the images that earlier
     /// Transform effects place in it with the raster effects around them
     /// ([`effects::placed_image_group`]). With `kept`, `stage` is kept across frames.
@@ -1232,6 +1233,7 @@ impl Renderer {
             cache: Some(slot),
             reach,
             object: reach,
+            painted: &|| drawn,
             outline: Some(stroke.as_ref().map_or(area, |cut| (&*cut.outline, FillRule::NonZero))),
             letters: None,
             loose,
@@ -1505,9 +1507,14 @@ impl Renderer {
         // of those images.
         let group = placed.as_ref().is_some_and(|images| images.group);
         let measured = group.then(|| self.placed_reach(f, a, cache, clipped));
+        // The pixel filters go by the art without its members that paint nothing.
+        let filters = rfx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_)));
+        let shown = filters.then(|| without_idle(f.symbols, art)).flatten();
+        let shown = shown.as_ref().unwrap_or(art);
+        let placing: &Node = if centers_on_all(&rfx) { art } else { shown };
         let (reach, outline) = match &measured {
             Some((reach, _, outline)) => (*reach, outline.clone()),
-            None => (cull_bounds(f.symbols, art), None),
+            None => (art_room(f.symbols, a, art, placing), None),
         };
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
@@ -1548,7 +1555,7 @@ impl Renderer {
                 let reach = match bounds {
                     Some(b) => reach.union(b),
                     None if measured.is_some() => reach,
-                    None => with_brush_art(f.symbols, art, reach),
+                    None => with_brush_art(f.symbols, placing, reach),
                 };
                 let repeats = self.symbol_repeats(f.symbols, a, &rfx);
                 let seen = std::cell::Cell::new(None);
@@ -1559,6 +1566,7 @@ impl Renderer {
                     cache,
                     reach,
                     object: reach,
+                    painted: &|| if measured.is_some() { None } else { painted_box(f.symbols, shown) },
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
                     letters: (!group).then_some(Letters { art: letters_art(a, art), grid: None, seen: &seen }),
                     loose: false,
@@ -2406,24 +2414,8 @@ impl Renderer {
             return;
         }
         let casting = self.fx_casting;
-        // Only the last MAX_RASTERIZE Rasterize effects are drawn.
-        let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
-        let capped: Vec<RasterFx>;
-        let rfx = if count > MAX_RASTERIZE {
-            let mut left_out = count - MAX_RASTERIZE;
-            capped = rfx
-                .iter()
-                .filter(|fx| {
-                    let out = left_out > 0 && matches!(fx, RasterFx::Rasterize(_));
-                    left_out -= usize::from(out);
-                    !out
-                })
-                .cloned()
-                .collect();
-            &capped[..]
-        } else {
-            rfx
-        };
+        let capped = with_last_rasterizes(rfx);
+        let rfx = &capped[..];
         // Rasterize at the document's raster effects resolution takes it here.
         let resolved: Vec<RasterFx>;
         let rfx = if rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if r.ppi.is_none())) {
@@ -2505,6 +2497,7 @@ impl Renderer {
                     cache: None,
                     reach: content.reach,
                     object: content.object,
+                    painted: content.painted,
                     outline: content.outline,
                     letters: content.letters,
                     loose: content.loose,
@@ -2527,6 +2520,7 @@ impl Renderer {
                     cache: content.cache.filter(|_| !over),
                     reach,
                     object: content.object,
+                    painted: content.painted,
                     outline,
                     letters: content.letters.filter(|_| image.is_none()).map(|l| Letters { grid: l.grid.or(grid), ..l }),
                     loose: content.loose && image.is_none(),
@@ -2736,10 +2730,15 @@ impl Renderer {
             ctx.set_transform(Affine::IDENTITY);
             ctx.push_layer(None, Some(blend_mode(*mode)), Some(*opacity), None, None);
             ctx.set_transform(f.view);
-            // The pixels that the fill paints.
-            let (clip, clip_rule) = self.shown_under(f.view, f, Cow::Borrowed(g), Outline::Fill(rule));
+            // The pixels that the fill paints, with the edges it has there. A mask cuts a glow by alpha.
+            let fine = (!pixels && self.shows_thin(f)).then(|| crate::thin::smooth_clip(f.view, g, Outline::Fill(rule))).flatten();
+            let smooth = fine.is_some();
+            let (clip, clip_rule) = match fine {
+                Some(fine) => (Cow::Owned(fine), rule),
+                None => self.widened(f.view, f, Cow::Borrowed(g), Outline::Fill(rule)),
+            };
             ctx.set_fill_rule(fill_rule(clip_rule));
-            ctx.push_clip_layer(&clip);
+            crate::thin::with_smooth_edges(ctx, smooth, |ctx| ctx.push_clip_layer(&clip));
             let before = content.loose.then(|| self.draw_work());
             // The area that the source of the glow is culled to, which can differ from the frame's.
             let mut visible = f.visible;
@@ -2751,9 +2750,10 @@ impl Renderer {
                 c.set_transform(fr.view);
                 c.push_layer(None, None, None, None, Some(filter));
                 c.set_paint(peniko::Color::BLACK);
-                if !pixels && fr.px > f.px && r.widens(fr) {
-                    // The outline is as thick as the clip, which can be less than a pixel of the coarser
-                    // source: smooth edges keep how much of such a pixel it covers.
+                let smooth_source = smooth || !pixels && fr.px > f.px && r.shows_thin(fr);
+                if smooth_source {
+                    // The outline can be thinner than a pixel, also of a coarser source: smooth edges keep how
+                    // much of such a pixel it covers.
                     c.set_aliasing_threshold(None);
                 }
                 if pixels {
@@ -2793,6 +2793,9 @@ impl Renderer {
                         c.fill_path(&inv);
                     }
                 }
+                if smooth_source {
+                    c.set_aliasing_threshold(crate::AntiAlias::None.threshold());
+                }
                 c.pop_layer();
             });
             self.filter_effect_owner = owner;
@@ -2829,6 +2832,21 @@ impl Renderer {
         // Keep the grid of the content draw for effects after a split.
         content.set_seen_letters_grid(drawn);
     }
+}
+
+/// `rfx` with only the last [`MAX_RASTERIZE`] of its Rasterize effects, the ones that are drawn.
+fn with_last_rasterizes(rfx: &[RasterFx]) -> Cow<'_, [RasterFx]> {
+    let count = rfx.iter().filter(|fx| matches!(fx, RasterFx::Rasterize(_))).count();
+    let mut left_out = count.saturating_sub(MAX_RASTERIZE);
+    if left_out == 0 {
+        return Cow::Borrowed(rfx);
+    }
+    let drawn = rfx.iter().filter(|fx| {
+        let out = left_out > 0 && matches!(fx, RasterFx::Rasterize(_));
+        left_out -= usize::from(out);
+        !out
+    });
+    Cow::Owned(drawn.cloned().collect())
 }
 
 /// How far what `fx` paints around art over `reach` can reach, with raster grid lines `line` apart: a

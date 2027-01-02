@@ -18,6 +18,16 @@ const REPEATER_HANDLES_HINT: &str = "selection.repeater";
 /// The hint of the Reflect tool while Draw the Reflect Axis with One Drag is on.
 const REFLECT_AXIS_HINT: &str = "reflect.axis";
 
+/// The hint of the Rotate tool while a drag turns the selected objects.
+const ROTATE_DRAG_HINT: &str = "rotate.drag";
+
+/// The hint of the Rotate tool while a drag turns only their bounding box.
+const ROTATE_DRAG_BOX_HINT: &str = "rotate.drag.box";
+
+/// The hint of the Rotate tool while a drag has no bounding box for B to turn: one of the reference point, a layer, a
+/// ruler guide or a part of a symbol.
+const ROTATE_NO_BOX_HINT: &str = "rotate.drag.noBox";
+
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
 /// Keys are written as shortcuts are ("Alt+Click"); [`shown_segments`] names them for the platform.
@@ -446,13 +456,41 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Cmd", true),
             (" while dragging a handle to distort or shear", false),
         ],
-        "rotate" | "reflect" | "scale" | "shear" => &[
+        "rotate" => &[
+            ("Click", true),
+            (" to set the reference point  |  ", false),
+            ("Drag", true),
+            (" to transform  |  ", false),
+            ("B", true),
+            (" while dragging to turn only the bounding box  |  ", false),
+            ("Alt+Click", true),
+            (" for exact values", false),
+        ],
+        "reflect" | "scale" | "shear" | ROTATE_NO_BOX_HINT => &[
             ("Click", true),
             (" to set the reference point  |  ", false),
             ("Drag", true),
             (" to transform  |  ", false),
             ("Alt+Click", true),
             (" for exact values", false),
+        ],
+        ROTATE_DRAG_HINT => &[
+            ("B", true),
+            (" to turn only the bounding box  |  ", false),
+            ("Shift", true),
+            (" to turn in steps  |  ", false),
+            ("Alt", true),
+            (" to turn a copy  |  ", false),
+            ("Esc", true),
+            (" to cancel", false),
+        ],
+        ROTATE_DRAG_BOX_HINT => &[
+            ("B", true),
+            (" to turn the artwork again  |  ", false),
+            ("Shift", true),
+            (" to turn in steps  |  ", false),
+            ("Esc", true),
+            (" to cancel", false),
         ],
         REFLECT_AXIS_HINT => &[
             ("Drag", true),
@@ -842,11 +880,19 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 /// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
-    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT, REFLECT_AXIS_HINT]) {
+    let mut seen = std::collections::HashSet::new();
+    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([
+        ANIMATED_ZOOM_HINT,
+        REPEATER_HANDLES_HINT,
+        REFLECT_AXIS_HINT,
+        ROTATE_DRAG_HINT,
+        ROTATE_DRAG_BOX_HINT,
+        ROTATE_NO_BOX_HINT,
+    ]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
-            if !text.is_empty() && !key && !v.contains(&text) {
+            if !text.is_empty() && !key && seen.insert(text) {
                 v.push(text);
             }
         }
@@ -892,6 +938,12 @@ pub(crate) fn tool_hint(tool: &str, animated_zoom: bool) -> Option<Vec<(Cow<'sta
     hint_for(tool).map(shown_segments)
 }
 
+/// A hint's key or gesture word. The `key` context keeps a key apart from a command or an object of the same
+/// name: `Delete` and `Tab` are keys here, and `Type` is what to do.
+fn key_word(text: &'static str) -> &'static str {
+    crate::i18n::tr_ctx(crate::i18n::current(), "key", text)
+}
+
 fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, bool)> {
     segments
         .iter()
@@ -913,29 +965,34 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
                     }
                     if let Some(prefix_len) = pretty.strip_suffix(key).map(str::len) {
                         pretty.truncate(prefix_len);
-                        pretty.push_str(tl!(key));
+                        pretty.push_str(key_word(key));
                     }
                     (Cow::Owned(pretty), bold)
                 }
-                _ => (Cow::Owned(crate::keymap::chord_text(tl!(text))), bold),
+                _ => (Cow::Owned(crate::keymap::chord_text(key_word(text))), bold),
             }
         })
         .collect()
 }
 
-fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
+/// Returns the text the Help Bar shows now and which parts are bold.
+pub(crate) fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
     match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],
         None => {
             // While Cmd is held, the hints of the selection tool it lends. A Repeater's handles take no press with
             // Cmd, Ctrl or Alt held, so the Selection tool then keeps its own hint.
-            let held = crate::canvas::held_mods(ctx);
+            let held = crate::canvas::held_mods_for(app, ctx);
             let tool = app.session.shown_tool_id(&held);
             let modified = held.cmd || held.ctrl || held.alt;
+            let box_only = app.session.tool_rotating_box_only();
             let hint = match tool {
                 "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
                 "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
                 "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
+                "rotate" if box_only == Some(true) => ROTATE_DRAG_BOX_HINT,
+                "rotate" if box_only.is_some() => ROTATE_DRAG_HINT,
+                "rotate" if app.session.tool_busy() => ROTATE_NO_BOX_HINT,
                 _ => tool,
             };
             hint_segments(app, hint)

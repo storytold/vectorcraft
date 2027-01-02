@@ -9,6 +9,13 @@ fn rejects(args: &[&str], message: &str) {
 /// Runs the desktop binary without a display, so on Linux a regression exits with a display
 /// error, which the exact stderr check rejects, instead of opening a window.
 fn rejects_with_env(args: &[&str], env: &[(&str, &str)], message: &str) {
+    // Exact stderr excludes unrelated startup warnings or display errors that could otherwise
+    // make a malformed invocation fail for an unrelated reason.
+    assert_eq!(refusal(args, env), format!("vectorcraft: {message}\n"), "{args:?}");
+}
+
+/// What the desktop binary writes to stderr when it exits instead of starting.
+fn refusal(args: &[&str], env: &[(&str, &str)]) -> String {
     let child = Command::new(crate::bin())
         .args(args)
         .env_remove("DISPLAY")
@@ -27,9 +34,40 @@ fn rejects_with_env(args: &[&str], env: &[(&str, &str)], message: &str) {
     let out = crate::exit_output(child, &format!("{args:?}: the desktop started instead of exiting"));
     assert!(!out.status.success(), "{args:?}");
     assert!(out.stdout.is_empty(), "{args:?}: {:?}", out.stdout);
-    // Exact stderr excludes unrelated startup warnings or display errors that could otherwise
-    // make a malformed invocation fail for an unrelated reason.
-    assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("vectorcraft: {message}\n"), "{args:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// A control port without a folder of each kind stops the app before it starts, and before it creates the token file.
+/// The message names what is missing and has a whole command to copy.
+#[test]
+fn a_control_port_without_both_folders_fails_before_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, token) = (dir.path().to_str().unwrap(), dir.path().join("token"));
+    let token_file = format!("--control-token-file={}", token.display());
+    let (read, write) = (format!("--automation-read-root={folder}"), format!("--automation-write-root={folder}"));
+    /// Arguments, environment, and what the message says is missing.
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)], &'a str);
+    let port: &[(&str, &str)] = &[("VECTORCRAFT_CONTROL_PORT", "7979")];
+    let cases: [Case<'_>; _] = [
+        (&["--control", "7979"], &[], "neither was given"),
+        (&["--control", "7979", &read], &[], "--automation-write-root is missing"),
+        (&["--control", "7979", &write], &[], "--automation-read-root is missing"),
+        (&[], port, "neither was given"),
+        (&["--control", "7979"], &[("VECTORCRAFT_AUTOMATION_READ_ROOT", folder)], "--automation-write-root is missing"),
+    ];
+    for (args, env, missing) in cases {
+        let error = refusal(&[args, &[token_file.as_str()]].concat(), env);
+        assert!(error.starts_with("vectorcraft: --control (or VECTORCRAFT_CONTROL_PORT) needs "), "{args:?}: {error}");
+        assert!(error.contains(missing), "{args:?}: {error}");
+        let example = error.lines().nth(2).unwrap_or_default();
+        for part in [" --control 7979 ", "--automation-read-root", "--automation-write-root"] {
+            assert!(example.contains(part), "{args:?}: {error}");
+        }
+        assert!(!token.exists(), "{args:?}");
+    }
+    let gone = dir.path().join("gone");
+    let error = refusal(&["--control", "7979", &read, &format!("--automation-write-root={}", gone.display())], &[]);
+    assert!(error.contains("cannot open the automation write root"), "{error}");
 }
 
 #[test]

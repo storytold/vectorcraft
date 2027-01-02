@@ -17,7 +17,7 @@ use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, recolor_node, replace_links};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, Node, NodeKind};
 
 use crate::addons::duotone::{Duotone, SwatchKinds};
 use crate::member_images::Spread;
@@ -466,6 +466,19 @@ impl ColorVisitor for Live<'_, '_> {
 /// of a blend that holds instances keep all their adjustments and get the outer ones in the same way, so
 /// that each step mixes the paints of its keys before they are adjusted.
 pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut ImageHook<'_>, has_image: &dyn Fn(&str) -> bool) -> Option<Node> {
+    adjust_keeping_places(n, outer, swatches, images, has_image, false)
+}
+
+/// [`adjust`] that with `hide` keeps the adjustments it applies in their lists, hidden, so that the effects
+/// after them keep their places there.
+fn adjust_keeping_places(
+    n: &Node,
+    outer: &[Effect],
+    swatches: &SwatchKinds,
+    images: &mut ImageHook<'_>,
+    has_image: &dyn Fn(&str) -> bool,
+    hide: bool,
+) -> Option<Node> {
     let mut m: Option<Node> = None;
     let keeps_keys = matches!(n.kind, NodeKind::Blend { .. }) && holds_instance(n);
     if !keeps_keys && let Some(ch) = n.children() {
@@ -473,10 +486,10 @@ pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut I
             let new = if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
                 // The adjustments of its top fill change the paint that stains it.
                 let mut new = None;
-                adjust_rows(c, &mut new, swatches, false);
+                adjust_rows(c, &mut new, swatches, hide);
                 new
             } else {
-                adjust(c, &[], swatches, images, has_image)
+                adjust_keeping_places(c, &[], swatches, images, has_image, hide)
             };
             if let Some(new) = new
                 && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
@@ -485,15 +498,18 @@ pub fn adjust(n: &Node, outer: &[Effect], swatches: &SwatchKinds, images: &mut I
             }
         }
     }
-    adjust_type_frame(n, &mut m, swatches);
-    adjust_rows(n, &mut m, swatches, false);
+    adjust_type_frame(n, &mut m, swatches, hide);
+    adjust_rows(n, &mut m, swatches, hide);
     let adjustments: Vec<Effect> = n.appearance.effects.iter().chain(outer).filter(|e| visible_adjustment(e)).cloned().collect();
     if let Some(map) = color_map(&adjustments) {
         let mm = m.get_or_insert_with(|| n.clone());
-        mm.appearance.effects.retain(|e| !is_adjustment(&e.id));
+        take_off(&mut mm.appearance.effects, hide);
         show_color_masks(mm, has_image);
         crate::marks::keeping_marks(mm, |mm| {
             recolor_around_instances(mm, &adjustments, &mut Live { map: &map, swatches, images });
+            recolor_gradient_art_in(mm, &mut |whole| {
+                recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches, images });
+            });
         });
     }
     m
@@ -559,15 +575,30 @@ pub(crate) fn solid_source_recolored(doc: Option<&Document>, n: &Node, own: bool
     adjust_rows(n, &mut m, &swatches, true);
     if let Some(map) = own {
         let images = &mut |_: &str, _: &ColorMap, _: bool| None;
-        recolor_node(m.get_or_insert_with(|| n.clone()), Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
+        let changed = m.get_or_insert_with(|| n.clone());
+        recolor_node(changed, Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
+        recolor_gradient_art_in(changed, &mut |whole| {
+            recolor_node(whole, Reach::ALL, &mut Live { map: &map, swatches: &swatches, images });
+        });
     }
     m
 }
 
+/// Take the color adjustments off `effects`, or with `hide` keep them there hidden.
+fn take_off(effects: &mut Vec<Effect>, hide: bool) {
+    if hide {
+        effects.iter_mut().filter(|e| is_adjustment(&e.id)).for_each(|e| e.visible = false);
+    } else {
+        effects.retain(|e| !is_adjustment(&e.id));
+    }
+}
+
 /// `n`, plain art that a 3D effect builds solids from, with the color adjustments in it applied, its own
-/// included, and without them. `None` when it has none. Swatches are those of `doc`.
+/// included. They stay in their lists, hidden, so that the other effects there keep their places. `None`
+/// when it has none. Swatches are those of `doc`.
 pub(crate) fn member_recolored(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    adjust(n, &[], &|name| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name)), &mut |_, _, _| None, &|_| false)
+    let swatches = |name: &str| doc.and_then(|d| crate::addons::duotone::swatch_kind(d, name));
+    adjust_keeping_places(n, &[], &swatches, &mut |_, _, _| None, &|_| false, true)
 }
 
 /// `n` with the color adjustments of its fills and strokes applied, or `None` when they have none.
@@ -583,8 +614,41 @@ fn holds_adjusted_rows(n: &Node) -> bool {
 }
 
 /// Does `n` or an object in it have a visible color adjustment?
-fn holds_adjustment(n: &Node) -> bool {
+pub fn holds_adjustment(n: &Node) -> bool {
     has_adjustment(n) || n.children().into_iter().flatten().any(|c| holds_adjustment(c))
+}
+
+/// Hide the color adjustments of `n` and of the objects in it, those of fills, strokes and the frames or
+/// paths of type included: for art in the ink of a print plate, whose adjustments belong to its source
+/// colors. The art of opacity masks keeps its colors on a plate, and its adjustments.
+pub fn hide_adjustments(n: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        has_adjustment(n) || frame(n).is_some_and(adjusts) || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    fn frame(n: &Node) -> Option<&Appearance> {
+        if let NodeKind::Text(text) = &n.kind { text.type_path_paint.as_deref() } else { None }
+    }
+    fn adjusts(a: &Appearance) -> bool {
+        a.effects.iter().chain(a.items.iter().flat_map(AppearanceItem::effects)).any(visible_adjustment)
+    }
+    fn hide(a: &mut Appearance) {
+        take_off(&mut a.effects, true);
+        a.items.iter_mut().for_each(|item| take_off(item.effects_mut(), true));
+    }
+    if has_adjustment(n) {
+        hide(&mut n.appearance);
+    }
+    if frame(n).is_some_and(adjusts)
+        && let NodeKind::Text(text) = &mut n.kind
+        && let Some(paint) = text.type_path_paint.as_deref_mut()
+    {
+        hide(paint);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if holds(c) {
+            hide_adjustments(Arc::make_mut(c));
+        }
+    }
 }
 
 /// Apply row adjustments to the drawn paints and the paints kept for generated art. The adjustments are
@@ -602,12 +666,33 @@ fn adjust_rows(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds, hide: boo
         }
         if let Some(it) = changed.appearance.items.get_mut(i) {
             map_row(it, &map, swatches);
-            if hide {
-                it.effects_mut().iter_mut().filter(|e| is_adjustment(&e.id)).for_each(|e| e.visible = false);
-            } else {
-                it.effects_mut().retain(|e| !is_adjustment(&e.id));
-            }
+            take_off(it.effects_mut(), hide);
         }
+        // The one fill or stroke of a piece that a clipping path cut follows the whole shape with its gradient.
+        recolor_gradient_art(changed, &mut |whole| {
+            whole.appearance.items.iter_mut().for_each(|item| map_row(item, &map, swatches));
+        });
+    }
+}
+
+/// Run `recolor` on the whole shape that the gradient of `n` follows
+/// ([`vectorcraft_doc::NodeExtras::gradient_art`]), when `n` is a piece with one.
+fn recolor_gradient_art(n: &mut Node, recolor: &mut dyn FnMut(&mut Node)) {
+    if n.extras().gradient_art.is_some()
+        && let Some(whole) = n.extras_mut().gradient_art.as_mut()
+    {
+        recolor(Arc::make_mut(whole));
+    }
+}
+
+/// Run `recolor` on the whole shapes that the gradients in `n` follow ([`recolor_gradient_art`]).
+fn recolor_gradient_art_in(n: &mut Node, recolor: &mut dyn FnMut(&mut Node)) {
+    fn holds(n: &Node) -> bool {
+        n.extras().gradient_art.is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    recolor_gradient_art(n, recolor);
+    for c in n.children_mut().into_iter().flatten().filter(|c| holds(c)) {
+        recolor_gradient_art_in(Arc::make_mut(c), recolor);
     }
 }
 
@@ -625,7 +710,7 @@ fn map_row(item: &mut AppearanceItem, map: &ColorMap, swatches: &SwatchKinds) {
 }
 
 /// Apply the adjustments of the frame or path of type `n`: those of its fills and strokes, then its own.
-fn adjust_type_frame(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
+fn adjust_type_frame(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds, hide: bool) {
     let NodeKind::Text(text) = &n.kind else { return };
     let Some(frame) = text.type_path_paint.as_deref() else { return };
     let own = color_map(&frame.effects);
@@ -637,14 +722,14 @@ fn adjust_type_frame(n: &Node, m: &mut Option<Node>, swatches: &SwatchKinds) {
     for item in &mut frame.items {
         if let Some(map) = color_map(item.effects()) {
             map_row(item, &map, swatches);
-            item.effects_mut().retain(|e| !is_adjustment(&e.id));
+            take_off(item.effects_mut(), hide);
         }
         if let Some(map) = &own {
             map_row(item, map, swatches);
         }
     }
     if own.is_some() {
-        frame.effects.retain(|e| !is_adjustment(&e.id));
+        take_off(&mut frame.effects, hide);
     }
 }
 
@@ -709,7 +794,8 @@ pub(crate) fn outlines_unrecolored(n: &Node) -> bool {
 /// in a group whose copies carry Crop Marks and can keep type as type: the marks above such copies are not
 /// told apart from the art, and would take the adjustments.
 ///
-/// Without a document, only a later path-only effect identifies a Rendered fallback.
+/// Without a document, only a later path-only effect identifies a Rendered fallback, and an instance whose
+/// Transform effects ask for more copies than an image can have places none.
 pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
     /// Is `n` a group or layer with an effect that combines its members or reshapes the instances in it?
     fn reshapes(n: &Node) -> bool {
@@ -720,9 +806,9 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
     /// symbol instance that they, or those of its active fill or stroke, turn into paths when the objects
     /// around it give it the places `around`? An instance whose Transform effects place its Rasterize image
     /// stays one.
-    fn becomes_paths(n: &Node, around: Spread) -> bool {
+    fn becomes_paths(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
         match n.kind {
-            NodeKind::SymbolInstance { .. } => crate::reshape::has_own_effects_art(n) && !crate::member_images::may_place_own_images(n, around),
+            NodeKind::SymbolInstance { .. } => crate::reshape::has_own_effects_art(n) && !crate::member_images::may_place_own_images(doc, n, around),
             NodeKind::PlacedDocument(_) => crate::has_geometry(&n.appearance.effects),
             _ => has_inline_graphics(n),
         }
@@ -749,7 +835,7 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
         // An instance in a live object places no images.
         let around = if vectorcraft_doc::live::is_live(n) { Spread::MANY } else { around.in_group(n) };
         n.children().into_iter().flatten().any(|c| {
-            if reshapes(c) || becomes_paths(c, around) || reshapes_shown(c) {
+            if reshapes(c) || becomes_paths(doc, c, around) || reshapes_shown(c) {
                 return true;
             }
             if !solids.rendered && crate::exports_three_d(c) {
@@ -779,18 +865,18 @@ pub fn adjusts_evaluated_art(doc: Option<&Document>, n: &Node) -> bool {
 /// ([`crate::member_images::may_place_own_images`])? The canvas keeps those instances and recolors what
 /// they draw, so when the color adjustments of `n` recolor its evaluated art
 /// ([`adjusts_evaluated_art`]), the art to recolor is that of [`crate::drawn_container`].
-pub(crate) fn moves_placed_instances(n: &Node) -> bool {
+pub(crate) fn moves_placed_instances(doc: Option<&Document>, n: &Node) -> bool {
     /// Does `n`, with the places `around` that the objects around it give it, hold such an instance outside
     /// live objects?
-    fn holds_placed(n: &Node, around: Spread) -> bool {
+    fn holds_placed(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
         if vectorcraft_doc::live::is_live(n) {
             return false;
         }
         let around = around.in_group(n);
-        let placed = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::member_images::may_place_own_images(c, around);
-        n.children().into_iter().flatten().any(|c| placed(c) || holds_placed(c, around))
+        let placed = |c: &Node| matches!(c.kind, NodeKind::SymbolInstance { .. }) && crate::member_images::may_place_own_images(doc, c, around);
+        n.children().into_iter().flatten().any(|c| placed(c) || holds_placed(doc, c, around))
     }
-    !crate::has_pathfinder(n) && !crate::group::reaches_instances(&n.appearance.effects) && holds_placed(n, Spread::ONE)
+    !crate::has_pathfinder(n) && !crate::group::reaches_instances(&n.appearance.effects) && holds_placed(doc, n, Spread::ONE)
 }
 
 /// The art that the effects of group or layer `n` make of it ([`crate::evaluate_container`]), for
@@ -798,7 +884,7 @@ pub(crate) fn moves_placed_instances(n: &Node) -> bool {
 /// effects place its Rasterize image then stays an instance in the art, as on the canvas
 /// ([`crate::drawn_container`]), and takes the color adjustments with the rest of the art.
 pub fn evaluate_to_adjust(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    let placing = moves_placed_instances(n) && adjusts_evaluated_art(doc, n);
+    let placing = moves_placed_instances(doc, n) && adjusts_evaluated_art(doc, n);
     if placing { crate::drawn_container(doc, n) } else { crate::evaluate_container(doc, n) }
 }
 
@@ -1032,6 +1118,16 @@ pub fn with_recolored_images<R>(each: RecoloredImage, f: impl FnOnce() -> R) -> 
     }
     let _restore = Restore(RECOLORED.replace(Some(each)));
     f()
+}
+
+/// What [`with_recolored_images`] set on this thread, for [`crate::carry`].
+pub(crate) fn recolored_images() -> Option<RecoloredImage> {
+    RECOLORED.get()
+}
+
+/// Calls `each` for recolored images on this thread ([`recolored_images`]).
+pub(crate) fn set_recolored_images(each: Option<RecoloredImage>) {
+    RECOLORED.set(each);
 }
 
 #[cfg(test)]

@@ -212,6 +212,8 @@ fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option
 /// express so a successful export never silently drops a layout rule.
 /// Export writes `vert` rules only while vertical writing is on.
 pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<String, String> {
+    use crate::kerning::{Direction, direction, runs_right_to_left};
+
     if !features.fractions.trim().is_empty()
         || !features.base_anchors.trim().is_empty()
         || !features.mark_anchors.trim().is_empty()
@@ -239,8 +241,12 @@ pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Resu
     }
     let pairs = crate::design::parse_pairs(pairs)?;
     if !pairs.is_empty() {
+        let rtl_text = mapped.iter().any(|&ch| direction(ch) == Some(Direction::RightToLeft));
         let mut statements = Vec::new();
         for (left, right, adjustment) in pairs {
+            if runs_right_to_left(direction(left), direction(right), rtl_text) {
+                return Err("Feature-file export does not yet support kerning pairs in text from right to left.".into());
+            }
             let rule = Rule::Pair { left: mapped_name(mapped, left)?, right: mapped_name(mapped, right)?, adjustment };
             statements.push(Statement { rule, location: None });
         }

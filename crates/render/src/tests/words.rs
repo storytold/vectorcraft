@@ -127,6 +127,11 @@ fn nodes_thumbnails_and_swatches_in_words_hold_the_bytes_of_the_same_renders_in_
         let bytes = Renderer::new().render_node(&d, n, 53, 41, view).expect("a node render");
         let words = Renderer::new().render_node_words(&d, n, 53, 41, view).expect("a node render");
         same_bytes(&words, &bytes, &format!("node {i}"));
+        let outline = RenderOptions { outline: true, ..Default::default() };
+        let bytes = Renderer::new().render_node_with(&d, n, 53, 41, view, &outline).expect("a node render");
+        let outlined = Renderer::new().render_node_words_with(&d, n, 53, 41, view, &outline).expect("a node render");
+        same_bytes(&outlined, &bytes, &format!("node {i} in outline"));
+        assert!(outlined.pixels != words.pixels, "node {i}: the options change how it draws");
         for (what, background, opts) in [
             ("transparent", None, RenderOptions::default()),
             ("on white", Some([255; 4]), RenderOptions::default()),

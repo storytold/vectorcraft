@@ -219,6 +219,54 @@ fn choose_for_ellipses(app: &mut VectorcraftApp, tool: &str) {
     }
 }
 
+/// Open and then Slice puts each selected shape's own cut back, with the Selection tool and with a shape tool, whose
+/// options keep the angles the fields show.
+#[test]
+fn open_and_slice_again_keeps_each_shapes_cut() {
+    let slice = |x: f64, start: f64, end: f64| {
+        let params = json!({"x": x, "y": 20, "width": 100, "height": 60, "startAngle": start, "endAngle": end, "arcMode": "pie"});
+        ("addon.shapes.ellipse", params)
+    };
+    for tool in ["selection", "ellipse", "box3d"] {
+        let (mut app, ids @ [a, b]) = drawn([slice(20.0, 30.0, 200.0), slice(200.0, 40.0, 120.0)]);
+        choose_for_ellipses(&mut app, tool);
+        let mut panel = bar(app);
+        select(&mut panel, &ids);
+        let before = steps(&panel);
+        for (name, mode) in [("Open", EllipseMode::Whole), ("Slice", EllipseMode::Slice)] {
+            panel.click_role(name, Role::RADIO_BUTTON);
+            panel.frame();
+            assert_eq!(arc(&panel, a), ((30.0, 200.0), mode), "{tool}: {name}");
+            assert_eq!(arc(&panel, b), ((40.0, 120.0), mode), "{tool}: {name}");
+        }
+        assert_eq!(steps(&panel), before + 2, "{tool}");
+        if tool == "box3d" {
+            let options = panel.app().session.tool_options();
+            assert_eq!((&options["arcStart"], &options["arcEnd"], &options["arcMode"]), (&json!(30.0), &json!(200.0), &json!("pie")));
+        }
+    }
+}
+
+/// The tool's options keep the angles of a cut through Open when nothing is selected, and a tool that never cut starts
+/// with the first cut.
+#[test]
+fn open_and_slice_again_keeps_the_tools_cut() {
+    for (angles, opened, sliced) in [((30.0, 200.0), (30.0, 200.0), (30.0, 200.0)), ((40.0, 40.0), (0.0, 0.0), (0.0, 270.0))] {
+        let (mut app, []) = drawn([]);
+        choose_for_ellipses(&mut app, "box3d");
+        for (key, value) in [("arcStart", json!(angles.0)), ("arcEnd", json!(angles.1)), ("arcMode", json!("pie"))] {
+            app.run("tool.setOption", json!({ "key": key, "value": value })).unwrap();
+        }
+        let mut panel = bar(app);
+        for (name, mode, (start, end)) in [("Open", "whole", opened), ("Slice", "pie", sliced)] {
+            panel.click_role(name, Role::RADIO_BUTTON);
+            panel.frame();
+            let options = panel.app().session.tool_options();
+            assert_eq!((&options["arcStart"], &options["arcEnd"], &options["arcMode"]), (&json!(start), &json!(end), &json!(mode)), "{name}");
+        }
+    }
+}
+
 #[test]
 fn editing_a_slice_with_its_tool_sets_the_mode_for_future_shapes() {
     let (mut app, [id]) = drawn([("addon.shapes.ellipse", json!({"x": 20, "y": 20, "width": 100, "height": 60, "endAngle": 90, "arcMode": "pie"}))]);

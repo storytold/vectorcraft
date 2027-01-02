@@ -178,8 +178,8 @@ cd vectorcraft
 
 cargo run --release -p vectorcraft                          # desktop app
 cargo run --release -p vectorcraft -- examples/dusk-poster.vectorcraft
-cargo run --release -p vectorcraft -- --control 7979        # + JSON control channel
-cargo run --release -p vectorcraft-cli -- mcp               # MCP server (stdio)
+cargo run --release -p vectorcraft -- --control 7979 --automation-read-root examples --automation-write-root . # + JSON control channel
+cargo run --release -p vectorcraft-cli -- mcp --automation-read-root examples --automation-write-root . # MCP server (stdio)
 cargo run --release -p vectorcraft-cli -- run --in examples/ribbons.vectorcraft --export out.pdf   # headless batch
 cargo run --release -p vectorcraft-cli -- bench examples/neon-drive.vectorcraft                   # render timing
 cargo xtask bundle                                        # dist/VectorCraft.app (macOS)
@@ -220,18 +220,19 @@ Cargo's `bin` folder with its fonts compiled in, and release packages ship it be
 `Remove-Item Env:VECTORCRAFT_EMBED_FONTS` (see [`docs/mcp.md`](docs/mcp.md#from-a-checkout)).
 
 To let the agent work in the open VectorCraft window, turn on agents in *Edit › Preferences › AI Integrations*
-(*Let AI agents use this window* and Allow Agent Control on) and register plain `mcp`. **Copy Setup Command** on
-that page copies this command with your install's path in it:
+(*Let AI agents use this window* and Allow Agent Control on) and register `mcp` with a folder to open files from
+and one to save them to, both existing absolute paths. `mcp` does not start with only one of them, and it starts with
+neither only while *Let agents use files outside their folders* is on in that page, which is off by default. **Copy Setup
+Command** on that page copies this command with your install's path and your agent folders in it:
 
 ```sh
-claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp
+claude mcp add --scope user vectorcraft -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
-To run without a window and keep the agent to one project's files, give both folders, as existing absolute
-paths:
+To run without a window, add `--headless`:
 
 ```sh
-claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --automation-read-root /work/project --automation-write-root /work/project/out
+claude mcp add vectorcraft-headless -- /absolute/path/to/vectorcraft-cli mcp --headless --automation-read-root /work/project --automation-write-root /work/project/out
 ```
 
 The details are in [`docs/mcp.md`](docs/mcp.md) and [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -242,18 +243,18 @@ VectorCraft is under active development. [**ROADMAP.md**](ROADMAP.md) has the st
 and what's next; [`docs/target-app-parity.md`](docs/target-app-parity.md) the full parity assessment and
 [`docs/gaps.md`](docs/gaps.md) the ranked list of what's missing.
 
-**Current main status (2026-12-22 UTC):** recent merged work includes the standalone
+**Current main status (2026-12-31 UTC):** recent merged work includes the standalone
 Quick Actions panel, Expand in the canvas context menu, timed Hold shortcuts,
 smart connectors, SVG Source editing for selected attributes, and Retype font
-ranking for readable raster lettering. Of nine tracked feature requests, seven
-are closed and two have partial implementations. See the
-[current feature review](docs/target-app-parity.md#current-status-review-2026-12-28)
+ranking for readable raster lettering. Of nine tracked feature requests, eight
+are closed and one has a partial implementation. See the
+[current feature review](docs/target-app-parity.md#current-status-review-2026-12-31)
 and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
 These describe the source on main and work in review; check the release notes
 for the features in a distributed build.
 
-**Last scored assessment (2026-12-28): alpha.** About 99% of core menu items, tools, effects and formats exist
-(every menu item does something), feature depth is ~98%, and we estimate ~75% ready for real work for a mainstream illustrator (also ~75% for full Illustrator use, including hardware, stability, and localization): everyday
+**Last scored assessment (2026-12-31): alpha.** About 99% of core menu items, tools, effects and formats exist
+(every menu item does something), feature depth is ~98%, and we estimate ~75% ready for real work for a mainstream illustrator (~77% for full Illustrator use, including hardware, stability, and localization): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
 files (SVG, PDF and PDF-compatible `.ai` with PDF/X, legacy version 7 `.ai` keeping layers, groups and type, EPS, DXF, EMF/WMF, raster formats, PSD out, PSD/PSB opened with their layers and placed as their merged image, JPEG XL in and out, Print, Package).
@@ -269,7 +270,7 @@ The interface
 is available in languages such as English, German, Japanese, Korean, Vietnamese, Traditional and Simplified Chinese, Spanish, French, Hungarian, Italian, Polish, Brazilian Portuguese, Russian, Swedish, Ukrainian, Finnish, Bulgarian, Greek, Czech, Georgian and Catalan;
 [localization-parity.md](docs/localization-parity.md) has the details.
 The scores are self-assessed from our code against public documentation. The scores and lists count a feature as finished when its code is
-written, also while its pull request is open. The scores also count what is being built for 0.28.0. A build can therefore lack some of it;
+written, also while its pull request is open. The scores also count what is being built for 0.28.0. Generative AI counts as 50% done: tools that use AI models are being built on the shared craft-libs crates. VectorCraft has none of them yet. A build can therefore lack some of it;
 [target-app-parity.md](docs/target-app-parity.md#how-this-was-measured-2026-10-10) explains how far to trust them.
 
 All 57 approximated Photoshop-style raster filters are available. The Effect Gallery includes filter thumbnails and an in-dialog preview.
@@ -342,12 +343,15 @@ Choose `aarch64` for Apple silicon or `x86_64` for Intel wherever the filename u
 
 | Format | x86_64 | aarch64 (ARM64) | Notes |
 |---|---|---|---|
-| AppImage | `vectorcraft-<ver>-linux-x86_64.AppImage` | `vectorcraft-<ver>-linux-aarch64.AppImage` | Runs anywhere; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
+| AppImage | `vectorcraft-<ver>-linux-x86_64.AppImage` | `vectorcraft-<ver>-linux-aarch64.AppImage` | Needs glibc 2.35 or newer; updates itself with [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) (`.zsync` files) |
 | Flatpak | `vectorcraft-<ver>-linux-x86_64.flatpak` | `vectorcraft-<ver>-linux-aarch64.flatpak` | Sandboxed; `flatpak install --user <file>` |
 | Debian/Ubuntu | `vectorcraft-<ver>-linux-x86_64.deb` | `vectorcraft-<ver>-linux-aarch64.deb` | |
 | Fedora/RHEL/openSUSE | `vectorcraft-<ver>-linux-x86_64.rpm` | `vectorcraft-<ver>-linux-aarch64.rpm` | |
 | Arch Linux | `vectorcraft-<ver>-linux-x86_64.pkg.tar.zst` | `vectorcraft-<ver>-linux-aarch64.pkg.tar.zst` | |
-| Tarball | `vectorcraft-<ver>-linux-x86_64.tar.gz` | `vectorcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere |
+| Tarball | `vectorcraft-<ver>-linux-x86_64.tar.gz` | `vectorcraft-<ver>-linux-aarch64.tar.gz` | Unpack anywhere; needs glibc 2.35 or newer |
+
+On X11, the AppImage and the tarball need the system's `libxkbcommon-x11` library
+(`libxkbcommon-x11-0` on Debian, Ubuntu and openSUSE). The other packages install it or contain it.
 
 The AppImage also holds the command-line tool. Start it with a leading `--cli`, for example
 `./vectorcraft-<ver>-linux-x86_64.AppImage --cli --help`. For an MCP client, register the AppImage's
@@ -356,16 +360,17 @@ absolute path followed by `--cli` and the `mcp` arguments from
 AppImage named `vectorcraft-cli` starts the command-line tool too.
 
 RISC-V (riscv64) packages are `vectorcraft-<ver>-linux-riscv64.deb`,
-`vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`.
+`vectorcraft-<ver>-linux-riscv64.rpm`, and `vectorcraft-<ver>-linux-riscv64.tar.gz`. They need glibc
+2.39 or newer.
 
 ### FreeBSD
 
 Prebuilt FreeBSD release archives target FreeBSD 15.1 or newer; FreeBSD 14.x is not supported by these builds.
 
-| Build | File |
-|---|---|
-| x86_64 | `vectorcraft-<ver>-freebsd-x86_64.tar.gz` |
-| aarch64 (ARM64) | `vectorcraft-<ver>-freebsd-aarch64.tar.gz` |
+| Build | Package | Archive |
+|---|---|---|
+| x86_64 | `vectorcraft-<ver>-freebsd-x86_64.pkg` | `vectorcraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 (ARM64) | `vectorcraft-<ver>-freebsd-aarch64.pkg` | `vectorcraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 

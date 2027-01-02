@@ -746,8 +746,10 @@ impl Tool for LivePaintBucketTool {
                                 )]
                             });
                         }
-                        if crate::xform::eyedropper::has_sampleable_paint(cx, source) {
-                            vec![Action::Exec("appearance.copyFrom".into(), json!({ "source": source.0, "defaultsOnly": true }))]
+                        if crate::xform::eyedropper::has_sampleable_paint(cx, source, p) {
+                            let mut params = crate::xform::eyedropper::source_params(cx, source, p);
+                            params["defaultsOnly"] = json!(true);
+                            vec![Action::Exec("appearance.copyFrom".into(), params)]
                         } else {
                             vec![]
                         }

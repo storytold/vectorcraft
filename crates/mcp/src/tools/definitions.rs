@@ -81,12 +81,25 @@ fn mods_schema() -> Value {
     })
 }
 
+/// [`mods_schema`] for a pointer event, which also takes `space`.
+fn pointer_mods_schema() -> Value {
+    let mut schema = mods_schema();
+    schema["properties"]["space"] = json!({"type": "boolean", "description": "The Space bar held during the gesture"});
+    schema
+}
+
 fn obj(props: Value, required: &[&str]) -> Value {
     let mut o = json!({"type": "object", "properties": props, "additionalProperties": false});
     if !required.is_empty() {
         o["required"] = json!(required);
     }
     o
+}
+
+/// The schema of a pointer event, requiring `x` and `y` of every kind but `leave`.
+fn placed_unless_leaving(mut event: Value) -> Value {
+    event["anyOf"] = json!([{"properties": {"kind": {"enum": ["leave"]}}}, {"required": ["x", "y"]}]);
+    event
 }
 
 /// The extension of each format Save writes, in [`SAVE_FORMATS`] order.
@@ -136,6 +149,13 @@ pub fn tool_definitions() -> Vec<Value> {
                 &["steps"],
             ),
             false,
+        ),
+        tool(
+            "list_documents",
+            "List Open Documents",
+            "Read the current session's open documents in tab order: {documents: [{index, title, dirty}], activeIndex}. The zero-based indices are those used by document.activate; the titles are the displayed tab titles, not file paths. Returns an empty list and null activeIndex when none are open. Does not activate or edit a document.",
+            empty(),
+            true,
         ),
         tool(
             "doc_inspect",
@@ -225,21 +245,21 @@ pub fn tool_definitions() -> Vec<Value> {
                     "events": {
                         "type": "array",
                         "minItems": 1,
-                        "items": obj(json!({
-                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "doubleclick", "tripleclick"]},
-                            "x": num("Document x (pt)"),
-                            "y": num("Document y (pt)"),
-                            "mods": mods_schema(),
+                        "items": placed_unless_leaving(obj(json!({
+                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "leave", "doubleclick", "tripleclick"], "description": "leave: the pointer leaves the canvas, which ends the hover a move began. While the button is held it does nothing"},
+                            "x": num("Document x (pt). Required, except for leave"),
+                            "y": num("Document y (pt). Required, except for leave"),
+                            "mods": pointer_mods_schema(),
                             "backquote": {"type": "boolean", "description": "Backquote held for this event: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                             "pressure": num("Pen pressure 0..1 (default 1): the Liquify tools' intensity with Use Pressure Pen on, and the pressure the Paintbrush records"),
                             "tiltX": num("Pen tilt in degrees −90..90, positive leaning right (document axes); with tiltY, the tilt the Paintbrush records for Tilt and Bearing brushes. One without the other is 0"),
                             "tiltY": num("Pen tilt in degrees −90..90, positive leaning down the page"),
                             "rotation": num("Pen barrel rotation in degrees clockwise: the rotation the Paintbrush records for Rotation brushes"),
                             "wheel": num("Airbrush pen finger wheel 0..1 (clamped): the wheel the Paintbrush records for Stylus Wheel brushes"),
-                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying"),
-                        }), &["kind", "x", "y"]),
+                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying. Ignored for leave."),
+                        }), &["kind"])),
                     },
-                    "mods": mods_schema(),
+                    "mods": pointer_mods_schema(),
                     "backquote": {"type": "boolean", "description": "Default backquote held state for events: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                 }),
                 &["events"],
@@ -406,7 +426,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 json!({
                     "path": string("Destination; its extension picks the format (default: the document's own file, or its library when library.editGraphic or library.editText opened it, it has no file of its own, the library holds the item and no option other than acknowledgeLoss is given)"),
                     "compress": {"type": "boolean", "description": "Native files: gzip the file (default: the useCompression preference)"},
-                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas; 1 and 2 are never compressed)"},
+                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when the document still goes with it; otherwise 6 for a document that needs it, such as one on an infinite canvas, and 5 for any other; 1 and 2 are never compressed)"},
                     "preview": {"type": "boolean", "description": "Native files: embed a PNG of the first artboard, at most 1024 px (default: as last saved, else true; false leaves it out)"},
                     "precision": {"type": "integer", "minimum": 0, "maximum": vectorcraft_format::MAX_PRECISION, "description": "Native files: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact (default: exact)"},
                     "options": {"type": "object", "description": "The format's save options, passed through (see run_command document.formats); default: as last saved"},

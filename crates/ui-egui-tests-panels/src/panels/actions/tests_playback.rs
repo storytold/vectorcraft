@@ -678,6 +678,20 @@ fn an_inserted_view_item_plays_in_its_place_at_accelerated() {
     assert!(app.outline_view(), "and leaves the view as it is");
 }
 
+#[test]
+fn an_object_centers_step_changes_the_view_without_an_undo_step() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.ui.actions.replace(ActionList::new());
+    push_set(&mut app, "Test", vec![action("Show Centers", &[("view.objectCenters", json!({}))])]);
+    let before = undo_steps(&app);
+    assert!(!app.ui.view.object_centers);
+    let played = play(&mut app, 0, 0).unwrap();
+    assert_eq!(played["results"], json!([true]));
+    assert!(app.ui.view.object_centers);
+    assert_eq!(undo_steps(&app), before);
+}
+
 /// A Window panel step hides a panel that shows and shows one that is hidden, in its place among
 /// the steps around it.
 #[test]

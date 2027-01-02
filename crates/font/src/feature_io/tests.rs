@@ -161,3 +161,21 @@ fn export_refuses_layout_settings_the_file_cannot_preserve() {
     assert!(export(&invalid, "", &mapped()).unwrap_err().contains("Duplicate"));
     assert!(export(&Features::default(), "AV -20, AV -30", &mapped()).unwrap_err().contains("Duplicate"));
 }
+
+#[test]
+fn export_refuses_right_to_left_kerning_pairs() -> Result<(), String> {
+    let features = Features::default();
+    let mapped = "אב.!AV".chars().collect();
+    for pairs in ["אב -80", "א. -20", ".! -30"] {
+        let error = export(&features, pairs, &mapped).unwrap_err();
+        assert!(error.contains("kerning pairs in text from right to left"), "{error}");
+    }
+    let file = export(&features, "AV -20", &mapped)?;
+    assert_eq!(import(&file, &features, "", &mapped)?.pairs, "AV -20");
+
+    let mapped = ".!AV".chars().collect();
+    let pairs = ".! -30, AV -20";
+    let file = export(&features, pairs, &mapped)?;
+    assert_eq!(import(&file, &features, "", &mapped)?.pairs, pairs);
+    Ok(())
+}

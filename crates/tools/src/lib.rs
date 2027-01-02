@@ -89,7 +89,7 @@ pub use context::{
     DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, RulerTicks, ScreenFrame, ToolContext, anchor_size_delta,
     box_handle_side, in_isolation, nudge_step, ordinary_isolation,
 };
-pub use cursor::{Cursor, TipRing};
+pub use cursor::{BrushCircle, Cursor, TipRing};
 pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use kept_patterns::KeptPatterns;
@@ -123,8 +123,7 @@ pub enum Overlay {
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
     /// An insertion caret or its direction tick, drawn in the canvas theme and blinked by the canvas.
-    /// `at` is the caret's byte offset in the text: carets among overflowing text that is not shown
-    /// share one place and differ only there.
+    /// `at` is the caret's byte offset in the text, which can change while the caret keeps its place.
     TextCaret { a: Point, b: Point, dashed: bool, at: usize },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
@@ -170,12 +169,31 @@ pub enum SurroundingUnit {
 /// What a click would act on ([`Tool::hover_object`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverTarget {
-    /// The object: what the Eyedropper reads or changes, or the type a Type tool edits or the path it
-    /// uses.
+    /// The object: what the Eyedropper reads or changes, the type a Type tool edits or the path it
+    /// uses, the path the Scissors cut, or the object that the click of a transform tool, a drawing
+    /// tool or the Dimension tool snaps to.
     pub id: NodeId,
     /// An arrow (document units) from the path to the side of it that new type along it takes; None
     /// when the click sets no type along a path.
     pub arrow: Option<BezPath>,
+}
+
+impl HoverTarget {
+    /// The object `id`, with no arrow.
+    pub(crate) fn object(id: NodeId) -> Self {
+        Self { id, arrow: None }
+    }
+}
+
+/// An open subpath that a tool is drawing on from one of its ends ([`Tool::continued_end`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContinuedEnd {
+    /// The path.
+    pub path: NodeId,
+    /// The subpath's index in the document shown on the canvas.
+    pub subpath: usize,
+    /// Where the subpath's other end is.
+    pub other: Point,
 }
 
 /// A tool state machine.
@@ -287,6 +305,11 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Whether a drag that turns the selection (the Rotate tool's) turns only its bounding box. `None` while no such
+    /// drag runs, or when the selection has no box that can turn on its own (a ruler guide).
+    fn rotating_box_only(&self) -> Option<bool> {
+        None
+    }
     /// Is the pointer loaded with text from a port, with no press placing it? The tool is
     /// [`Self::busy`] then, and commands still run.
     fn holds_loaded_text(&self) -> bool {
@@ -345,9 +368,23 @@ pub trait Tool: Send {
     fn drawing_end(&self, _cx: &ToolContext) -> Option<(Point, Option<Vec2>)> {
         None
     }
+    /// The end of an open path that the tool is drawing on from. The tools that reverse a path to go
+    /// on from its first anchor (the Pen, Smart Pen and Quick Pen) return none: they always go on
+    /// from the last anchor of the selected path.
+    fn continued_end(&self, _cx: &ToolContext) -> Option<ContinuedEnd> {
+        None
+    }
     /// The outline of the tool's brush tip while its center is at the pointer. The canvas shows it
     /// as part of the pointer, so the tool does not also draw it in [`Self::overlays`].
     fn pointer_ring(&self, _cx: &ToolContext) -> Option<TipRing> {
+        None
+    }
+    /// The circle of the tool's brush while the tool shows one about the pointer. The canvas shows
+    /// it round the tool's own cursor as part of the pointer, and draws it itself for a finger or
+    /// a window with no painted pointer, so the tool does not also draw it in [`Self::overlays`].
+    /// Only the cursors the canvas knows as those of a tool with a brush take it (`takes_circle` in
+    /// the egui app).
+    fn pointer_circle(&self, _cx: &ToolContext) -> Option<BrushCircle> {
         None
     }
     /// Does the tool want typed text (Type tool editing)? Single-key shortcuts are suppressed.
@@ -429,9 +466,12 @@ pub trait Tool: Send {
         false
     }
     /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
-    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
-    /// the type a Type tool would edit or the path it would set type in or along, whatever it says. None when a click there
-    /// acts on no object, or the tool does not name one.
+    /// pointer is there: the Eyedropper's source and the object whose anchor, center or path a
+    /// transform, drawing or Dimension tool's click snaps to or the Scissors cut, as Smart Guides ›
+    /// Object Highlighting says, and the type a Type tool would edit or the path it would set type in
+    /// or along, whatever it says.
+    /// A snapping tool answers from its last snap, which can come from a hover, a press, or a
+    /// dragged reference point. None when a click there acts on no object, or the tool does not name one.
     fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
     }
@@ -662,7 +702,8 @@ pub struct DrawingSelection {
 }
 
 impl DrawingSelection {
-    fn new(doc: &Document, selection: Selection) -> Self {
+    /// `selection`, with the subpaths its picks refer to in `doc`.
+    pub fn new(doc: &Document, selection: Selection) -> Self {
         let ids: BTreeSet<_> =
             selection.anchors.keys().chain(selection.segments.keys()).copied().chain(selection.key_anchor.map(|(id, _)| id)).collect();
         let subpaths = ids.into_iter().filter_map(|id| Some((id, doc.node(id)?.path_data()?.subpaths.clone()))).collect();
@@ -1181,8 +1222,11 @@ pub(crate) mod testutil {
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
+            freeform_point_added: false,
+            freeform_point_removed: false,
             raster_sample: 1,
             preview_bounds: false,
+            transform_key_object_each: false,
             scale_strokes: false,
             scale_symbol_art_strokes: false,
             glyph_bounds: false,
@@ -1240,6 +1284,7 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_ctrl_axis_lock: false,
             rotation_tick_step: rotation_step::DEFAULT_TICK,
             rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
@@ -1253,7 +1298,6 @@ pub(crate) mod testutil {
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
             interaction_base: None,

@@ -14,6 +14,7 @@ use super::build::{SlotFonts, clip_by_type, frame_path, frames_join_slots, place
 use super::plan::{StoryReads, blank_frame, make_slots};
 use super::slots::{Content, Filled, SlotInfo, collect_slots, fill_slots};
 use super::symbol_type::holds_slot;
+use super::symbols_left_out::self_painted_slots;
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PathData, ai};
 
 /// Why a file whose masks or patterns hold more type than an import makes isn't read from its layers.
@@ -253,6 +254,17 @@ pub(super) fn tile_slots(doc: &Document, out: &mut Vec<SlotInfo>) {
     for art in tile_arts(&doc.patterns) {
         collect_slots(std::slice::from_ref(art), true, out);
     }
+}
+
+/// The text slots on `doc`'s layers, in its patterns' tiles and in the opacity masks there whose type has
+/// the paints of its characters and no others ([`self_painted_slots`]).
+pub(super) fn self_painted_type(doc: &Document) -> HashSet<NodeId> {
+    let masks = mask_arts(doc.layers.iter().map(|l| &**l), &HashSet::new());
+    let mut ids = HashSet::new();
+    for art in doc.layers.iter().chain(masks).chain(tile_arts(&doc.patterns)) {
+        self_painted_slots(art, &mut ids);
+    }
+    ids
 }
 
 /// The art of `patterns`' tiles, and of the opacity masks there.
@@ -531,5 +543,39 @@ impl Fill<'_, '_, '_> {
         };
         self.done.insert(Arc::as_ptr(art), (art.clone(), filled.clone()));
         Ok(filled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, OpacityMask};
+
+    use super::*;
+
+    /// A text slot on a layer, in an opacity mask and in a pattern's tile has type with the paints of its
+    /// characters alone, unless the group it is in has a fill.
+    #[test]
+    fn a_group_with_a_fill_paints_its_type_on_layers_in_masks_and_in_tiles() {
+        for filled in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let [on_layer, in_mask, in_tile] = [0; 3].map(|_| {
+                let mut slot = Node::group(doc.alloc_id(), vec![]);
+                slot.name = Some("\u{0}text0:0".into());
+                let id = slot.id;
+                let mut holder = Node::group(doc.alloc_id(), vec![Arc::new(slot)]);
+                if filled {
+                    holder.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+                }
+                (id, holder)
+            });
+            let slots = HashSet::from([on_layer.0, in_mask.0, in_tile.0]);
+            let mut masked = Node::group(doc.alloc_id(), vec![]);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(in_mask.1, true)));
+            let layer = Arc::make_mut(&mut doc.layers[0]);
+            layer.children_mut().unwrap().extend([on_layer.1, masked].map(Arc::new));
+            doc.patterns.push(PatternDef::new("Words", vec![Arc::new(in_tile.1)]));
+            assert_eq!(self_painted_type(&doc), if filled { HashSet::new() } else { slots }, "a fill on the groups: {filled}");
+        }
     }
 }

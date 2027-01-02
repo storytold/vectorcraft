@@ -29,7 +29,7 @@ impl End {
         {
             return None;
         }
-        let (at, direction) = binding.resolve(cx.doc, &cx.doc.symbol_boxes())?;
+        let (at, direction) = binding.resolve(cx.doc, cx.doc.node_boxes().of(cx.doc.node(binding.object)?))?;
         let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
         masks_around(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, direction, ..self })
     }
@@ -255,6 +255,29 @@ mod tests {
             tool.snap(&cx, Point::new(150.0, 150.0)).binding.is_some()
         };
         assert_eq!([bound(1, false), bound(1, true), bound(2, false)], [true, false, true]);
+    }
+
+    /// The end of a connector bound to a symbol instance is found again without measuring the
+    /// symbol's art again.
+    #[test]
+    fn an_end_bound_to_a_symbol_instance_keeps_the_measurements_of_its_art() {
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
+        let (mut doc, rect) = doc_with_live_rect();
+        let art = doc.remove(rect).unwrap();
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Art".into(), art });
+        let object = doc.alloc_id();
+        let kind = NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY };
+        doc.insert(Some(doc.layers[0].id), 0, Node::new(object, kind)).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&doc, &selection, &paint);
+        let end = End { at: Point::ZERO, direction: Vec2::ZERO, binding: Some(Binding { object, port: Port::Center }) };
+        let center = Point::new(150.0, 150.0);
+        let before = vectorcraft_doc::art_boxes_measured();
+        assert_eq!(end.current(&cx).unwrap().at, center);
+        let first = vectorcraft_doc::art_boxes_measured();
+        assert!(first > before, "the first time measures the art");
+        assert_eq!(end.current(&cx).unwrap().at, center);
+        assert_eq!(vectorcraft_doc::art_boxes_measured(), first, "the second time uses the kept measurements");
     }
 
     #[test]

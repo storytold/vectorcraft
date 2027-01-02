@@ -112,9 +112,10 @@ pub(super) fn mark(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, foun
         let id = marks.entry((url, is_mask)).or_insert_with(|| {
             let id = edits.made_up(xml);
             defs.push_str(&if is_mask {
+                // The corner it has without `x` and `y` is a percentage of the viewport.
                 format!(
-                    "<{q}mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" width=\"1\" height=\"1\" style=\"{OWN_LOOK};mask:none\">\
-                     <{q}path d=\"M0 0h1v1z\" style=\"{OWN_LOOK};mask:none;filter:none;fill:white\"/></{q}mask>"
+                    "<{q}mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"1\" height=\"1\" style=\"{OWN_LOOK};mask:none\">\
+                     <{q}path d=\"M0 0h1v1z\" style=\"{OWN_LOOK};mask:none;filter:none;fill:white;stroke:none\"/></{q}mask>"
                 )
             } else {
                 format!("<{q}clipPath id=\"{id}\" style=\"{OWN_LOOK}\"><{q}path d=\"M0 0h1v1z\" style=\"{OWN_LOOK}\"/></{q}clipPath>")

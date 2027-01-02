@@ -3005,13 +3005,17 @@ fn item_height(h: &Host, a: &[Data]) -> Answer {
 /// placed document. Such bounds in a document in the back may be laid out in another document's
 /// composite fonts, so the setters measure them only after the switch to the document.
 fn rests_on_type(h: &Host, item: Item) -> bool {
-    with_doc(h, item.doc, |_, st| {
-        st.doc.node(item.id).is_none_or(|n| {
-            let mut found = false;
-            n.walk(&mut |c| found |= matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)));
-            found
-        })
-    })
+    with_doc(h, item.doc, |_, st| st.doc.node(item.id).is_none_or(measures_type))
+}
+
+/// Whether the bounds of `n` take in type, a symbol instance or a placed document. A clipping group or
+/// layer is measured by its clipping path alone. The search ends at the first one found.
+fn measures_type(n: &crate::doc::Node) -> bool {
+    match n.kind {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => n.clipping_path().is_some_and(|c| measures_type(c)),
+        _ => n.children().into_iter().flatten().any(|c| measures_type(c)),
+    }
 }
 
 /// Moves the item so its top-left corner is at `x` and `y` in script coordinates (`None`: that one
@@ -3185,12 +3189,15 @@ pub(super) fn release_makes_tracing(d: &Document, released: &[NodeId], removed: 
     })
 }
 
-/// Releases the masks of `released` ([`masks_cleared_by`]), then runs `edit.clear` with `params`.
+/// Releases the masks of `released` ([`masks_cleared_by`]) and runs `edit.clear` with `params`, as
+/// one undo step, so that `app.undo()` takes back both.
 pub(super) fn clear_releasing(h: &Host, released: &[NodeId], params: &Value) -> std::result::Result<Data, HostError> {
-    for g in released {
-        command(h, "layer.clippingMask.toggle", &json!({"id": g.0}))?;
+    if released.is_empty() {
+        return command(h, "edit.clear", params);
     }
-    command(h, "edit.clear", params)
+    let release = |g: &NodeId| json!({"command": "layer.clippingMask.toggle", "params": {"id": g.0}});
+    let steps: Vec<Value> = released.iter().map(release).chain([json!({"command": "edit.clear", "params": params})]).collect();
+    command(h, "command.batch", &json!({"label": "Clear", "commands": steps}))
 }
 
 /// Deletes the objects `ids` of `doc`, which the caller found may be deleted, in one command: a clip
@@ -3959,6 +3966,26 @@ fn classes(link: &Link) -> Vec<HostClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Type inside a clipping group doesn't change the group's bounds, and type that clips does.
+    #[test]
+    fn a_clipping_groups_bounds_rest_on_the_type_that_clips_only() {
+        use crate::doc::Node;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        s.execute("text.create", &json!({"x": 40, "y": 40, "text": "a"})).unwrap();
+        let art = s.doc().unwrap().doc.layers[0].children().unwrap().clone();
+        let (path, type_) = (art[0].clone(), art[1].clone());
+        assert_eq!((measures_type(&path), measures_type(&type_)), (false, true));
+        let group = |children: [&Arc<Node>; 2], clip| {
+            let children = children.map(Arc::clone).to_vec();
+            measures_type(&Node::new(NodeId(900), NodeKind::Group { children, clip }))
+        };
+        assert!(group([&path, &type_], false));
+        assert!(!group([&path, &type_], true), "the type is clipped");
+        assert!(group([&type_, &path], true), "the type clips");
+    }
 
     #[test]
     fn restoring_the_selection_falls_back_only_on_a_refusal() {

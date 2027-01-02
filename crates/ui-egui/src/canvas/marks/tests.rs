@@ -1128,7 +1128,7 @@ fn print_tiling_follows_placed_nib(test: &str, hidden: bool) {
     assert_eq!(app.session.active().unwrap().revision, revision);
     let after = app.canvas.print_tiling.as_ref().unwrap().1.clone();
     assert_ne!(*before, *after, "the linked brush changes the printed area");
-    assert_eq!(*after, vectorcraft_engine::cmd::printtiling::pages(&doc).unwrap());
+    assert_eq!(*after, vectorcraft_engine::cmd::printtiling::pages(&app.session, &doc).unwrap());
     marks_of(&mut app, &view());
     assert!(Arc::ptr_eq(&after, &app.canvas.print_tiling.as_ref().unwrap().1));
 }

@@ -19,8 +19,10 @@ pub fn template_name(node: &Node) -> Option<&str> {
     })
 }
 
-/// [`template_name`] in `doc`: an unnamed instance of a symbol's variant has the symbol's name.
+/// [`template_name`] in `doc`: an unnamed instance of a symbol's variant has the symbol's name, also once
+/// print has replaced the instance with its art ([`crate::NodeExtras::laid_out_as`]).
 pub fn template_name_in<'a>(node: &'a Node, doc: Option<&'a Document>) -> Option<&'a str> {
+    let node = node.extras().laid_out_as.as_deref().unwrap_or(node);
     let name = template_name(node)?;
     let own = node.name.as_deref().is_some_and(|own| !own.is_empty());
     Some(doc.filter(|_| !own).map_or(name, |d| d.base_symbol(name)))

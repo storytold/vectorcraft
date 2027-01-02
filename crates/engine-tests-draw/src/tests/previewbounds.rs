@@ -516,6 +516,61 @@ fn rasterize_adds_its_image_unless_it_clips_it_to_the_art() {
     }
 }
 
+/// Create Clipping Mask cuts the image to all that the object paints: the art of a symbol instance, alone
+/// or beside a path, at any depth, and the painted frame of type. A shadow after it falls from that art.
+#[test]
+fn rasterize_with_a_mask_clips_to_symbol_instances_and_type_frames() {
+    use vectorcraft_doc::{CharStyle, EnvelopeKind, TextKind, TextObject};
+
+    let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 100.0, y + 100.0));
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let path = |id: u64, x: f64, y: f64| Node::path(NodeId(id), square(x, y), look.clone());
+    let instance =
+        |id: u64, name: &str, x: f64, y: f64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::translate((x, y)) });
+    let mut text = TextObject::point(Point::ZERO, "Ag", CharStyle::default());
+    text.kind = TextKind::Area { frame: square(100.0, 100.0) };
+    text.type_path_paint = Some(Box::new(look.clone()));
+    let beside = vec![Arc::new(path(101, 100.0, 100.0)), Arc::new(instance(102, "Square", 300.0, 100.0))];
+    // The art is around the symbol's origin, so that it covers the surface of the envelope: the 20 pt square
+    // that stands for a symbol there, which is part of the bounds of the envelope.
+    let bent = NodeKind::Envelope {
+        content: vec![Arc::new(instance(5, "Centered", 250.0, 50.0))],
+        kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+        frame: Box::new(Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 50.0,
+        editing: false,
+    };
+    let beside_bent = Node::group(NodeId(3), vec![Arc::new(path(4, 0.0, 0.0)), Arc::new(Node::new(NodeId(6), bent))]);
+    for (what, object, right) in [
+        ("a path", path(100, 100.0, 100.0), 200.0),
+        ("an instance", instance(100, "Square", 100.0, 100.0), 200.0),
+        ("an instance of an instance", instance(100, "Nested", 50.0, 50.0), 200.0),
+        ("a path and an instance", Node::group(NodeId(100), beside), 400.0),
+        ("a path and an envelope of an instance", instance(100, "Bent", 100.0, 100.0), 400.0),
+        ("type with a painted frame", Node::new(NodeId(100), NodeKind::Text(Box::new(text))), 200.0),
+    ] {
+        let mut d = Document::new(600.0, 400.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(path(1, 0.0, 0.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Nested".into(), art: Arc::new(instance(2, "Square", 50.0, 50.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Centered".into(), art: Arc::new(path(7, -50.0, -50.0)) });
+        d.symbols.push(Symbol { dynamic: false, name: "Bent".into(), art: Arc::new(beside_bent.clone()) });
+        let layer = d.layers[0].id;
+        let id = object.id;
+        d.insert(Some(layer), 0, object).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        preview(&mut s, true);
+        rasterize(&mut s, id, json!({"clippingMask": true, "addAround": 20, "useDocumentResolution": false, "resolution": 72}));
+        let clipped = Rect::new(100.0, 100.0, right, 200.0);
+        let measured = s.transform_bounds(&[id]).unwrap();
+        assert!(near(measured, clipped, 0.5), "{what}: {measured:?}");
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(40.0, 0.0, 0.0), "ids": [id.0]}));
+        let measured = s.transform_bounds(&[id]).unwrap();
+        assert!(near(measured, Rect::new(100.0, 100.0, right + 40.0, 200.0), 0.5), "{what} with a shadow: {measured:?}");
+    }
+}
+
 #[test]
 fn a_groups_transform_effect_moves_its_members_shadows() {
     let mut s = session();

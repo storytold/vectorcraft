@@ -310,6 +310,8 @@ struct Job {
     print_area: bool,
     /// `position` is assigned: an untiled job does not use the saved Print Tiling origin.
     position: bool,
+    /// A scale factor is assigned without `tiling`: base settings that tile keep their tiling.
+    scale_only: bool,
     /// The groups of `settings`: the top level and each nested object by its key.
     top: Map<String, Value>,
     groups: Vec<(&'static str, Map<String, Value>)>,
@@ -533,6 +535,7 @@ fn map_coordinate(h: &Host, slot: usize, job: &mut Job) -> std::result::Result<(
     } else {
         None
     };
+    job.scale_only = scaled && fit != Some(true) && tiling.is_none();
     job.clear_fit = fit == Some(false) && scaling.is_none();
     if let Some(scaling) = scaling {
         job.top.insert("scaling".into(), json!(scaling));
@@ -821,6 +824,10 @@ fn check_names(h: &Host, doc: Doc, job: &mut Job) -> std::result::Result<(), Hos
     }
     if job.clear_fit && base_fit {
         job.top.insert("scaling".into(), json!("none"));
+    }
+    // The tiling modes print at the scale factors too, so a factor alone leaves them on.
+    if job.scale_only && base_tiled {
+        job.top.remove("scaling");
     }
     // A placed Print Tiling origin replaces the placement, so an assigned `position` clears it
     // for this job when the job does not tile; the saved settings keep it.

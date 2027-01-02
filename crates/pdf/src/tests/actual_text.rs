@@ -2,8 +2,8 @@
 
 use crate::{ImportOptions, ImportReport, TextAs, import_with_report};
 use std::sync::Arc;
-use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Node, NodeKind, TextObject};
+use vectorcraft_color::{BlendMode, Color};
+use vectorcraft_doc::{Knockout, Node, NodeKind, TextObject};
 use vectorcraft_testkit::pdf::PdfPage;
 
 pub(super) fn stream(entries: &str, content: &[u8]) -> Vec<u8> {
@@ -415,6 +415,67 @@ fn actual_text_is_divided_over_lines_in_clips_groups_and_blend_modes_of_their_ow
     }
 }
 
+/// Alpha becomes shape within a span. In a knockout group each line keeps its part of the replacement, and the
+/// see-through one goes in a group that does not knock out. Outside one the line stays whole.
+#[test]
+fn actual_text_is_divided_where_alpha_becomes_shape_in_a_knockout_group_only() {
+    let states = "/ExtGState << /A << /AIS true >> /H << /ca 0.5 >> >>";
+    let open = |content: &str, form: &str| {
+        let group = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /K true >> /Resources << /Font << /F 3 0 R >> {states} >>"
+        );
+        let bytes = custom_pdf(
+            &format!("ET /Span << /ActualText (one two) >> BDC {content} EMC BT"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            &format!("{states} /XObject << /G 6 0 R >>"),
+            &[stream(&group, form.as_bytes())],
+        );
+        import_with_report(&bytes, &ImportOptions::default()).unwrap()
+    };
+    let r = open("/G Do", &format!("{FIRST} q /A gs /H gs {SECOND} Q"));
+    assert_eq!(lines(&r), ["one ", "two"]);
+    let mut apart = vec![];
+    r.document.walk(|n| {
+        if n.knockout == Knockout::Off {
+            apart
+                .extend(n.children().into_iter().flatten().filter_map(|c| if let NodeKind::Text(t) = &c.kind { Some(t.plain_text()) } else { None }));
+        }
+    });
+    assert_eq!(apart, ["two"]);
+    assert_eq!(lines(&open("BT /F 20 Tf 1 0 0 1 20 700 Tm (x) Tj /A gs (y) Tj ET", "")), ["one two"]);
+}
+
+/// A letter of a Type 3 font drawn again at its place comes in as its art. With alpha as shape that art goes in a
+/// group that does not knock out in a knockout group, also one that starts within the span.
+#[test]
+fn a_type3_letter_drawn_again_with_alpha_as_shape_is_a_group_in_a_knockout_group() {
+    let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /x 7 0 R >> \
+                /Encoding << /Type /Encoding /Differences [120 /x] >> /FirstChar 120 /LastChar 120 /Widths [1000] /Resources << >> >>";
+    let states = "/ExtGState << /A << /AIS true >> /O << /AIS false >> /H << /ca 0.5 >> >>";
+    let span = "/Span << /ActualText (one two) >> BDC";
+    let before = SECOND.replace("(y)", "(x)");
+    for (alpha, groups) in [("/A gs", 1), ("/O gs", 0)] {
+        let letters = format!("q 1 0 0 rg {FIRST} {alpha} /H gs 0 0 1 rg {FIRST} Q");
+        for (page, form) in
+            [("ET /G Do BT".to_string(), format!("{span} {letters} EMC")), (format!("ET {span} {before} /G Do EMC BT"), letters.clone())]
+        {
+            let dict = "/Type /XObject /Subtype /Form /BBox [0 0 600 800] /Group << /S /Transparency /K true >>";
+            let group = format!("{dict} /Resources << /Font << /F 3 0 R >> {states} >>");
+            let glyph = stream("", b"1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f");
+            let form = stream(&group, format!("{form} 0 1 0 rg 100 100 5 5 re f").as_bytes());
+            let bytes = custom_pdf(&page, font.as_bytes(), &format!("{states} /XObject << /G 6 0 R >>"), &[form, glyph]);
+            let r = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+            let (mut paths, mut apart) = (0, 0);
+            r.document.walk(|n| {
+                paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
+                let holds_path = n.children().is_some_and(|c| c.iter().any(|c| matches!(c.kind, NodeKind::Path { .. })));
+                apart += usize::from(n.knockout == Knockout::Off && holds_path);
+            });
+            assert_eq!((paths, apart), (2, groups), "{page} {alpha}: the letter and the square");
+        }
+    }
+}
+
 /// Each type object takes part of the right-to-left replacement when a clip splits one baseline.
 #[test]
 fn rtl_actual_text_is_divided_at_a_clip_on_the_same_baseline() {
@@ -811,6 +872,152 @@ fn actual_text_mixed_line_still_reconstructs_ordinary_rtl() {
     let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
     assert_eq!(texts(&report).len(), 1);
     assert_eq!(plain(&report), "שלוםل\u{200d}اשלום");
+}
+
+/// Spans drawn next to each other from left to right are read from right to left, among letters with
+/// mappings of their own. In each span the font's glyph `m`, which has no advance and is drawn below or above
+/// the baseline, comes before or after its letter.
+#[test]
+fn spans_of_right_to_left_letters_with_marks_make_one_line_in_reading_order() {
+    let map = stream("", to_unicode(&[("6D", "05BC"), ("77", "05E9"), ("78", "05DD")]).as_bytes());
+    let widths = "/FirstChar 109 /LastChar 122 /Widths [0 500 500 500 500 500 500 500 500 500 500 500 500 500]";
+    let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {widths} /ToUnicode 6 0 R >>");
+    let span = |letter: &str, glyphs: &str| format!("/Span << /ActualText {} >> BDC {glyphs} EMC ", utf16(letter));
+    let at = |x: f64, y: f64, glyph: char| format!("1 0 0 1 {x} {y} Tm ({glyph}) Tj ");
+    // The same with every glyph a drawing of its own, where the marks and their letters have no character.
+    let drawn = format!(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 500 700] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /dot 7 0 R /box 8 0 R >> \
+         /Encoding << /Type /Encoding /Differences [109 /dot /box 119 /box /box] >> {widths} /ToUnicode 9 0 R >>"
+    );
+    let unnamed = to_unicode(&[("6D", "0000"), ("6E", "0000"), ("77", "05E9"), ("78", "05DD")]);
+    let (dot, letter) = ("0 0 0 0 100 100 d1 0 0 100 100 re f", "500 0 0 0 400 600 d1 0 0 400 600 re f");
+    let glyphs = [dot, letter, &unnamed].map(|content| stream("", content.as_bytes()));
+    let objects: Vec<_> = std::iter::once(map).chain(glyphs).collect();
+    let cases = [(true, 696.0), (false, 696.0), (true, 714.0), (false, 714.0)].into_iter().flat_map(|case| [(&font, case), (&drawn, case)]);
+    for (font, (mark_first, second)) in cases {
+        let pair = |x: f64, y: f64| {
+            let (mark, letter) = (at(x + 7.0, y, 'm'), at(x, 700.0, 'n'));
+            if mark_first { mark + &letter } else { letter + &mark }
+        };
+        // From the left: final mem, vav, lamed, shin.
+        let content = at(20.0, 700.0, 'x') + &span("ו", &pair(30.0, 697.0)) + &span("ל", &pair(40.0, second)) + &at(50.0, 700.0, 'w');
+        let report = import_with_report(&custom_pdf(&content, font.as_bytes(), "", &objects), &ImportOptions::default()).unwrap();
+        let read = texts(&report);
+        assert_eq!(read.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["שלום"], "mark first: {mark_first}, at {second}, {font}");
+        assert!(!read[0].runs.is_empty());
+        assert!(read[0].runs.iter().all(|run| run.style.baseline_shift == 0.0), "the letters stay on the baseline: {:?}", read[0].runs);
+    }
+    // The same glyph as a letter of its own is on a line of its own.
+    let map = stream("", to_unicode(&[("6D", "0062"), ("6E", "0061")]).as_bytes());
+    let content = span("ab", &(at(30.0, 700.0, 'n') + &at(37.0, 716.0, 'm')));
+    let report = import_with_report(&custom_pdf(&content, font.as_bytes(), "", &[map]), &ImportOptions::default()).unwrap();
+    assert_eq!(texts(&report).iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["a", "b"]);
+}
+
+/// A later stroke over the mark of a letter alone, or over the letter alone, is of the part of the replacement
+/// that its glyph takes. One over both strokes the whole text.
+#[test]
+fn a_stroke_over_a_mark_or_its_letter_alone_starts_a_style() {
+    let map = stream("", to_unicode(&[("6D", "0301"), ("6E", "0061")]).as_bytes());
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 109 /LastChar 110 /Widths [0 500] /ToUnicode 6 0 R >>";
+    let cases = [("30 700 Tm (m)", ["two"].as_slice()), ("20 700 Tm (n)", &["one "]), ("20 700 Tm (nm)", &["one two"])];
+    for (stroke, want) in cases {
+        let content = format!("/Span << /ActualText (one two) >> BDC 0 Tr (nm) Tj 1 Tr 1 0 0 1 {stroke} Tj EMC");
+        let report = import_with_report(&custom_pdf(&content, font, "", std::slice::from_ref(&map)), &ImportOptions::default()).unwrap();
+        assert_eq!(plain(&report), "one two", "{stroke}");
+        let read = texts(&report);
+        let stroked: Vec<_> = read.iter().flat_map(|t| &t.runs).filter(|run| run.style.has_stroke()).map(|run| run.text.as_str()).collect();
+        assert_eq!(stroked, want, "{stroke}");
+    }
+}
+
+/// Two glyphs with the same outline, one a zero-width mark and the other a letter.
+fn open_mark_before_letter(content: &str) -> ImportReport {
+    let map = stream("", to_unicode(&[("48", "05BC"), ("49", "05D1")]).as_bytes());
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 73 /Widths [0 500] \
+                 /Encoding << /Type /Encoding /Differences [72 /H /H] >> /ToUnicode 6 0 R >>";
+    let content = format!("/Span << /ActualText {} >> BDC {content} EMC", utf16("אב"));
+    import_with_report(&custom_pdf(&content, font, "", &[map]), &ImportOptions::default()).unwrap()
+}
+
+#[test]
+fn a_mark_drawn_first_in_another_fill_stays_below_its_overlapping_letter() {
+    // The two outlines overlap, and their baselines are far enough apart to make separate objects.
+    let report = open_mark_before_letter("1 0 0 rg 1 0 0 1 20 711 Tm (H) Tj 0 0 1 rg 1 0 0 1 20 700 Tm (I) Tj");
+    assert_eq!(page_art(&report), ["א", "ב"]);
+    let fills: Vec<_> = by_fill(&report).into_iter().map(|(_, fill)| fill.color()).collect();
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0))]);
+}
+
+#[test]
+fn a_clip_between_a_mark_and_its_letter_keeps_them_apart() {
+    // The glyphs do not overlap, so the clip is what prevents the letter from moving first.
+    let report = open_mark_before_letter(&format!("1 0 0 rg (H) Tj ET q {ROUND_FIRST} BT /F 20 Tf 0 0 1 rg 1 0 0 1 60 700 Tm (I) Tj ET Q BT"));
+    assert_eq!(page_art(&report), ["א", "clip[ב]"]);
+    let fills: Vec<_> = by_fill(&report).into_iter().map(|(_, fill)| fill.color()).collect();
+    assert_eq!(fills, [Some(Color::rgb(1.0, 0.0, 0.0)), Some(Color::rgb(0.0, 0.0, 1.0))]);
+}
+
+#[test]
+fn a_blank_before_a_mark_and_its_letter_keeps_the_letters_baseline() {
+    let map = stream("", to_unicode(&[("20", "0020"), ("21", "05BC"), ("22", "05D1")]).as_bytes());
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 34 /Widths [250 0 500] \
+                 /Encoding << /Type /Encoding /Differences [32 /space /m /n] >> /ToUnicode 6 0 R >>";
+    let open = |mark| {
+        let content = format!("/Span << /ActualText {} >> BDC 1 0 0 1 20 700 Tm ( ) Tj {mark} 1 0 0 1 25 700 Tm <22> Tj EMC", utf16("ב"));
+        import_with_report(&custom_pdf(&content, font, "", std::slice::from_ref(&map)), &ImportOptions::default()).unwrap()
+    };
+    let marked = open("1 0 0 1 29 714 Tm (!) Tj");
+    assert_eq!(page_art(&marked), ["ב"]);
+    let (got, want) = (character_origin(&marked, 'ב'), character_origin(&open(""), 'ב'));
+    assert!((got - want).hypot() < 0.01, "the letter moved from {want:?} to {got:?}");
+}
+
+/// A wrapped line of right-to-left type has its last space at the left. Its letters stay where the file draws
+/// them.
+#[test]
+fn a_space_at_the_end_of_a_right_to_left_line_moves_no_letter() {
+    let map = stream("", to_unicode(&[("20", "0020"), ("77", "05E9"), ("78", "05DD")]).as_bytes());
+    let widths = "/FirstChar 119 /LastChar 120 /Widths [500 500]";
+    let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica {widths} /ToUnicode 6 0 R >>");
+    let open = |content: &str| {
+        let bytes = custom_pdf(content, font.as_bytes(), "", std::slice::from_ref(&map));
+        import_with_report(&bytes, &ImportOptions::default()).unwrap()
+    };
+    let bare = open("1 0 0 1 25 700 Tm (xw) Tj");
+    let spaced = open("5 Tw 1 0 0 1 20 700 Tm ( xw) Tj");
+    assert_eq!((plain(&bare).trim_end(), plain(&spaced).trim_end()), ("שם", "שם"));
+    for letter in ['ש', 'ם'] {
+        let (bare, spaced) = (character_origin(&bare, letter), character_origin(&spaced, letter));
+        assert!((bare - spaced).hypot() < 0.01, "{letter}: {bare:?}, with a space {spaced:?}");
+    }
+
+    // Give the no-break space and letters their layout advances so the PDF needs no tracking.
+    let text = "שם\u{a0}";
+    let mut style = texts(&bare)[0].first_style();
+    style.tracking = 0.0;
+    let mut reference = TextObject::point(kurbo::Point::ORIGIN, text, style);
+    reference.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &reference);
+    let glyph = |c| laid.glyphs.iter().find(|g| Some(g.byte) == text.find(c)).unwrap();
+    let mut widths = vec!["0".to_string(); 120 - 32 + 1];
+    for (code, c) in [(b'!', '\u{a0}'), (b'w', 'ש'), (b'x', 'ם')] {
+        widths[usize::from(code - 32)] = (glyph(c).advance * 50.0).to_string();
+    }
+    let font = format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 32 /LastChar 120 /Widths [{}] \
+         /Encoding << /Type /Encoding /Differences [33 /space] >> /ToUnicode 6 0 R >>",
+        widths.join(" ")
+    );
+    let map = stream("", to_unicode(&[("20", "0020"), ("21", "00A0"), ("77", "05E9"), ("78", "05DD")]).as_bytes());
+    let bytes = custom_pdf("( ) Tj 1 0 0 1 25 700 Tm (!xw) Tj", font.as_bytes(), "", &[map]);
+    let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "שם\u{a0} ");
+    for letter in ['ש', 'ם'] {
+        let want = 25.0 + glyph(letter).origin.x;
+        let got = character_origin(&report, letter).x;
+        assert!((got - want).abs() < 0.01, "{letter}: at {got}, expected {want}");
+    }
 }
 
 #[test]

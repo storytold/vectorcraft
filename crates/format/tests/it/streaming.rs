@@ -117,6 +117,45 @@ fn save_to_writes_what_save_with_returns() {
     assert!(save_to(&d, &SaveOptions { compress: true, ..SaveOptions::default() }, Full).is_err());
 }
 
+/// The write that holds byte `at` fails, and every other one succeeds, so a save that drops the error
+/// ends without one.
+struct FailsAt {
+    at: usize,
+    seen: usize,
+}
+
+impl Write for FailsAt {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let from = self.seen;
+        self.seen += buf.len();
+        if (from..self.seen).contains(&self.at) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_write_that_fails_inside_the_document_fails_the_save() {
+    let mut d = mixed();
+    for title in ["Short".to_owned(), "Long".repeat(100_000)] {
+        d.title = title;
+        for pretty in [false, true] {
+            let o = SaveOptions { pretty, ..SaveOptions::default() };
+            let plain = save_with(&d, &o).unwrap();
+            let start = plain.windows(11).position(|w| w == b"\"document\":").unwrap() + 11;
+            let end = plain.windows(9).rposition(|w| w == b"\"images\":").unwrap();
+            for at in [start + 2, end - 20] {
+                let saved = save_to(&d, &o, FailsAt { at, seen: 0 });
+                assert!(saved.is_err_and(|e| e.to_string().contains("disk full")), "byte {at}, pretty {pretty}");
+            }
+        }
+    }
+}
+
 /// `plain` with its JSON changed by `edit` (the data after it kept).
 fn with_json(plain: &[u8], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
     let at = plain.windows(BLOB_MAGIC.len()).position(|w| w == BLOB_MAGIC).unwrap();
@@ -143,6 +182,31 @@ fn entries_in_any_order_or_shared_read_back() {
         assert_eq!(back.images["a"].bytes, d.images["b"].bytes);
         assert_eq!(back.images["b"].bytes, d.images["a"].bytes);
         assert_eq!(back.images["c"].bytes, d.images["b"].bytes);
+    }
+}
+
+#[test]
+fn a_restarted_stream_reads_the_last_byte_and_reports_a_missing_entry() {
+    let plain = save_with(&Document::new(10.0, 10.0), &SaveOptions::default()).unwrap();
+    for offset in [3, 4] {
+        let mut envelope: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        envelope["images"] = serde_json::json!({
+            "a": {"mime": "image/png", "blob": [1, 2]},
+            "b": {"mime": "image/png", "blob": [2, 1]},
+            "c": {"mime": "image/png", "blob": [offset, 1]}
+        });
+        let mut file = serde_json::to_vec(&envelope).unwrap();
+        file.extend_from_slice(BLOB_MAGIC);
+        file.extend_from_slice(&[0, 10, 20, 30]);
+        let result = load_file(&gzip(&file));
+        if offset == 3 {
+            let images = result.unwrap().doc.images;
+            assert_eq!(images["a"].bytes.as_slice(), &[10, 20]);
+            assert_eq!(images["b"].bytes.as_slice(), &[20]);
+            assert_eq!(images["c"].bytes.as_slice(), &[30]);
+        } else {
+            assert!(matches!(result, Err(FormatError::BadImage(key)) if key == "c"));
+        }
     }
 }
 

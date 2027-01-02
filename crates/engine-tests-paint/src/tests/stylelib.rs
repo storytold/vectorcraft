@@ -111,6 +111,93 @@ fn paper_cutout_style_applies_to_an_object_and_undoes_together() {
     assert_eq!(doc(&s).node(id).unwrap().appearance, before);
 }
 
+/// The inside of a square, a circle and a star with each filter style is near the style's fill, or drawn in
+/// black strokes on white, and shows the filter's texture.
+#[test]
+fn painted_and_textured_styles_keep_their_colors_on_any_shape() {
+    use std::collections::BTreeMap;
+
+    // The columns and rows inside each shape, clear of its outline.
+    let insides = [(30..70, 30..70), (130..170, 30..70), (240..260, 43..63)];
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let mut seen = 0;
+    for library in ["painted-sketched", "textures"] {
+        for g in &cmd::stylelib::library(&session(), library).unwrap().1.styles {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 300, "height": 100}));
+            for (shape, place) in [
+                ("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})),
+                ("shape.ellipse", json!({"x": 110, "y": 10, "width": 80, "height": 80})),
+                ("shape.star", json!({"cx": 250, "cy": 53, "radius1": 43, "radius2": 20, "points": 5})),
+            ] {
+                run(&mut s, shape, place);
+                run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": g.name, "apply": true}));
+            }
+            let drawn = vectorcraft_render::Renderer::new().render(doc(&s), 300, 100, craft_geom::Affine::IDENTITY, &opts);
+            for (columns, rows) in insides.clone() {
+                let mut counts: BTreeMap<[u8; 3], usize> = BTreeMap::new();
+                for (x, y) in rows.flat_map(|y| columns.clone().map(move |x| (x, y))) {
+                    let [r, g, b, _] = drawn.pixel(x, y);
+                    *counts.entry([r, g, b]).or_default() += 1;
+                }
+                let all: usize = counts.values().sum();
+                let mean = [0, 1, 2].map(|c| counts.iter().map(|(v, n)| f64::from(v[c]) * *n as f64).sum::<f64>() / all as f64);
+                match g.name.as_str() {
+                    // Black strokes on white.
+                    "Charcoal Shade" | "Fine Pen" => assert!((30.0..180.0).contains(&mean[0]), "{}: {mean:?}", g.name),
+                    // Panes of a gradient between black borders.
+                    "Leaded Glass" => assert!(mean[0] > 90.0 && mean[0] > 2.0 * mean[2], "{}: {mean:?}", g.name),
+                    _ => {
+                        let Paint::Solid { color, .. } = g.appearance.fill_paint() else { panic!("{}: a solid fill", g.name) };
+                        let far = color.to_rgba8(1.0).into_iter().zip(mean).map(|(fill, v)| (f64::from(fill) - v).abs()).fold(0.0, f64::max);
+                        assert!(far < 40.0, "{}: {mean:?} is {far} from the fill", g.name);
+                    }
+                }
+                // Ink Contour draws along the outline only.
+                assert!(counts.len() > 1 || g.name == "Ink Contour", "{} is one flat color", g.name);
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 3 * 15);
+}
+
+/// The weave of Pastel Heather is as light in each quarter of a shape as in the others.
+#[test]
+fn pastel_heather_weaves_evenly_across_any_shape() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 300, "height": 100}));
+    for (shape, place) in [
+        ("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 80})),
+        ("shape.ellipse", json!({"x": 110, "y": 10, "width": 80, "height": 80})),
+        ("shape.star", json!({"cx": 250, "cy": 53, "radius1": 43, "radius2": 20, "points": 5})),
+    ] {
+        run(&mut s, shape, place);
+        run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "painted-sketched", "name": "Pastel Heather", "apply": true}));
+    }
+    let opts = vectorcraft_render::RenderOptions { background: None, ..Default::default() };
+    let drawn = vectorcraft_render::Renderer::new().render(doc(&s), 300, 100, craft_geom::Affine::IDENTITY, &opts);
+    for (shape, left, middle) in [("square", 0, 50), ("circle", 100, 50), ("star", 200, 53)] {
+        // The sum of each channel and the number of the pixels that the shape covers, by quarter.
+        let mut quarters = [([0.0; 3], 0.0); 4];
+        for (x, y) in (0..100).flat_map(|y| (left..left + 100).map(move |x| (x, y))) {
+            let [color @ .., alpha] = drawn.pixel(x, y);
+            if alpha == 255 {
+                let (sum, count) = &mut quarters[usize::from(x >= left + 50) + 2 * usize::from(y >= middle)];
+                sum.iter_mut().zip(color).for_each(|(sum, v)| *sum += f64::from(v));
+                *count += 1.0;
+            }
+        }
+        let fewest = quarters.iter().fold(f64::MAX, |fewest, (_, count)| fewest.min(*count));
+        assert!(fewest > 400.0, "{shape}: {quarters:?}");
+        let means = quarters.map(|(sum, count)| sum.map(|v| v / count));
+        for c in 0..3 {
+            let (least, most) = means.iter().fold((f64::MAX, f64::MIN), |(least, most), mean| (least.min(mean[c]), most.max(mean[c])));
+            assert!(most - least < 4.0, "{shape}, channel {c}: {means:?}");
+        }
+    }
+}
+
 #[test]
 fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     let mut s = session();
@@ -125,10 +212,10 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     let want = [
         ("Washed Blue", "#8ab9c9", "artistic.sponge"),
         ("Bristle Ochre", "#c4975a", "artistic.paintDaubs"),
-        ("Pastel Heather", "#a78ca5", "artistic.roughPastels"),
-        ("Charcoal Shade", "#666666", "sketch.charcoal"),
+        ("Pastel Heather", "#a78ca5", "texture.texturizer"),
+        ("Charcoal Shade", "#666666", "sketch.graphicPen"),
         ("Ink Contour", "#d9e2df", "brushStrokes.inkOutlines"),
-        ("Wet Ink", "#637b85", "brushStrokes.sumiE"),
+        ("Wet Ink", "#3a4b54", "artistic.smudgeStick"),
         ("Fine Pen", "#8f8b80", "sketch.graphicPen"),
     ];
     assert_eq!(listed, want.iter().map(|&(n, f, e)| (n, f, vec![e])).collect::<Vec<_>>());
@@ -147,7 +234,7 @@ fn painted_and_sketched_styles_set_every_effect_setting_and_reopen_applied() {
     }
     let strokes: Vec<(&str, f64)> =
         lib.styles.iter().filter(|g| g.appearance.stroke_paint() != Paint::None).map(|g| (g.name.as_str(), g.appearance.stroke_width())).collect();
-    assert_eq!(strokes, [("Charcoal Shade", 6.0), ("Ink Contour", 2.0), ("Wet Ink", 8.0)]);
+    assert_eq!(strokes, [("Ink Contour", 2.0)]);
 
     // Each one adds and applies to a rectangle in one undo step.
     let mut ids = vec![];
@@ -710,6 +797,15 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     let d = doc(&s);
     assert_eq!(d.graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots 2"));
     assert_eq!(d.patterns.len(), 2);
+    // A Pucker & Bloat amount past 100% makes a file that earlier apps draw differently.
+    for (amount, warned) in [(100, false), (150, true)] {
+        run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.puckerBloat", "params": {"amount": amount}}));
+        run(&mut s, "graphicStyle.new", json!({"name": "Puckered"}));
+        let r = run(&mut s, "graphicStyle.saveLibrary", json!({"names": ["Puckered"]}));
+        assert_eq!(r["warnings"].is_array(), warned, "{amount}%: {r}");
+    }
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"names": ["Nope"]})).is_err());
     assert!(s.execute("graphicStyle.saveLibrary", &json!({"user": true})).is_err(), "no user folder in a headless session");
 }

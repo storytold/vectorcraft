@@ -4,6 +4,7 @@
 
 use icu_normalizer::properties::{CanonicalDecomposition, Decomposed};
 use unicode_normalization::char::is_combining_mark;
+use vectorcraft_doc::Digits;
 
 use crate::FontFace;
 use crate::shaper_rules::{ShaperRules, mark_class, move_meteg};
@@ -102,13 +103,22 @@ fn ordered_parts(cluster: &str, rules: ShaperRules, has: impl Fn(char) -> bool, 
             }
         }
     }
+    // Only the shaper of Hebrew text moves a meteg.
+    let is_hebrew = parts.iter().any(|&c| is_hebrew_letter(c));
     for marks in parts.split_mut(|&c| mark_class(c) == 0) {
         if marks.len() <= MAX_ORDERED_MARKS {
             marks.sort_by_key(|&c| mark_class(c));
-            move_meteg(marks);
+            if is_hebrew {
+                move_meteg(marks);
+            }
         }
     }
     parts
+}
+
+/// Whether `c` is a letter of the Hebrew script, a ligature or a presentation form included.
+fn is_hebrew_letter(c: char) -> bool {
+    matches!(c, '\u{05D0}'..='\u{05EA}' | '\u{05EF}'..='\u{05F2}' | '\u{FB1D}' | '\u{FB1F}'..='\u{FB28}' | '\u{FB2A}'..='\u{FB4F}')
 }
 
 /// [`composed`], which records the parts of decomposed characters and each composed letter in `steps`.
@@ -179,13 +189,24 @@ pub(crate) fn undrawn(cluster: &str, whole: bool, face: Option<&FontFace>, has: 
 }
 
 impl FontFace {
+    /// Does the face have a glyph that draws `c`: its own, or where it is `mirrored`
+    /// ([`crate::MirroredBytes`]) that of the character that mirrors it?
+    pub fn draws_char(&self, c: char, mirrored: bool) -> bool {
+        self.covers(c) || (mirrored && crate::mirrored_char(c).is_some_and(|mirror| self.covers(mirror)))
+    }
+
     /// The characters of `cluster`, a grapheme cluster in the numeral system and case it is drawn in
     /// ([`crate::cased_text`]), that the face has no glyph for: none when the cluster is `whole`, in
     /// one style, and the face draws its letters composed with their marks or taken apart.
     /// Characters that show nothing are left out when the face has a space or they share a cluster
-    /// with a letter.
-    pub fn undrawn_in_cluster(&self, cluster: &str, whole: bool) -> Vec<char> {
+    /// with a letter. A bracket is left out where it is `mirrored` ([`crate::MirroredBytes`]) and the face
+    /// has the one that mirrors it.
+    pub fn undrawn_in_cluster(&self, cluster: &str, whole: bool, mirrored: bool) -> Vec<char> {
         let map = self.character_map();
+        let bracket = mirrored && map.is_some() && cluster.chars().any(|c| crate::mirrored_char(c).is_some());
+        if bracket && crate::shape::drawn_chars(cluster, Digits::Default).all(|c| crate::shape::draws(map.as_ref(), c, true)) {
+            return vec![];
+        }
         undrawn(cluster, whole, Some(self), |c| map.as_ref().is_some_and(|m| m.map(c).is_some()))
     }
 
@@ -202,6 +223,20 @@ impl FontFace {
         let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
         let mut steps = vec![];
         if composed_in_steps(cluster, ShaperRules::of(self, cluster), has, &mut steps).is_some() { steps } else { vec![] }
+    }
+
+    /// Does the face draw `cluster` with a part beside its first character: a combining mark that doesn't
+    /// compose with its letter, or a jamo vowel or trailing consonant of a syllable that stays in jamo? No
+    /// when the face lacks a character of the cluster.
+    pub(crate) fn leaves_parts_apart(&self, cluster: &str) -> bool {
+        let is_part = |c: char| is_combining_mark(c) || matches!(c, '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}');
+        if !cluster.chars().skip(1).any(is_part) {
+            return false;
+        }
+        let map = self.character_map();
+        let has = |c| map.as_ref().is_some_and(|m| m.map(c).is_some());
+        let drawn = composed(cluster, ShaperRules::of(self, cluster), has);
+        drawn.is_some_and(|drawn| drawn.iter().skip(1).any(|&c| needs_glyph(c) && is_part(c)))
     }
 }
 
@@ -355,6 +390,8 @@ mod tests {
             ("\u{9A1}\u{9BC}\u{9BF}", "\u{9DC}\u{9BF}", false),
             ("\u{9A2}\u{9BC}\u{9BF}", "\u{9DD}\u{9BF}", false),
             ("\u{B92}\u{BD7}\u{B82}", "\u{B94}\u{B82}", false),
+            // The shaper moves U+0331 before the hiriq after a Hebrew letter alone. Here it stays, and keeps U+0323 from the e.
+            ("eẹ\u{5B7}\u{5B4}\u{331}", "e\u{5B7}\u{5B4}\u{331}\u{323}", false),
         ] {
             assert_eq!(shapes(&font(characters, &[]), cluster), drawable, "the shaper, {cluster:?} in a font with {characters:?}");
             assert_eq!(drawn(characters, cluster).is_some(), drawable, "{cluster:?} in a font with {characters:?}");

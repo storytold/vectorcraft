@@ -1,14 +1,15 @@
 //! The shapes that a Pathfinder panel operation takes from the selected objects, and how many they give.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, shapes};
 use craft_pathops::{self as po, PathfinderOp};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, WovenPart};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextObject, WovenPart};
 use vectorcraft_flatten::outline::each_leaf;
 use vectorcraft_render::effects::{self, SymbolArtBudget};
 
@@ -89,6 +90,23 @@ impl<'a> Operands<'a> {
     /// shapes in it are as the canvas shows them.
     pub(super) fn of_trap(d: &'a Document) -> Self {
         Self { takes_no_symbols: true, ..Self::of_letters(d) }
+    }
+
+    /// [`Self::take`] of `n` as the canvas shows it, and whether an effect in it was left incomplete. When one
+    /// was, `n` is taken a second time ([`effects::noting_incomplete_effects_as_drawn`]), and what the first
+    /// time added is dropped.
+    pub(super) fn take_as_drawn(&mut self, n: &Node) -> (Result<()>, bool) {
+        // Taking an object adds to these and changes nothing that is in them.
+        let (leaves, raised) = (self.leaves.len(), self.raised.len());
+        let (area_segments, compared, symbols_left_out) = (self.area_segments, self.compared.get(), self.symbols_left_out);
+        effects::noting_incomplete_effects_as_drawn(|| {
+            self.leaves.truncate(leaves);
+            self.raised.truncate(raised);
+            self.area_segments = area_segments;
+            self.compared.set(compared);
+            self.symbols_left_out = symbols_left_out;
+            self.take(n, None)
+        })
     }
 
     /// Add [`super::pf_leaves`] of `n` to the shapes, each with the region the clip groups it is in show
@@ -296,6 +314,18 @@ pub(super) fn pieces(
     Ok((po::pathfinder_woven(op, shapes, &weaves, precision), None))
 }
 
+/// The places in `shapes` of those that show in each of `pieces`, which Merge leaves of them
+/// ([`effects::merged_from`]). `woven` and `raised` are those given to [`pieces`].
+pub(super) fn merged_from(
+    shapes: &[po::Shape],
+    woven: &[Vec<WovenPart>],
+    raised: &[Vec<po::Raised>],
+    precision: f64,
+    pieces: &[po::Shape],
+) -> std::result::Result<Vec<Vec<usize>>, po::PathOpsError> {
+    effects::merged_from(shapes, &effects::raised_weaves(raised, woven), precision, pieces)
+}
+
 /// Do the raised areas of `weaves` put a shape with another key in front anywhere? Open contours cover
 /// nothing, as they only cut. Also true when the shapes are too complex to tell.
 fn changes_front(shapes: &[po::Shape], weaves: &[po::Weave]) -> bool {
@@ -364,7 +394,7 @@ fn check_graphics(d: &Document, n: &Node, graphics: Graphics) -> Result<()> {
     };
     let drawn = inline_graphics(d, n, true)?;
     if graphics == Graphics::Joined && !operates_on_letters(n) && !drawn.is_empty() {
-        joined_type_area(d, n, &type_operand(d, n, t), &drawn)?;
+        joined_type_area(d, n, &type_operand(d, n, t, style_of(n)), &drawn)?;
     }
     Ok(())
 }
@@ -409,6 +439,40 @@ pub enum OperandTaker {
 /// The most inline graphics that [`count_shapes`] looks into.
 const MAX_COUNTED_GRAPHICS: usize = 256;
 
+/// The most answers that [`draws_bars`] keeps.
+const MAX_KEPT_BARS: usize = 4;
+
+/// Does the laid-out `t` draw an underline or strikethrough of a run that is not an inline graphic? The last
+/// answers are kept, as the panel asks every frame.
+fn draws_bars(t: &TextObject) -> bool {
+    use vectorcraft_text::{FontDb, LayoutStamp};
+
+    thread_local! {
+        static KEPT: RefCell<VecDeque<(LayoutStamp, TextObject, bool)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    let stamp = LayoutStamp::now();
+    let kept = KEPT.with_borrow(|kept| kept.iter().find(|(s, text, _)| *s == stamp && text == t).map(|(.., draws)| *draws));
+    if let Some(draws) = kept {
+        return draws;
+    }
+    #[cfg(test)]
+    BARS_LAID_OUT.set(BARS_LAID_OUT.get() + 1);
+    let db = FontDb::global();
+    let bars = vectorcraft_text::decorations(&vectorcraft_text::layout(db, t), db, t);
+    let draws = bars.iter().any(|(run, _)| t.runs.get(*run).is_some_and(|r| r.inline.is_none()));
+    KEPT.with_borrow_mut(|kept| {
+        kept.truncate(MAX_KEPT_BARS - 1);
+        kept.push_front((stamp, t.clone(), draws));
+    });
+    draws
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`draws_bars`] laid type out.
+    static BARS_LAID_OUT: Cell<usize> = const { Cell::new(0) };
+}
+
 #[cfg(test)]
 pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize {
     count_shapes(d, n, taker, &[], false)
@@ -427,7 +491,8 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
 /// For the others type counts as one shape with its inline graphics, or as one for its letters and those of
 /// the symbol of each graphic in `d` for a Pathfinder, and for a Shape Mode when its Pathfinder effects
 /// combine its letters. In a compound shape or an object with a Pathfinder effect, type counts for all of
-/// them as one shape for its letters and one for each inline graphic.
+/// them as one shape for its letters and one for each inline graphic. Counting inline graphics and
+/// their letters stops once the total reaches two.
 fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node], traps_outside: bool) -> usize {
     // Counted without copying the shapes: the panel asks every frame.
     struct Count<'a> {
@@ -459,16 +524,40 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         count(&symbol.art, true, around, true, false, out);
         out.inside.pop();
     }
+    /// Does `t` draw a letter, or an underline or strikethrough, which spaces have too? A line separator is no
+    /// wider than a line break and has none. Vertical type and type on a path draw no such bars
+    /// ([`vectorcraft_text::decorations`]). Spaces past the end of an area draw none.
+    fn draws_letters(t: &vectorcraft_doc::TextObject) -> bool {
+        use vectorcraft_doc::TextKind;
+
+        let runs = || t.runs.iter().filter(|r| r.inline.is_none());
+        if runs().any(|r| !r.text.trim().is_empty()) {
+            return true;
+        }
+        let barred = runs().any(|r| (r.style.underline || r.style.strikethrough) && r.text.contains(|c: char| !c.is_control() && c != '\u{2028}'));
+        if !barred || t.vertical {
+            return false;
+        }
+        match &t.kind {
+            TextKind::Point => true,
+            TextKind::OnPath { .. } => false,
+            TextKind::Area { .. } => draws_bars(t),
+        }
+    }
     /// Count `leaf`, a leaf shape or a live object or symbol instance that counts as one.
     fn count_leaf(leaf: &Node, around: Option<&Around>, out: &mut Count) {
         if let NodeKind::Text(t) = &leaf.kind
             && out.combined
+            && t.runs.iter().any(|r| r.inline.is_some())
         {
-            let letters = t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty());
+            // Two shapes are enough for every operation, and the letters can need a layout.
+            if out.total >= 2 {
+                return;
+            }
             let graphics = t.runs.iter().filter_map(|r| r.inline.as_ref()).take(MAX_COUNTED_GRAPHICS);
-            // Two shapes are enough for every operation. A graphic without a symbol draws nothing.
+            // A graphic without a symbol draws nothing.
             let shown = graphics.filter(|g| out.d.symbol(&g.symbol).is_some()).take(2).count();
-            out.total += if shown == 0 { 1 } else { shown + usize::from(letters) };
+            out.total += if shown == 0 { 1 } else { shown + usize::from(out.total + shown < 2 && draws_letters(t)) };
             out.copied = out.total == 1 && is_copied(leaf, around);
             return;
         }
@@ -477,16 +566,16 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
             && (out.taker == OperandTaker::Pathfinder || !out.inside.is_empty() || operates_on_letters(leaf))
             && t.runs.iter().any(|r| r.inline.is_some())
         {
-            out.total += usize::from(t.runs.iter().any(|r| r.inline.is_none() && !r.text.trim().is_empty()));
             let here = Around(leaf, around);
             let around = around.map(|_| &here);
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                 // Each name is looked up among all the symbols.
                 if out.total >= 2 || out.looked_at >= MAX_COUNTED_GRAPHICS {
-                    return;
+                    break;
                 }
                 count_symbol(&graphic.symbol, around, out);
             }
+            out.total += usize::from(out.total < 2 && draws_letters(t));
             return;
         }
         out.total += 1;
@@ -573,6 +662,7 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
 /// How many shapes a Pathfinder operation takes from the `selected` objects: those of the only object that
 /// takes part ([`count_shapes`]), or two when several do, which is enough for every operation. An object that
 /// is hidden, that is in a hidden group or layer, or that holds only hidden art takes no part.
+/// When type with inline graphics follows other shapes, the count is exact only up to two.
 pub fn operand_count(d: &Document, selected: &[NodeId], taker: OperandTaker) -> usize {
     // The panel asks every frame, so the objects after the second one that takes part are not looked up.
     let mut shown = selected.iter().filter_map(|id| {
@@ -618,5 +708,47 @@ mod tests {
         assert_eq!([changes(&two, overlap), changes(&two, Rect::new(0.0, 0.0, 15.0, 20.0))], [true, false]);
         assert_eq!([changes(&[square(0.0, 1), square(20.0, 1)], overlap), changes(&[square(0.0, 1), square(50.0, 2)], overlap)], [false; 2]);
         assert!(!changes(&[square(0.0, 1), square(20.0, 2), square(10.0, 3)], overlap), "hidden by a third square");
+    }
+
+    /// Underlined spaces in an area count as a shape only when the laid-out type draws the line. The type is
+    /// laid out only while fewer than two shapes are found.
+    #[test]
+    fn type_that_follows_two_shapes_is_not_laid_out() {
+        use vectorcraft_doc::{CharStyle, Effect, InlineArt, Symbol, TextKind, TextRun};
+
+        let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+        let mut d = Document::new(400.0, 400.0);
+        d.symbols.push(Symbol { name: "Square".into(), art: square(900), dynamic: false });
+        for (effect, spaces) in [("pathfinder.divide", 10), ("distort.transform", 20)] {
+            for (before, want) in [1, 0, 0].into_iter().enumerate() {
+                let style = CharStyle { underline: true, ..CharStyle::default() };
+                // An answer is kept for each text, so each case has its own.
+                let mut text = TextObject::point(craft_geom::Point::ZERO, &" ".repeat(spaces + before), style);
+                text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)) };
+                text.runs.push(TextRun::inline(InlineArt::new("Square"), CharStyle::default()));
+                let mut members: Vec<_> = (0..before).map(|i| square(910 + i as u64)).collect();
+                members.push(Arc::new(Node::new(NodeId(920), NodeKind::Text(Box::new(text)))));
+                let mut group = Node::group(NodeId(930), members);
+                group.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({"moveH": 5}), visible: true });
+                BARS_LAID_OUT.set(0);
+                assert_eq!(shape_count(&d, &group, OperandTaker::Pathfinder), 2, "{effect}, {before} before");
+                assert_eq!(BARS_LAID_OUT.get(), want, "{effect}, {before} before");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_type_after_two_shapes_still_counts_in_a_pathfinder_group() {
+        let d = Document::new(100.0, 100.0);
+        let mut members: Vec<_> = (1..=2)
+            .map(|id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())))
+            .collect();
+        let text = TextObject::point(craft_geom::Point::ZERO, "Type", vectorcraft_doc::CharStyle::default());
+        members.push(Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(text)))));
+        let mut group = Node::group(NodeId(4), members);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true });
+        let with_type = shape_count(&d, &group, OperandTaker::Pathfinder);
+        group.children_mut().unwrap().pop();
+        assert_eq!(with_type, shape_count(&d, &group, OperandTaker::Pathfinder) + 1);
     }
 }

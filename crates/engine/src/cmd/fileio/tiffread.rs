@@ -1,6 +1,7 @@
 //! TIFF files as the image they are shown as.
 
 use vectorcraft_doc::cmyk::tiff_is_rgb;
+use vectorcraft_doc::named_space::named_rgb_space;
 use vectorcraft_doc::tiff_parts::shown_parts;
 
 use super::super::Result;
@@ -19,6 +20,12 @@ pub(super) fn read(file: Source<'_>, reading: &Reading<'_>) -> Result<RasterImag
 
 fn decoded(file: FileBytes<'_>, reading: &Reading<'_>) -> Result<RasterImage> {
     let img = file.raster_image()?;
-    reading.stores_rgb.set(Some(tiff_is_rgb(file.bytes())));
+    reading.stores_rgb.set(Some(untagged_rgb(file.bytes())));
     Ok(img)
+}
+
+/// Whether the TIFF file `bytes` stores the image it is shown as in RGB ([`tiff_is_rgb`]) and its EXIF data
+/// doesn't say that the numbers are sRGB ([`named_rgb_space`]). Doesn't look for an ICC profile.
+pub(super) fn untagged_rgb(bytes: &[u8]) -> bool {
+    tiff_is_rgb(bytes) && named_rgb_space(bytes).is_none()
 }

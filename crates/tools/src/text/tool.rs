@@ -49,6 +49,30 @@ fn from_clipboard(v: &Value) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
+/// End stays on a visible line, even if a soft return's continuation has no line.
+fn visible_line_end(lay: &vectorcraft_text::TextLayout, kind: &TextKind, text: &str, caret: usize) -> usize {
+    let to = vectorcraft_text::line_end_of(lay, caret);
+    if caret < to
+        && matches!(kind, TextKind::Area { .. })
+        && lay.overflow
+        && lay.line_of(caret) + 1 == lay.lines.len()
+        && lay.lines.last().is_some_and(|line| line.start < line.end && to == line.end)
+        && let Some(before) = text.get(..to).and_then(|s| s.strip_suffix('\u{2028}'))
+    {
+        return before.len();
+    }
+    to
+}
+
+/// Down past the last laid-out line stays at its visible end, like End.
+fn visible_vertical_caret(lay: &vectorcraft_text::TextLayout, kind: &TextKind, text: &str, caret: usize, delta: i32, goal_x: f64) -> usize {
+    if delta > 0 && lay.line_of(caret) + 1 == lay.lines.len() {
+        visible_line_end(lay, kind, text, caret)
+    } else {
+        vectorcraft_text::caret_vertical(lay, caret, delta, goal_x)
+    }
+}
+
 impl Tool for TypeTool {
     fn id(&self) -> &'static str {
         match (self.mode, self.vertical) {
@@ -404,7 +428,7 @@ impl Tool for TypeTool {
                         p.end
                     }
                 } else {
-                    vectorcraft_text::caret_vertical(&lay, from, d, x)
+                    visible_vertical_caret(&lay, &t.kind, &text, from, d, x)
                 };
                 let out = self.move_to(to, mods.shift);
                 self.goal_x = Some(x);
@@ -415,7 +439,7 @@ impl Tool for TypeTool {
                 self.move_to(to, mods.shift)
             }
             ToolKey::End => {
-                let to = if mods.cmd { len } else { vectorcraft_text::line_end_of(&lay, self.caret) };
+                let to = if mods.cmd { len } else { visible_line_end(&lay, &t.kind, &text, self.caret) };
                 self.move_to(to, mods.shift)
             }
             _ => {
@@ -795,11 +819,28 @@ impl Tool for TypeTool {
             return o;
         };
         let lay = self.layout(&t);
-        let len = t.plain_text().len();
+        let text = t.plain_text();
+        let len = text.len();
         let projection = Self::point_type_projection(cx, id, &t);
         let page = |p| Self::page_point(&t, projection, p);
         let line = |a, b| Some((page(a)?, page(b)?));
-        let caret_line = |at| {
+        let caret_is_overset = |at| {
+            if !matches!(&t.kind, TextKind::Area { .. }) || cx.doc.story_of(id).last() != Some(&id) {
+                return false;
+            }
+            let Some(line) = lay.lines.last() else { return lay.overflow };
+            if lay.overflow {
+                // A soft return is part of its line; the caret just after it belongs to the next line.
+                return at > line.end
+                    || (line.start < line.end && at == line.end && text.get(..line.end).is_some_and(|before| before.ends_with('\u{2028}')));
+            }
+            // The empty paragraph after a final return can have no line without setting overflow.
+            at > line.end && text.get(line.end..) == Some("\n")
+        };
+        let caret_line = |at, overset: bool| {
+            if overset {
+                return None;
+            }
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
             line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false, at })
         };
@@ -828,15 +869,17 @@ impl Tool for TypeTool {
                 Some(r) if !r.is_empty() => under(&mut o, pe.range.start + r.start..pe.range.start + r.end, 2.5),
                 _ => {
                     let at = pe.range.start + pe.active.as_ref().map_or(pe.range.len(), |r| r.start);
-                    o.extend(caret_line(at.min(len)));
+                    let at = at.min(len);
+                    o.extend(caret_line(at, caret_is_overset(at)));
                 }
             }
         } else if a == b {
             let at = self.caret.min(len);
-            let primary = caret_line(at);
+            let overset = caret_is_overset(at);
+            let primary = caret_line(at, overset);
             let primary_visible = primary.is_some();
             o.extend(primary);
-            if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
+            if !overset && let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
                 if let Some((a, b)) = line(top, bottom) {
                     o.push(Overlay::TextCaret { a, b, dashed: true, at });
                 }

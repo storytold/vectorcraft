@@ -14,15 +14,16 @@
 //! `intertwine::settle_members` settles this after a move. The rule reads the commands of the engine. It
 //! reports a `remove_many` whose objects the code uses, in a function that does not call `settle_members`.
 //! `textwrap::taken_to` is no such call: it gives an object its text wrap options and settles nothing else.
-//! A standalone call or a call whose result goes to `let _` or `_ =` deletes the objects and is exempt.
+//! A standalone call or a call whose result goes to `let _`, also one with a type, or `_ =` deletes the objects and is
+//! exempt.
 //! The rule does not check the order of the calls or find objects taken one at a time with `remove`.
 //!
 //! Both rules read code that ships and look at each function by itself. A closure belongs to the function
 //! around it.
 
-use super::flow::{Span, callables, receiver};
+use super::flow::{Span, callables, is_declared, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, arm_end, calls_at, contains, is_assignment, matching, norm, skip_turbofish, skip_ws, words};
+use super::{File, Hit, Rule, arm_end, calls_at, contains, is_assignment, let_pattern_end, matching, norm, skip_turbofish, skip_ws, words};
 
 /// The crates whose new objects have to draw the same as the objects of the document. A command of the engine
 /// makes objects of its own, and each takes shares of its own.
@@ -49,8 +50,8 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     }
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
-    let code =
-        Code { m, functions: callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect(), calls: calls_at(m, 0, m.len()) };
+    let functions = callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
+    let code = Code { m, functions, calls: calls_at(m, 0, m.len()).into_iter().filter(|&(at, ..)| !is_declared(m, at)).collect() };
     if looks {
         let note = "the new object takes other random shares than the one that had this appearance";
         code.looks().into_iter().map(|at| file.hit(at, Rule::UnsettledLook, "", note.to_owned())).collect()
@@ -65,7 +66,7 @@ struct Code<'a> {
     m: &'a [u8],
     /// The body of each function.
     functions: Vec<Span>,
-    /// The calls as [`calls_at`] gives them.
+    /// The calls as [`calls_at`] gives them, without the declarations of functions.
     calls: Vec<(usize, String, bool)>,
 }
 
@@ -127,9 +128,20 @@ fn is_dropped(m: &[u8], at: usize, name: &str) -> bool {
     false
 }
 
-/// The code before a trailing `let _ =` or `_ =`.
+/// The code before a trailing `let _ =`, `let _: Vec<Node> =` or `_ =`.
 fn discard_prefix(before: &[u8]) -> Option<&[u8]> {
-    let head = before.strip_suffix(b"=")?.trim_ascii_end().strip_suffix(b"_")?;
+    let end = before.strip_suffix(b"=")?.len();
+    // The last `let` of the code, when nothing but a type is between its `_` and the `=`.
+    let typed = || {
+        let at = words(before, b"let", 0, end).pop()?;
+        let name = skip_ws(before, at + "let".len());
+        let colon = skip_ws(before, name + 1);
+        (before.get(name) == Some(&b'_') && before.get(colon) == Some(&b':') && let_pattern_end(before, name) == end).then_some(&before[..at])
+    };
+    if let Some(start) = typed() {
+        return Some(start.trim_ascii_end());
+    }
+    let head = before[..end].trim_ascii_end().strip_suffix(b"_")?;
     let trimmed = head.trim_ascii_end();
     let start = if head.len() > trimmed.len() { trimmed.strip_suffix(b"let").unwrap_or(trimmed) } else { trimmed };
     Some(start.trim_ascii_end())
@@ -181,6 +193,11 @@ mod tests {
         assert_eq!(lines("unsettled-look", FLATTEN, &late), [3]);
         let other = format!("{LOOK}fn other(n: &mut Node) {{\n    settle_own(n);\n}}\n");
         assert_eq!(lines("unsettled-look", FLATTEN, &other), [3], "another function settles its own object");
+        let declared = LOOK.replace("    g.appearance", "    fn settle_own(n: &mut Node) {}\n    g.appearance");
+        assert_ne!(declared, LOOK);
+        assert_eq!(lines("unsettled-look", FLATTEN, &declared), [4], "nothing calls it");
+        let called = declared.replace("    g.appearance", "    settle_own(n);\n    g.appearance");
+        assert_eq!(lines("unsettled-look", FLATTEN, &called), [0; 0]);
     }
 
     #[test]
@@ -224,6 +241,8 @@ mod tests {
         for body in [
             "    let taken = if copy { copies(d) } else { d.remove_many(ids)? };\n    insert(d, taken)",
             "    let _taken = d.remove_many(&ids)?;\n    Ok(())",
+            "    let _taken: Vec<Node> = d.remove_many(&ids)?;\n    Ok(())",
+            "    let taken = d.remove_many(ids)?; fn settle_members() {}\n    insert(d, taken)",
             "    _ = d.remove_many(&ids)?.into_iter().for_each(insert);\n    Ok(())",
             "    insert(d, d.remove_many(ids)?)",
             "    d.remove_many(ids)?.into_iter().for_each(insert);\n    Ok(())",
@@ -241,6 +260,8 @@ mod tests {
         for body in [
             "    d.remove_many(ids)?;\n    Ok(())",
             "    let _ = d.remove_many(&ids)?;\n    Ok(())",
+            "    let _: Vec<Arc<Node>> = d.remove_many(&ids)?;\n    Ok(())",
+            "    d.touch();\n    let _: [Node; 2] = d.remove_many(&ids)?;\n    Ok(())",
             "    _ = d.remove_many(&ids)?;\n    Ok(())",
             "    d.children(id)?;\n    d.remove_many(ids).map_err(|e| bad(C, format!(\"remove: {e}\")))?;\n    Ok(())",
             "    if gone {\n        d.remove_many(ids)?;\n    }\n    d\n        .remove_many(&outer)?;\n    Ok(())",

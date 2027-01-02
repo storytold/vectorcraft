@@ -28,8 +28,8 @@ use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
-    create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output,
-    writable, write_file,
+    check_replaceable, create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots,
+    writable, write_data_file,
 };
 
 mod covered;
@@ -189,6 +189,18 @@ pub(super) fn file_part(s: &str) -> String {
 /// `CON-.png`).
 pub(crate) fn safe_file_name(s: &str) -> String {
     name_without_device(&file_part(s))
+}
+
+/// The most bytes [`written_stem`] keeps: file systems hold 255 in a name, with the extension and
+/// what a command adds to the stem (a date, a number).
+const MAX_WRITTEN_STEM: usize = 200;
+
+/// The name without an extension that a document's title `stem` gives a file written without asking
+/// for a name: its first [`MAX_WRITTEN_STEM`] bytes through [`safe_file_name`], or `Untitled` when
+/// nothing is left of it. The cut comes first: it can leave a Windows device name.
+pub fn written_stem(stem: &str) -> String {
+    let safe = safe_file_name(&stem[..stem.floor_char_boundary(MAX_WRITTEN_STEM)]);
+    if safe.trim().is_empty() { "Untitled".into() } else { safe }
 }
 
 /// [`safe_file_name`] without [`file_part`]: drops trailing periods and spaces and puts `-` after a
@@ -419,7 +431,18 @@ impl Row {
     /// What makes two rows the same file: two rows that would write the same bytes under the same
     /// name are one file.
     fn file_key(&self) -> String {
-        format!("{}|{}|{}|{}", self.format.id, self.size.label(), self.suffix, self.options)
+        // A valid scale counts as its resolution, as the encoder reads it; one out of range stays
+        // apart, because the export refuses it. Fifteen significant digits of a resolution keep apart
+        // the sizes a label rounds together, and still make `0.3x` (72 × 0.3 is 21.599999999999998)
+        // the same file as `21.6ppi`.
+        let size = match self.size {
+            ScreenSize::Scale(s) if (0.01..=64.0).contains(&s) => format!("{:.14e}ppi", 72.0 * s),
+            ScreenSize::Scale(s) => format!("{s}x"),
+            ScreenSize::Ppi(p) => format!("{p:.14e}ppi"),
+            ScreenSize::Width(w) => format!("{w}w"),
+            ScreenSize::Height(h) => format!("{h}h"),
+        };
+        format!("{}|{size}|{}|{}", self.format.id, self.suffix, self.options)
     }
 
     /// Formats that hold a whole document to edit (native, Illustrator, EPS): written from a
@@ -459,8 +482,8 @@ impl Row {
 pub const SHARED_KEYS: [&str; 7] = ["formats", "preset", "settings", "prefix", "subfolders", "antiAlias", "artboardSize"];
 
 /// The keys `document.exportForScreens` reads: those of [`ScreenParams`], the formats and their
-/// settings, `antiAlias`, `exportPreset`, `acknowledgeLoss` and `openLocation`, which the app reads.
-pub(crate) const PARAM_KEYS: [&str; 27] = [
+/// settings, `antiAlias`, `richBlack`, `exportPreset`, `acknowledgeLoss` and `openLocation`, which the app reads.
+pub(crate) const PARAM_KEYS: [&str; 28] = [
     "artboard",
     "artboards",
     "artboardSize",
@@ -485,6 +508,7 @@ pub(crate) const PARAM_KEYS: [&str; 27] = [
     "formats",
     "settings",
     "antiAlias",
+    "richBlack",
     "exportPreset",
     "acknowledgeLoss",
     "openLocation",
@@ -894,8 +918,8 @@ pub fn naming_time(s: &Session) -> Option<i64> {
 }
 
 impl Naming {
-    /// The naming of params `o` for a document named `title`: its file's path, or its title before it is saved.
-    fn of(o: &ScreenParams, title: &str, default_time: Option<i64>) -> Result<Self> {
+    /// The naming of params `o` for a document whose files are named `stem` ([`crate::DocState::save_stem`]).
+    fn of(o: &ScreenParams, stem: &str, default_time: Option<i64>) -> Result<Self> {
         let folders = Folders::of(o)?;
         // A prefix names files, not folders.
         let prefix = file_part(o.prefix.as_deref().unwrap_or(""));
@@ -913,13 +937,13 @@ impl Naming {
             Some("single") => true,
             Some(m) => return Err(bad(C, format!("pdfs `{m}`: single or multiple"))),
         };
-        let filename = safe_name(&super::file_stem(title)).unwrap_or_else(|| "Untitled".into());
+        let filename = safe_name(stem).unwrap_or_else(|| "Untitled".into());
         let pattern = o.name.clone().filter(|n| !n.trim().is_empty());
         Ok(Self { pattern, prefix, filename, when, counter_start: o.counter_start.unwrap_or(1), per_file, folders, single_pdf })
     }
 
-    fn for_session(o: &ScreenParams, title: &str, s: &Session) -> Result<Self> {
-        Self::of(o, title, naming_time(s))
+    fn for_session(o: &ScreenParams, stem: &str, s: &Session) -> Result<Self> {
+        Self::of(o, stem, naming_time(s))
     }
 
     /// The sub-folder (`None` for the export folder itself) and the file name of the file row `r`
@@ -1675,9 +1699,9 @@ pub(super) fn presets_export(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_PRESET_FILE_BYTES {
         return Err(bad(EXPORT, format!("export presets file is larger than {MAX_PRESET_FILE_BYTES} bytes")));
     }
-    match str_param(p, "path") {
+    match crate::cmd::text_or_null(p, "path", EXPORT)? {
         Some(path) => {
-            write_file(path, text.as_bytes())?;
+            write_data_file(s, path, text.as_bytes(), EXPORT)?;
             Ok(json!({"path": path, "count": count}))
         }
         None => Ok(json!({"data": text, "count": count})),
@@ -1883,7 +1907,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     o.one_source()?;
     // `<filename>`: the document's file, as Save names it, or its title before it is saved.
     let st = s.doc()?;
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&st.doc.title), s)?;
+    let naming = Naming::for_session(&o, &st.save_stem(), s)?;
     let selection = o.selection_mode()?;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
     let original = s.doc()?.doc.clone();
@@ -1982,7 +2006,10 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             }
         }
     }
-    // Appearance of Black › Printing / Exporting for RGB raster rows.
+    // Appearance of Black › Printing / Exporting for RGB raster rows. A recorded step keeps the choice made now for the
+    // rows without their own.
+    let rich = switch_or(p, "richBlack", s.prefs.black_output == "rich", C)?;
+    s.note_journal("richBlack", json!(rich));
     // Include Artboard Fill off: the encoders leave the background colors out.
     let fill = if o.include_artboard_fill == Some(false) { json!({ "includeArtboardFill": false }) } else { json!({}) };
     let rows = rows
@@ -1991,7 +2018,8 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             if ungrown.is_some() {
                 use_document_bleed(&mut r);
             }
-            let mut options = merge(with_black_output(s, C, &r.options)?, fill.clone());
+            let row_rich = switch_or(&r.options, "richBlack", rich, C)?;
+            let mut options = merge(merge(r.options.clone(), json!({ "richBlack": row_rich })), fill.clone());
             // Only a saved step still has a `flattener` of the wrong type here ([`rows_of`]).
             if is_refused_option(r.format.id, "flattener", &options["flattener"])
                 && let Some(o) = options.as_object_mut()
@@ -2022,6 +2050,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         // Only the request itself allows the loss: a preset or the remembered settings can't.
         lossy: lossy_source(st, asked),
     };
+    check_replaceable(export.targets().iter().map(String::as_str))?;
     let replaced = export.replaced(s.replace_check.as_ref());
     let asks = (!replaced.is_empty()).then(|| replaces_reply(&replaced));
     match (&mut s.screens_hand_off, asks) {
@@ -2205,6 +2234,7 @@ impl ScreenExportSettings {
         settings.remove("assets");
         settings.remove("layers");
         settings.remove("acknowledgeLoss");
+        settings.remove("richBlack");
         remove_passwords(&mut settings);
         let first_folders = first_folders(&s.prefs);
         let st = s.active_mut()?;
@@ -2257,9 +2287,10 @@ impl ScreenExport {
     }
     /// Let [`ScreenExport::write`] make the file the document was read from too, although reading it
     /// left things out: its writer keeps the files, and the caller asks about that one before it
-    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)).
+    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)). A link to the
+    /// document's own file under a name of another format is still refused.
     pub fn keep_for_caller(&mut self) {
-        self.lossy = None;
+        self.lossy = self.lossy.take().and_then(LossySource::without_losses);
     }
 
     /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask
@@ -2337,6 +2368,7 @@ fn zip_name(naming: &Naming) -> String {
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     let ScreenExport {
         o,
         mut rows,
@@ -2535,7 +2567,7 @@ pub fn first_file_at(s: &Session, p: &Value, time: Option<i64>) -> Result<String
         let kinds = RowArt::of_rows(&rows);
         selected = selected.into_iter().find(|id| empty_rows(doc, *id, &kinds).len() < kinds.len()).into_iter().collect();
     }
-    let naming = Naming::of(&o, st.path.as_deref().unwrap_or(&doc.title), time)?;
+    let naming = Naming::of(&o, &st.save_stem(), time)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     let first = items.first().and_then(|item| Some((item, rows.iter().find(|r| !item.is_empty_in(r))?)));
     let Some((item, r)) = first else { return Err(bad(C, "nothing to export")) };
@@ -2579,7 +2611,7 @@ pub(crate) fn file_names_of(s: &Session, p: &Value) -> Result<Vec<String>> {
     let st = s.doc()?;
     let doc = &st.doc;
     let selected = if selection.is_some() { selected_artwork(s)? } else { vec![] };
-    let naming = Naming::for_session(&o, st.path.as_deref().unwrap_or(&doc.title), s)?;
+    let naming = Naming::for_session(&o, &st.save_stem(), s)?;
     let items = items(doc, &o, selection, &selected, &naming.filename, &rows, None)?;
     if o.include_bleed && doc.setup.has_bleed() && o.assets.is_none() && o.layers.is_none() && o.selection.is_none() {
         rows.iter_mut().for_each(use_document_bleed);
@@ -2871,7 +2903,26 @@ pub(super) fn export_settings(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::super::access::naming_in_message;
-    use super::{Output, safe_file_name};
+    use super::{Output, safe_file_name, written_stem};
+
+    /// The name of a file written without asking for one is valid on every system and leaves room
+    /// for an extension, also when the cut takes away what followed a device name.
+    #[test]
+    fn a_written_stem_is_a_valid_file_name() {
+        let device = format!("NUL{}x", " ".repeat(200));
+        let (accents, cut) = ("é".repeat(150), "é".repeat(100));
+        let rows = [
+            ("project.v2", "project.v2"),
+            ("project.v2?", "project.v2-"),
+            ("..", "Untitled"),
+            (" ", "Untitled"),
+            (device.as_str(), "NUL-"),
+            (accents.as_str(), cut.as_str()),
+        ];
+        for (stem, name) in rows {
+            assert_eq!(written_stem(stem), name, "{stem}");
+        }
+    }
 
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.

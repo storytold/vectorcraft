@@ -407,6 +407,32 @@ fn a_linked_graphic_does_not_move_while_a_library_file_cannot_be_read() {
     assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Alpha");
 }
 
+/// While the library folder is away, a linked graphic stays with its library and the folder is not made
+/// again: a library file in it can hold a higher count.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_graphic_does_not_move_while_the_library_folder_is_missing() {
+    let parent = vectorcraft_testkit::TempDir::new("library-linked-move-missing");
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-missing-folder");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let away = parent.join("away");
+    std::fs::rename(&*dir, &away).unwrap();
+
+    run(&mut s, "document.save", json!({}));
+    let placing = json!({"library": "Zulu", "kind": "graphic", "item": g, "place": "linked"});
+    let error = s.execute("library.use", &placing).unwrap_err().to_string();
+    assert!(error.contains("the library's file is gone"), "{error}");
+    let moving = json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"});
+    let error = s.execute("library.moveItems", &moving).unwrap_err().to_string();
+    assert!(error.contains(&format!("while `{}` can't be read", dir.to_string_lossy())), "{error}");
+    assert!(!dir.exists());
+
+    std::fs::rename(&away, &*dir).unwrap();
+    assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Zulu");
+    run(&mut s, "library.moveItems", moving);
+    assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Alpha");
+}
+
 /// A save whose linked file is overwritten only in part warns that the file is damaged, and a save without
 /// changes writes it whole.
 #[cfg(not(target_arch = "wasm32"))]
@@ -426,6 +452,107 @@ fn a_linked_file_damaged_by_a_save_is_written_by_the_next_one() {
     assert!(warnings[0].as_str().unwrap().contains("is damaged"), "{saved}");
     let art = vectorcraft_format::base64_decode(&graphic(&s, "Zulu").data).unwrap();
     assert_ne!(std::fs::read(&file).unwrap(), art);
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+}
+
+/// Another window with the libraries in `dir` does `change` between the next save of a graphic on this thread and the
+/// look at its linked files.
+#[cfg(not(target_arch = "wasm32"))]
+fn before_the_linked_files(dir: &vectorcraft_testkit::TempDir, change: impl FnOnce(&mut Session) + 'static) {
+    let folder = dir.to_string_lossy().to_string();
+    during_the_next_save(move || {
+        during_the_next_save(move || {
+            let mut t = session();
+            t.libraries.set_dir(Some(folder));
+            change(&mut t);
+        });
+    });
+}
+
+/// A linked file keeps the newer art that another window saves between this window's save of the graphic and its look at
+/// the linked files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_file_keeps_the_art_saved_by_the_next_window() {
+    use std::{cell::Cell, rc::Rc};
+
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-next-window");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let before = std::fs::read(&file).unwrap();
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+
+    let linked = file.clone();
+    let newer = Rc::new(Cell::new(Vec::new()));
+    let noted = Rc::clone(&newer);
+    before_the_linked_files(&dir, move |t| {
+        run(t, "library.editGraphic", json!({"library": "Zulu", "item": g}));
+        run(t, "shape.rectangle", json!({"x": 200, "y": 0, "width": 20, "height": 20}));
+        assert_eq!(run(t, "document.save", json!({}))["warnings"], json!([]));
+        let bytes = std::fs::read(linked).unwrap();
+        assert_eq!(bytes, vectorcraft_format::base64_decode(&graphic(t, "Zulu").data).unwrap());
+        noted.set(bytes);
+    });
+    run(&mut s, "document.save", json!({}));
+    let newer = newer.take();
+    assert_ne!(newer, before);
+    assert_eq!(std::fs::read(&file).unwrap(), newer);
+}
+
+/// A linked file gets the new art of its graphic, also when another window gave the graphic another name between the
+/// save and the look at the linked files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_graphic_renamed_by_the_next_window_has_its_new_art_in_the_linked_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-renamed");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let before = std::fs::read(&file).unwrap();
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    before_the_linked_files(&dir, move |t| {
+        run(t, "library.renameItem", json!({"library": "Zulu", "kind": "graphic", "item": g, "name": "Mark"}));
+    });
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+
+    let mut t = session();
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let saved = graphic(&t, "Zulu");
+    assert_eq!(saved.name, "Mark");
+    let art = vectorcraft_format::base64_decode(&saved.data).unwrap();
+    assert_ne!(art, before);
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+}
+
+/// While another window has its turn, a linked file without the art of its graphic stays as it is: saving the graphic
+/// has a warning, and placing it linked is an error. A linked file that has the art is placed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_file_is_written_only_in_a_turn() {
+    use crate::script::files::{WHILE_GRANTS_LOCKED, lock_store};
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-turn");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let art = std::fs::read(&file).unwrap();
+    let placing = json!({"library": "Zulu", "kind": "graphic", "item": g, "place": "linked"});
+    let mut t = session();
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+
+    let turn = lock_store(&dir.join("libraries")).unwrap();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(|| {})));
+    assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
+    run(&mut t, "library.use", placing.clone());
+    std::fs::write(&file, "other art").unwrap();
+    let saved = run(&mut s, "document.save", json!({}));
+    let warnings = saved["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{saved}");
+    assert!(warnings[0].as_str().unwrap().contains("another window is saving"), "{saved}");
+    let e = t.execute("library.use", &placing).unwrap_err().to_string();
+    assert!(e.contains("another window is saving"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"other art");
+
+    drop(turn);
+    WHILE_GRANTS_LOCKED.set(None);
+    run(&mut t, "library.use", placing);
+    assert_eq!(std::fs::read(&file).unwrap(), art);
+    std::fs::write(&file, "other art").unwrap();
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!([]));
     assert_eq!(std::fs::read(&file).unwrap(), art);
 }
@@ -497,6 +624,254 @@ fn a_library_whose_folder_cannot_be_flushed_is_made() {
     let id = made.unwrap()["id"].as_str().unwrap().to_string();
     assert!(s.libraries.get(&id).is_some());
     assert!(dir.join(format!("{id}.vclibrary")).is_file());
+}
+
+/// Another window does `change` the next time that a save on this thread asks whether it may replace a library file, or
+/// write the linked files of a graphic.
+#[cfg(not(target_arch = "wasm32"))]
+fn during_the_next_save(change: impl FnOnce() + 'static) {
+    crate::cmd::library::BEFORE_FILE_CHECK.set(Some(Box::new(change)));
+}
+
+/// A library file that another window writes while this one saves the library stays, and so does the library here.
+/// The next try has the changes of both.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_written_during_a_save_stays() {
+    let dir = vectorcraft_testkit::TempDir::new("library-written-meanwhile");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let id = import(&mut s, "Brand", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let file = dir.join(format!("{id}.vclibrary"));
+    let theirs = json!({"name": "Brand", "charStyles": styles(&[("A", 1.0), ("B", 2.0)])}).to_string();
+    let written = (file.clone(), theirs.clone());
+    during_the_next_save(move || std::fs::write(written.0, written.1).unwrap());
+    let group = json!({"library": id, "name": "New"});
+    let e = s.execute("library.createGroup", &group).unwrap_err().to_string();
+    assert!(e.contains("try again"), "{e}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+    assert!(s.libraries.get(&id).unwrap().groups.is_empty());
+
+    run(&mut s, "library.createGroup", group);
+    let mut t = session();
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    assert_eq!(names_in(&mut t, &id, "charStyles"), ["A", "B"]);
+    assert_eq!(t.libraries.get(&id).unwrap().groups.len(), 1);
+}
+
+/// Where the folder refuses the rename, the library is copied into its file in the same turn. The file is compared again
+/// right before that.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_overwritten_in_place_is_compared_again() {
+    let dir = vectorcraft_testkit::TempDir::new("library-in-place");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let id = import(&mut s, "Brand", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let file = dir.join(format!("{id}.vclibrary"));
+    vectorcraft_format::refuse_next_rename();
+    run(&mut s, "library.createGroup", json!({"library": id, "name": "First"}));
+    let mut library: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(library["groups"][0]["name"], "First");
+
+    library["name"] = json!("Client");
+    let theirs = serde_json::to_vec(&library).unwrap();
+    let written = (file.clone(), theirs.clone());
+    vectorcraft_format::refuse_next_rename();
+    during_the_next_save(move || during_the_next_save(move || std::fs::write(written.0, written.1).unwrap()));
+    let e = s.execute("library.createGroup", &json!({"library": id, "name": "Second"})).unwrap_err().to_string();
+    assert!(e.contains("while it was saved"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), theirs);
+}
+
+/// Where no lock file can be opened, a library is saved without a turn. A file that another window writes meanwhile
+/// stays there too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_saves_without_a_lock_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-no-lock-file");
+    std::fs::create_dir(dir.join("libraries.lock")).unwrap();
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().into_owned()));
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    run(&mut s, "library.createGroup", json!({"library": "Brand", "name": "First"}));
+    let file = dir.join("Brand.vclibrary");
+    let mut library: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(library["groups"][0]["name"], "First");
+
+    library["name"] = json!("Client");
+    let theirs = serde_json::to_vec(&library).unwrap();
+    let written = (file.clone(), theirs.clone());
+    during_the_next_save(move || std::fs::write(written.0, written.1).unwrap());
+    let group = json!({"library": "Brand", "name": "Second"});
+    let e = s.execute("library.createGroup", &group).unwrap_err().to_string();
+    assert!(e.contains("while it was saved"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), theirs);
+}
+
+/// A new library does not replace the file that another window makes under its name meanwhile.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_new_library_leaves_a_file_made_during_its_save() {
+    let dir = vectorcraft_testkit::TempDir::new("library-made-meanwhile");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let file = dir.join("Brand.vclibrary");
+    let made = file.clone();
+    during_the_next_save(move || std::fs::write(made, b"{}").unwrap());
+    let brand = json!({"name": "Brand"});
+    assert!(s.execute("library.create", &brand).unwrap_err().to_string().contains("try again"));
+    assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+    assert!(s.libraries.all().is_empty());
+    assert_eq!(run(&mut s, "library.create", brand)["id"], "Brand 2");
+}
+
+/// Items whose library another window saves during the move stay there, and leave the library they were moved to.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_move_out_of_a_library_written_meanwhile_is_taken_back() {
+    let dir = vectorcraft_testkit::TempDir::new("library-moved-meanwhile");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let file = dir.join(format!("{from}.vclibrary"));
+    let theirs = json!({"name": "From", "charStyles": styles(&[("A", 1.0), ("B", 2.0)])}).to_string();
+    // The library the items go to is saved first.
+    during_the_next_save(move || during_the_next_save(move || std::fs::write(file, theirs).unwrap()));
+    let params = json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to});
+    let in_files = || {
+        let mut t = session();
+        t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        [&from, &to].map(|id| names_in(&mut t, id, "charStyles").join(" "))
+    };
+    assert!(s.execute("library.moveItems", &params).unwrap_err().to_string().contains("try again"));
+    assert_eq!(in_files(), ["A B", "C"]);
+    run(&mut s, "library.moveItems", params);
+    assert_eq!(in_files(), ["B", "C A"]);
+}
+
+/// When another window saves both libraries of a move meanwhile, the item stays in both, with that window's changes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_move_keeps_items_in_both_libraries_written_meanwhile() {
+    let dir = vectorcraft_testkit::TempDir::new("library-move-both-written");
+    let folder = dir.to_string_lossy().into_owned();
+    let mut s = session();
+    s.libraries.set_dir(Some(folder.clone()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let source = dir.join(format!("{from}.vclibrary"));
+    let destination = dir.join(format!("{to}.vclibrary"));
+    let theirs = json!({"name": "From", "charStyles": styles(&[("A", 1.0), ("B", 2.0)])}).to_string();
+    let written = (source.clone(), theirs.clone());
+    during_the_next_save(move || {
+        during_the_next_save(move || {
+            std::fs::write(written.0, written.1).unwrap();
+            during_the_next_save(move || {
+                let mut library: Value = serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+                library["name"] = json!("Client");
+                std::fs::write(destination, serde_json::to_vec(&library).unwrap()).unwrap();
+            });
+        });
+    });
+    let params = json!({"library": from, "items": [{"kind": "charStyle", "item": "A"}], "to": to});
+    let e = s.execute("library.moveItems", &params).unwrap_err().to_string();
+    assert!(e.contains("while it was saved"), "{e}");
+    assert_eq!(std::fs::read_to_string(source).unwrap(), theirs);
+
+    let mut t = session();
+    t.libraries.set_dir(Some(folder));
+    assert_eq!(t.libraries.get(&to).unwrap().name, "Client");
+    assert_eq!(names_in(&mut t, &from, "charStyles"), ["A", "B"]);
+    assert_eq!(names_in(&mut t, &to, "charStyles"), ["C", "A"]);
+}
+
+/// A window that saves or deletes a library waits for the turn of another one to end, and then sees what that one
+/// saved, also when the library's file was gone. While the turn goes on, nothing is written or deleted.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn windows_take_turns_to_save_and_delete_a_library() {
+    use crate::script::files::{WHILE_GRANTS_LOCKED, lock_store};
+    let theirs = json!({"name": "Brand", "charStyles": styles(&[("A", 1.0), ("B", 2.0)])}).to_string();
+    let (save, delete) = (("library.createGroup", "while it was saved"), ("library.delete", "delete it again"));
+    for ((command, error), gone) in [(save, false), (save, true), (delete, false), (delete, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("library-turns");
+        let mut s = session();
+        s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+        let id = import(&mut s, "Brand", json!({"charStyles": styles(&[("A", 1.0)])}));
+        let (file, library) = (dir.join(format!("{id}.vclibrary")), json!({"library": id}));
+        if gone {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let before = std::fs::read(&file).ok();
+        let mut turn = Some(lock_store(&dir.join("libraries")).unwrap());
+        WHILE_GRANTS_LOCKED.set(Some(Box::new(|| {})));
+        let e = s.execute(command, &library).unwrap_err().to_string();
+        assert!(e.contains("another window is saving"), "{command}: {e}");
+        assert_eq!(std::fs::read(&file).ok(), before, "{command}");
+
+        let written = (file.clone(), theirs.clone());
+        WHILE_GRANTS_LOCKED.set(Some(Box::new(move || {
+            std::fs::write(&written.0, &written.1).unwrap();
+            drop(turn.take());
+        })));
+        let e = s.execute(command, &library).unwrap_err().to_string();
+        WHILE_GRANTS_LOCKED.set(None);
+        assert!(e.contains(error), "{command}: {e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs, "{command}");
+        run(&mut s, command, library);
+        assert_eq!(file.exists(), command != "library.delete");
+    }
+}
+
+/// Saving through a symbolic link takes a turn in the target file's folder.
+#[cfg(unix)]
+#[test]
+fn a_library_link_uses_the_turn_of_its_target_folder() {
+    use crate::script::files::{WHILE_GRANTS_LOCKED, lock_store};
+    let dir = vectorcraft_testkit::TempDir::new("library-link-turn");
+    let elsewhere = vectorcraft_testkit::TempDir::new("library-link-target");
+    let file = elsewhere.join("Shared.vclibrary");
+    let before = br#"{"name":"Brand"}"#;
+    std::fs::write(&file, before).unwrap();
+    std::os::unix::fs::symlink(&file, dir.join("Brand.vclibrary")).unwrap();
+
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let turn = lock_store(&elsewhere.join("libraries")).unwrap();
+    let group = json!({"library": "Brand", "name": "New"});
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(|| {})));
+    let result = s.execute("library.createGroup", &group);
+    WHILE_GRANTS_LOCKED.set(None);
+    let e = result.unwrap_err().to_string();
+    assert!(e.contains("another window is saving"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    drop(turn);
+    run(&mut s, "library.createGroup", group);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["groups"][0]["name"], "New");
+    assert!(!dir.join("libraries.lock").exists());
+}
+
+/// A library file that a save here left damaged is written again by the next one, that of an edited graphic too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_library_file_damaged_by_a_save_is_written_by_the_next_one() {
+    use crate::cmd::fileio::{Left, WRITES_LEAVE};
+    let dir = vectorcraft_testkit::TempDir::new("library-damaged-here");
+    let (mut s, ..) = linked_in_zulu(&dir);
+    run(&mut s, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20}));
+    WRITES_LEAVE.with(|w| w.borrow_mut().push_back(Some(Left::Damaged)));
+    let e = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("the write left Damaged"), "{e}");
+    let mut t = session();
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    assert!(t.libraries.get("Zulu").is_none(), "the file can't be read");
+    run(&mut s, "document.save", json!({}));
+    t.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    assert_eq!(graphic(&t, "Zulu"), graphic(&s, "Zulu"));
 }
 
 /// A new linked file that was written, though its folder could not be flushed, is placed. One that was not

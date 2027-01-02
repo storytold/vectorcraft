@@ -103,6 +103,54 @@ pub(crate) enum Row {
     Item(usize, String),
     /// A menu or submenu, by its English title.
     Menu(String, Vec<Row>),
+    /// A dividing line between two groups of rows.
+    Divider,
+    /// A caption over the rows that follow it, by its English text.
+    Heading(String),
+}
+
+impl Row {
+    /// What the row is to [`grouped`].
+    fn part(&self) -> Part {
+        match self {
+            Row::Item(..) | Row::Menu(..) => Part::Entry,
+            Row::Divider => Part::Divider,
+            Row::Heading(_) => Part::Heading,
+        }
+    }
+}
+
+/// What a row of a menu copied from the menu bar is to [`grouped`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// An item or a submenu.
+    Entry,
+    /// A dividing line.
+    Divider,
+    /// A caption over the entries after it.
+    Heading,
+}
+
+/// `rows` without the dividers and headings that have lost their entries: no divider is first, last or next to another,
+/// and a heading has an entry before the next heading or divider. Rows with no entry give an empty list.
+pub(crate) fn grouped<T>(rows: Vec<T>, part: impl Fn(&T) -> Part) -> Vec<T> {
+    let mut out = Vec::new();
+    let (mut divider, mut heading) = (None, None);
+    for row in rows {
+        match part(&row) {
+            Part::Divider => {
+                heading = None;
+                divider = (!out.is_empty()).then_some(row);
+            }
+            Part::Heading => heading = Some(row),
+            Part::Entry => {
+                out.extend(divider.take());
+                out.extend(heading.take());
+                out.push(row);
+            }
+        }
+    }
+    out
 }
 
 /// The menu bar's items that a toolbar can hold.
@@ -206,18 +254,20 @@ impl MenuBarItems {
         if self.only_scripts(inner) { title.to_string() } else { crate::i18n::tr(lang, title).to_string() }
     }
 
-    /// Whether `rows` hold scripts and nothing else: File › Scripts itself also has Other Script….
+    /// Whether the entries of `rows` are scripts and nothing else: File › Scripts itself also has Other Script….
     fn only_scripts(&self, rows: &[Row]) -> bool {
-        !rows.is_empty()
-            && rows.iter().all(|row| match row {
+        let mut entries = rows.iter().filter(|row| row.part() == Part::Entry).peekable();
+        entries.peek().is_some()
+            && entries.all(|row| match row {
                 Row::Item(at, _) => self.items.get(*at).is_some_and(MenuBarItem::is_script),
                 Row::Menu(_, inner) => self.only_scripts(inner),
+                Row::Divider | Row::Heading(_) => false,
             })
     }
 }
 
 /// The rows of Add Menu Item for `nodes`, rows of the laid-out menu bar: the items in `places`, by
-/// their commands' keys. A submenu with no such item is left out.
+/// their commands' keys, in the groups the menu bar has them in ([`grouped`]). A submenu with no such item is left out.
 /// The list excludes items that macOS adds, such as Minimize and Hide VectorCraft.
 fn rows_of(nodes: &[Node], places: &HashMap<String, usize>) -> Vec<Row> {
     let mut rows = Vec::new();
@@ -230,10 +280,12 @@ fn rows_of(nodes: &[Node], places: &HashMap<String, usize>) -> Vec<Row> {
                     rows.push(Row::Menu(label.clone(), inner));
                 }
             }
+            Node::Separator => rows.push(Row::Divider),
+            Node::Heading(label) => rows.push(Row::Heading(label.clone())),
             _ => {}
         }
     }
-    rows
+    grouped(rows, Row::part)
 }
 
 /// The id of the button saved or asked for as `id`: that of the item a menu path or a command with
@@ -277,11 +329,11 @@ pub(crate) fn saved_id(id: &str) -> String {
         .unwrap_or_else(|| current_id(id))
 }
 
-/// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
-pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
+/// Every shortcut of the menu bar's row of the button `id`, or those of a command with no row.
+pub(crate) fn shortcuts(app: &VectorcraftApp, id: &str) -> Arc<[Chord]> {
     match menu_bar_items().find(id) {
-        Some(item) => menus::item_shortcut(app, &item.command.id, &item.command.params),
-        None => menus::shortcut_of(app, id),
+        Some(item) => menus::all_item_shortcuts(app, &item.command.id, &item.command.params),
+        None => menus::all_shortcuts_of(app, id),
     }
 }
 

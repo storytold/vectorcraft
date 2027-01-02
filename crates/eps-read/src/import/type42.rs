@@ -100,7 +100,7 @@ impl Font {
 
     /// The character glyph `gid` stands for: the one the font's character map maps to it
     /// (the lowest, when it maps several), else the one its `post` table's glyph name says
-    /// (`uni20AC`, a single character). `None` for a glyph neither names, and for one a symbol
+    /// (`uni20AC`, `eacute`). `None` for a glyph neither names, and for one a symbol
     /// font maps only from, or names only as, its private-use codes (U+F000–U+F0FF), which
     /// aren't characters.
     pub fn char_of(&self, gid: u32) -> Option<char> {
@@ -150,10 +150,10 @@ fn is_char(c: char) -> bool {
     !('\u{F000}'..='\u{F0FF}').contains(&c) && !c.is_control() && c != '\u{AD}'
 }
 
-/// The character `post` table glyph name `name` says (`uni20AC`, a single character), when it
-/// says one [`is_char`] accepts.
+/// The character `post` table glyph name `name` says (`uni20AC`, `eacute`, `afii10017`:
+/// [`super::text::named_char`]), when it says one [`is_char`] accepts.
 pub(super) fn post_name_char(name: &str) -> Option<char> {
-    super::text::glyph_char(name).filter(|c| is_char(*c))
+    super::text::named_char(0, name).filter(|c| is_char(*c))
 }
 
 /// Most composite glyphs inside one another in a glyph the font reader (`skrifa`) draws.

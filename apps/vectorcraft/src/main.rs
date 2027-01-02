@@ -1,6 +1,6 @@
 //! VectorCraft desktop app.
 //!
-//! Usage: `vectorcraft [--control <port> [--automation-read-root <dir>]... [--automation-write-root <dir>]...]
+//! Usage: `vectorcraft [--control <port> --automation-read-root <dir>... --automation-write-root <dir>...]
 //! [--in-window-menus] [--new-instance] [--safe-mode] [--present-mode <mode>] [--frame-latency <frames>] [--] [files…]`,
 //! `vectorcraft --version`, `vectorcraft --help` (or `-h`)
 //!
@@ -19,9 +19,11 @@
 //! `--control-token <token>` (or `VECTORCRAFT_CONTROL_TOKEN`) or `--control-token-file <file>`
 //! (or `VECTORCRAFT_CONTROL_TOKEN_FILE`) sets the token each connection sends first.
 //! See `vectorcraft_ui_egui::control` for the methods. `--automation-read-root` and
-//! `--automation-write-root` (or `VECTORCRAFT_AUTOMATION_READ_ROOT` / `_WRITE_ROOT`) confine the
-//! files its requests read and write (`vectorcraft_engine::file_access`); the person at the
-//! keyboard isn't confined.
+//! `--automation-write-root` (or `VECTORCRAFT_AUTOMATION_READ_ROOT` / `_WRITE_ROOT`) name the
+//! folders its requests read and write (`vectorcraft_engine::file_access`). Without both, the app
+//! doesn't start with a control port, except without either while “Let agents use files outside
+//! their folders” is on (`vectorcraft_engine::session_files`). The person at the keyboard isn't
+//! confined.
 //!
 //! `--present-mode` and `--frame-latency` (or `VECTORCRAFT_PRESENT_MODE` / `_FRAME_LATENCY`) change
 //! how the window's frames reach the display (`presentation`).
@@ -88,6 +90,7 @@ mod windows_cores;
 mod windows_display_size;
 #[cfg(any(windows, test))]
 mod windows_explorer_icons;
+mod windows_input;
 mod windows_stylus;
 mod windows_symbol_chars;
 mod windows_tablet;
@@ -110,7 +113,8 @@ use craft::window::policy::decide_for;
 use craft::window::restore::Store;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::fileio;
-use vectorcraft_engine::file_access::{self, AutomationRoots};
+use vectorcraft_engine::file_access;
+use vectorcraft_engine::session_files::SessionFiles;
 use vectorcraft_ui_egui::dialogs::safe_mode;
 use vectorcraft_ui_egui::graphics::GraphicsLoss;
 use vectorcraft_ui_egui::{AppSettings, Services, VectorcraftApp};
@@ -124,7 +128,7 @@ use app::bring_window_forward;
 use app::open_or_hold;
 use app::{NOT_UNICODE, report_not_unicode};
 use host_services::{file_service, services, start_pen};
-use prefs::{load_prefs, log_dir, open_store, prefs_enabled};
+use prefs::{log_dir, open_store, prefs_enabled, start_app};
 
 /// The window's size when no saved placement overrides it, and the smallest it may be, in points.
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
@@ -337,7 +341,7 @@ fn nightly_root() -> Option<&'static std::path::Path> {
 }
 
 struct App {
-    app: VectorcraftApp,
+    app: Box<VectorcraftApp>,
     /// The window's egui context, for the exit hook, which eframe gives none
     /// ([`prefs::save_at_exit`]).
     ctx: egui::Context,
@@ -379,6 +383,8 @@ struct App {
     explorer_icons: windows_explorer_icons::Mirror,
     /// When this frame's input hook started, for the hang report's frame times (`hang_watch`).
     frame_start: Option<std::time::Instant>,
+    /// Times the drawing after a frame with input, for the hang report (`hang_watch`).
+    drawing: vectorcraft_ui_egui::hang_beacon::Drawing,
     /// The shortest time between the starts of two frames, while the window presents without vsync
     /// ([`presentation::min_frame_interval`]).
     min_frame: Option<std::time::Duration>,
@@ -407,14 +413,17 @@ Opens the VectorCraft desktop app with the given files.
 
 Options:
   --control <port>               Start the localhost JSON-lines control server on <port>
-                                 (or VECTORCRAFT_CONTROL_PORT)
+                                 (or VECTORCRAFT_CONTROL_PORT); needs both
+                                 --automation-read-root and --automation-write-root,
+                                 or neither while Preferences › AI Integrations lets
+                                 agents use files outside their folders
   --control-token <token>        The token control connections send first
                                  (or VECTORCRAFT_CONTROL_TOKEN)
   --control-token-file <file>    Read that token from <file>
                                  (or VECTORCRAFT_CONTROL_TOKEN_FILE)
-  --automation-read-root <dir>   Confine the files control requests read to <dir>
+  --automation-read-root <dir>   A folder control requests may open files from
                                  (may be given more than once)
-  --automation-write-root <dir>  Confine the files control requests write to <dir>
+  --automation-write-root <dir>  A folder control requests may save files to
                                  (may be given more than once)
   --in-window-menus              Keep the menus inside the window on macOS
                                  (or VECTORCRAFT_IN_WINDOW_MENUS=1)
@@ -729,7 +738,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 /// whole run and the link stays off. A nightly and a run without preferences have no link.
 fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
-    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn};
+    use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn, SaveOutsideFn};
     let dir = prefs_dir::prefs_dir()?;
     remove_stale_connection(&dir);
     let switch = AgentSwitch::watch(LAUNCHER_APP_ID, {
@@ -746,7 +755,20 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
     // a revoke there stops this window's link too.
     let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
     let reload: ReloadFn = Box::new(reload);
-    let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
+    let outside = std::rc::Rc::new(agent_settings::Follow::new(&dir, agent_settings::FILE_ACCESS_FILE, agent_settings::files_outside_folders));
+    let (save_dir, saved) = (dir.clone(), std::rc::Rc::clone(&outside));
+    let save_outside: SaveOutsideFn = Box::new(move |on| {
+        agent_settings::write_files_outside_folders(&save_dir, on)
+            .map(|()| saved.read_again())
+            .map_err(|e| format!("couldn't save the agent settings in {}: {e}", save_dir.display()))
+    });
+    let saved_dir = dir.clone();
+    let agents = Agents::new(Some(dir), version, switch, settings, save)
+        .with_connect_agents(connect_agents)
+        .with_reload(reload)
+        .with_files_outside_folders(outside.last(), save_outside, Box::new(move || outside.changed()), move || {
+            agent_settings::files_outside_folders(&saved_dir)
+        });
     // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
     Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
 }
@@ -754,17 +776,42 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
 /// The control channel's port, and the token's notice with the token itself.
 type ControlChannel = (Option<u16>, Option<(String, String)>);
 
-/// Port and token of the control channel, or the message to print. A nightly is started by the
-/// Launcher, never by an agent, so the channel and its inherited environment stay off: no token
-/// file is read and nothing listens.
-fn control_channel(control: &automation_args::ControlArg, nightly: bool) -> Result<ControlChannel, String> {
+/// Port and token of the control channel, and the files its requests may use when it has a port, or the message to print.
+/// A nightly is started by the Launcher, never by an agent, so the channel and its inherited environment stay off: no
+/// token file is read and nothing listens.
+fn control_channel(
+    control: &automation_args::ControlArg,
+    roots: &automation_args::AutomationArgs,
+    nightly: bool,
+) -> Result<(ControlChannel, Option<SessionFiles>), String> {
     if nightly {
         if control.options().port.is_some() || std::env::var_os("VECTORCRAFT_CONTROL_PORT").is_some() {
             eprintln!("vectorcraft: the control channel is off in a nightly build");
         }
-        return Ok((None, None));
+        return Ok(((None, None), None));
     }
-    token_of(&ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?)
+    let options = ControlOptions::resolve(control.options(), &EnvNames::for_app("VECTORCRAFT")).map_err(|e| e.to_string())?;
+    // Before the token: a start that is refused creates no token file.
+    let files = options.port.map(|port| roots.files(port, agent_settings::any_file_is_on)).transpose()?;
+    Ok((token_of(&options)?, files))
+}
+
+/// The roots of control requests that may use `files` in `app`: for any file, those that end with `app`'s setting.
+fn control_roots(app: &VectorcraftApp, files: &SessionFiles) -> Arc<file_access::AutomationRoots> {
+    match files {
+        SessionFiles::Folders(roots) => Arc::clone(roots),
+        SessionFiles::Any => app.any_file_roots(),
+    }
+}
+
+/// Keeps what the control channel does in `app` to `files`; `None`: nothing listens.
+fn confine_control(app: &mut VectorcraftApp, files: Option<&SessionFiles>) {
+    let Some(roots) = files.map(|files| control_roots(app, files)) else { return };
+    // Everywhere the app doesn't say whose work it is (worker threads), the roots hold: unconfined is
+    // only what the person at the keyboard does.
+    file_access::confine_process(Arc::clone(&roots));
+    log::info!("control channel confined to the automation roots: {}", roots.describe());
+    app.set_automation_roots(Some(roots));
 }
 
 /// The port of `options` and, with a port, the token that every connection sends first: the one given or a new one.
@@ -891,9 +938,8 @@ fn main() -> std::process::ExitCode {
             Ok(command_line) => command_line,
             Err(code) => return code,
         };
-    let automation_args::AutomationArgs { read_roots, write_roots, .. } = roots_args;
     // After the arguments: the flags and `--version` win over a bad environment value.
-    let (control_port, control_token) = control_channel(&control, nightly).unwrap_or_else(|message| {
+    let ((control_port, control_token), control_files) = control_channel(&control, &roots_args, nightly).unwrap_or_else(|message| {
         eprintln!("vectorcraft: {message}");
         std::process::exit(1)
     });
@@ -956,30 +1002,14 @@ fn main() -> std::process::ExitCode {
     }
     // Crash log entries that no earlier launch reported (`crash_notice`).
     let previous_crashes = crash_notice::at_launch(log_dir().filter(|_| prefs_enabled()).as_deref(), std::time::SystemTime::now());
-    // The roots confine the control channel: a bad one keeps the app from starting rather than
-    // leaving agents unconfined. Without a control port there is nothing to confine.
-    let roots = if control_port.is_none() {
-        if !read_roots.is_empty() || !write_roots.is_empty() {
-            log::warn!("--automation-read-root and --automation-write-root confine the control channel: ignored without --control");
-        }
-        None
-    } else {
-        let read: Vec<&std::path::Path> = read_roots.iter().map(std::path::PathBuf::as_path).collect();
-        let write: Vec<&std::path::Path> = write_roots.iter().map(std::path::PathBuf::as_path).collect();
-        match AutomationRoots::new(&read, &write) {
-            Ok(roots) => roots,
-            Err(e) => {
-                log::error!("{e}");
-                eprintln!("vectorcraft: {e}");
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-    };
-    let (settings, settings_report) = open_store();
+    if control_port.is_none() && !(roots_args.read_roots.is_empty() && roots_args.write_roots.is_empty()) {
+        log::warn!("--automation-read-root and --automation-write-root confine the control channel: ignored without --control");
+    }
+    let (settings, settings_report, original_settings) = open_store();
     if settings_report.has_problems() {
         log::warn!("the preferences were not read as saved: {}", prefs::load_problems(&settings_report));
     }
-    let unsaved = prefs::Unsaved::new(&settings_report);
+    let unsaved = prefs::Unsaved::at_start(&settings_report, original_settings.as_deref());
     // An engine preference the window's start reads before the app exists.
     let engine_pref = |key: &str| settings.lock().get().ui.engine_prefs.get(key).cloned();
     #[cfg(feature = "wgpu")]
@@ -1044,7 +1074,7 @@ fn main() -> std::process::ExitCode {
         |key| std::env::var(key).ok(),
         |pref| decide_for(Prefix::new("VECTORCRAFT"), shell_info.backend, pref),
     );
-    let titlebar_from_env = decision.overridden.is_some();
+    let titlebar_from_env = window_frame::titlebar_variable(&decision, |key| std::env::var(key).ok());
     let custom_titlebar = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
     let options = native_options(custom_titlebar, cfg!(windows));
     #[cfg(target_os = "linux")]
@@ -1061,26 +1091,28 @@ fn main() -> std::process::ExitCode {
     // With Windows Ink, winit reports a pen as a touch and drops its barrel button and which end
     // is down; the message hook notes each pointer contact and whether it starts with the barrel
     // button held, and writes the pen's end into the pen feed (`windows_stylus`). It also notes the
-    // keypad digits of Alt + keypad codes (`windows_alt_codes`).
+    // keypad digits of Alt + keypad codes and symbol-font characters for the window they are typed in
+    // (`windows_input`), whose frame the viewport hooks hand them to (`windows_clipboard`).
     #[cfg(windows)]
     let options = {
         use winit::platform::windows::EventLoopBuilderExtWindows as _;
         let mut options = options;
-        options.event_loop_builder = Some(Box::new(|builder| {
-            builder.with_msg_hook(|msg| {
-                // Alt + keypad codes (#5108); neither hook consumes a message.
-                windows_alt_codes::msg_hook(msg);
+        let hooks = windows_clipboard::Hooks::default();
+        let input_windows = hooks.input_windows();
+        options.event_loop_builder = Some(Box::new(move |builder| {
+            builder.with_msg_hook(move |msg| {
+                // Neither hook consumes a message.
+                windows_input::msg_hook(&input_windows, msg);
                 windows_stylus::msg_hook(msg)
             });
         }));
+        options.viewport_hooks = Some(std::sync::Arc::new(hooks));
         options
     };
     // Quitting takes the X11 windows of floating panels and documents off screen with the main
     // window, so eframe's windows are recorded as it makes and drops them (`quit_windows`).
     #[cfg(target_os = "linux")]
     let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(quit_windows::Hooks)), ..options };
-    #[cfg(windows)]
-    let options = eframe::NativeOptions { viewport_hooks: Some(std::sync::Arc::new(windows_clipboard::Hooks::default())), ..options };
     #[cfg(feature = "wgpu")]
     let options = {
         let mut options = options;
@@ -1220,6 +1252,7 @@ fn main() -> std::process::ExitCode {
                 let mut session = Session::new();
                 // Copy offers other apps an EMF where the system clipboard carries one.
                 session.clipboard_metafile = clipboard::CARRIES_METAFILES;
+                session.use_print_region(&craft::i18n::Region::system());
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
                 // Then Edit › Color Settings, which may name one of those profiles.
@@ -1244,8 +1277,7 @@ fn main() -> std::process::ExitCode {
                 prefs_dir::attach_script_data(&mut session);
                 // Create Font installs fonts into the font store the Craft apps share.
                 prefs_dir::attach_own_fonts(&mut session);
-                let mut app = VectorcraftApp::new(session, services);
-                load_prefs(&mut app, &settings);
+                let mut app = start_app(session, services, prefs_enabled().then_some(&settings));
                 app.titlebar_from_env = titlebar_from_env;
                 app.desktop_keeps_frame = desktop_keeps_frame;
                 // The OpenGL renderer's window has no transparent background.
@@ -1373,13 +1405,7 @@ fn main() -> std::process::ExitCode {
                 };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
-                if previous_nightly_unclean {
-                    // A graphics, plug-in or hang message may be up already: keep it, as above.
-                    if app.ui.status.is_empty() {
-                        app.status(
-                            "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
-                        );
-                    }
+                if previous_nightly_unclean && nightly_session::show_notice(&mut app) {
                     nightly_session::mark_notice_shown();
                 }
                 let mut control_server = None;
@@ -1389,13 +1415,7 @@ fn main() -> std::process::ExitCode {
                             eprintln!("{notice}");
                             log::info!("control channel: {listening:?}");
                             control_server = Some(listening);
-                            app = app.with_control(rx).with_automation_roots(roots.clone());
-                            if let Some(roots) = &roots {
-                                // Everywhere the app doesn't say whose work it is (worker threads), the
-                                // roots hold: unconfined is only what the person at the keyboard does.
-                                file_access::confine_process(roots.clone());
-                                log::info!("control channel confined to the automation roots: {}", roots.describe());
-                            }
+                            app.set_control(rx);
                         }
                         Err(e) => {
                             log::error!("no control channel on port {port}: {e}");
@@ -1407,12 +1427,14 @@ fn main() -> std::process::ExitCode {
                     && prefs_enabled()
                     && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
                 {
-                    app = app.with_agents(agents);
+                    app.set_agents(agents);
                 }
+                // After the agents: they hold the setting that allows any file.
+                confine_control(&mut app, control_server.as_ref().and(control_files.as_ref()));
                 #[cfg(target_os = "macos")]
                 {
                     open_documents::set_ui(&cc.egui_ctx);
-                    app = app.with_apple_events(mac_apple_events::requests(&cc.egui_ctx));
+                    app.set_apple_events(mac_apple_events::requests(&cc.egui_ctx));
                     // The macOS menu bar, installed now so winit's default menu doesn't stay up.
                     if !in_window_menus {
                         app.services.native_menu = vectorcraft_ui_egui::menus::native::install(&cc.egui_ctx, &mut app);
@@ -1424,7 +1446,7 @@ fn main() -> std::process::ExitCode {
                     single_instance::set_ui(&cc.egui_ctx);
                 }
                 // After the notices about an earlier session, which show only in an empty status bar.
-                prefs::tell_reset(&mut app, &settings_report);
+                prefs::tell_reset(&mut app, &settings_report, original_settings.as_deref());
                 #[cfg(all(target_os = "macos", feature = "wgpu"))]
                 tell_lost_files(&mut app, handoff_error.as_deref());
                 // The files and the scripts below write their own messages: the notices so far stay
@@ -1461,6 +1483,7 @@ fn main() -> std::process::ExitCode {
                     #[cfg(windows)]
                     explorer_icons: Default::default(),
                     frame_start: None,
+                    drawing: Default::default(),
                     min_frame,
                     last_frame_began: None,
                     wayland_pen,

@@ -165,6 +165,22 @@ fn colored_images_have_the_color_the_canvas_shows() {
     }
 }
 
+/// A deep image with a profile and a fill is as dark at a low opacity as the canvas shows it: the
+/// opacity becomes 8-bit once its pixels are in sRGB.
+#[test]
+fn a_deep_image_with_a_profile_keeps_its_darkness_at_a_low_opacity() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let img = Image::from_u16(1, 1, ChannelLayout::GrayA, &[30_000, 200]).unwrap().with_icc(Some(linear_gray_profile()));
+    let bytes = craft_image_codecs::encode(&img, Format::Png, &EncodeOptions { embed_icc: true, ..Default::default() }).unwrap();
+    let mut d = page(ColorMode::Rgb);
+    let image = image_node(&mut d, bytes, 1, 1, Affine::translate((20.0, 20.0)));
+    add(&mut d, colored(image, Paint::solid(BLUE), true));
+    let [r, g, b, a] = image_pixels(&d, Kind::Emf)[0][0];
+    // 30,000 / 65,535 of the light is 0.458, which sRGB holds as 180.
+    assert_eq!((b, a), (255, 1));
+    assert!(r.abs_diff(180) <= 1 && g.abs_diff(180) <= 1, "{r} and {g}");
+}
+
 /// Flattened patterns give the document's shown paint, while plain solids give their authored paint.
 #[test]
 fn painted_layers_show_pattern_inks_and_keep_plain_rgb_paint() {

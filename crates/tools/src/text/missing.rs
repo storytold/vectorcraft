@@ -35,12 +35,17 @@ pub(super) struct PendingEdit {
 }
 
 /// The fonts (family, style) run `r` is drawn in: its own, or, set in a composite font, those of
-/// the parts its characters fall in. An inline graphic and an empty run draw no glyphs.
-fn run_fonts(db: &FontDb, r: &TextRun) -> Vec<(String, String)> {
+/// the parts its characters fall in and `marks`, those of the list markers and tab leaders at its
+/// control characters. An inline graphic and an empty run draw no glyphs.
+fn run_fonts(db: &FontDb, r: &TextRun, marks: BTreeSet<(String, String)>) -> Vec<(String, String)> {
     if r.inline.is_some() || r.text.is_empty() {
         return vec![];
     }
-    db.composite_fonts_for(&r.style.font_family, &r.text).unwrap_or_else(|| vec![(r.style.font_family.clone(), r.style.font_style.clone())])
+    let own = || vec![(r.style.font_family.clone(), r.style.font_style.clone())];
+    let mut fonts = db.composite_fonts_for(&r.style.font_family, &r.text).unwrap_or_else(own);
+    let first = if r.text.starts_with(char::is_control) { 0 } else { fonts.len() };
+    fonts.splice(first..first, marks);
+    fonts
 }
 
 /// The fonts that the story of type object `id` ([`Document::story_of`]: every frame threaded with
@@ -55,7 +60,8 @@ pub(super) fn unavailable_fonts(doc: &Document, id: NodeId) -> (Vec<(String, Str
     let mut more = 0;
     for frame in doc.story_of(id) {
         let Some(NodeKind::Text(t)) = doc.node(frame).map(|n| &n.kind) else { continue };
-        for (family, style) in t.runs.iter().flat_map(|r| run_fonts(db, r)).chain(db.composite_ruby_fonts(t)) {
+        let marks = db.composite_control_fonts(t).into_iter().chain(std::iter::repeat_with(BTreeSet::new));
+        for (family, style) in t.runs.iter().zip(marks).flat_map(|(r, marks)| run_fonts(db, r, marks)).chain(db.composite_ruby_fonts(t)) {
             if family.trim().is_empty() || vectorcraft_text::is_generic_family(&family) || family.len() > MAX_NAME || style.len() > MAX_NAME {
                 continue;
             }

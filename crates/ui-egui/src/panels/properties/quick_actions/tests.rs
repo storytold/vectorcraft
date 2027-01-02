@@ -795,6 +795,147 @@ fn the_more_menu_lists_dialogs_that_act_on_the_selection() {
     assert_eq!(ids(&mut app).last().map(String::as_str), Some("ui.flattenTransparencyDialog"));
 }
 
+/// Fails when a menu or submenu of `rows` starts or ends with a divider or has two in a row.
+fn assert_grouped(title: &str, rows: &[MoreRow]) {
+    let groups: Vec<&[MoreRow]> = rows.split(|row| matches!(row, MoreRow::Divider)).collect();
+    assert!(!groups.iter().any(|group| group.is_empty()), "{title}: a divider has no row beside it: {rows:?}");
+    for row in rows {
+        if let MoreRow::Menu(title, inner) = row {
+            assert_grouped(title, inner);
+        }
+    }
+}
+
+/// The rows of the menu `title` that More Quick Actions lists for the selection, whose menus are all well grouped.
+fn grouped_menu(app: &mut VectorcraftApp, title: &str) -> Vec<MoreRow> {
+    let shown = shown(app);
+    let more = more_rows(app, &shown);
+    assert_grouped("More Quick Actions", &more);
+    let menu = more.into_iter().find_map(|row| match row {
+        MoreRow::Menu(at, inner) if at == title => Some(inner),
+        _ => None,
+    });
+    menu.unwrap_or_else(|| panic!("no {title} menu"))
+}
+
+/// The Type menu that More Quick Actions lists for selected type has the menu bar's dividers.
+#[test]
+fn the_more_menus_type_rows_keep_their_dividers() {
+    let mut app = new_app();
+    let text = app.run("text.create", json!({"x": 50, "y": 200, "text": "Type"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let rows = grouped_menu(&mut app, "Type");
+    let size = rows.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Size")).expect("Type › Size");
+    let area = rows.iter().position(|row| matches!(row, MoreRow::Item(entry, _) if entry.id == "type.convertToAreaType"));
+    let between = &rows[size..area.expect("Type › Convert To Area Type")];
+    assert!(between.iter().any(|row| matches!(row, MoreRow::Divider)), "the two are in groups of their own: {rows:?}");
+}
+
+/// The Object menu in More Quick Actions keeps the menu bar's dividers between the groups that still have a row, and
+/// the open menu draws them, also in Add to Quick Actions.
+#[test]
+fn the_more_menu_keeps_the_menu_bars_dividers() {
+    let one_selected = || {
+        let mut app = new_app();
+        front_rect(&mut app);
+        app
+    };
+    let object = grouped_menu(&mut one_selected(), "Object");
+    let arrange = object.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Arrange")).expect("Object › Arrange");
+    let flatten = object.iter().position(|row| matches!(row, MoreRow::Item(entry, _) if entry.id == "ui.flattenTransparencyDialog"));
+    let between = &object[arrange..flatten.expect("Object › Flatten Transparency…")];
+    let dividers = between.iter().filter(|row| matches!(row, MoreRow::Divider)).count();
+    assert!(dividers > 0, "Arrange and Flatten Transparency… are in groups of their own: {object:?}");
+    let transform = object.iter().position(|row| matches!(row, MoreRow::Menu(title, _) if title == "Transform")).expect("Object › Transform");
+    assert_eq!(transform + 1, arrange, "Transform and Arrange are in one group: {object:?}");
+
+    let rows = between.len() - dividers;
+    for path in [&["Object"][..], &["Add to Quick Actions", "Object"]] {
+        let mut panel = Panel::new(one_selected(), super::super::quick_action_buttons);
+        panel.room(egui::vec2(1200.0, 5000.0));
+        panel.frame();
+        panel.click("More Quick Actions");
+        // Both menus have an Object row, and the submenu's is after the menu's own.
+        if let [adding, _] = path {
+            panel.click_menu_item(adding);
+            panel.frame();
+            let object = panel.rects("Object").into_iter().max_by(|a, b| a.left().total_cmp(&b.left())).expect("the submenu's Object");
+            panel.click_at(object.center());
+        } else {
+            panel.click_menu_item("Object");
+        }
+        panel.frame();
+        let [first, second, last] = ["Transform", "Arrange", "Flatten Transparency…"].map(|row| panel.menu_item_center(row).y);
+        let undivided = (second - first) * rows as f32;
+        assert!(last - second > undivided + 1.0, "{path:?}: the dividers take room: {} for {rows} rows of {}", last - second, second - first);
+    }
+}
+
+/// More Quick Actions keeps a heading only if an item under it matches the selection.
+#[test]
+fn the_more_menu_keeps_headings_with_eligible_items() {
+    let mut app = new_app();
+    let id = rect(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+
+    let all = items::menu_bar_items();
+    let item_row = |command: &str| {
+        let (at, item) = all.items.iter().enumerate().find(|(_, item)| item.command.id == command).expect(command);
+        items::Row::Item(at, item.label.clone())
+    };
+    let rows = [
+        items::Row::Heading("Locking".to_string()),
+        item_row("object.unlockAll"),
+        item_row("object.lock"),
+        items::Row::Heading("Clipping Masks".to_string()),
+        item_row("object.clippingMask.release"),
+    ];
+    let shown = super::super::shown_quick_actions(&mut app);
+    let addable = if is_full(&mut app) { Offer::Full } else { Offer::Addable };
+    let not_offered = super::super::default_actions(&mut app).into_iter().filter_map(|(action, on)| (!on).then_some(action.command)).collect();
+    let mut commands = HashSet::new();
+    commands_of(&rows, &all, &mut commands);
+    let acting = acting_on_selection(&mut app, commands);
+    let trace = trace_button_run(&app);
+    let walk = Walk { app: &app, all: &all, shown: &shown, trace: trace.as_ref(), not_offered: &not_offered, acting: &acting, addable };
+    let kept = walk.rows(&rows, &mut HashSet::new());
+    let heading = crate::i18n::tr(crate::i18n::current(), "Locking");
+    assert!(
+        matches!(kept.as_slice(), [MoreRow::Heading(label), MoreRow::Item(entry, _)]
+        if label == heading && entry.id == "object.lock"),
+        "{kept:?}"
+    );
+}
+
+/// A divider and a heading of More Quick Actions are drawn between the two rows they stand between, also in Add to Quick
+/// Actions, and neither is one of the commands `ui.quickActions.list` reports.
+#[test]
+fn the_more_menu_draws_a_divider_and_a_heading_in_their_place() {
+    fn rows() -> Vec<MoreRow> {
+        let item = |label: &str| {
+            let run = CommandRef::with_params("object.group", json!({}));
+            MoreRow::Item(Shown { id: label.to_string(), label: label.to_string(), run, enabled: true }, Offer::Addable)
+        };
+        vec![item("One"), item("Two"), MoreRow::Divider, item("Three"), MoreRow::Heading("Group".to_string()), item("Four")]
+    }
+    let mut commands = Vec::new();
+    flattened(&rows(), &mut commands);
+    assert_eq!(commands.iter().map(|(entry, _)| entry.id.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three", "Four"]);
+
+    for adding in [false, true] {
+        let mut panel = Panel::showing(new_app(), move |_, ui| {
+            let opener = IconButton::new(IconId::new("ellipsis")).label("Rows").popup(PopupKind::Menu).show(ui).response;
+            Menu::new("Rows").opened_by(&opener, Trigger::Click).show(ui, |ui, _| more_menu_rows(ui, &rows(), adding, None, &mut None));
+        });
+        panel.click("Rows");
+        panel.frame();
+        let [one, two, three, four] = ["One", "Two", "Three", "Four"].map(|row| panel.menu_item_center(row).y);
+        assert!(three - two > two - one + 1.0, "adding {adding}: the divider is between Two and Three: {one} {two} {three}");
+        let heading = panel.rect_role("Group", craft::ui::contract::Role::HEADING).center().y;
+        assert!(three < heading && heading < four, "adding {adding}: {three} {heading} {four}");
+    }
+}
+
 /// While a kind holds 64 commands, nothing more can be added: the More menu offers no command to add, and adding one is
 /// an error that leaves the arrangement unchanged.
 #[test]
@@ -815,6 +956,16 @@ fn a_full_kind_offers_nothing_to_add() {
     assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["shown"] == false), "{listed}");
     assert!(!more.iter().any(|m| m["addable"] == true), "{listed}");
     assert!(app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap_err().contains("at most 64"));
+    assert_eq!(app.ui.quick_actions["path"], kept);
+
+    // A command that is gone gives its place back.
+    *kept.last_mut().unwrap() = "no.such.command".to_string();
+    app.ui.quick_actions.insert("path".to_string(), kept.clone());
+    let listed = app.run(LIST, json!({})).unwrap();
+    let more = listed["more"].as_array().unwrap();
+    assert!(more.iter().any(|m| m["command"] == SEND_TO_BACK && m["addable"] == true), "{listed}");
+    app.run(ADD, json!({"command": SEND_TO_BACK})).unwrap();
+    *kept.last_mut().unwrap() = SEND_TO_BACK.to_string();
     assert_eq!(app.ui.quick_actions["path"], kept);
 }
 

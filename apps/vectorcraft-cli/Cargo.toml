@@ -53,6 +53,10 @@ objc2-core-text = { version = "0.3", default-features = false, features = ["std"
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = "0.2"
 
+# The program's version resource; build.rs only uses it when targeting Windows. MIT.
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 tempfile = "3"
 vectorcraft-testkit = { workspace = true }
@@ -64,11 +68,14 @@ serde_json = { workspace = true }
 [package.metadata.craft]
 reads = [
     "apps/vectorcraft/src/agent_settings.rs",
+    "apps/vectorcraft/src/build_channel.rs",
     "apps/vectorcraft/src/linux_malloc.rs",
     "apps/vectorcraft/src/mac_fonts.rs",
     "apps/vectorcraft/src/prefs_dir.rs",
     "apps/vectorcraft/src/profile.rs",
     "apps/vectorcraft/src/system_fonts.rs",
     "apps/vectorcraft/src/windows_cores.rs",
+    "apps/vectorcraft/windows_stack.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "packaging/windows/version_resource.rs",
 ]

@@ -620,6 +620,16 @@ fn content_beats_a_wrong_extension() {
     assert!(detect("x.bin", b"nothing").is_none());
 }
 
+/// A file is taken for one this build reads by the format its start shows: a DWG drawing only where the
+/// drawing decoder is built in, so that elsewhere an importer's size limit applies to it.
+#[test]
+fn a_drawing_counts_as_readable_only_with_its_decoder() {
+    let dwg = b"AC1032\0\0\0\0\0";
+    assert_eq!(detect("x.dwg", dwg).map(|f| f.id), Some("dwg"));
+    assert_eq!(detects_readable("x.dwg", dwg), vectorcraft_cad::dwg::DECODES);
+    assert_eq!((detects_readable("x.bin", b"%PDF-1.7"), detects_readable("x.bin", b"nothing")), (true, false));
+}
+
 #[test]
 fn templates_open_untitled() {
     let mut s = session(100.0, 100.0, 1);
@@ -1385,6 +1395,141 @@ fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
     assert_eq!(over_own, [own.as_str()], "a copy over the document's own file is listed under the document's path");
 }
 
+/// A save, a copy, an export and a batch over the document's own file leave a version that another program
+/// wrote there as it is, also when the path is spelled another way. Another file is written.
+#[test]
+fn unattended_writes_keep_another_programs_version_of_the_own_file() {
+    const OTHER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><circle r="9"/></svg>"#;
+    let d = vectorcraft_testkit::TempDir::new("fileio-other-version");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let at = |name: &str| d.join(name).to_string_lossy().to_string();
+    let (own, alias) = (at("a.svg"), at("sub/../a.svg"));
+    std::fs::write(&own, r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="9" height="9"/></svg>"#).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": own})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    std::fs::write(&own, OTHER).unwrap();
+    let batch = json!({"commands": [{"command": "document.save", "params": {}}]});
+    for (id, params) in [
+        ("document.save", json!({})),
+        ("document.save", json!({"path": own})),
+        ("document.save", json!({"path": alias})),
+        ("file.saveCopy", json!({"path": alias})),
+        ("document.export", json!({"path": alias})),
+        ("command.batch", batch),
+    ] {
+        let error = s.execute(id, &params).unwrap_err().to_string();
+        assert!(error.contains(crate::CHANGED_ON_DISK), "{id} {params}: {error}");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), OTHER, "{id} {params}");
+    }
+    assert!(s.doc().unwrap().is_dirty(), "a refused save leaves the changes unsaved");
+    s.execute("document.export", &json!({"path": at("export.svg")})).unwrap();
+    s.execute("document.save", &json!({"path": at("b.svg")})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+}
+
+/// Another program's version with the size and the modification time of the app's own is still another version.
+#[test]
+fn a_version_of_the_same_size_and_time_is_not_replaced() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-same-stamp");
+    let own = d.join("a.svg");
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let saved = std::fs::metadata(&own).unwrap();
+    let other = vec![b'x'; usize::try_from(saved.len()).unwrap()];
+    let file = d.join("other");
+    std::fs::write(&file, &other).unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(saved.modified().unwrap()).unwrap();
+    std::fs::rename(&file, &own).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 10, "width": 30, "height": 30})).unwrap();
+    let error = s.execute("document.save", &json!({})).unwrap_err().to_string();
+    assert!(error.contains(crate::CHANGED_ON_DISK), "{error}");
+    assert_eq!(std::fs::read(&own).unwrap(), other);
+}
+
+/// The files that a copy writes for each artboard are compared with the document's own file too.
+#[test]
+fn a_copy_with_a_file_per_artboard_keeps_another_programs_version_of_the_own_file() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-artboard-version");
+    let base = d.join("logo.eps").to_string_lossy().to_string();
+    let copies = json!({"path": base, "options": {"useArtboards": true}});
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    s.execute("file.saveCopy", &copies).unwrap();
+    let files = || std::fs::read_dir(&*d).unwrap().map(|file| file.unwrap().path().to_string_lossy().to_string());
+    let own = files().filter(|path| *path != base).min().expect("a file for each artboard");
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    s.execute("file.saveCopy", &copies).unwrap();
+    std::fs::write(&own, "another program's version").unwrap();
+    let error = s.execute("file.saveCopy", &copies).unwrap_err().to_string();
+    assert!(error.contains(crate::CHANGED_ON_DISK), "{error}");
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "another program's version");
+}
+
+/// The writes of the session itself, a file with the same contents and another time, a missing file
+/// and a file that was read again are no other program's version.
+#[test]
+fn unattended_saves_go_on_over_a_file_nobody_changed() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-own-version");
+    let own = d.join("a.svg").to_string_lossy().to_string();
+    let mut s = session(100.0, 100.0, 1);
+    let mut draw = 0;
+    let mut save = |s: &mut Session, id: &str| {
+        draw += 1;
+        s.execute("shape.rectangle", &json!({"x": draw, "y": 10, "width": 30, "height": 30})).unwrap();
+        s.execute(id, &json!({"path": own})).unwrap_or_else(|e| panic!("{id} {draw}: {e}"));
+    };
+    for id in ["document.save", "document.save", "document.export", "document.export", "file.saveCopy", "document.save"] {
+        save(&mut s, id);
+    }
+    let bytes = std::fs::read(&own).unwrap();
+    let copy = d.join("copy");
+    std::fs::write(&copy, &bytes).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(later).unwrap();
+    std::fs::rename(&copy, &own).unwrap();
+    save(&mut s, "document.save");
+    std::fs::remove_file(&own).unwrap();
+    save(&mut s, "document.save");
+    std::fs::write(&own, String::from_utf8(bytes).unwrap().replace("</svg>", "<circle r=\"9\"/></svg>")).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 3, "height": 3})).unwrap();
+    s.execute("file.revert", &json!({})).unwrap();
+    save(&mut s, "document.save");
+}
+
+/// A batch that fails after File › Revert brings the old art back, and with it the version it came from: a
+/// save keeps the version that Revert read. A version that the batch wrote stays the session's own.
+#[test]
+fn a_failed_batch_brings_back_the_version_of_the_file_before_its_revert() {
+    let d = vectorcraft_testkit::TempDir::new("fileio-batch-revert");
+    let own = d.join("a.svg").to_string_lossy().to_string();
+    let mut s = session(100.0, 100.0, 1);
+    let rect = json!({"x": 10, "y": 10, "width": 30, "height": 30});
+    s.execute("shape.rectangle", &rect).unwrap();
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let other = std::fs::read_to_string(&own).unwrap().replace("</svg>", "<circle r=\"9\"/></svg>");
+    let revert = json!({"command": "file.revert", "params": {}});
+    let draw = json!({"command": "shape.rectangle", "params": rect});
+    let save = json!({"command": "document.save", "params": {}});
+    let fails = json!({"command": "no.such.command", "params": {}});
+    for saves in [false, true] {
+        s.execute("shape.rectangle", &rect).unwrap();
+        std::fs::write(&own, &other).unwrap();
+        let steps = if saves { json!([revert, draw, save, fails]) } else { json!([revert, fails]) };
+        s.execute("command.batch", &json!({"commands": steps})).unwrap_err();
+        let there = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(there == other, !saves);
+        let result = s.execute("document.save", &json!({}));
+        if saves {
+            result.unwrap();
+        } else {
+            assert!(matches!(result, Err(crate::EngineError::ChangedOnDisk)), "{result:?}");
+            assert_eq!(std::fs::read_to_string(&own).unwrap(), other);
+        }
+    }
+}
+
 /// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is
 /// in place writes the others too and succeeds: the set is never left half written.
 #[test]
@@ -1998,6 +2143,47 @@ fn export_for_screens_jpgs_open_in_every_colour_model() {
                 let image = image::load_from_memory(&bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
                 assert_eq!(image.width(), width, "{what}");
             }
+        }
+    }
+}
+
+/// An effect of a path in a compound path draws nothing on the canvas, and the vector formats write the outlines
+/// of both paths as they are, without the effect.
+#[test]
+fn vector_files_hold_the_outlines_of_compound_paths_whose_paths_have_effects() {
+    for effect in ["cropMarks", "distort.zigZag", "addon.color.halftone"] {
+        let mut s = session(200.0, 100.0, 1);
+        let squares = [10, 60].map(|x| {
+            let r = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 30, "height": 30})).unwrap();
+            r["id"].clone()
+        });
+        s.execute("object.compoundPath.make", &json!({"ids": squares})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [squares[1]]})).unwrap();
+        for name in ["t.svg", "t.pdf", "t.eps", "t.ai", "t.dxf", "t.emf", "t.wmf", "t.plt"] {
+            let format = format_for_name(name).unwrap().id;
+            let options = match format {
+                "ai" => json!({"format": format, "aiVersion": "7"}),
+                // With the native document in it, the file would open as that and not as what its page draws.
+                "pdf" => json!({"format": format, "preserveEditing": false}),
+                _ => json!({"format": format}),
+            };
+            let r = s.execute("document.export", &options).unwrap();
+            let bytes = r["text"].as_str().map_or_else(|| b64(&r), |text| text.as_bytes().to_vec());
+            let read = if matches!(format, "eps" | "ai") {
+                vectorcraft_eps::import_with(&bytes, false).unwrap().document
+            } else {
+                let mut opened = Session::new();
+                open(&mut opened, name, &bytes);
+                vectorcraft_doc::Document::clone(&opened.doc().unwrap().doc)
+            };
+            let mut art: Option<craft_geom::Rect> = None;
+            read.walk(|n| {
+                if let Some(b) = n.geometric_bounds().filter(|_| n.path_data().is_some() && !n.is_clipping_path()) {
+                    art = Some(art.map_or(b, |a| a.union(b)));
+                }
+            });
+            let size = art.map(|b| (b.width(), b.height())).unwrap();
+            assert!((size.0 - 80.0).abs() < 0.1 && (size.1 - 30.0).abs() < 0.1, "{effect} in {format}: {size:?}");
         }
     }
 }

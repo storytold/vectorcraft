@@ -117,6 +117,25 @@ fn order_moves_only_layers_into_the_layer_list() {
     assert_eq!(document(&mut s), before);
 }
 
+/// The art of an opacity mask is a plain group, so the layer it is edited on takes no layer. The object
+/// with the mask does not go into its own mask.
+#[test]
+fn order_moves_no_layer_into_an_opacity_mask_being_edited() {
+    let (mut s, _, [a, b, c]) = three_rectangles();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [a, b]})).unwrap();
+    let other = id(&s.execute("layer.new", &json!({})).unwrap());
+    let editing = s.execute("transparency.editOpacityMask", &json!({"id": a})).unwrap()["layer"].as_u64().unwrap();
+    let art = children(&s, editing)[0];
+    let before = document(&mut s);
+    for moved in [other, a] {
+        let e = patch(&mut s, &json!({"order": [{"parent": editing, "children": [art, moved]}]})).unwrap_err().to_string();
+        assert!(e.contains(vectorcraft_engine::cmd::STOP_EDITING_OPACITY_MASK), "{e}");
+        assert_eq!(document(&mut s), before);
+    }
+    patch(&mut s, &json!({"order": [{"parent": editing, "children": [art, c]}]})).unwrap();
+    assert_eq!(children(&s, editing), [art, c]);
+}
+
 #[test]
 fn a_failing_patch_changes_nothing() {
     let (mut s, layer, [a, b, c]) = three_rectangles();
@@ -1504,6 +1523,63 @@ fn leaving_symbol_editing_keeps_the_guide_order_of_the_group_that_entered_it() {
         assert_eq!(s.active().unwrap().doc.symbol_edit.is_some(), !in_group, "Undo goes back into the mode only after the group");
         assert_eq!(children(&s, layer), if in_group { before } else { order }, "left in the group: {in_group}");
     }
+}
+
+/// A patch beneath a drag of the edited symbol's art stays in the document without a step of its own when
+/// the drag is canceled, and so does one in an undo group that is canceled after the drag, also when the
+/// group had left symbol editing. Leaving keeps it.
+#[test]
+fn leaving_symbol_editing_keeps_a_patch_beneath_a_canceled_drag() {
+    for group in ["no undo group", "a canceled undo group", "a canceled undo group that left"] {
+        let (mut s, _, [a, b, _]) = three_rectangles();
+        s.execute("symbol.new", &json!({"name": "Box", "ids": [a]})).unwrap();
+        s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+        let grouped = group != "no undo group";
+        if grouped {
+            s.begin_undo_group();
+        }
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        patch(&mut s, &json!({"remove": [b]})).unwrap();
+        s.cancel_interaction().unwrap();
+        if group == "a canceled undo group that left" {
+            s.execute("symbol.exitEditing", &json!({})).unwrap();
+        }
+        if grouped {
+            s.end_undo_group(true);
+        }
+        let removed = |s: &Session| s.active().unwrap().doc.node(NodeId(b)).is_none();
+        assert!(s.active().unwrap().doc.symbol_edit.is_some(), "{group}: the symbol is still edited");
+        assert!(removed(&s), "{group}: the patch outlives the drag");
+
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        assert!(s.active().unwrap().doc.symbol_edit.is_none(), "{group}");
+        assert!(removed(&s), "{group}: leaving keeps the patch");
+    }
+}
+
+/// A patch in the undo group that entered symbol editing gives an image outside the symbol its missing
+/// pixels, which changes no object. Leaving keeps the pixels.
+#[test]
+fn leaving_symbol_editing_keeps_the_pixels_from_a_patch_of_the_group_that_entered_it() {
+    let (mut s, _, [a, ..]) = three_rectangles();
+    s.execute("symbol.new", &json!({"name": "Box", "ids": [a]})).unwrap();
+    let red = vectorcraft_format::base64_encode(&png([255, 0, 0, 255]));
+    s.execute("file.place", &json!({"name": "red.png", "dataBase64": red})).unwrap();
+    let st = s.active_mut().unwrap();
+    let pixels = std::mem::take(&mut std::sync::Arc::make_mut(&mut st.doc).images);
+    assert_eq!(pixels.len(), 1, "the placed image");
+    let steps = st.history.undo.len();
+
+    s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Box"})).unwrap();
+    patch(&mut s, &json!({"images": [{"mime": "image/png", "dataBase64": red}]})).unwrap();
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
+    s.execute("symbol.exitEditing", &json!({})).unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.symbol_edit.is_none());
+    assert!(st.doc.images == pixels, "the image has its pixels");
+    assert_eq!(st.history.undo.len(), steps + 2);
 }
 
 /// `keep` names the patterns and symbols that changed since the caller's copy, and the patch

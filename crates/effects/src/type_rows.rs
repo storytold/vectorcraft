@@ -40,11 +40,20 @@ impl<'a> TypeRows<'a> {
         if reshapes_letters(n) {
             return None;
         }
-        let text = symbols.document().inline_resolved(t);
+        let mut text = symbols.document().inline_resolved(t);
         // The art of point type that is not laid out yet is measured by an estimate, so its fills and
         // strokes are too: an image of the type then has the same pixels with and without their effects.
         let estimated = matches!(text.kind, TextKind::Point) && text.cached_bounds.is_none() && !paints_beside_letters(n);
-        let laid = || text.bounds().filter(|_| estimated).unwrap_or_else(|| text.xf.transform_rect_bbox(laid_box(&text)));
+        let estimate = text.bounds().filter(|_| estimated);
+        if text.ink().is_none() && text.runs.iter().any(|r| !r.text.is_empty()) {
+            // Blanks have a layout box and draw nothing, so the ink is measured. Type without characters keeps
+            // the box, which the effects on its fills are measured by.
+            let (layout, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), &text);
+            let laid = text.to_mut();
+            let bounds = *laid.cached_bounds.get_or_insert(layout.bounds);
+            laid.cached_ink = Some((bounds, ink));
+        }
+        let laid = || estimate.unwrap_or_else(|| text.xf.transform_rect_bbox(laid_box(&text)));
         let letters = (text.ink() != Some(None)).then(laid);
         Some(Self { n, text, letters, outline: OnceCell::new() })
     }
@@ -66,7 +75,7 @@ impl<'a> TypeRows<'a> {
     fn outline(&self) -> &BezPath {
         self.outline.get_or_init(|| {
             let db = FontDb::global();
-            let layout = vectorcraft_text::layout(db, &self.text);
+            let layout = vectorcraft_text::laid_out(&self.text);
             let bars = vectorcraft_text::decorations(&layout, db, &self.text);
             let mut paths = crate::whole_type_outline(&layout, &bars, &self.n.appearance.items);
             paths.apply_affine(self.text.xf);

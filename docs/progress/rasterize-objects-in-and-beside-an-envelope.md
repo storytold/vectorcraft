@@ -1,0 +1,1 @@
+When Rasterize makes one image of objects in an envelope and beside it, the image goes into the envelope, whose box then becomes that of all the image. An envelope around all of those objects keeps its box.

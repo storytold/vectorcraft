@@ -186,15 +186,16 @@ fn a_mask_holds_the_shape_of_a_sublayer_as_content_of_that_sublayer() {
         let [art, masks] = layer_content(&exported(d, members));
         let case = format!("own opacity: {own_opacity}, a hidden sublayer between: {hidden_between}");
         assert_eq!(masks, [[Some(above)]], "{case}");
-        // The masked art of the lowest sublayer, then the sublayers above it.
-        let main: Drawn = std::iter::once(None).chain((2..=above).map(Some)).collect();
-        assert_eq!(art, [main, vec![Some(0)], vec![Some(1)]], "{case}");
+        // The masked art of the sublayers below, that of the hidden one included, then the one above them.
+        let main: Drawn = (1..above).map(|_| None).chain([Some(above)]).collect();
+        let sublayers = (0..above).map(|i| vec![Some(i)]);
+        assert_eq!(art, std::iter::once(main).chain(sublayers).collect::<Vec<_>>(), "{case}");
     }
 }
 
 /// A hidden sublayer that a reader turns on does not cut its shape out of the art below it. The export
-/// warns where that changes the picture: where a see-through one covers other art, or see-through art
-/// covers it.
+/// warns where that changes the picture: where a see-through one covers other art. See-through art that
+/// covers it is cut out of it with a soft mask.
 #[test]
 fn a_hidden_sublayer_whose_knockout_would_show_warns() {
     // The opacity of the art in the visible sublayer and in the hidden one, whether the hidden one is
@@ -204,7 +205,7 @@ fn a_hidden_sublayer_whose_knockout_would_show_warns() {
         (1.0, 0.5, true, 20.0, true),
         (1.0, 0.5, true, 60.0, false),
         (1.0, 0.5, false, 20.0, false),
-        (0.5, 1.0, false, 20.0, true),
+        (0.5, 1.0, false, 20.0, false),
         (0.5, 1.0, true, 20.0, false),
     ] {
         let mut d = Document::new(100.0, 50.0);
@@ -321,7 +322,8 @@ fn brushed_square(d: &mut Document, x: f64, stroke_opacity: f32) -> Node {
 }
 
 /// A hidden sublayer between two that a PDF knockout group holds, because of a brushed stroke, is in the
-/// group at its place, and the export warns that the file does not open with it as a sublayer.
+/// group at its place, and the export warns that the file does not open with it as a sublayer, and that the
+/// see-through one above does not knock it out.
 #[test]
 fn a_hidden_sublayer_in_a_pdf_knockout_group_warns() {
     let mut d = Document::new(100.0, 50.0);
@@ -330,7 +332,7 @@ fn a_hidden_sublayer_in_a_pdf_knockout_group_warns() {
         [("A", true), ("B", false), ("C", true)].into_iter().zip(arts).map(|((name, visible), art)| layer(&mut d, name, visible, vec![art]));
     let members = members.collect();
     let report = report(d, members);
-    for warning in [crate::export::KNOCKOUT_BRUSHES, crate::export::KNOCKOUT_ONE_LAYER] {
+    for warning in [crate::export::KNOCKOUT_BRUSHES, crate::export::KNOCKOUT_ONE_LAYER, crate::export::KNOCKOUT_HIDDEN] {
         assert!(report.warnings.iter().any(|w| w == warning), "{warning}: {:?}", report.warnings);
     }
     let [art, _] = layer_content(&report.bytes);
@@ -340,11 +342,34 @@ fn a_hidden_sublayer_in_a_pdf_knockout_group_warns() {
     assert!(!sublayers.contains(&("B".to_string(), false, 1)), "{sublayers:?}");
 }
 
+/// See-through art of a hidden sublayer over the fill of the layer's clipping path warns also when the layer shows no
+/// see-through art, and the fill is drawn before the group. Opaque art doesn't, nor does art over a hidden fill.
+#[test]
+fn a_hidden_sublayer_over_a_painted_clipping_path_fill_warns() {
+    for (opacity, filled, warns) in [(0.5, true, true), (1.0, true, false), (0.5, false, false)] {
+        let mut d = Document::new(100.0, 50.0);
+        let fill = if filled { Paint::solid(RED) } else { Paint::None };
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(5.0, 5.0, 95.0, 45.0)), Appearance::basic(fill, Paint::None, 0.0));
+        clip.set_clipping_path(true);
+        let shown = square(&mut d, 10.0, GREEN);
+        let shown = layer(&mut d, "Shown", true, vec![shown]);
+        let off = Node { opacity, ..square(&mut d, 60.0, BLUE) };
+        let off = layer(&mut d, "Hidden", false, vec![off]);
+        let mut main = layer(&mut d, "Main", true, vec![clip, shown, off]);
+        if let NodeKind::Layer { clip, .. } = &mut main.kind {
+            *clip = true;
+        }
+        let report = report_of(d, main);
+        let warned = report.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDDEN);
+        assert_eq!(warned, warns, "opacity {opacity}, filled {filled}: {:?}", report.warnings);
+    }
+}
+
 /// A hidden sublayer of a layer with a filled clipping path is written over the fill and below the
-/// sublayer above it, where the fill is cut out with a soft mask and where it is written below the group.
+/// sublayer above it, where both are cut out with soft masks and where the fill is written below the group.
 #[test]
 fn a_hidden_sublayer_over_a_clipping_path_fill_is_written_at_its_place() {
-    let masked: Drawn = vec![None, Some(1), Some(2)];
+    let masked: Drawn = vec![None, None, Some(2)];
     let below: Drawn = vec![Some(1), Some(2), Some(3)];
     for (brushed, want) in [(false, masked), (true, below)] {
         let mut d = Document::new(100.0, 50.0);
@@ -372,6 +397,8 @@ fn a_hidden_sublayer_over_a_clipping_path_fill_is_written_at_its_place() {
         assert_eq!(warned, brushed, "{:?}", report.warnings);
         let [art, _] = layer_content(&report.bytes);
         assert!(art.contains(&want), "brushed: {brushed}: {art:?}");
+        // Drawn through a mask, the hidden sublayer is alone in a form.
+        assert_eq!(art.contains(&vec![Some(1)]), !brushed, "brushed: {brushed}: {art:?}");
     }
 }
 

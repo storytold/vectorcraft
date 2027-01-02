@@ -8,6 +8,10 @@ description = "VectorCraft live effects evaluated to geometry"
 [lints]
 workspace = true
 
+[features]
+# `vectorcraft_effects::offsets_made` for other crates' tests (dev-dependencies only).
+work-count = []
+
 [dependencies]
 craft-geom = { workspace = true }
 # Effect › Artistic › Cutout: the object traced into flat pieces.

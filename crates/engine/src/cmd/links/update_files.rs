@@ -116,15 +116,25 @@ impl FileToUpdate {
             Ok(Ok(read)) => Ok(Updated::Read(Box::new(read))),
             Ok(Err(e)) => Ok(Updated::Refused(e.to_string())),
             Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
-            // Unreadable as an image (or a document) counts as missing.
-            Err(_) => Ok(Updated::Missing),
+            Err(e) => Ok(Updated::Unreadable(reason(e))),
         }
+    }
+}
+
+/// Why `error` refuses an update that no caller gave parameters for: its text without the name of a command.
+pub(super) fn reason(error: EngineError) -> String {
+    match error {
+        EngineError::BadParams { msg, .. } => msg,
+        error => error.to_string(),
     }
 }
 
 /// What became of a [`FileToUpdate`], or of a part of its objects.
 pub(super) enum Updated {
     Missing,
+    /// The file is there but can't be read as an image or as the document shown, or no longer has the
+    /// artboard or page shown: why. The reply of `links.update` counts it as missing.
+    Unreadable(String),
     /// The document shows the file as it is.
     Unchanged,
     Read(Box<Read>),
@@ -190,7 +200,7 @@ impl UpdateJob {
             let files = files.into_iter().map(read).collect::<Result<BTreeMap<_, _>>>()?;
             Ok::<_, EngineError>((places, files))
         })?;
-        Ok(UpdateRead { links, places, files, paths, policies })
+        Ok(UpdateRead { links, places, files, paths, policies, left_out: Arc::default() })
     }
 }
 
@@ -201,9 +211,22 @@ pub struct UpdateRead {
     files: BTreeMap<UpdateOf, (FileToUpdate, Vec<Updated>)>,
     paths: LinkPaths,
     policies: fileio::ImagePolicies,
+    /// See [`Self::leave_out`].
+    left_out: Arc<BTreeSet<u64>>,
 }
 
 impl UpdateRead {
+    /// Keeps objects `ids` as they are where the call does not name them: those in symbols, patterns and
+    /// opacity masks otherwise follow a named object that shows the same file.
+    pub fn leave_out(&mut self, ids: BTreeSet<u64>) {
+        self.left_out = Arc::new(ids);
+    }
+
+    /// The objects of [`Self::leave_out`].
+    pub(super) fn left_out(&self) -> Arc<BTreeSet<u64>> {
+        Arc::clone(&self.left_out)
+    }
+
     /// The links the objects named by the call had when the first job was made. `None` when it named none.
     pub fn links(&self) -> Option<&EmbedLinks> {
         self.links.as_ref()

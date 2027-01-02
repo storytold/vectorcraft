@@ -1,0 +1,1 @@
+View › Show Object Centers (`view.objectCenters`) marks the center of every visible object that shows its center, selected or not, at the anchor size of Selection & Anchor Display. The setting is off by default, can have a keyboard shortcut and is not saved in the document.

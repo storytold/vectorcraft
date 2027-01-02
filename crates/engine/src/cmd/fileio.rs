@@ -56,7 +56,7 @@ pub fn freehand_input_limit() -> usize {
 pub(crate) mod imagemap;
 mod imagepolicy;
 pub use imagepolicy::ImagePolicies;
-pub(crate) use imagepolicy::{keep_policy_note, rgb_icc, set_shown_profile, unusable_profile_note};
+pub(crate) use imagepolicy::{keep_policy_note, linked_colors, note_untagged, rgb_icc, set_shown_profile, unusable_profile_note};
 pub(crate) mod importer;
 pub use importer::MAX_HELD_DRAWING;
 mod in_order;
@@ -74,6 +74,7 @@ mod metafile;
 mod naming;
 mod native;
 mod outlines;
+mod own_file;
 pub mod pdf;
 mod pdfimport;
 pub mod progress;
@@ -100,14 +101,14 @@ pub use action_batch::batch_overwrites_one_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use action_batch::normalized_absolute_path;
 pub(crate) use batch::{
-    DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
+    CONTINUES_ACTION, DISCARDED_PREVIEW, KEEP_NEW_ART_PAINTS, PREVIEW_KEPT_ART, PREVIEW_OUTPUT_ONLY, PREVIEW_OUTPUT_RECORDED, REMEMBERS_EACH_PAINT,
     REPEAT_COMMITTED_TRANSFORM, RESTORED_SELECTION, can_switch_document, checked_shape_trail_steps, draw_shape_trail, is_shape_trail,
     restores_selection, save_without_file, skipped_restoration,
 };
 pub use dxf::{UNSUPPORTED, Unsupported, unsupported, write_hint};
 pub use encode::{
-    ARTBOARD_PARAMS, ArtboardPick, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes, encode_with_warnings,
-    export_art_bounds, note_texts, output_art_bounds, writes_native,
+    ARTBOARD_PARAMS, ArtboardPick, EDITING_LEFT_OUT, Encoded, Note, NoteKind, encode, encode_all, encode_all_with_base, encode_with_notes,
+    encode_with_warnings, export_art_bounds, note_texts, output_art_bounds, writes_native,
 };
 pub(crate) use encode::{anti_alias, background, encode_with_notes_and_base, encode_with_warnings_and_base, folder_of, with_single_artboard};
 pub(crate) use export::{
@@ -119,8 +120,8 @@ pub use export::{
     unused_option_notes, write_native_with,
 };
 pub(crate) use export::{
-    contour_warnings_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, rasterize_band_fallback_over,
-    uncut_strokes_warning_over, writes_blend_loss,
+    contour_warnings_over, counting_cuts_over, flattened_contour_warnings_over, include_artboard_fill, keep_clip_outline, png_dimensions,
+    rasterize_band_fallback_over, uncut_strokes_warning_over, writes_blend_loss,
 };
 pub(crate) use load::clear_resolved_preview_notices;
 pub(crate) use load::decode_native_file;
@@ -130,25 +131,30 @@ use load::is_loss_of;
 pub(crate) use load::is_placeholder;
 pub(crate) use load::is_raster_image;
 pub(crate) use load::load_library_document;
-pub(crate) use load::load_shared_with;
+pub(crate) use load::load_shared_with_pdf;
 pub(crate) use load::load_source;
 pub(crate) use load::load_source_with;
 pub(crate) use load::open_stored;
 pub(crate) use load::page_or_editing_data;
+pub(crate) use load::recover_type_sizes;
 pub(crate) use load::samples_png;
 pub(crate) use load::source;
 pub(crate) use load::wait_for_native_type_fonts;
 pub use load::{
     FileBytes, KEPT_LINKS, Loaded, OLD_INK_COLORS, RasterImage, ReadFile, ReadFrom, TemplatePrefs, check_opens_placeholder,
-    check_opens_without_pdf_part, detect, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read, open_template,
-    raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open, read_input_for_template,
-    read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file, texture_image, trimmed,
+    check_opens_without_pdf_part, detect, detects_readable, file_name, gives_import_options, load, load_with, open_bytes, open_bytes_with, open_read,
+    open_template, raster_image, read_file_for_open, read_for_open, read_for_open_asking, read_for_template, read_input_for_open,
+    read_input_for_template, read_open_file_for_open, read_shared_for_open, read_shared_for_template, read_stamped_for_open, share_file,
+    texture_image, trimmed,
 };
 pub(crate) use load::{InkColors, kept_bytes, lost_images, with_ink_colors};
-pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
-pub(crate) use load::{PSD_KEEP_SPOTS, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image};
+pub(crate) use load::{KnownFiles, check_files_not_lossy_overwrite, check_not_lossy_overwrite};
+pub(crate) use load::{
+    PSD_KEEP_SPOTS, PSD_LAYERS_UNREAD, PSD_MERGED_AFTER_SPOT_DAMAGE, psd_comp_spot_note, psd_composite, psd_composite_before_layers, psd_spot_image,
+};
+use load::{check_drawing_kept, check_losses_kept};
 pub(crate) use load::{image_to_place, listed_losses, page_to_place, psd_image, recognized};
-pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
+pub use load::{losses_summary, lossy_source, overwrite_losses, same_file, source_overwrite_losses};
 pub use losses::{FileLosses, LossySource, MAX_ACKNOWLEDGED, MAX_OTHER_FILES, OtherLosses, check_acknowledge_loss};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
@@ -160,8 +166,13 @@ pub(crate) use mesh3d::{
 pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, render as render_file_name, uses_clock as screen_name_uses_clock};
 #[cfg(test)]
 pub(crate) use native::preview_png;
+pub(super) use native::save_attachment;
 pub(crate) use native::small_preview_png;
-pub use native::with_compression_pref;
+pub use native::{BEYOND_CANVAS, with_compression_pref};
+#[cfg(not(target_arch = "wasm32"))]
+pub use own_file::write_atomic;
+pub use own_file::{OwnFile, OwnFileCell, comparing_own_file, one_file};
+pub(crate) use own_file::{check_replaceable, over_own_file_at, will_write_beside};
 pub(crate) use pdfimport::opened_page_document;
 pub use pdfimport::{LoadOptions, any_page_holds_art, carries_copy, page_document, pages_can_link, pages_hold_art, shared_page_document};
 pub(crate) use psdcomps::chosen as psd_chosen_comp;
@@ -176,9 +187,10 @@ pub use reader::{FileInput, OpenFile, Read, ReadImage, ReadSource, Reader, Readi
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use save::COPY_INCOMPLETE;
 pub use save::{
-    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, dialog_folder, documents_dialog_folder, export_folder,
-    file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options, save_filters, save_format, save_job,
-    save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder, templates_folder,
+    SAVE_FORMATS, SaveJob, SaveMode, SavePlan, SavedFile, StreamWrite, TEMPLATE_FORMATS, add_save_warnings, check_not_open_elsewhere, dialog_folder,
+    documents_dialog_folder, export_folder, file_reads, leave_out_unreadable_save_paths, reads_option as save_reads_option, remembered_save_options,
+    save_filters, save_format, save_job, save_plan, save_with, saves_library_graphic, stamp_save_dates, template_filters, templates_dialog_folder,
+    templates_folder,
 };
 pub(crate) use save::{job_for, save_to_new_names, tells_of_previews};
 pub use screens::{
@@ -188,7 +200,7 @@ pub use screens::{
     builtin_presets as screen_export_builtin_presets, file_names as screen_file_names, first_file as screen_first_file,
     first_file_at as screen_first_file_at, layers_with_art as screen_layers_with_art, naming_time as screen_naming_time,
     preset_list as screen_export_preset_list, preset_rows as screen_preset_rows, readable_settings as readable_screen_settings,
-    validate_naming as validate_screen_naming,
+    validate_naming as validate_screen_naming, written_stem,
 };
 pub(crate) use screens::{
     PARAM_KEYS as SCREEN_PARAM_KEYS, REMEMBER_ONLY as SCREEN_EXPORT_REMEMBER_ONLY, ROW_KEYS as SCREEN_ROW_KEYS,
@@ -208,10 +220,6 @@ pub(crate) fn saves_legacy_ai(format: &str, p: &serde_json::Value) -> bool {
     format == "ai" && formats::format(format).is_none_or(|f| legacy_ai::wanted("file.saveAs", f, p).unwrap_or(true))
 }
 pub use svg::options_map as svg_options;
-/// Atomic file writes (a temporary file renamed over the target: a failed write never damages the
-/// file it replaces), for the apps' own writers too.
-#[cfg(not(target_arch = "wasm32"))]
-pub use vectorcraft_format::write_atomic;
 
 use super::{CommandSpec, Result, Session, always, bad, cmd, has_doc, has_selection};
 use crate::EngineError;
@@ -225,9 +233,13 @@ pub(super) fn psd_comp_cancelled(error: &str) -> Option<EngineError> {
 
 mod access;
 mod commands;
+mod data_file;
 mod export_names;
 mod formats;
 mod new_names;
+
+pub use data_file::check_data_file;
+pub(crate) use data_file::{DataFiles, write_data_file};
 
 pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
@@ -239,16 +251,20 @@ pub(crate) use access::list_dir;
 pub(crate) use access::write_export_file;
 #[cfg(not(target_arch = "wasm32"))]
 pub use access::write_new_file_with;
-pub(crate) use access::{READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
+pub(crate) use access::{
+    READ_TOO_LARGE, check_document_data, check_images_in, check_scripts_of, read_limit, set_read_limit, with_read_limit,
+    with_readable_settings_folder,
+};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
 pub use access::{
-    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, past_importer_limit,
-    read_document_stream, read_document_stream_for, write_file_with, write_save_file, write_save_file_with,
+    check_document_prefix, check_linked_images, check_linked_scripts, document_prefix_limit, importer_probe, importer_reach, naming_copies_left,
+    past_importer_limit, read_document_stream, read_document_stream_for, refuse_read_only, write_file_with, write_save_file, write_save_file_with,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
+use access::naming_kept_copies;
 #[cfg(any(unix, windows))]
 pub(crate) use access::naming_refused;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -280,7 +296,7 @@ pub use export_names::{
     ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
 };
 pub(crate) use export_names::{
-    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_or_return,
+    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_kept_or_return, write_or_return,
 };
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
@@ -289,7 +305,8 @@ pub use formats::{
     UNASSOCIATED_EXTS, builtin_open_filters, export_extensions, extension, file_stem, format, format_for_name, has_own_title, importer_formats,
     label_sort_key, library_open_filters, open_extensions, open_exts, open_filters, open_filters_with, opens_as_other, opens_with_importer,
     place_dialog_filters, place_exts, place_filters, places_with_importer, plugin_formats, read_extensions, read_formats, readable_format,
-    readable_format_for_name, reads_as_dwg, titled_for_export, unwritten_in_this_build, writable_format, written_formats,
+    readable_format_for_name, reads_as_dwg, title_file_stem, title_stem, titled_for_export, unwritten_in_this_build, writable_format,
+    written_formats,
 };
 pub(crate) use formats::{DOC_FILE, DOCX_FILE, RTF_FILE, TEXT_FILE, described, is_own_title, reads, writes};
 

@@ -45,13 +45,6 @@ fn asking(app: &VectorcraftApp) -> bool {
 /// One pass of the dialog host at `time` with `events`, then the frame's pump → the texts drawn,
 /// with where.
 fn frame(app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
-    fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-        match s {
-            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-            _ => {}
-        }
-    }
     let ctx = app.ui_ctx.clone().unwrap();
     let dialogs = app.dialogs().unwrap();
     let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
@@ -59,9 +52,8 @@ fn frame(app: &mut VectorcraftApp, time: f64, events: Vec<egui::Event>) -> Vec<(
     let mut out = ctx.run_ui(raw, |ui| dialogs.with(|host| host.run(ui)));
     out.textures_delta.clear();
     pump(app);
-    let mut v = vec![];
-    out.shapes.iter().for_each(|c| texts(&c.shape, &mut v));
-    v
+    let texts = crate::testing::labels::text_shapes(&out);
+    texts.into_iter().map(|(t, transform)| (t.galley.text().to_string(), transform * t.visual_bounding_rect())).collect()
 }
 
 /// Where the button `label` was drawn: the last text that reads it (the heading reads Print too).
@@ -746,6 +738,42 @@ fn a_spool_failure_does_not_hide_a_later_startup_script_failure() {
     let displayed = protected.localized(swedish, &notes[index]);
     assert!(displayed.contains(authored) && !displayed.contains("(thrown)"), "{displayed}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When a startup script's printer goes away before Print, the message stays in the hover notes after the
+/// run that waited behind the question shows its own.
+#[test]
+fn a_startup_scripts_unsent_print_stays_in_the_notes_after_the_next_run() {
+    let (mut app, sent, names) = print_app(true);
+    app.session.set_script_listing_clock(vectorcraft_engine::script::folder::Clock::Fixed(std::time::Duration::ZERO));
+    let dir = vectorcraft_testkit::TempDir::new("startup-print-gone");
+    std::fs::write(dir.join("a.jsx"), PRINT_TO_LAB).unwrap();
+    app.session.attach_startup_scripts_dir(dir.to_path_buf());
+    app.run("prefs.set", json!({"key": "runStartupScripts", "value": true})).unwrap();
+    menus::run_ui_command(&mut app, "ui.runScript", &json!({ "source": "vc.log(1);", "name": "chosen" })).unwrap().unwrap();
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if asking(&app) {
+            break;
+        }
+    }
+    assert!(asking(&app));
+    names.borrow_mut().retain(|n| n != "Lab");
+    click_after_delay(&mut app, 10.0, "Print");
+    let gone = "The printer Lab is no longer installed: the script's print jobs were not sent";
+    assert_eq!(app.ui.status, gone);
+    for _ in 0..10_000 {
+        script_runs::poll(&mut app);
+        if !app.session.script_running() {
+            break;
+        }
+    }
+    assert!(!app.session.script_running());
+    let (status, notes) = app.ui.status_notes.as_ref().expect("the round has notes");
+    assert_eq!(status, &app.ui.status);
+    assert_eq!(notes.iter().filter(|n| *n == gone).count(), 1, "{notes:?}");
+    assert!(sent.borrow().is_empty());
+    assert!(app.ui.startup_notes.is_empty(), "the round ended");
 }
 
 /// Without a service that lets scripts print (the web's), or without any, printing to a printer

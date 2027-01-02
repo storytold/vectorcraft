@@ -1,26 +1,31 @@
 use super::actual_text::{ActualGlyph, ActualLetter};
-use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
+use super::art_size::{ArtSize, Placed};
+use super::brackets::{as_drawn, turned_brackets};
+use super::cid::{
+    CidText, FaceMatch, FontInfo, MAX_UNSURE_GLYPHS, comparable, font_chars, identify_glyph, matching_face, nearer_face, replacement, unify_radical,
+};
 use super::entry::{
     AI_VIEW, ALPHA_KEY, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, GLYPHS_PARTED, GROUP_BLENDS_APART, GROUP_SHOWS_BELOW, GROUP_TAKEN_APART,
     HIDDEN_ART_MOVED, LAYERS_CLIPPED_TOGETHER, MASK_HIDES_BELOW, MASK_SHARED, MASKS_SHOW_BELOW, MAX_NESTED, OBJECT_MEMORY, OUTLINE_MEMORY,
-    OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, SPAN_LETTERS_SHOW_BELOW,
-    SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES, TOO_MANY_OBJECTS,
-    UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
+    OUTLINED_TEXT_NOTE, OVERLAPPING_GLYPHS_NOTE, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, RESHAPED_TEXT_NOTE, SHAPE_HIDES_BELOW,
+    SPAN_LETTERS_SHOW_BELOW, SPAN_OUTLINES_OVER_LETTERS, SPAN_STROKES_OVER_FILLS, STROKES_KNOCK_OUT, TEXT_LINE_OUTLINES, TEXT_OUTLINES,
+    TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, UNSORTED, UNTOLD_OVERLAPS_NOTE, WITHHELD_ART_PRINTS, max_objects,
 };
 use super::layer_clips::{Part, SharedClip};
 use super::overlap::{MAX_OVERLAP_WORK, outlines_cover_later_glyphs, paint_over_each_other, paint_over_without_strokes, strokes_cover_later_glyphs};
+use super::pattern_readings::CellArt;
 use super::reshaped;
 use super::state::{
-    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, PatternReading, Saved,
-    Shows, TextElement, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, paints, stroke_layer, touches, type_stroke,
+    Builder, Cover, Frame, FrameKind, GlyphRun, GlyphText, HeldStroke, KeptGlyphs, MaskCopy, MixedClip, OfText, Painted, Saved, Shows, TextElement,
+    WholeClip, bounds, gray_png, grouped, may_overlap, mean_scale, opacity_in_range, stroke_layer, touches, type_stroke,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BfString, BlendMode, BottomCover, CacheKey, CellBlends, Color, Colors, Families, FillLayer,
     FillRule, FunctionBudget, FunctionPaint, HashMap, HashSet, ImageBlob, ImageObject, Knockout, Look, LumaData, MaskSpec, MaskType, Node, NodeId,
     NodeKind, OpacityMask, Paint, PathData, PathDrawMode, Pattern, PatternDef, Placement, Rect, Scan, Shape, SoftMask, StrokeProps, TextAs, TextLine,
-    TextOverprint, TilingPattern, Upright, Walked, cell_blend, clipped, contains, extend_clip, fold_stop_opacity, function_paint, gradient_shape,
-    gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec, mesh_shading, note_added_stops,
-    shading_gradient,
+    TextOverprint, TilingPattern, Upright, Walked, background_paint, box_clip, cell_blend, clipped, contains, extend_clip, fold_stop_opacity,
+    function_paint, gradient_shape, gray_backdrop, hides_backdrop, holds_blending_cell, is_black_and_white, is_rectangle, luminance, mask_spec,
+    mesh_shading, note_added_stops, outside_band, shading_gradient,
 };
 use crate::import_color::weighing;
 use crate::import_fonts::{FileProgram, program_facts};
@@ -29,8 +34,9 @@ use crate::import_scan::MAX_NESTING;
 use crate::import_text::{ApartLine, LineFacts, LineStrokes, StrokeOver, outlines_glyph, same_opacity};
 use crate::import_transfer::{TRANSFER_NOTE, Transfer, blends};
 use vectorcraft_doc::TextObject;
+use vectorcraft_doc::coarse_images::NEAREST_SIZE;
 use vectorcraft_doc::source::{Chunks, Room};
-use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY, shown_scale};
+use vectorcraft_doc::stroke_geometry::stretched::{LINE_OUTLINE, MAX_OUTLINED, MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
 use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
@@ -71,8 +77,9 @@ const MAX_CLIP_COPY_ANCHORS: usize = 1 << 20;
 /// copies made to mask objects that overlap one by one ([`Builder::flush_split`]) have as many of their own.
 const MAX_MASK_COPY_POINTS: usize = 1 << 20;
 
-/// How many points take the memory of about one object, for the points that mask art used by several
-/// objects does not share with its copies ([`MaskCopy::unshared`]).
+/// How many points take the memory of about one object, for the points of the paths drawn and of the clips
+/// round art ([`objects_of_points`]), and those that mask art used by several objects does not share
+/// with its copies ([`MaskCopy::unshared`]).
 const POINTS_PER_OBJECT: usize = 16;
 
 /// The most corners of opaque polygons read in one import to tell whether they hide art
@@ -128,6 +135,7 @@ impl<'p> Builder<'p> {
             page_boxes: vec![],
             view: Rect::ZERO,
             seen: Rect::ZERO,
+            crop_box: Rect::ZERO,
             clips: vec![],
             clip_pair: Default::default(),
             shared_pages: false,
@@ -153,6 +161,7 @@ impl<'p> Builder<'p> {
             jpeg_keys: HashSet::new(),
             intent_cmyk: None,
             written_here: false,
+            pdf_a_here: false,
             layer_begins: false,
             separation_paints: HashMap::new(),
             mixed_raster_declines: HashSet::new(),
@@ -171,6 +180,7 @@ impl<'p> Builder<'p> {
             cid_text: HashMap::new(),
             font_chars: HashMap::new(),
             matched: HashMap::new(),
+            undecided: HashMap::new(),
             identified: HashMap::new(),
             versions: HashMap::new(),
             mask: None,
@@ -187,6 +197,7 @@ impl<'p> Builder<'p> {
             function_paints: HashMap::new(),
             function_budget: FunctionBudget::new(),
             objects_left: max_objects(),
+            objects_apart: 0,
             clip_anchors_left: MAX_CLIP_COPY_ANCHORS,
             mask_points_left: MAX_MASK_COPY_POINTS,
             split_objects_left: max_objects() / 4,
@@ -200,6 +211,8 @@ impl<'p> Builder<'p> {
             open_groups: Default::default(),
             plain_groups: HashMap::new(),
             stencil_masks: HashSet::new(),
+            alpha_is_shape: false,
+            alpha_shapes: HashSet::new(),
             whole_blends: HashSet::new(),
             scan: Scan::default(),
             scans_repeatable: true,
@@ -210,6 +223,7 @@ impl<'p> Builder<'p> {
             unsure: false,
             marked: vec![],
             mixed: HashMap::new(),
+            whole_clips: HashMap::new(),
             nested: 0,
             image_scope: None,
             white_images: false,
@@ -219,8 +233,7 @@ impl<'p> Builder<'p> {
             pages: Default::default(),
             line_outlines: true,
             outlined: 0,
-            enlarged: 1.0,
-            sized: false,
+            art_size: ArtSize::default(),
             outlined_lines: HashMap::new(),
         }
     }
@@ -251,14 +264,22 @@ impl<'p> Builder<'p> {
     /// Allocates an ID for an optional group of finished art and spends one object on success.
     /// Returns `None` if the group cannot fit, preserving the import's memory and object budgets.
     pub(super) fn group_id(&mut self) -> Option<NodeId> {
-        let left = self.objects_left.checked_sub(1)?;
-        let before = (self.room, self.objects_left, self.split_objects_left);
-        if self.out_of_memory_for(1) {
-            (self.room, self.objects_left, self.split_objects_left) = before;
-            return None;
+        (self.take_objects(1) == 1).then(|| self.id())
+    }
+
+    /// Reserves up to `wanted` optional objects, returning zero if the reservation exceeds available memory.
+    pub(super) fn take_objects(&mut self, wanted: usize) -> usize {
+        let count = wanted.min(self.objects_left);
+        if count == 0 {
+            return 0;
         }
-        self.objects_left = left;
-        Some(self.id())
+        let before = (self.room, self.objects_left, self.split_objects_left);
+        if self.out_of_memory_for(count) {
+            (self.room, self.objects_left, self.split_objects_left) = before;
+            return 0;
+        }
+        self.objects_left -= count;
+        count
     }
 
     /// Checks the memory for the objects past those of one chunk: the ones made, or the ones counted against
@@ -384,6 +405,7 @@ impl<'p> Builder<'p> {
         self.clips.clear();
         self.view = if ai_boxes.is_some() { artboard.inflate(AI_VIEW, AI_VIEW) } else { artboard };
         self.seen = self.view.union(shown);
+        self.crop_box = shown;
         self.page_boxes = ai_boxes.map(Vec::from).unwrap_or_default();
         self.view
     }
@@ -395,6 +417,9 @@ impl<'p> Builder<'p> {
         self.layer_begins = false;
         self.open_groups = Default::default();
         self.plain_groups.clear();
+        self.whole_clips.clear();
+        self.alpha_is_shape = false;
+        self.alpha_shapes.clear();
         self.whole_blends.clear();
         self.blend = BlendMode::Normal;
         self.fill_overprint = (false, 0);
@@ -415,6 +440,9 @@ impl<'p> Builder<'p> {
         (self.scan, self.tag_at, self.aligned, self.paint_at) = (scan, 0, true, 0);
         if self.scan.incomplete_indexed_images {
             self.warn(crate::import_image::INCOMPLETE_INDEXED);
+        }
+        if self.scan.external_data {
+            self.warn(crate::import_image::EXTERNAL_DATA);
         }
         if self.scan.unbound_type3_mixed_images {
             self.warn("mixed DeviceN plates in Type 3 glyph images could not be preserved");
@@ -463,7 +491,7 @@ impl<'p> Builder<'p> {
         match self.scan.texts.get(self.paint_at) {
             Some(TextOverprint::All { fill, stroke: s }) => *if stroke { s } else { fill },
             Some(TextOverprint::Mixed) => {
-                self.warn("some text is set to overprint in a way that can't be read: it knocks out");
+                self.warn(super::note_kind::TEXT_OVERPRINT_UNREAD);
                 false
             }
             _ => false,
@@ -715,10 +743,18 @@ impl<'p> Builder<'p> {
         if self.blend != BlendMode::Normal {
             n.blend = self.blend;
         }
+        self.note_alpha_shape(n.id);
         if self.mask.is_some() {
             self.push_masked(n);
         } else {
             self.emit(Arc::new(n), None);
+        }
+    }
+
+    /// Keep the object `id`, drawn now, as one of [`Self::alpha_shapes`] if it is one.
+    fn note_alpha_shape(&mut self, id: NodeId) {
+        if self.alpha_is_shape && self.open_groups.in_knockout() {
+            self.alpha_shapes.insert(id);
         }
     }
 
@@ -954,13 +990,16 @@ impl<'p> Builder<'p> {
                     Ok([one]) => self.masked_group(vec![one], m),
                     Err(all) => self.masked_group(all, m),
                 };
+                self.note_alpha_shape(node.id);
                 self.emit(Arc::new(node), None);
             }
         }
     }
 
     /// `one` drawn through `mask`, when the mask is only the opacity of its gradient's stops
-    /// ([`fold_stop_opacity`]): it covers all of `one`, so its own shape hides none of it.
+    /// ([`fold_stop_opacity`]): it covers all of `one`, so its own shape hides none of it. Not over other art
+    /// of a knockout group: the opacity of a stop lessens what the object knocks out, and its opacity mask
+    /// does not. The color settings that weigh the mask's inks are noted only where the mask folds.
     fn stop_opacity(&mut self, one: &Node, mask: &OpacityMask) -> Option<Node> {
         // Whether the mask folds doesn't depend on the color settings that weigh its inks.
         let folded = fold_stop_opacity(one, mask)?;
@@ -972,6 +1011,9 @@ impl<'p> Builder<'p> {
         if !super::cover::covers(&mask.art, one, clips.take(MAX_NESTED as usize), self.page, &self.page_boxes) {
             return None;
         }
+        if self.is_over_art(one) {
+            return None;
+        }
         match self.colors.mask_inks(&mask.art, &self.images) {
             Some(inks) => weighing(Some(inks), || fold_stop_opacity(one, mask)),
             None => Some(folded),
@@ -979,15 +1021,14 @@ impl<'p> Builder<'p> {
     }
 
     /// The object `n` drawn through `mask`. A mask that is a gradient's opacity goes into its stops
-    /// ([`Self::stop_opacity`]), but not over other art of a knockout group: the opacity of a stop lessens
-    /// what the object knocks out, and its opacity mask does not.
+    /// ([`Self::stop_opacity`]).
     fn masked_object(&mut self, n: Node, mask: OpacityMask) -> Node {
         match self.stop_opacity(&n, &mask) {
-            Some(mut folded) if !self.is_over_art(&n) => {
+            Some(mut folded) => {
                 note_added_stops(&n, &mut folded, &mut self.colors);
                 folded
             }
-            _ => n.with_mask(Some(Box::new(mask))),
+            None => n.with_mask(Some(Box::new(mask))),
         }
     }
 
@@ -1025,6 +1066,76 @@ impl<'p> Builder<'p> {
         let (below, mut shows) = (self.art_below(), false);
         self.painted_objects(art, None, 0, &mut |n, r| shows = shows || (below.meets(r) && !hides_all_below(n)));
         shows
+    }
+
+    /// Charges the points of a path, leaving one object for the path itself. If a nonzero charge
+    /// would leave no room for the path, warns and returns `false` without spending anything.
+    pub(super) fn charge(&mut self, objects: usize) -> bool {
+        self.charge_beside(objects, 0)
+    }
+
+    /// [`Self::charge`] that leaves room for `others` too, the objects that wait to be pushed.
+    fn charge_beside(&mut self, objects: usize, others: usize) -> bool {
+        if objects > 0 && self.objects_left < objects.saturating_add(others).saturating_add(1) {
+            self.warn(TOO_MANY_OBJECTS);
+            return false;
+        }
+        self.objects_left -= objects;
+        true
+    }
+
+    /// Frees `objects` that were counted for art the import doesn't keep, unless the memory ran out: then
+    /// nothing more comes in.
+    pub(super) fn give_back(&mut self, objects: usize) {
+        if !self.room.as_ref().is_some_and(Room::is_full) {
+            self.objects_left = self.objects_left.saturating_add(objects);
+        }
+    }
+
+    /// [`Self::push_node`] for the path `n` that the file draws, whose points count too.
+    pub(super) fn push_path(&mut self, n: Node) {
+        if self.charge(objects_of_path(&n)) {
+            self.push_node(n);
+        }
+    }
+
+    /// The frame of a clip to `path`, whose points count toward the import's objects unless it ends with
+    /// no art in it ([`Self::pop_clip`]). Without room for them the frame has no clip, and its art is left
+    /// out ([`Self::leave_out_unclipped`]).
+    pub(super) fn clip_frame(&mut self, path: &BezPath, rule: FillRule) -> Frame {
+        let clip = self.clip_node(path, rule);
+        let Some(left) = self.objects_left.checked_sub(objects_of_path(&clip)) else {
+            return Frame { no_room: Some(self.free_or_apart()), ..Frame::new(FrameKind::Skip) };
+        };
+        self.objects_left = left;
+        Frame::new(FrameKind::Clip(Box::new(clip), self.current_group()))
+    }
+
+    /// How many of the import's objects are left or went to art that is kept apart ([`Self::objects_apart`]).
+    /// Only the art of the open frames makes it less.
+    fn free_or_apart(&self) -> usize {
+        self.objects_left.saturating_add(self.objects_apart)
+    }
+
+    /// Leaves out the art of the frame `f`, which ends, with a warning, when there was no room for the clip
+    /// round it. All that the art took is free again, unless the memory ran out. Soft masks, the cells of
+    /// patterns and letters that wait stay counted.
+    fn leave_out_unclipped(&mut self, f: &mut Frame) {
+        let Some(before) = f.no_room else { return };
+        self.give_back(before.saturating_sub(self.free_or_apart()));
+        if f.children.is_empty() {
+            return;
+        }
+        for n in f.children.drain(..) {
+            // What is told of its lines goes too, as nothing counts it now.
+            n.walk(&mut |n| {
+                self.lines.remove(&n.id);
+                self.outlined_lines.remove(&n.id);
+                self.pages.round_strokes.remove(&n.id);
+            });
+        }
+        f.child_groups.clear();
+        self.warn(TOO_MANY_OBJECTS);
     }
 
     /// A clip path node.
@@ -1295,7 +1406,8 @@ impl<'p> Builder<'p> {
     /// a blend mode that the form's would replace does not, nor one whose fills and strokes show through
     /// each other: as an element of the knockout group they would not ([`lift_opacity`]). The import says
     /// so when other art is below the clipped object ([`GROUP_SHOWS_BELOW`]), unless the object takes the
-    /// form's opacity anyway (`reaches_in`) and hides that art.
+    /// form's opacity anyway (`reaches_in`) and hides that art, or the art shows in the file too
+    /// ([`Self::alpha_shapes`]).
     fn folds_in_clips(
         &mut self,
         children: &[Arc<Node>],
@@ -1321,7 +1433,8 @@ impl<'p> Builder<'p> {
                 (n.opacity, n.blend) = (1.0, BlendMode::Normal);
                 hides_all_below(&element)
             };
-            if !(reaches_in && hides()) && children.iter().any(|n| self.is_over_art(n)) {
+            let shape = self.alpha_shapes.contains(&only.id);
+            if !shape && !(reaches_in && hides()) && children.iter().any(|n| self.is_over_art(n)) {
                 self.warn(GROUP_SHOWS_BELOW);
             }
             return false;
@@ -1359,14 +1472,16 @@ impl<'p> Builder<'p> {
 
     /// Does an object of `art`, painting within `within`, show an earlier one of it, or its own fill
     /// through its stroke? The import says so ([`GROUP_SHOWS_BELOW`]): the document has no shape of a group
-    /// apart from its opacity, so the art below the group of `art` shows too.
+    /// apart from its opacity, so the art below the group of `art` shows too. It shows in the file as well
+    /// where each object that does not hide it is one of [`Self::alpha_shapes`].
     fn overlaps_itself(&mut self, art: &[Arc<Node>], within: Option<Rect>) -> bool {
-        let (mut earlier, mut overlap) = (Painted::default(), false);
+        let (mut earlier, mut overlap, mut differs) = (Painted::default(), false, false);
         self.painted_objects(art, within, 0, &mut |n, r| {
             overlap = overlap || paints_show_through(n) || (earlier.meets(r) && !hides_all_below(n));
+            differs = differs || !(self.alpha_shapes.contains(&n.id) || hides_all_below(n));
             earlier.add(r);
         });
-        if overlap {
+        if overlap && differs {
             self.warn(GROUP_SHOWS_BELOW);
         }
         overlap
@@ -1486,11 +1601,15 @@ impl<'p> Builder<'p> {
         if self.stack.len() <= 1 {
             return;
         }
-        let Some(f) = self.stack.pop() else { return };
+        let Some(mut f) = self.stack.pop() else { return };
+        self.leave_out_unclipped(&mut f);
         let group = f.group;
         // Where art that no group marks goes, on its own or as the frame.
         let rest = self.shown_group(group);
         let whole = self.frame_group(group, &f.child_groups);
+        let lone = f.is_one_group();
+        // Is the art that goes on that of one group, and how much is in the frame round it before that?
+        let (mut from_group, around) = (lone && !matches!(f.kind, FrameKind::Group { .. }), self.frame_len());
         let node = match f.kind {
             FrameKind::Root => None,
             FrameKind::Skip => {
@@ -1546,6 +1665,10 @@ impl<'p> Builder<'p> {
                 // nothing of its own and is drawn straight in another one, they do that as elements of the
                 // outer one.
                 let own = opacity < 0.999 || blend != BlendMode::Normal || mask.is_some() || isolate;
+                // Neither has one whose art shows the same without the group that is alone in it.
+                let knockout = knockout && (own || !lone);
+                let alpha = (opacity < 0.999 || mask.is_some()) && self.open_groups.in_knockout();
+                let shaped = alpha && self.form_is_shape(&mut children, f.alpha_is_shape);
                 let (_, art) = clip_chain(&children);
                 let outer = knockout && !own && self.open_groups.draws_elements() && art.len() == 1 && several(art, &self.stencil_masks);
                 let knockout = knockout && !outer;
@@ -1559,6 +1682,9 @@ impl<'p> Builder<'p> {
                     // The group composites its art together, so it can't be split by layer. Before its art
                     // changes places, while each object has its group.
                     self.keep_whole(&mut children, &child_groups);
+                    for n in &children {
+                        self.whole_clips.remove(&n.id);
+                    }
                 }
                 let inner = !knockout && self.knock_out_inner_groups(&mut children);
                 let (depth, art) = clip_chain(&children);
@@ -1608,7 +1734,8 @@ impl<'p> Builder<'p> {
                     self.plain_groups.insert(g.id, drawn);
                     Some(g)
                 } else if plain {
-                    grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_in(c, g));
+                    from_group = !outer;
+                    grouped(children, child_groups, rest).for_each(|(c, g)| self.emit_apart(c, g));
                     None
                 } else if let [only] = children.as_slice()
                     && !knockout
@@ -1642,7 +1769,10 @@ impl<'p> Builder<'p> {
                         // Further in, a form can still become a knockout group ([`Self::knock_out_groups`]).
                         self.note_masks_apart(&children, mask.is_some(), isolate, !self.open_groups.draws_elements());
                         open_blended_glyphs(&mut children);
-                        inside = take_lone_opacity(&mut children);
+                        // On the group, an opacity that is part of a shape would lessen nothing.
+                        if !self.is_lone_shape(&children) {
+                            inside = take_lone_opacity(&mut children);
+                        }
                     }
                     let mut g = Node::group(self.id(), children);
                     (g.opacity, g.blend, g.isolate) = (opacity * inside, blend, isolate);
@@ -1654,6 +1784,7 @@ impl<'p> Builder<'p> {
                     g.extras_mut().mask = mask.and_then(|m| self.fresh_mask(m)).map(Box::new);
                     Some(g)
                 };
+                self.alpha_shapes.extend(node.as_ref().filter(|_| shaped).map(|n| n.id));
                 clips.into_iter().rev().fold(node, |inner, mut clip| {
                     clip.children_mut()?.push(Arc::new(inner?));
                     Some(clip)
@@ -1662,6 +1793,11 @@ impl<'p> Builder<'p> {
         };
         if let Some(n) = node {
             self.emit_in(Arc::new(n), whole);
+        } else if from_group
+            && around == 0
+            && let Some(f) = self.stack.last_mut()
+        {
+            f.from_group = Some(f.children.len());
         }
     }
 
@@ -1685,22 +1821,37 @@ impl<'p> Builder<'p> {
     /// clip path.
     ///
     /// A transparency group that composites its art together is one object, on one layer, so the art of
-    /// a clip in it stays in one clip group, on the layer of `whole`. So does the art that shows when
-    /// there is no room for the copies, on the first of its layers that shows most; [`Self::split_mixed`]
-    /// still parts it by what prints when there is room for that. Art on hidden layers then goes on
-    /// without its clip.
+    /// a clip in it stays in one clip group, on the layer of `whole`, unless that group turns out to add
+    /// nothing ([`Self::emit_apart`]). So does the art that shows when there is no room for the copies, on
+    /// the first of its layers that shows most; [`Self::split_mixed`] still parts it by what prints when
+    /// there is room for that. Art on hidden layers then goes on without its clip.
     ///
     /// A clip that starts in the group `opened` and cuts art of another one goes to
     /// [`Self::shared_clips`], unless its art is composited together or shares a clip group.
     fn pop_clip(&mut self, clip: Node, art: Vec<(Arc<Node>, Option<usize>)>, whole: Option<usize>, opened: Option<usize>) {
         if art.is_empty() {
+            self.give_back(objects_of_path(&clip));
             return;
         }
         let copies = art.chunk_by(|(_, a), (_, b)| a == b).count().saturating_sub(1);
         let is_whole = self.open_groups.is_whole();
-        if copies > 0 && is_whole {
+        // How deep the clip groups of [`Self::whole_clips`] nest in this one, which is one of them round a
+        // group of [`Self::plain_groups`] too: that can open in the clip ([`Self::open_lone_group`]).
+        let inside = |(n, _): &(Arc<Node>, _)| match self.whole_clips.get(&n.id) {
+            Some(inner) => Some(inner.depth + 1),
+            None => self.plain_groups.contains_key(&n.id).then_some(0),
+        };
+        let nested = art.iter().filter_map(inside).max();
+        let elsewhere = art.iter().any(|(_, g)| *g != opened);
+        if is_whole && (elsewhere || copies > 0 || nested.is_some()) {
+            let drawn: Vec<_> = art.iter().map(|(_, g)| *g).collect();
+            let group = if copies > 0 { whole } else { drawn.first().copied().flatten() };
             let node = self.clipped_art(clip, art);
-            self.emit_in(node, whole);
+            let depth = nested.unwrap_or_default();
+            if depth <= MAX_NESTING {
+                self.whole_clips.insert(node.id, WholeClip { drawn, opened, depth });
+            }
+            self.emit_in(node, group);
             return;
         }
         // The file doesn't draw the copies, so each counts as two objects, the clip group and its path.
@@ -1713,12 +1864,14 @@ impl<'p> Builder<'p> {
             if let Some(group) = shown.iter().map(|(_, g)| *g).min_by_key(|g| self.shows(*g)) {
                 let node = self.clipped_art(clip, shown);
                 self.emit_in(node, group);
+            } else {
+                self.give_back(objects_of_path(&clip));
             }
             return;
         }
         self.objects_left -= objects;
         self.clip_anchors_left -= anchors;
-        let shared = !is_whole && art.iter().any(|(_, g)| *g != opened);
+        let shared = !is_whole && elsewhere;
         let (clip_id, mut parts) = (clip.id, vec![]);
         let mut art = art.into_iter().peekable();
         for (i, mut clip) in std::iter::repeat_n(clip, copies + 1).enumerate() {
@@ -1741,6 +1894,29 @@ impl<'p> Builder<'p> {
             let closed = self.current_group();
             self.shared_clips.push(SharedClip { opened, closed, clip: clip_id, art: parts });
         }
+    }
+
+    /// Add `n`, drawn in `group`, to the open frame as the group round it goes and leaves its art. A clip
+    /// group that stayed whole for that group ([`Self::whole_clips`]) is cut again as one outside it is
+    /// ([`Self::pop_clip`]), and so are those in it: the art of each layer goes to that layer.
+    fn emit_apart(&mut self, n: Arc<Node>, group: Option<usize>) {
+        let noted = if self.open_groups.is_whole() { None } else { self.whole_clips.remove(&n.id) };
+        let as_noted = |clip: &WholeClip| {
+            let NodeKind::Group { children, clip: true } = &n.kind else { return false };
+            children.len() == clip.drawn.len() + 1 && n.has_default_transparency()
+        };
+        let Some(WholeClip { drawn, opened, .. }) = noted.filter(as_noted) else {
+            self.emit_in(n, group);
+            return;
+        };
+        self.mixed.remove(&n.id);
+        let mut art = Arc::unwrap_or_clone(n).children_mut().map(std::mem::take).unwrap_or_default().into_iter();
+        let Some(clip) = art.next() else { return };
+        self.stack.push(Frame::new(FrameKind::Clip(Box::new(Arc::unwrap_or_clone(clip)), opened)));
+        for (n, group) in art.zip(drawn) {
+            self.emit_apart(n, group);
+        }
+        self.pop_frame();
     }
 
     /// `art`, each object with the group it was drawn in, in one [`Self::clip_group`] of `clip`.
@@ -1839,6 +2015,44 @@ impl<'p> Builder<'p> {
             shown
         };
         craft_geom::union_opt(shown, crate::import_lines::pending_round_bounds(n, &self.pages.round_strokes, shown))
+    }
+
+    /// Does `n` paint past `page`? Type whose box reaches past it is measured by what it paints where that
+    /// is known ([`LineFacts::painted`]), also in groups: the box has room round the letters.
+    pub(super) fn paints_past(&self, page: Rect, n: &Node) -> bool {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.iter().any(|c| self.paints_past(page, c));
+        }
+        let past = |r: Rect| !contains(page, r);
+        crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_some_and(past)
+            && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(past)
+    }
+
+    /// Does `n` show on `artboard`, or touch it? Type is measured by what it paints where that is known
+    /// ([`LineFacts::painted`]), also in groups, and art without bounds counts as shown.
+    pub(super) fn shows_on(&self, artboard: Rect, n: &Node) -> bool {
+        if let NodeKind::Group { children, clip: false } = &n.kind {
+            return children.is_empty() || children.iter().any(|c| self.shows_on(artboard, c));
+        }
+        let on = |r| touches(r, artboard);
+        crate::import_lines::page_art_bounds(n, &self.pages.round_strokes).is_none_or(on)
+            && self.lines.get(&n.id).and_then(|line| line.painted).is_none_or(on)
+    }
+
+    /// The box of what a line of type paints ([`LineFacts::painted`]): `glyphs`, its painted glyphs with
+    /// their strokes, and `ink`, the ink of all its glyphs, including invisible glyphs (text rendering
+    /// mode 3). A glyph whose stroke cannot reach past the page's crop box is measured by how far it
+    /// may reach. `None` for stroked type that `xf` slants, whose characters' pen leans with them,
+    /// unless the object has the stroke with the file's round pen (`round_stroke`).
+    fn painted_box(&self, xf: Affine, glyphs: &[GlyphRun], ink: &[Rect], round_stroke: Option<Rect>) -> Option<Rect> {
+        if round_stroke.is_none() && crate::import_lines::slants(xf) && glyphs.iter().any(|glyph| glyph.stroke.is_some()) {
+            return None;
+        }
+        let painted = |glyph: &GlyphRun| {
+            let reach = glyph.reach();
+            if contains(self.crop_box, reach) { reach } else { glyph.painted_box() }
+        };
+        glyphs.iter().map(painted).chain(ink.iter().copied()).reduce(|a, b| a.union(b))
     }
 
     /// Does a clip to `path`, a polygon covering the artboard, cut some of `n`? Art without bounds
@@ -2147,8 +2361,12 @@ impl<'p> Builder<'p> {
                 continue;
             }
             if self.plain_groups.remove(&n.id).is_some() {
-                self.warn(GROUP_TAKEN_APART);
                 let art = Arc::make_mut(&mut n).children_mut().map(std::mem::take).unwrap_or_default();
+                // Objects with their opacity in their shape show through each other as elements too, but one
+                // with a blend mode does not blend with the others.
+                if !art.iter().all(|c| self.alpha_shapes.contains(&c.id) && c.blend == BlendMode::Normal) {
+                    self.warn(GROUP_TAKEN_APART);
+                }
                 out.extend(self.knockout_elements(art, depth));
                 continue;
             }
@@ -2276,6 +2494,76 @@ impl<'p> Builder<'p> {
         Some(Arc::new(c))
     }
 
+    /// The element of a knockout group that `n` makes when its opacity and its soft mask are part of its
+    /// shape ([`Self::alpha_shapes`]); any other object, and one that is opaque, as it is. An element leaves
+    /// the art below it where its shape is less than 1 (ISO 32000-1, 11.4.6 and 11.6.4.3), and in the
+    /// document an opacity within an element does that where the element's own does not ([`lift_opacity`]).
+    /// So the object goes in a group that does not knock out, one more object, and the group takes its blend
+    /// mode. Without room for the group, the object stays as it is, with a warning.
+    fn shape_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
+        if !self.alpha_shapes.contains(&n.id) || !self.is_see_through(&n, 0) {
+            return n;
+        }
+        let Some(left) = self.objects_left.checked_sub(1) else {
+            self.warn(SHAPE_HIDES_BELOW);
+            return n;
+        };
+        self.objects_left = left;
+        let blend = if n.blend == BlendMode::Normal { n.blend } else { std::mem::replace(&mut Arc::make_mut(&mut n).blend, BlendMode::Normal) };
+        let mut g = Node::group(self.id(), vec![n]);
+        (g.blend, g.knockout) = (blend, Knockout::Off);
+        Arc::new(g)
+    }
+
+    /// Is one of [`Self::alpha_shapes`] all of `art`, in the clip groups round it ([`clip_chain`])?
+    fn is_lone_shape(&self, art: &[Arc<Node>]) -> bool {
+        matches!(clip_chain(art).1, [only] if self.alpha_shapes.contains(&only.id))
+    }
+
+    /// Is a form of the art `children`, which has an opacity or a mask in a knockout group, one of
+    /// [`Self::alpha_shapes`]? With alpha as shape (`alpha_is_shape`), the opacity and the mask of the form are
+    /// part of its shape. The document tells those apart from an opacity inside the form only when every
+    /// see-through object in it has its opacity and its mask in its shape too ([`Self::is_only_shape`]). An
+    /// object with them in its shape stays apart from a form with an opacity or a mask that are not
+    /// ([`Self::shape_lone`]). An opaque one may take them, and is no longer one of [`Self::alpha_shapes`].
+    fn form_is_shape(&mut self, children: &mut [Arc<Node>], alpha_is_shape: bool) -> bool {
+        if alpha_is_shape {
+            return children.iter().all(|n| self.is_only_shape(n, 0));
+        }
+        if self.is_lone_shape(children) {
+            self.shape_lone(children);
+            if let [only] = clip_chain(children).1 {
+                self.alpha_shapes.remove(&only.id);
+            }
+        }
+        false
+    }
+
+    /// Is `n` opaque, or see-through only by objects of [`Self::alpha_shapes`]? `depth`: the objects `n` is in.
+    fn is_only_shape(&self, n: &Node, depth: usize) -> bool {
+        let plain = n.opacity >= 0.999 && n.extras().mask.is_none() && n.appearance.items.is_empty();
+        !n.visible
+            || self.alpha_shapes.contains(&n.id)
+            || match n.children() {
+                Some(art) if plain && depth < vectorcraft_doc::MAX_DEPTH => art.iter().all(|c| self.is_only_shape(c, depth + 1)),
+                _ => !self.is_see_through(n, depth),
+            }
+    }
+
+    /// Puts the one object that is all of `art`, in the clip groups round it ([`clip_chain`]), in the group
+    /// that [`Self::shape_element`] gives it.
+    fn shape_lone(&mut self, art: &mut [Arc<Node>]) {
+        let mut inner = art;
+        for _ in 0..clip_chain(inner).0 {
+            // The first child of a clip group is its clip.
+            let Some(next) = inner.first_mut().and_then(|n| Arc::make_mut(n).children_mut()).and_then(|c| c.get_mut(1..)) else { return };
+            inner = next;
+        }
+        if let [only] = inner {
+            *only = self.shape_element(Arc::clone(only));
+        }
+    }
+
     /// The element of a knockout group that `n` makes when it is an area filled with a pattern through
     /// an image mask ([`Self::fill_stencil`]) or an image with a color key, an explicit mask or a soft mask
     /// under `/AIS` ([`Self::placed_image_mask`]); any other object as it is. Such a mask bounds the shape of
@@ -2283,7 +2571,8 @@ impl<'p> Builder<'p> {
     /// lessen what it knocks out. So the area goes in a group that does not knock out, one more object, and
     /// the group takes its opacity and blend mode. A group with a soft mask round one such area is that
     /// group already. Without room for the object, the area stays as it is, with a warning.
-    fn stencil_element(&mut self, mut n: Arc<Node>) -> Arc<Node> {
+    fn stencil_element(&mut self, n: Arc<Node>) -> Arc<Node> {
+        let mut n = self.shape_element(n);
         // Leaves the area opaque, and gives the opacity and the blend mode it had.
         let take = |area: &mut Node| {
             lift_opacity(area);
@@ -2291,7 +2580,9 @@ impl<'p> Builder<'p> {
                 filled.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
                 // The clipping path of a clip group comes first, and has no opacity.
                 let from = usize::from(filled.first().is_some_and(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. })));
-                area.opacity *= take_shared_opacity(&mut filled[from..]);
+                let art = &mut filled[from..];
+                // A gradient that stops at its ends is in a clip group of its own in the shading's box.
+                area.opacity *= take_shared_opacity(art) * take_lone_opacity(art);
             }
             (std::mem::replace(&mut area.opacity, 1.0), std::mem::replace(&mut area.blend, BlendMode::Normal))
         };
@@ -2389,10 +2680,15 @@ impl<'p> Builder<'p> {
         at.extend(art.unwrap_or_default());
         if depth == 0 {
             *child_groups = groups;
-        } else if let Some(mixed) = mixed
-            && let Some(clip) = clip.and_then(|id| self.mixed.get_mut(&id))
-        {
-            clip.drawn = mixed.drawn;
+        } else {
+            if let Some(mixed) = mixed
+                && let Some(clip) = clip.and_then(|id| self.mixed.get_mut(&id))
+            {
+                clip.drawn = mixed.drawn;
+            }
+            if let Some(clip) = clip.and_then(|id| self.whole_clips.get_mut(&id)) {
+                clip.drawn = groups;
+            }
         }
         true
     }
@@ -2607,7 +2903,7 @@ impl<'p> Builder<'p> {
         }
         let mut below = Painted::default();
         self.any_painted_object(n.children().map_or(&[][..], Vec::as_slice), None, 0, false, &mut |c, r| {
-            let mixes = below.meets(r) && contains_stencil_element(c, &self.stencil_masks, 0);
+            let mixes = below.meets(r) && contains_stencil_element(c, &self.stencil_masks, &self.alpha_shapes, 0);
             below.add(r);
             mixes
         })
@@ -3015,6 +3311,7 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let measured = line.outlines_draw_text();
         let over_fill = line.over_fill;
         let textless = line.textless;
         let can_outline = !glyphs.is_empty() && !line_type3;
@@ -3032,7 +3329,9 @@ impl<'p> Builder<'p> {
         over.append(&mut line.strokes_apart);
         over.sort_unstable();
         let strokes = line.split_strokes();
-        if let Some((mut t, opacity, mut facts)) = line.finish() {
+        // Only type of a text object with text knockout on is compared by it.
+        let compared = glyphs.first().is_some_and(|g| g.text.object.is_some());
+        if let Some((mut t, opacity, mut facts)) = line.finish_told(compared) {
             let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
@@ -3072,6 +3371,7 @@ impl<'p> Builder<'p> {
                         None
                     };
                 let replaced = self.replaced_fills(&glyphs, opacity);
+                facts.painted = measured.then(|| self.painted_box(t.xf, &glyphs, &facts.ink, round_stroke)).flatten();
                 self.push_line(t, opacity, facts, strokes, (round_stroke, replaced));
                 if !over.is_empty() {
                     self.note_covering_outlines(&glyphs, &over);
@@ -3232,13 +3532,13 @@ impl<'p> Builder<'p> {
         strokes: LineStrokes,
         (round_stroke, replaced): (Option<Rect>, Option<Rect>),
     ) {
-        let LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, .. } = facts;
+        let LineFacts { painted, knockout_object, apart, fill_stroke, strokes_own_fills, .. } = facts;
         let line = self.id();
         if let Some(bounds) = round_stroke {
             self.pages.round_strokes.insert(line, bounds);
         }
         let over = strokes.finish(&t, &facts).into_iter().map(|(t, opacity, told)| {
-            let facts = LineFacts { knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
+            let facts = LineFacts { painted, knockout_object, apart, fill_stroke, strokes_own_fills, as_drawn: None, over: Some(line), ..told };
             (t, opacity, facts)
         });
         for (t, opacity, facts) in std::iter::once((t, opacity, facts)).chain(over) {
@@ -3389,7 +3689,8 @@ impl<'p> Builder<'p> {
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
     /// before it on the open line was stroked so too, is held with the line instead of ending it
     /// (an editor writes type on a path glyph by glyph, each followed by the stroke added to the
-    /// type). `false`: it isn't one. `walked`: the path in the page's walk.
+    /// type). `false`: it isn't one. `true` also covers a stroke left out because there is no room
+    /// for its points. `walked`: the path in the page's walk.
     pub(super) fn hold_glyph_stroke(
         &mut self,
         path: &BezPath,
@@ -3415,6 +3716,11 @@ impl<'p> Builder<'p> {
         }
         // Every painted path takes its turn in the scan's overprint list, a held one too.
         let overprint = self.path_overprint();
+        // The type and the strokes held before this one are pushed first, the line as one object.
+        let waiting = self.open_type_objects().saturating_sub(self.text_glyphs.len().saturating_sub(1));
+        if !self.charge_beside(objects_of_points(path.elements().len()), waiting) {
+            return true;
+        }
         // Its line may paint nothing (a gap of its dashes), but the type is stroked all the same.
         let n = self.line_node(&bp, transform, props, (p.clone(), opacity, overprint)).unwrap_or_else(|| {
             let mean = mean_scale(transform);
@@ -3504,14 +3810,17 @@ impl<'p> Builder<'p> {
         if self.nested >= MAX_NESTED {
             return None;
         }
+        // The art of a type 3 glyph goes in the open group, after the changes that wait. That of a mask or a
+        // cell does not.
+        let glyph = matches!(scope, Some(crate::import_scan::ImageScope::Type3(_)));
+        let (objects_left, apart) = (self.objects_left, self.objects_apart);
+        let open_groups = if glyph { self.next_groups().inside() } else { Default::default() };
+        let read_as_shape = self.next_alpha_is_shape();
         let outer_type3 = self.type3_run.take();
         let open_type = self.take_type();
-        // The art of a type 3 glyph goes in the open group. That of a mask or a cell does not.
-        let glyph = matches!(scope, Some(crate::import_scan::ImageScope::Type3(_)));
         if glyph {
             self.flush_masked();
         }
-        let open_groups = if glyph { self.open_groups.inside() } else { Default::default() };
         let saved = Saved {
             stack: std::mem::replace(&mut self.stack, vec![Frame::new(FrameKind::Root)]),
             root_groups: std::mem::take(&mut self.root_groups),
@@ -3526,12 +3835,14 @@ impl<'p> Builder<'p> {
         };
         let outer_scope = std::mem::replace(&mut self.image_scope, scope);
         let text_object = self.shown.object;
+        let alpha_is_shape = std::mem::replace(&mut self.alpha_is_shape, read_as_shape);
         self.nested += 1;
         read(self);
         let art = self.close_frames();
         self.give_back_type(open_type);
         self.nested -= 1;
         self.shown.object = text_object;
+        self.alpha_is_shape = alpha_is_shape;
         self.image_scope = outer_scope;
         (self.stack, self.root_groups, self.blend, self.mask, self.page, self.type3_run, self.clip_pair) =
             (saved.stack, saved.root_groups, saved.blend, saved.mask, saved.page, saved.type3_run, saved.clip_pair);
@@ -3540,6 +3851,8 @@ impl<'p> Builder<'p> {
         // A stroke in a pattern still finds the fill drawn before its cell was read.
         if !glyph {
             self.last_fill = saved.last_fill;
+            // What was read in it is among its objects.
+            self.objects_apart = apart.saturating_add(objects_left.saturating_sub(self.objects_left));
         }
         Some(art)
     }
@@ -3548,9 +3861,9 @@ impl<'p> Builder<'p> {
     pub(super) fn soft_mask(&mut self, m: &SoftMask<'_>) -> Arc<MaskSpec> {
         let key = m.cache_key();
         if let Some((s, size)) = self.masks.get(&key)
-            && size.is_none_or(|size| size == self.enlarged)
+            && size.fits(&self.art_size)
         {
-            self.sized |= size.is_some();
+            self.art_size.add(size, Affine::IDENTITY);
             return s.clone();
         }
         let page = self.page;
@@ -3564,13 +3877,15 @@ impl<'p> Builder<'p> {
         });
         let recolored = alpha || transfer.as_ref().is_some_and(|t| !t.inverts() && !t.is_identity());
         let saved = (std::mem::replace(&mut self.white_images, alpha), std::mem::replace(&mut self.keeps_cells, recolored));
-        let mut sized_around = false;
+        let mut around = None;
         let scope = (!alpha).then(|| crate::import_scan::ImageScope::Mask(m.id()));
         let art = self.nested(page, BlendMode::Normal, scope, |b| {
             // The lines drawn before the mask, finished or kept aside by now, are none of its art.
-            sized_around = std::mem::take(&mut b.sized);
+            let size = b.art_size.unread();
+            around = Some(std::mem::replace(&mut b.art_size, size));
             m.interpret(b);
         });
+        let size = self.leave_size(around, Affine::IDENTITY);
         (self.white_images, self.keeps_cells) = saved;
         let spec = match art {
             Some(mut art) => {
@@ -3603,7 +3918,7 @@ impl<'p> Builder<'p> {
                 mask_spec(art, bottom, alpha, backdrop, inverted, page, |all| Node::group(id, all))
             }
             None => {
-                self.warn("soft masks nested too deeply were left out (content drawn unmasked)");
+                self.warn(super::note_kind::DEEP_MASKS);
                 transfer = None;
                 MaskSpec::Opacity(1.0)
             }
@@ -3613,8 +3928,6 @@ impl<'p> Builder<'p> {
             None => spec,
         });
         self.note_gray(&spec);
-        let size = self.sized.then_some(self.enlarged);
-        self.sized |= sized_around;
         self.masks.insert(key, (spec.clone(), size));
         spec
     }
@@ -3694,58 +4007,40 @@ impl<'p> Builder<'p> {
         let key = (t.cache_key(), stroke, white);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
-        let enlarged = self.enlarged;
-        let shown = shown_scale(enlarged, t.matrix);
-        // An uncoloured pattern draws in the current colour: read it again unless it always
-        // drew the same at this size. The art of a cell that blends can have two swatches there, one for
-        // each `lifts`.
-        let mut seen = self.pattern_keys.get(&key).into_iter().flatten().filter(|r| r.fits(shown));
-        let made = match (seen.next(), seen.next(), seen.next()) {
-            (Some(one), None, None) if one.blend == BlendMode::Normal || one.lifted == lifts => Some((one, one.times)),
-            (Some(a), Some(b), None) if a.lifted != b.lifted && a.blend == b.blend && a.paints == b.paints => {
-                Some((if a.lifted == lifts { a } else { b }, a.times.saturating_add(b.times)))
-            }
-            _ => None,
-        };
-        if let Some((made, times)) = made
-            && times >= PATTERN_REUSE
-        {
-            self.sized |= made.size.is_some();
-            return Some((Paint::Pattern { pattern: made.name.clone(), xf }, made.object_blend()));
+        let size = self.art_size.of_cell(t.matrix);
+        if let Some((made, nearest)) = self.pattern_keys.get(&key).and_then(|readings| readings.known(&size, lifts, t.is_coloured())) {
+            self.art_size.add(&made.size, t.matrix);
+            let paint = (Paint::Pattern { pattern: made.name.clone(), xf }, made.art.object_blend());
+            self.warn_nearest_size(nearest);
+            return Some(paint);
         }
         // Outside an alpha mask the swatch's art keeps its colours, also in a mask whose art is
         // recoloured: patterns in it can give their blend modes to the objects they paint.
         let keeps_cells = self.keeps_cells;
         self.keeps_cells &= white;
-        let mut sized_around = false;
+        let mut around = None;
         let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
         let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // What was drawn before the pattern is finished by now, for its own size, or kept aside
             // until the size is its own again.
-            b.enlarged = shown;
-            sized_around = std::mem::take(&mut b.sized);
+            around = Some(std::mem::replace(&mut b.art_size, size));
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
         self.seen = seen;
         self.keeps_cells = keeps_cells;
-        self.enlarged = enlarged;
-        let size = self.sized.then_some(shown);
-        self.sized |= sized_around;
+        let size = self.leave_size(around, t.matrix);
         let mut art = art?;
         if white {
             art.iter_mut().for_each(|n| vectorcraft_doc::node::whiten(Arc::make_mut(n)));
         }
-        let sig = paints(&art);
-        let blend = shared_cell_blend(&art, t.bbox, tile);
-        let lifted = lifts && blend != BlendMode::Normal;
-        let mut readings = self.pattern_keys.get_mut(&key).into_iter().flatten();
-        if let Some(made) = readings.find(|r| r.paints == sig && r.fits(shown) && r.blend == blend && r.lifted == lifted) {
-            made.times = made.times.saturating_add(1);
-            return Some((Paint::Pattern { pattern: made.name.clone(), xf }, made.object_blend()));
+        let cell = CellArt::of(&art, shared_cell_blend(&art, t.bbox, tile), lifts);
+        let object = cell.object_blend();
+        if let Some(made) = self.pattern_keys.entry(key).or_default().again(&cell, &size) {
+            return Some((Paint::Pattern { pattern: made.name.clone(), xf }, object));
         }
-        if lifted {
+        if cell.is_lifted() {
             unblend_cell(&mut art);
         }
         let name = self.colors.take_pattern_name(self.patterns.len() + 1);
@@ -3758,10 +4053,15 @@ impl<'p> Builder<'p> {
         let mut def = PatternDef::new(&name, art);
         def.tile = tile;
         self.patterns.push(def);
-        let made = PatternReading { paints: sig, name: name.clone(), size, times: 1, blend, lifted };
-        let object = made.object_blend();
-        self.pattern_keys.entry(key).or_default().push(made);
+        self.pattern_keys.entry(key).or_default().add(cell, name.clone(), size);
         Some((Paint::Pattern { pattern: name, xf }, object))
+    }
+
+    /// Warns when the cell came from the nearest size.
+    fn warn_nearest_size(&mut self, nearest: bool) {
+        if nearest {
+            self.warn(NEAREST_SIZE);
+        }
     }
 
     /// Does each object of `art` hide what is below it wherever it paints? `false` also when that is not
@@ -3842,7 +4142,8 @@ impl<'p> Builder<'p> {
         if plain && let Some(&(sx, sy)) = self.raster_scales.get(&key) {
             let xf = transform * Affine::scale_non_uniform(f64::from(sx), f64::from(sy));
             let mask = self.placed_image_mask(mkey, r, xf);
-            self.add_image_masked(key, || None, xf, mask, None, false);
+            let hard = self.raster_is_hard(r, xf);
+            self.add_image_masked(key, || None, Placed { xf, hard }, mask, None, false);
             return true;
         }
         if self.mixed_raster_declines.contains(&(key, plain)) {
@@ -3856,7 +4157,7 @@ impl<'p> Builder<'p> {
                 );
             }
             if !plain {
-                return Err("mixed DeviceN images with unsupported graphics state use their alternate appearance");
+                return Err(crate::import_scan::MIXED_NESTED_IMAGE);
             }
             let bad_samples = "mixed DeviceN images with unsupported or unreadable samples or masks use their alternate appearance";
             let unsupported =
@@ -3924,13 +4225,14 @@ impl<'p> Builder<'p> {
         for (source, name, color) in spots {
             self.colors.mark_raster_ink(&source, &name, color);
         }
-        self.add_image_masked(key, || Some((blob, w, h)), xf, mask, None, false);
+        let hard = self.raster_is_hard(r, xf);
+        self.add_image_masked(key, || Some((blob, w, h)), Placed { xf, hard }, mask, None, false);
         self.raster_scales.insert(key, (sx, sy));
         true
     }
 
-    pub(super) fn add_image(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, xf: Affine) {
-        self.add_image_masked(key, make, xf, None, None, false);
+    pub(super) fn add_image(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, placed: Placed) {
+        self.add_image_masked(key, make, placed, None, None, false);
     }
 
     /// This returns the image's alpha (its soft mask, stencil mask or color key, at its own resolution)
@@ -3944,17 +4246,19 @@ impl<'p> Builder<'p> {
         if !self.image_keys.contains_key(&mkey) {
             let mut alpha = None;
             r.with_rgba(|_, a| alpha = Some(a), None);
-            let alpha = alpha.ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
+            let alpha = alpha.ok_or_else(|| self.warn(super::note_kind::IMAGE_SKIPPED))?;
             self.keep_alpha(mkey, alpha)?;
         }
         Ok(self.placed_image_mask(mkey, r, transform))
     }
 
     /// The opacity mask that [`Self::keep_alpha`] kept with key `mkey`, over the pixels of the image `r`
-    /// (`transform`). One that bounds what the image paints ([`crate::import_image::mask_is_shape`]) goes in
-    /// [`Self::stencil_masks`]. `None`: the alpha is opaque.
+    /// (`transform`), with hard pixels where the file draws them so ([`Self::mask_is_hard`]). One that bounds
+    /// what the image paints ([`crate::import_image::mask_is_shape`]) goes in [`Self::stencil_masks`]. `None`:
+    /// the alpha is opaque.
     pub(super) fn placed_image_mask(&mut self, mkey: u128, r: &craft::pdf::interpret::RasterImage<'_>, transform: Affine) -> Option<OpacityMask> {
-        let mask = self.placed_alpha_mask(mkey, r.width(), r.height(), transform)?;
+        let hard = self.mask_is_hard(r, transform);
+        let mask = self.placed_alpha_mask(mkey, r.width(), r.height(), Placed { xf: transform, hard })?;
         if crate::import_image::mask_is_shape(r) {
             self.stencil_masks.insert(mask.art.id);
         }
@@ -3972,7 +4276,7 @@ impl<'p> Builder<'p> {
             self.opaque.insert(mkey);
             return Ok(());
         };
-        let png = gray_png(a.data, a.width, a.height).ok_or_else(|| self.warn("an image could not be decoded and was skipped"))?;
+        let png = gray_png(a.data, a.width, a.height).ok_or_else(|| self.warn(super::note_kind::IMAGE_SKIPPED))?;
         let blob = ImageBlob::new("image/png", png);
         let k = blob.content_key();
         self.images.insert(k.clone(), blob);
@@ -3980,19 +4284,25 @@ impl<'p> Builder<'p> {
         Ok(())
     }
 
-    /// The opacity mask that [`Self::keep_alpha`] kept with key `mkey`, over an image of `w` × `h` pixels
-    /// (`transform`). `None`: the alpha is opaque.
-    pub(super) fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, transform: Affine) -> Option<OpacityMask> {
+    /// The opacity mask that [`Self::keep_alpha`] kept with key `mkey`, over an image of `w` × `h` pixels,
+    /// which are `placed` on the page. `None`: the alpha is opaque.
+    pub(super) fn placed_alpha_mask(&mut self, mkey: u128, w: u32, h: u32, placed: Placed) -> Option<OpacityMask> {
         let (k, mw, mh) = self.image_keys.get(&mkey).cloned()?;
-        let xf = transform * Affine::scale_non_uniform(f64::from(w) / f64::from(mw.max(1)), f64::from(h) / f64::from(mh.max(1)));
-        let art = Node::new(
-            self.id(),
-            NodeKind::Image(Box::new(ImageObject { key: k, width: mw, height: mh, xf, link: None, placement: Default::default(), pixels: None })),
-        );
-        Some(OpacityMask::new(art, true))
+        let xf = placed.xf * Affine::scale_non_uniform(f64::from(w) / f64::from(mw.max(1)), f64::from(h) / f64::from(mh.max(1)));
+        Some(OpacityMask::new(self.image_object(k, (mw, mh), Placed { xf, ..placed }), true))
     }
 
-    /// An image of key `key` (its blob made by `make` the first time), placed by `xf`, with opacity
+    /// The image of `w` × `h` pixels stored under `key` as an object, `placed` on the page.
+    fn image_object(&mut self, key: String, (width, height): (u32, u32), placed: Placed) -> Node {
+        let image = ImageObject { key, width, height, xf: placed.xf, link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(self.id(), NodeKind::Image(Box::new(image)));
+        if placed.hard {
+            n.extras_mut().pixelated = true;
+        }
+        n
+    }
+
+    /// An image of key `key` (its blob made by `make` the first time), `placed` on the page, with opacity
     /// mask `mask` and the solid paint that colorizes it (`colorize`, for a grayscale image), which
     /// overprints when the interpreter says the image does ([`Self::image_overprint`]). With
     /// `opaque` the colorized image is opaque ([`vectorcraft_doc::NodeExtras::colorize_opaque`]), as
@@ -4001,14 +4311,14 @@ impl<'p> Builder<'p> {
         &mut self,
         key: u128,
         make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>,
-        xf: Affine,
+        placed: Placed,
         mask: Option<OpacityMask>,
         colorize: Option<Paint>,
         opaque: bool,
     ) {
         let opaque = opaque && colorize.is_some();
         let overprint = colorize.as_ref().is_some_and(|p| self.image_overprint(p));
-        let Some(mut n) = self.image_node(key, make, xf) else { return };
+        let Some(mut n) = self.image_node(key, make, placed) else { return };
         n.extras_mut().mask = mask.map(Box::new);
         n.extras_mut().colorize = colorize.map(Box::new);
         n.extras_mut().colorize_overprint = overprint;
@@ -4016,14 +4326,14 @@ impl<'p> Builder<'p> {
         self.push_node(n);
     }
 
-    /// The image of key `key` (its blob made by `make` the first time), placed by `xf`. `None`,
+    /// The image of key `key` (its blob made by `make` the first time), `placed` on the page. `None`,
     /// with a warning, when it can't be made.
-    fn image_node(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, xf: Affine) -> Option<Node> {
+    fn image_node(&mut self, key: u128, make: impl FnOnce() -> Option<(ImageBlob, u32, u32)>, placed: Placed) -> Option<Node> {
         let (k, w, h) = if let Some(v) = self.image_keys.get(&key).cloned() {
             v
         } else {
             let Some((blob, w, h)) = make() else {
-                self.warn("an image could not be decoded and was skipped");
+                self.warn(super::note_kind::IMAGE_SKIPPED);
                 return None;
             };
             // Content keys: placing this page into another document merges its images safely.
@@ -4032,27 +4342,23 @@ impl<'p> Builder<'p> {
             self.image_keys.insert(key, (k.clone(), w, h));
             (k, w, h)
         };
-        let id = self.id();
-        Some(Node::new(
-            id,
-            NodeKind::Image(Box::new(ImageObject { key: k, width: w, height: h, xf, link: None, placement: Default::default(), pixels: None })),
-        ))
+        Some(self.image_object(k, (w, h), placed))
     }
 
     /// An image mask painted with a pattern: `area`, the image's outline on the page, filled with
-    /// `paint`, a gradient, gradient meshes or a pattern swatch. Its opacity mask is the image mask
-    /// as one painted white comes in (`key`, `gray` and `xf` as for [`Self::add_image_masked`]), so
-    /// the two show the same pixels and share the image. `gray` is black where the mask paints:
-    /// one that paints all of its area needs no opacity mask, and one that paints nothing leaves
-    /// no object. In a nested reading it keeps the opacity mask: in a soft mask, [`fold_stop_opacity`] takes a
-    /// gradient without one to cover what it masks.
+    /// `paint`, a pattern swatch, or a gradient or gradient meshes in the shading's box and over its
+    /// background ([`Self::shaded`]). Its opacity mask is the image mask as one painted white comes in
+    /// (`key`, `gray` and `placed` as for [`Self::add_image_masked`]), so the two show the same pixels and share
+    /// the image. `gray` is black where the mask paints: one that paints all of its area needs no opacity
+    /// mask, and one that paints nothing leaves no object. In a nested reading it keeps the opacity mask: in
+    /// a soft mask, [`fold_stop_opacity`] takes a gradient without one to cover what it masks.
     pub(super) fn fill_stencil(
         &mut self,
         key: u128,
         (gray, w, h): (Vec<u8>, u32, u32),
         paint: &craft::pdf::interpret::Paint<'_>,
         area: &BezPath,
-        xf: Affine,
+        placed: Placed,
     ) {
         if gray.iter().all(|v| *v == u8::MAX) {
             return;
@@ -4060,7 +4366,7 @@ impl<'p> Builder<'p> {
         let mask = if self.nested == 0 && gray.iter().all(|v| *v == 0) {
             None
         } else {
-            let Some(mut art) = self.image_node(key, || gray_png(gray, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)), xf) else {
+            let Some(mut art) = self.image_node(key, || gray_png(gray, w, h).map(|png| (ImageBlob::new("image/png", png), w, h)), placed) else {
                 return;
             };
             art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::WHITE)));
@@ -4074,33 +4380,48 @@ impl<'p> Builder<'p> {
             },
             craft::pdf::interpret::Paint::Color(_) => None,
         };
+        let boxed = shading.and_then(|sp| box_clip(sp, area.bounding_box()));
         // The walk doesn't count images: the inks are found by their color space.
         let content = if let Some(sp) = shading
             && let Some(meshes) = mesh_shading(sp, &mut self.colors, None)
         {
+            let under = self.stencil_background(sp, area);
+            let opacity = opacity_in_range(sp.opacity);
+            let (opacity, both) = if under.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
             // Without an opacity mask, a turned image's own outline bounds the mesh, not its box.
-            self.mesh_art(meshes, area, sp.opacity, mask.is_none() && !is_rectangle(area))
+            let art = self.mesh_art(meshes, area, opacity, mask.is_none() && !is_rectangle(area));
+            self.shaded(art, None, boxed.as_ref(), under.map(|n| (n, both)))
         } else {
             let (paint, opacity, blend) = self.path_paint(paint, false, None);
-            let overprint = self.image_overprint(&paint);
-            let mut fill = FillLayer::new(paint);
-            (fill.opacity, fill.overprint) = (opacity, overprint);
-            let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
-            let mut filled = Node::path(self.id(), PathData::from_bezpath(area), look);
+            // A gradient that doesn't extend past its ends paints only between them, over its background.
+            let band = shading.and_then(|sp| extend_clip(sp, area.bounding_box()));
+            let under = shading.filter(|_| band.is_some()).and_then(|sp| self.stencil_background(sp, area));
+            let (opacity, both) = if under.is_some() { (1.0, opacity) } else { (opacity, 1.0) };
+            let mut filled = self.stencil_area(area, paint, opacity);
             filled.blend = blend;
-            // A gradient that doesn't extend past its ends paints only between them.
-            Some(match shading.and_then(|sp| extend_clip(sp, area.bounding_box(), false)) {
-                Some(band) => {
-                    let clip = self.clip_node(&band, FillRule::EvenOdd);
-                    clipped(clip, filled, self.id())
-                }
-                None => filled,
-            })
+            self.shaded(Some(filled), band.as_ref(), boxed.as_ref(), under.map(|n| (n, both)))
         };
         if let Some(mut n) = content {
             n.extras_mut().mask = mask.map(Box::new);
             self.push_node(n);
         }
+    }
+
+    /// The outline `area` of an image mask filled with `paint`, which overprints when the interpreter says
+    /// the image does ([`Self::image_overprint`]).
+    fn stencil_area(&mut self, area: &BezPath, paint: Paint, opacity: f32) -> Node {
+        let overprint = self.image_overprint(&paint);
+        let mut fill = FillLayer::new(paint);
+        (fill.opacity, fill.overprint) = (opacity, overprint);
+        let look = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+        Node::path(self.id(), PathData::from_bezpath(area), look)
+    }
+
+    /// [`Self::stencil_area`] in the background of `sp`, the shading that paints the image mask. `None`: it
+    /// has none.
+    fn stencil_background(&mut self, sp: &craft::pdf::interpret::pattern::ShadingPattern, area: &BezPath) -> Option<Node> {
+        let paint = background_paint(sp, &mut self.colors, None)?;
+        Some(self.stencil_area(area, paint, 1.0))
     }
 
     /// Mesh shadings filling `region` (document space): gradient meshes, clipped to the region
@@ -4121,11 +4442,11 @@ impl<'p> Builder<'p> {
         Some(content)
     }
 
-    /// Add `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
+    /// The object of `art`, painted with a shading: clipped to `band` (even-odd) where the shading stops at
     /// its ends, over `under`, the same shape in the shading's background, and both clipped to
     /// `boxed`, the shading's box. The background and the art are one paint: the opacity given
-    /// with `under` (left out of both) applies to them together.
-    pub(super) fn push_shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) {
+    /// with `under` (left out of both) applies to them together. `None`: it paints nothing.
+    fn shaded(&mut self, art: Option<Node>, band: Option<&BezPath>, boxed: Option<&BezPath>, under: Option<(Node, f32)>) -> Option<Node> {
         let wrap = |b: &mut Self, path: Option<&BezPath>, rule: FillRule, n: Node| match path {
             Some(path) => {
                 let clip = b.clip_node(path, rule);
@@ -4134,21 +4455,49 @@ impl<'p> Builder<'p> {
             None => n,
         };
         let art = art.map(|art| wrap(self, band, FillRule::EvenOdd, art));
-        let node = match (under, art) {
-            (Some((under, opacity)), art) => {
+        let node = match under {
+            Some((under, opacity)) => {
+                let under = self.beside_band(under, band);
                 let mut both = Node::group(self.id(), std::iter::once(under).chain(art).map(Arc::new).collect());
                 both.opacity = opacity;
                 both
             }
-            (None, Some(art)) => art,
-            (None, None) => return,
+            None => art?,
         };
-        let node = wrap(self, boxed, FillRule::NonZero, node);
-        self.push_node(node);
+        Some(wrap(self, boxed, FillRule::NonZero, node))
     }
 
-    /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
-    /// name, else the available family its name reads as; whether it is available.
+    /// The background `under` of a shading that paints in `band` ([`Self::shaded`]), clipped to the rest of
+    /// its shape if it overprints. Where the shading paints, it replaces its background in all the inks of its
+    /// color space (ISO 32000-1, 8.7.4.3 and 11.6.7). An overprinting gradient prints only the inks of its
+    /// stops, so the other inks of a background below it would print there too.
+    fn beside_band(&mut self, under: Node, band: Option<&BezPath>) -> Node {
+        let overprints = under.appearance.items.iter().any(AppearanceItem::overprint);
+        let band = band.filter(|band| overprints && !band.elements().is_empty());
+        let Some((band, area)) = band.zip(under.visual_bounds()) else { return under };
+        let clip = self.clip_node(&outside_band(area.inflate(1.0, 1.0), band), FillRule::EvenOdd);
+        clipped(clip, under, self.id())
+    }
+
+    /// Add the object that [`Self::shaded`] makes. The `points` counted for the art
+    /// ([`Self::charge`]) are free again when it paints nothing, or when the cell of its pattern left no
+    /// room for it.
+    pub(super) fn push_shaded(
+        &mut self,
+        art: Option<Node>,
+        band: Option<&BezPath>,
+        boxed: Option<&BezPath>,
+        under: Option<(Node, f32)>,
+        points: usize,
+    ) {
+        let Some(node) = self.shaded(art, band, boxed, under) else { return self.give_back(points) };
+        let no_room = self.objects_left == 0;
+        self.push_node(node);
+        if no_room {
+            self.give_back(points);
+        }
+    }
+
     /// The character of glyph `glyph` of font `key` that no mapping names, found by its outline in
     /// the installed face of the font's name ([`identify_glyph`]); cached per glyph.
     fn identified_char(&mut self, key: u128, glyph: u32, o: &craft::pdf::interpret::font::OutlineGlyph) -> Option<char> {
@@ -4160,6 +4509,51 @@ impl<'p> Builder<'p> {
         c
     }
 
+    /// The installed face that draws the PDF glyph for `c` in font `key`, whose name is that of `face`
+    /// ([`matching_face`]); `None` when none does. It is kept for the font once a glyph tells it. After
+    /// [`MAX_UNSURE_GLYPHS`] that told nothing it is the one nearest to any of them.
+    fn match_face(
+        &mut self,
+        key: u128,
+        face: &Arc<vectorcraft_text::FontFace>,
+        c: char,
+        outline: &BezPath,
+    ) -> Option<Arc<vectorcraft_text::FontFace>> {
+        let matched = match matching_face(face, c, outline) {
+            FaceMatch::Face(face) => Some(face),
+            FaceMatch::Blank => {
+                self.undecided.entry(key).or_default();
+                return Some(face.clone());
+            }
+            FaceMatch::Unlike => None,
+            FaceMatch::Unsure(off, near) => {
+                let (compared, nearest) = self.undecided.entry(key).or_default();
+                *compared += 1;
+                *nearest = nearer_face(nearest.take(), (off, near));
+                if *compared < MAX_UNSURE_GLYPHS {
+                    return Some(face.clone());
+                }
+                nearest.as_ref().map(|(_, face)| face.clone())
+            }
+        };
+        self.matched.insert(key, matched.clone());
+        matched
+    }
+
+    /// `look` has the face that a glyph of its font just told: the glyphs before it in the open and parked
+    /// lines and in the open span, which took the face of the font's name, take it too.
+    fn settle_face(&mut self, look: &Look) {
+        if !self.matched.contains_key(&look.font) || self.undecided.remove(&look.font).is_none() {
+            return;
+        }
+        for line in self.parked.iter_mut().map(|(line, _)| line).chain(&mut self.text) {
+            line.take_face(look);
+        }
+        self.actual.take_face(look);
+    }
+
+    /// The family and style of font `key` (drawing glyph `o`): the installed face of its PostScript
+    /// name, else the available family its name reads as; whether it is available.
     fn font_name(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph) -> FontInfo {
         if let Some(n) = self.font_names.get(&key) {
             return n.clone();
@@ -4418,6 +4812,8 @@ impl<'p> Builder<'p> {
         // vowel sign, an anusvara), which stays on its line (#5235).
         let horizontal = self.fonts.get(&key).is_some_and(|f| f.vertical.is_none());
         let upright = !horizontal && width.is_some_and(|w| w.abs() <= 1.0);
+        // Inside a span with replacement text, the glyph keeps the character of the file's map, to compare the two.
+        let text = as_drawn(text, || (!authored && !upright).then(|| o.outline()));
         let mut info = self.font_name(key, o);
         // A font the file doesn't carry is drawn with a stand-in: its glyphs can't tell which
         // style of the installed family it is, so the name decides.
@@ -4430,12 +4826,13 @@ impl<'p> Builder<'p> {
                 // A glyph that can't be compared (several characters, a vertical form) or that
                 // shows nothing (invisible text) decides nothing: it takes the face of its name
                 // until one that can be compared does.
-                None if paint.is_none() || comparable(&text, upright).is_none() => Some(face.clone()),
-                None => {
-                    let m = matching_face(face, &text, o, upright);
-                    self.matched.insert(key, m.clone());
-                    m
-                }
+                None => match comparable(&text, upright).filter(|_| paint.is_some()) {
+                    Some(c) => self.match_face(key, face, c, &o.outline()),
+                    None => {
+                        self.undecided.entry(key).or_default();
+                        Some(face.clone())
+                    }
+                },
             };
             // Invisible text shows no glyphs that could differ: it keeps the face of its name.
             let Some(f) = decided.or_else(|| paint.is_none().then(|| face.clone())) else {
@@ -4479,6 +4876,7 @@ impl<'p> Builder<'p> {
             fill: if stroke.is_none() { paint } else { None },
             stroke,
         };
+        self.settle_face(&look);
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
             self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: text, stroke, ctm, overprint, upright });
@@ -4692,13 +5090,13 @@ pub(super) fn glyph_run(
 /// The characters of one glyph in the order they are drawn: a PDF names a ligature's characters
 /// in logical order (lam then alef for لا), while a horizontal line of type is gathered glyph by
 /// glyph in visual order and only then put back in logical order. Right-to-left characters are
-/// turned round here so that putting the line back restores them.
-fn visual_glyph_text(text: String) -> String {
+/// turned round here, and their brackets mirrored, so that putting the line back restores them.
+pub(super) fn visual_glyph_text(text: String) -> String {
     if text.chars().nth(1).is_none() {
         return text;
     }
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
-    let chars: Vec<char> = text.chars().collect();
+    let chars = turned_brackets(&text);
     order.iter().filter_map(|&i| chars.get(i)).collect()
 }
 
@@ -4718,6 +5116,17 @@ fn trim_cover(n: &mut Arc<Node>, clip: &BezPath) {
 /// How many gradient stops `p` holds.
 pub(super) fn paint_stops(p: &Paint) -> usize {
     if let Paint::Gradient(g) = p { g.gradient.stops.len() } else { 0 }
+}
+
+/// How many objects the `points` count for in addition to the path itself. These are the path elements
+/// of a drawn path or the anchors of a clip or path node.
+pub(super) fn objects_of_points(points: usize) -> usize {
+    points / POINTS_PER_OBJECT
+}
+
+/// [`objects_of_points`] for the anchors of the path `n`.
+fn objects_of_path(n: &Node) -> usize {
+    objects_of_points(n.path_data().map_or(0, PathData::anchor_count))
 }
 
 /// How many anchors, points of a mesh, stops of gradients and bytes of type `n` holds, without the
@@ -4798,10 +5207,11 @@ fn art_of(n: &mut Node) -> &mut [Arc<Node>] {
 
 /// Moves the opacity that all the fills and strokes of `n` share to the object. An element of a PDF
 /// knockout group knocks out all of the area it paints, whatever its constant alpha (ISO 32000-1,
-/// 11.6.4.4; `/AIS`, which makes that alpha a shape, is not followed here). An object's opacity does not
-/// lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities stay
-/// where they are, and so do those of a path that isolates its blending: it was drawn in a group of its
-/// own ([`isolates_inside`]), where its fill shows through its stroke.
+/// 11.6.4.4), unless `/AIS` makes that alpha a shape: such an object is in a group of its own by then
+/// ([`Builder::shape_element`]). An object's opacity does not lessen what it knocks out, and that of its
+/// fills, strokes and contents does. Different opacities stay where they are, and so do those of a path that
+/// isolates its blending: it was drawn in a group of its own ([`isolates_inside`]), where its fill shows
+/// through its stroke.
 fn lift_opacity(n: &mut Node) {
     if n.isolate && n.appearance.items.len() > 1 {
         return;
@@ -4964,13 +5374,19 @@ fn stencil(n: &Node, masks: &HashSet<NodeId>) -> bool {
     n.extras().mask.as_ref().is_some_and(|m| masks.contains(&m.art.id))
 }
 
-/// Does `n` wrap a stencil-masked object, possibly inside retained clip groups?
-fn contains_stencil_element(n: &Node, stencils: &HashSet<NodeId>, depth: usize) -> bool {
+/// Does `n` wrap a stencil-masked object, or a see-through one of `shapes` ([`Builder::shape_element`]),
+/// possibly inside retained clip groups?
+fn contains_stencil_element(n: &Node, stencils: &HashSet<NodeId>, shapes: &HashSet<NodeId>, depth: usize) -> bool {
     if let NodeKind::Group { children, clip: true } = &n.kind {
         return depth < vectorcraft_doc::MAX_DEPTH
-            && children.iter().skip(1).filter(|c| c.visible).any(|c| stencil(c, stencils) || contains_stencil_element(c, stencils, depth + 1));
+            && children
+                .iter()
+                .skip(1)
+                .filter(|c| c.visible)
+                .any(|c| stencil(c, stencils) || contains_stencil_element(c, stencils, shapes, depth + 1));
     }
-    matches!(n.children().map(Vec::as_slice), Some([only]) if stencil(only, stencils))
+    let shape = |only: &Node| n.knockout == Knockout::Off && shapes.contains(&only.id);
+    matches!(n.children().map(Vec::as_slice), Some([only]) if stencil(only, stencils) || shape(only))
 }
 
 /// The clip group `id` of `path` round `art`, one element of a knockout group. It takes the opacity and
@@ -5165,6 +5581,38 @@ mod tests {
     use super::*;
     use vectorcraft_testkit::pdf::{PdfPage, pdf_with};
 
+    #[test]
+    fn unsure_glyphs_keep_the_nearest_face_seen() {
+        let nearest = (0..MAX_UNSURE_GLYPHS).fold(None, |best, glyph| {
+            let deviation = if glyph == 1 { 0.25 } else { 0.5 };
+            nearer_face(best, (deviation, glyph))
+        });
+        assert_eq!(nearest.map(|(_, glyph)| glyph), Some(1));
+    }
+
+    #[test]
+    fn blank_glyphs_do_not_settle_the_face_or_use_its_comparison_budget() {
+        let db = vectorcraft_text::FontDb::global();
+        let face = db.face(vectorcraft_text::FALLBACK_FAMILY, "Regular").unwrap();
+        let space = face.glyph_for(' ');
+        assert_ne!(space, 0);
+        assert!(db.outline(&face, space).elements().is_empty());
+        with_builder(16, usize::MAX, |b| {
+            let blank = BezPath::new();
+            for _ in 0..MAX_UNSURE_GLYPHS {
+                let used = b.match_face(1, &face, ' ', &blank).expect("the named face stays in use");
+                assert_eq!(used.id(), face.id());
+                assert!(!b.matched.contains_key(&1), "a blank glyph settled the style");
+                assert_eq!(b.undecided.get(&1).map(|(compared, _)| *compared), Some(0));
+            }
+            let scale = 1000.0 / face.units_per_em();
+            let ink = Affine::scale_non_uniform(scale, -scale) * db.outline(&face, face.glyph_for('H')).as_ref().clone();
+            assert!(!ink.elements().is_empty());
+            b.match_face(1, &face, 'H', &ink).expect("the letter matches");
+            assert_eq!(b.matched.get(&1).and_then(Option::as_ref).map(|f| f.id()), Some(face.id()));
+        });
+    }
+
     /// What `f` gives of a builder that has begun a page, with `objects` left and at most `length`
     /// path elements of glyph outlines kept.
     fn with_builder<T>(objects: usize, length: usize, f: impl FnOnce(&mut Builder<'_>) -> T) -> T {
@@ -5200,6 +5648,21 @@ mod tests {
                 assert_eq!((b.objects_left, b.split_objects_left), (objects - 1, split_objects));
             });
         });
+
+        for (objects, room_for, taken) in [(16, 1, 0), (16, 3, 3), (2, 2, 2)] {
+            with_builder(objects, usize::MAX, |b| {
+                let split_objects = 4;
+                b.split_objects_left = split_objects;
+                b.most_objects = objects + split_objects;
+                b.room = Some(Room::new(1, OBJECT_MEMORY));
+                b.id();
+                with_free(Some(SPARE_MEMORY + room_for * OBJECT_MEMORY), None, || {
+                    assert_eq!(b.take_objects(3), taken);
+                    assert_eq!((b.objects_left, b.split_objects_left), (objects - taken, split_objects));
+                    assert!(!b.out_of_memory());
+                });
+            });
+        }
     }
 
     /// A soft mask needs memory for its whole copy before any of its objects get fresh ids.
@@ -5842,7 +6305,7 @@ mod tests {
             with_builder(0, usize::MAX, |b| {
                 let mut n = clip_group(b, &[(0.5, BlendMode::Normal)]);
                 b.image_keys.insert(1, ("mask".into(), 1, 1));
-                let mask = b.placed_alpha_mask(1, 1, 1, Affine::IDENTITY).unwrap();
+                let mask = b.placed_alpha_mask(1, 1, 1, Placed { xf: Affine::IDENTITY, hard: false }).unwrap();
                 assert!(matches!(mask.art.kind, NodeKind::Image(_)));
                 if shape {
                     b.stencil_masks.insert(mask.art.id);
@@ -6088,6 +6551,95 @@ mod tests {
         }
     }
 
+    /// A path pushed with its points takes an object for each [`POINTS_PER_OBJECT`] of them and one for
+    /// itself. Without room for them it is left out, with a warning.
+    #[test]
+    fn a_path_pushed_with_its_points_counts_them() {
+        for (objects, added, left) in [(4, 1, 1), (3, 1, 0), (2, 0, 2), (1, 0, 1)] {
+            with_builder(objects, usize::MAX, |b| {
+                let mut path = BezPath::new();
+                path.move_to((0.0, 0.0));
+                (1..2 * POINTS_PER_OBJECT).for_each(|i| path.line_to((i as f64, (i % 2) as f64)));
+                let n = Node::path(b.id(), PathData::from_bezpath(&path), Appearance::default());
+                b.push_path(n);
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (added, left), "{objects}");
+                assert_eq!(b.warnings.iter().any(|w| w == TOO_MANY_OBJECTS), added == 0, "{objects}");
+            });
+        }
+    }
+
+    /// An open zigzag whose points count as `objects` besides the path itself.
+    fn zigzag(objects: usize) -> BezPath {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        (1..=objects * POINTS_PER_OBJECT).for_each(|i| path.line_to((i as f64, (i % 2) as f64)));
+        path
+    }
+
+    /// A line that paints nothing gives back the objects of its points, unless it is kept for the glyph it
+    /// goes along: then they count, also when they are charged only now.
+    #[test]
+    fn an_unpainted_line_counts_its_points_only_on_a_glyph() {
+        for (on_glyph, points, added, left) in [(true, (6, 0), 1, 8), (true, (0, 6), 1, 2), (false, (6, 0), 0, 15)] {
+            with_builder(10, usize::MAX, |b| {
+                let line = zigzag(6);
+                let glyph = Node::path(b.id(), PathData::from_bezpath(&line), Appearance::default());
+                if on_glyph {
+                    let (ink, ink_areas) = (vec![line.bounding_box()], vec![crate::import_text::OutlineArea::of(&line)]);
+                    b.lines.insert(glyph.id, LineFacts { ink, ink_areas, ..LineFacts::default() });
+                }
+                b.push_node(glyph);
+                b.push_unpainted_line(line, vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0), BlendMode::Normal, points);
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (1 + added, left), "{on_glyph} {points:?}");
+            });
+        }
+    }
+
+    /// Without room for its copies, a clip round nothing but art of hidden layers goes, and gives back the
+    /// objects of its points.
+    #[test]
+    fn a_clip_dropped_from_hidden_art_gives_back_its_points() {
+        with_builder(1, usize::MAX, |b| {
+            b.scan.hidden.extend([1, 2]);
+            let clip = b.clip_node(&zigzag(6), FillRule::NonZero);
+            let art = [1, 2].map(|group| (Arc::new(Node::path(b.id(), PathData::from_bezpath(&zigzag(1)), Appearance::default())), Some(group)));
+            b.pop_clip(clip, Vec::from(art), None, None);
+            assert_eq!((b.stack[0].children.len(), b.objects_left), (2, 7));
+        });
+    }
+
+    /// Art left out with its clip gives its objects back, but not once the memory for them ran out. What is
+    /// told of the lines in it goes with it.
+    #[test]
+    fn art_left_out_with_its_clip_leaves_nothing_behind() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        let mut clip = BezPath::new();
+        clip.move_to((0.0, 0.0));
+        (1..=6 * POINTS_PER_OBJECT).for_each(|i| clip.line_to((i as f64, (i % 2) as f64)));
+        for (full, left) in [(false, 5), (true, 0)] {
+            with_builder(5, usize::MAX, |b| {
+                let frame = b.clip_frame(&clip, FillRule::NonZero);
+                b.stack.push(frame);
+                let n = Node::path(b.id(), PathData::from_bezpath(&clip), Appearance::default());
+                b.lines.insert(n.id, LineFacts::default());
+                b.outlined_lines.insert(n.id, (clip.clone(), vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0)));
+                b.pages.round_strokes.insert(n.id, Rect::ZERO);
+                let group = Node::group(b.id(), vec![Arc::new(n)]);
+                b.push_node(group);
+                assert_eq!(b.objects_left, 4);
+                if full {
+                    b.most_objects = usize::MAX;
+                    b.room = Some(Room::new(1, OBJECT_MEMORY));
+                    assert!(with_free(Some(SPARE_MEMORY), None, || b.out_of_memory()));
+                }
+                b.pop_frame();
+                assert_eq!((b.stack[0].children.len(), b.objects_left), (0, left), "{full}");
+                assert_eq!((b.lines.len(), b.outlined_lines.len(), b.pages.round_strokes.len()), (0, 0, 0), "{full}");
+            });
+        }
+    }
+
     /// An object with a mask of its own takes the mask of the group round it in a knockout group only. The
     /// art of one that hides what is outside it goes through the other, in a group when it has a mask
     /// already. When neither hides that, or the object's own mask bounds its shape, the group keeps its mask.
@@ -6145,6 +6697,35 @@ mod tests {
         });
     }
 
+    /// A see-through object with alpha as shape becomes a group in a knockout group, which takes its blend mode
+    /// and not its opacity, and counts as one object. Without room for that object it stays as it is, with a
+    /// warning, and so does, without one, an object with alpha as opacity or an opaque one.
+    #[test]
+    fn a_see_through_shape_is_a_group_in_a_knockout_group() {
+        with_builder(1, usize::MAX, |b| {
+            let square = |b: &mut Builder<'_>, opacity: f32| {
+                let path = PathData::from_bezpath(&Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1));
+                let mut n = Node::path(b.id(), path, Appearance::default());
+                (n.opacity, n.blend) = (opacity, BlendMode::Multiply);
+                Arc::new(n)
+            };
+            let (shape, opaque, other) = (square(b, 0.5), square(b, 1.0), square(b, 0.5));
+            b.alpha_shapes.extend([shape.id, opaque.id]);
+            for n in [&opaque, &other] {
+                assert_eq!(b.knockout_elements(vec![n.clone()], 0), std::slice::from_ref(n));
+            }
+            assert_eq!((b.objects_left, b.warnings.len()), (1, 0));
+            let elements = b.knockout_elements(vec![shape.clone()], 0);
+            let [group] = elements.as_slice() else { panic!("one element: {elements:?}") };
+            assert_eq!((group.opacity, group.blend, group.knockout), (1.0, BlendMode::Multiply, Knockout::Off));
+            let inside: Vec<_> = group.children().unwrap().iter().map(|n| (n.id, n.opacity, n.blend)).collect();
+            assert_eq!(inside, [(shape.id, 0.5, BlendMode::Normal)]);
+            assert_eq!((b.objects_left, b.warnings.len()), (0, 0));
+            assert_eq!(b.knockout_elements(vec![shape.clone()], 0), std::slice::from_ref(&shape), "no room");
+            assert_eq!(b.warnings, [SHAPE_HIDES_BELOW]);
+        });
+    }
+
     /// An area with an image mask becomes a group in a knockout group, which takes its opacity and blend
     /// mode and counts as one object. Without room for that object the area stays as it is, and so does
     /// one whose mask is not an image mask. An area in a group with a soft mask adds no object.
@@ -6190,9 +6771,9 @@ mod tests {
     #[test]
     fn an_image_in_a_cell_is_opaque_when_all_of_it_hides_what_is_below() {
         with_builder(usize::MAX, usize::MAX, |b| {
-            let mut image = |key: u128, png: Option<Vec<u8>>| {
-                b.image_node(key, || png.map(|png| (ImageBlob::new("image/png", png), 1, 1)), Affine::IDENTITY).unwrap()
-            };
+            let placed = Placed { xf: Affine::IDENTITY, hard: false };
+            let mut image =
+                |key: u128, png: Option<Vec<u8>>| b.image_node(key, || png.map(|png| (ImageBlob::new("image/png", png), 1, 1)), placed).unwrap();
             let plain = image(1, gray_png(vec![128], 1, 1));
             let clear = image(2, rgba_png(vec![0, 0, 0, 128], 1, 1));
             let colorized = |opaque: bool, overprint: bool| {

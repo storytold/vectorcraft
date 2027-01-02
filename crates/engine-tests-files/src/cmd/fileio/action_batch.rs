@@ -3043,7 +3043,7 @@ mod tests {
         }
         let dest = tmp("save-after-linked-export");
         let other = tmp("save-after-linked-export-other");
-        let own = other.join("a.pdf");
+        let own = other.join("a.svg");
         write_svg(&dest, "a.svg", "red");
         // The source file, which the batch may save over in its folder, has a second name in another
         // folder. Neither folder takes a new file, so each step writes into the one file.
@@ -3064,7 +3064,7 @@ mod tests {
                     "destinationFolder": dest.to_string_lossy(), "overrideExport": false,
                     "commands": [
                         {"command": "file.saveAs", "params": {"format": "svg"}},
-                        {"command": "document.export", "params": {"format": "pdf", "path": own.to_string_lossy()}},
+                        {"command": "document.export", "params": {"format": "svg", "responsive": true, "path": own.to_string_lossy()}},
                         {"command": "file.saveAs", "params": {"format": "svg"}}
                     ]
                 }),
@@ -3073,7 +3073,9 @@ mod tests {
         assert_eq!(r["failed"], 1, "{r}");
         let error = r["processed"][0]["error"].as_str().unwrap_or_default();
         assert!(error.contains("action step 3 (`file.saveAs`) failed: the save would replace a.svg"), "{error}");
-        assert!(std::fs::read(&own).unwrap().starts_with(b"%PDF"), "the export is kept");
+        let kept = std::fs::read_to_string(&own).unwrap();
+        let root = kept.split_once("<svg").and_then(|(_, rest)| rest.split_once('>')).map(|(root, _)| root);
+        assert!(root.is_some_and(|root| !root.contains(" width=")), "the responsive export is kept: {kept}");
     }
 
     /// Whether the folder `dir` opens a name in another case as the same file.

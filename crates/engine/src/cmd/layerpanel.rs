@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Merge Selected",
             ["Window", "Layers"],
             None,
-            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, when a sublayer that is a clipping path would be merged into another layer, when art would leave a clipping path or go into one (a layer inside such a sublayer can be merged into it under these conditions: rows can merge between layers and plain groups of one clipping path when those are shown and have no effects, the clipping path has no Pathfinder effect other than Trap, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), or for the sources group of a Live Paint group or a Shaper Group. Rows that leave a Live Paint group's paths or an Intertwine group change that group, and an object that leaves a live object or compound path takes its text wrap options along, and a path that leaves a compound path takes its look, as layer.move does. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id, warning? (objects that left a live object or a released clipping path lost text wrap options because wrapping text around them would take too much work)}",
+            "{ids?|id?} (default: the highlighted rows) merge two or more rows into the layer listed (highlighted) last: the other layers' contents and the other rows move into it, keeping their stacking order, and the emptied layers go; refused for the clipping path of another clip group or clipping layer, when a sublayer that is a clipping path would be merged into another layer, when art would leave a clipping path or go into one (a layer inside such a sublayer can be merged into it under these conditions: rows can merge between layers and plain groups of one clipping path when those are shown and have no effects, the clipping path has no Pathfinder effect other than Trap, and nothing up to and including the clipping path has a clipping mask of its own; a live object such as a compound shape or a Live Paint group is not a plain group), when a layer, the masked object, or the contents of the masked layer would go into the opacity mask being edited, or for the sources group of a Live Paint group or a Shaper Group. Rows that leave a Live Paint group's paths or an Intertwine group change that group, and an object that leaves a live object or compound path takes its text wrap options along, and a path that leaves a compound path takes its look, as layer.move does. The clipping masks of the emptied layers are released, and so is that of the layer merged into when an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one merged into a hidden or locked layer, is deselected (the key object too). One undo step → {id, warning? (objects that left a live object or a released clipping path lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             merge
         ),
@@ -35,8 +35,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
-            has_doc,
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). Refused while an opacity mask is edited. One undo step → {id, discarded, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
+            super::maskedit::outside_mask_editing,
             flatten
         ),
         cmd!(
@@ -44,8 +44,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up; an error when the copies would hold more than 250,000 objects in all, the art of their opacity masks included. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. Also refused when area type in a clipping path would wrap around objects in another way: the objects of a layer go below its sublayers, and those of a group in another group go to the top of the layer. One undo step → {ids, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
-            has_doc,
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up; an error when the copies would hold more than 250,000 objects in all, the art of their opacity masks included. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. Also refused when area type in a clipping path would wrap around objects in another way: the objects of a layer go below its sublayers, and those of a group in another group go to the top of the layer. Refused while an opacity mask is edited. One undo step → {ids, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
+            super::maskedit::outside_mask_editing,
             release
         ),
         cmd!(
@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Window", "Layers"],
             None,
             "{id?} layer.releaseToLayers with build: true; also refused in a clipping path when the copies can change its shape: a Pathfinder effect other than Trap combines its objects, or one of the objects to copy is or holds a threaded text frame that takes a paragraph, list numbers or polytonic Greek from the rest of its story, or area type with an object below it, or in the same group, that has text wrap options → {ids}",
-            has_doc,
+            super::maskedit::outside_mask_editing,
             |s, p| {
                 let mut p = p.clone();
                 if let Some(m) = p.as_object_mut() {
@@ -374,8 +374,9 @@ fn clipping_type<'a>(n: &'a Node, clips: bool, out: &mut HashMap<NodeId, &'a Tex
 
 /// Whether type wraps around the same outlines with the same options in `a` and `b`. The outlines of a
 /// group's members can be together in one shape or apart, and copies can repeat them. Together and apart
-/// differ with Invert Wrap, where type keeps to the area that all shapes share, and with a negative
-/// offset, which shrinks the joined area once: such shapes compare whole.
+/// differ with Invert Wrap, where type keeps to the area that all shapes share, with a negative
+/// offset, which shrinks the joined area once, and for a group that type wraps around by its bounding
+/// rectangle ([`vectorcraft_text::wraps_by_box`]): such shapes compare whole.
 fn same_wrap(a: &[WrapShape], b: &[WrapShape]) -> bool {
     fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
         a == b || a.iter().all(|o| b.contains(o)) && b.iter().all(|o| a.contains(o))
@@ -383,10 +384,13 @@ fn same_wrap(a: &[WrapShape], b: &[WrapShape]) -> bool {
     if a == b {
         return true;
     }
-    let parts = |shapes: &[WrapShape]| -> (Vec<WrapShape>, Vec<(TextWrap, SubPath)>) {
-        let (split, whole): (Vec<&WrapShape>, Vec<&WrapShape>) = shapes.iter().partition(|s| !s.wrap.invert && s.wrap.offset >= 0.0);
-        let outlines = split.into_iter().flat_map(|s| s.path.subpaths.iter().map(|p| (s.wrap, p.clone()))).collect();
-        (whole.into_iter().cloned().collect(), outlines)
+    // The shapes that compare whole, with whether type wraps by their box, and the outlines of the others.
+    type Parts = (Vec<(WrapShape, bool)>, Vec<(TextWrap, SubPath)>);
+    let parts = |shapes: &[WrapShape]| -> Parts {
+        let boxed = vectorcraft_text::wraps_by_box(shapes);
+        let (split, whole): (Vec<_>, Vec<_>) = shapes.iter().zip(boxed).partition(|(s, by_box)| !by_box && !s.wrap.invert && s.wrap.offset >= 0.0);
+        let outlines = split.into_iter().flat_map(|(s, _)| s.path.subpaths.iter().map(|p| (s.wrap, p.clone()))).collect();
+        (whole.into_iter().map(|(s, by_box)| (s.clone(), by_box)).collect(), outlines)
     };
     let ((whole_a, outlines_a), (whole_b, outlines_b)) = (parts(a), parts(b));
     same(&whole_a, &whole_b) && same(&outlines_a, &outlines_b)
@@ -399,12 +403,12 @@ pub fn can_build_layers(d: &Document, id: NodeId) -> bool {
 }
 
 /// Whether `id` is a layer or group with objects to release. A group whose release could change the
-/// shape of a clipping path is excluded. The command also refuses a release that changes how type in a
-/// clipping path wraps, which it finds out from the result.
+/// shape of a clipping path is excluded, and no layer or group is released while an opacity mask is
+/// edited. The command also refuses a release that changes how type in a clipping path wraps, which it
+/// finds out from the result.
 pub fn can_release_to_layers(d: &Document, id: NodeId) -> bool {
-    d.node(id).is_some_and(|n| {
-        (n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && release_keeps_clipping_paths(d, id)) && releasable_objects(n).next().is_some()
-    })
+    let released = |n: &Node| n.is_layer() || matches!(n.kind, NodeKind::Group { .. }) && release_keeps_clipping_paths(d, id);
+    d.mask_edit.is_none() && d.node(id).is_some_and(|n| released(n) && releasable_objects(n).next().is_some())
 }
 
 /// Move the contents of `others` (layers give their children, anything else itself; none inside
@@ -599,6 +603,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
     refuse_on_locked_artboard(d, &hidden, C)?;
     let ((), wrap_dropped) = with_dropped(|| {
+        // test-lint: allow kept-box no envelope holds a layer
         s.edit("Flatten Artwork", |d, sel| {
             // Hidden layers are discarded with their guides.
             d.remove_many(&hidden)?;
@@ -679,6 +684,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         (releasable_objects(n).cloned().collect(), false)
     };
+    // Whether a guide in the group has the group's text wrap options too, as its clipping path does.
+    let guides_too = n.holds_only_guides() || n.clipping_path_index().is_some();
     let ids: Vec<NodeId> = objects.iter().map(|c| c.id).collect();
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
@@ -721,7 +728,10 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                     // Copies of the objects below and itself; the top layer keeps the originals.
                     let all = originals.get(..=k).unwrap_or_default();
                     let all = if k == last { all.to_vec() } else { d.reid_connector_parts(all).into_iter().map(Arc::new).collect() };
-                    all.into_iter().enumerate().map(|(i, o)| built(o, wraps && i < k)).collect()
+                    // A guide among artwork has its own options, which the group did not give it.
+                    let given = |o: &Node| wraps && (guides_too || !o.holds_only_guides());
+                    let again = all.iter().enumerate().map(|(i, o)| i < k && given(o)).collect::<Vec<_>>();
+                    all.into_iter().zip(again).map(|(o, again)| built(o, again)).collect()
                 } else {
                     originals.get(k).cloned().into_iter().collect()
                 };

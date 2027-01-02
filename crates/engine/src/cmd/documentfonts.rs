@@ -803,7 +803,7 @@ mod tests {
 
     #[test]
     fn looking_at_files_counts_toward_the_most_bytes_read() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
+        let path = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
         let wanted = [WantedFont { family: "Source Sans 3".into(), style: "Regular".into(), installed: None }];
         let last = MAX_READ_BYTES - LOOK_BYTES;
         let files = AnySize::new(&wanted, last);

@@ -31,6 +31,81 @@ fn a_link_changed_while_its_document_was_closed_is_noticed_once_it_reopens() {
     assert_eq!(colour(&s), BLUE);
 }
 
+/// While the contents of a file are compared for the Links panel, the change that the same look found is acted
+/// on, and other looks run.
+#[test]
+fn a_slow_comparison_holds_up_no_look() {
+    use crate::cmd::links::probe_gate::{self, Gate};
+    let dir = Folder::new("watch-slow-comparison");
+    let path = dir.file("art.png");
+    let mut bytes = png(40, 40, RED);
+    std::fs::write(&path, &bytes).unwrap();
+    let mut s = session();
+    s.prefs.update_links = "manually".into();
+    let id = place(&mut s, &path);
+    look(&mut s);
+    // Another content of the same size.
+    *bytes.last_mut().unwrap() ^= 1;
+    save(&path, &bytes);
+    let status = |s: &mut Session| s.links_view_list(&json!({})).unwrap()["links"][0]["status"].clone();
+    assert_eq!(status(&mut s), "ok", "not compared yet");
+
+    let stored = crate::tests_links::image(&s, id).link.unwrap().path;
+    let gate = Gate::close(&stored);
+    s.start_link_scan();
+    // The gate holds the comparison, which finds each file first.
+    assert_eq!(gate.entered(std::time::Duration::from_secs(10)).as_deref(), Some("link-watch"));
+    assert_eq!(s.poll_link_scan().expect("the stamps are there").unwrap()["modified"], json!([id.0]));
+    s.link_checks_requested = true;
+    assert_eq!(look(&mut s)["modified"], json!([]), "a look without a comparison of its own");
+    assert!(!gate.finished(), "the first comparison still runs");
+    gate.open();
+    s.wait_link_scan();
+    assert!(s.poll_link_scan().is_none(), "no look has stamps left");
+    probe_gate::remove(&stored);
+    assert_eq!(status(&mut s), "modified");
+}
+
+/// A comparison asked for while that of another document runs is made by the first look after it.
+#[test]
+fn a_comparison_asked_for_during_that_of_another_document_is_made_after_it() {
+    use crate::cmd::links::probe_gate::{self, Gate};
+    let dir = Folder::new("watch-two-comparisons");
+    let (first, second) = (dir.file("first.png"), dir.file("second.png"));
+    let mut bytes = png(40, 40, RED);
+    std::fs::write(&first, &bytes).unwrap();
+    std::fs::write(&second, &bytes).unwrap();
+    let mut s = session();
+    s.prefs.update_links = "manually".into();
+    let status = |s: &mut Session| s.links_view_list(&json!({})).unwrap()["links"][0]["status"].clone();
+    let id = place(&mut s, &first);
+    look(&mut s);
+    assert_eq!(status(&mut s), "ok");
+    let stored = crate::tests_links::image(&s, id).link.unwrap().path;
+    let gate = Gate::close(&stored);
+    s.start_link_scan();
+    assert_eq!(gate.entered(std::time::Duration::from_secs(10)).as_deref(), Some("link-watch"));
+    s.poll_link_scan().expect("the stamps are there").unwrap();
+
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    place(&mut s, &second);
+    look(&mut s);
+    // Another content of the same size.
+    *bytes.last_mut().unwrap() ^= 1;
+    save(&second, &bytes);
+    assert_eq!(status(&mut s), "ok", "not compared yet");
+    look(&mut s);
+    assert!(!gate.finished(), "the first comparison still runs");
+    assert!(s.link_checks_requested, "the request waits");
+    gate.open();
+    s.wait_link_scan();
+    probe_gate::remove(&stored);
+    look(&mut s);
+    assert!(!s.link_checks_requested, "the comparison was started");
+    assert!(s.poll_link_scan().is_none(), "no look has stamps left");
+    assert_eq!(status(&mut s), "modified");
+}
+
 #[test]
 fn a_look_whose_worker_ended_without_stamps_does_not_stop_later_looks() {
     let dir = Folder::new("watch-unwound");

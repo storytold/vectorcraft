@@ -677,8 +677,9 @@ impl Files {
         // first; for `$.evalFile` only, when it misses, fails or is refused, the forms of a path in
         // URI notation are tried, and when none of them is read either, the error of the path as written stands.
         let forms = if search { Vec::new() } else { uri_forms(value, cfg!(windows)) };
+        let has_forms = !forms.is_empty();
         let mut literal_error = None;
-        let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), !forms.is_empty())];
+        let mut candidates: Vec<(Option<PathBuf>, bool)> = vec![(Some(dir.join(path)), has_forms)];
         candidates.extend(forms.into_iter().map(|f| (Some(dir.join(f)), true)));
         if search && !path.is_absolute() {
             candidates.extend(self.include_path.iter().map(|p| ((!has_parent(p)).then(|| dir.join(p).join(path)), false)));
@@ -700,8 +701,10 @@ impl Files {
                 }
                 Err(ScriptRead::Refused) => return Err(refused()),
                 Err(ScriptRead::TooLarge) => return Err((FailKind::Limit, format!("script file is too large: {value}"))),
-                Err(ScriptRead::Failed(e)) if i == 0 && passed_over_when_refused => {
-                    literal_error = Some((FailKind::Error, format!("cannot read script file {value}: {e}")));
+                // A path form that can't be read leaves the next one to try. When none of them is read,
+                // the error of the path as written stands, else the first one met.
+                Err(ScriptRead::Failed(e)) if has_forms && passed_over_when_refused => {
+                    literal_error.get_or_insert((FailKind::Error, format!("cannot read script file {value}: {e}")));
                 }
                 Err(ScriptRead::Failed(e)) => return Err((FailKind::Error, format!("cannot read script file {value}: {e}"))),
             }

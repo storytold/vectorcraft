@@ -891,6 +891,52 @@ fn rows_move_above_below_and_into_layers_and_groups() {
     assert_eq!(parent(&s, sub), Some(layer));
 }
 
+/// A move that leaves every row where it is, also one that the layer's ruler guides push back, makes no undo step and
+/// keeps Redo.
+#[test]
+fn rows_moved_to_their_own_place_make_no_undo_step() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let top_layer = id(&run(&mut s, "layer.new", json!({"top": true})));
+    run(&mut s, "layer.setCurrent", json!({"id": layer.0}));
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 30.0), rect(&mut s, 60.0));
+    run(&mut s, "guide.add", json!({"layer": layer.0, "vertical": true, "pos": 120}));
+    let guide = *children(&s, layer).last().unwrap();
+    rect(&mut s, 90.0);
+    run(&mut s, "edit.undo", json!({}));
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undos(&s);
+    for p in [
+        json!({"ids": [top_layer.0], "target": layer.0, "place": "above"}),
+        json!({"ids": [c.0], "target": guide.0, "place": "above"}),
+        json!({"ids": [c.0], "target": layer.0}),
+        json!({"ids": [c.0, b.0], "target": guide.0, "place": "below"}),
+        json!({"ids": [a.0], "target": b.0, "place": "below"}),
+    ] {
+        let moved = ids(&run(&mut s, "layer.move", p.clone()));
+        assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{p}");
+        assert_eq!((undos(&s), &s.doc().unwrap().layer_rows), (steps, &moved), "{p}");
+    }
+    assert!(s.doc().unwrap().doc.layers.iter().map(|l| l.id).eq([layer, top_layer]));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(children(&s, layer).len(), 5, "Redo is kept");
+    // Rows that lie apart come together, which is a move.
+    run(&mut s, "layer.move", json!({"ids": [a.0, c.0], "target": b.0, "place": "above"}));
+    assert_eq!(children(&s, layer)[..3], [b, a, c]);
+    assert_eq!(undos(&s), steps + 2);
+    // A copy on top of the layer is new art, also of the top object.
+    let top = children(&s, layer)[3];
+    let copy = ids(&run(&mut s, "layer.move", json!({"ids": [top.0], "target": layer.0, "copy": true})))[0];
+    assert_eq!(children(&s, layer), [b, a, c, top, copy, guide]);
+    assert_eq!(undos(&s), steps + 3);
+    // The guide is on its layer already.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "guide.setLayer", json!({"index": 0, "layer": layer.0})), json!({"count": 1}));
+    assert_eq!(undos(&s), steps + 2);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(children(&s, layer).len(), 6, "Redo is kept");
+}
+
 #[test]
 fn moves_are_validated() {
     let mut s = session();
@@ -923,6 +969,23 @@ fn moves_are_validated() {
     assert!(s.execute("node.move", &json!({"id": layer.0, "parent": sub.0, "index": 0})).is_err());
     run(&mut s, "node.move", json!({"id": sub.0, "index": 5}));
     assert_eq!(parent(&s, sub), None);
+}
+
+/// A move to the place the object has already, also by an index past the top, changes nothing and
+/// leaves no undo step.
+#[test]
+fn a_move_to_the_place_it_has_is_no_undo_step() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 30.0));
+    let layer = parent(&s, a).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "node.move", json!({"id": a.0, "parent": layer.0, "index": 0}));
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 99}));
+    assert_eq!(children(&s, layer), [a, b]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    run(&mut s, "node.move", json!({"id": b.0, "parent": layer.0, "index": 0}));
+    assert_eq!(children(&s, layer), [b, a]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
 }
 
 /// Moving ordinary art or the mask by index keeps the mask until it leaves the group.
@@ -1036,6 +1099,29 @@ fn alt_drag_copies_rows_and_the_selected_art_moves_between_layers() {
     run(&mut s, "layer.move", json!({"ids": [a.0, g.0], "target": layer.0}));
     assert_eq!(children(&s, layer), vec![c, sub, a, g]);
     assert_eq!(s.doc().unwrap().selection.objects, vec![a, g], "it stays selected");
+}
+
+/// Only the copy of a compound path's member takes the compound path's wrap.
+#[test]
+fn copying_mixed_rows_only_gives_the_compound_members_copy_its_wrap() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let member = rect(&mut s, 0.0);
+    let other_member = rect(&mut s, 40.0);
+    run(&mut s, "select.set", json!({"ids": [member.0, other_member.0]}));
+    let compound = id(&run(&mut s, "object.compoundPath.make", json!({})));
+    let plain = rect(&mut s, 80.0);
+    run(&mut s, "object.textWrap.make", json!({"ids": [compound.0]}));
+    let wrap = node(&s, compound).extras().wrap;
+    assert!(wrap.is_some());
+    let originals = [compound, member, other_member, plain].map(|id| (node(&s, id), parent(&s, id)));
+
+    let copies = ids(&run(&mut s, "layer.move", json!({"ids": [member.0, plain.0], "target": layer.0, "place": "inside", "copy": true})));
+    let [member_copy, plain_copy] = copies[..] else { panic!("expected two copies") };
+    assert_eq!(node(&s, member_copy).extras().wrap, wrap);
+    assert_eq!(node(&s, plain_copy).extras().wrap, None);
+    assert_eq!([member_copy, plain_copy].map(|id| parent(&s, id)), [Some(layer); 2]);
+    assert_eq!([compound, member, other_member, plain].map(|id| (node(&s, id), parent(&s, id))), originals);
 }
 
 /// #8237: a copy may go above or below a row it copies, so a lone layer, the top layer dragged up
@@ -1335,6 +1421,173 @@ fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
     let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
     let row = children(&s, editing)[0];
     refused(&mut s, &[row]);
+}
+
+/// While an opacity mask is edited, no command puts a layer or the masked object into the mask, whose art is
+/// a plain group. Release to Layers and Flatten Artwork are off, and a merge or a move that would do it is
+/// refused. The document and its history stay as they are. Other art still goes into the mask.
+#[test]
+fn an_opacity_mask_being_edited_takes_no_layer_and_not_the_object_it_masks() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let (art, mask, free) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 60.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    let other = id(&run(&mut s, "layer.new", json!({})));
+    rect(&mut s, 100.0);
+    run(&mut s, "layer.newSublayer", json!({"parent": other.0}));
+    run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    rect(&mut s, 20.0);
+    assert_eq!(children(&s, editing).len(), 2);
+
+    for (command, params) in [
+        ("layer.releaseToLayers", json!({})),
+        ("layer.releaseToLayers", json!({"id": other.0})),
+        ("layer.releaseToLayersBuild", json!({"id": editing.0})),
+        ("layer.flatten", json!({})),
+        // A merge moves the sublayer of `other`, and the masked object in `layer`.
+        ("layer.merge", json!({"ids": [other.0, editing.0]})),
+        ("layer.merge", json!({"ids": [layer.0, editing.0]})),
+        ("layer.move", json!({"ids": [other.0], "target": editing.0})),
+        ("layer.move", json!({"ids": [other.0], "target": editing.0, "copy": true})),
+        ("layer.move", json!({"ids": [art.0], "target": editing.0})),
+        ("node.move", json!({"id": other.0, "parent": editing.0, "index": 0})),
+        ("node.move", json!({"id": art.0, "parent": editing.0, "index": 0})),
+    ] {
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::cmd::STOP_EDITING_OPACITY_MASK), "{command} {params}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, undos(&s)), (&before, steps), "{command} {params}");
+    }
+    let offered = |s: &Session, row: NodeId| {
+        let d = &s.doc().unwrap().doc;
+        (crate::cmd::can_release_to_layers(d, row), crate::cmd::can_build_layers(d, row))
+    };
+    assert_eq!([offered(&s, editing), offered(&s, other)], [(false, false); 2]);
+    run(&mut s, "layer.move", json!({"ids": [free.0], "target": editing.0}));
+    assert_eq!(parent(&s, free), Some(editing));
+
+    run(&mut s, "transparency.stopEditingOpacityMask", json!({}));
+    assert_eq!(offered(&s, other), (true, true));
+    assert_eq!(ids(&run(&mut s, "layer.releaseToLayers", json!({"id": other.0}))).len(), 1);
+}
+
+/// Removing a masked layer or path cannot leave new or changed art on the editing layer.
+/// Deleting the masked row closes the editor and is undoable.
+#[test]
+fn an_edit_that_would_lose_art_from_the_opacity_mask_editor_is_refused() {
+    for mask_on_layer in [true, false] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let (masked, editing, command, params) = if mask_on_layer {
+            rect(&mut s, 20.0);
+            run(&mut s, "layer.new", json!({}));
+            run(&mut s, "layer.target", json!({"id": layer.0}));
+            assert_eq!(run(&mut s, "transparency.makeOpacityMask", json!({}))["id"], json!(layer.0));
+            let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+            rect(&mut s, 30.0);
+            (layer, editing, "layer.merge", json!({"ids": [layer.0, editing.0]}))
+        } else {
+            let line = |s: &mut Session, x: f64| id(&run(s, "shape.line", json!({"x1": x, "y1": 10, "x2": x + 10.0, "y2": 20})));
+            let art = line(&mut s, 0.0);
+            let mask = line(&mut s, 20.0);
+            run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+            run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+            let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+            let path = children(&s, editing)[0];
+            (art, editing, "path.join", json!({"ids": [path.0, art.0]}))
+        };
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::cmd::STOP_EDITING_OPACITY_MASK), "{command}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, undos(&s)), (&before, steps), "{command}");
+
+        run(&mut s, "layer.delete", json!({"id": masked.0}));
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.mask_edit, None, "{command}");
+        assert!(d.node(editing).is_none() && d.node(masked).is_none(), "{command}");
+        assert_eq!(undos(&s), steps + 1, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+}
+
+/// Removing only the mask closes the editor unless the same edit adds or changes art there.
+#[test]
+fn removing_only_the_mask_refuses_changes_to_its_editing_layer() {
+    let mut s = session();
+    let (art, mask) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    let path = children(&s, editing)[0];
+    let redos = |s: &Session| s.doc().unwrap().history.redo.len();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+    let redo_steps = redos(&s);
+
+    for insert in [true, false] {
+        let e = s
+            .edit("Remove Mask and Edit Its Art", |d, _| {
+                d.node_mut(art).unwrap().extras_mut().mask = None;
+                let outline = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 40.0, 40.0));
+                if insert {
+                    let n = Node::path(d.alloc_id(), outline, vectorcraft_doc::Appearance::default_art());
+                    d.insert(Some(editing), 0, n)?;
+                } else {
+                    *d.node_mut(path).unwrap().path_data_mut().unwrap() = outline;
+                }
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, crate::cmd::STOP_EDITING_OPACITY_MASK, "insert: {insert}");
+        assert_eq!((&s.doc().unwrap().doc, undos(&s), redos(&s)), (&before, steps, redo_steps), "insert: {insert}");
+    }
+
+    s.edit("Remove Mask", |d, _| {
+        d.node_mut(art).unwrap().extras_mut().mask = None;
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.mask_edit, None);
+    assert!(d.node(editing).is_none() && d.node(art).unwrap().extras().mask.is_none());
+    assert_eq!(undos(&s), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// A mask stored with a layer in its art keeps that layer while the mask is edited. No other layer goes into it, and
+/// it can be moved out of the mask.
+#[test]
+fn a_layer_stored_in_an_opacity_mask_takes_no_other_layer_and_can_be_moved_out() {
+    let mut s = session();
+    let (art, mask) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    let other = id(&run(&mut s, "layer.new", json!({})));
+    s.edit("Store a Layer", |d, _| {
+        let mut stored = Node::layer(d.alloc_id(), "Stored", LayerColor::Preset(0));
+        let mut extras = d.node_mut(art).unwrap().extras_mut();
+        let held = extras.mask.as_mut().unwrap();
+        stored.children_mut().unwrap().push(held.art.clone());
+        held.art = std::sync::Arc::new(stored);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    let stored = children(&s, editing)[0];
+    assert!(node(&s, stored).is_layer(), "setup: the mask holds a layer");
+    let before = s.doc().unwrap().doc.clone();
+    for (command, params) in
+        [("node.move", json!({"id": other.0, "parent": stored.0, "index": 0})), ("layer.move", json!({"ids": [other.0], "target": stored.0}))]
+    {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::cmd::STOP_EDITING_OPACITY_MASK), "{command}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+    run(&mut s, "node.move", json!({"id": stored.0, "parent": null, "index": 0}));
+    assert_eq!((parent(&s, stored), children(&s, editing)), (None, vec![]));
 }
 
 /// Merge Selected into a hidden or locked layer deselects the selected art it moves there, the key
@@ -2131,10 +2384,18 @@ fn releasing_a_nested_group_keeps_the_wrap_of_type_in_a_clipping_path() {
 
 /// In a sublayer that is a clipping path, Release to Layers of a group with text wrap options above area type
 /// gives each member the options. That is refused with Invert Wrap and with a negative offset, where separate
-/// shapes leave the type other room than the shape of the whole group.
+/// shapes leave the type other room than the shape of the whole group, and for a group whose members have too
+/// many anchors to join, so that the type keeps out of the box around them.
 #[test]
 fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() {
-    for (offset, invert, taken) in [(0.0, false, true), (3.0, false, true), (0.0, true, false), (-3.0, false, false)] {
+    for (offset, invert, anchors, taken) in [
+        (0.0, false, 4, true),
+        (3.0, false, 4, true),
+        (0.0, true, 4, false),
+        (-3.0, false, 4, false),
+        (3.0, false, 100, true),
+        (3.0, false, 600, false),
+    ] {
         let mut s = session();
         let layer = s.doc().unwrap().doc.layers[0].id;
         let sub = id(&run(&mut s, "layer.newSublayer", json!({"parent": layer.0})));
@@ -2143,6 +2404,14 @@ fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() 
         let group = grouped(&mut s, &members, false);
         s.edit("t", |d, _| {
             d.node_mut(group).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset, invert });
+            for (member, x) in members.into_iter().zip([20.0, 60.0]) {
+                let corner = |i: u32| {
+                    let (sin, cos) = (f64::from(i) / f64::from(anchors) * std::f64::consts::TAU).sin_cos();
+                    craft_geom::Point::new(x + 10.0 * cos, 40.0 + 10.0 * sin)
+                };
+                let outline = craft_geom::SubPath::polyline(&(0..anchors).map(corner).collect::<Vec<_>>(), true);
+                *d.node_mut(member).unwrap().path_data_mut().unwrap() = craft_geom::PathData::new(vec![outline]);
+            }
             Ok(())
         })
         .unwrap();
@@ -2150,7 +2419,7 @@ fn releasing_a_group_that_type_in_a_clipping_path_wraps_around_keeps_its_room() 
         rect(&mut s, 5.0);
         clip_layer(&mut s, layer, sub);
         assert_eq!(children(&s, sub), [mask, group]);
-        assert_released(&mut s, group, taken, &format!("offset {offset} invert {invert}"));
+        assert_released(&mut s, group, taken, &format!("offset {offset} invert {invert} anchors {anchors}"));
     }
 }
 

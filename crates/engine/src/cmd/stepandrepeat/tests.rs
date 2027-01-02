@@ -82,7 +82,7 @@ fn a_single_unchanged_cell_keeps_undo_and_redo() {
 }
 
 #[test]
-fn a_single_unchanged_cell_clears_the_layer_target_in_one_undo_step() {
+fn a_single_unchanged_cell_clears_the_layer_target_without_an_undo_step() {
     for fill in [false, true] {
         let (mut s, id) = setup();
         let layer = s.doc().unwrap().doc.layers[0].id;
@@ -98,13 +98,7 @@ fn a_single_unchanged_cell_clears_the_layer_target_in_one_undo_step() {
         expected.set([NodeId(id)]);
         assert_eq!(s.doc().unwrap().selection, expected);
         assert_eq!(bounds(&s, id), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps + 1);
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection, before);
         assert_eq!(undo_steps(&s), steps);
-        s.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection, expected);
-        assert_eq!(undo_steps(&s), steps + 1);
     }
 }
 
@@ -138,7 +132,7 @@ fn a_single_unchanged_cell_records_the_resolved_patterns_setting() {
 }
 
 #[test]
-fn a_single_unchanged_cell_selects_the_compound_in_one_undo_step() {
+fn a_single_unchanged_cell_selects_the_compound_without_an_undo_step() {
     for fill in [false, true] {
         let (mut s, member) = setup();
         let inner_params = json!({"x": 10, "y": 5, "width": 20, "height": 10});
@@ -158,21 +152,12 @@ fn a_single_unchanged_cell_selects_the_compound_in_one_undo_step() {
         assert_eq!(r, json!({"ids": [compound], "rows": 1, "columns": 1, "count": 1}));
         assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
         assert_eq!(bounds(&s, compound), before);
-        assert_eq!(undo_steps(&s), steps + 1);
-        assert!(s.doc().unwrap().history.redo.is_empty());
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(member)]);
-        assert_eq!(bounds(&s, compound), before);
-        assert_eq!(undo_steps(&s), steps);
-        s.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.objects, [NodeId(compound)]);
-        assert_eq!(bounds(&s, compound), before);
-        assert_eq!(undo_steps(&s), steps + 1);
+        assert_eq!((undo_steps(&s), s.doc().unwrap().history.redo.len()), (steps, redo));
     }
 }
 
 #[test]
-fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
+fn a_single_unchanged_cell_selects_the_whole_path_without_an_undo_step() {
     for fill in [false, true] {
         let (mut s, id) = setup();
         let id = NodeId(id);
@@ -181,7 +166,6 @@ fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
             sel.anchors.insert(id, [(0, 0), (0, 1)].into_iter().collect());
         })
         .unwrap();
-        let before = s.doc().unwrap().selection.clone();
         let steps = undo_steps(&s);
         let sheet = json!({"x": 0, "y": 0, "width": 50, "height": 30});
         let r = s.execute(CMD, &json!({"fill": fill, "sheet": sheet})).unwrap();
@@ -190,14 +174,7 @@ fn a_single_unchanged_cell_selects_the_whole_path_in_one_undo_step() {
         assert!(s.doc().unwrap().selection.anchors.is_empty());
         assert!(s.doc().unwrap().selection.segments.is_empty());
         assert_eq!(bounds(&s, id.0), (0.0, 0.0, 50.0, 30.0));
-        assert_eq!(undo_steps(&s), steps + 1);
-        s.execute("edit.undo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection, before);
         assert_eq!(undo_steps(&s), steps);
-        s.execute("edit.redo", &json!({})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.objects, [id]);
-        assert!(s.doc().unwrap().selection.anchors.is_empty());
-        assert_eq!(undo_steps(&s), steps + 1);
     }
 }
 
@@ -348,6 +325,22 @@ fn cut_bridges_use_fallback_only_for_a_profile_with_no_reach() {
         };
         assert_eq!(stroke.paint.color().unwrap().to_hex(), color);
     }
+}
+
+/// A misspelled setting of the bridges is an error, not left out. A saved step still leaves it out.
+#[test]
+fn cut_bridges_refuse_a_key_they_do_not_have() {
+    let (mut s, cut) = setup();
+    let steps = undo_steps(&s);
+    for key in ["placment", "gap"] {
+        let mut bridges = json!({"count": 4, "width": 2.25});
+        bridges[key] = json!("extremes");
+        let error = s.execute(CMD, &json!({"cutId": cut, "bridges": bridges})).unwrap_err().to_string();
+        assert!(error.contains(&format!("unknown key `{key}`")), "{error}");
+        let saved = crate::cmd::reading_saved_step(true, || super::bridge_params(&json!({"bridges": bridges}))).unwrap().unwrap();
+        assert!((saved.width - 2.25).abs() < 1e-9 && !saved.at_extremes, "{key}");
+    }
+    assert_eq!(undo_steps(&s), steps);
 }
 
 #[test]
@@ -3768,6 +3761,33 @@ fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_
     assert!((pitch - pitch.round()).abs() < 1e-9);
 }
 
+/// An instance of a symbol that is aligned to the pixel grid snaps after a move as an aligned object
+/// does, so its cells are whole points apart too and it keeps its place against the art beside it.
+#[test]
+fn an_instance_of_a_pixel_aligned_symbol_keeps_its_place_in_every_copy() {
+    let (mut s, id) = setup();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let made = s.execute("symbol.new", &json!({"name": "Aligned", "alignToPixelGrid": true})).unwrap();
+    let instance = made["id"].as_u64().unwrap();
+    let beside = s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 48, "height": 28})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance, beside]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": 0.6})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let inset = |id: &Value| {
+        let parts = d.node(NodeId(id.as_u64().unwrap())).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2);
+        let (a, b) = (d.bounds_of(&parts[..1], false).unwrap(), d.bounds_of(&parts[1..], false).unwrap());
+        b.x0 - a.x0
+    };
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!((ids.len(), &ids[0]), (3, &json!(group)));
+    let first = inset(&ids[0]);
+    for id in &ids[1..] {
+        assert!((inset(id) - first).abs() < 1e-9, "{} against {first}", inset(id));
+    }
+}
+
 #[test]
 fn pixel_aligned_pitch_preserves_requested_gaps_near_whole_points() {
     for gap in [0.0, 0.25, -0.25] {
@@ -4047,6 +4067,235 @@ fn fill_accepts_exact_fit_when_the_origin_subtraction_has_roundoff() {
         let (x0, y0, x1, y1) = bounds(&s, cut);
         assert!((x0 - sx).abs() < EPS && (y0 - sy).abs() < EPS);
         assert!((x1 - (sx + 50.0)).abs() < EPS && (y1 - (sy + 30.0)).abs() < EPS);
+    }
+}
+
+/// Every member of a clip group repeated with other art: each copy holds the clip group, and the hidden
+/// objects in it count toward the copy limit.
+#[test]
+fn a_whole_clip_repeated_with_other_art_keeps_its_clip_and_counts_its_hidden_members() {
+    let (mut s, art) = setup();
+    let art = NodeId(art);
+    let mut rect = |x: f64| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": 5, "width": 20, "height": 20})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let (path, other) = (rect(10.0), rect(100.0));
+    let clip = s.execute("object.clippingMask.make", &json!({"ids": [art.0, path.0]})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Select the members and the other art", |_, sel| {
+        sel.set([art, path, other]);
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 2})).unwrap();
+    // The clipping path begins at 10 and the other art ends at 120: the art outside the path adds no width.
+    assert_eq!(bounds(&s, r["ids"][1].as_u64().unwrap()).0, 120.0);
+    let doc = &s.doc().unwrap().doc;
+    for id in r["ids"].as_array().unwrap() {
+        let copy = doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+        assert!(!copy.clips());
+        let [first, second] = copy.children().unwrap().as_slice() else { panic!("the clip group and the other art") };
+        assert_eq!((first.clipping_path_index(), second.clips()), (Some(1), false));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.edit("Hidden objects in the clip group", |d, _| {
+        let members = (0..30).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
+        let mut hidden = Node::group(d.alloc_id(), members);
+        hidden.visible = false;
+        d.insert(Some(NodeId(clip)), 0, hidden)?;
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let error = s.execute(CMD, &json!({"rows": 100, "columns": 100})).unwrap_err();
+    assert!(error.to_string().contains("the copies would hold more than"), "{error}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+#[test]
+fn repeats_a_whole_clip_with_an_independent_bridged_cut() {
+    for separate in [false, true] {
+        let (mut s, cut) = setup();
+        let art = repeat_rectangle(&mut s, 70.0, 40.0);
+        let mask = repeat_rectangle(&mut s, 80.0, 20.0);
+        let hidden = repeat_rectangle(&mut s, 75.0, 30.0);
+        let clip = s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.setPixelAligned", &json!({"ids": [hidden], "on": true})).unwrap();
+        s.edit("Hide aligned art inside the clip", |d, _| {
+            d.move_node(NodeId(hidden), Some(NodeId(clip)), 0)?;
+            d.node_mut(NodeId(hidden)).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask, cut]})).unwrap();
+        let mut p = json!({"columns": 2, "gap": 0.5, "cutId": cut, "bridges": {"count": 4, "width": 2.25}});
+        if separate {
+            p["cutLayer"] = json!("Die Cut");
+        }
+        let r = s.execute(CMD, &p).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let ids = r["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(r.get("cutIds").is_some(), separate);
+        let mut cut_ids = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let artwork = d.node(NodeId(id.as_u64().unwrap())).unwrap();
+            let cut = if separate {
+                assert!(artwork.clipping_path().is_some());
+                assert_eq!(artwork.children().unwrap().len(), 2);
+                let cut = NodeId(r["cutIds"][i].as_u64().unwrap());
+                let layer = d.parent_of(cut).and_then(|id| d.node(id)).unwrap();
+                assert!(layer.is_layer());
+                assert_eq!(layer.name.as_deref(), Some("Die Cut"));
+                d.node(cut).unwrap()
+            } else {
+                assert!(!artwork.clips());
+                let [cut, clip] = artwork.children().unwrap().as_slice() else { panic!("expected the cut and clip") };
+                assert!(clip.clipping_path().is_some());
+                cut.as_ref()
+            };
+            let spans = &cut.path_data().unwrap().subpaths;
+            assert_eq!(spans.len(), 4);
+            assert!(spans.iter().all(|span| !span.closed));
+            cut_ids.push(cut.id.0);
+        }
+        assert_eq!(cut_ids[0], cut);
+        let pitch = if separate { 50.5 } else { 51.0 };
+        assert!((bounds(&s, cut_ids[1]).0 - bounds(&s, cut_ids[0]).0 - pitch).abs() < EPS);
+    }
+}
+
+/// Only the separate cut is on the pixel grid, and the clip group beside it is not.
+#[test]
+fn a_separate_pixel_aligned_cut_keeps_its_place_against_a_whole_clip_in_every_copy() {
+    let (mut s, cut) = setup();
+    s.execute("object.setPixelAligned", &json!({"ids": [cut], "on": true})).unwrap();
+    let art = repeat_rectangle(&mut s, 70.0, 40.0);
+    let mask = repeat_rectangle(&mut s, 80.0, 20.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, mask, cut]})).unwrap();
+    let r = s.execute(CMD, &json!({"columns": 3, "gapX": 0.25, "cutId": cut, "cutLayer": "Die Cut"})).unwrap();
+    let places = |key: &str| r[key].as_array().unwrap().iter().map(|id| bounds(&s, id.as_u64().unwrap()).0).collect::<Vec<_>>();
+    let (artwork, cuts) = (places("ids"), places("cutIds"));
+    assert_eq!((artwork.len(), cuts.len()), (3, 3));
+    for i in 0..3 {
+        let moved = 51.0 * i as f64;
+        assert!((cuts[i] - cuts[0] - moved).abs() < EPS, "cut {i}: {cuts:?}");
+        assert!((artwork[i] - artwork[0] - moved).abs() < EPS, "artwork {i}: {artwork:?}");
+    }
+}
+
+fn repeat_rectangle(s: &mut Session, x: f64, width: f64) -> u64 {
+    s.execute("shape.rectangle", &json!({"x": x, "y": 5, "width": width, "height": 20})).unwrap()["id"].as_u64().unwrap()
+}
+
+#[test]
+fn a_separate_cut_with_a_whole_clip_cannot_empty_an_export_asset_group() {
+    let (mut s, cut) = setup();
+    let cut_group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("assets.add", &json!({"ids": [cut_group], "multiple": false, "name": "Cut artwork"})).unwrap();
+    let art = repeat_rectangle(&mut s, 70.0, 40.0);
+    let mask = repeat_rectangle(&mut s, 80.0, 20.0);
+    s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("select.set", &json!({"ids": [art, mask, cut_group]})).unwrap();
+    let state = s.doc().unwrap();
+    let (before, selection, steps) = (state.doc.clone(), state.selection.clone(), undo_steps(&s));
+
+    let err = s.execute(CMD, &json!({"cutId": cut, "cutLayer": "Die Cut", "columns": 2})).unwrap_err().to_string();
+    assert!(err.contains("export asset"), "{err}");
+    let state = s.doc().unwrap();
+    assert_eq!(state.doc, before);
+    assert_eq!(state.selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn a_separate_cut_leaves_a_template_repeaters_only_source_in_place() {
+    let (mut s, cut) = setup();
+    let art = repeat_rectangle(&mut s, 75.0, 30.0);
+    let mask = repeat_rectangle(&mut s, 80.0, 20.0);
+    let clip = s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+    let area = repeat_rectangle(&mut s, 150.0, 20.0);
+    let boundary = repeat_rectangle(&mut s, 5.0, 80.0);
+    s.edit("Name the source and template area", |d, _| {
+        for id in [clip, area] {
+            d.node_mut(NodeId(id)).unwrap().name = Some("Tile".into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let template = s.execute("object.group", &json!({"ids": [area]})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({
+        "ids": [boundary, clip], "boundary": boundary, "geometry": "template", "templateId": template, "clipped": false
+    });
+    let repeater = s.execute("object.repeater.make", &params).unwrap()["id"].as_u64().unwrap();
+
+    s.execute("select.set", &json!({"ids": [art, mask, cut]})).unwrap();
+    let r = s.execute(CMD, &json!({"columns": 2, "cutId": cut, "cutLayer": "Die Cut"})).unwrap();
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.parent_of(NodeId(clip)), Some(NodeId(repeater)));
+    for id in ids {
+        assert_eq!(d.parent_of(NodeId(id.as_u64().unwrap())), Some(NodeId(clip)));
+    }
+    let NodeKind::Repeat(spec) = &d.node(NodeId(repeater)).unwrap().kind else { panic!("expected a Template Repeater") };
+    assert!(spec.has_template_source(&d.symbol_boxes()));
+}
+
+#[test]
+fn a_promoted_clip_records_patterns_from_its_group_or_hidden_art() {
+    for hidden in [false, true] {
+        let (mut s, other) = setup();
+        let art = repeat_rectangle(&mut s, 75.0, 30.0);
+        let mask = repeat_rectangle(&mut s, 80.0, 20.0);
+        let clip = s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap()["id"].as_u64().unwrap();
+        let sibling = repeat_rectangle(&mut s, 85.0, 10.0);
+        s.edit("Add a pattern to the clip artwork", |d, _| {
+            d.move_node(NodeId(sibling), Some(NodeId(clip)), 0)?;
+            d.node_mut(NodeId(sibling)).unwrap().visible = false;
+            let tile = d.node(NodeId(other)).unwrap().clone();
+            let tile = d.reid(&tile);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let owner = NodeId(if hidden { sibling } else { clip });
+            d.node_mut(owner).unwrap().appearance.set_fill(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY });
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask, other]})).unwrap();
+        s.prefs.transform_pattern_tiles = hidden;
+        let start = s.journal.len();
+        s.execute(CMD, &json!({"columns": 2})).unwrap();
+        assert_eq!(s.journal_for_action(start), [(CMD.to_string(), json!({"columns": 2, "patterns": hidden}))]);
+    }
+}
+
+#[test]
+fn fill_uses_clipped_art_and_cut_to_choose_the_artboard_but_cut_for_pitch() {
+    for separate in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 30})).unwrap();
+        for x in [100, 200] {
+            s.execute("artboard.new", &json!({"x": x, "y": 0, "width": 100, "height": 30})).unwrap();
+        }
+        let cut = repeat_rectangle(&mut s, 10.0, 30.0);
+        // The art centers on the first board, its clip on the third, and the clip plus cut on the second.
+        let art = repeat_rectangle(&mut s, -50.0, 275.0);
+        let mask = repeat_rectangle(&mut s, 205.0, 10.0);
+        s.execute("object.clippingMask.make", &json!({"ids": [art, mask]})).unwrap();
+        s.execute("select.set", &json!({"ids": [art, mask, cut]})).unwrap();
+        let mut params = json!({"fill": true, "cutId": cut, "gap": 5});
+        if separate {
+            params["cutLayer"] = json!("Die Cut");
+        }
+        let r = s.execute(CMD, &params).unwrap();
+        assert_eq!(r["rows"], 1);
+        assert_eq!(r["columns"], 3);
+        let repeated = &r[if separate { "cutIds" } else { "ids" }];
+        let x = |i: usize| bounds(&s, repeated[i].as_u64().unwrap()).0;
+        assert!((x(0) - 100.0).abs() < EPS);
+        assert!((x(1) - x(0) - 35.0).abs() < EPS);
     }
 }
 

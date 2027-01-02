@@ -75,6 +75,18 @@ fn angled_guides_reopen_at_their_angles() {
     assert_eq!(board.artboard, Some(back.artboards[0].id));
 }
 
+/// The file only moves the origin, so a guide a hair off an axis is written with its own angle.
+#[test]
+fn a_guide_a_hair_off_an_axis_is_written_at_its_angle() {
+    for angle in [0.00000001, 89.99999999, -60.0] {
+        let mut d = doc();
+        d.add_ruler_guide(&Guide { angle, ..Guide::new(false, 70.0) });
+        let svg = export(&d, &on());
+        let written = svg.split("orientation=\"angled\"").nth(1).and_then(|rest| rest.split('"').nth(3));
+        assert_eq!(written, Some(angle.to_string().as_str()), "{svg}");
+    }
+}
+
 /// A root transform moves, scales and turns an angled guide's line as it does the art's: the guide comes back vertical,
 /// horizontal or angled as its line runs. A transform that collapses the line leaves the guide out with a warning, and an
 /// angled guide without an angle is skipped.
@@ -609,6 +621,26 @@ fn a_guide_finds_a_layer_that_filter_regions_clip() {
     assert_eq!(back.layers.len(), 2);
     let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos, g.layer)).collect();
     assert_eq!(guides, [(12.0, Some(back.layers[0].id))]);
+}
+
+/// A group of an SVG image is no layer and takes no guide when a marked layer of the file has the same id.
+#[test]
+fn a_guide_stays_on_its_layer_beside_an_svg_image_with_the_same_id() {
+    let image = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><g id="A"><rect width="5" height="5"/><rect x="10" width="5" height="5"/></g></svg>"#;
+    let image = vectorcraft_svg::base64_encode(image.as_bytes());
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+        <vc:guide orientation="vertical" position="12" layer-mark="1"/>
+    </vc:settings></metadata><g id="A" data-vc-layer="layer" data-vc-guide-layer="1"><rect x="40" width="20" height="20"/></g>
+    <g id="Last"><image href="data:image/svg+xml;base64,{image}" width="20" height="20"/></g></svg>"#
+    );
+    let back = import(&svg).unwrap();
+    assert_eq!(back.layers.len(), 2);
+    let guides: Vec<_> = back.ruler_guides().iter().map(|g| (g.pos, g.layer)).collect();
+    assert_eq!(guides, [(12.0, Some(back.layers[0].id))]);
+    let mut layers = 0;
+    back.walk(|n| layers += usize::from(n.is_layer()));
+    assert_eq!(layers, 2, "the group in the image is no layer");
 }
 
 /// A number that marks an element import makes no layer of (one without a layer's mark, or one in a

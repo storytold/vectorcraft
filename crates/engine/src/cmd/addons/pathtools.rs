@@ -36,7 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use craft_geom::{PathData, Point, SubPath};
 use craft_pathops::addons::{self as po, pathtools as pt};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, LineCap, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind, Selection};
 
 use super::super::draw2::{pieces_in_place, replace_with_pieces, usize_opt};
 use super::super::pathops::{Beside, as_one_key};
@@ -177,7 +177,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide into Dashes",
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
-            "{dash?: pt 0.01..1000000 (10), gap?: pt 0..1000000 (0: the pieces touch), fit?: bool (false: exact lengths, the last piece of each run what is left; true: fit to corners and ends, every run between corners and ends holding whole dashes, all stretched or squeezed alike so it starts and ends on a dash), removeGaps?: bool (true: the gaps are left empty; false: they stay as pieces too)} cut the selected paths into separate open paths along the curve, each dash long with gap between them and keeping the path's appearance, as one undo step. Only the direct-selected segments (or those between two direct-selected anchors) are divided when there are any, the dash pattern running on across segments that follow one another; the rest of such a path stays, as pieces of its own. A key of a blend stays one path, with the pieces as its subpaths. The pieces are selected; at most 100000 → {ids, dashes}",
+            "{dash?: pt 0.01..1000000 (10), gap?: pt 0..1000000 (0: the pieces touch), fit?: bool (false: exact lengths, the last piece of each run what is left; true: fit to corners and ends, every run between corners and ends holding whole dashes, all stretched or squeezed alike so it starts and ends on a dash), removeGaps?: bool (true: the gaps are left empty; false: they stay as pieces too)} cut the selected paths into separate open paths along the curve, each dash long with gap between them and keeping the path's appearance, as one undo step. Only the direct-selected segments (or those between two direct-selected anchors) are divided when there are any, the dash pattern running on across segments that follow one another; the rest of such a path stays, as pieces of its own. A clipping path or a key of a blend stays one path, with the pieces as its subpaths. The pieces are selected; at most 100000 → {ids, dashes}",
             has_selection,
             divide_dashes
         ),
@@ -825,8 +825,8 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
                 pieces.extend(sp.cut_at(m));
                 from.resize(pieces.len(), si);
             }
-            // A path of one subpath becomes a path per piece; the pieces of a compound shape, and of
-            // a key of a blend, stay its subpaths.
+            // A path of one subpath becomes a path per piece; the pieces of a compound shape, of a
+            // clipping path and of a key of a blend stay its subpaths.
             let one = subs.len() == 1;
             let pieces: Vec<PathData> =
                 if one { pieces_in_place(d, id, pieces.into_iter().map(PathData::single).collect()) } else { vec![PathData::new(pieces)] };
@@ -953,54 +953,61 @@ fn expand_dashes(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select paths with dashed strokes to expand"));
     }
     let dashes: usize = changed.iter().map(|(_, pieces)| pieces.len()).sum();
+    let dashed: Vec<NodeId> = changed.iter().map(|(id, _)| *id).collect();
     let ids = s.edit("Expand Dashes into Paths", |d, sel| {
-        let mut all = vec![];
-        let mut beside = Beside::replacing(d, &changed.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        for (id, pieces) in changed {
-            let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-            let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }) = &n.kind else { continue };
-            let rule = *rule;
-            let filled = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none());
-            // The dashes: open paths with the strokes (the top one's dashes and arrowheads off).
-            let mut look = Appearance::clone(&n.appearance);
-            look.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
-            if let Some(st) = look.stroke_mut() {
-                (st.dash, st.start_arrow, st.end_arrow) = (None, None, None);
-            }
-            let mut dash = n.clone();
-            dash.kind = NodeKind::Path { path: PathData::default(), rule, live: None, clipping: false, guide: false };
-            dash.appearance = look.into();
-            // The fills stay on the path, below its dashes; without fills it goes.
-            let mut parts = vec![];
-            if n.appearance.items.iter().any(filled) {
-                let mut fill = n.clone();
-                let mut look = Appearance::clone(&n.appearance);
-                look.items.retain(filled);
-                fill.appearance = look.into();
-                parts.push(fill);
-            }
-            let mut dash_ids = vec![];
-            for sp in pieces {
-                let mut piece = d.reid(&dash);
-                if let NodeKind::Path { path, .. } = &mut piece.kind {
-                    *path = PathData::single(sp);
-                }
-                dash_ids.push(piece.id);
-                parts.push(piece);
-            }
-            let parts = as_one_key(d, id, parts);
-            // The dashes of a key of a blend can be one path, with the key's id.
-            match &parts[..] {
-                [one] if one.id == id => all.push(id),
-                _ => all.extend(dash_ids),
-            }
-            beside.put(d, id, parts)?;
-        }
-        beside.finish(d)?;
+        let all = d.keep_envelope_sources(&dashed, |d| put_dashes(d, &dashed, changed))?;
         // The dashes join the objects selected (whole, in one go: there may be many).
         let before = std::mem::take(&mut sel.objects);
         sel.set(before.into_iter().filter(|id| d.node(*id).is_some()).chain(all.iter().copied()));
         Ok(all)
     })?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dashes": dashes }))
+}
+
+/// Put the dashes of each path in `changed`, the paths `dashed`, in its place, and return their ids.
+fn put_dashes(d: &mut Document, dashed: &[NodeId], changed: Vec<(NodeId, Vec<SubPath>)>) -> Result<Vec<NodeId>> {
+    let mut all = vec![];
+    let mut beside = Beside::replacing(d, dashed);
+    for (id, pieces) in changed {
+        let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+        let (NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. }) = &n.kind else { continue };
+        let rule = *rule;
+        let filled = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none());
+        // The dashes: open paths with the strokes (the top one's dashes and arrowheads off).
+        let mut look = Appearance::clone(&n.appearance);
+        look.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
+        if let Some(st) = look.stroke_mut() {
+            (st.dash, st.start_arrow, st.end_arrow) = (None, None, None);
+        }
+        let mut dash = n.clone();
+        dash.kind = NodeKind::Path { path: PathData::default(), rule, live: None, clipping: false, guide: false };
+        dash.appearance = look.into();
+        // The fills stay on the path, below its dashes; without fills it goes.
+        let mut parts = vec![];
+        if n.appearance.items.iter().any(filled) {
+            let mut fill = n.clone();
+            let mut look = Appearance::clone(&n.appearance);
+            look.items.retain(filled);
+            fill.appearance = look.into();
+            parts.push(fill);
+        }
+        let mut dash_ids = vec![];
+        for sp in pieces {
+            let mut piece = d.reid(&dash);
+            if let NodeKind::Path { path, .. } = &mut piece.kind {
+                *path = PathData::single(sp);
+            }
+            dash_ids.push(piece.id);
+            parts.push(piece);
+        }
+        let parts = as_one_key(d, id, parts);
+        // The dashes of a key of a blend can be one path, with the key's id.
+        match &parts[..] {
+            [one] if one.id == id => all.push(id),
+            _ => all.extend(dash_ids),
+        }
+        beside.put(d, id, parts)?;
+    }
+    beside.finish(d)?;
+    Ok(all)
 }

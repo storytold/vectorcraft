@@ -454,25 +454,47 @@ fn a_clipping_image_or_mesh_takes_its_effect_before_the_bend() {
         region.unwrap()
     };
     let expected = region(path());
-    for (object, n) in objects() {
+    for (object, n) in objects().into_iter().chain([("image with a shape", image_with_a_shape())]) {
         let bounds = region(n);
         assert!(apart(bounds, expected) < 0.5, "{object}: {bounds:?} and {expected:?}");
     }
 }
 
-/// Expand of an envelope that is a clipping path clips to the bent image, without the larger shape
-/// that a fill of the image paints.
-#[test]
-fn a_shape_an_image_fill_paints_adds_nothing_to_an_expanded_clipping_envelope() {
+/// The image, with a fill that paints an ellipse larger than the image.
+fn image_with_a_shape() -> Node {
     let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
     fill.effects = vec![fx("convertToShape.ellipse", json!({ "relative": true, "extraW": 50, "extraH": 50 }))];
     let mut filled = image();
     filled.appearance.items = vec![AppearanceItem::Fill(fill)];
     assert!(crate::has_item_geometry(&filled));
+    filled
+}
+
+/// Expand of an envelope that is a clipping path clips to the bent image, without the larger shape
+/// that a fill of the image paints, and to the bent path of the same box when the object has an effect.
+#[test]
+fn a_shape_an_image_fill_paints_adds_nothing_to_an_expanded_clipping_envelope() {
     let doc = Document::new(400.0, 400.0);
-    let region = |n: Node| expanded_clipping_live_group(&doc, &enveloped(n, squeeze(), bending()), true).geometric_bounds().unwrap();
-    let (bounds, expected) = (region(filled), region(image()));
+    let expand = |n: Node| expanded_clipping_live_group(&doc, &enveloped(n, squeeze(), bending()), true);
+    let region = |n: Node| expand(n).geometric_bounds().unwrap();
+    let (bounds, expected) = (region(image_with_a_shape()), region(image()));
     assert!(apart(bounds, expected) < 1e-6, "{bounds:?} and {expected:?}");
+
+    // The square gives the envelope the same contents box whatever the member. It is no part of what is measured.
+    let halved_region = |n: Node| {
+        let square = Node { id: NodeId(105), ..path() };
+        let art = expand(Node::group(NodeId(106), vec![Arc::new(square), Arc::new(with_effects(n, &[halved()]))]));
+        assert_eq!(effects_in(&art), Vec::<String>::new());
+        let mut bounds = None;
+        art.walk(&mut |n| {
+            if n.id == NodeId(102) {
+                bounds = union_opt(bounds, n.geometric_bounds());
+            }
+        });
+        bounds.unwrap()
+    };
+    let (bounds, expected) = (halved_region(image_with_a_shape()), halved_region(path()));
+    assert!(apart(bounds, expected) < 0.5, "{bounds:?} and {expected:?}");
 }
 
 /// The placement limit counts the copies of an image and the pieces of a mesh: art that takes all of

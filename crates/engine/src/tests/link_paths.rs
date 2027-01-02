@@ -145,32 +145,198 @@ fn placed_key(s: &Session, parent: usize, id: NodeId) -> &str {
     }
 }
 
-/// Saving a file refreshes the documents that place it where it was found, but not a document whose
-/// opener may not read there.
+/// Saving a file refreshes the documents that place it, where they store its path and where it was found
+/// elsewhere, but not a document whose opener may not read there.
 #[test]
-fn a_save_refreshes_placed_documents_found_away_from_their_stored_path() {
-    let dir = Folder::new("placed-found");
-    let other = Folder::new("placed-found-other");
+fn a_save_refreshes_placed_documents_whose_opener_may_read_the_file() {
+    for elsewhere in [false, true] {
+        let dir = Folder::new("placed-found");
+        let other = Folder::new("placed-found-other");
+        let badge = dir.file("badge.vectorcraft");
+        let mut s = session();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": badge})).unwrap();
+        let source = s.doc().unwrap().uid;
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = if elsewhere { place_badge(&mut s, &badge, None) } else { place(&mut s, &badge) };
+        let parent = s.active_index().unwrap();
+        let st = s.doc_mut().unwrap();
+        st.path = Some(dir.file("doc.vectorcraft"));
+        st.opened_by = crate::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap();
+        let Some(NodeKind::PlacedDocument(placed)) = st.doc.node(id).map(|node| &node.kind) else { panic!("not a placed document") };
+        assert_eq!(placed.link.path == badge, !elsewhere);
+        let before = placed_key(&s, parent, id).to_owned();
+
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let reply = s.execute("document.save", &json!({"path": badge})).unwrap();
+        assert_eq!(reply["warnings"], json!([]));
+        assert_eq!(placed_key(&s, parent, id), before, "the opener may not read the file");
+
+        s.execute("document.activate", &json!({"index": parent})).unwrap();
+        s.doc_mut().unwrap().opened_by = None;
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        s.execute("document.save", &json!({"path": badge})).unwrap();
+        let updated = placed_key(&s, parent, id).to_owned();
+        assert_ne!(updated, before, "the opener may read every file");
+
+        std::fs::remove_file(&badge).unwrap();
+        assert!(crate::cmd::links::refresh_placed(&mut s, source, &badge).is_empty());
+        assert_eq!(placed_key(&s, parent, id), updated, "a missing file keeps what it showed");
+    }
+}
+
+/// A save whose file a document can't take, here since it would reach past the canvas, succeeds, and its
+/// reply names that document and the reason. Every placement in that document keeps what it showed. A
+/// document that takes the file is updated without a warning.
+#[test]
+fn a_save_tells_which_document_refused_the_new_version_of_a_placed_file() {
+    let dir = Folder::new("placed-refused");
+    let badge = dir.file("badge.vectorcraft");
+    let mut s = session();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("document.save", &json!({"path": badge})).unwrap();
+    // One document finds the file beside it, one stores its path, and one shows it at its own size. Each
+    // also has a second placement at its own size.
+    let mut placed = vec![];
+    for (name, elsewhere, scale) in [("found", true, 10_000.0), ("stored", false, 10_000.0), ("small", false, 1.0)] {
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let id = if elsewhere { place_badge(&mut s, &badge, None) } else { place(&mut s, &badge) };
+        let second = place(&mut s, &badge);
+        let parent = s.active_index().unwrap();
+        let st = s.doc_mut().unwrap();
+        st.path = Some(dir.file(&format!("{name}.vectorcraft")));
+        let Some(NodeKind::PlacedDocument(p)) = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).map(|node| &mut node.kind) else {
+            panic!("not a placed document")
+        };
+        p.xf = craft_geom::Affine::scale(scale);
+        p.placement.preserve = vectorcraft_doc::links::Preserve::Transforms;
+        placed.extend([id, second].map(|id| (parent, id, placed_key(&s, parent, id).to_owned())));
+    }
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+    let saved = s.execute("document.save", &json!({})).unwrap();
+    let warning = |name: &str| {
+        let reason = crate::session::OUT_OF_RANGE;
+        format!("the open document “{name}.vectorcraft” could not be updated to show this version of the file: {reason}")
+    };
+    assert_eq!(saved["warnings"], json!([warning("found"), warning("stored")]));
+    assert!(!s.doc().unwrap().is_dirty(), "the file is saved");
+    let updated: Vec<bool> = placed.iter().map(|(parent, id, before)| placed_key(&s, *parent, *id) != before).collect();
+    assert_eq!(updated, [false, false, false, false, true, true]);
+}
+
+/// Update Links and Relink refuse a file that would make an object reach past the canvas, whether or not
+/// that object is selected, and every object keeps what it showed.
+#[test]
+fn a_file_too_large_for_an_unselected_placement_is_refused() {
+    let dir = Folder::new("placed-unselected");
+    let (badge, wide) = (dir.file("badge.vectorcraft"), dir.file("wide.vectorcraft"));
+    let save = |path: &str, width: u32| {
+        let mut s = session();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": width, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        s.execute("document.save", &json!({"path": path})).unwrap();
+    };
+    save(&badge, 100);
+    save(&wide, 1200);
+    let mut s = session();
+    let large = place(&mut s, &badge);
+    let small = place(&mut s, &badge);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::PlacedDocument(p)) = doc.node_mut(large).map(|node| &mut node.kind) else { panic!("not a placed document") };
+    p.xf = craft_geom::Affine::scale(10_000.0);
+    p.placement.preserve = vectorcraft_doc::links::Preserve::Transforms;
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [small]);
+    let before = [large, small].map(|id| placed_key(&s, 0, id).to_owned());
+
+    let ids = [large.0, small.0];
+    let relink = json!({"ids": ids, "path": wide, "preserve": "transforms"});
+    let refused = s.execute("links.relink", &relink).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    assert_eq!([large, small].map(|id| placed_key(&s, 0, id).to_owned()), before);
+
+    std::fs::copy(&wide, &badge).unwrap();
+    let refused = s.execute("links.update", &json!({"ids": ids})).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    assert_eq!([large, small].map(|id| placed_key(&s, 0, id).to_owned()), before);
+
+    // The one that stays on the canvas takes the file.
+    s.execute("links.update", &json!({"ids": [small.0]})).unwrap();
+    assert_ne!(placed_key(&s, 0, small), before[1]);
+}
+
+/// A Relink that is refused because an unselected image would reach past the canvas leaves no copy of the
+/// file in the document's folder.
+#[test]
+fn a_refused_relink_removes_its_copy() {
+    let (dir, other) = (Folder::new("relink-refused"), Folder::new("relink-refused-from"));
+    let (pic, wide) = (dir.file("pic.png"), other.file("wide.png"));
+    write(&pic, &png(10, 10, RED));
+    write(&wide, &png(120, 10, BLUE));
+    let mut s = session();
+    let large = place(&mut s, &pic);
+    let small = place(&mut s, &pic);
+    let st = s.doc_mut().unwrap();
+    st.path = Some(dir.file("doc.vectorcraft"));
+    let Some(NodeKind::Image(im)) = std::sync::Arc::make_mut(&mut st.doc).node_mut(large).map(|node| &mut node.kind) else { panic!("not an image") };
+    im.xf = craft_geom::Affine::scale(100_000.0);
+    assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [small]);
+
+    let relink = |id: NodeId| json!({"ids": [id.0], "path": wide, "copy": true, "preserve": "transforms"});
+    let refused = s.execute("links.relink", &relink(large)).unwrap_err();
+    assert_eq!(refused.to_string(), crate::session::OUT_OF_RANGE);
+    let copy = dir.file("wide.png");
+    assert!(!std::path::Path::new(&copy).exists(), "nothing links to a copy");
+    s.execute("links.relink", &relink(small)).unwrap();
+    assert!(std::path::Path::new(&copy).exists(), "CONTROL: a Relink that succeeds keeps its copy");
+}
+
+/// The warnings of the documents a save could not update follow what the file itself loses.
+#[test]
+fn the_warnings_of_documents_not_updated_follow_those_of_the_file() {
+    let mut reply = json!({"path": "a.vectorcraft", "warnings": ["the file's own"]});
+    crate::cmd::fileio::add_save_warnings(&mut reply, vec![]);
+    assert_eq!(reply["warnings"], json!(["the file's own"]));
+    crate::cmd::fileio::add_save_warnings(&mut reply, vec!["a document's".into()]);
+    assert_eq!(reply, json!({"path": "a.vectorcraft", "warnings": ["the file's own", "a document's"]}));
+}
+
+/// Two groups that show the same missing artboard give one warning. Other placements update.
+#[test]
+fn a_save_tells_of_a_placed_artboard_the_file_no_longer_has() {
+    let dir = Folder::new("placed-artboard-gone");
     let badge = dir.file("badge.vectorcraft");
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 100, "height": 100})).unwrap();
     s.execute("document.save", &json!({"path": badge})).unwrap();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    let id = place_badge(&mut s, &badge, None);
+    let mut place_page = |page: u32| {
+        let placed = s.execute("file.place", &json!({"path": badge, "link": true, "page": page})).unwrap();
+        NodeId(placed["ids"][0].as_u64().unwrap())
+    };
+    let (kept, gone, also_gone) = (place_page(1), place_page(2), place_page(2));
     let parent = s.active_index().unwrap();
     let st = s.doc_mut().unwrap();
     st.path = Some(dir.file("doc.vectorcraft"));
-    st.opened_by = crate::file_access::AutomationRoots::new(&[&other.0], &[]).unwrap();
-    let before = placed_key(&s, parent, id).to_owned();
+    let doc = std::sync::Arc::make_mut(&mut st.doc);
+    let Some(NodeKind::PlacedDocument(p)) = doc.node_mut(also_gone).map(|n| &mut n.kind) else { panic!("not a placed document") };
+    p.link.path = dir.file("old/badge.vectorcraft");
+    p.link.relative = None;
+    assert_eq!(s.linked_file(also_gone.0).as_deref(), Some(badge.as_str()));
+    let before = [kept, gone, also_gone].map(|id| placed_key(&s, parent, id).to_owned());
+
     s.execute("document.activate", &json!({"index": 0})).unwrap();
-    s.execute("shape.ellipse", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    s.execute("document.save", &json!({})).unwrap();
-    assert_eq!(placed_key(&s, parent, id), before, "the opener may not read the file");
-    s.execute("document.activate", &json!({"index": parent})).unwrap();
-    s.doc_mut().unwrap().opened_by = None;
-    s.execute("document.activate", &json!({"index": 0})).unwrap();
-    s.execute("document.save", &json!({"path": badge})).unwrap();
-    assert_ne!(placed_key(&s, parent, id), before, "the file found beside the document is read again");
+    s.execute("artboard.delete", &json!({"index": 1})).unwrap();
+    let saved = s.execute("document.save", &json!({})).unwrap();
+    let warning =
+        "the open document “doc.vectorcraft” could not be updated to show this version of the file: page 2: `badge.vectorcraft` has 1 artboard";
+    assert_eq!(saved["warnings"], json!([warning]));
+    let after = [kept, gone, also_gone].map(|id| placed_key(&s, parent, id).to_owned());
+    assert_ne!(after[0], before[0]);
+    assert_eq!(after[1..], before[1..]);
 }
 
 /// Placements with the same stored path and content refresh according to their own relative paths.

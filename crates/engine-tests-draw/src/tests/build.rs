@@ -1053,6 +1053,120 @@ fn shape_builder_applies_a_merge_before_what_comes_next() {
     }
 }
 
+/// A leave during a queued drag keeps the swatches. A leave after release clears them while
+/// the replayed release's merge is pending, even with a key still queued. A move restores them.
+#[test]
+fn shape_builder_pointer_leaves_after_a_drag_held_for_a_merge() {
+    type Leave = fn(&mut Session, ViewInfo);
+    let cases: [(Option<Leave>, bool, bool); 5] = [
+        (None, false, false),
+        (Some(Session::pointer_left), false, false),
+        (Some(Session::pointer_left), true, false),
+        (Some(Session::pointer_left), false, true),
+        (Some(Session::tool_hover_ended), false, false),
+    ];
+    let v = ViewInfo::default();
+    let chips = |s: &mut Session| s.overlays(v).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Swatch { .. })).count();
+    for (leave, returns, arrow) in cases {
+        let mut s = session();
+        s.select_tool("shapeBuilder", v).unwrap();
+        let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        let drag_start = s.input_count();
+        for (kind, x) in [(PointerKind::Down, 75.0), (PointerKind::Drag, 95.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+        }
+        assert!(chips(&mut s) > 0, "the hover before the merge");
+        let release = s.input_count();
+        if leave.is_none() {
+            s.pointer_left(v);
+            assert!(chips(&mut s) > 0, "a leave during a queued drag keeps the hover");
+            assert_eq!(s.input_count(), release, "the leave is ignored");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 95.0, 10.0), v).unwrap();
+        let after_release = s.input_count();
+        if arrow {
+            s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+        }
+        let before_leave = s.input_count();
+        if let Some(leave) = leave {
+            leave(&mut s, v);
+            assert_eq!(chips(&mut s), 0);
+            assert_eq!(s.input_count(), before_leave, "leaving adds no input");
+            assert!(s.input_applied(before_leave, s.input_count()), "leaving is immediate");
+        }
+        if returns {
+            s.pointer(&PointerEvent::new(PointerKind::Move, 135.0, 10.0), v).unwrap();
+        } else if leave.is_some() {
+            s.tool_poll(v, true).unwrap(); // Apply the first merge.
+            assert!(!s.input_applied(drag_start, release), "the drag is still queued");
+            s.tool_poll(v, true).unwrap(); // Replay the drag and release.
+            assert!(s.input_applied(drag_start, release), "the drag replayed");
+            assert!(!s.input_applied(release, after_release), "the release's edit is pending");
+            if arrow {
+                assert!(!s.input_applied(after_release, before_leave), "the arrow key is still queued");
+            }
+            assert_eq!(chips(&mut s), 0, "the hover clears while the edit is pending, arrow queued: {arrow}");
+        }
+        while s.tool_waiting() {
+            s.tool_poll(v, true).unwrap();
+        }
+        assert!(s.input_applied(drag_start, s.input_count()));
+        assert_eq!(chips(&mut s) > 0, leave.is_none() || returns, "leaves: {}, returns: {returns}", leave.is_some());
+    }
+}
+
+/// A move after a drag held for a merge keeps the cursor swatches at the pointer while the drag is replayed and once its
+/// own merge is applied. A click held after the move takes them to where it was made, once it is replayed; a press held
+/// after it and dropped does not.
+#[test]
+fn shape_builder_swatches_stay_at_a_move_made_after_a_held_drag() {
+    use PointerKind::{Down, Drag, Move, Up};
+    let v = ViewInfo::default();
+    let ringed = |s: &mut Session| {
+        s.overlays(v).iter().find_map(|o| if let vectorcraft_tools::Overlay::Swatch { p, selected: true, .. } = o { Some(p.x) } else { None })
+    };
+    let cases: [(&[(PointerKind, f64)], f64); 4] = [
+        (&[], 135.0),
+        (&[(Down, 175.0), (Up, 175.0)], 175.0),
+        (&[(Down, 175.0)], 135.0),
+        // A double-click event does not move the hover.
+        (&[(PointerKind::DoubleClick, 175.0)], 135.0),
+    ];
+    for (after, last) in cases {
+        let mut s = session();
+        s.select_tool("shapeBuilder", v).unwrap();
+        let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        let drag_start = s.input_count();
+        for (kind, x) in [(Down, 75.0), (Drag, 95.0), (Up, 95.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+        }
+        let release = s.input_count();
+        s.pointer(&PointerEvent::new(Move, 135.0, 10.0), v).unwrap();
+        assert_eq!(ringed(&mut s), Some(135.0), "the move is made at once");
+        for &(kind, x) in after {
+            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+        }
+        if matches!(after, [(Down, _)]) {
+            s.drop_tool_press(v).unwrap();
+        }
+        s.tool_poll(v, true).unwrap(); // Apply the first merge.
+        assert!(!s.input_applied(drag_start, release), "the drag is still held");
+        s.tool_poll(v, true).unwrap(); // Replay the drag, whose release starts the next merge.
+        assert!(s.tool_editing(), "the drag's merge is computed");
+        assert_eq!(ringed(&mut s), Some(135.0), "the replayed drag leaves the swatches at the move: {after:?}");
+        while s.tool_waiting() {
+            s.tool_poll(v, true).unwrap();
+        }
+        assert_eq!(ringed(&mut s), Some(last), "held after the move: {after:?}");
+    }
+}
+
 /// Gestures and arrow keys that come while a merge is computed on another thread are held and
 /// made after it, in order: the document is the one they make one after the other, and the
 /// events count as made once they are and the merge they start is applied.
@@ -7800,6 +7914,29 @@ fn layers_reorder_of_an_object_named_like_the_sources_group_keeps_the_live_paint
     assert_eq!(s.doc().unwrap().doc.parent_of(a), Some(g), "the object stays where it was drawn");
 }
 
+#[test]
+fn layers_move_below_live_paint_sources_keeps_order_and_redo() {
+    use vectorcraft_tools::builder::{SOURCES_NAME, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let src = sources(&node(&s, g)).unwrap().id;
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    let a = line_across(&mut s, 50.0);
+    s.execute("object.setProps", &json!({"id": a.0, "name": SOURCES_NAME})).unwrap();
+    s.execute("node.move", &json!({"id": a.0, "parent": g.0, "index": 1})).unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "name": "Line"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let order = |s: &Session| node(s, g).children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    let before = order(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(before[..2], [src, a]);
+    s.execute("layer.move", &json!({"ids": [a.0], "target": src.0, "place": "below"})).unwrap();
+    assert_eq!(order(&s), before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(node(&s, a).name.as_deref(), Some("Line"));
+}
+
 /// A path named `Face` that is dragged into a Live Paint group is not one of its faces: the face it
 /// covers keeps its own fill.
 #[test]
@@ -7869,7 +8006,7 @@ fn layers_drag_refuses_type_into_a_live_paint_group() {
     assert!(s.execute("node.move", &json!({"id": text.0, "parent": g.0, "index": 0})).is_err());
     assert!(s.doc().unwrap().doc == before.0, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), before.1);
-    s.execute("layer.move", &json!({"ids": [a.0, text.0], "target": g.0, "place": "above"})).unwrap();
+    s.execute("layer.move", &json!({"ids": [a.0, text.0], "target": g.0, "place": "below"})).unwrap();
     assert_eq!(undo_label(&s).as_deref(), Some("Move Rows"));
     assert_eq!(s.doc().unwrap().doc.parent_of(text), layer);
     assert_eq!(faces(&node(&s, g)).len(), 3);
@@ -8700,7 +8837,7 @@ fn live_paint_bucket_stroke_drag_no_op_keeps_history() {
     let green = Paint::solid(Color::from_hex("#00ff00").unwrap());
     let all = edges_in(&s, g, Rect::new(-1.0, -1.0, 101.0, 51.0));
     paint_parts(&mut s, &all, &green, &[]);
-    paint_parts(&mut s, &all, &green, &[]);
+    paint_parts(&mut s, &all, &Paint::solid(Color::from_hex("#0000ff").unwrap()), &[]);
     s.execute("edit.undo", &json!({})).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
@@ -9924,6 +10061,60 @@ fn image_trace_release_and_expand() {
     assert!(s.execute("imageTrace.release", &json!({})).is_err());
 }
 
+/// An envelope maps an image, its tracing in every view and the released image from the box of the image. The
+/// traced disc covers less than the image, and the views that show the image cover all of it.
+#[test]
+fn tracing_an_image_in_an_envelope_keeps_the_box_of_the_envelope() {
+    let mut s = session();
+    let img = image_doc(&mut s);
+    let env = NodeId(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap());
+    let place = Rect::new(50.0, 50.0, 250.0, 250.0);
+    let check = |s: &Session, what: &str, fills_box: bool| {
+        let n = node(s, env);
+        let NodeKind::Envelope { options, .. } = &n.kind else { panic!("{what}: the envelope stays") };
+        let b = vectorcraft_doc::live::envelope_source(&n).unwrap().bounds;
+        let off = [b.x0 - place.x0, b.y0 - place.y0, b.x1 - place.x1, b.y1 - place.y1].into_iter().fold(0.0, |most: f64, side| most.max(side.abs()));
+        assert!(off < 1e-6, "{what}: the envelope maps from {b:?}");
+        let shift = options.bounds_shift;
+        let as_expected = if fills_box { shift == [0.0; 4] } else { shift.iter().fold(f64::INFINITY, |least, side| least.min(*side)) > 0.0 };
+        assert!(as_expected, "{what}: {shift:?}");
+    };
+    check(&s, "image", true);
+    let traced = |s: &mut Session, command: &str, id: NodeId| {
+        NodeId(s.execute(command, &json!({"id": id.0, "params": {"ignoreWhite": true}})).unwrap()["id"].as_u64().unwrap())
+    };
+    let tracing = traced(&mut s, "imageTrace.make", img);
+    check(&s, "tracing", false);
+    for (view, shows_image) in [("sourceImage", true), ("outlines", false), ("split", true)] {
+        s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": view})).unwrap();
+        check(&s, view, shows_image);
+    }
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "tracing again in the split view", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "tracing result", false);
+    // A trace that makes no paths leaves the hidden image alone in the envelope.
+    let without_paths = |s: &mut Session, id: NodeId| {
+        let made = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"keepColors": ["#00ff00"]}})).unwrap();
+        assert_eq!(made["paths"], json!(0));
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths", true);
+    let tracing = traced(&mut s, "imageTrace.make", tracing);
+    check(&s, "paths after a tracing without paths", false);
+    let tracing = without_paths(&mut s, tracing);
+    check(&s, "tracing without paths again", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "sourceImage"})).unwrap();
+    check(&s, "source image of a tracing without paths", true);
+    s.execute("imageTrace.setView", &json!({"id": tracing.0, "view": "tracingResult"})).unwrap();
+    check(&s, "result of a tracing without paths", true);
+    assert_eq!(ids(&s.execute("imageTrace.release", &json!({"id": tracing.0})).unwrap()), [img]);
+    check(&s, "released image", true);
+    traced(&mut s, "imageTrace.makeAndExpand", img);
+    check(&s, "expanded paths", false);
+}
+
 /// Image Trace moves the text wrap of an image to the tracing, whose hidden image has none, and
 /// Release moves it back. Expand leaves it on the group of paths.
 #[test]
@@ -11083,6 +11274,9 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
     assert!(s.execute("imageTrace.presets.import", &json!({"data": data, "replace": "yes"})).is_err());
     let saved = s.prefs.trace_presets.clone();
     let revision = s.trace_presets_revision();
+    let exported = s.execute("imageTrace.presets.export", &json!({})).unwrap();
+    let exported: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+    let version = exported["version"].as_u64().unwrap();
     let bad_files = [
         (file(json!([{"name": "New One", "params": {}}, {"name": "[Default]", "params": {}}])), "built-in preset"),
         (file(json!([{"name": "custom", "params": {}}])), "built-in preset"),
@@ -11091,7 +11285,7 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
         (file(json!([{"name": "No Params"}])), "has no `params`"),
         (file(json!([{"name": "Neither", "params": {"fills": false, "strokes": false}}])), "Create needs fills"),
         (file(json!([{"name": "Typo", "params": {"nosie": 3}}])), "nosie"),
-        (json!({"format": "vctracepresets", "version": 2, "presets": []}).to_string(), "newer"),
+        (json!({"format": "vctracepresets", "version": version + 1, "presets": []}).to_string(), "newer"),
         (json!({"format": "vcflattener", "version": 1, "presets": []}).to_string(), "not a tracing presets file"),
         ("{".to_string(), "not a tracing presets file"),
         (file(Value::Array(vec![json!({"name": "x", "params": {}}); 1001])), "more than 1000"),

@@ -16,9 +16,9 @@ use vectorcraft_render::effects::{SolidMesh, exports_three_d};
 use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
-    TextureReads, check_files_not_lossy_overwrite, check_screen_settings, create_dir, export_screens, first_screen_folders, image_maps, lossy_source,
-    may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name, screen_file_names_of,
-    store_screen_settings, textures, with_screen_export_preset,
+    TextureReads, check_files_not_lossy_overwrite, check_replaceable, check_screen_settings, create_dir, export_screens, first_screen_folders,
+    image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name,
+    screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
 };
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Assets",
             [],
             None,
-            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, artboardSize?: bool (Use Artboard Size: each file has the size of the artboard its art is on, as document.exportForScreens takes it), acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it (or, with artboardSize, at the size of its artboard), in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
+            "{assets?: [asset id…] (default all but the 3D assets, which assets.export3D writes), folder?, zip?, openLocation?, formats?, preset?, settings?, prefix?, subfolders?, folders? (as document.exportForScreens takes it), antiAlias?, richBlack?: bool (as document.exportForScreens takes it), artboardSize?: bool (Use Artboard Size: each file has the size of the artboard its art is on, as document.exportForScreens takes it), acknowledgeLoss?: bool (as document.exportForScreens takes it)} each asset's art alone, cropped to it (or, with artboardSize, at the size of its artboard), in every format row: document.exportForScreens {assets} at the document's export settings (document.exportSettings) under the ones given; with subfolders false and no folders given every file goes into the folder itself, mobile and density rows too (a saved subfolders false keeps a saved folder per format or item) → what document.exportForScreens returns (no folder: the files, or one zip, as dataBase64; warnings name a key in the rows or settings given that only another format takes, not one in the remembered settings). Leaves the remembered settings as they are (assets.settings.set changes them)",
             has_doc,
             export
         ),
@@ -407,6 +407,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let made = export.make()?;
     let Some(dir) = folder else { return Ok(made.returned()) };
     let paths = made.paths(dir);
+    check_replaceable(paths.iter().map(String::as_str))?;
     let replaced = replaced(s.replace_check.as_ref(), paths.iter().map(String::as_str));
     if !replaced.is_empty() {
         return Ok(replaces_reply(&replaced));

@@ -115,6 +115,9 @@ const EVERYWHERE: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
 /// Overlaps no other area, and is nothing in a union.
 const NOWHERE: Rect = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
+/// Round every page, with room to be made larger or turned.
+const PAST_ANY_PAGE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+
 impl TypeStroke {
     /// How far the stroke of glyphs whose ink is `ink` may reach (document space): around it, half the
     /// stroke's width, times the miter limit where its corners are mitered. [`EVERYWHERE`] when the pen
@@ -188,6 +191,15 @@ pub(crate) struct Look {
 }
 
 impl Look {
+    /// Take the family, style and version of `other` if it is in the same font of the file.
+    pub fn take_face(&mut self, other: &Look) {
+        if self.font == other.font {
+            self.family.clone_from(&other.family);
+            self.style.clone_from(&other.style);
+            self.version.clone_from(&other.version);
+        }
+    }
+
     /// Can a glyph drawn with `other` join a run drawn with this? Only a run drawn alike: fill,
     /// stroke and overprints. A glyph filled only never joins a run whose glyphs were also stroked
     /// over: it takes a stroke only when one is drawn over it later
@@ -338,8 +350,10 @@ pub(crate) struct TextLine {
     last_dir: Vec2,
     /// The last glyph's size (points).
     last_size: f64,
-    /// Each glyph's baseline origin, then where the last one ends.
+    /// Each glyph's origin, indexed by its slot or pen.
     baseline: Vec<Point>,
+    /// Indices of attached marks, whose origins are off the baseline.
+    baseline_marks: Vec<usize>,
     /// Runs of glyphs drawn alike: their look, how far the file raised them off the line's
     /// baseline (points, up; text rise, `Ts`), their text.
     runs: Vec<(Look, f64, String)>,
@@ -886,8 +900,16 @@ pub(crate) fn outlines_glyph(path: &BezPath, ink: Rect, area: &OutlineArea) -> b
 pub(crate) struct LineFacts {
     /// [`TextLine::ink`].
     pub ink: Vec<Rect>,
+    /// The box of what its glyphs and the strokes over them paint, including strokes taken off the line
+    /// ([`TextLine::split_strokes`]) and the ink of invisible glyphs (text rendering mode 3).
+    /// Of a glyph within the page's crop box it may tell more.
+    /// `None` for a line whose text isn't all [drawn by outlines](TextLine::outlines_draw_text), for
+    /// slanted type whose strokes stay on its characters, and for a line without ink.
+    pub painted: Option<Rect>,
     /// [`TextLine::turned_ink`].
     pub ink_turned: Vec<OrientedBox>,
+    /// [`TextLine::undrawn_ink`].
+    pub undrawn_ink: Vec<Rect>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
@@ -979,8 +1001,12 @@ impl LineStrokes {
     /// ([`DrawnLine::place`]). Where one of them can't be, those of its layer are one object with
     /// all the text of the line, which is set as the line is: each layer makes at most one.
     pub fn finish(self, t: &TextObject, facts: &LineFacts) -> Vec<(TextObject, f32, LineFacts)> {
-        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish()).collect() };
+        // Only type of a text object with text knockout on is compared by its undrawn ink.
+        let compared = facts.knockout_object.is_some();
+        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish_told(compared)).collect() };
         let (of, layers) = *of;
+        // The line knows which of its text the glyphs draw and where it is laid out, which its pieces don't.
+        let undrawn = if compared { of.undrawn_text() } else { vec![] };
         let line = DrawnLine::of(t, facts);
         // The layer that is one object, and where the objects of the layer finished last start.
         let mut whole = None;
@@ -995,20 +1021,23 @@ impl LineStrokes {
             }
             let opacity = stroke.opacity;
             let Some(from) = stroke.over_from else {
-                finished.extend(stroke.finish());
+                finished.extend(stroke.finish_told(compared));
                 continue;
             };
+            let to = stroke.runs.iter().fold(from, |to, (.., text)| to.saturating_add(text.chars().count()));
             let Some((mut stroke, _, mut told)) = stroke.finish() else { continue };
             if let Some(back) = line.place(&mut stroke, from) {
                 if let Some(spacing) = &mut told.respace {
                     spacing.back = back;
                 }
                 told.over_from = Some(from);
+                let first = undrawn.partition_point(|(chars, _)| chars.end <= from);
+                told.undrawn_ink = undrawn.iter().skip(first).take_while(|(chars, _)| chars.start < to).map(|(_, ink)| *ink).collect();
                 finished.push((stroke, opacity, told));
                 continue;
             }
             finished.truncate(last.1);
-            finished.extend(of.stroked_whole(&layers, layer).finish());
+            finished.extend(of.stroked_whole(&layers, layer).finish_told(compared));
             whole = Some(layer);
         }
         finished
@@ -1148,6 +1177,7 @@ impl TextLine {
             last_dir: at.dir,
             last_size: at.size,
             baseline: vec![],
+            baseline_marks: vec![],
             runs: vec![],
             last_start: 0,
             text_bytes: 0,
@@ -1297,6 +1327,13 @@ impl TextLine {
         }
     }
 
+    /// Set the runs in the font of `look` in the face it names ([`Look::take_face`]).
+    pub fn take_face(&mut self, look: &Look) {
+        for (run, ..) in &mut self.runs {
+            run.take_face(look);
+        }
+    }
+
     /// Whether the line holds any characters: without, its first one places it.
     pub fn has_text(&self) -> bool {
         !self.authored.is_empty()
@@ -1400,6 +1437,7 @@ impl TextLine {
             self.opacity = opacity;
             self.runs.clear();
             self.baseline.clear();
+            self.baseline_marks.clear();
             self.slots.clear();
             self.pens.clear();
             self.column = false;
@@ -1523,6 +1561,7 @@ impl TextLine {
             self.last_dir = at.dir;
             self.last_size = at.size;
             self.baseline.clear();
+            self.baseline_marks.clear();
             self.runs.clear();
             self.pens.clear();
         }
@@ -1620,6 +1659,46 @@ impl TextLine {
         self.last_closed = false;
         self.last_dir = at.dir;
         self.last_size = at.size;
+        self.baseline.push(at.origin);
+        true
+    }
+
+    /// Does a mark at `at` of the last letter of this line stay on it ([`push_mark`](Self::push_mark))? Not on
+    /// a curve, and not where it is set another way than the line.
+    pub fn takes_mark(&self, at: Placement, opacity: f32) -> bool {
+        let size = self.at.size.max(at.size);
+        let above = (at.origin - self.at.origin).dot(self.at.up()).abs();
+        self.has_text()
+            && !self.column
+            && self.upright.is_none()
+            && opacity == self.opacity
+            && at.dir.dot(self.at.dir) > 1.0 - 1e-9
+            && (at.slant - self.at.slant).abs() < 1e-3
+            && above < size * 1.5
+            && !self.curved()
+    }
+
+    /// Add a glyph without text or advance at `at` that is a mark of the letter before it, such as the dots
+    /// of an Arabic letter that its font draws apart. The line goes on from where it was before it. `false`:
+    /// it doesn't stay on the line ([`takes_mark`](Self::takes_mark)).
+    pub fn push_mark(&mut self, look: &Look, at: Placement, opacity: f32) -> bool {
+        self.flush_stroke();
+        if !self.takes_mark(at, opacity) {
+            return false;
+        }
+        if let Some((last, shift, _)) = self.runs.last()
+            && !last.takes(look)
+        {
+            self.runs.push((look.clone(), *shift, String::new()));
+            self.last_start = 0;
+        }
+        self.record_filled(look, at, TextContent::Pen);
+        self.record_pen(at, 0.0, None, TextContent::Pen);
+        self.visible_before = None;
+        self.sets_visible = false;
+        self.last_at = at;
+        self.last_closed = false;
+        self.baseline_marks.push(self.baseline.len());
         self.baseline.push(at.origin);
         true
     }
@@ -1908,6 +1987,36 @@ impl TextLine {
             ink.map_or(EVERYWHERE, |ink| ink.inflate(around, around))
         };
         self.runs.iter().enumerate().map(run_ink).collect()
+    }
+
+    /// The ink of each painted run of replacement text that the file's glyphs don't draw, as the type is
+    /// [laid out](Self::laid_inks): [`PAST_ANY_PAGE`] where that isn't known.
+    pub fn undrawn_ink(&self) -> Vec<Rect> {
+        self.undrawn_text().into_iter().map(|(_, ink)| ink).collect()
+    }
+
+    /// [`Self::undrawn_ink`], each with the characters of the line that the run holds.
+    fn undrawn_text(&self) -> Vec<(std::ops::Range<usize>, Rect)> {
+        let painted = |look: &Look| look.fill.is_some() || look.stroke.is_some();
+        let mut end = 0usize;
+        let run = |(undrawn, (look, _, text)): (bool, &(Look, f64, String))| {
+            let start = end;
+            end = end.saturating_add(text.chars().count());
+            (undrawn && painted(look) && !text.chars().all(is_space)).then_some(start..end)
+        };
+        let undrawn: Vec<Option<std::ops::Range<usize>>> = self.undrawn_runs().into_iter().zip(&self.runs).map(run).collect();
+        if undrawn.iter().all(Option::is_none) {
+            return vec![];
+        }
+        let laid = self.laid_inks();
+        let ink = |i: usize| laid.get(i).copied().filter(|ink| *ink != EVERYWHERE).unwrap_or(PAST_ANY_PAGE);
+        undrawn.into_iter().enumerate().filter_map(|(i, chars)| Some((chars?, ink(i)))).collect()
+    }
+
+    /// Whether glyphs with outlines draw all of the line's text, so that their ink is where the type
+    /// paints: none is of a Type 3 font, and no run holds replacement text that they don't draw.
+    pub fn outlines_draw_text(&self) -> bool {
+        !self.has_type3 && !self.undrawn_runs().contains(&true)
     }
 
     /// Which runs hold replacement text that the file's glyphs don't draw.
@@ -2320,10 +2429,17 @@ impl TextLine {
         self.last_dir.dot(self.at.dir) < 0.9986
     }
 
+    /// Which glyph origins belong to the baseline path.
+    fn on_baseline(glyphs: usize, marks: &[usize]) -> impl Iterator<Item = bool> + '_ {
+        let mut marks = marks.iter().copied().peekable();
+        (0..glyphs).map(move |glyph| marks.next_if_eq(&glyph).is_none())
+    }
+
     /// A smooth path through the glyphs' baseline origins and the end of the last glyph, an em
     /// further (Catmull-Rom through the points, as cubic Béziers).
     fn baseline_path(&self) -> Option<BezPath> {
-        let mut pts = self.baseline.clone();
+        let on_baseline = Self::on_baseline(self.baseline.len(), &self.baseline_marks);
+        let mut pts: Vec<_> = self.baseline.iter().copied().zip(on_baseline).filter_map(|(point, on)| on.then_some(point)).collect();
         // On past the end of the last glyph by an em, so rounding in the spacing doesn't push it
         // off the end of the path (where type on a path stops).
         pts.push(self.next);
@@ -2600,6 +2716,20 @@ impl TextLine {
         true
     }
 
+    /// [`Self::finish`], with its [`Self::undrawn_ink`] where type is `compared` by it.
+    pub fn finish_told(self, compared: bool) -> Option<(TextObject, f32, LineFacts)> {
+        let undrawn_ink = if compared { self.undrawn_ink() } else { vec![] };
+        self.finish().map(|(t, opacity, facts)| (t, opacity, LineFacts { undrawn_ink, ..facts }))
+    }
+
+    /// The distance along `at` from its origin to the baseline of the first glyph after leading spaces
+    /// in `t`, using `slots` in drawing order. Returns `None` if there are no leading spaces or no glyph position.
+    fn after_first_spaces(slots: &[Option<Slot>], baseline: &[Point], at: Placement, t: &TextObject) -> Option<f64> {
+        let spaces = t.runs.iter().flat_map(|run| run.text.chars()).take_while(|&c| vectorcraft_text::is_line_space(c)).count();
+        let slot = slots.get(spaces).copied().flatten().filter(|_| spaces > 0)?;
+        Some((*baseline.get(slot.glyph)? - at.origin).dot(at.dir))
+    }
+
     /// The point type object, its opacity and what else the line tells.
     pub fn finish(mut self) -> Option<(TextObject, f32, LineFacts)> {
         self.flush_stroke();
@@ -2710,32 +2840,44 @@ impl TextLine {
         let mut gaps: Vec<(usize, f64)> = spaces.iter().enumerate().filter(|(_, s)| s.2).map(|(i, s)| (s.0 + i, s.1)).collect();
         gaps.extend(self.drawn_spaces.iter().map(|&(b, width)| (b + spaces.iter().filter(|s| s.0 < b).count(), width)));
         gaps.sort_by_key(|&(b, _)| b);
+        let after_spaces = Self::after_first_spaces(&self.slots, &self.baseline, self.at, &t);
         if self.upright.is_none() {
             to_logical(&mut t, &self.authored, self.file_font.then_some(&mut self.slots), &self.file_glyph_text);
         }
         let angle = self.at.dir.atan2();
-        let origin = self.at.origin + self.at.dir * actual_advance;
+        // The spaces drawn at the left of a right-to-left line are those at its end, which take no room.
+        let ends_there = path.is_none() && t.para.direction == Some(ParaDirection::RightToLeft);
+        let after_spaces = after_spaces.filter(|_| ends_there);
+        let origin = self.at.origin + self.at.dir * after_spaces.unwrap_or(actual_advance);
         // The glyphs' tops lean along the baseline (+x), up being -y in the type's own space.
         t.xf = Affine::translate(origin.to_vec2()) * Affine::rotate(angle) * Affine::skew(-self.at.slant, 0.0);
-        // How far along the line the file put each glyph: along the path through them (one curve
-        // each), or along the baseline from the line's origin.
-        let along: Vec<f64> = match &path {
-            Some(bp) => std::iter::once(0.0)
-                .chain(bp.segments().scan(0.0, |d, seg| {
-                    *d += kurbo::ParamCurveArclen::arclen(&seg, 1e-3);
-                    Some(*d)
-                }))
-                .take(self.baseline.len())
-                .collect(),
+        // Keep one distance per glyph for its slot or pen. On a path, an attached mark shares
+        // the distance of its letter and uses no curve segment.
+        let (along, path_length): (Vec<f64>, _) = match &path {
+            Some(bp) => {
+                use kurbo::ParamCurveArclen;
+                let lengths = bp.segments().scan(0.0, |distance, seg| {
+                    *distance += seg.arclen(1e-3);
+                    Some(*distance)
+                });
+                let mut positions = std::iter::once(0.0).chain(lengths);
+                let mut distance = 0.0;
+                let along = Self::on_baseline(self.baseline.len(), &self.baseline_marks)
+                    .map(|on| {
+                        if on {
+                            distance = positions.next().unwrap_or(distance);
+                        }
+                        distance
+                    })
+                    .collect();
+                // The next segment ends at the end of the last glyph.
+                (along, positions.next())
+            }
             None => {
                 let direction = if self.upright.is_some() { -self.at.up() } else { self.at.dir };
-                self.baseline.iter().map(|p| (*p - origin).dot(direction)).collect()
+                (self.baseline.iter().map(|p| (*p - origin).dot(direction)).collect(), None)
             }
         };
-        // Evenly spaced type on a path keeps its length along the path: the path runs through the
-        // glyphs' origins, one curve each, to the end of the last glyph.
-        let path_length =
-            path.as_ref().map(|path| path.segments().take(self.baseline.len()).map(|seg| kurbo::ParamCurveArclen::arclen(&seg, 1e-3)).sum());
         let start = match self.upright {
             // Vertical point type (a column, or a single upright glyph) is anchored at the top
             // centre of its first em box.
@@ -2765,8 +2907,15 @@ impl TextLine {
         let gaps: Vec<(usize, f64)> =
             if path.is_none() && t.para.direction.is_none() { gaps.into_iter().filter(|(b, _)| *b < total).collect() } else { vec![] };
         let keeps_end = self.drawn_to > 0 || self.authored.last() == Some(&true);
+        let undrawn = if after_spaces.is_some() {
+            t.runs.iter().rev().flat_map(|run| run.text.chars().rev()).take_while(|&c| vectorcraft_text::is_line_space(c)).count()
+        } else if keeps_end {
+            undrawn_end(&t, self.end_spaces, self.visible_spaces)
+        } else {
+            0
+        };
         let s = Spacing {
-            undrawn: if keeps_end { undrawn_end(&t, self.end_spaces, self.visible_spaces) } else { 0 },
+            undrawn,
             runs: t.runs.clone(),
             slots: std::mem::take(&mut self.slots),
             along: t.para.direction.is_none().then_some(along),
@@ -2968,10 +3117,13 @@ impl Spacing {
 /// glyphs draw `end` characters of it and `visible` of them before a horizontal line's length ends:
 /// a column, and type on a path, is measured to the end of its last glyph. Whitespace the file's
 /// mappings give at the end was dropped, so only that of an ActualText is left, or a stroked space its
-/// font draws ([`TextLine::drawn_to`]).
+/// font draws ([`TextLine::drawn_to`]). A right-to-left line ends at the left, where its length takes in a
+/// no-break space.
 fn undrawn_end(t: &TextObject, end: usize, visible: usize) -> usize {
     let measured = if t.vertical || matches!(t.kind, TextKind::OnPath { .. }) { end } else { visible };
-    t.plain_text().chars().rev().take_while(|c| c.is_whitespace()).count().saturating_sub(measured)
+    let right_to_left = t.para.direction == Some(ParaDirection::RightToLeft);
+    let left_out = |c: char| if right_to_left { vectorcraft_text::is_line_space(c) } else { c.is_whitespace() };
+    t.plain_text().chars().rev().take_while(|&c| left_out(c)).count().saturating_sub(measured)
 }
 
 /// Space `t` (whose runs are `s`'s, unspaced) as the file did ([`Spacing`]): each glyph where the
@@ -3831,34 +3983,56 @@ fn is_style(s: &str) -> bool {
     reached.last().copied().unwrap_or(false)
 }
 
+/// The parts of the line `chars` (each with the index of its run) that stay as they are when the line is
+/// put in logical order: each character that a glyph's own mapping gave, and each run of `authored`
+/// characters, the replacement text of one ActualText span, which is in logical order already.
+fn ordered_units(chars: &[(char, usize)], authored: &[bool]) -> Vec<std::ops::Range<usize>> {
+    let mut units: Vec<std::ops::Range<usize>> = Vec::with_capacity(chars.len());
+    let mut last = None;
+    for (i, &(_, run)) in chars.iter().enumerate() {
+        let span = authored.get(i).copied().unwrap_or(false).then_some(run);
+        match units.last_mut() {
+            Some(unit) if span.is_some() && span == last => unit.end = i + 1,
+            _ => units.push(i..i + 1),
+        }
+        last = span;
+    }
+    units
+}
+
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
-/// back in logical order, with the paragraph direction that shows it as drawn.
+/// back in logical order, with the paragraph direction that shows it as drawn and its brackets as they are
+/// typed. The replacement text of an ActualText span is `authored`: it moves whole. A bracket without a
+/// partner is settled last, by where the line as it is read has it.
 fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>, file_glyph_text: &HashMap<usize, String>) {
-    let Some((mut order, rtl)) = vectorcraft_text::logical_order(&t.plain_text()) else { return };
+    let plain = t.plain_text();
+    let Some((_, right_to_left)) = vectorcraft_text::logical_order(&plain) else { return };
     let mut chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
-    if authored.contains(&true) {
-        // Explicit spans are logical-order islands. Reconstruct each ordinary stretch on
-        // either side independently; never reverse authored Arabic or its joiners again.
-        order.clear();
-        let mut start = 0;
-        while start < chars.len() {
-            let actual = authored.get(start).copied().unwrap_or(false);
-            let end = (start + 1..chars.len()).find(|&i| authored.get(i).copied().unwrap_or(false) != actual).unwrap_or(chars.len());
-            let text: String = chars.get(start..end).unwrap_or_default().iter().map(|(c, _)| c).collect();
-            if !actual && let Some((local, _)) = vectorcraft_text::logical_order(&text) {
-                order.extend(local.into_iter().map(|i| start + i));
-            } else {
-                order.extend(start..end);
-            }
-            start = end;
+    let units = ordered_units(&chars, authored);
+    let unit_text = |unit: &std::ops::Range<usize>| -> String { chars.get(unit.clone()).unwrap_or_default().iter().map(|(c, _)| c).collect() };
+    let texts: Vec<String> = units.iter().map(unit_text).collect();
+    // Without right-to-left units, a span of left-to-right text has a few right-to-left letters.
+    let read = vectorcraft_text::reading_order(&texts).unwrap_or_else(|| vectorcraft_text::ReadingOrder {
+        order: (0..units.len()).collect(),
+        right_to_left,
+        turned: vec![],
+    });
+    let mut order: Vec<usize> = read.order.iter().filter_map(|&unit| units.get(unit)).flat_map(Clone::clone).collect();
+    let mut turned = vec![false; chars.len()];
+    for (unit, right_to_left) in units.iter().zip(read.turned) {
+        if let Some(turned) = turned.get_mut(unit.start) {
+            *turned = right_to_left && authored.get(unit.start) != Some(&true);
         }
     }
+    let direction = if read.right_to_left { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight };
+    let mut unpaired = crate::import::type_pairs(&mut chars, &turned, authored);
     if let Some(slots) = slots
         && slots.len() == chars.len()
         && order.len() == chars.len()
     {
-        order = reorder_file_glyphs(slots, order, &mut chars, file_glyph_text);
+        order = reorder_file_glyphs(slots, order, &mut chars, &mut unpaired, file_glyph_text);
     }
+    crate::import::type_unpaired(&mut chars, &order, &unpaired, direction);
     let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
     for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
         match runs.last_mut() {
@@ -3868,14 +4042,16 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
     }
     let runs = runs.into_iter().filter_map(|(i, text)| Some(TextRun { text, style: t.runs.get(i)?.style.clone(), inline: None })).collect();
     t.runs = runs;
-    t.para.direction = Some(if rtl { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight });
+    t.para.direction = Some(direction);
 }
 
-/// Keep each file glyph together while applying the logical order to its characters.
+/// Keep each file glyph together while applying the logical order to its characters. Those that its character
+/// map gives are typed already, so none of them stays `unpaired`.
 fn reorder_file_glyphs(
     slots: &mut Vec<Option<Slot>>,
     order: Vec<usize>,
     chars: &mut [(char, usize)],
+    unpaired: &mut [bool],
     file_glyph_text: &HashMap<usize, String>,
 ) -> Vec<usize> {
     let mut glyph_start = vec![None; slots.len()];
@@ -3909,6 +4085,7 @@ fn reorder_file_glyphs(
             if let Some(text) = file_glyph_text.get(&slot.glyph) {
                 for (index, character) in (start..start + slot.characters).zip(text.chars()) {
                     chars[index].0 = character;
+                    unpaired[index] = false;
                 }
             } else {
                 indices[offset..].sort_unstable_by_key(|&j| logical_position[j]);
@@ -3922,6 +4099,77 @@ fn reorder_file_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_text_moves_whole_among_the_letters_of_its_line() {
+        let mut text = TextObject::point(Point::ORIGIN, "(א(ב", CharStyle::default());
+        to_logical(&mut text, &[false, false, true, true], None, &HashMap::new());
+        assert_eq!(text.plain_text(), "(בא)", "only the bracket of the ordinary stretch is turned");
+    }
+
+    /// Each span is a run of its own, and the last one drawn, on the right, is read first.
+    #[test]
+    fn spans_next_to_each_other_are_read_from_the_right() {
+        let read = |runs: &[(&str, bool)]| {
+            let mut text = TextObject::point(Point::ORIGIN, "", CharStyle::default());
+            text.runs = runs.iter().map(|(run, _)| TextRun { text: (*run).into(), style: CharStyle::default(), inline: None }).collect();
+            let authored: Vec<bool> = runs.iter().flat_map(|(run, authored)| run.chars().map(|_| *authored)).collect();
+            to_logical(&mut text, &authored, None, &HashMap::new());
+            (text.plain_text(), text.para.direction)
+        };
+        let right_to_left = Some(ParaDirection::RightToLeft);
+        assert_eq!(read(&[("םו", false), ("לש", true), ("בא", true), (" ", false), ("ג", true)]), ("ג באלשום".into(), right_to_left));
+        assert_eq!(read(&[("12", true), (" ", false), ("ב", true), ("א", false)]), ("אב 12".into(), right_to_left));
+        assert_eq!(read(&[("PDF ", false), ("שלום עולם", true)]), ("שלום עולם PDF".into(), right_to_left), "all its letters count");
+        assert_eq!(read(&[("ab א", true), (" c", false)]), ("ab א c".into(), Some(ParaDirection::LeftToRight)));
+    }
+
+    /// `visual` as a line of type is read, its characters at `authored` from an ActualText.
+    fn read(visual: &str, authored: &[usize]) -> String {
+        let mut text = TextObject::point(Point::ORIGIN, visual, CharStyle::default());
+        let flags: Vec<bool> = (0..visual.chars().count()).map(|i| authored.contains(&i)).collect();
+        to_logical(&mut text, &flags, None, &HashMap::new());
+        text.plain_text()
+    }
+
+    /// A bracket without a partner is the one that the layout draws as the file does, in the line as it is
+    /// read: with the number on the right, only a line that is read from the right is drawn so.
+    #[test]
+    fn an_unpaired_bracket_is_typed_as_the_line_draws_it() {
+        assert_eq!(read("Aא(1", &[]), "1)אA");
+        assert_eq!(read("Aא«1", &[]), "1»אA");
+        assert_eq!(read("(א", &[]), "א)");
+        assert_eq!(read(")א(", &[]), ")א(");
+        assert_eq!(read("A(א", &[0]), "A(א");
+        // On the right of right-to-left authored text it is read first.
+        assert_eq!(read("שלום(", &[0, 1, 2, 3]), ")שלום");
+        // As drawn, the two would make a pair in the line as it is read, and as typed they don't.
+        assert_eq!(read("אA)A(", &[]), ")A)Aא");
+        assert_eq!(read("א)A(A", &[]), "A(A(א");
+    }
+
+    #[test]
+    fn paired_brackets_stay_a_pair() {
+        assert_eq!(read("Aא(1)", &[]), "(1)אA");
+        // The line has more right-to-left letters, so it is read from the right.
+        assert_eq!(read("Aאב «1» 2", &[]), "2 «1» באA");
+        assert_eq!(read("Aאב »1« 2", &[]), "2 »1« באA");
+        assert_eq!(read("A(אbב)", &[0, 3]), "A(אbב)");
+        assert_eq!(read("abc (םולש)", &[0, 1, 2, 3]), "abc (שלום)");
+        // The word between them is authored, and they are drawn around it.
+        assert_eq!(read("(שלום)", &[1, 2, 3, 4]), "(שלום)");
+        // The first one is authored too.
+        assert_eq!(read("A (א) ב", &[0, 1, 2, 3, 6]), "A (א) ב");
+    }
+
+    /// The character map of a glyph gives its bracket as it is typed.
+    #[test]
+    fn a_retained_ligature_keeps_its_unpaired_bracket() {
+        let mut text = TextObject::point(Point::ORIGIN, "(אב", CharStyle::default());
+        let mut slots = vec![Some(Slot { glyph: 0, advance: None, characters: 2 }), None, Some(Slot { glyph: 1, advance: None, characters: 1 })];
+        to_logical(&mut text, &[false; 3], Some(&mut slots), &HashMap::from([(0, "א)".into())]));
+        assert_eq!(text.plain_text(), "בא)");
+    }
 
     #[test]
     fn a_retained_mixed_direction_ligature_keeps_its_cmap_order() {
@@ -4196,6 +4444,59 @@ mod tests {
         (look, TypeStroke { paint: black, width: 1.0, cap, join, miter_limit: 10.0, dash: None, round_pen: true, opacity: None })
     }
 
+    #[test]
+    fn a_no_break_space_at_the_left_of_rtl_text_counts_toward_its_length() {
+        let (look, _) = filled_and_stroke();
+        let at = |x| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let mut line = TextLine::new(at(20.0), 1.0);
+        line.file_font = true;
+        assert!(line.push(&look, at(20.0), 1.0, 5.0, "\u{a0}"));
+        assert!(line.push(&look, at(25.0), 1.0, 10.0, "ם"));
+        assert!(line.push_content(&look, at(35.0), 1.0, 10.0, TextContent::Actual("ש")));
+        line.note_spaces(None);
+        let (text, _, facts) = line.finish().unwrap();
+        assert_eq!(text.plain_text(), "שם\u{a0}");
+        assert_eq!(text.para.direction, Some(ParaDirection::RightToLeft));
+        let spacing = facts.respace.unwrap();
+        assert_eq!(spacing.undrawn, 0);
+    }
+
+    #[test]
+    fn a_mark_does_not_bend_the_baseline_path_of_later_type() {
+        let (look, _) = filled_and_stroke();
+        let at = |x, y| Placement { origin: Point::new(x, y), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let letter = at(20.0, 100.0);
+        let mark = at(26.0, 87.0);
+        let turned = Placement { dir: Vec2::from_angle(0.1), ..at(30.0, 100.0) };
+        let finish = |with_mark| {
+            let mut line = TextLine::new(letter, 1.0);
+            line.file_font = true;
+            assert!(line.push_content(&look, letter, 1.0, 10.0, TextContent::Actual("a")));
+            if with_mark {
+                assert!(line.push_mark(&look, mark, 1.0));
+            }
+            assert!(line.push(&look, turned, 1.0, 10.0, "b"));
+            let (text, _, facts) = line.finish().unwrap();
+            let TextKind::OnPath { path, .. } = text.kind else { panic!("expected type on a path") };
+            let spacing = facts.respace.unwrap();
+            let slot = spacing.slots[1].unwrap();
+            (path.to_bezpath(), spacing.along.unwrap()[slot.glyph], spacing.length)
+        };
+        assert_eq!(finish(true), finish(false));
+    }
+
+    /// Outlines draw all of a line's text unless a glyph of it is of a Type 3 font, which has none.
+    #[test]
+    fn a_type3_glyph_leaves_the_ink_of_a_line_unknown() {
+        let at = Placement { origin: Point::new(100.0, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        let (look, _) = filled_and_stroke();
+        let mut line = TextLine::new(at, 1.0);
+        assert!(line.push_upright(&look, at, 1.0, Upright { top: Point::new(100.0, 82.0) }, "a"));
+        assert!(line.outlines_draw_text());
+        line.has_type3 = true;
+        assert!(!line.outlines_draw_text());
+    }
+
     /// Type of its own stroked in a column after a span whose see-through stroke it may touch is a
     /// line of its characters and glyphs over that stroke, with the space read from a gap between
     /// them.
@@ -4303,6 +4604,46 @@ mod tests {
                 let inks = [ink(0.0), ink(8.0), ink(8.0 + gap)];
                 assert_eq!(line.layers_that_touch(&layers, &inks), [touch], "ink {gap} points apart, round pen: {round_pen}");
             }
+        }
+    }
+
+    /// Strokes taken off apart from each other have the ink of their own replacement text alone, and those with
+    /// all the text of the line have the ink of all of it.
+    #[test]
+    fn strokes_apart_have_the_ink_of_their_own_undrawn_text() {
+        use TextContent::{Actual, Divided};
+        let at = |x: f64| Placement { origin: Point::new(x, 100.0), dir: Vec2::new(1.0, 0.0), size: 20.0, h_scale: 100.0, slant: 0.0 };
+        for (drawn, stroked, want) in [
+            (false, vec![0.0, 40.0], vec![("a", Some(0), 0..1), ("c", Some(2), 2..3)]),
+            (false, vec![0.0, 20.0, 40.0], vec![("abc", None, 0..3)]),
+            // The glyphs draw their text, so its own ink tells where the strokes are.
+            (true, vec![0.0, 40.0], vec![("a", Some(0), 0..0), ("c", Some(2), 0..0)]),
+        ] {
+            let (look, stroke) = filled_and_stroke();
+            let mut line = TextLine::new(at(0.0), 1.0);
+            for (x, content) in [(0.0, Actual("a")), (20.0, Divided("b")), (40.0, Divided("c"))] {
+                assert!(line.push_content(&look, at(x), 1.0, 20.0, content), "the glyph at {x}");
+                if drawn {
+                    line.note_span_glyph(content.text(), content.text());
+                }
+            }
+            for x in &stroked {
+                assert!(line.stroke_actual(1, at(*x), 0.5, stroke.clone(), false), "the stroke at {x}");
+            }
+            line.flush_stroke();
+            let all = line.undrawn_text();
+            let strokes = line.split_strokes();
+            let (t, _, facts) = line.finish().unwrap();
+            let facts = LineFacts { knockout_object: Some(0), ..facts };
+            let told: Vec<(String, Option<usize>, Vec<Rect>)> =
+                strokes.finish(&t, &facts).into_iter().map(|(t, _, told)| (t.plain_text(), told.over_from, told.undrawn_ink)).collect();
+            let of = |chars: std::ops::Range<usize>| -> Vec<Rect> {
+                all.iter().filter(|(own, _)| own.start < chars.end && own.end > chars.start).map(|(_, ink)| *ink).collect()
+            };
+            let want: Vec<(String, Option<usize>, Vec<Rect>)> =
+                want.into_iter().map(|(text, from, chars)| (text.to_string(), from, of(chars))).collect();
+            assert_eq!(all.is_empty(), drawn, "{all:?}");
+            assert_eq!(told, want, "strokes at {stroked:?}, drawn: {drawn}");
         }
     }
 

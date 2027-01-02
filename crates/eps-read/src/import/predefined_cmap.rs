@@ -153,7 +153,7 @@ pub fn japanese_code(c: char, selector: Option<char>) -> Option<u16> {
         let one_byte = [0x09].into_iter().chain(0x20..=0x80).chain(0xa0..=0xdf);
         for code in one_byte.chain(0x8140..=0x9ffc).chain(0xe040..=0xfcfc) {
             let [high, low] = u16::to_be_bytes(code);
-            let Decoded { text, codes } = if high == 0 { map.codes(&[low]) } else { map.codes(&[high, low]) };
+            let Decoded { text, codes, .. } = if high == 0 { map.codes(&[low]) } else { map.codes(&[high, low]) };
             if !matches!(codes.as_slice(), [(value, _)] if *value == u32::from(code)) {
                 continue;
             }
@@ -179,6 +179,8 @@ pub fn japanese_code(c: char, selector: Option<char>) -> Option<u16> {
 pub(super) struct Decoded {
     pub text: String,
     pub codes: Vec<(u32, usize)>,
+    /// Which of the codes, in order, have a glyph name that says no character and are read as Latin-1.
+    pub unread_names: Vec<usize>,
 }
 
 impl Decoded {
@@ -188,6 +190,11 @@ impl Decoded {
         self.text.extend(chars);
         let n = self.text.get(before..).map_or(0, |added| added.chars().count());
         self.codes.push((code, n));
+    }
+
+    /// Does the glyph name of the code at `i` say no character?
+    pub(super) fn is_unread(&self, i: usize) -> bool {
+        self.unread_names.binary_search(&i).is_ok()
     }
 }
 

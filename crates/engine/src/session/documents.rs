@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{ChangedMasks, Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
+use crate::action_art::document_of;
+
 use super::{
     Arc, Clipboard, Color, CommandInfo, DocState, Document, DrawMode, EngineError, GradientPaint, Journal, NodeKind, PaintDefaults, Prefs, Result,
     Session, ViewInfo, cmd, command_specs, file_access,
@@ -114,6 +116,7 @@ impl Session {
             preview_count: 0,
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
+            keyboard_increment_override: None,
             caps_lock: false,
             caps_lock_set: false,
             can_invert_text_selection: false,
@@ -126,6 +129,7 @@ impl Session {
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
+            region_paper: vectorcraft_pdf::Media::Letter,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,
@@ -136,6 +140,7 @@ impl Session {
             stop_pick: None,
             freeform_point_pick: None,
             held_input: Default::default(),
+            held_hover: None,
             input_count: 0,
             edit_started_by: None,
             settling_tool_edit: false,
@@ -159,6 +164,7 @@ impl Session {
             suppress_step_subject: false,
             replaying: false,
             drawn_by_hand: false,
+            updating_changed_links: false,
             shape_drawn: false,
             prefs_resets: Vec::new(),
             setter: vectorcraft_doc::process_setting::Setter::unique(),
@@ -239,6 +245,9 @@ impl Session {
             action_art: None,
             step_art: Vec::new(),
             rotate_pivot_rel: None,
+            step_origins: Vec::new(),
+            watched_effects: Default::default(),
+            replaced_effects: Vec::new(),
             closed: Default::default(),
             batch_step_prefix: None,
             restoring_selection: false,
@@ -312,9 +321,10 @@ impl Session {
             link_stamps: Default::default(),
             newer_link_updates: Default::default(),
             link_scan: None,
+            link_comparison: None,
             link_update_asked: Default::default(),
             plate_scan: None,
-            plate_scan_requested: false,
+            link_checks_requested: false,
             preflight_print_art: Default::default(),
             global_edit_options: Default::default(),
             select_similar: crate::cmd::SIMILAR[0].0,
@@ -345,6 +355,7 @@ impl Session {
             script_prints: Vec::new(),
             script_workspaces: None,
             script_workspace_changes: Vec::new(),
+            saving_files: Vec::new(),
             window_views: vec![],
             script_copy_first: cfg!(target_arch = "wasm32"),
         }
@@ -401,6 +412,21 @@ impl Session {
 
     pub fn active_mut(&mut self) -> Option<&mut DocState> {
         self.active.and_then(|i| self.docs.get_mut(i))
+    }
+
+    /// The active document with its content now, to compare with [`Session::active_has_content`].
+    pub fn active_content_stamp(&self) -> Option<crate::ContentStamp> {
+        self.active().map(DocState::content_stamp)
+    }
+
+    /// Whether the active document is still the one `stamp` was taken of, with the same content
+    /// ([`DocState::has_content`]); for `None`, whether still no document is active.
+    pub fn active_has_content(&self, stamp: Option<&crate::ContentStamp>) -> bool {
+        match (self.active(), stamp) {
+            (Some(st), Some(stamp)) => st.has_content(stamp),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     pub fn doc(&self) -> Result<&DocState> {
@@ -792,7 +818,8 @@ impl Session {
         // The document can be in the back, or no command can be under way.
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
         st.change_unsaved(|doc| {
-            let before = (cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty()).then(|| doc.clone());
+            let compared = cmd::tile_fit::has_fitted_tiles(doc) || cmd::repeater::stored_art_has_wrap(doc) || !doc.graph_designs.is_empty();
+            let before = compared.then(|| doc.clone());
             let doc = Arc::make_mut(doc);
             let mut masks = ChangedMasks::default();
             for tree in text_trees_mut(doc) {
@@ -807,6 +834,8 @@ impl Session {
             }
             if let Some(before) = &before {
                 refit_graphs(before, doc);
+                // The graphs in tiles and symbols have their new size now.
+                cmd::tile_fit::follow_measuring(before, doc);
             }
         });
         if st.interaction.is_none() {
@@ -819,7 +848,8 @@ impl Session {
     /// in this session or another of the process) → whether some of it still waits, so the app looks
     /// again. It is a change that is not an edit: no undo step, and a saved document stays saved.
     /// Only what measuring changes is replaced, and live Repeater backdrops that may draw text are
-    /// sampled again. Only threads with a frame that changed flow again, and after a change of the
+    /// sampled again. A document that draws no type keeps its revision, so that work started on it
+    /// goes on. Only threads with a frame that changed flow again, and after a change of the
     /// packs those with type in a language that hyphenates with one; only area type on a layer that
     /// changed takes new wrap shapes, as after an edit. A document with an interaction open (a
     /// drag, a dialog's preview, typing) waits until it ends, and every document waits while a
@@ -843,10 +873,11 @@ impl Session {
     /// last changed ([`Session::poll_fonts`]). Typing that keeps the active document from it is kept
     /// first, as one undo step; under another interaction, the document on show is laid out. While a
     /// script, a plug-in call or a tool holds the documents, they stay as they are, and a copy laid out
-    /// in the fonts now is written ([`Session::with_layout_now`]).
+    /// in the fonts now is written ([`Session::with_layout_now`]). An error, with the documents as they
+    /// were, when the work around it is canceled while it waits.
     pub fn finish_fonts(&mut self) -> Result<()> {
         if self.awaits_fonts() {
-            vectorcraft_text::FontDb::global().wait_for_installed();
+            vectorcraft_text::FontDb::global().wait_for_installed_or_cancel()?;
         }
         self.poll_fonts();
         if self.holds_type_layout() {
@@ -860,6 +891,21 @@ impl Session {
             self.measure_type_in_fonts_now(false);
         }
         Ok(())
+    }
+
+    /// [`Session::finish_fonts`], which does not wait for the installed fonts where lookups do not
+    /// ([`vectorcraft_text::FontWait::not_waiting`]) → whether the active document is laid out in the
+    /// fonts now, or draws no type. Work that is given the document and applies only while it keeps its
+    /// revision starts once it is: until then the end of the fonts' first scan, or of what holds the
+    /// type as it is ([`Session::poll_fonts`]), can give the document a new one. The call starts the
+    /// scan unless something did before.
+    pub fn try_finish_fonts(&mut self) -> Result<bool> {
+        let loading = vectorcraft_text::FontDb::global().answers_without_installed();
+        if !loading {
+            self.finish_fonts()?;
+        }
+        let laid_out = !loading && !self.type_out_of_date();
+        Ok(laid_out || self.active().is_none_or(|st| !follows_fonts(&st.doc)))
     }
 
     /// Whether the active document's type was measured before the fonts last changed. Laying it out
@@ -926,7 +972,7 @@ impl Session {
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
-            self.type_wrap_warnings.retain(|uid, _| self.docs.iter().any(|st| st.uid == *uid));
+            self.type_wrap_warnings.retain(|key, _| self.docs.iter().any(|st| document_of(st) == *key));
         }
         let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
         self.note_font_reflow_selection_loss(selection_lost);
@@ -938,6 +984,20 @@ impl Session {
             log::warn!("{}", cmd::FONT_REFLOW_SELECTION_WARNING);
             self.font_reflow_selection_lost.insert(uid);
         }
+    }
+
+    /// Runs `follow`, which keeps up with type that was just laid out again, such as the selection of its
+    /// characters → its result. The revisions it gives the active document are no edit either
+    /// ([`DocState::revision_but_for_type`]).
+    pub(crate) fn follow_type_layout<T>(&mut self, follow: impl FnOnce(&mut Session) -> T) -> T {
+        let before = self.active().map(|st| (st.uid, st.revision_but_for_type()));
+        let result = follow(self);
+        if let Some((uid, before)) = before
+            && let Some(st) = self.active_mut().filter(|st| st.uid == uid)
+        {
+            st.type_revisions += st.revision_but_for_type().saturating_sub(before);
+        }
+        result
     }
 
     /// Poll the font layout and report a selection that could not follow the reflowed text, so the
@@ -952,8 +1012,8 @@ impl Session {
     /// type was last measured in changed fonts, for the window's status bar and the replies of commands
     /// that change the fonts.
     pub fn take_type_wrap_warning(&mut self) -> Option<&'static str> {
-        let uid = self.active()?.uid;
-        self.type_wrap_warnings.remove(&uid)
+        let key = document_of(self.active()?);
+        self.type_wrap_warnings.remove(&key)
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
@@ -975,14 +1035,27 @@ impl Session {
         let (active_changed, waits) = self.measure_type_in_fonts_now(true);
         self.follow_bookmarks();
         let selection_lost = if active_changed && notify {
-            self.notify_text_tool("text.relayout");
-            let lost = cmd::restore_font_reflow_selection(self, before);
+            let lost = self.follow_font_reflow_selection(before);
             self.after_command(None);
             lost
         } else {
             false
         };
         (active_changed, waits, selection_lost)
+    }
+
+    /// Lay out type in the current fonts before a script reads it, keeping the Type tool's selection.
+    pub(crate) fn measure_type_for_script(&mut self) {
+        let before = cmd::font_reflow_selection(self);
+        if self.measure_type_in_fonts_now(false).0 {
+            let selection_lost = self.follow_font_reflow_selection(before);
+            self.note_font_reflow_selection_loss(selection_lost);
+        }
+    }
+
+    fn follow_font_reflow_selection(&mut self, before: Option<(NodeId, usize, usize)>) -> bool {
+        self.notify_text_tool("text.relayout");
+        cmd::restore_font_reflow_selection(self, before)
     }
 
     /// Measure the type of each open document measured before the fonts last changed, in the
@@ -1014,11 +1087,12 @@ impl Session {
             match crate::guard::catch_panic(|| measure_document(st, now)) {
                 Ok((changed, warning)) => {
                     active_changed |= changed && self.active == Some(index);
-                    let uid = st.uid;
+                    let key = document_of(st);
                     if let Some(warning) = warning {
-                        self.type_wrap_warnings.insert(uid, warning);
-                    } else if changed {
-                        self.type_wrap_warnings.remove(&uid);
+                        self.type_wrap_warnings.insert(key, warning);
+                    } else if changed && self.type_wrap_warnings.contains_key(&key) && cmd::textwrap::wrapped_now(&st.doc) {
+                        // Other changed type says nothing of the shapes that the warning is about.
+                        self.type_wrap_warnings.remove(&key);
                     }
                 }
                 Err(_) => st.measuring_failed(kept, now),
@@ -1165,6 +1239,7 @@ impl Session {
         st.also_imported_from = old.also_imported_from.clone();
         st.import_losses = old.import_losses.clone();
         st.source_file = old.source_file.clone();
+        st.own_file = old.own_file.clone();
         st.other_losses = old.other_losses.clone();
         st.view = old.view.clone();
         st.new_type_attrs.clone_from(old.chosen_new_type_attrs());
@@ -1254,7 +1329,7 @@ impl Session {
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
-            self.type_wrap_warnings.remove(&uid);
+            self.type_wrap_warnings.retain(|key, _| key.0 != uid);
         }
         // Fonts from the document's own files that another open document is drawn in stay with that one.
         cmd::documentfonts::hand_over(&mut self.docs, index);
@@ -1320,7 +1395,13 @@ impl DocState {
         self.threads_wait_for_packs |= measured_before_packs(&kept);
         self.doc = kept;
         self.doc.type_measured.set(now);
+        self.count_type_revision();
+    }
+
+    /// Count a revision that only laid type out again ([`DocState::revision_but_for_type`]).
+    fn count_type_revision(&mut self) {
         self.revision += 1;
+        self.type_revisions += 1;
     }
 }
 
@@ -1347,13 +1428,11 @@ fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId>
 /// Measure the type of `st`'s document in the fonts and with the Language packs now
 /// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
 /// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
-/// document is left as it is, marked measured. Also the warning of [`measure_type`].
+/// document is left as it is, marked measured. The document gets a new revision when it changed and
+/// when it [`follows_fonts`]. Also the warning of [`measure_type`].
 fn measure_document(st: &mut DocState, now: u64) -> (bool, Option<&'static str>) {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
-    // The canvas redraws type in the fonts now either way: a face may draw differently in the
-    // same measurements.
-    st.revision += 1;
     let (mut changed, mut warning) = (false, None);
     let threads_wait = st.threads_wait_for_packs;
     st.change_unsaved(|doc| (changed, warning) = measure_type(doc, threads_wait));
@@ -1363,7 +1442,26 @@ fn measure_document(st: &mut DocState, now: u64) -> (bool, Option<&'static str>)
     });
     st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
-    (changed || sampled_changed, warning)
+    let changed = changed || sampled_changed;
+    // The canvas redraws type that measures as it did too: a face may draw differently in the same
+    // measurements.
+    if changed || follows_fonts(&st.doc) {
+        st.count_type_revision();
+    }
+    (changed, warning)
+}
+
+/// Whether a change of the fonts can change how `doc` is laid out or drawn: it has type
+/// ([`has_type`]), its brushes' art or a placed document can have type
+/// ([`vectorcraft_render::draws_type`]), or it has font names still as its file gave them
+/// ([`Document::unresolved_fonts`]).
+fn follows_fonts(doc: &Document) -> bool {
+    !doc.unresolved_fonts.is_empty() || has_type(doc) || vectorcraft_render::draws_type(doc)
+}
+
+/// Whether one of `doc`'s [`text_trees`] holds type.
+fn has_type(doc: &Document) -> bool {
+    text_trees(doc).any(|tree| has_text_where(tree, &mut |_| true))
 }
 
 /// Measure the type of `doc` in the fonts and with the Language packs now, with the font names it
@@ -1460,6 +1558,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> (bool, Option<&'
     if d.mask_edit.is_some() {
         cmd::maskedit::sync(d);
     }
+    cmd::tile_fit::follow_measuring(&before, d);
     (true, warning)
 }
 
@@ -1467,7 +1566,7 @@ impl DocState {
     /// Whether the document has type that may be laid out without the installed fonts, whose first
     /// scan has not ended yet ([`vectorcraft_text::FontWait::not_waiting`]).
     pub fn awaits_fonts(&self) -> bool {
-        vectorcraft_text::FontDb::global().stands_in() && text_trees(&self.doc).any(|tree| has_text_where(tree, &mut |_| true))
+        vectorcraft_text::FontDb::global().stands_in() && has_type(&self.doc)
     }
 }
 
@@ -1537,7 +1636,7 @@ impl<'a> NamedFonts<'a> {
         if let Some(entries) = doc.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut) {
             for entry in entries {
                 let Ok(brush) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
-                for (key, art) in cmd::repeater::brush_roots(&brush) {
+                for (key, art) in brush.art_fields() {
                     let mut root = Arc::new(art.clone());
                     if self.resolve_tree(&mut root, &mut ChangedMasks::default())
                         && let Some(raw) = entry.get_mut(key)
@@ -1659,6 +1758,7 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     if !d.text_threads.is_empty() {
         cmd::fileio::reflow_threads_keeping_file_fonts(&before, &mut d);
     }
+    cmd::tile_fit::follow_measuring(&before, &mut d);
     Some(Clipboard { rewrapped_designs, read_warnings, ..clip.with_type_of(d) })
 }
 
@@ -1720,11 +1820,18 @@ fn sample_repeaters(
 ) -> Result<Option<Arc<Document>>> {
     let mut sampled = doc.clone();
     let mut wrap = cmd::textwrap::WrapRefreshBudget::new();
-    super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
-    if Arc::ptr_eq(&sampled, doc) {
-        return Ok(None);
+    // A tile that fits a variant made again here can be in the art that a Repeater samples.
+    for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+        super::edit::refresh_repeater_dependents(&mut sampled, selection, inline, doc, &HashSet::new(), &mut wrap, Some(inputs))?;
+        if Arc::ptr_eq(&sampled, doc) {
+            return Ok(None);
+        }
+        let settled = sampled.clone();
+        cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
+        if !cmd::tile_fit::follow_edit(&settled, &mut sampled) {
+            break;
+        }
     }
-    cmd::refresh_symbol_variants(doc, &mut sampled, &mut wrap)?;
     if let (Some(before), Some(after)) = (&doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }

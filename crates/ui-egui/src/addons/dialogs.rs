@@ -229,7 +229,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
     let live = host.with(|h| h.get_mut_by_id::<HostedParamDialog>(id).map(|d| (d.is_previewing(), spec.params(app, d.fields()))));
     if missing_artboard {
         mem::take(&mut app.addon_dialogs.preview).cancel(app);
-        app.status(tl!("The opening artboard was deleted. Reopen this dialog to continue."));
+        app.status("The opening artboard was deleted. Reopen this dialog to continue.");
     }
     if on_document
         && !missing_artboard
@@ -283,7 +283,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 app.status("The add-on settings apply only to the drawing where the dialog opened.");
             } else if missing_artboard {
                 preview.cancel(app);
-                app.status(tl!("The opening artboard was deleted. Reopen this dialog to continue."));
+                app.status("The opening artboard was deleted. Reopen this dialog to continue.");
             } else {
                 let answer = match spec.params(app, &result.fields) {
                     Ok(params) if spec.command == super::select::points_only::COMMAND => preview.commit_selection(app, spec.command, params),

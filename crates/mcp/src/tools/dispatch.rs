@@ -7,6 +7,7 @@ use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_for
 use vectorcraft_doc::resample::{Resample, fitted};
 use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
+use vectorcraft_tools::{Mods, PointerEvent};
 
 /// The `menu` argument of the command listings.
 pub(super) const MENU_FILTER: &str =
@@ -90,6 +91,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             let method = if name == "invoke_menu" && b.ui()? { "ui.menu.invoke" } else { "engine.execute" };
             j(b.call(method, json!({"command": cmd, "params": params}))?)
         }
+        "list_documents" => j(exec(b, "document.list", json!({}))?),
         "doc_inspect" | "inspect_document" => {
             // Only the slicing and scope options reach the command, which validates them.
             let slice: Map<String, Value> =
@@ -104,22 +106,17 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         "pointer_gesture" => {
             let events = a.get("events").and_then(Value::as_array).filter(|e| !e.is_empty()).ok_or("`events` must be a non-empty array")?;
             for (i, e) in events.iter().enumerate() {
-                let kind = e.get("kind").and_then(Value::as_str).unwrap_or("");
-                if crate::headless::pointer_kind(kind).is_none() {
-                    return Err(format!("event {i}: unknown kind `{kind}` (down, drag, up, move, doubleclick, tripleclick)"));
+                PointerEvent::json_step(e).map_err(|error| format!("event {i}: {error}"))?;
+                if e.get("space").and_then(Value::as_str) == Some("screen") {
+                    return Err(format!("event {i}: `pointer_gesture` requires document coordinates"));
                 }
-                if !e.get("x").is_some_and(Value::is_number) || !e.get("y").is_some_and(Value::is_number) {
-                    return Err(format!("event {i}: numeric `x` and `y` required"));
-                }
+                PointerEvent::json_mods(e).map_err(|error| format!("event {i}: {error}"))?;
                 if e.get("backquote").is_some_and(|v| !v.is_boolean()) {
                     return Err(format!("event {i}: `backquote` must be a boolean"));
                 }
             }
             if a.get("backquote").is_some_and(|v| !v.is_boolean()) {
                 return Err("`backquote` must be a boolean".into());
-            }
-            if let Some(t) = a.get("tool").and_then(Value::as_str) {
-                b.call("ui.tool.select", json!({"tool": t}))?;
             }
             let events: Vec<Value> = events
                 .iter()
@@ -135,6 +132,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             }
             if let Some(backquote) = a.get("backquote") {
                 p["backquote"] = backquote.clone();
+            }
+            PointerEvent::json_mods(&p)?;
+            if let Some(t) = a.get("tool").and_then(Value::as_str) {
+                b.call("ui.tool.select", json!({"tool": t}))?;
             }
             j(b.call("ui.pointer", p)?)
         }
@@ -160,9 +161,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         }
         "press_key" => {
             let mut p = json!({"key": req_str(a, "key")?});
-            if let Some(Value::Object(m)) = a.get("mods") {
-                for (k, v) in m {
-                    p[k.as_str()] = v.clone();
+            if let Some(mods) = Mods::from_json(&json!({"mods": a.get("mods")}), false)? {
+                for (name, held) in [("shift", mods.shift), ("alt", mods.alt), ("cmd", mods.cmd), ("ctrl", mods.ctrl)] {
+                    p[name] = json!(held);
                 }
             }
             j(b.call("ui.key", p)?)

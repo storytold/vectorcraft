@@ -1,15 +1,16 @@
 //! A drawing's blends as live blends (Object > Blend): the objects a blend runs between become its
 //! key objects, bottom to top, and its settings the blend's options.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_cdr::model::{self as cd, BlendColors, BlendSteps, Geometry, Object};
-use kurbo::{Affine, Point};
-use vectorcraft_doc::blend::{Spine, blend_layout_line, blend_steps};
+use kurbo::{Affine, CubicBez, ParamCurve, Point};
+use vectorcraft_doc::appearance::AppearanceItem;
+use vectorcraft_doc::blend::{Spine, blend_layout_line, blend_steps, member_pairs_of, point_of};
 use vectorcraft_doc::geom::{PathData, SubPath};
 use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{Node, NodeKind};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::room::Room;
 use super::shapes::{Builder, affine, in_range, outline_of, with_flags};
@@ -22,11 +23,12 @@ pub(super) const MAX_COPIES: usize = 1 << 23;
 pub(super) type Chains = HashMap<*const Object, Vec<BlendSteps>>;
 
 /// A key object of a blend being made.
+#[derive(Clone)]
 struct Key {
     node: Arc<Node>,
     /// The anchor its outline is paired from; `None` for an object that is not one shape.
     start: Option<u32>,
-    /// A hidden copy of the object shared with the blend below, which shows it.
+    /// A hidden copy of an object that shows in the blend below or beside the blend.
     copy: bool,
     /// Text or a bitmap that a shadow wrapped in a group.
     shadow_wrapped: bool,
@@ -51,16 +53,18 @@ impl Builder {
         let mut nodes = out.split_off(from).into_iter();
         // The count before the next object up, or after the front one.
         let after = starts.iter().rev().skip(1).copied().chain([end]);
-        let keys = starts.iter().rev().zip(after).map(|(&before, after)| if after > before { nodes.next() } else { None }).collect();
-        out.extend(self.blend(ends, keys, &steps, to_doc));
+        let keys: Vec<Option<Arc<Node>>> =
+            starts.iter().rev().zip(after).map(|(&before, after)| if after > before { nodes.next() } else { None }).collect();
+        out.extend(self.blend(ends, &keys, &steps, to_doc));
     }
 
     /// The live blends of the chain of `ends` (front to back), whose nodes are `keys` (bottom to
     /// top, `None` for an object left out), with `steps` (front to back) between them. A live blend
     /// has the same options between all its key objects, so the chain becomes one blend for each run
     /// of equal settings, and a blend above another has its own hidden copy of the object the two
-    /// share.
-    fn blend(&mut self, ends: &[Object], keys: Vec<Option<Arc<Node>>>, steps: &[BlendSteps], to_doc: Affine) -> Vec<Arc<Node>> {
+    /// share. Where the steps show a fill that an object hides ([`Self::fills_in_steps`]), their blend
+    /// has a hidden copy of the object with that fill, and the object itself is not in the blend.
+    fn blend(&mut self, ends: &[Object], keys: &[Option<Arc<Node>>], steps: &[BlendSteps], to_doc: Affine) -> Vec<Arc<Node>> {
         self.blends_approximated |=
             steps.iter().any(|s| s.rotation != 0.0 || s.colors != BlendColors::Direct || s.object_acceleration != 0.0 || s.color_acceleration != 0.0);
         let mut out = Vec::new();
@@ -69,34 +73,54 @@ impl Builder {
         let mut below: Option<&BlendSteps> = None;
         // The steps above each object; the front one has none.
         let above = steps.iter().rev().map(Some).chain([None]);
-        for ((o, node), above) in ends.iter().rev().zip(keys).zip(above) {
-            let Some(node) = node else {
+        for (i, (o, above)) in ends.iter().rev().zip(above).enumerate() {
+            let object = |at: usize| keys.get(at).and_then(Option::as_ref);
+            let Some(node) = object(i) else {
                 self.blend_steps_lost = true;
                 out.extend(self.finish_run(std::mem::take(&mut run), below, to_doc));
                 below = None;
                 continue;
             };
-            let start = start_of(o, &node, to_doc);
             let shadow_wrapped = matches!(o, Object::Text(_) | Object::Image(_)) && matches!(node.kind, NodeKind::Group { clip: false, .. });
-            if let (Some(below), Some(above)) = (below, above)
-                && !same_settings(below, above)
-                && !run.is_empty()
-            {
-                let shared = Arc::clone(&node);
-                run.push(Key { node, start, copy: false, shadow_wrapped });
-                out.extend(self.finish_run(std::mem::take(&mut run), Some(below), to_doc));
-                match self.shared_copy(&shared) {
-                    Some(node) => run.push(Key { node, start, copy: true, shadow_wrapped }),
-                    None => self.blend_steps_lost = true,
-                }
-            } else {
-                run.push(Key { node, start, copy: false, shadow_wrapped });
+            let key = Key { node: Arc::clone(node), start: start_of(o, node, to_doc), copy: false, shadow_wrapped };
+            let fills_below = self.fills_in_steps(node, i.checked_sub(1).and_then(object));
+            if !fills_below.is_empty() && !run.is_empty() {
+                // The blend below ends at a copy, and the object goes above it.
+                self.push_copy(&mut run, &key, &fills_below);
+                out.extend(self.finish_run(std::mem::take(&mut run), below, to_doc));
+            }
+            let fills_above = self.fills_in_steps(node, object(i + 1));
+            let splits = !run.is_empty() && below.zip(above).is_some_and(|(below, above)| !same_settings(below, above));
+            run.push(key.clone());
+            if splits || !fills_above.is_empty() {
+                out.extend(self.finish_run(std::mem::take(&mut run), below, to_doc));
+                self.push_copy(&mut run, &key, &fills_above);
             }
             below = above;
         }
         // The steps of the last run, which end at the front object.
         out.extend(self.finish_run(run, steps.first(), to_doc));
         out
+    }
+
+    /// The objects of `node` with a hidden fill that the steps between it and `other` show: its open
+    /// paths that blend with a shape that has a closed subpath, since those steps are closed. A closed
+    /// subpath that draws only a point leaves the steps open.
+    fn fills_in_steps(&self, node: &Node, other: Option<&Arc<Node>>) -> HashSet<NodeId> {
+        let mut found = HashSet::new();
+        if let Some(other) = other.filter(|_| self.open_fills_hidden) {
+            find_fills_in_steps(node, other, &mut found);
+        }
+        found
+    }
+
+    /// Adds to `run` a hidden copy of the object of `key` that shows the `fills` of its objects. The
+    /// steps that would start or end at the copy are left out when it can't be made.
+    fn push_copy(&mut self, run: &mut Vec<Key>, key: &Key, fills: &HashSet<NodeId>) {
+        match self.shared_copy(&key.node, fills) {
+            Some(node) => run.push(Key { node, copy: true, ..*key }),
+            None => self.blend_steps_lost = true,
+        }
     }
 
     /// Take `cost` from [`Self::blend_copies_left`]; `None`, and nothing taken, when it has less.
@@ -107,16 +131,26 @@ impl Builder {
         Some(())
     }
 
-    /// A hidden copy of the mapped key, charged to the blend copy budget and to what the document may
-    /// still get.
-    fn shared_copy(&mut self, node: &Node) -> Option<Arc<Node>> {
+    /// A hidden copy of the mapped key that shows the `fills` of its objects, charged to the blend copy
+    /// budget and to what the document may still get. `None` when the document has no room for the
+    /// copy and its blend together.
+    fn shared_copy(&mut self, node: &Node, fills: &HashSet<NodeId>) -> Option<Arc<Node>> {
         self.take_copies(vectorcraft_doc::pattern::art_size(node))?;
         let Room { anchors, objects } = Room::of(node);
-        if !self.take_room(anchors, objects) {
+        if !self.take_room(anchors, objects.saturating_add(1)) {
             return None;
         }
-        let mut copy = self.doc.reid(node);
+        self.give_back(Room { anchors: 0, objects: 1 });
+        let filled = (!fills.is_empty()).then(|| {
+            let mut filled = node.clone();
+            show_fills(&mut filled, fills);
+            filled
+        });
+        let mut copy = self.doc.reid(filled.as_ref().unwrap_or(node));
         copy.visible = false;
+        if filled.is_some() {
+            self.filled_copies.insert(copy.id);
+        }
         Some(Arc::new(copy))
     }
 
@@ -211,10 +245,14 @@ impl Builder {
             let (_, segment, t, projected, _) = spine.nearest(center)?;
             let line = spine.subpaths.first_mut()?;
             let next = (segment + 1) % line.anchors.len();
-            let at = if t < NEAR_ANCHOR && projected.distance(line.anchors[segment].p) <= NEAR_ANCHOR_PT {
-                segment
-            } else if t > 1.0 - NEAR_ANCHOR && projected.distance(line.anchors[next].p) <= NEAR_ANCHOR_PT {
-                next
+            let curve = line.segment(segment);
+            let near = [(segment, 0.0..t), (next, t..1.0)]
+                .into_iter()
+                .map(|(at, piece)| (at, piece, line.anchors[at].p))
+                .filter(|(_, piece, anchor)| stays_near(curve.subsegment(piece.clone()), *anchor))
+                .min_by(|a, b| a.2.distance(projected).total_cmp(&b.2.distance(projected)));
+            let at = if let Some((at, ..)) = near {
+                at
             } else {
                 let at = line.insert_anchor(segment, t);
                 for before in anchors.iter_mut().filter(|a| **a >= at) {
@@ -248,6 +286,36 @@ impl Builder {
     }
 }
 
+/// Adds to `found` the objects that [`Builder::fills_in_steps`] gives for a blend of `node` and `other`.
+fn find_fills_in_steps(node: &Node, other: &Node, found: &mut HashSet<NodeId>) {
+    if let Some(pairs) = member_pairs_of(node, other) {
+        for pair in pairs {
+            if let (Some(member), Some(paired)) = pair {
+                find_fills_in_steps(member, paired, found);
+            }
+        }
+        return;
+    }
+    let closes_steps = other.path_data().is_some_and(|path| path.subpaths.iter().any(|sub| sub.closed && point_of(sub).is_none()));
+    if closes_steps && node.appearance.items.iter().any(|item| item.is_fill() && !item.visible()) {
+        found.insert(node.id);
+    }
+}
+
+/// Shows the fills of the objects `ids` of `node`.
+fn show_fills(node: &mut Node, ids: &HashSet<NodeId>) {
+    if ids.contains(&node.id) {
+        for item in &mut node.appearance.items {
+            if let AppearanceItem::Fill(fill) = item {
+                fill.visible = true;
+            }
+        }
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        show_fills(Arc::make_mut(child), ids);
+    }
+}
+
 /// Estimate the points from flattening the spine at 0.1 pt.
 fn flatten_cost(spine: &SubPath) -> usize {
     (0..spine.segment_count())
@@ -262,11 +330,15 @@ fn flatten_cost(spine: &SubPath) -> usize {
         .fold(1, usize::saturating_add)
 }
 
-/// How near the end of a segment, in its parameter, a point counts as the anchor there.
-const NEAR_ANCHOR: f64 = 1e-6;
-
-/// How close a projected point must be to reuse an endpoint, in points.
+/// How far, in points, the piece of a path between a point and an anchor may go from the anchor for the
+/// point to count as the anchor.
 const NEAR_ANCHOR_PT: f64 = 1e-3;
+
+/// Whether all of `piece` is within [`NEAR_ANCHOR_PT`] of `anchor`. The parameter does not tell: on a line
+/// without handles it is about the square root of the share of the length.
+fn stays_near(piece: CubicBez, anchor: Point) -> bool {
+    [piece.p0, piece.p1, piece.p2, piece.p3].iter().all(|p| p.distance(anchor) <= NEAR_ANCHOR_PT)
+}
 
 /// How far off the path of a blend, in points, a key object's center may lie without a warning. The
 /// document moves the anchor for the object to that center and bends the path with it.
@@ -343,13 +415,16 @@ fn color_shift(acceleration: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use craft_cdr::Limits;
-    use craft_cdr::synth::{self, BlendSettings, V, list};
+    use craft_cdr::synth::{self, BlendSettings, V, chunk, list};
+    use vectorcraft_color::Paint;
     use vectorcraft_doc::Document;
     use vectorcraft_doc::blend::{MAX_BLEND_STEPS, blend_expand};
 
     use super::super::room::tests::reads_within;
+    use super::super::shapes::is_open;
     use super::super::{
-        BLEND_STEP_LOCKS_LOST, BLEND_STEPS_LOST, BLENDS_APPROXIMATED, BLENDS_SPLIT, UNBLENDED, UNSUPPORTED_OBJECTS, blend_warnings, import,
+        BLEND_STEP_LOCKS_LOST, BLEND_STEPS_LOST, BLENDS_APPROXIMATED, BLENDS_FILLED, BLENDS_SPLIT, OPEN_FILLS_HIDDEN, UNBLENDED, UNSUPPORTED_OBJECTS,
+        blend_warnings, import,
     };
     use super::*;
 
@@ -378,6 +453,16 @@ mod tests {
         }
         let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", objects)]);
         synth::file_of(version, vec![list(b"doc ", doc), page])
+    }
+
+    /// A drawing of version 16 with one layer of `objects`, front to back, and the fills 1 to 4, each
+    /// less red than the one before.
+    fn red_file(objects: Vec<synth::Node>) -> Vec<u8> {
+        let v = V(1600);
+        let fill = |(id, red)| chunk(b"fild", v.fill(id, &synth::color(5, [0, 0, red, 0])));
+        let fills = (1..).zip([250, 200, 150, 100]).map(fill).collect();
+        let page = synth::page(false, vec![synth::layer(v, [0, 0, 0, 0x98], "L", objects)]);
+        synth::file_of(1600, vec![list(b"doc ", vec![synth::mcfg(v, 612.0, 792.0), list(b"filt", fills)]), page])
     }
 
     /// The objects of the only layer, bottom to top.
@@ -475,6 +560,199 @@ mod tests {
         vec![square(v, 1, 10.0), blend(v, 7, BlendSettings::even(9)), square(v, 2, 30.0), blend(v, 8, BlendSettings::even(4)), square(v, 3, 50.0)]
     }
 
+    /// A curve of two lines with the fill `number`, `number` times 30 points right of the page's center.
+    /// It is open for O, closed for C, closed without a length for P, and a point-sized live ellipse for E.
+    fn curve(v: V, number: u32, shape: char) -> synth::Node {
+        let x = 30.0 * f64::from(number);
+        if shape == 'E' {
+            let ellipse = synth::object(v, 2, &[(20, number.to_le_bytes().to_vec()), (30, vec![0; 20])], Some([1.0, 0.0, 0.0, 1.0, x, 0.0]));
+            return synth::numbered(ellipse, number);
+        }
+        let (start, end) = if shape == 'O' { (0x00, 0x40) } else { (0x08, 0x48) };
+        let size = if shape == 'P' { 0.0 } else { 10.0 };
+        let points = v.points(&[(x, 0.0, start), (x + size, 0.0, 0x40), (x + size, size, end)]);
+        synth::numbered(synth::object(v, 3, &[(20, number.to_le_bytes().to_vec()), (30, points)], None), number)
+    }
+
+    /// A chain for [`red_file`] of a [`curve`] for each of `shapes`, back to front, with the fills from 1
+    /// on. The blends between them have `counts` steps.
+    fn curve_chain(shapes: &str, counts: [u16; 2]) -> Vec<synth::Node> {
+        let v = V(1600);
+        let mut objects = Vec::new();
+        for (number, shape) in (1..).zip(shapes.chars()) {
+            if let Some(below) = objects.len().checked_sub(1) {
+                objects.push(blend(v, 10 + number, BlendSettings::even(counts[below / 2])));
+            }
+            objects.push(curve(v, number, shape));
+        }
+        objects.reverse();
+        objects
+    }
+
+    /// A drawing with a blend of four steps between two groups, each of a [`curve`] in front of another:
+    /// an open one and a closed one in the front group, and `back_curve` and an open one in the back
+    /// group.
+    fn group_blend_file(back_curve: char) -> Vec<u8> {
+        let v = V(1600);
+        let group = |number, curves: Vec<synth::Node>| synth::numbered(list(b"grp ", curves), number);
+        let front = group(11, vec![curve(v, 1, 'O'), curve(v, 2, 'C')]);
+        let back = group(12, vec![curve(v, 3, back_curve), curve(v, 4, 'O')]);
+        red_file(vec![front, blend(v, 13, BlendSettings::even(4)), back])
+    }
+
+    /// The curves of `nodes`, bottom to top: C for a closed one and O for an open one, with a star when
+    /// its fill shows. Blends are in brackets, groups in parentheses, and a minus is before what is
+    /// hidden.
+    fn curves(nodes: &[Arc<Node>]) -> String {
+        let letter = |n: &Node| match (is_open(n.path_data().unwrap()), n.appearance.has_visible_fill()) {
+            (true, true) => "O*".to_owned(),
+            (true, false) => "O".to_owned(),
+            (false, true) => "C*".to_owned(),
+            (false, false) => "C".to_owned(),
+        };
+        let name = |n: &Arc<Node>| match (&n.kind, n.children()) {
+            (NodeKind::Blend { .. }, Some(keys)) => format!("[{}]", curves(keys)),
+            (_, Some(members)) => format!("({})", curves(members)),
+            (_, None) => letter(n),
+        };
+        let names: Vec<String> = nodes.iter().map(|n| if n.visible { name(n) } else { format!("-{}", name(n)) }).collect();
+        names.concat()
+    }
+
+    /// How red the fill of `n` is, also a hidden one.
+    fn red_component(n: &Node) -> f32 {
+        match n.appearance.fill_paint() {
+            Paint::Solid { color, .. } => color.to_rgb()[0],
+            paint => panic!("{paint:?}"),
+        }
+    }
+
+    /// The steps between a closed and an open curve are filled with the colors between the two fills,
+    /// from a hidden copy of the open curve, and the open curve itself shows in its place without its
+    /// fill. The steps between two open curves are not filled.
+    #[test]
+    fn steps_beside_an_open_curve_show_the_fill_it_hides() {
+        for (shapes, counts, expected, warnings) in [
+            ("CO", [4, 4], "[C*-O*]O", vec![OPEN_FILLS_HIDDEN, BLENDS_FILLED]),
+            ("OC", [4, 4], "O[-O*C*]", vec![OPEN_FILLS_HIDDEN, BLENDS_FILLED]),
+            ("COC", [4, 9], "[C*-O*]O[-O*C*]", vec![OPEN_FILLS_HIDDEN, BLENDS_FILLED]),
+            ("COO", [4, 4], "[C*-O*][OO]", vec![OPEN_FILLS_HIDDEN, BLENDS_FILLED]),
+            ("CCO", [4, 4], "[C*C*-O*]O", vec![OPEN_FILLS_HIDDEN, BLENDS_FILLED]),
+            ("CCO", [4, 9], "[C*C*][-C*-O*]O", vec![OPEN_FILLS_HIDDEN, BLENDS_SPLIT, BLENDS_FILLED]),
+            ("OO", [4, 4], "[OO]", vec![OPEN_FILLS_HIDDEN]),
+        ] {
+            let (doc, found) = import(&red_file(curve_chain(shapes, counts))).unwrap();
+            assert_eq!(curves(art(&doc)), expected, "{shapes} {counts:?}");
+            assert_eq!(found, warnings, "{shapes} {counts:?}");
+            for blended in art(&doc).iter().filter(|n| matches!(n.kind, NodeKind::Blend { .. })) {
+                let (keys, spec) = parts(blended);
+                let closed = keys.iter().any(|key| !is_open(key.path_data().unwrap()));
+                let drawn = blend_expand(keys, spec);
+                let steps: Vec<&Node> = drawn.iter().filter(|n| keys.iter().all(|key| key.id != n.id)).collect();
+                assert_eq!(steps.len(), blend_steps(keys, spec).iter().sum::<usize>(), "{expected}");
+                let filled: Vec<bool> = steps.iter().map(|n| n.visible && n.appearance.has_visible_fill()).collect();
+                assert_eq!(filled, vec![closed; steps.len()], "{expected}");
+                let reds: Vec<f32> = drawn.iter().map(red_component).collect();
+                assert!(reds.len() > keys.len() && reds.windows(2).all(|pair| pair[0] > pair[1]), "{expected}: {reds:?}");
+            }
+        }
+
+        // The steps beside a point stay open, so they show no fill.
+        for shapes in ["PO", "EO"] {
+            let (doc, warnings) = import(&red_file(curve_chain(shapes, [4, 4]))).unwrap();
+            assert_eq!(curves(art(&doc)), "[C*O]", "{shapes}");
+            assert_eq!(warnings, [OPEN_FILLS_HIDDEN], "{shapes}");
+            let (keys, spec) = parts(&art(&doc)[0]);
+            if shapes == "EO" {
+                assert!(matches!(&keys[0].kind, NodeKind::Path { live: Some(_), .. }));
+            }
+            let drawn = blend_expand(keys, spec);
+            assert_eq!(drawn.len(), 6, "{shapes}");
+            assert!(drawn[1..5].iter().all(|n| is_open(n.path_data().unwrap()) && !n.appearance.has_visible_fill()), "{shapes}");
+        }
+    }
+
+    /// Without work left or room for every filled copy that a blend needs, its steps are left out, every
+    /// object stays, and a copy that was made gives its room back.
+    #[test]
+    fn steps_without_room_for_the_filled_copy_are_left_out() {
+        for (shapes, left) in [("CO", "C*O"), ("OC", "OC*")] {
+            let read = craft_cdr::read_with_blends(&red_file(curve_chain(shapes, [4, 4])), Limits::default()).unwrap();
+            for (copies, anchors) in [(0, Room::FULL.anchors), (MAX_COPIES, 6)] {
+                let mut b = Builder::new();
+                (b.blend_copies_left, b.room.anchors) = (copies, anchors);
+                b.blends = chains(&read.drawing, &read.blends);
+                let mut doc = b.document(&read.drawing);
+                assert_eq!(curves(art(&doc)), left, "{copies} {anchors}");
+                assert_eq!(blend_warnings(&mut b, &mut doc), [BLEND_STEPS_LOST], "{copies} {anchors}");
+            }
+        }
+
+        // The two groups take six objects, and the other four are room for one copy with a blend.
+        let read = craft_cdr::read_with_blends(&group_blend_file('C'), Limits::default()).unwrap();
+        for copies in [MAX_COPIES, 0] {
+            let mut b = Builder::new();
+            b.blend_copies_left = copies;
+            b.room.objects = 10;
+            b.blends = chains(&read.drawing, &read.blends);
+            let mut doc = b.document(&read.drawing);
+            assert_eq!(curves(art(&doc)), "(OC*)(C*O)", "{copies}");
+            assert_eq!(blend_warnings(&mut b, &mut doc), [BLEND_STEPS_LOST], "{copies}");
+            assert_eq!(b.room.objects, 4, "{copies}");
+        }
+    }
+
+    /// With room for one more object after the curves, the blend of the two closed curves is made and
+    /// the filled copy of the open curve is not.
+    #[test]
+    fn a_filled_copy_leaves_room_for_the_blend_of_the_other_curves() {
+        for (shapes, expected) in [("CCO", "[C*C*]O"), ("OCC", "O[C*C*]")] {
+            let read = craft_cdr::read_with_blends(&red_file(curve_chain(shapes, [4, 4])), Limits::default()).unwrap();
+            let mut b = Builder::new();
+            b.room.objects = 4;
+            b.blends = chains(&read.drawing, &read.blends);
+            let mut doc = b.document(&read.drawing);
+            assert_eq!(curves(art(&doc)), expected, "{shapes}");
+            let (keys, spec) = parts(&art(&doc)[usize::from(shapes == "OCC")]);
+            assert_eq!(blend_steps(keys, spec), [4], "{shapes}");
+            assert_eq!(b.room.objects, 0, "{shapes}");
+            assert_eq!(blend_warnings(&mut b, &mut doc), [BLEND_STEPS_LOST], "{shapes}");
+        }
+    }
+
+    /// In a blend of two groups, the copy of a group shows only the fills of its open curves that blend
+    /// with closed ones.
+    #[test]
+    fn steps_between_groups_show_the_fills_hidden_beside_closed_curves() {
+        for (back_curve, expected) in [('O', "(OO)[-(O*O)(C*O)]"), ('C', "(OC*)[-(O*C*)-(C*O*)](C*O)")] {
+            let (doc, warnings) = import(&group_blend_file(back_curve)).unwrap();
+            assert_eq!(curves(art(&doc)), expected);
+            assert_eq!(warnings, [OPEN_FILLS_HIDDEN, BLENDS_FILLED]);
+
+            let (keys, spec) = parts(&art(&doc)[1]);
+            let drawn = blend_expand(keys, spec);
+            assert_eq!(drawn.len(), 6);
+            for step in &drawn[1..5] {
+                assert!(step.visible);
+                assert_eq!(curves(step.children().unwrap()), if back_curve == 'C' { "C*C*" } else { "C*O" });
+            }
+            if back_curve == 'C' {
+                for member in 0..2 {
+                    let reds: Vec<_> = drawn.iter().map(|group| red_component(&group.children().unwrap()[member])).collect();
+                    assert!(reds.windows(2).all(|pair| pair[0] < pair[1]), "{reds:?}");
+                }
+            }
+        }
+
+        // The nested back group pairs once, leaving the extra front curve without a counterpart.
+        let v = V(1600);
+        let group = |number, members: Vec<synth::Node>| synth::numbered(list(b"grp ", members), number);
+        let front = group(11, vec![curve(v, 2, 'O'), group(14, vec![curve(v, 1, 'O')])]);
+        let back = group(12, vec![group(15, vec![curve(v, 3, 'C')])]);
+        let (doc, _) = import(&red_file(vec![front, blend(v, 13, BlendSettings::even(4)), back])).unwrap();
+        assert_eq!(curves(art(&doc)), "[((C*))-((O*)O)]((O)O)");
+    }
+
     /// The blends, their hidden copies and their paths count: the saved document reads back with
     /// what the import took, and not with one anchor or one object less.
     #[test]
@@ -483,6 +761,7 @@ mod tests {
         let eased = BlendSettings { objects: 1.3_f64.powi(5), ..BlendSettings::even(1) };
         for (what, bytes, taken) in [
             ("split", file(1600, &[], split_chain(V(1600))), 6),
+            ("open curve", red_file(curve_chain("CO", [4, 4])), 4),
             ("path", path_blend_file((200.0, 5.0)), 4),
             ("eased", file(2500, &[], vec![square(v, 1, 10.0), blend(v, 7, eased), square(v, 2, 30.0)]), 3),
         ] {
@@ -636,10 +915,14 @@ mod tests {
         assert_eq!(spec.key_anchors.len(), 2);
     }
 
-    /// A blend keeps its keys and steps without a spine when its keys meet the same path point or its budget is spent.
+    /// A blend keeps its keys and steps without a spine when its keys meet the same path point, also but for a tenth of
+    /// what counts as the same, or its budget is spent.
     #[test]
     fn an_unusable_path_leaves_a_live_straight_blend() {
-        for (front, budget) in [((190.0, 15.0), MAX_COPIES), ((200.0, 5.0), 0)] {
+        let beside = NEAR_ANCHOR_PT / 10.0;
+        for (front, budget) in
+            [((190.0, 15.0), MAX_COPIES), ((190.0, 15.0 + beside), MAX_COPIES), ((190.0, 15.0 - beside), MAX_COPIES), ((200.0, 5.0), 0)]
+        {
             let read = craft_cdr::read_with_blends(&path_blend_file(front), Limits::default()).unwrap();
             let mut b = Builder::new();
             b.blend_copies_left = budget;
@@ -692,6 +975,21 @@ mod tests {
         }
     }
 
+    /// On an edge so short that both of its anchors are near, each key takes the anchor nearer to it.
+    #[test]
+    fn keys_at_both_ends_of_a_tiny_edge_take_their_own_anchors() {
+        let v = V(1600);
+        let edge = NEAR_ANCHOR_PT * 0.6;
+        let points = v.points(&[(0.0, 0.0, 0), (edge, 0.0, 0x40), (100.0, 0.0, 0x40), (100.0, 100.0, 0x40)]);
+        let path = synth::numbered(synth::object(v, 3, &[(30, points)], None), 5);
+        let objects = vec![square_centered(v, 1, 10.0, edge, 0.0), blend(v, 7, BlendSettings::even(4)), square_centered(v, 2, 30.0, 0.0, 0.0), path];
+        let (doc, _) = import(&file(1600, &[[0x20, 7, 1, 2, 5]], objects)).unwrap();
+        let [_, blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
+        let (_, spec) = parts(blended);
+        assert_eq!(spec.spine.as_ref().map(|s| s.subpaths[0].anchors.len()), Some(4));
+        assert_eq!(spec.key_anchors, [0, 1]);
+    }
+
     /// A path on one pair splits a chain with equal step counts and the shared key shows in only one blend.
     #[test]
     fn a_chain_with_one_path_opens_as_separate_blends() {
@@ -735,7 +1033,8 @@ mod tests {
         }
     }
 
-    /// A blend stays live and hidden when all its parts are hidden, and leaves the surviving objects when its steps cannot show.
+    /// A blend stays live and hidden when all its parts are hidden, also beside an open curve that shows, and leaves the
+    /// surviving objects when its steps cannot show.
     #[test]
     fn blends_whose_steps_cannot_show_leave_their_objects() {
         let v = V(1600);
@@ -755,6 +1054,10 @@ mod tests {
         let [blended] = art(&doc) else { panic!("{:?}", art(&doc)) };
         let shown: Vec<bool> = parts(blended).0.iter().map(|n| n.visible).collect();
         assert_eq!((blended.visible, shown), (false, vec![true, true]));
+
+        let (doc, warnings) = import(&red_file(vec![curve(v, 1, 'O'), hide(even()), hide(curve(v, 2, 'C'))])).unwrap();
+        assert_eq!(curves(art(&doc)), "-[C*-O*]O");
+        assert_eq!(warnings, [OPEN_FILLS_HIDDEN, BLENDS_FILLED]);
     }
 
     /// An object left out ends the blend on each side of it, and the rest of the chain stays live.
@@ -827,6 +1130,11 @@ mod tests {
             assert_eq!(count(art(&doc)), counts, "{groups}");
             assert_eq!(warnings, expected, "{groups}");
         }
+        // So does one beside an open curve, which keeps its hidden fill.
+        let grouped = (0..=room).fold(curve_chain("CO", [4, 4]), |kids, _| vec![list(b"grp ", kids)]);
+        let (doc, warnings) = import(&red_file(grouped)).unwrap();
+        assert_eq!(curves(art(&doc)).trim_matches(['(', ')']), "C*O");
+        assert_eq!(warnings, [OPEN_FILLS_HIDDEN, UNBLENDED]);
     }
 
     /// A positive acceleration moves the middle step toward the front object and a negative one

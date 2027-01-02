@@ -386,6 +386,10 @@ fn render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
 /// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
 #[test]
 fn render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    // Other tests draw previews with `blackOnScreen`.
+    if !crate::testing::in_own_process("control::tests::render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it") {
+        return;
+    }
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
     for (command, params) in [
@@ -624,12 +628,53 @@ fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
         (json!({"kind": "move", "x": 145, "y": 125, "rotation": "90"}), "`rotation` must be a number"),
         (json!({"kind": "move", "x": 145, "y": 125, "space": "screeen"}), "`space` must be doc or screen"),
         (json!({"kind": "move", "x": 145, "y": 125, "space": true}), "`space` must be doc or screen"),
+        (json!({"kind": "move", "x": 145, "y": 125, "mods": {"shfit": true}}), "not `shfit`"),
     ] {
         let events = moves.iter().cloned().chain([last]).collect::<Vec<_>>();
         let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
         assert_eq!(r["ok"], false, "{error}: {r}");
         assert!(r["error"].as_str().is_some_and(|e| e.contains(error)), "{r}");
         assert_eq!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap(), &before, "{error}: the drag does not run");
+    }
+}
+
+/// `ui.pointer` refuses a screen position too large for the screen's 32-bit coordinates before any of the packet's
+/// events runs, and takes the same number as a document position. A `leave` needs no position and ends the hover.
+#[test]
+fn synthetic_pointer_refuses_a_far_screen_position_and_leaves_the_canvas() {
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+    assert!(app.canvas_view().is_none());
+    let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "leave", "space": "screen"}]}));
+    assert_eq!(r["ok"], true, "{r}");
+    let ctx = crate::testing::ui_context();
+    crate::testing::synthetic::key_frame(&mut app, &ctx, vec![]);
+    let center = app.canvas_view().unwrap().rect.center();
+    assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "anchorEraserBrush"}))["ok"], true);
+    let has_circle = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.tool_pointer_circle(view).is_some()
+    };
+    let near = json!({"kind": "move", "x": center.x, "y": center.y, "space": "screen"});
+    for (axis, far) in [("x", 1e300), ("y", -1e39), ("x", 1_000_001.0)] {
+        let mut event = near.clone();
+        event[axis] = json!(far);
+        let r = input_request(&mut app, "ui.pointer", json!({"events": [near, event]}));
+        assert_eq!(r["ok"], false, "{event}: {r}");
+        assert!(r["error"].as_str().is_some_and(|e| e.starts_with(&format!("`{axis}` must be from"))), "{r}");
+        assert!(!has_circle(&mut app), "{event}: the first move does not run");
+    }
+    let r = input_request(&mut app, "ui.pointer", json!({"events": [{"kind": "leave", "x": 1e300, "space": "screen"}]}));
+    assert_eq!(r["ok"], false, "{r}");
+    for (events, shown) in [
+        (json!([near]), true),
+        (json!([{"kind": "leave"}]), false),
+        (json!([{"kind": "move", "x": 1_000_001, "y": 5}]), true),
+        (json!([{"kind": "leave", "space": "screen"}]), false),
+    ] {
+        let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
+        assert_eq!(r["ok"], true, "{events}: {r}");
+        assert_eq!(has_circle(&mut app), shown, "{events}");
     }
 }
 

@@ -32,6 +32,9 @@ thiserror = { workspace = true }
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).
 subsetter = { version = "0.2", default-features = false, features = ["variable-fonts"] }
 unicode-bidi = "0.3.18"
+# The brackets and signs that mirror one another in right-to-left type; MIT OR Apache-2.0, already in the
+# build through usvg.
+unicode-bidi-mirroring = "0.4"
 unicode-general-category = "1"
 unicode-script = "0.5"
 # Word boundaries in scripts written without spaces between words (Thai, Lao, Khmer, Myanmar), where
@@ -41,6 +44,9 @@ icu_segmenter = "2.3"
 # Takes a letter apart one step at a time, as the shaper does, to tell which accented letters a font
 # draws (`coverage`); Unicode-3.0, already in the build.
 icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+# The characters that stand upright in vertical type (Vertical_Orientation); Unicode-3.0, already
+# in the build.
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 # Grapheme clusters (a Thai consonant with its vowel and tone marks, an accented letter, an emoji
 # sequence) for caret movement; MIT OR Apache-2.0, already in the build.
 unicode-segmentation = "1.13"

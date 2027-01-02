@@ -126,6 +126,41 @@ fn preflight_panel_does_not_present_stale_results_during_a_drag() {
     assert!(panel.shows(&overflow));
 }
 
+/// A linked file whose content the background look has not read yet is named as such, not as artwork whose
+/// resolution is not checked.
+#[test]
+fn preflight_panel_notes_linked_files_that_are_not_compared_yet() {
+    let dir = vectorcraft_testkit::TempDir::new("ui-preflight-not-compared");
+    let path = dir.join("picture.png");
+    let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 16])
+        .unwrap();
+    let mut bytes = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
+    app.run("file.place", json!({ "path": path.to_string_lossy(), "at": [100, 100] })).unwrap();
+    // Another content of the same size, dated later.
+    let time = std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(2);
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let note = "Some linked files have not been compared with the document yet.";
+    assert!(panel.shows(note));
+    assert!(!panel.shows("Resolution inside resource art or placed documents is not checked."));
+    {
+        let session = &mut panel.app().session;
+        session.start_link_scan();
+        session.wait_link_scan();
+        session.poll_link_scan().unwrap().unwrap();
+    }
+    panel.advance(2.0);
+    panel.frame();
+    assert!(!panel.shows(note));
+}
+
 #[test]
 fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     let dir = vectorcraft_testkit::temp_dir("ui-preflight-timer");

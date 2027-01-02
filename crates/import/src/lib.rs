@@ -31,6 +31,7 @@ mod bmpread;
 mod boxparts;
 mod by_rows;
 pub mod cdr;
+mod cut_short;
 pub mod freehand;
 pub mod heifread;
 pub mod in_order;

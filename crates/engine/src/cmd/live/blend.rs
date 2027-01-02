@@ -34,7 +34,7 @@ fn first_blend(d: &Document, roots: &[NodeId]) -> Option<Node> {
 /// Key objects of a blend made of `nodes` (paint order), their start points and the matches of
 /// their closed contours: a blend among them gives its keys (with theirs, and the matches of its
 /// pairs of keys), the other objects are keys themselves. The keys of a blend other than `base`, the
-/// one that takes the others, take its text wrap options ([`Node::text_wrap_to_give`]).
+/// one that takes the others, take its text wrap options ([`Node::parts_with_text_wrap`]).
 fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)], base: Option<NodeId>) -> (Vec<Arc<Node>>, Vec<Option<u32>>, Vec<BlendPairMatches>) {
     let (mut keys, mut st, mut matches) = (vec![], vec![], vec![]);
     for n in nodes {
@@ -42,8 +42,8 @@ fn merge_keys(nodes: Vec<Arc<Node>>, starts: &[(NodeId, u32)], base: Option<Node
             NodeKind::Blend { children, spec } => {
                 st.extend((0..children.len()).map(|i| spec.starts.get(i).copied().flatten()));
                 matches.extend(vectorcraft_doc::blend::blend_matches(children, spec));
-                let wrap = if Some(n.id) == base { None } else { n.text_wrap_to_give(children.iter().map(Arc::as_ref)) };
-                keys.extend(children.iter().map(|c| Node::with_text_wrap(c, wrap)));
+                let own = children.clone();
+                keys.extend(if Some(n.id) == base { own } else { n.parts_with_text_wrap(own) });
             }
             _ => {
                 st.push(starts.iter().find(|(id, _)| *id == n.id).map(|(_, a)| *a));
@@ -185,8 +185,7 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
             }
             keys.extend(children.iter().map(|c| c.id));
             // The keys take the blend's text wrap options, and the spine does not.
-            let wrap = n.text_wrap_to_give(children.iter().map(Arc::as_ref));
-            nodes.extend(children.iter().map(|c| Arc::unwrap_or_clone(Node::with_text_wrap(c, wrap))));
+            nodes.extend(n.parts_with_text_wrap(children.clone()).into_iter().map(Arc::unwrap_or_clone));
             // What the blend itself carries stays on a group around what it gave back, but for the
             // text wrap options, which the keys take unless they are too large together, and the
             // visible Pathfinder effects, which would combine the keys. These stay where a 3D effect

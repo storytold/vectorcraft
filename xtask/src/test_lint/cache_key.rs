@@ -587,6 +587,9 @@ mod tests {
             assert_eq!(found.len(), 1, "{uses}: {found:?}");
             assert!(found[0].0 == "b" && found[0].1.starts_with(STARTS_ANOTHER), "{uses}: {found:?}");
             assert_eq!(told("b", uses), [], "its own name: {uses}");
+            // The first of two guards decides which test runs.
+            let second = |name: &str| format!("if !in_own_process(\"tests::{name}\") {{\nreturn;\n}}\n{uses}");
+            assert_eq!([told("a", &second("b")).len(), told("b", &second("a")).len()], [1, 0], "two guards: {uses}");
         }
         // The first call of `fill` is before the guard, which is above the function.
         let before = "fill();\nif !in_own_process(\"tests::b\") {\nreturn;\n}\nfn fill() {\nput(\"k\");\n}";

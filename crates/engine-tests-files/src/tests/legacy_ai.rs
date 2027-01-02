@@ -355,6 +355,111 @@ fn save_as_keeps_hidden_pathfinder_members() {
     }
 }
 
+/// A new document with a group of a shown 30 pt square and, to its right, a hidden 13 pt one. → the group's id.
+fn half_hidden_group() -> (Session, Value) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let mut square = |x: f64, size: f64| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": size, "height": size})).unwrap();
+        r["id"].clone()
+    };
+    let (shown, hidden) = (square(10.0, 30.0), square(60.0, 13.0));
+    let group = s.execute("object.group", &json!({"ids": [shown, hidden]})).unwrap()["id"].clone();
+    s.execute("object.hide", &json!({"ids": [hidden]})).unwrap();
+    (s, group)
+}
+
+/// A version 7 copy of the document of `s`, its hidden objects written as `hidden` says. → for each 13 pt square
+/// in the file, whether its layer is shown, and whether the save says that hidden objects are left out.
+fn hidden_squares_written(s: &mut Session, hidden: &str) -> (Vec<bool>, bool) {
+    let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7", "hiddenObjects": hidden})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    let read = vectorcraft_eps::import(&bytes).unwrap().document;
+    let small = |b: craft_geom::Rect| (b.width() - 13.0).abs() < 0.01 && (b.height() - 13.0).abs() < 0.01;
+    let mut found = vec![];
+    for layer in &read.layers {
+        layer.walk(&mut |n| {
+            if n.path_data().is_some() && n.geometric_bounds().is_some_and(small) {
+                found.push(layer.visible);
+            }
+        });
+    }
+    (found, warnings(&r).iter().any(|w| w == vectorcraft_eps::HIDDEN))
+}
+
+/// The hidden object in a group or layer that an effect draws other art in place of, such as the image that a
+/// blur makes, goes where `hiddenObjects` puts it, without the effect. So does one in the art of a symbol.
+#[test]
+fn hidden_objects_stay_beside_the_art_that_an_effect_draws_in_place_of_their_group() {
+    for (place, effect) in [
+        ("the group", "blur.gaussian"),
+        ("the group", "threeD.extrude"),
+        ("the group", "addon.color.halftone"),
+        ("a group around it", "blur.gaussian"),
+        ("the layer", "blur.gaussian"),
+        ("the group in a symbol", "blur.gaussian"),
+        ("the group in a symbol", "threeD.extrude"),
+    ] {
+        let (mut s, group) = half_hidden_group();
+        let on = match place {
+            "a group around it" => s.execute("object.group", &json!({"ids": [group]})).unwrap()["id"].clone(),
+            "the layer" => json!(s.doc().unwrap().doc.layers[0].id.0),
+            _ => group.clone(),
+        };
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [on]})).unwrap();
+        if place == "the group in a symbol" {
+            s.execute("symbol.new", &json!({"name": "S", "ids": [group]})).unwrap();
+        }
+        let written = ["layer", "visible", "omit"].map(|hidden| hidden_squares_written(&mut s, hidden));
+        assert_eq!(written, [(vec![false], false), (vec![true], false), (vec![], true)], "{effect} on {place}");
+    }
+}
+
+/// Nothing holds a hidden object beside the art that such an effect draws in place of it in a live object, or in
+/// place of a symbol instance, so the save says that hidden objects are left out. A repeat of a blurred group is
+/// written without the blur, and holds the hidden object of each copy. The art of a symbol is no different.
+#[test]
+fn hidden_objects_lost_in_live_objects_and_instances_give_a_warning() {
+    let cases = [
+        (Some("pathfinder.add"), "a repeat", None, true),
+        (Some("pathfinder.add"), "a distorted repeater", None, true),
+        (Some("pathfinder.add"), "a blend", None, true),
+        (Some("threeD.extrude"), "an envelope", None, true),
+        (None, "a repeat", Some("blur.gaussian"), true),
+        (None, "a symbol instance", Some("blur.gaussian"), true),
+        (None, "a symbol instance", Some("threeD.extrude"), true),
+        (Some("blur.gaussian"), "a repeat", None, false),
+    ];
+    for ((effect, live, around, lost), in_symbol) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        let (mut s, group) = half_hidden_group();
+        if let Some(effect) = effect {
+            s.execute("effect.apply", &json!({"effect": effect, "ids": [group]})).unwrap();
+        }
+        let mut other = || s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 100, "height": 100})).unwrap()["id"].clone();
+        let (command, params) = match live {
+            "a repeat" => ("object.repeat.grid", json!({"ids": [group]})),
+            "a distorted repeater" => {
+                let boundary = other();
+                ("object.repeater.make", json!({"ids": [group, boundary], "boundary": boundary, "distorted": true}))
+            }
+            "a blend" => ("object.blend.make", json!({"ids": [group, other()]})),
+            "an envelope" => ("object.envelope.makeWithWarp", json!({"ids": [group], "style": "arc", "bend": 20})),
+            _ => ("symbol.new", json!({"name": "S", "ids": [group]})),
+        };
+        let mut made = s.execute(command, &params).unwrap()["id"].clone();
+        if let Some(effect) = around {
+            made = s.execute("object.group", &json!({"ids": [made]})).unwrap()["id"].clone();
+            s.execute("effect.apply", &json!({"effect": effect, "ids": [made]})).unwrap();
+        }
+        if in_symbol {
+            s.execute("symbol.new", &json!({"name": "Around", "ids": [made]})).unwrap();
+        }
+        let what = format!("{effect:?} in {live}, {around:?} around it, in a symbol: {in_symbol}");
+        let (found, warned) = hidden_squares_written(&mut s, "layer");
+        assert_eq!((warned, found.is_empty(), found.contains(&true)), (lost, lost, false), "{what}");
+    }
+}
+
 #[test]
 fn art_under_transparent_art_stays_in_its_own_layer() {
     let mut s = Session::new();
@@ -537,6 +642,66 @@ fn a_transparent_image_is_flattened_with_the_art_under_it_which_stays() {
         assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 3), "{before:?} {printed:?}");
     }
     assert_eq!(colour_at(page, 10.0, 20.0), [255, 0, 0], "the square outside the image");
+}
+
+/// A transparent image on a template layer is flattened with the art under it, which the file holds on template
+/// layers too, and without the dimming of the canvas.
+#[test]
+fn a_transparent_image_on_a_template_layer_is_flattened_undimmed() {
+    const WHITE: &str = "over white";
+    const ORDINARY: &str = "over an ordinary layer";
+    const TEMPLATE_SUBLAYER: &str = "on a template sublayer";
+    const SUBLAYER: &str = "on a sublayer of a template layer";
+    const MASKED: &str = "in a clipping mask";
+    // On the square alone, on the image over it, on the image over nothing (twice), and beyond them.
+    let points = [(20.0, 30.0), (40.0, 30.0), (55.0, 30.0), (65.0, 30.0), (80.0, 30.0)];
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), dim_templates: false, ..Default::default() };
+    let undimmed = |d: &vectorcraft_doc::Document| {
+        points.map(|(x, y)| {
+            let at = craft_geom::Rect::new(x, y, x + 1.0, y + 1.0);
+            let px = vectorcraft_render::Renderer::new().render_region_with(d, at, 1.0, &opts).pixels;
+            [px[0], px[1], px[2]]
+        })
+    };
+    let image = vectorcraft_format::base64_encode(&png(40, 40, [0, 0, 0, 128]));
+    for (place, dim) in [
+        ("over a square beside it", json!(50)),
+        ("over a square beside it", json!(false)),
+        (WHITE, json!(50)),
+        (ORDINARY, json!(50)),
+        (TEMPLATE_SUBLAYER, json!(50)),
+        (SUBLAYER, json!(50)),
+        (MASKED, json!(50)),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let first = json!(s.doc().unwrap().doc.layers[0].id.0);
+        if place != WHITE {
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        }
+        let layer = match place {
+            ORDINARY => s.execute("layer.new", &json!({})).unwrap()["id"].clone(),
+            TEMPLATE_SUBLAYER | SUBLAYER => s.execute("layer.newSublayer", &json!({"parent": first})).unwrap()["id"].clone(),
+            _ => first.clone(),
+        };
+        let placed = s.execute("file.place", &json!({"name": "i.png", "dataBase64": image, "at": [50, 30]})).unwrap()["ids"][0].clone();
+        if place == MASKED {
+            let mask = s.execute("shape.rectangle", &json!({"x": 30, "y": 10, "width": 30, "height": 40})).unwrap()["id"].clone();
+            s.execute("object.clippingMask.make", &json!({"ids": [placed, mask]})).unwrap();
+        }
+        let template = if place == SUBLAYER { first } else { layer };
+        s.execute("layer.setProps", &json!({"ids": [template], "template": true, "dimImages": dim})).unwrap();
+        let before = undimmed(&s.doc().unwrap().doc);
+
+        let r = s.execute("file.saveCopy", &json!({"format": "ai", "aiVersion": "7"})).unwrap();
+        s.execute("document.open", &json!({"name": "t.ai", "dataBase64": r["dataBase64"]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(images(d).0, 1, "{place}, dimmed {dim}");
+        let after = undimmed(d);
+        let off = before.iter().flatten().zip(after.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off.is_some_and(|off| off <= 3), "{place}, dimmed {dim}: {before:?} {after:?}");
+    }
 }
 
 /// A transparent image longer than the renderer draws at its own resolution (32,768 pixels a

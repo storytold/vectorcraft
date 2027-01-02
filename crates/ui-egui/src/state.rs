@@ -35,6 +35,7 @@ fn deserialize_home_view<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Recen
 pub struct TraceIgnoreSampler {
     pub doc: u64,
     pub target: vectorcraft_doc::NodeId,
+    /// [`vectorcraft_engine::DocState::revision_but_for_type`] of the document it was armed on.
     pub revision: u64,
     pub back: String,
 }
@@ -394,12 +395,12 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::panels::properties::QUICK_ACTIONS_ID, "Quick Actions", "dc-actions"),
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
-    ("swatches", "Swatches", "swatch-book"),
+    ("swatches", "Swatches", "dc-swatches-panel"),
     (crate::panels::swatch_strip::ID, "Swatch Strip", crate::panels::swatch_strip::ICON),
-    ("brushes", "Brushes", "paintbrush"),
+    ("brushes", "Brushes", "dc-paintbrush"),
     ("symbols", "Symbols", crate::panels::symbols::ICON),
-    ("patternOptions", "Pattern Options", "grid-3x3"),
-    (crate::panels::repeater::ID, "Repeater", "layout-grid"),
+    ("patternOptions", "Pattern Options", "dc-pattern-panel"),
+    (crate::panels::repeater::ID, "Repeater", "dc-repeater-panel"),
     ("stroke", "Stroke", "dc-stroke"),
     ("gradient", "Gradient", "dc-gradient"),
     ("transparency", "Transparency", "dc-transparency"),
@@ -411,43 +412,43 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("align", "Align", "dc-align"),
     ("pathfinder", "Pathfinder", "dc-pathfinder"),
     (crate::panels::blend::ID, "Blend", "dc-blend"),
-    ("character", "Character", "type"),
+    ("character", "Character", "dc-character-panel"),
     ("paragraph", "Paragraph", "pilcrow"),
     ("glyphs", "Glyphs", "dc-glyphs-panel"),
     #[cfg(not(target_arch = "wasm32"))]
-    (crate::panels::FONTS_ID, "Fonts", "type"),
-    ("charStyles", "Character Styles", "type"),
+    (crate::panels::FONTS_ID, "Fonts", "dc-fonts-panel"),
+    ("charStyles", "Character Styles", "dc-char-styles-panel"),
     ("openType", "OpenType", "dc-touch-type"),
     ("paraStyles", "Paragraph Styles", "pilcrow"),
-    ("tabs", "Tabs", "align-horizontal-justify-start"),
+    ("tabs", "Tabs", "dc-tabs-panel"),
     ("history", "History", "history"),
     ("actions", "Actions", "dc-actions"),
     (crate::panels::action_studio::ID, "Action Studio", "dc-action-studio"),
     ("info", "Info", "info"),
     ("docInfo", "Document Info", "dc-list-view"),
-    ("navigator", "Navigator", "map"),
-    ("separations", "Separations Preview", "printer"),
+    ("navigator", "Navigator", "dc-navigator"),
+    ("separations", "Separations Preview", "dc-separations"),
     ("imageTrace", "Image Trace", "image"),
     (crate::panels::concept_vector::ID, "Concept to Vector", "sparkles"),
-    ("magicWand", "Magic Wand", "wand-sparkles"),
-    (crate::panels::find_replace_art::ID, "Advanced Find & Replace Art", "dc-find-replace-art"),
+    ("magicWand", "Magic Wand", "dc-magic-wand"),
+    (crate::panels::search_replace::ID, "Advanced Search & Replace", "dc-find-replace-art"),
     (crate::panels::mockup::ID, "Mockup", "image"),
     (crate::panels::flattener_preview::ID, "Flattener Preview", "eye"),
     ("attributes", "Attributes", "settings"),
-    (crate::panels::svg_interactivity::ID, "SVG Interactivity", "spline-pointer"),
-    (crate::panels::svg_source::ID, "SVG Source", "spline-pointer"),
+    (crate::panels::svg_interactivity::ID, "SVG Interactivity", "dc-svg-interactivity"),
+    (crate::panels::svg_source::ID, "SVG Source", "dc-svg-source"),
     ("colorThemes", "Color Themes", "sun"),
     (crate::panels::color_wheel::ID, "Color Wheel", "circle"),
     (crate::panels::links::ID, "Links", "link"),
     (crate::panels::preflight::ID, "Production Preflight", "dc-list-view"),
-    (crate::panels::asset_export::ID, "Asset Export", "share-2"),
+    (crate::panels::asset_export::ID, "Asset Export", "dc-asset-export-panel"),
     (crate::panels::css_properties::ID, "CSS Properties", "globe"),
     (crate::panels::three_d::ID, "3D and Materials", "dc-cube"),
-    (crate::panels::variables::ID, "Variables", "chart-column"),
-    (crate::panels::script_console::ID, "Script Console", "message-circle"),
+    (crate::panels::variables::ID, "Variables", "dc-variables-panel"),
+    (crate::panels::script_console::ID, "Script Console", "dc-script-console"),
     (crate::panels::learn::ID, "Learn", "graduation-cap"),
     (crate::panels::discover::ID, "VectorCraft Help…", "search"),
-    (crate::panels::retype::ID, "Retype", "type"),
+    (crate::panels::retype::ID, "Retype", "dc-retype"),
     (crate::addons::cleanup::ID, "Artwork Cleanup", "sparkles"),
     (crate::addons::color::ID, "Color Effects", "sun"),
     (crate::addons::packaging::ID, "Fold Lines", "scissors"),
@@ -455,7 +456,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     (crate::addons::pathtools::ID, "Anchor Inspector", "dc-anchor-smooth"),
     (crate::addons::pathtools::shape::ID, "Parametric Shape", "dc-parametric-shape"),
     (crate::addons::pathtools::parallel_offset::ID, "Parallel Offset", "dc-parallel-offset"),
-    (crate::addons::pen::ID, "Smart Pen", "spline-pointer"),
+    (crate::addons::pen::ID, "Smart Pen", "dc-smart-pen"),
     (crate::addons::units::ID, "Unit Converter", "ruler"),
 ];
 
@@ -519,6 +520,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Font Metric Guides: draw the font metrics of Create Font on the glyph artboards.
     #[serde(default)]
     pub font_metric_guides: bool,
+    /// View → Show/Hide Object Centers: mark the centers of the objects that show one, selected or not.
+    #[serde(default)]
+    pub object_centers: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -554,6 +558,7 @@ impl Default for ViewFlags {
             live_paint_gaps: false,
             curvature_comb: false,
             font_metric_guides: false,
+            object_centers: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,
@@ -647,15 +652,28 @@ pub struct UiState {
     /// including New Workspace; held dialogs detect leaving and returning between frames.
     #[serde(skip)]
     pub(crate) workspace_transition: std::sync::Arc<()>,
-    /// The last save, rename or change of units of each workspace in this window. A script's
+    /// The last save, rename or change of units or options of each workspace in this window. A script's
     /// change to a workspace the person changed so while it ran is left out
     /// ([`crate::workspaces::apply_script_changes`]).
     #[serde(skip)]
     pub(crate) workspace_saves: crate::workspaces::Saves,
+    /// The workspace options in use when the current script started.
+    #[serde(skip)]
+    pub(crate) script_workspace_options: Option<crate::workspaces::ScriptOptions>,
     /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸
-    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_units`]).
+    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_options`]).
     #[serde(skip_serializing_if = "vectorcraft_engine::units::UnitOverrides::is_empty")]
     pub workspace_units: vectorcraft_engine::units::UnitOverrides,
+    /// The other options the current workspace sets. The View switches and the shortcut set among
+    /// them may have changed since: [`crate::workspaces::options::current`] gives them as they are.
+    #[serde(skip_serializing_if = "crate::workspaces::options::WorkspaceOptions::is_empty")]
+    pub workspace_options: crate::workspaces::options::WorkspaceOptions,
+    /// The shared values held in this session while the current workspace overrides them.
+    #[serde(skip)]
+    pub shared_options: crate::workspaces::options::WorkspaceOptions,
+    /// Whether this session still needs to put the workspace's shortcut set or the shared one in use.
+    #[serde(skip)]
+    pub shortcut_set_pending: bool,
     /// The panel fields of files from before the shared dock: read once to build
     /// [`Self::dock_workspace`] ([`crate::layout_migration::migrate_ui`]), never written.
     #[serde(flatten)]
@@ -671,9 +689,9 @@ pub struct UiState {
     /// The Appearance panel's rows and selection, kept while the app runs.
     #[serde(skip)]
     pub(crate) appearance_panel: crate::panels::appearance::AppearancePanel,
-    /// The Stroke panel's state, kept while the app runs.
+    /// The Stroke panel's state, kept while the app runs. Boxed: it is large.
     #[serde(skip)]
-    pub(crate) stroke_panel: crate::panels::stroke::StrokePanel,
+    pub(crate) stroke_panel: Box<crate::panels::stroke::StrokePanel>,
     /// The Transparency panel's state, kept while the app runs.
     #[serde(skip)]
     pub(crate) transparency_panel: crate::panels::transparency::TransparencyPanel,
@@ -701,6 +719,9 @@ pub struct UiState {
     /// The Libraries panel lists its items (on) instead of showing icons (off).
     #[serde(skip)]
     pub libraries_list_view: bool,
+    /// The size of the Libraries panel's icons, picked in its panel menu (`ui.libraries.thumbnails`).
+    #[serde(default)]
+    pub libraries_thumbnails: crate::panels::libraries::ThumbnailSize,
     /// The Libraries panel's groups that are closed, as (library id, group name).
     #[serde(skip)]
     pub library_groups_closed: HashSet<(String, String)>,
@@ -827,12 +848,12 @@ pub struct UiState {
     #[serde(skip)]
     pub context_locked: Option<(u64, Vec<vectorcraft_doc::NodeId>)>,
     /// What the last right-click on the canvas with the Intertwine tool arranges, with the
-    /// document's `uid`: the Intertwine group, the point and the object nearest to it where three
-    /// or more objects overlap ([`vectorcraft_tools::intertwine::menu_target`]). The context menu
+    /// document's `uid`: the Intertwine group, the place and the object nearest to the pointer where
+    /// three or more objects overlap ([`vectorcraft_tools::intertwine::menu_target`]). The context menu
     /// lists Bring to Front, Bring Forward, Send Backward and Send to Back for that object while it
     /// is open. Not saved.
     #[serde(skip)]
-    pub context_intertwine: Option<(u64, vectorcraft_doc::NodeId, craft_geom::Point, vectorcraft_doc::NodeId)>,
+    pub context_intertwine: Option<(u64, vectorcraft_tools::intertwine::MenuTarget)>,
     /// What the last right-click on the canvas with the Artboard tool measured, for the context menu
     /// while it is open ([`crate::panels::artboards::MenuFacts`]). Not saved.
     #[serde(skip)]
@@ -1435,9 +1456,9 @@ pub struct UiState {
     /// The Parametric Shape panel's W or H gesture in progress. Not saved.
     #[serde(skip)]
     pub(crate) parametric_shape_resize: Option<crate::addons::pathtools::shape::Resize>,
-    /// State of the Advanced Find & Replace Art panel. Not saved.
+    /// State of the Advanced Search & Replace panel. Not saved.
     #[serde(skip)]
-    pub find_replace_art_panel: crate::panels::find_replace_art::FindReplaceArtUi,
+    pub search_replace_panel: crate::panels::search_replace::SearchReplaceUi,
     /// The panel color field that takes picked colors. Not saved.
     #[serde(skip)]
     pub(crate) color_fields: crate::color_fields::ColorFields,
@@ -1853,6 +1874,7 @@ impl UiState {
             self.shortcut_sets = crate::keymap::stored::legacy(&legacy.overrides, legacy.set.as_deref(), &legacy.holds);
         }
         crate::shortcut_editor::clean_saved_sets(&mut self.shortcut_sets);
+        crate::workspaces::options::restore(&mut self);
         self
     }
 
@@ -1903,7 +1925,11 @@ impl Default for UiState {
             workspaces: Default::default(),
             workspace_transition: Default::default(),
             workspace_saves: Default::default(),
+            script_workspace_options: None,
             workspace_units: Default::default(),
+            workspace_options: Default::default(),
+            shared_options: Default::default(),
+            shortcut_set_pending: false,
             legacy: LegacyDock::default(),
             open_panel: None,
             transient_panel: None,
@@ -1917,6 +1943,7 @@ impl Default for UiState {
             brush_options: None,
             library_selection: HashMap::new(),
             libraries_list_view: false,
+            libraries_thumbnails: Default::default(),
             library_groups_closed: HashSet::new(),
             library_picks: Default::default(),
             library_search: String::new(),
@@ -2126,7 +2153,7 @@ impl Default for UiState {
             properties_panel: Default::default(),
             transform_panel: Default::default(),
             parametric_shape_resize: None,
-            find_replace_art_panel: Default::default(),
+            search_replace_panel: Default::default(),
             color_fields: Default::default(),
             parallel_offset_shown_pass: None,
             isolation_dim_drag: None,
@@ -2172,6 +2199,17 @@ pub(crate) const FONT_INSTALL_POLL: std::time::Duration = std::time::Duration::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_view_flags_without_object_centers_load_with_it_off() -> serde_json::Result<()> {
+        let mut view = ViewFlags { grid: true, edges: false, trim_view: true, object_centers: true, ..Default::default() };
+        let mut saved = serde_json::to_value(&view)?;
+        assert_eq!(saved.as_object_mut().and_then(|flags| flags.remove("object_centers")), Some(serde_json::Value::Bool(true)));
+        let restored: ViewFlags = serde_json::from_value(saved)?;
+        view.object_centers = false;
+        assert_eq!(restored, view);
+        Ok(())
+    }
 
     #[test]
     fn font_import_error_does_not_persist_in_preferences() -> serde_json::Result<()> {

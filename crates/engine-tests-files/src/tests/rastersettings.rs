@@ -1070,8 +1070,7 @@ fn a_rasterize_image_holds_the_shadow_of_a_fill_and_moves_by_a_part_of_a_pixel()
         visible: true,
     };
     let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
-    // The Transform effect of a group moves its members, not the image.
-    let cases = [("path", false), ("path", true), ("instance", true), ("letter", true), ("image", true), ("group", false)];
+    let cases = [("path", false), ("path", true), ("instance", true), ("letter", true), ("image", true), ("group", false), ("group", true)];
     for (kind, moved) in cases {
         let what = format!("{kind}, moved {moved}");
         let object = |row: &[vectorcraft_doc::Effect]| {
@@ -1460,6 +1459,37 @@ fn a_repeat_past_the_staged_image_limit_has_no_images_in_pdf() {
         let mut source = d.children_mut(Some(layer)).unwrap().remove(0);
         std::sync::Arc::make_mut(&mut source).transform(craft_geom::Affine::scale(0.1), false);
         assert_eq!(repeats_images_in_pdf(d, source, (35, 40)), !preserve, "Preserve Spot Colors: {preserve}");
+    }
+}
+
+/// A repeat at 0% opacity takes none of the images that an export can make for live objects from a visible
+/// repeat above it: 800 places of a square in one spot ink each, which count three images each.
+#[test]
+fn a_clear_repeat_leaves_the_staged_images_to_a_visible_one() {
+    use vectorcraft_doc::{Node, NodeKind, RepeatKind, RepeatSpec};
+
+    let (mut s, square) = inked("rgb", 100);
+    let raster = json!({"useDocumentResolution": false, "resolution": 72});
+    for (effect, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 1}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [square.0]})).unwrap();
+    }
+    s.execute(C, &json!({"preserveSpotColors": true})).unwrap();
+    for (opacity, has_images) in [(0.0, true), (0.5, false)] {
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let layer = d.layers[0].id;
+        let mut source = d.children_mut(Some(layer)).unwrap().remove(0);
+        std::sync::Arc::make_mut(&mut source).transform(craft_geom::Affine::scale(0.1), false);
+        for (at, opacity) in [(0, opacity), (1, 1.0)] {
+            let mut repeat = RepeatSpec::grid(vec![source.clone()], 0.0, 0.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid repeat") };
+            (*rows, *cols) = (20, 40);
+            let live = Node { opacity, ..Node::new(d.alloc_id(), NodeKind::Repeat(repeat)) };
+            d.insert(Some(layer), at, live).unwrap();
+        }
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let mut images = 0;
+        flat.layers[0].children().unwrap()[1].walk(&mut |n| images += usize::from(matches!(n.kind, NodeKind::Image { .. })));
+        assert_eq!(images > 0, has_images, "{images} images of the visible repeat over one at {opacity}");
     }
 }
 
@@ -1877,6 +1907,74 @@ fn a_rasterize_after_a_placed_image_exports_at_its_own_resolution() {
         let want = craft_geom::Affine::translate((moved, 0.0)) * xf;
         let near = xf2.as_coeffs().iter().zip(want.as_coeffs()).all(|(a, b)| (a - b).abs() < 1e-6);
         assert!(near, "{xf2:?} {want:?}");
+    }
+}
+
+/// Expand Appearance and an export with raster effects as images turn the image that Rasterize makes of a
+/// group when a Transform effect is listed after it, as they turn that of the one object in the group.
+#[test]
+fn a_transform_after_rasterize_turns_the_image_of_a_group_in_files_and_expand() {
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
+    let object = |grouped: bool| {
+        let mut s = session();
+        let mut r = red_rectangle(&mut s);
+        if grouped {
+            r = id(&s.execute("object.group", &json!({})).unwrap());
+        }
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 30}, "ids": [r.0]})).unwrap();
+        (s, r)
+    };
+    let image = |d: &Document| {
+        let (w, h, xf, ..) = rasterized(d, &d.layers[0].children().unwrap()[0]);
+        (w, h, xf)
+    };
+    let exported = |grouped: bool| image(&crate::flatten_raster_effects(&object(grouped).0.doc().unwrap().doc).unwrap());
+    let expanded = |grouped: bool| {
+        let (mut s, r) = object(grouped);
+        s.execute("effect.expandAppearance", &json!({"ids": [r.0]})).unwrap();
+        image(&s.doc().unwrap().doc)
+    };
+    for (what, group, alone) in [("a file", exported(true), exported(false)), ("Expand Appearance", expanded(true), expanded(false))] {
+        assert_eq!((group.0, group.1), (alone.0, alone.1), "{what}");
+        let near = group.2.as_coeffs().iter().zip(alone.2.as_coeffs()).filter(|(a, b)| (*a - *b).abs() < 1e-6).count();
+        assert_eq!(near, 6, "{what}: {:?} {:?}", group.2, alone.2);
+        assert!(group.2.as_coeffs()[1].abs() > 0.1, "{what}: the image is turned, {:?}", group.2);
+    }
+}
+
+/// A Transform effect turns the image that Rasterize makes of a symbol instance whose fill or stroke has a
+/// Rasterize effect too. Break Link to Symbol leaves out the effect of the fill or stroke, and the image of
+/// the group that it makes is turned the same way.
+#[test]
+fn breaking_the_link_of_an_instance_with_a_rasterized_fill_or_stroke_keeps_its_image_turned() {
+    use vectorcraft_doc::{AppearanceItem, Effect, StrokeLayer};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    let raster = |background: &str| effect("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "background": background}));
+    let turned = |d: &Document| {
+        let flat = crate::flatten_raster_effects(d).unwrap();
+        let (_, _, xf, ..) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        xf.as_coeffs()
+    };
+    for stroke in [false, true] {
+        let (mut s, n) = red_with_fill_effects("instance", &[raster("transparent")]);
+        s.edit("Effects", |d, _| {
+            let appearance = &mut d.node_mut(n).unwrap().appearance;
+            if stroke {
+                let mut layer = StrokeLayer::new(vectorcraft_color::Paint::None, 1.0);
+                layer.effects = std::mem::take(appearance.items[0].effects_mut());
+                appearance.items = vec![AppearanceItem::Stroke(layer)];
+            }
+            appearance.effects = vec![raster("white"), effect("distort.transform", json!({"rotate": 30}))];
+            Ok(())
+        })
+        .unwrap();
+        let instance = turned(&s.doc().unwrap().doc);
+        s.execute("symbol.breakLink", &json!({"ids": [n.0]})).unwrap();
+        let group = turned(&s.doc().unwrap().doc);
+        assert!(instance[1].abs() > 0.1, "stroke {stroke}: the image of the instance is turned, {instance:?}");
+        let near = instance.iter().zip(&group).take(4).filter(|(a, b)| (*a - *b).abs() < 1e-6).count();
+        assert_eq!(near, 4, "stroke {stroke}: {instance:?} {group:?}");
     }
 }
 
@@ -2781,35 +2879,74 @@ fn separations_print_registration_in_nested_effect_images_on_every_plate() {
     }
 }
 
+/// [`inked`] in `mode` with a blurred image from (170, 50) to (270, 150): its magenta plate has 40%, and
+/// its plate of the spot ink "Gold" the amount `gold`.
+fn blurred_plates(mode: &str, gold: u8) -> (Session, NodeId) {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let (mut s, _) = inked(mode, 100);
+    let mut picture = NodeId(0);
+    s.edit("Place an Image", |d, _| {
+        let plate = |name: &str, cmyk: [f32; 4], amount: u8| InkPlate { name: name.into(), cmyk, data: vec![amount] };
+        let plates = vec![plate("Magenta", [0.0; 4], 102), plate("Gold", [0.2, 0.3, 0.8, 0.0], gold)];
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+        d.images.insert("plates".into(), blob);
+        let image = vectorcraft_doc::ImageObject {
+            key: "plates".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::translate((170.0, 50.0)) * craft_geom::Affine::scale(100.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        picture = node.id;
+        d.insert(d.default_layer(), 0, node).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [picture.0]})).unwrap();
+    (s, picture)
+}
+
+/// Exports, composite prints and Expand Appearance keep the spot plate of an image under a raster
+/// effect in an image of its ink, over one of the image's process plates alone.
+#[test]
+fn an_image_under_a_raster_effect_keeps_its_spot_plate_without_separations() {
+    use vectorcraft_doc::color::BlendMode;
+    let center = craft_geom::Point::new(220.0, 100.0);
+    for mode in ["cmyk", "rgb"] {
+        for job in ["export", "composite print", "Expand Appearance"] {
+            let images = |gold: u8| {
+                let (mut s, picture) = blurred_plates(mode, gold);
+                let flat = match job {
+                    "export" => crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap(),
+                    "composite print" => flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "composite"})),
+                    _ => {
+                        s.execute("effect.expandAppearance", &json!({"ids": [picture.0]})).unwrap();
+                        (*s.doc().unwrap().doc).clone()
+                    }
+                };
+                images_at(&flat, flat.node(picture).unwrap(), center)
+            };
+            let [(None, BlendMode::Normal, process)] = images(0)[..] else { panic!("{mode}, {job}: one image without ink in Gold") };
+            let images = images(204);
+            let [(None, BlendMode::Normal, under), (Some(ink), BlendMode::Multiply, [_, _, _, amount])] = &images[..] else {
+                panic!("{mode}, {job}: {images:?}")
+            };
+            let farthest = under.iter().zip(process).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(farthest.is_some_and(|difference| difference <= 3), "{mode}, {job}: {under:?} for {process:?}");
+            assert!(ink == "Gold" && amount.abs_diff(204) <= 5, "{mode}, {job}: {amount} of {ink}");
+        }
+    }
+}
+
 /// An image with a spot plate of its own keeps the amounts of its plates in the image of a raster
 /// effect.
 #[test]
 fn separations_keep_the_spot_plate_of_an_image_under_a_raster_effect() {
-    use vectorcraft_doc::separated::{InkPlate, Separated};
     for mode in ["cmyk", "rgb"] {
-        let (mut s, _) = inked(mode, 100);
-        let mut picture = NodeId(0);
-        s.edit("Place an Image", |d, _| {
-            let plate = |name: &str, cmyk: [f32; 4], amount: u8| InkPlate { name: name.into(), cmyk, data: vec![amount] };
-            let plates = vec![plate("Magenta", [0.0; 4], 102), plate("Gold", [0.2, 0.3, 0.8, 0.0], 204)];
-            let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
-            d.images.insert("plates".into(), blob);
-            let image = vectorcraft_doc::ImageObject {
-                key: "plates".into(),
-                width: 1,
-                height: 1,
-                xf: craft_geom::Affine::translate((170.0, 50.0)) * craft_geom::Affine::scale(100.0),
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            };
-            let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
-            picture = node.id;
-            d.insert(d.default_layer(), 0, node).unwrap();
-            Ok(())
-        })
-        .unwrap();
-        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [picture.0]})).unwrap();
+        let (s, _) = blurred_plates(mode, 204);
         let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
         for (name, amount) in [("Cyan", 0u8), ("Magenta", 102), ("Yellow", 0), ("Black", 0), ("Ink", 0), ("Gold", 204)] {
             let [center, paper] = plate_grays(&flat, name, [(220, 100), (250, 250)]);

@@ -1127,6 +1127,46 @@ fn type_without_paint_makes_no_knockout_group() {
     assert_eq!(sizes(&[(20.0, red_fill(), 1.0), (25.0, bare(), 0.5), (30.0, red_fill(), 0.5)]), [3], "between filled lines");
 }
 
+/// Two lines of a text object that paint over each other are in one knockout group also after a line of another
+/// text object that the first of them follows as in a paragraph. Lines that paint apart join as before.
+#[test]
+fn a_line_of_another_text_object_leaves_the_knockout_group_of_the_lines_after_it() {
+    let sizes = |placed: &[(usize, f64, f64)]| {
+        let mut d = Document::new(300.0, 200.0);
+        let mut lines = vec![];
+        for &(object, x, down) in placed {
+            let (mut n, facts) = typed_line(&mut d, "H", x, red_fill(), 0.5);
+            if let NodeKind::Text(t) = &mut n.kind {
+                t.xf = kurbo::Affine::translate((0.0, down)) * t.xf;
+            }
+            let ink = facts.ink.iter().map(|ink| *ink + kurbo::Vec2::new(0.0, down)).collect();
+            lines.push((n, crate::import_text::LineFacts { ink, knockout_object: Some(object), ..facts }));
+        }
+        rebuilt(&mut d, lines, |_| {}).iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>()
+    };
+    let after_another = |x: f64| sizes(&[(0, 20.0, 0.0), (1, 20.0, 48.0), (1, x, 48.0)]);
+    assert_eq!(after_another(30.0), [1, 2], "the last two overlap");
+    assert_eq!(after_another(80.0), [1, 1], "the last is apart, and the first two are one object");
+    // The lines of the other object may be between lines of this one.
+    let around_another = |x: f64| sizes(&[(1, 20.0, 0.0), (0, 20.0, 48.0), (1, 20.0, 96.0), (1, x, 96.0)]);
+    assert_eq!(around_another(30.0), [1, 2], "the first two are one object, and the last two overlap");
+    assert_eq!(around_another(80.0), [1, 1], "the last is apart, and the first three are one object");
+}
+
+/// Replacement text (`ActualText`) that is wider than the glyph the file draws for it counts with the ink it is
+/// laid out with: type of its text object over that alone is in one knockout group with it.
+#[test]
+fn type_over_wide_replacement_text_alone_is_in_a_knockout_group_with_it() {
+    let font = b"<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 66 /Widths [544 588] >>";
+    for (first, want) in [("/Span << /ActualText (W) >> BDC (A) Tj EMC", vec![vec!["type"; 2]]), ("(A) Tj", vec![])] {
+        // The ink of the A ends before that of the B starts, on a line whose letters reach into the first one.
+        // The W is wider than both the A and the gap.
+        let content = format!("/G gs 1 0 0 rg /F 30 Tf {first} 19 -16 Td (B) Tj");
+        let d = import(&super::actual_text::custom_pdf(&content, font, "/ExtGState << /G << /ca 0.5 >> >>", &[])).unwrap();
+        assert_eq!(knocked_out(&d), want, "{first}: {:?}", type_looks(&d));
+    }
+}
+
 /// A line that only a mitered corner of a stroke of its text object reaches is in one group with it, whether
 /// the line is see-through and drawn after the stroke, or the stroke is see-through and drawn after the line.
 /// A line past the corner is not.
@@ -1306,7 +1346,7 @@ fn a_knockout_group_past_the_pages_edge_is_clipped_to_the_page() {
     let part = "0 Tr (A) Tj 2 Tr (B) Tj";
     let lines = "2 Tr (A) Tj 0 12 Td (B) Tj";
     for (show, objects, grouped, count) in [(whole, 3, true, 2), (whole, 2, false, 2), (part, 3, true, 2), (lines, 5, true, 4)] {
-        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 1 0 0 1 10 1 Tm {show} 0 Tr ET");
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 1 0 0 1 10 0.5 Tm {show} 0 Tr ET");
         let bytes = crate::tests::reader_compat::text_pdf_with("/ca 1 /CA 0.5", &content);
         let old = crate::import::TEST_MAX_OBJECTS.replace(objects);
         let r = crate::import::read(&bytes, &ImportOptions::default());
@@ -1906,7 +1946,8 @@ fn a_see_through_stroke_over_part_of_type_set_by_the_whole_line_keeps_its_text()
         (x, y) = (x + 20.0 * cos, y + 20.0 * sin);
     }
     for (show, fill, over) in [
-        (right_to_left, "\u{5D0}\u{5D1}\u{5D2}\u{5D3}", vec![drawn("\u{5D0}\u{5D1}", false, None), drawn("\u{5D2}\u{5D3}", false, stroke)]),
+        // The span on the right is read first.
+        (right_to_left, "\u{5D2}\u{5D3}\u{5D0}\u{5D1}", vec![drawn("\u{5D2}\u{5D3}", false, stroke), drawn("\u{5D0}\u{5D1}", false, None)]),
         (curve.as_str(), "ABCD", vec![drawn("A", false, None), drawn("B", false, stroke), drawn("CD", false, None)]),
     ] {
         let content = format!("/G gs 0.5 w BT /F1 24 Tf 40 80 Td {show} 0 Tr ET");
@@ -2123,6 +2164,21 @@ fn knocked_out(d: &Document) -> Vec<Vec<&'static str>> {
         }
     });
     groups
+}
+
+/// A see-through stroke that comes off a line of replacement text counts with the text it strokes alone: opaque type
+/// under another span of that line is in no knockout group with it, and type under the stroke is.
+#[test]
+fn a_stroke_off_a_line_counts_only_the_replacement_text_it_strokes() {
+    let font = b"<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FirstChar 46 /LastChar 66 /Widths [249 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 544 588] >>";
+    // The stroke is in a group with its own fill, which it shows.
+    for (x, size) in [(0, 2), (26, 3)] {
+        let spans = "/Span << /ActualText (W) >> BDC (A) Tj EMC 2 Tr /Span << /ActualText (B) >> BDC (B) Tj EMC 0 Tr";
+        let content = format!("/G gs 0.5 w 1 0 0 rg /F 30 Tf {x} 16 Td (.) Tj {} -16 Td {spans}", -x);
+        let d = import(&super::actual_text::custom_pdf(&content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &[])).unwrap();
+        assert_eq!(type_looks(&d).len(), 3, "{x}: {:?}", type_looks(&d));
+        assert_eq!(knocked_out(&d), [vec!["type"; size]], "{x}: {:?}", type_looks(&d));
+    }
 }
 
 /// A see-through or blended glyph of a span drawn over one of its text object is in a knockout group with
@@ -3012,7 +3068,7 @@ fn slanted_translucent_type_is_one_object_where_the_files_pen_is_round() {
 #[test]
 fn translucent_type_past_the_pages_edge_is_one_object_clipped_to_the_page() {
     const HALF: f32 = 128.0 / 255.0;
-    for (y, clipped) in [(20.0, false), (5.5, true), (1.0, true)] {
+    for (y, clipped) in [(20.0, false), (5.5, false), (0.5, true), (-1.0, true)] {
         let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 2 Tr 1 0 0 1 10 {y} Tm (AB) Tj 0 Tr ET");
         let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
         assert_eq!(type_looks(&d), [one_opacity("AB", HALF)], "{content}");

@@ -23,6 +23,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::env::UnitKind;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{JustificationOptions, SingleWordJustify};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::host::{PreviewsOn as _, preview_canvas};
 use super::preview::LivePreview;
@@ -125,7 +126,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let mut targets = json!({});
     let mut story = None;
     if let Some((id, a, b)) = crate::panels::character::text_editing_kept(app)? {
-        targets = json!({"ids": [id.0], "start": a, "end": b});
+        targets = json!({"ids": [id.0], "start": a, "end": b, TYPE_SELECTION: true});
         // After Select All in threaded text: every paragraph of every frame ([`params`]).
         story = crate::panels::character::text_story(app).map(|_| id.0);
     } else {
@@ -214,7 +215,7 @@ fn params(app: &VectorcraftApp, fields: &DialogFields, open: &Open) -> Map<Strin
 
 /// Does `p` change anything (more than the targets)?
 fn changes(p: &Map<String, Value>) -> bool {
-    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end"))
+    p.keys().any(|k| !matches!(k.as_str(), "ids" | "start" | "end" | TYPE_SELECTION))
 }
 
 /// Runs once per frame: previews the dialog's values while Preview is on and they are in order, and

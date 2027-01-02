@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, meshPoints?: [{id, index | points: [index…]}…] (for a fill without `stop`, as paint.setFill), defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, meshPoints?: [{id, index | points: [index…]}…] (for a fill, as paint.setFill; a list that names points is refused with `stop`), defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -820,6 +820,10 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => (if stroke { "paint.setStroke" } else { "paint.setFill" }, json!({ "color": c })),
         Some(v) => {
             let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`stop` must be a stop index"))?;
+            // Mesh points have a color each and no stops.
+            if super::given(p, "meshPoints").is_some_and(|points| points.as_array().is_none_or(|points| !points.is_empty())) {
+                return Err(bad(C, "`meshPoints` cannot be combined with `stop`"));
+            }
             let color = super::paint::new_color(s, p, color_value(c).ok_or_else(|| bad(C, format!("bad color {c}")))?);
             let (paint, source) = match given_stop_paint(s, p, stroke)? {
                 Some(paint) => (paint, "the paint of the first object targeted by `ids`"),
@@ -949,5 +953,67 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok((index, moved))
     })?;
+    let mut again = json!({ "copy": copy, "moveArt": move_art, "patterns": sc.patterns, "lockedAndHidden": locked_art });
+    let matched = p.get("matchedArt").and_then(Value::as_u64).filter(|id| !copy && moved.contains(&NodeId(*id)));
+    if let Some(id) = matched {
+        again["matchedArt"] = json!(id);
+    }
+    repeat_artboards(s, &index, dv, again)?;
     Ok(json!({ "index": index.first(), "indices": index, "moved": moved.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }
+
+/// Can `command` move or copy artboards in a way that Transform Again repeats ([`repeat_artboards`])?
+pub(crate) fn repeats_artboards(command: &str) -> bool {
+    matches!(command, "artboard.move" | "artboard.duplicate" | "object.transformAgain")
+}
+
+/// Has Transform Again repeat a move of artboards by `dv` that left them, or their copies, at `index`. `params` are
+/// the options of `artboard.move`, with the values that the move used. A move by zero without `copy` leaves the
+/// last transform as it was. During a drag, the repeat waits until the drag is committed.
+pub(crate) fn repeat_artboards(s: &mut Session, index: &[usize], dv: Vec2, mut params: Value) -> Result<()> {
+    let copy = super::switch_or(&params, "copy", false, "artboard.move")?;
+    if dv == Vec2::ZERO && !copy {
+        return Ok(());
+    }
+    let in_batch = s.batch_stash.is_some();
+    let st = s.doc_mut()?;
+    (params["dx"], params["dy"]) = (json!(dv.x), json!(dv.y));
+    let ids = index.iter().filter_map(|i| st.doc.artboards.get(*i)).map(|a| a.id).collect();
+    let again = crate::ArtboardsAgain::new(st, in_batch, ids, params);
+    if let Some(it) = &mut st.interaction {
+        it.artboards_again = Some(again.clone());
+    }
+    let again = crate::LastTransform::Artboards(Box::new(again));
+    crate::history::TransformAgain::record_step(st, in_batch, true, Some(again), None);
+    Ok(())
+}
+
+/// Transform Again after a move or copy of artboards: moves or copies the artboards that the last one left, whatever
+/// their places in the list are now. The true or false values in `given` replace the options of the last one. When
+/// those artboards have all been deleted, it is an error.
+pub(crate) fn artboards_again(s: &mut Session, again: &crate::ArtboardsAgain, given: &Value) -> Result<Value> {
+    let d = &s.doc()?.doc;
+    let indices: Vec<usize> = again.ids.iter().filter_map(|id| d.artboards.iter().position(|a| a.id == *id)).collect();
+    if indices.is_empty() {
+        return Err(EngineError::Other(ARTBOARDS_GONE_ERR.into()));
+    }
+    let mut p = again.params.clone();
+    for key in ["copy", "patterns", "lockedAndHidden"] {
+        if let Some(on) = given.get(key).filter(|v| v.is_boolean()) {
+            p[key] = on.clone();
+        }
+    }
+    // The matched art can have been deleted or moved off the artboards since.
+    let matched = p.get("matchedArt").and_then(Value::as_u64).and_then(|id| d.bounds_of(&[NodeId(id)], false));
+    let on_board = |b: Rect| indices.iter().filter_map(|i| d.artboards.get(*i)).any(|a| b.overlaps(a.rect));
+    if !matched.is_some_and(on_board)
+        && let Some(o) = p.as_object_mut()
+    {
+        o.remove("matchedArt");
+    }
+    p["indices"] = json!(indices);
+    artboard_move(s, &p)
+}
+
+/// The error of Transform Again when the artboards of the last artboard move or copy have been deleted.
+pub(crate) const ARTBOARDS_GONE_ERR: &str = "the artboards that Transform Again would move have been deleted";

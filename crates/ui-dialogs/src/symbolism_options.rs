@@ -1,7 +1,7 @@
 //! Symbolism Tools Options (double-click a Symbolism tool): the brush the eight tools share, which
 //! lasts across tool switches and is saved with the preferences. OK sets it with
 //! `tool.setOption {tool, values}`, and gives a new Symbol Set Density to the selected symbol sets
-//! with `symbol.setDensity`.
+//! with `symbol.setDensity`. Reset puts the defaults back in the fields.
 //!
 //! Fields: `tool` (the tool whose options show; the Tool row changes it); `diameter` (points),
 //! `intensity` and `density` (Symbol Set Density), 1–10; `usePressure`; `method` (`userDefined`,
@@ -77,14 +77,19 @@ pub fn params(lengths: LengthUnits) -> Vec<Param> {
     rows
 }
 
+/// The `options` of Symbolism tool `tool` that the dialog edits, with the tool.
+fn values_of(tool: &str, options: &Value) -> serde_json::Map<String, Value> {
+    let keys = NUMBERS.iter().chain(&SWITCHES).chain(&SPRAY).chain(&["method"]);
+    let mut values: serde_json::Map<String, Value> = keys.filter_map(|key| Some((key.to_string(), options.get(*key)?.clone()))).collect();
+    values.insert("tool".into(), json!(tool));
+    values
+}
+
 /// Open the options of Symbolism tool `tool` (one of `vectorcraft_tools::settings::SYMBOLISM`)
 /// with their current values.
 pub fn open(app: &mut VectorcraftApp, tool: &str) -> Value {
     let params = params(crate::lengths::general_lengths(app));
-    let o = app.session().tool_options_of(tool);
-    let mut values: serde_json::Map<String, Value> =
-        NUMBERS.iter().chain(&SWITCHES).chain(&SPRAY).chain(&["method"]).filter_map(|key| Some((key.to_string(), o.get(*key)?.clone()))).collect();
-    values.insert("tool".into(), json!(tool));
+    let values = values_of(tool, &app.session().tool_options_of(tool));
     let density_was = values.get("density").and_then(Value::as_f64).map(|d| d.clamp(1.0, 10.0));
     let density = DensityTarget { value: density_was, document: app.session().active().map(|doc| (doc.uid, doc.reverts)), sets: selected_sets(app) };
     let fields = form::fields_of(&params, &values);
@@ -106,15 +111,19 @@ pub fn open(app: &mut VectorcraftApp, tool: &str) -> Value {
         tool_options::set_options(app, &tool, values)
     };
     let opened = app.ui_ctx().and_then(|ctx| {
+        let opened_on = tool.to_owned();
         let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |f| {
-            ParamDialog::new(KIND, tl!("Symbolism Tools Options"), shown.clone()).values(Bind::bound(f))
+            // Reset keeps the tool that the Tool row shows and gives the options that tool's defaults.
+            let tool = f.text("tool").unwrap_or(&opened_on);
+            let back = form::fields_of(&shown, &values_of(tool, &tool_options::default_options(tool)));
+            ParamDialog::new(KIND, tl!("Symbolism Tools Options"), shown.clone()).values(Bind::bound(f)).reset_to(back).reset_button(true)
         });
         let id = host::open_held(app, dialog, ok)?;
         ctx.data_mut(|d| d.insert_temp(density_id(), density));
         Some(id)
     });
     if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
+        app.status("No window to show the dialog in.");
     }
     json!({ "dialog": KIND })
 }

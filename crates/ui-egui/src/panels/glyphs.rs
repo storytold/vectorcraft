@@ -1,5 +1,6 @@
 //! Glyphs panel: every character the current font maps (its cmap), drawn from the font's own
-//! outlines; Show › Entire Font adds the glyphs no character maps, by glyph id. Double-click
+//! outlines, or in its own colors for a color glyph ([`colors`]); Show › Entire Font adds the glyphs
+//! no character maps, by glyph id. Double-click
 //! inserts the character, in the font the panel shows, at the Type tool's caret (or appends it to
 //! the selected text objects).
 //! The character selected with the Type tool is marked in the grid.
@@ -38,14 +39,17 @@ use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
+use craft::ui::style::StyleCx;
 use craft_geom::{Affine, BezPath, PathEl};
 use egui::{Color32, ColorImage, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, GlyphForm, NodeId, NodeKind};
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 use vectorcraft_text::{ContextAlternate, ContextAlternates, FeatureChange, FontDb, FontFace, FontMatch};
 
 use crate::VectorcraftApp;
 
+mod colors;
 mod insertion;
 
 use insertion::{PLACEHOLDER, Way};
@@ -185,20 +189,25 @@ pub(crate) fn rasterize(path: &BezPath, w: usize, h: usize) -> Vec<u8> {
     acc.into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
 }
 
-/// Glyph `gid` of `face` in a square of `px` pixels: white, with its coverage in the alpha channel.
-fn glyph_image(face: &FontFace, gid: u32, px: u32) -> ColorImage {
-    let px = px.clamp(1, 1024);
+/// Font units (y down, baseline at 0) → the pixels of a cell of `px` pixels a side, with glyph `gid`
+/// of `face` centered on its advance.
+fn cell_placement(face: &FontFace, gid: u32, px: u32) -> Affine {
     let (asc, desc) = face.vertical_metrics();
     let em = (asc + desc).max(1.0);
     let s = px as f64 * 0.8 / em;
-    let adv = face.advance(gid);
-    let mut path = (*FontDb::global().outline(face, gid)).clone();
-    // Font units (y down, baseline at 0) → pixels, centred on the advance.
-    let ox = (px as f64 - adv * s) * 0.5;
+    let ox = (px as f64 - face.advance(gid) * s) * 0.5;
     let oy = px as f64 * 0.1 + asc * s;
-    path.apply_affine(Affine::translate((ox, oy)) * Affine::scale(s));
+    Affine::translate((ox, oy)) * Affine::scale(s)
+}
+
+/// The outline of glyph `gid` of `face` in a square of `px` pixels: `ink`, with its coverage in the
+/// alpha channel.
+fn outline_image(face: &FontFace, gid: u32, px: u32, ink: Color32) -> ColorImage {
+    let px = px.clamp(1, 1024);
+    let mut path = (*FontDb::global().outline(face, gid)).clone();
+    path.apply_affine(cell_placement(face, gid, px));
     let mask = rasterize(&path, px as usize, px as usize);
-    ColorImage::new([px as usize, px as usize], mask.iter().map(|&a| Color32::from_rgba_premultiplied(a, a, a, a)).collect())
+    ColorImage::new([px as usize, px as usize], mask.iter().map(|&a| ink.gamma_multiply_u8(a)).collect())
 }
 
 /// The glyph `face` draws for character `c`.
@@ -360,6 +369,8 @@ pub(crate) struct VcGlyphs {
     listing: Option<Listing>,
     /// Shown in place of the grid when there is nothing to list.
     empty: Option<String>,
+    /// The text color, for glyphs with colors of their own that also paint with it.
+    ink: Color32,
 }
 
 impl VcGlyphs {
@@ -377,14 +388,15 @@ impl VcGlyphs {
                     fit: None,
                     listing: Some(listing),
                     empty: None,
+                    ink: Color32::BLACK,
                 },
-                Err(note) => VcGlyphs { family, style, face: None, revision: 0, fit: None, listing: None, empty: Some(note) },
+                Err(note) => VcGlyphs { family, style, face: None, revision: 0, fit: None, listing: None, empty: Some(note), ink: Color32::BLACK },
             };
         }
         let fit = face.as_ref().map(|f| Fit::of(app, f));
         let empty = face.is_none().then(|| tl!("No fonts are available.").to_string());
         let revision = face.as_ref().map_or(0, |face| u64::from(face.id()));
-        VcGlyphs { family, style, face, revision, fit, listing: None, empty }
+        VcGlyphs { family, style, face, revision, fit, listing: None, empty, ink: Color32::BLACK }
     }
 
     /// The source of `face` alone: it draws glyphs and describes nothing about the selection.
@@ -397,8 +409,31 @@ impl VcGlyphs {
             fit: None,
             listing: None,
             empty: None,
+            ink: Color32::BLACK,
         }
     }
+
+    /// The source with the text color of `ui`, which color glyphs can paint with.
+    pub(crate) fn in_text_color_of(self, ui: &Ui) -> Self {
+        let env = Env::of(ui);
+        let ink = StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.text.normal).egui();
+        self.in_ink(ink)
+    }
+
+    /// The source with `ink` as the text color. Its pictures of a font with color glyphs hold `ink` and
+    /// colors shown through the color settings, so its revision changes with both. The panel tints the
+    /// glyphs of other fonts itself.
+    fn in_ink(mut self, ink: Color32) -> Self {
+        self.ink = ink;
+        if self.face.as_ref().is_some_and(|face| face.has_colour_glyphs()) {
+            let mut revision = DefaultHasher::new();
+            (self.revision, ink.to_array(), super::picture_key()).hash(&mut revision);
+            // Face-only revisions are u32 IDs. Keep these in a separate range.
+            self.revision = revision.finish() | (1 << 63);
+        }
+        self
+    }
+
     /// The family and style the panel shows.
     fn font(&self) -> (&str, &str) {
         (&self.family, &self.style)
@@ -441,7 +476,16 @@ impl GlyphSource for VcGlyphs {
 
     fn glyph(&self, _family: &str, _style: &str, cell: GlyphCell, px: u32) -> Option<ColorImage> {
         let face = self.face.as_ref()?;
-        Some(glyph_image(face, gid_of_cell(face, cell)?, px))
+        let gid = gid_of_cell(face, cell)?;
+        if face.is_colour_glyph(gid) {
+            return Some(colors::image(face, gid, px, self.ink));
+        }
+        // White: the panel tints it with the text color.
+        Some(outline_image(face, gid, px, Color32::WHITE))
+    }
+
+    fn own_colors(&self, _family: &str, _style: &str, cell: GlyphCell) -> bool {
+        self.face.as_ref().is_some_and(|face| face.has_colour_glyphs() && gid_of_cell(face, cell).is_some_and(|gid| face.is_colour_glyph(gid)))
     }
 
     fn revision(&self) -> u64 {
@@ -520,7 +564,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !super::measuring(ui) {
         app.ui.glyphs_marked = marked;
     }
-    let source = VcGlyphs::of(app);
+    let source = VcGlyphs::of(app).in_text_color_of(ui);
     let (mut family, mut style) = {
         let (family, style) = source.font();
         (family.to_string(), style.to_string())
@@ -798,10 +842,12 @@ fn alternates_listing(app: &mut VectorcraftApp) -> Result<Listing, String> {
 }
 
 /// Draw the character at `bytes` of text `id` with `pick`, as one undo step ([`apply_alternate`]);
-/// typing in progress stays a step of its own. Whether it worked.
+/// typing in progress stays a step of its own. Whether it worked. When it is the character the Type
+/// tool selects ([`selected_target`]), an action that records it draws the one selected when it plays.
 fn replace_glyph(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), features: &[String], has_choice: bool, pick: Pick) -> bool {
     super::character::end_typing(app);
-    apply_alternate(app, id, bytes, features, has_choice, pick)
+    let selected = selected_target(app).is_some_and(|t| (t.id, t.byte) == (id, bytes.0));
+    apply_alternate(app, id, bytes, features, has_choice, pick, selected)
 }
 
 /// Do what a double-click on a variant says to the character at `bytes` of text `id`, whose style
@@ -811,9 +857,38 @@ fn replace_glyph(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), fe
 /// on all its characters ([`FeatureChange`]); a glyph no feature draws through
 /// `text.setGlyphAlternate`. The default glyph, or a variant the character already has, changes
 /// nothing. Whether the command ran or nothing needed to change; a failed command's error goes to
-/// the status.
-fn apply_alternate(app: &mut VectorcraftApp, id: NodeId, bytes: (usize, usize), features: &[String], has_choice: bool, pick: Pick) -> bool {
-    let Some((cmd, params)) = alternate_command(id, bytes, features, has_choice, pick) else { return true };
+/// the status. With `selected`, the character is the Type tool's selection ([`TYPE_SELECTION`]).
+fn apply_alternate(
+    app: &mut VectorcraftApp,
+    id: NodeId,
+    bytes: (usize, usize),
+    features: &[String],
+    has_choice: bool,
+    pick: Pick,
+    selected: bool,
+) -> bool {
+    let span = match &pick {
+        Pick::Change(change) if selected && (change.bytes.start < bytes.0 || change.bytes.end > bytes.1) => Some(change.bytes.clone()),
+        _ => None,
+    };
+    let Some((cmd, mut params)) = alternate_command(id, bytes, features, has_choice, pick) else { return true };
+    if selected {
+        params[TYPE_SELECTION] = json!(true);
+        if cmd == "text.setRangeStyle" {
+            // Plays at the picked character, whose glyph choice would hide the feature.
+            params["glyphAlternate"] = Value::Null;
+        }
+        if let Some(span) = span
+            && let Some(NodeKind::Text(text)) = app.session.active().and_then(|s| s.doc.node(id)).map(|node| &node.kind)
+        {
+            let plain = text.plain_text();
+            let before = plain.get(span.start.min(bytes.0)..bytes.0).map_or(0, |s| s.chars().count());
+            let after = plain.get(bytes.1..span.end.max(bytes.1)).map_or(0, |s| s.chars().count());
+            if before != 0 || after != 0 {
+                params["glyphSpan"] = json!([before, after]);
+            }
+        }
+    }
     match app.run(cmd, params) {
         Ok(_) => true,
         Err(e) => {
@@ -1181,7 +1256,7 @@ fn insert_character(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
         Some(base) => {
             if insert(app, base).is_some_and(|reply| reply.get("warning").is_none()) {
                 app.status(crate::i18n::fmt(
-                    tl!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
+                    tl_later!("Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position."),
                     &[("base", &base.to_string()), ("code", &format!("{:04X}", base as u32))],
                 ));
             }
@@ -1220,7 +1295,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
             None => style.map(|s| s.font_family).unwrap_or_default(),
         };
         app.status(crate::i18n::fmt(
-            tl!("{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font})."),
+            tl_later!("{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font})."),
             &[("glyph", &glyph_label(face, picked)), ("font", &format!("{} {}", face.family, face.style)), ("text_font", &text_font)],
         ));
         return;
@@ -1234,7 +1309,7 @@ fn insert_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, gid: u32
     let one = story.is_empty() && selected_target(app).is_some_and(|t| t.ch == c && (a.min(b), a.max(b)) == (t.byte, t.byte + c.len_utf8()));
     if one {
         let Some(at) = app.session.active().map(|st| story_start(&st.doc, editing, &[]) + a.min(b)) else { return };
-        if draw_selected_with(app, face, c, picked) {
+        if draw_selected_with(app, face, c, picked, false) {
             // The glyph can change the character's width and flow it on to the next frame: the
             // selection follows it there.
             select_in_story(app, (editing, at), c, (0, c.len_utf8()));
@@ -1287,7 +1362,7 @@ fn put_alternate(app: &mut VectorcraftApp, face: &FontFace, c: char, picked: u32
         return;
     }
     let n = c.len_utf8();
-    if select_in_story(app, (id, at), c, (0, n)) && draw_selected_with(app, face, c, picked) {
+    if select_in_story(app, (id, at), c, (0, n)) && draw_selected_with(app, face, c, picked, true) {
         // The glyph can change the character's width and flow it on again: find it again.
         select_in_story(app, (id, at), c, (n, n));
     }
@@ -1380,15 +1455,23 @@ fn try_on_a_copy(
 /// Draw the Type tool's selected character, `c` (a range's first character, else the one before
 /// the caret), with glyph `picked` of `face`: through the OpenType feature that draws that glyph
 /// on it in its word when one does, else as a glyph choice ([`apply_alternate`]). Whether it
-/// worked; nothing changes when the character already has that glyph.
-fn draw_selected_with(app: &mut VectorcraftApp, face: &FontFace, c: char, picked: u32) -> bool {
+/// worked; nothing changes when the character already has that glyph. A character that the step
+/// before put in (`inserted`) stays named in a recorded action.
+fn draw_selected_with(app: &mut VectorcraftApp, face: &FontFace, c: char, picked: u32, inserted: bool) -> bool {
     let Some(t) = selected_target(app).filter(|t| t.ch == c) else { return false };
     let (id, byte, features, has_choice) = (t.id, t.byte, t.style.features.clone(), t.style.glyph_alternate.is_some());
     let pick = match app.session.active().and_then(|s| s.doc.node(id)).map(|node| &node.kind) {
         Some(NodeKind::Text(text)) => pick_for(text, byte, face, picked),
         _ => Some(Pick::Glyph(picked)),
     };
-    pick.is_none_or(|pick| replace_glyph(app, id, (byte, byte + c.len_utf8()), &features, has_choice, pick))
+    let bytes = (byte, byte + c.len_utf8());
+    pick.is_none_or(|pick| {
+        if inserted {
+            super::character::end_typing(app);
+            return apply_alternate(app, id, bytes, &features, has_choice, pick, false);
+        }
+        replace_glyph(app, id, bytes, &features, has_choice, pick)
+    })
 }
 
 /// How glyph `picked` of `face` goes on the character at `byte` of `text`: the OpenType feature

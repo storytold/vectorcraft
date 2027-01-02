@@ -1169,6 +1169,16 @@ fn what_stays_open_shows_its_fills_again_when_the_setting_goes_off() {
             INSIDE,
         ),
         (
+            "a path with an Offset Path that moves nothing, stored as text",
+            |s, _, _| {
+                let id = filled(s, BENT);
+                stroked(s, id);
+                own_effect(s, id, Effect { params: json!({"offset": "0 pt"}), ..offset(0.0) });
+                id
+            },
+            INSIDE,
+        ),
+        (
             "the steps of a blend",
             |s, shift, _| {
                 let ids = ["M10 10 L40 10 L40 40", "M10 60 L40 60 L40 90"].map(|d| filled(s, d));

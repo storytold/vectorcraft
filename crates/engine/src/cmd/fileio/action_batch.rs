@@ -187,15 +187,23 @@ impl<'a> ErrorLog<'a> {
     /// open document. A log that cannot be written, or that is one of `sources`, the file of an open
     /// document or an existing file a step names, writes into its folder or writes beside its file
     /// ([`exports_write`]), stops the batch before it changes anything.
+    /// So does an artboard file of one of those documents when a step without a `path` or, with `closes`, Save
+    /// and Close saves them over their own files ([`saves_in_place`]).
     /// A folder export that `redirected` names writes into a folder the batch makes, not into its own.
-    fn create(&self, s: &Session, sources: &[String], steps: &[Value], redirected: impl Fn(&Value) -> bool) -> Result<()> {
+    fn create(&self, s: &Session, sources: &[String], steps: &[Value], closes: bool, redirected: impl Fn(&Value) -> bool) -> Result<()> {
         let path = Path::new(&self.path);
         let open = s.documents().iter().flat_map(|doc| [doc.path.as_deref(), doc.links_from.as_deref()]).flatten();
-        if open.chain(sources.iter().map(String::as_str)).any(|file| same_file(path, Path::new(file))) {
+        let documents: Vec<&Path> = open.chain(sources.iter().map(String::as_str)).map(Path::new).collect();
+        if documents.iter().any(|file| same_file(path, file)) {
             return Err(bad("action.batch", "`errorLogPath` names a source file or the file of an open document"));
         }
         let named = step_paths(steps).iter().any(|file| same_file(path, Path::new(&super::absolute_path(file))));
-        if named || exports_write(s, steps.iter().filter(|step| !redirected(step)), path) {
+        let own_steps = || steps.iter().filter(|step| !redirected(step));
+        let beside_document = || {
+            (closes || saves_in_place(own_steps()))
+                && ExistingFile::at(path).is_some_and(|existing| documents.iter().any(|file| existing.is_named_after(file)))
+        };
+        if named || exports_write(s, own_steps(), path) || beside_document() {
             return Err(bad("action.batch", "`errorLogPath` names a file a step of the action uses"));
         }
         // A file that may be written but not read could not be checked, so not finished, later. One
@@ -374,7 +382,8 @@ fn step_paths(steps: &[Value]) -> Vec<&str> {
     paths
 }
 
-/// The commands among `steps` and the steps inside them whose id `counts` takes, each with its params.
+/// The commands among `steps` and the steps inside them whose id `counts` takes, each with its params, or null for
+/// a step without any.
 #[cfg(not(target_arch = "wasm32"))]
 fn commands_of<'a>(steps: impl Iterator<Item = &'a Value>, counts: impl Fn(&str) -> bool) -> Vec<(&'a str, &'a Value)> {
     let mut commands = Vec::new();
@@ -393,7 +402,7 @@ fn commands_of<'a>(steps: impl Iterator<Item = &'a Value>, counts: impl Fn(&str)
             }
             Value::Object(fields) => {
                 let id = fields.get("command").or_else(|| fields.get("id")).and_then(Value::as_str);
-                commands.extend(id.zip(fields.get("params")));
+                commands.extend(id.map(|id| (id, fields.get("params").unwrap_or(&Value::Null))));
                 let carried = ParamsPlace::carried(fields);
                 stack.extend(fields.iter().map(|(key, field)| (field, place.member(key, carried).0)));
             }
@@ -410,6 +419,14 @@ fn commands_of<'a>(steps: impl Iterator<Item = &'a Value>, counts: impl Fn(&str)
 fn writes_beside_path(id: &str) -> bool {
     matches!(id, "document.save" | "file.saveAs" | "file.saveCopy" | "file.saveAsTemplate" | "css.export")
         || (redirects_export_file(id) && !exports_font_file(id) && id != CUT_EXPORT)
+}
+
+/// Whether a save among `steps` gives no `path`, so that it saves the document over its own file, with its artboard
+/// files beside it.
+#[cfg(not(target_arch = "wasm32"))]
+fn saves_in_place<'a>(steps: impl Iterator<Item = &'a Value>) -> bool {
+    let named = |params: &Value| params["path"].as_str().is_some_and(|path| !path.is_empty());
+    commands_of(steps, |id| id == "document.save").iter().any(|(_, params)| !named(params))
 }
 
 /// Whether `id` writes a single file for its `path`, adding an extension of its own when needed.
@@ -1126,7 +1143,7 @@ fn play_folder(
         return Err(bad(cmd, "no readable files in the folder"));
     }
     if let Some(log) = log {
-        log.create(s, &files, run.steps, |step| redirects(run, step))?;
+        log.create(s, &files, run.steps, run.destination == "saveAndClose", |step| redirects(run, step))?;
     }
     // Each file's name without its extension, through [`source_stem`] (`a..svg` gives `a`, the
     // folder Windows makes for `a.`, and `a\b.svg` keeps `a\b` where `\` is not a separator), with
@@ -1232,7 +1249,9 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
     }
     // Made before the names are picked, so no data set's file takes the log's name.
     if let Some(log) = log {
-        log.create(s, &[], run.steps, |step| redirects(run, step))?;
+        // After a save that Override Save points into the folder, Save and Close saves that file.
+        let closes = run.destination == "saveAndClose" && !saves_move_to_each_file(run.steps, run.steps.len(), redirected);
+        log.create(s, &[], run.steps, closes, |step| redirects(run, step))?;
     }
     let doc_stem = st.path.as_deref().and_then(|p| std::path::Path::new(p).file_stem().and_then(|s| s.to_str())).unwrap_or("Untitled").to_string();
     let saved = remembered_options(st, "vectorcraft");
@@ -3150,6 +3169,78 @@ mod tests {
         assert_eq!(std::fs::read(&image).unwrap(), b"kept");
     }
 
+    /// A log is not written over an artboard file that a save over the document's own file writes, which no
+    /// step names: a Save step without a `path`, one without params too, or Save and Close.
+    #[test]
+    fn the_error_log_does_not_replace_an_artboard_file_of_a_save_without_a_path() {
+        let out = vectorcraft_testkit::TempDir::new("log-artboard-files");
+        let card = out.join("Card.vectorcraft");
+        let mut s = saved_with_two_data_sets(&card);
+        let unlock = json!({"command": "object.unlockAll", "params": {}});
+        let save = json!({"command": "document.save", "params": {}});
+        let bare = json!({"command": "document.save"});
+        let nested = json!({"command": "script.run", "params": {"actions": [{"steps": [save]}]}});
+        let elsewhere = json!({"command": "document.save", "params": {"path": out.join("Other.vectorcraft").to_string_lossy()}});
+        let cases: &[(&Value, bool, &str, bool)] = &[
+            (&save, false, "Card-Front.vectorcraft", true),
+            (&bare, false, "Card-Front.vectorcraft", true),
+            (&nested, false, "Card-Front.vectorcraft", true),
+            (&unlock, true, "Card-Front.vectorcraft", true),
+            (&unlock, false, "Card-Front.vectorcraft", false),
+            (&save, false, "Cards.vectorcraft", false),
+            (&save, false, "Card-Front.txt", false),
+            (&elsewhere, false, "Card-Front.txt", false),
+        ];
+        for &(step, closes, name, refused) in cases {
+            let file = out.join(name);
+            std::fs::write(&file, "kept").unwrap();
+            let log = ErrorLog::new(file.to_string_lossy().into_owned(), "Center");
+            let made = log.create(&s, &[], std::slice::from_ref(step), closes, |_| false);
+            assert_eq!(made.is_err(), refused, "{name}, closes: {closes}: {step}");
+            assert_eq!(std::fs::read(&file).unwrap() == b"kept", refused, "{name}, closes: {closes}: {step}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // The files of a folder are saved over themselves too.
+        let front = out.join("Card-Front.vectorcraft");
+        std::fs::write(&front, "kept").unwrap();
+        let log = ErrorLog::new(front.to_string_lossy().into_owned(), "Center");
+        let sources = [card.to_string_lossy().into_owned()];
+        assert!(log.create(&Session::new(), &sources, std::slice::from_ref(&unlock), true, |_| false).is_err());
+        let mut p = failing_batch(Path::new("unused"), &front, true);
+        p["source"] = json!("datasets");
+        p["destination"] = json!("saveAndClose");
+        let e = s.execute("action.batch", &p).unwrap_err().to_string();
+        assert!(e.contains("names a file a step of the action uses"), "{e}");
+        assert_eq!(std::fs::read(&front).unwrap(), b"kept");
+    }
+
+    /// Save and Close leaves the document's own file and its artboard files as they are when Override Save points
+    /// a save of the action into the folder, so the log may take the name of one. Without Override Save it may not.
+    #[test]
+    fn the_error_log_may_be_named_like_an_artboard_file_when_saves_go_to_the_folder() {
+        let out = vectorcraft_testkit::TempDir::new("log-redirected-save");
+        let card = out.join("Card.vectorcraft");
+        let mut s = saved_with_two_data_sets(&card);
+        let front = out.join("Card-Front.vectorcraft");
+        std::fs::write(&front, "kept").unwrap();
+        let bytes = std::fs::read(&card).unwrap();
+        let dest = out.join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let mut p = json!({
+            "source": "datasets", "label": "Save", "destination": "saveAndClose", "destinationFolder": dest.to_string_lossy(),
+            "overrideSave": false, "errorLogPath": front.to_string_lossy(), "commands": [{"command": "document.save", "params": {}}],
+        });
+        let e = s.execute("action.batch", &p).unwrap_err().to_string();
+        assert!(e.contains("names a file a step of the action uses"), "{e}");
+        assert_eq!(std::fs::read(&front).unwrap(), b"kept");
+        p["overrideSave"] = json!(true);
+        let r = s.execute("action.batch", &p).unwrap();
+        assert_eq!((&r["count"], &r["failed"]), (&json!(2), &json!(0)), "{r}");
+        assert_eq!(std::fs::read_to_string(&front).unwrap(), "Batch: Save\n2 processed, 0 failed\n");
+        assert_eq!(file_names(&dest), ["Card_A.vectorcraft", "Card_B.vectorcraft"], "{r}");
+        assert_eq!(std::fs::read(&card).unwrap(), bytes, "the document's own file stays as it was");
+    }
+
     /// Canceling the batch keeps the failures before it: the log is written to its end.
     #[test]
     fn a_canceled_batch_still_writes_its_log() {
@@ -3233,7 +3324,7 @@ mod tests {
     /// The log of a batch labeled `Center`, made in a new folder `tag`.
     fn open_log(tag: &str) -> ErrorLog<'static> {
         let log = ErrorLog::new(tmp(tag).join("errors.txt").to_string_lossy().into_owned(), "Center");
-        log.create(&Session::new(), &[], &[], |_| false).unwrap();
+        log.create(&Session::new(), &[], &[], false, |_| false).unwrap();
         log
     }
 
@@ -3288,7 +3379,7 @@ mod tests {
         log.finish(&Session::new(), &mut result);
         let e = result.unwrap()["errorLogError"].as_str().unwrap().to_string();
         assert!(e.starts_with(&log.path) && !e.contains("while the batch ran"), "{e}");
-        assert!(log.create(&Session::new(), &[], &[], |_| false).is_err());
+        assert!(log.create(&Session::new(), &[], &[], false, |_| false).is_err());
         mode(0o600);
         assert_eq!(std::fs::read_to_string(&log.path).unwrap(), "BATCH: CENTER\n");
     }
@@ -4213,7 +4304,7 @@ mod tests {
         s
     }
 
-    /// Export over the document's own file or its target, then rename an artboard to collide with that write.
+    /// Save a copy over the document's own file or its target, then rename an artboard to collide with that write.
     #[cfg(unix)]
     fn batch_export_after_link_write(s: &mut Session, dest: &Path, earlier: &Path) {
         let saved = std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -4231,7 +4322,7 @@ mod tests {
                     "source": "datasets", "datasetFileNaming": "dataSetName",
                     "destinationFolder": dest,
                     "commands": [
-                        {"command": "file.print", "params": {"path": earlier, "format": "pdf"}},
+                        {"command": "file.saveCopy", "params": {"path": earlier, "format": "svg"}},
                         {"command": "artboard.rename", "params": {"index": 0, "name": "A"}},
                         {"command": "document.export", "params": {"format": "svg", "artboards": [0, 1]}}
                     ],
@@ -4245,7 +4336,7 @@ mod tests {
         assert_eq!(results[2]["path"], json!(dest.join("Alpha-2-A.svg")), "{result}");
         assert_eq!(results[2]["files"], json!([dest.join("Alpha-2-A.svg"), dest.join("Alpha-2-C.svg")]));
         let bytes = std::fs::read(earlier).unwrap();
-        assert!(bytes.starts_with(b"%PDF"), "{result}");
+        assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "{result}");
         assert_eq!(bytes, saved.borrow_mut().take().unwrap());
     }
 
@@ -4654,16 +4745,43 @@ mod tests {
     fn batch_save_and_close_over_data_sets_saves_each_over_the_template_and_warns() {
         let path = tmp("save-close-sets").join("template.vectorcraft");
         let mut s = saved_with_two_data_sets(&path);
-        std::fs::write(&path, b"stale").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        s.execute("shape.ellipse", &json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
         let r = save_and_close_over_data_sets(&mut s).unwrap();
         assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(2), Some(0)), "{r}");
         assert_eq!(r["warning"], ONE_FILE_WARNING, "{r}");
-        assert_ne!(std::fs::read(&path).unwrap(), b"stale", "the template's file is saved over");
+        let after = std::fs::read(&path).unwrap();
+        assert_ne!(after, before, "the template's file is saved over");
+        let written = vectorcraft_format::load(&after).unwrap();
+        assert_eq!(written.variables.active_dataset.as_deref(), Some("B"), "the template's file has the last data set");
         assert_eq!(file_names(path.parent().unwrap()), ["template.vectorcraft"], "{r}");
         let st = s.doc().unwrap();
         assert_eq!(st.doc.variables.active_dataset.as_deref(), Some("B"), "the last data set is applied");
         assert_eq!(st.path.as_deref(), Some(path.to_string_lossy().as_ref()), "the template stays open");
         assert!(!st.is_dirty(), "the last data set is saved");
+    }
+
+    /// The batch asks nobody: it stops at a template that another program changed and leaves that version.
+    #[test]
+    fn batch_save_and_close_keeps_another_programs_version_of_the_template() {
+        let path = tmp("save-close-changed").join("template.vectorcraft");
+        let mut s = saved_with_two_data_sets(&path);
+        std::fs::write(&path, b"another program's version").unwrap();
+        let r = save_and_close_over_data_sets(&mut s).unwrap();
+        assert_eq!((r["count"].as_u64(), r["failed"].as_u64()), (Some(1), Some(1)), "{r}");
+        assert_eq!(r["processed"][0]["error"], crate::EngineError::ChangedOnDisk.to_string(), "{r}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's version");
+    }
+
+    #[test]
+    fn batch_save_and_close_over_data_sets_keeps_a_template_that_another_program_changed() {
+        let path = tmp("save-close-other-version").join("template.vectorcraft");
+        let mut s = saved_with_two_data_sets(&path);
+        std::fs::write(&path, b"another program's version").unwrap();
+        let r = save_and_close_over_data_sets(&mut s).unwrap();
+        assert!(r["failed"].as_u64() > Some(0), "{r}");
+        assert!(r["processed"][0]["error"].as_str().is_some_and(|e| e.contains(crate::CHANGED_ON_DISK)), "{r}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"another program's version");
     }
 
     #[test]

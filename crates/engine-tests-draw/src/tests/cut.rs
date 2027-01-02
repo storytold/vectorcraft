@@ -284,6 +284,42 @@ fn line_cut_keeps_a_compound_clipping_path_whole() {
     }
 }
 
+/// Blue art clipped by the open path `d`: the group, the art and the clipping path, which is selected.
+fn open_mask(s: &mut Session, d: &str) -> [NodeId; 3] {
+    let art = rect(s, 0.0, 0.0, 300.0, 300.0);
+    let mask = id_of(&s.execute("path.create", &json!({ "d": d })).unwrap());
+    select(s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    select(s, &[mask]);
+    [group, art, mask]
+}
+
+/// Every command that cuts a path into pieces keeps those of a clipping path in it: a piece beside it would be clipped art.
+#[test]
+fn cut_commands_keep_the_pieces_of_a_clipping_path_in_it() {
+    let anchor = |mask: NodeId, i: usize| json!({"items": [{"id": mask.0, "anchors": [[0, i]]}]});
+    for command in ["path.split", "path.cutAtAnchors", "path.deleteAnchors", "addon.pathtools.divideDashes"] {
+        let mut s = session();
+        let [group, art, mask] = open_mask(&mut s, "M50 50L150 50L250 50L250 250L50 250");
+        let params = match command {
+            "path.split" => json!({"id": mask.0, "anchor": 2}),
+            "addon.pathtools.divideDashes" => json!({"dash": 60, "gap": 10}),
+            _ => {
+                s.execute("select.anchorsMany", &anchor(mask, 2)).unwrap();
+                json!({})
+            }
+        };
+        let before = undo_depth(&s);
+        s.execute(command, &params).unwrap();
+        assert_eq!(undo_depth(&s), before + 1, "{command}");
+        let doc = &s.doc().unwrap().doc;
+        let children: Vec<NodeId> = doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(children, [art, mask], "{command}: no piece beside the mask");
+        assert_eq!(doc.node(group).unwrap().clipping_path().map(|n| n.id), Some(mask), "{command}");
+        assert!(geometry(&s, mask).0.subpaths.len() > 1, "{command}: the pieces are subpaths of the mask");
+    }
+}
+
 /// A blend of path `d` and a triangle far to its right: the key that `d` makes, selected.
 fn blend_key(s: &mut Session, d: &str) -> NodeId {
     let [key, other] = [d, "M600 100L620 100L620 120Z"].map(|d| id_of(&s.execute("path.create", &json!({"d": d})).unwrap()));

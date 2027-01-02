@@ -151,14 +151,22 @@ fn released_layers_of_separated_paint_stay_out_of_clipping_bounds() {
             let new: Vec<NodeId> = r["ids"].as_array().unwrap().iter().map(|i| NodeId(i.as_u64().unwrap())).collect();
             let out: Vec<bool> = new.iter().map(|l| keeps_out(&s, holder, *l)).collect();
             assert_eq!(out, [true, true], "{listed} build {build}");
-            // A layer of listed members needs no entry of its own. The lower layer of Build holds a copy.
+            // A layer of listed members needs no entry of its own, and the only object of a layer is listed in its
+            // place. The lower layer of Build holds a copy.
+            let lower = node(&s, new[0]).unwrap().children().unwrap()[0].id;
             let kept_out = match (listed, build) {
-                ("group", _) => new,
-                ("around", _) => vec![paint[0], new[0], new[1]],
+                ("group", false) => members.to_vec(),
+                ("group", true) => vec![lower, new[1]],
+                ("around", false) => vec![paint[0], members[0], members[1]],
+                ("around", true) => vec![paint[0], lower, new[1]],
                 (_, false) => members.to_vec(),
-                (_, true) => vec![members[0], members[1], new[0]],
+                (_, true) => vec![members[0], members[1], lower],
             };
             assert_eq!(node(&s, holder).unwrap().clip_paint_bounds().unwrap().paint, kept_out, "{listed} build {build}");
+            // Ordinary art that enters the lower layer counts, also beside the paint.
+            let other = std::sync::Arc::new(Node::group(NodeId(9_000), vec![]));
+            change(&mut s, new[0], |n| n.children_mut().unwrap().push(other));
+            assert!(!keeps_out(&s, holder, new[0]), "{listed} build {build}");
         }
     }
 }

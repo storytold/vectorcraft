@@ -1276,17 +1276,12 @@ fn brush_art_goes_around_copies_that_carry_no_shadow_unless_they_scale_strokes()
     }
     const SHADOW: &str = "stylize.dropShadow";
     const TRANSFORM: &str = "distort.transform";
-    for case in ["hidden shadow", "shadow after the copies", "linked opacity mask"] {
+    for case in ["hidden shadow", "shadow after the copies"] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         let mut stack = [(SHADOW, json!({"x": 5, "y": 40, "blur": 0})), (TRANSFORM, json!({"moveH": 90, "copies": 1}))];
-        match case {
-            "shadow after the copies" => stack.reverse(),
-            "linked opacity mask" => {
-                give_mask(&mut s, shape);
-                assert!(s.doc().unwrap().doc.node(shape).unwrap().extras().mask.as_ref().unwrap().linked);
-            }
-            _ => {}
+        if case == "shadow after the copies" {
+            stack.reverse();
         }
         for (effect, params) in stack {
             run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": null}));

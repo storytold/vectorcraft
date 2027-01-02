@@ -181,6 +181,19 @@ fn inline_art_on_a_path_and_in_vertical_type_moves_with_the_text() {
 }
 
 #[test]
+fn vertical_inline_art_turns_with_the_column_and_advances_by_its_width() {
+    let mut t = text("ab", art(1.0), "cd", 20.0);
+    let horizontal = layout(db(), &t).inlines[0].bounds;
+    t.vertical = true;
+    let l = layout(db(), &t);
+    let vertical = l.inlines[0].bounds;
+    let g = inline_glyph(&l);
+    assert!((vertical.width() - horizontal.height()).abs() < 1e-6);
+    assert!((vertical.height() - horizontal.width()).abs() < 1e-6);
+    assert!(!g.upright && (g.advance - horizontal.width()).abs() < 1e-6);
+}
+
+#[test]
 fn snapping_moves_inline_art_with_its_glyph() {
     let mut l = layout(db(), &text("A", art(1.0), "B", 20.0));
     let before = (l.inlines[0].bounds, inline_glyph(&l).origin);
@@ -491,6 +504,23 @@ fn an_inline_graphic_is_underlined_as_the_letters_beside_it_are() {
         let (letter, graphic) = (bars[0].1, bars[1].1);
         assert!((graphic.y0 - letter.y0).abs() < 1e-6 && (graphic.y1 - letter.y1).abs() < 1e-6, "scale {scale}: {graphic:?}, {letter:?}");
         assert!((graphic.width() - inline_glyph(&l).advance).abs() < 1e-6, "scale {scale}: {graphic:?}");
+    }
+}
+
+/// An underlined inline graphic in a warichu block has the bar that the letters of the block have, at
+/// each Warichu Settings Scale.
+#[test]
+fn a_warichu_inline_graphic_is_underlined_at_the_size_it_is_set_at() {
+    for percent in [30.0, 50.0, 100.0] {
+        let mut t = text("a", art(1.0), "b", 40.0);
+        for r in &mut t.runs {
+            (r.style.underline, r.style.warichu, r.style.warichu_lines, r.style.warichu_scale) = (true, true, 1, percent);
+        }
+        let l = layout(db(), &t);
+        let bars: Vec<(usize, Rect)> = decorations(&l, db(), &t).iter().map(|(run, bar)| (*run, bar.bounding_box())).collect();
+        assert_eq!(bars.iter().map(|(run, _)| *run).collect::<Vec<_>>(), [0, 1, 2], "{percent}%");
+        let (letter, graphic) = (bars[0].1, bars[1].1);
+        assert!((graphic.y0 - letter.y0).abs() < 1e-6 && (graphic.y1 - letter.y1).abs() < 1e-6, "{percent}%: {graphic:?}, {letter:?}");
     }
 }
 

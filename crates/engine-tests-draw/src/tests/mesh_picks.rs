@@ -597,6 +597,42 @@ fn a_lasso_click_that_deselects_unpicks_the_mesh_points() {
     assert_eq!(colors(&s, m), before, "no point is picked");
 }
 
+/// A Direct Selection marquee round a point of a gradient mesh or a mesh envelope that is a key of a blend picks the
+/// point and selects the key, as it does before the blend is made. One round the steps alone selects the blend.
+#[test]
+fn a_direct_selection_marquee_picks_the_points_of_a_blend_key() {
+    for command in ["object.mesh.create", "object.envelope.makeWithMesh"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let square = |s: &mut Session, x: f64| {
+            let r = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 50, "height": 50})).unwrap();
+            NodeId(r["id"].as_u64().unwrap())
+        };
+        let art = square(&mut s, 10.0);
+        s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+        s.execute(command, &json!({"rows": 1, "cols": 1})).unwrap();
+        let key = s.doc().unwrap().selection.objects[0];
+        let marquee = |s: &mut Session| {
+            s.execute("select.none", &json!({})).unwrap();
+            s.select_tool("directSelection", ViewInfo::default()).unwrap();
+            drag(s, Point::new(2.0, 2.0), Point::new(20.0, 20.0));
+            let picked: Vec<_> = s.tool_mesh_points().map(|p| p.iter().copied().collect()).unwrap_or_default();
+            (picked, s.doc().unwrap().selection.objects.clone())
+        };
+        let alone = marquee(&mut s);
+        assert_eq!(alone.0, [(key, 0)], "{command}");
+        let other = square(&mut s, 310.0);
+        s.execute("select.set", &json!({"ids": [key.0, other.0]})).unwrap();
+        s.execute("object.blend.make", &json!({"spacing": "steps", "value": 2})).unwrap();
+        let blend = s.doc().unwrap().selection.objects[0];
+        assert!(matches!(s.doc().unwrap().doc.node(blend).unwrap().kind, NodeKind::Blend { .. }), "{command}");
+
+        assert_eq!(marquee(&mut s), alone, "{command}");
+        drag(&mut s, Point::new(180.0, 2.0), Point::new(190.0, 70.0));
+        assert_eq!(s.doc().unwrap().selection.objects, [blend], "{command}");
+    }
+}
+
 /// Select All during a press of the Selection tool that the Mesh tool lends unpicks the Mesh tool's
 /// points too, so Delete after the release deletes the mesh.
 #[test]

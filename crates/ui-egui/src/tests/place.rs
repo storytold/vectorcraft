@@ -160,8 +160,9 @@ fn fonts_dropped_on_create_font_join_its_import() {
     }
     let dialog = ctx.memory(|memory| memory.areas().visible_layer_ids().into_iter().find(|layer| layer.order != egui::Order::Background));
     let dialog = dialog.and_then(|layer| ctx.memory(|memory| memory.area_rect(layer.id))).expect("Create Font shows");
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/");
-    let fonts = ["Inter-Medium.ttf", "SourceSans3-Regular.ttf"].map(|name| format!("{folder}{name}"));
+    let folder = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    let font_path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    let fonts = ["Inter-Medium.ttf", "SourceSans3-Regular.ttf"].map(font_path);
 
     frame(&mut app, &ctx, over(dialog), &[&fonts[0], &fonts[1]], false);
     crate::background::wait_lookups(&mut app);
@@ -174,7 +175,7 @@ fn fonts_dropped_on_create_font_join_its_import() {
     // A browser tells the size of a file at the drop and reads its bytes later.
     let (opened, fonts) = (crate::services::Inbox::default(), crate::place::FontInbox::default());
     (app.services.inbox, app.services.font_inbox) = (Some(opened.clone()), Some(fonts.clone()));
-    let bytes = std::fs::read(format!("{folder}JetBrainsMono-Regular.ttf")).unwrap();
+    let bytes = std::fs::read(folder.join("JetBrainsMono-Regular.ttf")).unwrap();
     let FontDrop::Reads(row) = app.font_drop("JetBrainsMono-Regular.ttf", bytes.len() as f64) else { panic!("Create Font waits for the font") };
     assert_eq!(app.font_drop("Large.ttf", 33.0 * 1024.0 * 1024.0), FontDrop::Refused);
     assert_eq!(app.font_drop("Large.svg", 33.0 * 1024.0 * 1024.0), FontDrop::Other);
@@ -191,14 +192,14 @@ fn fonts_dropped_on_create_font_join_its_import() {
     let dir = Folder::new("ui-create-font-mixed-drop");
     let svg_text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="50" height="40"/></svg>"#;
     let svg = dir.file("drawing.svg", svg_text);
-    frame(&mut app, &ctx, over(dialog), &[&format!("{folder}SourceSans3-Bold.ttf"), &svg], false);
+    frame(&mut app, &ctx, over(dialog), &[&font_path("SourceSans3-Bold.ttf"), &svg], false);
     assert_eq!(app.session.active().unwrap().path.as_deref(), Some(svg.as_str()));
     let import = format!("{:?}", app.ui.font_import);
     assert!(import.contains("SourceSans3-Bold.ttf") && !import.contains("drawing.svg"), "{import}");
 
     // The bytes of files without a name tell a font from a drawing.
     let open = app.session.documents().len();
-    let font = std::fs::read(format!("{folder}JetBrainsMono-Regular.ttf")).unwrap();
+    let font = std::fs::read(folder.join("JetBrainsMono-Regular.ttf")).unwrap();
     let nameless = [svg_text.to_vec(), font].map(|bytes| Arc::new(Nameless(bytes)) as egui::DroppedFileHandle);
     frame_files(&mut app, &ctx, over(dialog), nameless.into(), false);
     assert_eq!(app.session.documents().len(), open + 1);

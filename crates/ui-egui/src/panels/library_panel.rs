@@ -810,6 +810,7 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         .collection_body()
         .footer(|ui, _| *footer_out.borrow_mut() = Some(footer_bar::<K>(any).show_footer(ui)))
         .show(ui, |ui, _| {
+            crate::graphics::note_drawing(ui.ctx(), PresetBrowser::<LibraryKey>::list_id(ui.scope_id()));
             PresetBrowser::new(title.clone(), Bind::bound(&mut state), &source)
                 .thumb_range(TileZoom::bounded(View::SmallThumb.preset().1, 5.0, 1.0 / 12.0, 1.0))
                 .cell_shape(cell_shape)

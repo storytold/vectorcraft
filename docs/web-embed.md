@@ -97,7 +97,8 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   posted: VectorCraft sends no `id` and waits for no `saved`, so the document counts as saved
   even if the host later fails to store it. With `?host=parent` the bytes come as a transferred
   `ArrayBuffer`. A page script that turns on `window.vectorcraft.captureDownloads(true)` takes
-  the files first; those aren't posted.
+  the files first; those aren't posted. The page has to read them: a save fails once too many
+  captured files are unread ([control protocol](control-protocol.md#in-the-browser-windowvectorcraft)).
 
   Pending as of 2026-12-22 UTC, PR #12630 proposes distinguishing a primary document's accepted Save As
   or first adopted filename from ordinary saves, copies, exports and companion files. Hosts should

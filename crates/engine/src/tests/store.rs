@@ -31,6 +31,11 @@ fn saved_presets_come_back_in_the_next_session_and_renames_and_deletes_follow() 
     let press = b.prefs.pdf_presets.iter().find(|p| p.name == "Press").unwrap();
     assert_eq!(press.description, "for the printer");
     assert_eq!(press.settings, b.pdf_presets().into_iter().find(|p| p.name == "Press Quality").unwrap().settings);
+    // A file holds the settings as `pdf.preset.save` takes them, without `tagged`.
+    let file: Value = serde_json::from_slice(&std::fs::read(dir.join(format!("{}.vcpdfpresets", file_stem("Press")))).unwrap()).unwrap();
+    let mut settings = file["presets"][0]["settings"].clone();
+    settings["name"] = json!("Copy");
+    assert_eq!(Session::new().execute("pdf.preset.save", &settings).unwrap()["settings"], file["presets"][0]["settings"]);
     // The file of a name that is gone is gone.
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     assert!(!dir.join(format!("{}.vcpdfpresets", file_stem("Old"))).exists());

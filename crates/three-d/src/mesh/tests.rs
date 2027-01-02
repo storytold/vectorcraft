@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use craft_geom::{BezPath, FillRule, PathData, Rect};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect};
 
 use super::*;
 use crate::{Bevel, BevelShape, Edge};
@@ -391,6 +391,216 @@ fn an_inside_bevel_stays_inside_a_collapsing_convex_outline() {
         let mesh = solid.mesh().unwrap();
         assert!(mesh.parts.contains(&MeshPart::Front), "the front cap has area");
         assert!(closed(&mesh), "the cap and bands meet for {points:?}");
+    }
+}
+
+/// An upright hole keeps its place in the solid at every depth, for a bevel carved into the solid
+/// or added around it, with flat parts across the bevel or none, and the solid stays closed. A
+/// hole wider than the limit is beveled.
+#[test]
+fn a_bevel_leaves_an_upright_hole_in_place() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    // A hole 2 pt wide and 50 pt high, 1.92 pt wide on average.
+    b.move_to((49.0, 25.0));
+    b.line_to((49.0, 75.0));
+    b.line_to((51.0, 75.0));
+    b.line_to((51.0, 25.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    // Where the walls of the hole lie across the solid.
+    let across = |m: &Mesh| -> Vec<i64> {
+        let mut xs: Vec<i64> = m.positions.iter().filter(|q| q[0].abs() < 20.0 && q[1].abs() < 40.0).map(|q| (q[0] * 1e6).round() as i64).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        xs
+    };
+    for shape in [BevelShape::Cove, BevelShape::Step] {
+        for (inside, both_sides) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside, both_sides, ..Bevel::default() };
+            let options = |upright_holes: f64| Extrude { depth: 40.0, bevel: Some(bevel), upright_holes, ..Extrude::default() };
+            let mesh = |o: Extrude| extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            let upright = mesh(options(2.0));
+            assert_eq!(across(&upright), [-1_000_000, 1_000_000], "{shape:?} {inside} {both_sides}");
+            assert!(closed(&upright), "{shape:?} {inside} {both_sides}");
+            assert!(across(&mesh(options(1.9))).len() > 2, "{shape:?} {inside} {both_sides}: a wider hole is beveled");
+        }
+    }
+}
+
+/// The walls of an upright hole cover their depth once, for a custom bevel that runs back toward
+/// the front on its way, and their texture coordinates go down it evenly, without a jump at the
+/// flat parts of a bevel.
+#[test]
+fn an_upright_hole_has_one_wall_from_front_to_back() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    b.move_to((49.0, 25.0));
+    b.line_to((49.0, 75.0));
+    b.line_to((51.0, 75.0));
+    b.line_to((51.0, 25.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    let back_and_forth = crate::BevelProfile::new(&[(0.0, 0.0), (0.25, 0.75), (0.75, 0.25), (1.0, 1.0)]).unwrap();
+    for shape in [BevelShape::Custom(back_and_forth), BevelShape::Step] {
+        for both_sides in [false, true] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside: true, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 40.0, bevel: Some(bevel), upright_holes: 2.0, ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{shape:?} {both_sides}");
+            // The corners and faces of the wall at the left of the hole, without those of the caps.
+            let sides = [MeshPart::Side, MeshPart::FrontBevel, MeshPart::BackBevel];
+            let wall: Vec<[u32; 3]> = m
+                .triangles
+                .iter()
+                .zip(&m.parts)
+                .filter(|(t, part)| sides.contains(part) && corners(&m, **t).iter().all(|q| (q[0] + 1.0).abs() < 1e-6))
+                .map(|(t, _)| *t)
+                .collect();
+            let area: f64 = wall
+                .iter()
+                .map(|t| {
+                    let c = corners(&m, *t);
+                    let (a, b) = (sub(c[1], c[0]), sub(c[2], c[0]));
+                    (a[1] * b[2] - a[2] * b[1]).abs() / 2.0
+                })
+                .sum();
+            assert!((area - 50.0 * 40.0).abs() < 1e-6, "{shape:?} {both_sides}: {area}");
+            for i in wall.iter().flatten().map(|i| *i as usize) {
+                let down = (20.0 - m.positions[i][2]) / 40.0;
+                assert!((m.uvs[i][1] - down).abs() < 1e-6, "{shape:?} {both_sides}: {down} {:?}", m.uvs[i]);
+            }
+        }
+    }
+}
+
+/// A custom bevel that runs back toward the front, or back toward the cap's edge, on its way gives
+/// a closed solid, whose corners' normals lie on the same side of each face as the face's own.
+#[test]
+fn a_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    square(&mut b, 30.0, 30.0, 40.0, true);
+    let (p, r) = shape(&b);
+    let profiles: [&[(f64, f64)]; 5] = [
+        // Toward the front at 45°, steeply in two bands that are smoothed, and straight.
+        &[(0.0, 0.0), (0.25, 0.75), (0.75, 0.25), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.4, 0.9), (0.5, 0.5), (0.7, 0.1), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.5, 0.75), (0.5, 0.25), (1.0, 1.0)],
+        // Toward the cap's edge as it goes down, and level.
+        &[(0.0, 0.0), (0.75, 0.25), (0.25, 0.75), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.75, 0.5), (0.25, 0.5), (1.0, 1.0)],
+    ];
+    for profile in profiles {
+        let shape = BevelShape::Custom(crate::BevelProfile::new(profile).unwrap());
+        for (inside, both_sides) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 40.0, bevel: Some(bevel), ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{profile:?} {inside} {both_sides}");
+            let turned = m.triangles.iter().filter(|t| {
+                let [a, b, c] = corners(&m, **t);
+                let n = cross(sub(b, a), sub(c, a));
+                t.iter().any(|i| dot(n, m.normals[*i as usize]) <= 0.0)
+            });
+            assert_eq!(turned.count(), 0, "{profile:?} {inside} {both_sides}");
+        }
+    }
+}
+
+/// A strong taper turns a band that runs back on a wide hole to the other side of its slope on the
+/// profile, and the solid stays closed.
+#[test]
+fn a_tapered_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    square(&mut b, 5.0, 5.0, 90.0, true);
+    let (p, r) = shape(&b);
+    let profile = crate::BevelProfile::new(&[(0.0, 0.0), (0.75, 0.96875), (0.25, 0.97265625), (1.0, 1.0)]).unwrap();
+    let bevel = Bevel { shape: BevelShape::Custom(profile), width: 2.0, height: 74.0, inside: false, ..Bevel::default() };
+    let o = Extrude { depth: 75.0, taper: 0.01, bevel: Some(bevel), ..Extrude::default() };
+    let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+    assert!(closed(&m));
+}
+
+/// A taper that moves an upright hole off the center farther sideways than back leans its walls
+/// past the slope of the bevel they stand in. The solid stays closed, for one band and for bands
+/// that are smoothed, and its corners' normals lie on the same side of each face as the face's own.
+#[test]
+fn a_tapered_upright_hole_off_the_center_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, -50.0, -50.0, 100.0, false);
+    b.move_to((20.0, -10.0));
+    b.line_to((20.0, 10.0));
+    b.line_to((21.0, 10.0));
+    b.line_to((21.0, -10.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    // Two bands, each running farther across than the taper moves the edges of the square.
+    let bent = crate::BevelProfile::new(&[(0.0, 0.0), (0.5, 0.52), (1.0, 1.0)]).unwrap();
+    for shape in [BevelShape::Classic, BevelShape::Custom(bent)] {
+        for both_sides in [false, true] {
+            let bevel = Bevel { shape, width: 7.0, height: 1.0, inside: true, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 4.0, taper: 0.5, bevel: Some(bevel), upright_holes: 2.0, ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{shape:?} {both_sides}");
+            let turned = m.triangles.iter().filter(|t| {
+                let [a, b, c] = corners(&m, **t);
+                let n = cross(sub(b, a), sub(c, a));
+                t.iter().any(|i| dot(n, m.normals[*i as usize]) <= 0.0)
+            });
+            assert_eq!(turned.count(), 0, "{shape:?} {both_sides}");
+        }
+    }
+}
+
+fn round_hole(b: &mut BezPath, x: f64, y: f64, r: f64) {
+    let k = 0.5523 * r;
+    b.move_to((x + r, y));
+    b.curve_to((x + r, y - k), (x + k, y - r), (x, y - r));
+    b.curve_to((x - k, y - r), (x - r, y - k), (x - r, y));
+    b.curve_to((x - r, y + k), (x - k, y + r), (x, y + r));
+    b.curve_to((x + k, y + r), (x + r, y + k), (x + r, y));
+    b.close_path();
+}
+
+/// A round hole is beveled when its radius is over the limit, even with coarse sampling.
+#[test]
+fn a_round_hole_is_measured_on_its_curves() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 4000.0, false);
+    let r = 1.8;
+    round_hole(&mut b, 2000.0, 2000.0, r);
+    let (p, bounds) = shape(&b);
+    let bevel = Bevel { width: 6.0, height: 6.0, inside: true, ..Bevel::default() };
+    // How far the hole reaches from its center at the front.
+    let reach = |upright_holes: f64| {
+        let o = Extrude { depth: 40.0, bevel: Some(bevel), upright_holes, ..Extrude::default() };
+        let m = extrude_mesh(&p, FillRule::NonZero, bounds, o, front()).unwrap();
+        m.positions.iter().map(|q| q[0].hypot(q[1])).filter(|d| *d < 100.0).fold(0.0, f64::max)
+    };
+    assert!((reach(1.85) - r).abs() < 0.01, "{}", reach(1.85));
+    assert!(reach(1.75) > r + 5.0, "{}", reach(1.75));
+}
+
+#[test]
+fn a_round_hole_has_the_same_cutoff_far_from_the_origin() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 1000.0, false);
+    let r = 0.25;
+    round_hole(&mut b, 500.0, 500.0, r);
+    let bevel = Bevel { width: 1.0, height: 1.0, inside: true, ..Bevel::default() };
+    for offset in [0.0, 1e7] {
+        let (p, bounds) = shape(&(Affine::translate((offset, offset)) * &b));
+        let reach = |upright_holes| {
+            let options = Extrude { depth: 4.0, bevel: Some(bevel), upright_holes, ..Extrude::default() };
+            let mesh = extrude_mesh(&p, FillRule::NonZero, bounds, options, front()).unwrap();
+            mesh.positions.iter().map(|q| q[0].hypot(q[1])).filter(|d| *d < 10.0).fold(0.0, f64::max)
+        };
+        let upright = reach(1.01 * r);
+        let beveled = reach(0.99 * r);
+        assert!((upright - r).abs() < 1e-6, "{offset}: {upright}");
+        assert!(beveled > r + 0.5, "{offset}: {beveled}");
     }
 }
 

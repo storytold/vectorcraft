@@ -134,7 +134,7 @@ fn print_tiling_draws_the_pages_of_a_background_only_artboard() {
     assert_eq!(job["pages"], 1, "the background prints");
 
     s.execute("print.setup", &params).unwrap();
-    let pages = crate::cmd::printtiling::pages(&s.doc().unwrap().doc).expect("the canvas should show the printed background's page");
+    let pages = crate::cmd::printtiling::pages(&s, &s.doc().unwrap().doc).expect("the canvas should show the printed background's page");
     assert_eq!(pages.len(), 1);
     assert_eq!(tiling(&mut s, json!({}))["pages"][0]["artboard"], 0);
 }

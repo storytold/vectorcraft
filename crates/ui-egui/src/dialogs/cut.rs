@@ -247,7 +247,10 @@ impl Catalog {
                 .collect(),
             tools: rows("tools").iter().map(|t| (text(t, "id"), text(t, "name"))).collect(),
             depths: rows("tools").iter().filter_map(|t| Some((text(t, "id"), range(&t["depth"])?))).collect(),
-            ..Self::default()
+            #[cfg(not(target_arch = "wasm32"))]
+            usb: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            serial: None,
         }
     }
 
@@ -500,8 +503,9 @@ fn connection_rows(catalog: &Catalog, fields: &DialogFields) -> Vec<Param> {
     let kind = connection_kind(fields);
     let mut cutters = vec![(FIRST_CUTTER.to_string(), Label::from(tl!("Cutter for This Machine").to_string()))];
     cutters.extend(catalog.usb.iter().map(|(at, name)| (at.clone(), Label::from(name.clone()))));
-    let usb = if vectorcraft_cut::device::USB { "USB" } else { "USB (unavailable)" };
-    let kinds = [("usb", usb), ("serial", "Serial Port"), ("network", "Network"), ("file", "File or Device")];
+    // `choice_param` translates these.
+    let usb = if vectorcraft_cut::device::USB { tl_later!("USB") } else { tl_later!("USB (unavailable)") };
+    let kinds = [("usb", usb), ("serial", tl_later!("Serial Port")), ("network", tl_later!("Network")), ("file", tl_later!("File or Device"))];
     vec![
         Param::section(tl!("Connection")),
         choice_param(
@@ -761,7 +765,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let rows_catalog = Arc::clone(&catalog);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
         let send = send_button(fields);
-        ParamDialog::new(KIND, tl!("Cut"), rows(&rows_catalog, fields))
+        ParamDialog::new(KIND, crate::i18n::tr_ctx(crate::i18n::current(), "cutting", "Cut"), rows(&rows_catalog, fields))
             .values(Bind::bound(fields))
             .ok_label(tl!("Export Cut File").into())
             .extra_buttons(vec![(DRY_RUN.into(), FooterButton::new(tl!("Dry Run"), DialogRole::Other).stays_open(true)), (SEND.into(), send)])
@@ -856,6 +860,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         let source = fileio::lossy_source(st, &p);
         let at = app.session.journal.len();
         let mut reply = app.session.execute("cut.export", &p).map_err(|e| e.to_string())?;
+        let source = source.map(|source| source.writing(io::export::written_format("cut.export", &reply)));
         // The cutter language comes from the job settings. The picked file's extension does not select it.
         let recorded = io::export::take_back_step(app, at, "cut.export", None);
         let bytes = io::export::take_output(&mut reply)?;
@@ -957,8 +962,13 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     if let Some(file) = &file {
         vectorcraft_engine::file_access::check_write(file)?;
     }
-    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p, file.as_deref()));
+    let made = app.session.with_layout_now(|s| vectorcraft_engine::cmd::cutjob::program(s, &p));
     let (plan, program) = made.map_err(|e| e.to_string())?;
+    let source = file.as_ref().and_then(|_| fileio::lossy_source(app.session.doc().ok()?, &json!({})));
+    // Only the path's text is compared here. The send's own thread finds the files, within the time limit of a write.
+    if let (Some(source), Some(file)) = (&source, &file) {
+        vectorcraft_engine::cmd::cutjob::check_send_name(source, file).map_err(|e| e.to_string())?;
+    }
     let (before_registration_wait, _) = program.split_at_registration();
     if file.is_some() && !before_registration_wait.is_empty() {
         return Err(vectorcraft_cut::send::SendError::NoReplies.to_string());
@@ -973,7 +983,8 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     let thread = std::thread::Builder::new()
         .name("vectorcraft-cut-send".into())
         .spawn(move || {
-            let sent = vectorcraft_cut::send::send(|| connection.open(), language, &program, &shared).map_err(|e| e.to_string());
+            let sent = vectorcraft_cut::send::send(|| open_send_connection(&connection, source, language), language, &program, &shared)
+                .map_err(|e| e.to_string());
             // The dialog may have closed, and the receiver with it.
             let _ = tell.send(sent);
             if let Some(ctx) = ctx {
@@ -986,6 +997,30 @@ fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     }
     set_field(app, SENT, None);
     show_sending(app);
+    Ok(())
+}
+
+/// Checks the file destination against the document's files before the worker opens the connection. A folder that does
+/// not answer within the time limit of a write fails the send.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_send_connection(
+    connection: &vectorcraft_cut::device::Connection,
+    source: Option<fileio::LossySource>,
+    language: vectorcraft_cut::Language,
+) -> std::io::Result<Box<dyn vectorcraft_cut::send::Port + Send>> {
+    if let (vectorcraft_cut::device::Connection::File { path }, Some(source)) = (connection, source) {
+        let source = source.writing(Some(language.id()));
+        let path = path.to_string_lossy().into_owned();
+        vectorcraft_cut::device::within_write_timeout(move || {
+            vectorcraft_engine::cmd::cutjob::check_send(&source, &path).map_err(|e| std::io::Error::other(e.to_string()))
+        })?;
+    }
+    connection.open()
+}
+
+/// The web build reaches no cutter, so Send starts nothing.
+#[cfg(target_arch = "wasm32")]
+fn start_send(_: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
@@ -1004,7 +1039,6 @@ fn send_pressed(app: &mut VectorcraftApp) {
         set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": SEND_BY_PERSON}))));
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Err(message) = start_send(app) {
         set_field(app, SENT, Some(FieldValue::Json(json!({"ok": false, "message": message}))));
     }
@@ -1177,6 +1211,12 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     Ok(())
 }
 
+/// The web build reaches no cutter, so the panel buttons start nothing.
+#[cfg(target_arch = "wasm32")]
+fn start_panel(_: &mut VectorcraftApp, _: &'static str) -> Result<(), String> {
+    Ok(())
+}
+
 /// Read Panel Settings or Write Panel Settings pressed: starts the request and shows why it could
 /// not start. Only the person at the keyboard reads or writes a cutter's panel: a press that
 /// automation sent starts nothing.
@@ -1186,7 +1226,6 @@ fn panel_pressed(app: &mut VectorcraftApp, action: &'static str) {
         set_field(app, PANEL, Some(FieldValue::Json(json!({"ok": false, "action": action, "message": PANEL_BY_PERSON}))));
         return;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Err(message) = start_panel(app, action) {
         set_field(app, PANEL, Some(FieldValue::Json(json!({"ok": false, "action": action, "message": message}))));
     }

@@ -19,7 +19,7 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
     (
         "searchFindsSettings",
-        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it, or turns a Preferences check box on or off.",
     ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
@@ -318,6 +318,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "hideAnchorsWithSelectionAndShapeTools",
         "With the Selection, Rectangle, Rounded Rectangle, Ellipse, Polygon and Star tools, objects selected whole show their outline and bounding box without anchor points; anchors picked with the Direct Selection tool and single points still show.",
     ),
+    (
+        "markPathStart",
+        "Draws a red ring around the first anchor of each selected path, with any tool. While a tool draws on from an end of an open path, the ring marks its other end even if the path is unselected.",
+    ),
     ("hideCornerWidgetAbove", "Corner widgets hide on corners whose angle is greater than this many degrees."),
     ("penRubberBand", "The Pen tool previews the next segment from the last anchor to the pointer before you click."),
     ("curvatureRubberBand", "The Curvature tool previews the curve to the pointer before you place the next point."),
@@ -340,6 +344,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "transformUnitSteps",
         "X, Y, W and H step by 0.1 in Inches, Centimeters, Feet, Feet & Inches, Yards and Meters with the arrow keys, the wheel or a drag on the label. When off, they step by 1, as in the other units. The position of ruler guides and the lengths in Artboard Options step as if this were always on.",
+    ),
+    (
+        "sizeUnitMenu",
+        "Lists the units in the context menu of W and H, in place of the text editing commands. Both fields show in the unit you pick. The choice ends when you select something else, pick the General unit, change the General unit, or turn this off. The document's units do not change.",
     ),
     ("identifyObjectsBy", "With XML ID, object names show as XML IDs in the Layers panel, the Variables panel and Layer Options."),
     // Guides & Grid
@@ -403,6 +411,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("rotationTickStep", "This angle spaces ticks in both directions from the drag start. The gap opposite the start can be uneven."),
     ("rotationShiftStep", "Shift uses this step from the drag start. The Parametric Shape rotation handle counts from upright."),
+    (
+        "rotationCtrlAxisLock",
+        "While you drag with the Rotate tool, hold Ctrl to lock the line from the reference point to the pointer to the nearest horizontal or vertical direction. With this off, Ctrl does not change the rotation.",
+    ),
     (
         "rotationLevelGuides",
         "While you rotate art by dragging, snaps the turn to one that lines two anchors up horizontally or vertically, and shows a line through them.",
@@ -520,9 +532,9 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "addToolSubmenus",
-        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+        "The Add Tool… menu of a toolbar you made lists the tools in an Add Tool submenu, with a submenu for each heading, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
     ),
-    ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
+    ("uiToolIcons", "The pictures the tools are shown with: Classic, based on the tool icons of version 0.24, or Current."),
     (
         "toolIconSize",
         "The size of the tool buttons and their icons in the Tools panel, its flyouts and the toolbars you made. The rest of the window keeps its size; UI Scaling changes everything.",
@@ -536,6 +548,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
     ("largeTabs", "Makes the document tabs taller. Their names keep their size."),
     ("compactTabs", "Makes document tabs and panel tabs shorter to save vertical space. Large Tabs keep their height."),
     ("regularWidthTabTitles", "Shows document tab names in the regular semibold interface face instead of the narrower condensed face."),
+    (
+        "titleBar",
+        "What draws the window's title bar from the next start: System uses the desktop's, VectorCraft uses its own on every desktop, and Automatic uses its own only where the desktop draws none.",
+    ),
     (
         "systemTitleBar",
         "From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own; on Linux and the BSDs, the VECTORCRAFT_TITLEBAR variable takes precedence.",

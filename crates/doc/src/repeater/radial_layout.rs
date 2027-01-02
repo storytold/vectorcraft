@@ -139,7 +139,9 @@ impl RepeaterRadial {
         let gap = self.gap + if path.fixed_segment_gap { 0.0 } else { source_height * path.scaling / 100.0 };
         let inner = self.inner_radius + if geometry == RepeaterGeometry::OffsetSpiral { self.inner_turns * gap } else { 0.0 };
         let extent = radial_extent(area, inner);
-        let spiral = SpiralSpec { gap, decay: self.decay, clockwise: self.clockwise, reversed: self.reversed };
+        // Reversed is an option of Offset Spiral. The other spirals keep the saved value and leave it out.
+        let reversed = self.reversed && geometry == RepeaterGeometry::OffsetSpiral;
+        let spiral = SpiralSpec { gap, decay: self.decay, clockwise: self.clockwise, reversed };
         if geometry == RepeaterGeometry::Concentric
             && self.insert_center
             && inner == 0.0
@@ -233,6 +235,30 @@ mod tests {
 
             let mut work = LayoutWork::new(5, None);
             assert!(radial.visit(RepeaterGeometry::Concentric, area, &path, 1.0, &mut work, |_, _| panic!("ring is over budget")).is_none());
+        }
+    }
+
+    #[test]
+    fn only_an_offset_spiral_reads_reversed() {
+        let path = RepeaterPath { fixed_count: 5, ..RepeaterPath::default() };
+        let area = Rect::new(-50.0, -50.0, 50.0, 50.0);
+        let placed = |geometry, reversed| {
+            let radial = RepeaterRadial { reversed, ..RepeaterRadial::default() };
+            let mut places = vec![];
+            let mut work = LayoutWork::new(1_000_000, None);
+            radial
+                .visit(geometry, area, &path, 1.0, &mut work, |place, _| {
+                    places.push((place.at, place.angle));
+                    Some(true)
+                })
+                .unwrap();
+            assert!(places.len() > 1, "{geometry:?} places {} copies", places.len());
+            places
+        };
+        for (geometry, reads) in
+            [(RepeaterGeometry::Spiral, false), (RepeaterGeometry::PolygonalSpiral, false), (RepeaterGeometry::OffsetSpiral, true)]
+        {
+            assert_eq!(placed(geometry, true) != placed(geometry, false), reads, "{geometry:?}");
         }
     }
 

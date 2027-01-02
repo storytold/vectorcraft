@@ -48,7 +48,9 @@ pub use para_style::{
 };
 pub use runs::PATH_LEAD_MAX;
 pub(crate) use runs::reverse_from_end;
-pub use runs::{INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, TextKind, TextRun, TextStyleDef, TypeAntiAlias};
+pub use runs::{
+    INLINE_CHAR, INLINE_MAX_SCALE, InlineArt, RubyAlign, RubyPosition, RubySpan, ShownText, TextKind, TextRun, TextStyleDef, TypeAntiAlias,
+};
 pub use source_lines::SourceLines;
 pub use source_spacing::{OpticalSpacing, SourceSpacing};
 pub use style_layers::{NORMAL_CHAR, NORMAL_PARA, TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
@@ -102,14 +104,15 @@ pub struct TextObject {
     /// Threaded text: the first paragraph continues from the frame before this one in its thread,
     /// so its first line here has no first-line indent and no list marker. The engine sets it for
     /// every frame of a thread when the story flows through them and when a file opens, and clears
-    /// it on a frame that leaves its thread and on a copy. Not saved.
-    #[serde(skip)]
+    /// it on a frame that leaves its thread and on a copy. A copy in the art of a symbol, a pattern or
+    /// an opacity mask keeps it, so the file saves it when it is on.
+    #[serde(default, rename = "firstParaContinues", skip_serializing_if = "crate::skip::is_default")]
     pub first_para_continues: bool,
     /// Threaded text whose first paragraph continues ([`TextObject::first_para_continues`]): the
     /// last character of that paragraph in the frames before that a repeat mark could stand for
     /// (Kurikaeshi Moji Shori), or None. The engine sets it with `first_para_continues`; layout
-    /// reads it only while `first_para_continues` is on. Not saved.
-    #[serde(skip)]
+    /// reads it only while `first_para_continues` is on. Saved like that one.
+    #[serde(default, rename = "firstParaLead", skip_serializing_if = "Option::is_none")]
     pub first_para_lead: Option<char>,
     /// Threaded text: which of this frame's first and last paragraphs are in polytonic Greek,
     /// counting the parts of them that other frames hold. The engine sets it for every frame of a

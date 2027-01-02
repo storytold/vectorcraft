@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Knockout, LayerColor, Node, NodeKind, TextObject};
 
+use crate::export::{KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, KNOCKOUT_UNSHOWN, MAX_KNOCKOUT_MASK_OBJECTS};
 use crate::*;
 
 const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
@@ -1080,6 +1081,156 @@ fn a_layers_form_takes_in_its_hidden_sublayers() {
     let mut boxes = form_boxes(&with_layers(&d));
     boxes.sort();
     assert_eq!(boxes, ["10 60 120 90", "90 60 120 90"]);
+}
+
+/// A layer "Main" of `members`, bottom first, that knock each other out.
+fn knockout_layer(members: impl FnOnce(&mut Document) -> Vec<Node>) -> Document {
+    let mut d = Document::new(200.0, 100.0);
+    d.layers.clear();
+    let members = members(&mut d);
+    let mut main = layer_of(&mut d, "Main", members);
+    main.knockout = Knockout::On;
+    d.layers.push(main.into());
+    d
+}
+
+/// A knockout layer with a red rectangle when `lowest`, a hidden sublayer over it and a green rectangle at
+/// `opacity`, its fill too, over both.
+fn over_a_hidden_sublayer(lowest: bool, opacity: f32) -> Document {
+    knockout_layer(|d| {
+        let mut members = if lowest { vec![rect(d, 10.0, RED)] } else { vec![] };
+        let art = vec![rect(d, 20.0, BLUE)];
+        members.push(Node { visible: false, ..layer_of(d, "Sub", art) });
+        let mut top = rect(d, 30.0, GREEN);
+        top.opacity = opacity;
+        top.appearance.fill_mut().unwrap().opacity = opacity;
+        members.push(top);
+        members
+    })
+}
+
+/// The objects of the file `text`: each number with what it holds.
+fn objects(text: &str) -> Vec<(u32, &str)> {
+    text.split("endobj\n")
+        .filter_map(|object| {
+            let (head, body) = object.split_once(" 0 obj\n")?;
+            Some((head.lines().next_back().unwrap().parse().unwrap(), body))
+        })
+        .collect()
+}
+
+/// A hidden sublayer of a knockout layer is written between the objects below and above it, so that a reader
+/// that shows it paints it there. Opaque objects need no PDF knockout group around it, which would keep it
+/// from opening as a sublayer again.
+#[test]
+fn a_hidden_sublayer_keeps_its_place_in_a_knockout_layer() {
+    let bytes = with_layers(&over_a_hidden_sublayer(true, 1.0));
+    let opaque = String::from_utf8_lossy(&bytes);
+    let parts = objects(&opaque).into_iter().find_map(|(_, body)| body.split_once("/OC /VCoc1 BDC"));
+    let (below, above) = parts.expect("the sublayer is in the layer");
+    assert_eq!([below, above].map(|part| part.matches("\nf\n").count()), [1, 1], "{below}, {above}");
+    assert!(!opaque.replace(' ', "").contains("/Ktrue"));
+
+    // Objects that need no masks are in a PDF knockout group above the lowest sublayer, also where the lowest
+    // object has a translucent fill: that leaves as much of the sublayer as its knockout shape does.
+    let mut d = over_a_hidden_sublayer(false, 0.5);
+    let over = rect(&mut d, 30.0, RED);
+    let members = std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap();
+    std::sync::Arc::make_mut(&mut members[1]).opacity = 1.0;
+    members.push(over.into());
+    let kept = String::from_utf8_lossy(&with_layers(&d)).replace(' ', "");
+    let count = |what: &str| kept.matches(what).count();
+    assert_eq!([count("/Ktrue"), count("/S/Luminosity"), count("/OC/VCoc1BDC")], [1, 0, 1]);
+}
+
+/// Under a translucent object that knocks out all that it covers, a hidden sublayer of a knockout layer is
+/// drawn through a mask at its own place, as the objects are, so that it does not show through that object
+/// when a reader shows it. It has one also where it is the lowest in the layer.
+#[test]
+fn a_hidden_sublayer_is_masked_by_a_translucent_object_over_it() {
+    for (lowest, place) in [(true, [false, true, false].as_slice()), (false, [true, false].as_slice())] {
+        let r = export(&over_a_hidden_sublayer(lowest, 0.5), json!({"createLayers": true, "compression": {"compressText": false}}));
+        let knockout: Vec<_> = r.warnings.iter().filter(|w| w.contains("knock")).collect();
+        assert_eq!(knockout, Vec::<&String>::new(), "a red rectangle below: {lowest}");
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert!(!text.replace(' ', "").contains("/Ktrue") && text.contains("/Luminosity"), "a red rectangle below: {lowest}");
+        let objects = objects(&text);
+        let holding = |what: &str| *objects.iter().find(|(_, body)| body.contains(what)).unwrap_or_else(|| panic!("{lowest}: no {what}"));
+        // The group that is drawn through the mask holds the sublayer alone.
+        let (group, content) = holding("/OC /VCoc1 BDC");
+        assert_eq!(content.matches(" Do").count(), 1, "a red rectangle below: {lowest}: {content}");
+        // The layer draws each object in a group of its own, that one at the place of the sublayer.
+        let (_, resources) = holding(&format!(" {group} 0 R"));
+        let drawn = resources.split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
+        let drawn: Vec<bool> = drawn.split('/').skip(1).map(|form| form.split(' ').nth(1) == Some(group.to_string().as_str())).collect();
+        assert_eq!(drawn, place, "a red rectangle below: {lowest}: {resources}");
+    }
+}
+
+/// A hidden sublayer whose mask would draw a brushed stroke, or more objects than the masks of a knockout
+/// group may hold, is written without one, with a warning. The visible art stays as it is, without a PDF
+/// knockout group.
+#[test]
+fn hidden_sublayers_without_a_mask_are_reported() {
+    let sublayers = |d: &mut Document, count: usize| -> Vec<Node> {
+        let hidden = |d: &mut Document| {
+            let art = vec![rect(d, 20.0, BLUE)];
+            Node { visible: false, ..layer_of(d, "Sub", art) }
+        };
+        (0..count).map(|_| hidden(d)).collect()
+    };
+    let brushed = knockout_layer(|d| {
+        let mut members = sublayers(d, 1);
+        let mut top = rect(d, 30.0, GREEN);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(GREEN), 3.0);
+        stroke.brush = Some("3 pt. Round".into());
+        top.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        top.opacity = 0.5;
+        members.push(top);
+        members
+    });
+    // Each mask draws a group of 5000 objects: 13 masks hold as many as they may together.
+    const { assert!(13 * 5001 <= MAX_KNOCKOUT_MASK_OBJECTS && 14 * 5000 > MAX_KNOCKOUT_MASK_OBJECTS) };
+    let large = knockout_layer(|d| {
+        let mut members = sublayers(d, 15);
+        let member = std::sync::Arc::new(rect(d, 30.0, GREEN));
+        let mut top = Node::group(d.alloc_id(), vec![member; 5000]);
+        (top.opacity, top.knockout) = (0.5, Knockout::Off);
+        members.push(top);
+        members
+    });
+    for (what, d, masked) in [("a brushed stroke", brushed, 0), ("many objects", large, 13)] {
+        let r = export(&d, json!({"createLayers": true, "compression": {"compressText": false}}));
+        assert!(r.warnings.iter().any(|w| w == KNOCKOUT_UNSHOWN), "{what}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w == KNOCKOUT_SHAPES || w == KNOCKOUT_BRUSHES), "{what}: {:?}", r.warnings);
+        let text = String::from_utf8_lossy(&r.bytes);
+        assert!(!text.replace(' ', "").contains("/Ktrue"), "{what}");
+        // A sublayer with a mask is alone in the group that is drawn through it.
+        let alone = |body: &str| body.contains("/OC /VCoc") && !body.contains("/OC /VCoc0 ") && body.matches(" Do").count() == 1;
+        assert_eq!(objects(&text).iter().filter(|(_, body)| alone(body)).count(), masked, "{what}");
+    }
+}
+
+/// The mask that keeps an object of a knockout layer from showing through a translucent one above it holds
+/// that one as content of its sublayer too, so that hiding the sublayer in a reader leaves no hole. The
+/// opacity is on the object, or on the sublayer.
+#[test]
+fn a_knockout_mask_holds_the_art_of_a_sublayer_in_its_pdf_layer() {
+    for on_layer in [false, true] {
+        let d = knockout_layer(|d| {
+            let mut art = rect(d, 20.0, GREEN);
+            art.appearance.fill_mut().unwrap().opacity = 0.5;
+            art.opacity = if on_layer { 1.0 } else { 0.5 };
+            let mut sub = layer_of(d, "Sub", vec![art]);
+            sub.opacity = if on_layer { 0.5 } else { 1.0 };
+            vec![rect(d, 10.0, RED), sub]
+        });
+        let bytes = with_layers(&d);
+        let text = String::from_utf8_lossy(&bytes).replace(' ', "");
+        assert!(text.contains("/S/Luminosity"), "opacity on the layer: {on_layer}");
+        let uses = text.matches("/OC/VCoc1BDC").count();
+        assert!(uses > 1, "the visible art and its copy in the mask, opacity on the layer: {on_layer}, {uses}");
+    }
 }
 
 /// An enclosing clip narrows a sublayer's form box. The next layer uses the page again.

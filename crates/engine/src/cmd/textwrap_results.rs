@@ -10,7 +10,7 @@ pub(super) use vectorcraft_flatten::wraps::{
     WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects,
     take_joinable_wrap, warn_dropped, with_dropped, wrapped_units, wraps_clip_region,
 };
-use vectorcraft_flatten::wraps::{clips_in_one_piece, holds_wrap, on_copy, reports_losses, runs_inside, stops_joining};
+use vectorcraft_flatten::wraps::{clip_pieces_join, holds_wrap, on_copy, reports_losses, runs_inside, stops_joining};
 
 use super::intertwine::{fit_expanded_wraps, fit_freed_wraps, fit_freed_wraps_within};
 use super::repeater::{refresh_stored_wrap, same_stored_wrap_inputs, stored_wrap_stack};
@@ -174,7 +174,7 @@ pub(super) fn drop_unjoined_wraps_unless(
         }
         let stops = |from: &Node| !std::ptr::eq(from, n) && from.extras().wrap == n.extras().wrap && stops_joining(from, n);
         // Files keep no clipping mark on a group, and [`stops_joining`] goes by the mark.
-        let clips_overlap = || d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| p.clips_by(n)) && clips_in_one_piece(n);
+        let clips_overlap = || d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| p.clips_by(n)) && clip_pieces_join(n);
         if before.node(n.id).is_some_and(stops) && !clips_overlap() && !keeps(d, n) {
             unjoined.push(n.id);
         }
@@ -231,7 +231,7 @@ fn wraps_whole(n: &Node) -> bool {
         return false;
     }
     let mut art = n.children_over_clipping_path().skip(usize::from(n.clips()));
-    n.clipping_path().is_some_and(|c| wraps_clip_region(c)) || art.by_ref().filter(|c| c.visible && !c.is_guide()).all(|c| wraps_whole(c))
+    n.clipping_path().is_some_and(|c| wraps_clip_region(c)) || art.by_ref().filter(|c| c.visible && !c.holds_only_guides()).all(|c| wraps_whole(c))
 }
 
 /// Takes the options off the objects among `made`, and in them, that `d` has and `before`, the

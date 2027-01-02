@@ -438,7 +438,7 @@ fn differing_features(st: &CharStyle, listed: &[(&str, u32)], separate: bool) ->
 /// Whether the settings written for type in style `st`, whose own font is `own`, are also those that
 /// font `other`, which the file holds whole, needs for the characters it draws of the type: `other` has
 /// no feature that needs a setting and that `own` lacks, and a reader draws it at its default axis values
-/// ([`axes_suit`]).
+/// ([`axes_suit`]). A style of a variable font with other values is a static font in the file, without axes.
 pub(crate) fn settings_suit(
     st: &CharStyle,
     own: Option<&std::sync::Arc<vectorcraft_text::FontFace>>,
@@ -446,7 +446,8 @@ pub(crate) fn settings_suit(
     separate: bool,
 ) -> bool {
     let needed = differing_features(st, &listed_features(st), separate);
-    needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag)) && axes_suit(st, own, other)
+    needed.into_iter().all(|(tag, _)| own.is_some_and(|own| has_feature(own, tag)) || !has_feature(other, tag))
+        && (!other.variations().is_empty() || axes_suit(st, own, other))
 }
 
 /// Whether a reader draws font `other` at the default values of its axes, as the layout does, in type in
@@ -1083,14 +1084,15 @@ impl Rules<'_> {
         let len = |v: f64| self.len(v);
         art.props.extend(font_props(&st, &face, &len));
         match &st.fill {
-            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, 1.0))),
+            Paint::Solid { color, .. } => art.props.push(("color", self.solid(color, st.fill_opacity))),
             Paint::None => art.props.push(("color", "transparent".into())),
             _ => art.unsupported("type painted with a gradient or a pattern"),
         }
         if st.has_stroke() {
             match &st.stroke {
                 Paint::Solid { color, .. } => {
-                    art.props.push(("-webkit-text-stroke", format!("{} {}", self.len(st.stroke_width), self.solid(color, 1.0))))
+                    let color = self.solid(color, st.stroke_opacity);
+                    art.props.push(("-webkit-text-stroke", format!("{} {color}", self.len(st.stroke_width))));
                 }
                 _ => art.unsupported("type painted with a gradient or a pattern"),
             }
@@ -1337,6 +1339,12 @@ mod tests {
             assert_eq!(axes_suit(&st, own.as_ref(), &variable), suits, "{family} {name}, {axes:?}");
             assert!(axes_suit(&st, own.as_ref(), &fixed), "{family} {name}, {axes:?}");
         }
+        // The bold style is a static font in the file, so no axis setting of the type changes it.
+        let bold = db.style_face(&style(OPTICAL_SIZE_FAMILY, "10pt Bold", &[])).unwrap();
+        let st = style("Source Sans 3", "Regular", &[]);
+        let own = db.style_face(&st);
+        assert!(!bold.variations().is_empty() && !axes_suit(&st, own.as_ref(), &bold));
+        assert!(settings_suit(&st, own.as_ref(), &bold, false) && !settings_suit(&st, own.as_ref(), &variable, false));
         // The same font with a slant axis in place of the optical size, in families of their own: one slanted by
         // 12 by default (6 to 144), and one upright (-20 to 144).
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();

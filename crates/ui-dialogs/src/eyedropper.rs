@@ -1,6 +1,6 @@
 //! Eyedropper Options (double-click the Eyedropper tool): the raster sample size and the Picks Up /
 //! Applies trees of attributes. OK runs `eyedropper.setOptions` (the options live in the
-//! preferences).
+//! preferences). Reset puts the defaults back in the fields.
 //!
 //! Fields: `sampleSize` (1, 3 or 5), `pickUp` and `apply` (`{appearance: {transparency, fill:
 //! {color, transparency, overprint}, stroke: {color, transparency, overprint, weight, cap, join,
@@ -17,6 +17,7 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 use craft::ui::runtime::env::Label;
 use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
+use vectorcraft_engine::EyedropperOptions;
 
 use super::{form, host};
 use crate::VectorcraftApp;
@@ -48,6 +49,9 @@ const TREE: &[(&str, &str, u8)] = &[
     ("/paragraph", "Paragraph Style", 0),
 ];
 
+/// The fields that hold which branches of the two trees are open.
+const OPEN_KEYS: [&str; 2] = ["__pickUpOpen", "__applyOpen"];
+
 /// The rows: the sample size (its option ids are the sizes as text) and the two trees.
 fn params() -> Vec<Param> {
     let sizes = SAMPLE_SIZES.iter().map(|(n, label)| (n.to_string(), Label::from(tl!(label)))).collect();
@@ -64,18 +68,24 @@ pub fn open(app: &mut VectorcraftApp) {
         host::open_held(app, dialog, ok)
     });
     if opened.is_none() {
-        app.status(tl!("No window to show the dialog in.").to_string());
+        app.status("No window to show the dialog in.");
     }
+}
+
+/// `options` as the rows `params` hold them.
+fn fields_of(params: &[Param], options: &EyedropperOptions) -> DialogFields {
+    let mut options = json!(options);
+    if let Some(size) = options.get("sampleSize").and_then(Value::as_u64) {
+        options["sampleSize"] = json!(size.to_string());
+    }
+    options.as_object().map(|m| form::fields_of(params, m)).unwrap_or_default()
 }
 
 /// The dialog with the current options, and what its OK runs.
 pub fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, host::HeldOk<ParamResult>) {
     let params = params();
-    let mut options = json!(app.session().prefs.eyedropper);
-    if let Some(size) = options.get("sampleSize").and_then(Value::as_u64) {
-        options["sampleSize"] = json!(size.to_string());
-    }
-    let fields = options.as_object().map(|m| form::fields_of(&params, m)).unwrap_or_default();
+    let fields = fields_of(&params, &app.session().prefs.eyedropper);
+    let defaults = fields_of(&params, &EyedropperOptions::default());
     let shown = params.clone();
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         let mut values = form::json_of(&params, &result.fields);
@@ -85,8 +95,16 @@ pub fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamDialog, 
         }
         app.run("eyedropper.setOptions", Value::Object(values)).map(|_| ())
     };
-    let dialog =
-        HostedParamDialog::new(ctx, KIND, fields, move |f| ParamDialog::new(KIND, tl!("Eyedropper Options"), shown.clone()).values(Bind::bound(f)));
+    let dialog = HostedParamDialog::new(ctx, KIND, fields, move |f| {
+        // Reset leaves the branches of the trees open or closed as they are.
+        let mut back = defaults.clone();
+        for key in OPEN_KEYS {
+            if let Some(open) = f.get(key) {
+                back.set(key, open.clone());
+            }
+        }
+        ParamDialog::new(KIND, tl!("Eyedropper Options"), shown.clone()).values(Bind::bound(f)).reset_to(back).reset_button(true)
+    });
     (dialog, Box::new(ok))
 }
 
@@ -104,8 +122,7 @@ pub fn inline(ui: &mut egui::Ui, app: &mut VectorcraftApp) {
         values.insert("sampleSize".into(), json!(size.to_string()));
     }
     let mut fields = form::fields_of(&rows, &values);
-    let open_keys = ["__pickUpOpen", "__applyOpen"];
-    for key in open_keys {
+    for key in OPEN_KEYS {
         let id = ui.make_persistent_id(key);
         if let Some(value) = ui.ctx().data(|data| data.get_temp::<[bool; 3]>(id)) {
             fields.set(key, FieldValue::Json(json!(value)));
@@ -115,7 +132,7 @@ pub fn inline(ui: &mut egui::Ui, app: &mut VectorcraftApp) {
     if !craft::ui::runtime::measure::effect(ui.ctx(), "eyedropper tool options") {
         return;
     }
-    for key in open_keys {
+    for key in OPEN_KEYS {
         if let Some(FieldValue::Json(value)) = fields.get(key)
             && let Ok(open) = serde_json::from_value::<[bool; 3]>(value.clone())
         {
@@ -203,7 +220,7 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
             Grid::new(ROW_COLUMNS).indent(depth).fill_width().show(ui, |ui, _| {
                 if let Some(index) = group {
                     let output = Disclosure::new(Bind::given(expanded[index])).id_salt((key, path, "disclosure")).show(ui);
-                    output.response().clone().accessible_name(format!("{label} {}, {direction}", tl!("Options")));
+                    name_control(output.response(), format!("{label} {}, {direction}", tl!("Options")));
                     if let Some(&open) = output.value() {
                         expanded[index] = open;
                     }
@@ -229,10 +246,18 @@ fn option_tree(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, open_key
     });
 }
 
+/// Gives `shown`'s node in the accessibility tree the name `name`. A measuring run makes no node for a control, and a
+/// node made there for the name would stand outside the group that shows the control.
+fn name_control(shown: &egui::Response, name: String) {
+    if shown.ctx.has_accesskit_node(shown.id) {
+        shown.clone().accessible_name(name);
+    }
+}
+
 fn option_checkbox(ui: &mut egui::Ui, node: &mut Value, key: (&str, &str), label: &'static str, name: String) -> bool {
     let shown = state(node).map_or(Mixed::Mixed, Mixed::Same);
     let output = Checkbox::new(Bind::given(shown)).label(label).id_salt(key).show(ui);
-    output.response().clone().accessible_name(name);
+    name_control(output.response(), name);
     if let Some(&on) = output.value() {
         set_all(node, on);
         true

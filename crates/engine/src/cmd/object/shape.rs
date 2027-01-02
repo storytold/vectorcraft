@@ -80,6 +80,7 @@ pub(super) fn expand_shape(s: &mut Session, _: &Value) -> Result<Value> {
     if !ids.iter().any(|id| d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Path { live: Some(_), .. }))) {
         return ok();
     }
+    // test-lint: allow kept-box the path stays as it is without its shape settings
     s.edit("Expand Shape", |d, _| {
         for id in &ids {
             let Some(n) = d.node_mut(*id) else { continue };
@@ -606,6 +607,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             if let NodeKind::Path { path, live, .. } = &mut n.kind {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
+            }
+            if matches!((old, new), (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) if was != now) {
+                vectorcraft_tools::addons::box3d::CustomShape::forget_kept_cut(n);
             }
         }
         for id in &ids {

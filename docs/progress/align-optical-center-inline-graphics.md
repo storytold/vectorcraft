@@ -1,0 +1,1 @@
+With Align by Optical Center on, text with an inline graphic, image glyph or color glyph uses the center of its alignment bounds, also where the run around it has no fill or stroke, because these draw with their own paint.

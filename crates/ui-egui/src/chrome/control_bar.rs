@@ -39,18 +39,18 @@ pub(crate) mod rank {
     pub const SMART_GUIDES: u8 = 3;
     /// The Snapping menu.
     pub const SNAPPING: u8 = 4;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
+    /// show: they leave after Select Similar, Smart Guides and Snapping and before the tool's options menu and the type
+    /// groups, the reference point first.
+    pub const TYPE_FIELDS: [u8; 3] = [5, 6, 7];
     /// The active tool's options menu (Selection Options or New Type Options), or its main settings and the button that
     /// opens them all: they leave after Select Similar, Smart Guides and Snapping, and take no room from the controls of
-    /// the selected objects.
-    pub const TOOL_MENU: u8 = 5;
-    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
-    /// show: they leave after Select Similar, Smart Guides, Snapping and the tool's options menu and before the type
-    /// groups, the reference point first.
-    pub const TYPE_FIELDS: [u8; 3] = [6, 7, 8];
+    /// the selected objects, except the X/Y/W/H fields while the type groups show ([`TYPE_FIELDS`]), which leave first.
+    pub const TOOL_MENU: u8 = 8;
     /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
-    /// they leave after Select Similar, Smart Guides, Snapping, the tool's options menu and, while they show, the
-    /// X/Y/W/H fields ([`TYPE_FIELDS`]), and before every other member, so Opacity, the Style chip and Recolor Artwork
-    /// show while type is selected.
+    /// they leave after Select Similar, Smart Guides, Snapping, the X/Y/W/H fields that show with them
+    /// ([`TYPE_FIELDS`]) and the tool's options menu, and before every other member, so Opacity, the Style chip and
+    /// Recolor Artwork show while type is selected.
     pub const TYPE: u8 = 9;
     /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
     /// Options, Document Setup, an image's Edit Original, the label of the selected anchor points' Interpolate switch.
@@ -64,12 +64,28 @@ pub(crate) mod rank {
     pub const SHAPE: u8 = 12;
     /// The inline reference point for an object, or the full set of artboard fields.
     pub const FIELDS: u8 = 13;
-    /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 14;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while a shape tool's
+    /// fields show, which have the rank of the ordinary groups: the object's fields leave after Opacity and before those
+    /// groups, the reference point first.
+    pub const SHAPE_TOOL_FIELDS: [u8; 3] = [13, 14, 15];
+    /// The ordinary control groups, including the object's X/Y fields and the fields of a shape tool.
+    pub const GROUP: u8 = 16;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 15;
+    pub const SIZE: u8 = 17;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 16;
+    pub const EDIT_MODE: u8 = 18;
+}
+
+/// The ranks of the object's inline reference point, X/Y fields and Width/Height fields. They leave a narrow bar before
+/// the type groups while those show (`type_groups`), and before the fields of the shape tool in use.
+fn transform_ranks(app: &VectorcraftApp, type_groups: bool) -> [u8; 3] {
+    if type_groups {
+        rank::TYPE_FIELDS
+    } else if group_on(app, "toolOptions") && crate::addons::shapes::has_tool_fields(app.session.tool_id()) {
+        rank::SHAPE_TOOL_FIELDS
+    } else {
+        [rank::FIELDS, rank::GROUP, rank::SIZE]
+    }
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -129,7 +145,7 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         (
             tl!("Anchors:"),
             &[
-                ("pen-tool-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
+                ("dc-pen-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
                 ("dc-join", tl!("Connect Selected End Points"), "path.join", None),
                 ("scissors", tl!("Cut Path at Selected Anchor Points"), "path.cutAtAnchors", None),
             ],
@@ -169,14 +185,17 @@ pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str
 /// Interpolate Control Points When Moving Anchors, after the anchor buttons while anchor points are selected: a label
 /// that leaves a narrow bar before the switch does.
 fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "interpolateControlPoints";
     let on = app.session.prefs.interpolate_control_points;
+    let name = tl!("Interpolate Control Points When Moving Anchors");
+    let chords = crate::menus::command_chords(app)(&crate::shortcuts::switches::toggle_command(KEY));
+    let tip = crate::keymap::with_keys(name, &chords);
     ranked(ui, rank::GROUP, |ui| {
         ranked(ui, rank::DETAIL, |ui| {
             Text::new(tl!("Interpolate:")).show(ui);
         });
-        let name = tl!("Interpolate Control Points When Moving Anchors");
-        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(name);
-        preference_switch(app, ui, "interpolateControlPoints", on, switch);
+        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(tip.clone());
+        preference_switch(app, ui, KEY, on, switch);
     });
 }
 
@@ -365,9 +384,8 @@ fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
     }
 }
 
-/// `item` with the current keyboard shortcut of command `id` with `params` at its end, as the menu bar shows it, when it
-/// has one.
-fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+/// Adds the current shortcut of command `id` with `params` to the end of the row.
+pub(crate) fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
     let command = craft::keymap::CommandRef::with_params(id, params.clone());
     match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
         Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
@@ -529,7 +547,7 @@ fn isolation_action(app: &VectorcraftApp) -> Option<(&'static str, &'static str,
     let [one] = st.selection.objects[..] else { return None };
     let isolates =
         st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind)) && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none();
-    isolates.then_some(("square-dashed", tl!("Isolate Selected Object"), "object.isolate"))
+    isolates.then_some(("dc-isolate", tl!("Isolate Selected Object"), "object.isolate"))
 }
 
 /// The Control bar's isolation button ([`isolation_action`]).
@@ -541,6 +559,21 @@ fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
         crate::menus::invoke(app, id, json!({}));
     }
 }
+
+/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
+/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on.
+fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.key_object_box().is_none() {
+        return;
+    }
+    let on = app.session.prefs.transform_key_object_each;
+    group(ui, rank::GROUP, |ui| {
+        IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
+    });
+}
+
+/// The command of [`transform_each_switch`].
+const TRANSFORM_EACH_BY_KEY: &str = "object.transformEachByKey";
 
 /// The Control bar's Global Edit Options dropdown, shown while `select.globalEdit` can run. The help
 /// page places the options in the Control panel as well as in Properties
@@ -770,12 +803,19 @@ pub(crate) fn control_bar_place(ui: &crate::state::UiState) -> OptionsBarPlace {
     OptionsBarPlace::new(ui.control_bar_bottom, ui.control_bar_floating, ui.control_bar_float_pos)
 }
 
-/// Keeps the place the shell moved the Control bar to. Floating keeps the edge and docking keeps the floating
-/// corner, as `window.control.dock` does; a corner that is not finite counts as unset.
-pub(crate) fn set_control_bar_place(ui: &mut crate::state::UiState, place: OptionsBarPlace) {
-    ui.control_bar_bottom = place.bottom;
-    ui.control_bar_floating = place.floating;
-    ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+/// Keeps the place the shell moved the Control bar to in the pass it drew at `drawn`; `place` equal to `drawn` is no move,
+/// and leaves a place that a command set during the pass (`window.control.dock`, a workspace) as it is. Floating keeps
+/// the edge and docking keeps the floating corner, as `window.control.dock` does; a corner that is not finite counts as
+/// unset. A bar that moved during the pass shows at its new place in the next one, which this asks for.
+pub(crate) fn keep_control_bar_place(ui: &mut crate::state::UiState, ctx: &egui::Context, drawn: OptionsBarPlace, place: OptionsBarPlace) {
+    if place != drawn {
+        ui.control_bar_bottom = place.bottom;
+        ui.control_bar_floating = place.floating;
+        ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+    }
+    if control_bar_place(ui) != drawn {
+        ctx.request_repaint();
+    }
 }
 
 /// The groups of the Control bar's options that its panel menu turns on or off
@@ -813,7 +853,7 @@ fn group_label(group: &str) -> &'static str {
         "graphicStyle" => tl!("Graphic Style"),
         "character" => tl!("Character"),
         "paragraph" => tl!("Paragraph"),
-        "verticalAlignment" => tl!("Vertical Alignment"),
+        "verticalAlignment" => tl!("Vertical Text Alignment"),
         "alignDistribute" => tl!("Align and Distribute"),
         "transform" => tl!("Transform"),
         "artboardOptions" => tl!("Artboard Options"),
@@ -1055,6 +1095,10 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         let rank = if type_groups { rank::TYPE } else { rank::GROUP };
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
+    // After Align To, which sets the key object.
+    if object_options {
+        transform_each_switch(app, ui);
+    }
     if transform {
         // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.
         Divider::vertical().show(ui);
@@ -1064,8 +1108,7 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
             reference.reference = true;
             position.position = true;
             size.size = true;
-            // While the Character, Paragraph or vertical alignment controls show, the fields leave before them.
-            let [reference_rank, position_rank, size_rank] = if type_groups { rank::TYPE_FIELDS } else { [rank::FIELDS, rank::GROUP, rank::SIZE] };
+            let [reference_rank, position_rank, size_rank] = transform_ranks(app, type_groups);
             let groups = [
                 ("transform-reference", reference_rank, reference),
                 ("transform-position", position_rank, position),
@@ -1169,7 +1212,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             ),
             inputs::selection(app, ctx),
             (inputs::stroke_profiles(app, ctx), session.fill_active),
-            (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
+            (crate::panels::picture_key(), vectorcraft_text::layout_inputs()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),
     ))

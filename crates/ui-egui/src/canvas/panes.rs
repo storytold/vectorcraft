@@ -172,7 +172,8 @@ impl PaneSource {
         let mut cache = cache_key(app, ctx, st, env.tokens.tokens(), cv, (pw, ph, ppp), (pixel, smooth_images, followed, placed));
         // The current document's drag and Image Trace hold are not this document's, and this view has
         // its own Outline or Preview.
-        (cache.dragging, cache.trace_source, cache.outline) = (false, None, v.outline);
+        cache.dragging = false;
+        (cache.outline, cache.trace_source) = super::raster::canvas_trace_inputs(app, Some(w));
         cache.backdrop = backdrop(app, st, v.outline);
         let opts = frame_options(app, &cache, st.shown_mask(), smooth_images);
         let (fw, fh, view) = frame_view(pixel, (pw, ph), cv, ppp);
@@ -391,7 +392,7 @@ pub(crate) fn tiled_area(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let placed = lines.clone();
     let mut cells: Vec<(Win, egui::Rect)> = vec![];
     let mut layer = None;
-    let split = SplitViews::new("Documents", arranged, Bind::bound(&mut lines)).count(shown.len()).active(active_pane).show(ui, |ui, body| {
+    let split = SplitViews::new(tl!("Documents"), arranged, Bind::bound(&mut lines)).count(shown.len()).active(active_pane).show(ui, |ui, body| {
         cells = shown.iter().copied().zip(placed.placed(arranged, shown.len(), body.rect, body.env.direction().is_rtl())).collect();
         layer = Some(ui.layer_id());
         let areas: Vec<(Win, egui::Rect)> = cells.iter().map(|(w, cell)| (*w, art_area(app, *w, *cell))).collect();

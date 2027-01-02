@@ -415,6 +415,8 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("paint.lastColor", "meshPoints", &["id", "index", "points"]),
     ("paint.sampleColor", "meshPoints", &["id", "index", "points"]),
     ("transparency.set", "meshPoints", &["id", "index", "points"]),
+    ("library.use", "meshPoints", &["id", "index", "points"]),
+    ("swatch.library.add", "meshPoints", &["id", "index", "points"]),
     ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
     ("path.setHandle", "follow", &["id", "anchors", "onEdges"]),
     ("path.moveHandles", "follow", &["id", "anchors", "onEdges"]),
@@ -644,7 +646,8 @@ pub(crate) fn check_effect_pathfinder(id: &str, effect: &str, params: &Value) ->
 /// The type of the values in `params` of effect `effect`, as command `id` was given them: a key
 /// the effect has a dialog default for takes a value of its default's type, a key only the
 /// effect's params description names takes the type the effect reads ([`undefaulted_type`]), and
-/// an installed effect plug-in's take the types its manifest gives them. The `style` of Crop Marks
+/// an installed effect plug-in's take the types its manifest gives them. A key with a list of choices
+/// takes one of its words ([`vectorcraft_render::effects::choice_words`]), and the `style` of Crop Marks
 /// is `roman` or `japanese`. A number given as text (`"10 pt"`), `true` for a number, `1` for a
 /// switch and `null` for either are refused, except the null defaults for Halftone screening.
 fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
@@ -669,6 +672,11 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
             // (A colour is also taken as `[r, g, b]` or as a colour object.)
             Some(Value::String(_)) if v.is_number() || v.is_boolean() => return Err(bad(id, format!("`{key}` must be a string"))),
             _ => {}
+        }
+        if let Some(choice) = vectorcraft_render::effects::choice_words(effect, key)
+            && !choice.takes(v)
+        {
+            return Err(bad(id, format!("`{key}` must be one of {}", choice.words.join(", "))));
         }
     }
     // Crop Marks draw one of two styles.
@@ -1224,39 +1232,78 @@ pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
 }
 
-/// Whether the `effect.setParams` angle is clockwise. A missing or null word uses the default.
-pub(crate) fn scribble_angle_is_clockwise(id: &str, params: &Value) -> Result<bool> {
-    match params.get("scribbleAngle") {
+/// Whether the word at `key` of an `effect.setParams` is `earlier`, which says that a value counts as
+/// it did in earlier versions, and not `now`. A missing or null word is `now`.
+fn counts_as_earlier(id: &str, params: &Value, key: &str, now: &str, earlier: &str) -> Result<bool> {
+    match params.get(key) {
         None | Some(Value::Null) => Ok(false),
-        Some(way) => match way.as_str() {
-            Some("clockwise") => Ok(true),
-            Some("counterclockwise") => Ok(false),
-            _ => Err(bad(id, "`scribbleAngle` must be counterclockwise or clockwise")),
-        },
+        Some(word) if word == earlier => Ok(true),
+        Some(word) if word == now => Ok(false),
+        Some(_) => Err(bad(id, format!("`{key}` must be {now} or {earlier}"))),
     }
 }
 
-/// Refuses an unknown `scribbleAngle` word in the saved step `(id, params)`, or in a step or the
-/// preview of a saved batch, before the first step runs: a batch that stops later leaves the files it
-/// wrote. Keys that a command no longer reads still pass, as in [`check_saved_file_values`].
-pub(crate) fn check_saved_scribble_angles(id: &str, params: &Value) -> Result<()> {
-    if id == "effect.setParams" {
-        return scribble_angle_is_clockwise(id, params).map(drop);
+/// Whether the `effect.setParams` angle is clockwise. A missing or null word uses the default.
+pub(crate) fn scribble_angle_is_clockwise(id: &str, params: &Value) -> Result<bool> {
+    counts_as_earlier(id, params, "scribbleAngle", "counterclockwise", "clockwise")
+}
+
+/// Whether the `effect.setParams` amount moves an anchor half as far. A missing or null word uses the
+/// default.
+pub(crate) fn pucker_bloat_amount_is_half(id: &str, params: &Value) -> Result<bool> {
+    counts_as_earlier(id, params, "puckerBloatAmount", "full", "half")
+}
+
+/// Refuses an unknown word that says how an `effect.setParams` counts a value.
+fn check_effect_value_words(id: &str, params: &Value) -> Result<()> {
+    scribble_angle_is_clockwise(id, params)?;
+    pucker_bloat_amount_is_half(id, params)?;
+    Ok(())
+}
+
+/// Allows only `full` beside an applied Pucker & Bloat amount. Missing and null words use `full`.
+fn check_applied_amount_word(id: &str, params: &Value) -> Result<()> {
+    let word = params.get("puckerBloatAmount").filter(|word| !word.is_null() && *word != "full");
+    if word.is_some() && super::effectcmd::requested_effect(params) == Some(vectorcraft_doc::pucker_bloat::PUCKER_BLOAT) {
+        return Err(bad(id, "`puckerBloatAmount` must be full"));
+    }
+    Ok(())
+}
+
+/// Refuses an unknown `scribbleAngle` or `puckerBloatAmount` word in the saved step `(id, params)`, or
+/// in a step or the preview of a saved batch, before the first step runs: a batch that stops later
+/// leaves the files it wrote. Keys that a command no longer reads still pass, as in
+/// [`check_saved_file_values`].
+pub(crate) fn check_saved_effect_value_words(id: &str, params: &Value) -> Result<()> {
+    match id {
+        "effect.setParams" => return check_effect_value_words(id, params),
+        "effect.apply" | "appearance.addEffect" => return check_applied_amount_word(id, params),
+        _ => {}
     }
     if !matches!(id, "command.batch" | "action.batch") {
         return Ok(());
     }
     if let Some(preview) = params.get("preview") {
-        check_saved_scribble_angles(preview["command"].as_str().unwrap_or_default(), &preview["params"])?;
+        check_saved_effect_value_words(preview["command"].as_str().unwrap_or_default(), &preview["params"])?;
     }
     for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
         let step_id = step["command"].as_str().unwrap_or_default();
-        check_saved_scribble_angles(step_id, &step["params"]).map_err(|e| match id {
+        check_saved_effect_value_words(step_id, &step["params"]).map_err(|e| match id {
             "action.batch" => bad(id, super::fileio::action_step(i, step_id, &e.to_string())),
             _ => e,
         })?;
     }
     Ok(())
+}
+
+/// Checks the switches of a command that applies an effect, the values it gives the effect and the word
+/// beside its amount.
+fn check_applied_effect(id: &str, params: &Value) -> Result<()> {
+    super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
+    if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
+        check_effect_params(id, effect, given)?;
+    }
+    check_applied_amount_word(id, params)
 }
 
 /// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
@@ -1268,12 +1315,9 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     // Before the checks below read a key, and for the commands in [`UNCHECKED`] too.
     check_object(id, params)?;
     if matches!(id, "effect.apply" | "appearance.addEffect") {
-        super::check_switches(params, &[super::effectcmd::DEFAULT_ON_ART], id)?;
-        if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
-            check_effect_params(id, effect, given)?;
-        }
+        check_applied_effect(id, params)?;
     } else if id == "effect.setParams" {
-        scribble_angle_is_clockwise(id, params)?;
+        check_effect_value_words(id, params)?;
     }
     // Which effect a step of a batch edits is known only when it runs, but no effect takes a file named by anything but text.
     if id == "effect.setParams"
@@ -1338,6 +1382,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
             // The batch reads an action's references to art itself.
             let without_references = crate::action_art::without_references(step_params);
             let step_params = without_references.as_ref().unwrap_or(step_params);
+            let documented = without_restored_new_art(step_id, step_params, step[super::fileio::RESTORED_SELECTION] == true)?;
+            let step_params = documented.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>
@@ -1354,6 +1400,26 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `params` of a batch step that puts the selection back (`restores`), without the new art it names, which only such
+/// a step takes and the description of command `id` leaves out, or the parameter error for a list that does not hold
+/// object ids. `None` when there is nothing to leave out, as for a `select.typePath` that adds to the selection.
+fn without_restored_new_art(id: &str, params: &Value, restores: bool) -> Result<Option<Value>> {
+    let replaces = match id {
+        "select.set" => true,
+        "select.typePath" => params.get("mode").is_none_or(|mode| mode.is_null() || mode == "set"),
+        _ => false,
+    };
+    if !restores || !replaces || params.get(super::select::RESTORED_NEW_ART).is_none() {
+        return Ok(None);
+    }
+    super::ids_param(params, super::select::RESTORED_NEW_ART, id)?;
+    let mut documented = params.clone();
+    if let Some(given) = documented.as_object_mut() {
+        given.remove(super::select::RESTORED_NEW_ART);
+    }
+    Ok(Some(documented))
 }
 
 /// The command id a misspelled `id`, which names no command, most likely meant: the nearest one,
@@ -1374,9 +1440,10 @@ pub(crate) fn unknown_command(id: &str) -> crate::EngineError {
 impl crate::Session {
     /// [`check_params`], and [`check_effect_params`] for the effects `effect.setParams` edits in
     /// this session's document (not as a step of a `command.batch`: what it edits is only there
-    /// once the steps before it ran).
+    /// once the steps before it ran). A batch step that puts the selection back may also name the new art it restores.
     pub fn check_params(&self, id: &str, params: &Value) -> Result<()> {
-        check_params(id, params)?;
+        let documented = without_restored_new_art(id, params, self.restoring_selection)?;
+        check_params(id, documented.as_ref().unwrap_or(params))?;
         if let ("effect.setParams", Some(given)) = (id, params.get("params")) {
             for effect in super::effectcmd::set_params_effects(self, params) {
                 check_effect_params(id, &effect, given)?;

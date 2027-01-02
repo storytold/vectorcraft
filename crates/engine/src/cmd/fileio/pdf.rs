@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind, open_fills};
+use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{
     APP, ActiveProfiles, Overprint, PdfError, PdfOptions, PdfPreset, PdfSettings, Standard, THUMBNAIL_SIZE, Thumbnail, default_preset_name,
     leaves_out_bleed, page_bleed,
@@ -28,7 +29,7 @@ use super::super::flatten::{
 use super::super::links::{LinkBase, LinkPaths};
 use super::super::rasterfx::MovedImages;
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
-use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
+use super::{ArtboardPick, FormatOption, Note, note_texts, write_kept_or_return};
 use crate::EngineError;
 
 const C: &str = "document.exportPdf";
@@ -118,7 +119,7 @@ pub(crate) const OPTIONS: &[FormatOption] = &[
         name: "createLayers",
         ty: "boolean",
         default: "false",
-        description: "layers and sublayers as PDF layers (optional content groups with their visibility, print state and lock, sublayers listed under their layers; PDF 1.5 or later)",
+        description: "layers and sublayers as PDF layers (optional content groups with their visibility, print state and lock, sublayers listed under their layers; PDF 1.5 or later); when a reader shows a hidden sublayer of a knockout layer, the objects above it knock it out, unless a warning says that they can't",
     },
     FormatOption {
         name: "tagged",
@@ -960,10 +961,17 @@ fn painted_along(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Dra
     m.drawn(bounds)
 }
 
-/// What `paint` draws along the outline used for clipping in PDF export.
+/// What `paint` draws along the outline used for clipping in PDF export, and past [`MAX_MEASURED_ART`]
+/// along the box of the clipping path.
 fn painted_along_clip(paint: &Appearance, closed: bool, n: &Node, m: &Measure) -> Drawn {
     let Some(path) = n.clipping_path() else { return Drawn::Nothing };
-    let Some((outline, rule)) = clip_outline(path) else { return Drawn::Nothing };
+    if !m.take(art_cost(path)) {
+        if closed && !open_fills::clips_to_area(path) && !open_fills::has_closed_part(path) {
+            return Drawn::Nothing;
+        }
+        return m.drawn(path.clip_box(Some(m.symbols)).map(|b| b.inflate(paint.outset(), paint.outset())));
+    }
+    let Some((outline, rule)) = effects::measuring_effects(|| clip_outline(path)) else { return Drawn::Nothing };
     let mut outline = Node::path(path.id, PathData::from_bezpath(&outline), Appearance::default());
     if let NodeKind::Path { rule: fill_rule, .. } = &mut outline.kind {
         *fill_rule = rule;
@@ -1059,6 +1067,7 @@ pub(crate) fn encode_with_base(cmd: &str, doc: &Document, p: &Value, base: LinkB
 /// writing.
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
@@ -1067,8 +1076,8 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let native = |notes: &mut Vec<Note>| {
         let doc = super::access::for_native_file(doc, false);
         let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
-        let saved = vectorcraft_format::save_with(&doc, &options);
-        Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
+        let saved = super::native::save_attachment(&doc, &options);
+        Ok(super::encode::editing_attachment(saved, |warning| super::encode::add_note(notes, Note::loss(warning))))
     };
     let private = |art: &Document| {
         let art = art.without_edit_modes();
@@ -1118,32 +1127,95 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
     let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
-    while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
-        if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
-            continue;
+    vectorcraft_render::drawn_bounds_with_brush_art_apart(|measure| {
+        while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
+            if matches!(node.kind, NodeKind::Layer { template: true, .. }) || node.is_guide() {
+                continue;
+            }
+            let hidden = ancestor_hidden || !node.visible;
+            let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
+            let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            if container {
+                let measure_children = measure_drawn && plain_layer;
+                // Drawn container bounds already account for visible members. Walk the stored
+                // members too, including those that inherit a hidden parent's visibility.
+                objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
+            }
+            let bounds = if hidden && !container {
+                node.geometric_bounds_with(&symbols)
+            } else if !hidden && measure_drawn && !plain_layer {
+                if type_lies_in(&symbols, node, &artboards) {
+                    continue;
+                }
+                #[cfg(test)]
+                DRAWN_BOXES.with(|count| count.set(count.get() + 1));
+                // Making the brush art applies the effects again. Past the limit, the bounds leave room for it.
+                vectorcraft_render::measured_within_limit(&symbols, node, measure)
+                    .unwrap_or_else(|| vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with))
+                    .or_else(|| node.geometric_bounds_with(&symbols))
+            } else {
+                None
+            };
+            if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
+                return true;
+            }
         }
-        let hidden = ancestor_hidden || !node.visible;
-        let plain_layer = node.is_layer() && !vectorcraft_render::effects::has_container_appearance(node);
-        let container = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
-        if container {
-            let measure_children = measure_drawn && plain_layer;
-            // Drawn container bounds already account for visible members. Walk the stored
-            // members too, including those that inherit a hidden parent's visibility.
-            objects.extend(node.children().into_iter().flatten().map(|child| (child.as_ref(), measure_children, hidden)));
+        false
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The objects whose drawn art [`has_pasteboard_art`] measured on this thread.
+    pub(super) static DRAWN_BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `n` holds type and lies in one of `artboards` by the boxes of its type's layouts, which hold
+/// the outlines of the glyphs. False for art whose boxes can leave out something that it draws: art with
+/// effects or brushes, live objects, symbols and placed documents.
+fn type_lies_in(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node, artboards: &[craft_geom::Rect]) -> bool {
+    let lies = |b: craft_geom::Rect| artboards.iter().any(|artboard| artboard.contains_rect(b));
+    let mut type_found = false;
+    plain_art(n, &mut type_found)
+        && type_found
+        && current_type_fits_cached_bounds(n)
+        && vectorcraft_render::painted_bounds_within_limit(symbols, n).is_some_and(lies)
+        && n.geometric_bounds_with(symbols).is_none_or(lies)
+}
+
+/// Whether `n` is type, a path, or a group or layer of such art, without effects, brushes, inline graphics
+/// or an opacity mask. The boxes that [`has_pasteboard_art`] measures leave out the points of brush art.
+/// Sets `type_found` when it holds type.
+fn plain_art(n: &Node, type_found: &mut bool) -> bool {
+    let children = match &n.kind {
+        NodeKind::Text(t) => {
+            *type_found = true;
+            if t.type_path_paint.is_some() || t.runs.iter().any(|r| r.inline.is_some()) {
+                return false;
+            }
+            &[]
         }
-        let bounds = if hidden && !container {
-            node.geometric_bounds_with(&symbols)
-        } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
-                .or_else(|| node.geometric_bounds_with(&symbols))
-        } else {
-            None
-        };
-        if bounds.is_some_and(|bounds| !artboards.iter().any(|artboard| artboard.contains_rect(bounds))) {
-            return true;
-        }
+        NodeKind::Path { .. } => &[],
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.as_slice(),
+        _ => return false,
+    };
+    n.appearance.effects.is_empty()
+        && n.appearance.items.iter().all(|i| i.effects().is_empty())
+        && !vectorcraft_brush::has_brush(n)
+        && n.extras().mask.is_none()
+        && n.projection().is_none()
+        && children.iter().all(|c| plain_art(c, type_found))
+}
+
+/// Whether each text layout fits its cached bounds and has no color or bitmap glyph art.
+fn current_type_fits_cached_bounds(n: &Node) -> bool {
+    if let NodeKind::Text(t) = &n.kind {
+        return t.cached_bounds.is_some_and(|cached| {
+            let layout = vectorcraft_text::laid_out(t);
+            cached.contains_rect(layout.bounds) && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.colour.is_some() || g.image.is_some())
+        });
     }
-    false
+    n.children().is_none_or(|children| children.iter().all(|child| current_type_fits_cached_bounds(child)))
 }
 
 /// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
@@ -1166,7 +1238,20 @@ pub(super) fn page_preview_warnings(cmd: &str, doc: &Document, p: &Value, all: &
     }
     let opts = options(cmd, doc, p)?;
     let hidden = hidden_artwork(cmd, doc, &opts)?;
-    Ok(crate::cmd::fonts::drawn_preview_warnings(all, &pdf_art(doc, &opts.settings), &[], Some(&page_regions(doc, &opts)), hidden))
+    Ok(crate::cmd::fonts::drawn_preview_warnings(
+        all,
+        &pdf_art(doc, &opts.settings),
+        &[],
+        Some(&page_regions(doc, &opts)),
+        (held_art(&opts.settings, hidden), crate::cmd::fonts::EffectImages::RasterEffects),
+    ))
+}
+
+/// The art that a PDF with the settings `set` holds besides its shown objects, with the hidden objects
+/// that `hidden` says. The layers that do not print are left out of symbols too, as [`pdf_art`] leaves
+/// them out of the document's layers.
+fn held_art(set: &PdfSettings, hidden: super::export::HiddenArtwork) -> super::HeldArt {
+    super::HeldArt { non_printing: set.include_non_printing || set.create_layers, ..super::HeldArt::with_hidden(hidden) }
 }
 
 /// The areas of `doc` whose art the pages of a PDF with `opts` hold: the chosen artboards with
@@ -1221,7 +1306,7 @@ pub(super) fn editor_data(
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
-/// writing, warning about art that stops short of the bleed when `bleed_check` is true.
+/// writing. Reports cuts in drawn brush strokes and checks the bleed when `bleed_check` is true.
 fn encode_carrying_at(
     cmd: &str,
     doc: &Document,
@@ -1231,6 +1316,7 @@ fn encode_carrying_at(
     native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    let cut_before = vectorcraft_brush::strokes_cut();
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
     // native document keeps it.
     let hidden = doc.with_open_fills_hidden();
@@ -1363,6 +1449,10 @@ fn encode_carrying_at(
             notes.push(Note::loss(SPOTS_IN_PROCESS));
         }
     }
+    notes.extend(flat_notes.stroke_inks_lost.then(|| Note::loss(SPOTS_TO_PROCESS)));
+    if flat_notes.shifted {
+        notes.push(Note::loss(MIXES_SHIFTED));
+    }
     // Convert Text to Outlines writes the type that stays as outlines too.
     notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     if !set.advanced.outline_text {
@@ -1379,7 +1469,7 @@ fn encode_carrying_at(
         super::encode::add_note(&mut notes, Note::loss(warning));
     }
     // The editing copy tells of its own effects left incomplete.
-    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), super::HeldArt::with_hidden(hidden));
+    let left_out = left_out.incomplete_effects_over(&art, Some(&shown), held_art(&set, hidden));
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
@@ -1389,6 +1479,9 @@ fn encode_carrying_at(
         super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
+    if let Some(w) = super::super::rasterfx::cut_brush_warning(cut_before) {
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
@@ -1414,11 +1507,14 @@ fn write_pages(
     let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
-    let ((moved, flat), fallback) = with_lobe_fallback(|| {
+    let flatten = |doc: &Document| {
         let moved = moved_images(doc, &opts.settings);
         let flat = flatten_for(cmd, moved.as_ref().map_or(doc, |m| &m.doc), &opts.settings, p, regions);
         (moved, flat)
-    });
+    };
+    // The pages write the objects within 1 pt of their area.
+    let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
+    let ((moved, flat), fallback) = with_lobe_fallback(|| super::export::counting_cuts_over(doc, &shown, hidden, || flatten(doc), flatten));
     let (flat, flattened, flat_notes) = flat?;
     vectorcraft_doc::cancel::check()?;
     let unflattened = moved.as_ref().map_or(doc, |m| &m.doc);
@@ -1506,7 +1602,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let areas = vectorcraft_pdf::page_areas(doc, opts)?;
     let art = pdf_art(doc, &opts.settings);
     let doc = &*art;
-    let mut r = vectorcraft_render::Renderer::new();
+    let mut r = vectorcraft_render::Renderer::for_pictures();
     let render_opts = RenderOptions {
         background: Some([255; 4]),
         skip_templates: true,
@@ -1570,11 +1666,18 @@ pub(super) fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Optio
 }
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
+    super::over_own_file_at(s, p, |s| write_pdf(s, p))
+}
+
+/// [`export_pdf`] while the document's own file is compared before it is replaced.
+fn write_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    let _layouts = vectorcraft_text::OutputLayouts::begin();
     super::export::own_format(C, p, "pdf", &[])?;
     if let Some(path) = str_param(p, "path") {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
+    let lossy = super::lossy_source(s.doc()?, p).map(|source| source.writing(Some("pdf")));
     let expanded = expand_preset(s, C, p)?;
     let p = &*expanded;
     let st = s.doc()?;
@@ -1595,7 +1698,7 @@ fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
         Some(encoded) => encoded,
         None => encode_with_base(C, &doc, &q, base)?,
     };
-    write_or_return(str_param(p, "path"), &bytes, json!({ "warnings": note_texts(&notes) }))
+    write_kept_or_return(str_param(p, "path"), &bytes, json!({ "warnings": note_texts(&notes) }), lossy.as_ref(), C)
 }
 
 /// `(path, value)` for every leaf of `v` that differs from `default` (`compression.color.ppi`).
@@ -1706,4 +1809,44 @@ fn snapshot_document_check(s: &Session, cmd: &'static str, p: &Value) -> Result<
 pub fn is_setting(key: &str) -> bool {
     static DEFAULTS: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| serde_json::to_value(PdfSettings::default()).unwrap_or_default());
     DEFAULTS.get(key).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::SubPath;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::NodeId;
+
+    use super::{
+        Appearance, Arc, Cell, Document, Drawn, Effect, HashMap, Measure, Node, NodeKind, NonPrinting, PathData, RefCell, json, painted_along_clip,
+    };
+
+    /// The paint of a clip group goes along the outline that the clipping path's effects make, which counts for the
+    /// work of the measurement. Past that work it goes along the box of the clipping path, and no effect runs.
+    #[test]
+    fn paint_along_a_clipping_path_is_measured_within_the_work_limit() {
+        let points = [(0.0, 0.0), (100.0, 0.0), (50.0, 50.0)].map(craft_geom::Point::from);
+        let mut clip = Node::path(NodeId(1), PathData::new(vec![SubPath::polyline(&points, true)]), Appearance::default());
+        // The bottom half of the clipping path's box is empty once the effect moved the path.
+        clip.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 30}), visible: true });
+        let mut group = Node::group(NodeId(2), vec![Arc::new(clip.clone())]);
+        let NodeKind::Group { clip: clips, .. } = &mut group.kind else { panic!("a group") };
+        *clips = true;
+        let paint = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+
+        let doc = Document::new(200.0, 200.0);
+        let symbols = doc.symbol_boxes();
+        let measured = |room: usize| {
+            let (art_left, symbol_costs) = (Cell::new(room), RefCell::new(HashMap::new()));
+            let non_printing = NonPrinting::Drawn;
+            let m = Measure { symbols: &symbols, clip: None, non_printing, group_depth: 0, art_left: &art_left, symbol_costs: &symbol_costs };
+            let Drawn::Bounds(b) = painted_along_clip(&paint, false, &group, &m) else { panic!("bounds with room for {room}") };
+            (b, art_left.get())
+        };
+        let (along_outline, left) = measured(100);
+        assert_eq!(left, 99, "the clipping path counts");
+        assert!(along_outline.y0 > 25.0 && along_outline.y1 > 80.0, "{along_outline:?}");
+        let along_box = clip.clip_box(Some(&symbols)).unwrap().inflate(paint.outset(), paint.outset());
+        assert_eq!(measured(0), (along_box, 0));
+    }
 }

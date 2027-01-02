@@ -2538,6 +2538,58 @@ mod tests {
         }
     }
 
+    /// The pieces of an expanded gradient mesh that are too many to join take a negative offset or an
+    /// inverted wrap off the group they make, or off the group that the mesh was in, with a warning. They
+    /// overlap then, as those of a mesh without a text wrap do. Few pieces keep the options, and so does a
+    /// positive offset.
+    #[test]
+    fn an_expanded_gradient_mesh_drops_a_text_wrap_its_pieces_are_too_many_to_join_for() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{GradientMesh, Node, TextWrap, live::mesh_piece_nodes};
+
+        let near = TextWrap { offset: -2.0, invert: false };
+        let commands = [("object.mesh.expand", json!({})), ("object.expand", json!({"fill": false, "stroke": false}))];
+        for (command, p) in &commands {
+            for (patches, wrap, kept) in [(1, near, true), (3, near, false), (3, INVERTED, false), (3, WRAP, true)] {
+                for grouped in [false, true] {
+                    let name = format!("{command}, {patches} x {patches}, {wrap:?}, in a group: {grouped}");
+                    let (mut s, _, _) = type_page();
+                    let (mesh, holder) = s
+                        .edit("Add", |d, _| {
+                            let square = shapes::rectangle(Rect::new(0.0, 450.0, 90.0, 540.0));
+                            let shade = |p: craft_geom::Point| (Color::rgb((p.x / 90.0) as f32, ((p.y - 450.0) / 90.0) as f32, 0.5), 1.0);
+                            let mesh = GradientMesh::for_path_with(&square, patches, patches, &shade).unwrap();
+                            let id = d.alloc_id();
+                            let mut art = Node::new(id, NodeKind::Mesh(mesh));
+                            if grouped {
+                                art = Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+                            }
+                            art.extras_mut().wrap = Some(wrap);
+                            let layer = d.default_layer();
+                            Ok((id, d.insert(layer, usize::MAX, art)?.0))
+                        })
+                        .unwrap();
+                    let Some(NodeKind::Mesh(m)) = s.doc().unwrap().doc.node(mesh).map(|n| n.kind.clone()) else { panic!("{name}") };
+                    let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| {
+                        mesh_piece_nodes(&m, pieces).iter().filter_map(|n| n.path_data().cloned()).collect::<Vec<craft_geom::PathData>>()
+                    });
+                    assert_ne!(meeting, overlapping, "{name}");
+                    run(&mut s, "select.set", json!({"ids": [mesh.0]}));
+                    let reply = run(&mut s, command, p.clone());
+                    assert_eq!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), !kept, "{name}: {reply}");
+                    assert_eq!(wrap_of(&s, holder), kept.then_some(wrap), "{name}");
+                    let doc = &s.doc().unwrap().doc;
+                    let pieces = doc.node(mesh).unwrap().children().unwrap();
+                    let outlines: Vec<_> = pieces.iter().filter_map(|n| n.path_data().cloned()).collect();
+                    assert_eq!(outlines, if kept { meeting } else { overlapping }, "{name}");
+                    run(&mut s, "edit.undo", json!({}));
+                    assert_eq!(wrap_of(&s, holder), Some(wrap), "{name}: undone");
+                }
+            }
+        }
+    }
+
     /// Merge Selected with the rows of a layer and of an object in a live object or compound path of
     /// that layer moves the object into the layer with the text wrap options it gave that object. One
     /// Undo brings back what was there. An Intertwine group left with one member gives them to that
@@ -3369,6 +3421,117 @@ mod tests {
         assert_eq!(above_type(&s), (vec![group, shapes[1]], vec![(group, WRAP), (shapes[1], WRAP)]));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((above_type(&s), lines(&s, t)), before, "undone");
+    }
+
+    /// A guide among artwork keeps its own text wrap options, or none, when the object that holds them is
+    /// released and when the guide is moved out of it. The artwork takes the options of that object.
+    #[test]
+    fn a_guide_released_with_artwork_keeps_its_own_text_wrap() {
+        use std::sync::Arc;
+
+        use craft_geom::{FillRule, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+
+        for command in ["object.compoundPath.release", "object.intertwine.release", "object.ungroup", "layer.releaseToLayers", "node.move"] {
+            for own in [None, Some(OTHER)] {
+                let name = format!("{command}, the guide has {own:?}");
+                let (mut s, _, _) = type_page();
+                let (holder, square, guide) = s
+                    .edit("Add", |d, _| {
+                        let mut square =
+                            |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 100.0, x + 50.0, 150.0)), Appearance::default_art());
+                        let (art, mut line) = (square(100.0), square(200.0));
+                        line.extras_mut().wrap = own;
+                        if let NodeKind::Path { guide, .. } = &mut line.kind {
+                            *guide = true;
+                        }
+                        let (art_id, line_id) = (art.id.0, line.id.0);
+                        let children = vec![Arc::new(line), Arc::new(art)];
+                        let id = d.alloc_id();
+                        let mut holder = match command {
+                            "object.compoundPath.release" => Node::new(id, NodeKind::Compound { children, rule: FillRule::NonZero }),
+                            "object.ungroup" | "layer.releaseToLayers" => Node::group(id, children),
+                            _ => Node::new(id, NodeKind::Intertwine { children }),
+                        };
+                        holder.extras_mut().wrap = Some(WRAP);
+                        let layer = d.default_layer();
+                        Ok((d.insert(layer, 1, holder)?.0, art_id, line_id))
+                    })
+                    .unwrap();
+                if command == "node.move" {
+                    let layer = s.doc().unwrap().doc.layers[0].id.0;
+                    run(&mut s, command, json!({"id": guide, "parent": layer}));
+                } else {
+                    // Build puts the guide in two layers, and the art in the top one alone.
+                    let p = if command == "layer.releaseToLayers" { json!({"id": holder, "build": true}) } else { json!({}) };
+                    apply(&mut s, &[holder], command, &p);
+                    assert_eq!(wrap_of(&s, square), Some(WRAP), "{name}");
+                }
+                assert_eq!(wrap_of(&s, guide), own, "{name}");
+            }
+        }
+    }
+
+    /// Release to Layers (Build) gives the text wrap options of a group of guides to one copy of each guide.
+    /// A guide moved out of a Live Paint group keeps its own, also when the faces and edges are hidden.
+    #[test]
+    fn guides_take_a_text_wrap_once_and_none_from_a_live_paint_group() {
+        use std::sync::Arc;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::live_paint::{FACE_NAME, LIVE_PAINT_NAME, SOURCES_NAME};
+        use vectorcraft_doc::{Appearance, Document, Node};
+
+        let square = |d: &mut Document, x: f64, as_guide: bool| {
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 100.0, x + 50.0, 150.0)), Appearance::default_art());
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = as_guide;
+            }
+            n
+        };
+        let wrapped = |d: &mut Document, children: Vec<Node>| {
+            let mut group = Node::group(d.alloc_id(), children.into_iter().map(Arc::new).collect());
+            group.extras_mut().wrap = Some(WRAP);
+            group
+        };
+
+        let (mut s, _, _) = type_page();
+        let (group, guides) = s
+            .edit("Add", |d, _| {
+                let children = vec![square(d, 100.0, true), square(d, 200.0, true)];
+                let ids: Vec<u64> = children.iter().map(|c| c.id.0).collect();
+                let group = wrapped(d, children);
+                let layer = d.default_layer();
+                Ok((d.insert(layer, 1, group)?.0, ids))
+            })
+            .unwrap();
+        run(&mut s, "layer.releaseToLayers", json!({"id": group, "build": true}));
+        // The top layer has both guides, and the layer below it a copy of the first.
+        assert_eq!([wrap_of(&s, guides[0]), wrap_of(&s, guides[1])], [None, Some(WRAP)]);
+        let mut wraps = 0;
+        s.doc().unwrap().doc.walk(|n| wraps += usize::from(n.extras().wrap.is_some()));
+        assert_eq!(wraps, 2);
+
+        for own in [None, Some(OTHER)] {
+            let (mut s, _, _) = type_page();
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let path = square(d, 100.0, false);
+            let mut sources = Node::group(d.alloc_id(), vec![Arc::new(path)]);
+            sources.name = Some(SOURCES_NAME.into());
+            let mut face = square(d, 100.0, false);
+            face.name = Some(FACE_NAME.into());
+            (sources.visible, face.visible) = (false, false);
+            let mut guide = square(d, 200.0, true);
+            guide.extras_mut().wrap = own;
+            let id = guide.id;
+            let mut paint = wrapped(d, vec![sources, face, guide]);
+            paint.name = Some(LIVE_PAINT_NAME.into());
+            let layer = d.default_layer();
+            d.insert(layer, 1, paint).unwrap();
+            let layer = d.layers[0].id.0;
+            run(&mut s, "node.move", json!({"id": id.0, "parent": layer}));
+            assert_eq!(wrap_of(&s, id.0), own);
+        }
     }
 
     /// Release to Layers on a group in an Intertwine group takes the members out of both, with the text

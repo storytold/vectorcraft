@@ -180,6 +180,47 @@ fn combine_joins_only_pieces_on_one_line_turned_alike() {
     assert!(other(s.execute("addon.cleanup.combineText", &json!({}))).contains("combine"));
 }
 
+/// Type converted from a painted frame keeps the frame's paint without drawing it, and combines with
+/// other point type.
+#[test]
+fn combine_ignores_frame_paint_retained_after_conversion_to_point_type() {
+    let mut s = session();
+    let a = text(&mut s, json!({"x": 50, "y": 80, "text": "Left", "size": 20, "area": {"width": 100, "height": 60}}));
+    s.execute("paint.setFill", &json!({"id": a.0, "typePaths": true, "color": "#ff0000"})).unwrap();
+    assert!(obj(&s, a).type_path_appearance().is_some());
+    s.execute("type.convertToPointType", &json!({"ids": [a.0]})).unwrap();
+    let converted = obj(&s, a);
+    assert!(converted.type_path_paint.is_some() && converted.type_path_appearance().is_none());
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &converted);
+    let baseline = (converted.xf * Point::new(0.0, layout.lines[0].baseline)).y;
+    let b = text(&mut s, json!({"x": 110, "y": baseline, "text": "Right", "size": 20}));
+    let was = glyphs(&s, &[a, b]);
+    let made = s.execute("addon.cleanup.combineText", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(ids(&made), [a]);
+    assert_eq!(obj(&s, a).plain_text(), "Left Right");
+    assert_same_places(&was, &glyphs(&s, &[a]));
+    assert!(s.doc().unwrap().doc.node(b).is_none());
+}
+
+/// Pieces on one line with the same Transform effect, its distance stored as `100` and as `100.0`,
+/// combine. With Random on, each piece draws at its own place and stays apart.
+#[test]
+fn combine_keeps_pieces_apart_that_a_random_transform_moves_apart() {
+    for (random, combines) in [(false, true), (true, false)] {
+        let mut s = session();
+        let a = text(&mut s, json!({"x": 50, "y": 100, "text": "Left", "size": 20}));
+        let b = text(&mut s, json!({"x": 110, "y": 100, "text": "Right", "size": 20}));
+        for (id, distance) in [(a, json!(100)), (b, json!(100.0))] {
+            select(&mut s, &[id]);
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": distance, "random": random}})).unwrap();
+        }
+        select(&mut s, &[a, b]);
+        assert_eq!(s.execute("addon.cleanup.combineText", &json!({})).is_ok(), combines, "random {random}");
+        assert_eq!(obj(&s, a).plain_text(), if combines { "Left Right" } else { "Left" });
+        assert_eq!(s.doc().unwrap().doc.node(b).is_none(), combines);
+    }
+}
+
 /// Pieces in horizontally scaled type: the tracking that puts each back where it was is measured in
 /// the em as the Horizontal Scale draws it (`vectorcraft_text::spacing_scale`), as layout spaces it.
 #[test]

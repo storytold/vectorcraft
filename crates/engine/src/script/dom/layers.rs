@@ -471,7 +471,11 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
                 had = true;
                 continue;
             }
-            if !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) || (s.guides_locked() && crate::is_guide_path(&st.doc, o)) {
+            // The selection takes no art on a locked artboard, art in the isolated container included.
+            if !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o)
+                || locks.holds_id(o)
+                || (s.guides_locked() && crate::is_guide_path(&st.doc, o))
+            {
                 continue;
             }
             // Only art that is not selected yet counts toward the limit.
@@ -546,6 +550,12 @@ fn layer_z_order(h: &Host, a: &[Data]) -> Answer {
         let last = count.saturating_sub(1);
         // One step passes the next layer beside it, and the art between them.
         let layer_at = |j: &usize| d.children(parent).and_then(|c| c.get(*j)).is_some_and(|n| n.is_layer());
+        // The search is charged by the objects it can look at.
+        match method {
+            "ZOrderMethod.BRINGFORWARD" => h.charge_call(count.saturating_sub(i) as u64)?,
+            "ZOrderMethod.SENDBACKWARD" => h.charge_call(i as u64)?,
+            _ => {}
+        }
         let to = match method {
             "ZOrderMethod.BRINGTOFRONT" => last,
             "ZOrderMethod.BRINGFORWARD" => (i + 1..count).find(layer_at).unwrap_or(i),

@@ -37,11 +37,13 @@ mod spans;
 mod transform;
 
 pub(crate) use align::{PlacedAnchors, align_direction, align_shift, choice, placed_anchors};
-pub(crate) use arrange::group_nodes;
+pub(super) use arrange::can_ungroup_selection;
 pub use arrange::selection_has_ungroup_target;
+pub(crate) use arrange::{group_nodes, group_operands, has_whole_clip, take_clips_whole};
 pub(crate) use bounds::{add_flat_warning, bounds_rewrite, bounds_work_limit, object_bounds_transform, object_bounds_transform_keeping, refit_drawn};
 pub(crate) use clipping::{fit_released as fit_released_clips, mark_replacement, refresh as refresh_clips, released as released_clips};
 pub use commands::specs;
+pub(super) use compound::can_release_clipping_selection;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{
     CopyCount, as_clipping_path, check_copied_objects, check_mask_copies, check_mask_objects, check_moved_masks, check_replacement_copies,
@@ -53,16 +55,17 @@ pub(crate) use length::lengths_measured;
 pub(super) use length::paths_length;
 pub(super) use optical_center::brush_pieces_can_draw;
 pub(crate) use pixelgrid::{
-    align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
-    keep_compound_aligned_drawn, keep_pixel_aligned, keep_pixel_aligned_with, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned,
-    resnap, snap_if_aligned, snap_if_aligned_with, snap_symbol_art, snaps_after_edit,
+    GridMoves, align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, grid_moves, in_aligned_compound, keep_aligned_in,
+    keep_aligned_in_with, keep_compound_aligned, keep_compound_aligned_drawn, keep_pixel_aligned, keep_pixel_aligned_with,
+    keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_if_aligned_with, snap_symbol_art,
+    snaps_after_edit,
 };
 pub(crate) use props::check_props;
 pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
 pub(crate) use transform::{
-    ExtentUse, ROTATE_TRANSFORM_SWITCHES, RepeaterExtentCheck, apply_move, can_resize_repeater_extent, ensure_stayed_on_drawing_area, nudge_step,
-    on_drawing_area, preview_copies, repeater_extent, repeater_extent_option, resolve_relative_pivot, rotation_from_matrix, scaling,
-    transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,
-    with_pattern_tiles,
+    ExtentUse, KEY_OBJECT_EACH, ROTATE_TRANSFORM_SWITCHES, RepeaterExtentCheck, apply_move, can_resize_repeater_extent,
+    ensure_stayed_on_drawing_area, nudge_step, on_drawing_area, preview_copies, repeater_extent, repeater_extent_option, rotation_from_matrix,
+    scaling, transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_patterns_with_trial,
+    transform_with_snap_warning, transforms_each_by, transforms_objects, with_pattern_tiles,
 };
 pub use transform::{nudge_distance, reflect_axis, scale_factors, shear_matrix, shear_tangent};

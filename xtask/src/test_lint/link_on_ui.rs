@@ -52,7 +52,13 @@ mod tests {
 
     #[test]
     fn a_command_that_reads_links_at_once_is_reported() {
-        for call in ["app.run(\"links.update\"", "app.run(\"links.relink\"", "app.session.execute(\"links.embed\""] {
+        for call in [
+            "app.run(\"links.update\"",
+            "app.run(\"links.relink\"",
+            "app.session.execute(\"links.embed\"",
+            "app.run(r\"links.update\"",
+            "app.run(r#\"links.relink\"#",
+        ] {
             let src = DIRECT.replace("app.run(\"links.update\"", call);
             assert_eq!(hits_in(PANEL, &src).iter().map(|h| h.line).collect::<Vec<_>>(), [2], "{call}");
         }
@@ -70,6 +76,7 @@ mod tests {
         assert_eq!(hits_in(PANEL, shared), []);
         assert_eq!(hits_in(PANEL, &shared.replace("crate::placing::update", "other::update")).len(), 1);
         assert_eq!(hits_in(PANEL, &DIRECT.replace("links.update", "links.check")), []);
+        assert_eq!(hits_in(PANEL, &DIRECT.replace("\"links.update\"", "r\"links.check\"")), []);
         for path in ["crates/engine/src/cmd/links.rs", "crates/ui-egui/src/panels/tests.rs", "crates/ui-egui-tests-canvas/src/tests/place.rs"] {
             assert_eq!(hits_in(path, DIRECT), [], "{path}");
         }

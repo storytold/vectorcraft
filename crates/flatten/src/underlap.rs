@@ -172,7 +172,7 @@ impl SharedEdges {
             let id = d.alloc_id();
             let n = Node::path(id, path.clone(), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             let opts = vectorcraft_render::RenderOptions { background: None, ..Default::default() };
-            alphas(&vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(&d, vec![n]), area, scale, &opts).pixels).collect()
+            alphas(&vectorcraft_render::Renderer::for_pictures().render_region_with(&isolated_doc(&d, vec![n]), area, scale, &opts).pixels).collect()
         };
         // What gaps that count as closed leave open of a pixel, and the rounding of the two.
         let open = (2.0 * CLOSE * scale * 255.0).min(127.0) as u16 + 2;
@@ -438,6 +438,98 @@ mod tests {
             assert!(holds(&wide, 0.05, 11.5), "{wide:?}");
             assert_eq!(holds(&wide, 0.05, 13.6), !free, "{wide:?}");
             assert!(!holds(&wide, 0.05, 14.2), "{wide:?}");
+        }
+    }
+
+    fn with_hole(outer: PathData, hole: &PathData) -> PathData {
+        let mut turned = hole.clone();
+        turned.reverse();
+        PathData::new(outer.subpaths.into_iter().chain(turned.subpaths).collect())
+    }
+
+    /// A hole whose sides meet under the region that fills it is gone, with its anchors. One that is
+    /// wider than they go stays, and so does one that is filled with a see-through region, one that is
+    /// filled except for a small place in the middle, and one with an island in it.
+    #[test]
+    fn a_hole_that_closes_under_others_is_gone() {
+        // The region around a hole after it went under the one in the hole.
+        let extended = |around: &PathData, inner: PathData, filled: RegionFill| {
+            let mut regions = vec![(around.clone(), fill()), (inner, filled)];
+            underlap(&mut regions);
+            regions.into_iter().map(|(path, _)| path).find(|path| path.bounds().is_some_and(|b| b.height() > 30.0)).unwrap()
+        };
+        let all = rect(0.0, 0.0, 60.0, 40.0);
+        let square = rect(10.0, 10.0, 11.6, 11.6);
+        let bent = polygon([(10.0, 10.0), (18.0, 10.0), (18.0, 11.6), (11.6, 11.6), (11.6, 18.0), (10.0, 18.0)]);
+        let see_through = RegionFill { alpha: 0.5, ..fill() };
+        for (what, hole, filled, closes) in [
+            ("a square", square.clone(), fill(), true),
+            ("a bar", rect(10.0, 10.0, 11.6, 35.0), fill(), true),
+            ("a bent bar", bent, fill(), true),
+            ("a triangle", polygon([(10.0, 10.0), (12.0, 10.0), (11.0, 12.0)]), fill(), true),
+            ("a bar of 2 pt", rect(10.0, 10.0, 12.0, 35.0), fill(), true),
+            ("a bar of 2.02 pt", rect(10.0, 10.0, 12.02, 35.0), fill(), true),
+            ("a bar of 2 pt with a slanted end", polygon([(10.0, 10.0), (12.0, 11.0), (12.0, 35.0), (10.0, 35.0)]), fill(), true),
+            ("a dot of 2 pt", shapes::ellipse(Rect::new(10.0, 10.0, 12.0, 12.0)), fill(), true),
+            ("a dot of 1.6 pt", shapes::ellipse(Rect::new(10.0, 10.0, 11.6, 11.6)), fill(), true),
+            ("a dot of 1.2 pt", shapes::ellipse(Rect::new(10.2, 10.2, 11.4, 11.4)), fill(), true),
+            ("a dot of 1.8 pt", shapes::ellipse(Rect::new(10.0, 10.0, 11.8, 11.8)), fill(), true),
+            ("an oval", shapes::ellipse(Rect::new(10.0, 10.0, 12.0, 16.0)), fill(), true),
+            ("a short oval", shapes::ellipse(Rect::new(10.0, 10.0, 11.6, 12.0)), fill(), true),
+            ("a wide square", rect(8.0, 8.0, 14.0, 14.0), fill(), false),
+            ("a see-through square", square, see_through, false),
+        ] {
+            let around = with_hole(all.clone(), &hole);
+            let wide = extended(&around, hole, filled);
+            assert_eq!(wide.subpaths.len(), if closes { 1 } else { 2 }, "{what}: {wide:?}");
+            assert!(wide.anchor_count() <= around.anchor_count(), "{what}: {wide:?}");
+            assert_eq!(holds(&wide, 10.9, 10.75), closes, "{what}: {wide:?}");
+        }
+        // The part of a bar in the middle that the sides don't reach stays.
+        let bar = rect(10.0, 10.0, 12.1, 35.0);
+        let wide = extended(&with_hole(all.clone(), &bar), bar, fill());
+        assert!(holds(&wide, 10.9, 20.0) && !holds(&wide, 11.05, 20.0), "{wide:?}");
+        let bar = rect(10.0, 10.0, 11.6, 35.0);
+        let open = with_hole(bar.clone(), &rect(10.5, 22.0, 11.1, 22.6));
+        let wide = extended(&with_hole(all.clone(), &bar), open, fill());
+        assert!(holds(&wide, 10.9, 15.0) && !holds(&wide, 10.8, 22.3), "{wide:?}");
+        // A pinhole right where the sides of a dot end without it.
+        let dot = shapes::ellipse(Rect::new(10.0, 10.0, 11.6, 11.6));
+        let open = with_hole(dot.clone(), &shapes::ellipse(Rect::new(10.77, 10.77, 10.83, 10.83)));
+        let wide = extended(&with_hole(all, &dot), open, fill());
+        assert!(holds(&wide, 10.2, 10.8) && !holds(&wide, 10.8, 10.8), "{wide:?}");
+        // A long hole around an island that has an open hole of its own.
+        let long = rect(10.0, 10.0, 410.0, 11.8);
+        let island = with_hole(rect(209.0, 10.6, 211.0, 11.2), &rect(209.5, 10.75, 210.5, 11.05));
+        let holed = with_hole(rect(0.0, 0.0, 420.0, 40.0), &long);
+        let around = PathData::new(holed.subpaths.into_iter().chain(island.subpaths).collect());
+        let wide = extended(&around, with_hole(long, &rect(209.0, 10.6, 211.0, 11.2)), fill());
+        assert!(holds(&wide, 100.0, 10.95) && holds(&wide, 209.2, 10.9) && !holds(&wide, 210.0, 10.9), "{wide:?}");
+        // Two parts that are as far apart go no further than the reach.
+        let parts = PathData::new([rect(0.0, 0.0, 20.0, 40.0), rect(22.02, 0.0, 40.0, 40.0)].into_iter().flat_map(|p| p.subpaths).collect());
+        let wide = extended(&parts, rect(20.0, 0.0, 22.02, 40.0), fill());
+        assert!(holds(&wide, 20.999, 20.0) && !holds(&wide, 21.001, 20.0), "{wide:?}");
+        assert!(holds(&wide, 21.021, 20.0) && !holds(&wide, 21.019, 20.0), "{wide:?}");
+    }
+
+    /// A small island of a region stays, also one with so many teeth that its sides meet all around.
+    #[test]
+    fn an_island_stays_in_a_cutout() {
+        // Another part, with which the region has more anchors than the one around the island and goes
+        // under that.
+        let other = polygon((0..12).map(|i| (50.0 + f64::from(i), f64::from(i * i))));
+        for (teeth, size, lean, inner) in [(24_u32, 0.1, 0.5, 0.7), (40, 0.3, 0.95, 0.7), (64, 0.2, 0.0, 0.9), (64, 0.4, 0.5, 0.9)] {
+            let at = |turn: f64, r: f64| {
+                let (sin, cos) = (turn * std::f64::consts::TAU / f64::from(teeth)).sin_cos();
+                (20.0 + r * size * cos, 20.0 + r * size * sin)
+            };
+            let island = polygon((0..teeth).map(f64::from).flat_map(|i| [at(i, inner), at(i + lean, 1.0), at(i + 0.4, inner)]));
+            let around = with_hole(rect(0.0, 0.0, 40.0, 40.0), &island);
+            let parts = PathData::new(island.subpaths.into_iter().chain(other.subpaths.clone()).collect());
+            let mut regions = vec![(parts, fill()), (around, fill())];
+            underlap(&mut regions);
+            let parts = regions.iter().map(|(path, _)| path).find(|path| path.bounds().is_some_and(|b| b.x1 > 45.0)).unwrap();
+            assert_eq!(parts.subpaths.len(), 2, "{teeth} teeth: {parts:?}");
         }
     }
 

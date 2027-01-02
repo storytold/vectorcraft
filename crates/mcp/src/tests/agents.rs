@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -13,10 +13,13 @@ use craft::automation::agents::{AgentSettings, Connection, TOKEN_FILE, WhenAppCl
 use craft::automation::security::{AuthStep, CHALLENGE_METHOD, ServerHandshake};
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::{self, CancelToken};
+use vectorcraft_engine::file_access::{ANY_FILE_METHOD, ANY_FILE_OFF, ANY_FILE_TURNED_OFF, AutomationRoots};
 
 use super::{TempFolder, WAIT, wait_while_usable};
-use crate::Backend;
-use crate::agents::{FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, SIGN_IN_CANCELED, Window};
+use crate::agents::{
+    ANY_FILE_NOTE, AnyFileSession, FOLDERS_METHOD, LiveBackend, LiveConfig, ReadAgents, SIGN_IN_CANCELED, WINDOW_FOLDERS_NOTE, Window,
+};
+use crate::{Backend, Headless, Remote, Server};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -29,6 +32,34 @@ fn fake_window(token: &'static str) -> (u16, Arc<AtomicUsize>) {
 
 /// [`fake_window`], answering `agent.folders` with `folders` when given.
 fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16, Arc<AtomicUsize>) {
+    fake_window_answering(token, move |method, _| match (&folders, method == FOLDERS_METHOD) {
+        (Some(f), true) => Ok(f.clone()),
+        (None, true) => Err(format!("unknown method `{FOLDERS_METHOD}`")),
+        _ => Ok(json!({"window": true, "method": method})),
+    })
+}
+
+/// A stand-in for an app with “Let agents use files outside their folders” as `on` says: it answers `agent.folders` with
+/// `folders`, and only the requests of a session started without folders.
+fn fake_any_file_app(on: Arc<AtomicBool>, folders: Value) -> (u16, Arc<AtomicUsize>) {
+    fake_window_answering(TOKEN, move |method, params| {
+        assert_eq!(method, ANY_FILE_METHOD, "every request asks for any file");
+        let closes = params["params"]["command"] == "edit.undoGroup.end";
+        match params["method"].as_str() {
+            _ if !on.load(Ordering::SeqCst) && !closes => Err(ANY_FILE_OFF.into()),
+            Some(FOLDERS_METHOD) => Ok(folders.clone()),
+            method => Ok(json!({"window": true, "method": method})),
+        }
+    })
+}
+
+/// A stand-in for the window's control server holding `token`, which answers each request with what `answer` makes of
+/// its method and params.
+fn fake_window_answering(
+    token: &'static str,
+    answer: impl Fn(&str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+) -> (u16, Arc<AtomicUsize>) {
+    let answer = Arc::new(answer);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let served = Arc::new(AtomicUsize::new(0));
@@ -37,7 +68,7 @@ fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16
         for stream in listener.incoming() {
             let Ok(stream) = stream else { return };
             let count = count.clone();
-            let folders = folders.clone();
+            let answer = Arc::clone(&answer);
             std::thread::spawn(move || {
                 let mut writer = &stream;
                 let mut handshake = ServerHandshake::new();
@@ -47,10 +78,9 @@ fn fake_window_with_folders(token: &'static str, folders: Option<Value>) -> (u16
                     let reply = if signed_in {
                         count.fetch_add(1, Ordering::SeqCst);
                         let req: Value = serde_json::from_str(&line).unwrap();
-                        match (&folders, req["method"] == FOLDERS_METHOD) {
-                            (Some(f), true) => json!({"id": req["id"], "ok": true, "result": f}),
-                            (None, true) => json!({"id": req["id"], "ok": false, "error": format!("unknown method `{FOLDERS_METHOD}`")}),
-                            _ => json!({"id": req["id"], "ok": true, "result": {"window": true, "method": req["method"]}}),
+                        match answer(req["method"].as_str().unwrap(), &req["params"]) {
+                            Ok(result) => json!({"id": req["id"], "ok": true, "result": result}),
+                            Err(error) => json!({"id": req["id"], "ok": false, "error": error}),
                         }
                     } else {
                         let (reply, step) = handshake.reply(&line, token);
@@ -743,7 +773,7 @@ fn the_window_reports_the_folders_it_enforces() {
 }
 
 // With agents off the app doesn't listen (its link is the gate), and plain `mcp` runs headless with
-// only the command's folders: the closed-app choice (an error here) is for agents the person let in.
+// only the command's folders, none here: the closed-app choice (an error here) is for agents the person let in.
 #[test]
 fn with_agents_off_plain_mcp_runs_headless() {
     let dir = TempFolder::new("agents-off");
@@ -751,8 +781,319 @@ fn with_agents_off_plain_mcp_runs_headless() {
     assert!(!b.has_ui());
     let r = b.call("document.inspect", json!({}));
     assert!(r.as_ref().is_ok_and(|r| r["window"] != true), "{r:?}");
-    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
+    assert_no_file_access(&mut b, &dir);
     assert!(!dir.file("Agents").exists(), "the agent folder is made only for agents the person let in");
+}
+
+/// `b` runs without a window and may open and save nothing.
+fn assert_no_file_access(b: &mut LiveBackend, dir: &TempFolder) {
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap(), json!({"read_folder": null, "write_folder": null}));
+    let outside = drawing(dir, "outside.svg");
+    let e = b.call("app.open", json!({"path": outside})).unwrap_err();
+    assert!(e.contains("read authority is absent"), "{e}");
+    let saved = dir.file("saved.svg");
+    let e = b.call("app.save", json!({"path": saved.to_string_lossy()})).unwrap_err();
+    assert!(e.contains("write authority is absent"), "{e}");
+    assert!(!saved.exists(), "the refused save must not write the file");
+}
+
+/// The path of a small drawing written to `name` in `dir`.
+fn drawing(dir: &Path, name: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+thread_local! {
+    /// Whether the person lets agents in, for [`switched`].
+    static AGENTS_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn switched(_: bool) -> bool {
+    AGENTS_IN.get()
+}
+
+/// [`live`] with the folder `given` in `dir` as the command's own folder of both kinds, while the
+/// person lets agents in as [`AGENTS_IN`] says.
+fn live_with_folder(dir: &TempFolder, given: &str) -> LiveBackend {
+    let folder = dir.file(given);
+    std::fs::create_dir(&folder).unwrap();
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+    cfg.allowed = switched;
+    cfg.default_folder = Some(dir.file("Agents"));
+    cfg.roots = AutomationRoots::new(&[&folder], &[&folder]).unwrap();
+    LiveBackend::new(cfg)
+}
+
+/// `b` runs without a window in the folder `given` of `dir`, and nowhere else, the app's agent folder included.
+fn assert_only_in(b: &mut LiveBackend, dir: &TempFolder, given: &str) {
+    let folder = shown(std::fs::canonicalize(dir.file(given)).unwrap());
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap(), json!({"read_folder": folder, "write_folder": folder}));
+    let inside = drawing(&dir.file(given), "inside.svg");
+    b.call("app.open", json!({"path": inside})).unwrap();
+    std::fs::create_dir_all(dir.file("Agents")).unwrap();
+    for outside in [drawing(dir, "outside.svg"), drawing(&dir.file("Agents"), "agents.svg")] {
+        let e = b.call("app.open", json!({"path": outside})).unwrap_err();
+        assert!(e.contains("outside the read root"), "{outside}: {e}");
+    }
+}
+
+// The command's folders don't keep plain `mcp` from the window, which uses its own agent folders and
+// says so. Once the window is closed, the session without one has the command's folders and no more,
+// also after the person stopped letting agents in.
+#[test]
+fn the_commands_folders_hold_after_the_window_closed() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-given-folders");
+    let own = json!({"read_folder": "/agents", "write_folder": "/agents"});
+    let (port, served) = fake_window_with_folders(TOKEN, Some(own));
+    publish(&dir, port);
+    let mut b = live_with_folder(&dir, "given");
+    assert_eq!(b.call("document.inspect", json!({})).unwrap()["window"], true);
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_eq!(folders["read_folder"], "/agents");
+    assert_eq!(folders["note"], WINDOW_FOLDERS_NOTE);
+    let answered = served.load(Ordering::SeqCst);
+
+    publish(&dir, closed_port());
+    assert_only_in(&mut b, &dir, "given");
+    AGENTS_IN.set(false);
+    assert_only_in(&mut b, &dir, "given");
+    assert_eq!(served.load(Ordering::SeqCst), answered, "nothing more went to the window");
+}
+
+#[test]
+fn a_second_write_folder_works_after_the_window_closed() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-second-write-folder");
+    let (first, second) = (dir.file("first"), dir.file("second"));
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+    cfg.allowed = switched;
+    cfg.default_folder = Some(dir.file("Agents"));
+    cfg.roots = AutomationRoots::new(&[&first], &[&first, &second]).unwrap();
+    let mut b = LiveBackend::new(cfg);
+    let (port, _) = fake_window(TOKEN);
+    publish(&dir, port);
+    assert_eq!(b.call("document.inspect", json!({})).unwrap()["window"], true);
+
+    publish(&dir, closed_port());
+    let input = drawing(&first, "input.svg");
+    b.call("app.open", json!({"path": input})).unwrap();
+    assert!(!b.has_ui());
+    let output = second.join("output.vectorcraft");
+    b.call("app.save", json!({"path": output.to_str().unwrap()})).unwrap();
+    assert!(output.is_file());
+}
+
+// An agent the person doesn't let in gets a session with the command's folders only.
+#[test]
+fn the_commands_folders_hold_while_agents_may_not_use_the_window() {
+    AGENTS_IN.set(false);
+    let dir = TempFolder::new("agents-off-given-folders");
+    let mut b = live_with_folder(&dir, "given");
+    assert_only_in(&mut b, &dir, "given");
+    AGENTS_IN.set(true);
+    assert_only_in(&mut b, &dir, "given");
+}
+
+// The window's answer has no note when its folders are the command's.
+#[test]
+fn a_window_with_the_commands_folders_answers_without_a_note() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-same-folders");
+    let mut b = live_with_folder(&dir, "given");
+    let folder = shown(std::fs::canonicalize(dir.file("given")).unwrap());
+    let same = json!({"read_folder": folder, "write_folder": folder});
+    let (port, _served) = fake_window_with_folders(TOKEN, Some(same.clone()));
+    publish(&dir, port);
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap(), same);
+}
+
+// A session with folders never asks the window for any file, also while the window's setting would grant it: each of its
+// requests goes out as it is, and the window answers it in the agent folders.
+#[test]
+fn a_session_with_folders_never_asks_the_window_for_any_file() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-folders-setting-on");
+    let mut b = live_with_folder(&dir, "given");
+    let (port, served) = fake_window_answering(TOKEN, |method, params| Ok(json!({"method": method, "params": params})));
+    publish(&dir, port);
+    let calls = [
+        ("app.open", json!({"path": "/elsewhere/b.svg"})),
+        ("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}})),
+        ("document.inspect", json!({})),
+    ];
+    for (method, params) in calls {
+        assert_eq!(b.call(method, params.clone()), Ok(json!({"method": method, "params": params})));
+    }
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["method"], FOLDERS_METHOD);
+    assert_eq!(served.load(Ordering::SeqCst), 4);
+}
+
+// `--connect` keeps to an app whose own folders lie inside the command's.
+#[test]
+fn a_remote_app_needs_folders_inside_the_commands() {
+    let dir = TempFolder::new("remote-folders");
+    let (given, inner) = (dir.file("given"), dir.file("given").join("inner"));
+    std::fs::create_dir_all(&inner).unwrap();
+    let roots = AutomationRoots::new(&[&given], &[&given]).unwrap().unwrap();
+    let connect = |folders: Option<Value>| {
+        let (port, _served) = fake_window_with_folders(TOKEN, folders);
+        crate::Remote::connect(&format!("127.0.0.1:{port}"), TOKEN).map_err(|e| e.to_string()).and_then(|app| app.within(Arc::clone(&roots)))
+    };
+    let (inner, outside) = (inner.to_string_lossy(), dir.to_string_lossy());
+    let own = json!({"read_folder": inner, "write_folder": inner});
+    let mut app = connect(Some(own.clone())).unwrap();
+    assert_eq!(app.call(FOLDERS_METHOD, json!({})).unwrap(), own);
+    assert_eq!(app.call("document.inspect", json!({})).unwrap()["window"], true);
+    let several = json!({"read_folder": inner, "read_folders": [given.to_str().unwrap(), inner], "write_folder": inner});
+    let mut app = connect(Some(several.clone())).unwrap();
+    assert_eq!(app.call(FOLDERS_METHOD, json!({})).unwrap(), several);
+    for (folders, why) in [
+        (Some(json!({"read_folder": null, "write_folder": null, "unrestricted": true})), "started without folders"),
+        (Some(json!({"read_folder": inner, "write_folder": inner, "unrestricted": "no"})), "didn't say which folders"),
+        (Some(json!({"read_folder": inner, "write_folder": null})), "has no --automation-write-root"),
+        (Some(json!({"read_folder": null, "write_folder": inner})), "has no --automation-read-root"),
+        (Some(json!({"read_folder": inner, "write_folder": null, "write_folders": []})), "has no --automation-write-root"),
+        (Some(json!({"read_folder": null, "write_folder": null})), "has no --automation-read-root"),
+        (Some(json!({"read_folder": inner, "write_folder": outside})), "uses other folders"),
+        (Some(json!({"read_folder": inner, "read_folders": [inner, outside], "write_folder": inner})), "uses other folders"),
+        (Some(json!({"read_folder": inner, "read_folders": [given.to_str().unwrap()], "write_folder": inner})), "didn't say which folders"),
+        (Some(json!({"read_folder": inner, "write_folder": null, "write_folders": [inner]})), "didn't say which folders"),
+        (Some(json!({"read_folder": 1, "write_folder": inner})), "didn't say which folders"),
+        (Some(json!({})), "didn't say which folders"),
+        (None, "didn't say which folders"),
+    ] {
+        let refused = connect(folders.clone()).map(drop);
+        assert!(refused.as_ref().is_err_and(|e| e.contains(why) && e.contains(crate::backend::START)), "{folders:?}: {refused:?}");
+    }
+}
+
+// With `--connect` and no folders, the setting of the app that is connected counts: it is on there, and the app has no
+// folders of its own or both kinds. Each call asks for any file, so turning it off there ends the access.
+#[test]
+fn a_remote_client_without_folders_follows_the_apps_setting() {
+    let connect = |on: bool, folders: Value| {
+        let on = Arc::new(AtomicBool::new(on));
+        let (port, _served) = fake_any_file_app(Arc::clone(&on), folders);
+        let app = Remote::connect(&format!("127.0.0.1:{port}"), TOKEN).map_err(|e| e.to_string()).and_then(Remote::any_file);
+        (app, on)
+    };
+    let none = json!({"read_folder": null, "write_folder": null, "unrestricted": true});
+    for folders in [none.clone(), json!({"read_folder": "/in", "write_folder": "/out"})] {
+        let (app, on) = connect(true, folders.clone());
+        let mut app = app.unwrap();
+        assert_eq!(app.describe().contains(ANY_FILE_NOTE), folders == none, "an app with folders grants only those: {}", app.describe());
+        assert_eq!(app.call(FOLDERS_METHOD, json!({})), Ok(folders));
+        assert_eq!(app.call("document.inspect", json!({})).unwrap()["method"], "document.inspect");
+        on.store(false, Ordering::SeqCst);
+        assert_eq!(app.call("document.inspect", json!({})), Err(ANY_FILE_OFF.into()));
+        for reconnects in [false, true] {
+            if reconnects {
+                app.lose_connection();
+            }
+            let end = app.call("engine.execute", json!({"command": "edit.undoGroup.end", "params": {}}));
+            assert!(end.is_ok(), "an open batch still ends, reconnecting {reconnects}: {end:?}");
+        }
+        let after = app.call("document.inspect", json!({}));
+        assert!(after.as_ref().is_err_and(|e| e.contains(ANY_FILE_OFF)), "{after:?}");
+    }
+    for (on, folders, why) in [
+        (false, none, ANY_FILE_OFF),
+        (true, json!({"read_folder": "/in", "write_folder": null}), "has no --automation-write-root"),
+        (true, json!({"read_folder": null, "write_folder": "/out"}), "has no --automation-read-root"),
+        (true, json!({}), "didn't say which folders"),
+    ] {
+        let refused = connect(on, folders.clone()).0.map(drop);
+        assert!(refused.as_ref().is_err_and(|e| e.contains(why)), "{folders}: {refused:?}");
+    }
+    let (port, _served) = fake_window_answering(TOKEN, |method, _| Err(format!("unknown method `{method}`")));
+    let old = Remote::connect(&format!("127.0.0.1:{port}"), TOKEN).unwrap().any_file().map(drop);
+    assert!(old.as_ref().is_err_and(|e| e.contains("update VectorCraft")), "{old:?}");
+}
+
+/// Plain `mcp` started without folders while “Let agents use files outside their folders” is `on`, as the CLI makes it.
+fn live_without_folders(dir: &TempFolder, on: &Arc<AtomicBool>) -> AnyFileSession {
+    let setting = Arc::clone(on);
+    let roots = AutomationRoots::any_file(move || setting.load(Ordering::SeqCst));
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), settings_headless);
+    cfg.allowed = switched;
+    cfg.default_folder = Some(dir.file("Agents"));
+    cfg.roots = Some(Arc::clone(&roots));
+    AnyFileSession::new(Box::new(LiveBackend::new(cfg)), roots)
+}
+
+// Without folders, a session without a window opens and saves any file while the setting is on, and none once it is off:
+// its calls are refused then, also those that use no file. The app's agent folder isn't made for it.
+#[test]
+fn a_session_without_folders_uses_any_file_until_the_setting_is_off() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-any-file");
+    let on = Arc::new(AtomicBool::new(true));
+    let mut b = live_without_folders(&dir, &on);
+    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
+    assert_eq!((&folders["unrestricted"], &folders["note"]), (&json!(true), &json!(ANY_FILE_NOTE)));
+    b.call("app.open", json!({"path": drawing(&dir, "any.svg")})).unwrap();
+    let saved = dir.file("saved.svg");
+    b.call("app.export", json!({"path": saved, "format": "svg"})).unwrap();
+    assert!(saved.exists() && !dir.file("Agents").exists());
+    on.store(false, Ordering::SeqCst);
+    let description = b.describe();
+    assert!(description.contains(ANY_FILE_OFF), "{description}");
+    assert!(!description.contains(ANY_FILE_NOTE), "{description}");
+    for (method, params) in [("app.open", json!({"path": saved})), ("document.inspect", json!({}))] {
+        assert_eq!(b.call(method, params), Err(ANY_FILE_OFF.into()), "{method}");
+    }
+    assert_eq!(b.ui(), Err(ANY_FILE_OFF.into()), "nothing starts the app for it");
+}
+
+// The setting ends the access of the files themselves, whatever asks for them.
+#[test]
+fn a_headless_session_without_folders_opens_nothing_once_the_setting_is_off() {
+    let dir = TempFolder::new("agents-any-file-off");
+    let mut h = Headless::with_document().with_automation_roots(Some(AutomationRoots::any_file(|| false)));
+    let refused = h.call("app.open", json!({"path": drawing(&dir, "any.svg")}));
+    assert!(refused.as_ref().is_err_and(|e| e.contains(ANY_FILE_TURNED_OFF)), "{refused:?}");
+}
+
+// Every call to the window asks for any file, and a window from before the setting is told apart.
+#[test]
+fn a_session_without_folders_asks_the_window_for_any_file() {
+    AGENTS_IN.set(true);
+    let dir = TempFolder::new("agents-any-file-window");
+    let on = Arc::new(AtomicBool::new(true));
+    let (port, _served) = fake_any_file_app(Arc::clone(&on), json!({"read_folder": null, "write_folder": null, "unrestricted": true}));
+    publish(&dir, port);
+    let mut b = live_without_folders(&dir, &on);
+    assert_eq!(b.call("document.inspect", json!({})).unwrap()["window"], true);
+    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
+    assert!(b.has_ui());
+    on.store(false, Ordering::SeqCst);
+    assert!(!b.has_ui());
+    on.store(true, Ordering::SeqCst);
+
+    let (port, _served) = fake_window_answering(TOKEN, |method, _| Err(format!("unknown method `{method}`")));
+    publish(&dir, port);
+    let old = b.call("document.inspect", json!({}));
+    assert!(old.as_ref().is_err_and(|e| e.contains("update VectorCraft")), "{old:?}");
+}
+
+// The MCP server's instructions say what an agent without folders may use, and why.
+#[test]
+fn the_instructions_name_the_wider_access() {
+    let instructions = |backend: Box<dyn Backend>| {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+        Server::new(backend).handle(request).unwrap()["result"]["instructions"].as_str().unwrap().to_owned()
+    };
+    let roots = AutomationRoots::any_file(|| true);
+    assert!(instructions(Box::new(AnyFileSession::new(Box::new(Headless::new()), roots))).contains(ANY_FILE_NOTE));
+    let roots = AutomationRoots::any_file(|| false);
+    let off = instructions(Box::new(AnyFileSession::new(Box::new(Headless::new()), roots)));
+    assert!(off.contains(ANY_FILE_OFF), "{off}");
+    assert!(!off.contains(ANY_FILE_NOTE), "{off}");
+    assert!(!instructions(Box::<Headless>::default()).contains(ANY_FILE_NOTE));
 }
 
 #[test]
@@ -808,25 +1149,16 @@ fn a_headless_agent_session_without_usable_folders_reads_and_writes_nothing() {
     std::fs::write(dir.file("blocker"), b"").unwrap();
     let mut b = live(&dir, |_| true, settings_headless, dir.file("blocker").join("Agents"));
     assert!(!b.has_ui());
-    let folders = b.call(FOLDERS_METHOD, json!({})).unwrap();
-    assert_ne!(folders["unrestricted"], true, "{folders}");
-    let outside = dir.file("outside.svg");
-    std::fs::write(&outside, r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"/>"#).unwrap();
-    let e = b.call("app.open", json!({"path": outside.to_string_lossy()})).unwrap_err();
-    assert!(e.contains("read authority is absent"), "{e}");
-    let saved = dir.file("saved.svg");
-    let e = b.call("app.save", json!({"path": saved.to_string_lossy()})).unwrap_err();
-    assert!(e.contains("write authority is absent"), "{e}");
-    assert!(!saved.exists(), "the refused save must not write the file");
+    assert_no_file_access(&mut b, &dir);
 
-    // With Allow Agent Control off, the session is the ordinary headless fallback, as before.
+    // With Allow Agent Control off, the session has no agent folder to use either.
     fn control_off(dir: &Path) -> AgentSettings {
         let mut s = settings_headless(dir);
         s.allow_agent_control = false;
         s
     }
     let mut b = live(&dir, |_| true, control_off, dir.file("blocker").join("Agents"));
-    assert_eq!(b.call(FOLDERS_METHOD, json!({})).unwrap()["unrestricted"], true);
+    assert_no_file_access(&mut b, &dir);
 }
 
 /// A canonical path as the automation roots show it: without Windows' `\\?\` prefix.

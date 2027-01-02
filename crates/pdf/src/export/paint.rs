@@ -1,8 +1,9 @@
 use std::borrow::Cow;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
-use vectorcraft_color::gradient::{InkRamp, MAX_INK_IMAGE_STOPS, MAX_INK_TINTS, RunColors};
+use vectorcraft_color::gradient::{InkRamp, MAX_INK_IMAGE_STOPS, MAX_INK_TINTS, RunColors, cut_stops};
 use vectorcraft_doc::CutMesh;
 use vectorcraft_doc::ink_names::NameLimit;
 use vectorcraft_effects::contour::{ContourField, ContourRaster};
@@ -24,7 +25,7 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
     "some overprinting gradients knock out the process inks below them: ones with colors that are written in RGB or Lab, ",
     "ones in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, Perceptual ones along or across a stroke, ",
     "ones in a fill or stroke below 100% opacity that are drawn as images or slices ",
-    "or in a clipped area, ones without ink that have see-through stops in an object with a blend mode, ",
+    "or in a clipped area, ones without ink whose see-through stops can't be drawn as a soft mask in an object with a blend mode, ",
     "ones in the art of a brush stroke or in pattern tiles too large for PDF, where the stroke or fill is ",
     "below 100% opacity or a gradient in it covers other art of it, ",
     "ones with spot colors that are exported as images or without the spot inks, ",
@@ -210,7 +211,85 @@ struct ContourClip<'a> {
 
 /// A gradient's stops in the inks it prints: the offset, the ink's or inks' tints as a `C`, and
 /// the opacity.
-type InkStops<C> = Vec<(f32, C, f32)>;
+pub(super) type InkStops<C> = Vec<(f32, C, f32)>;
+
+/// The color space of a gradient written in its inks.
+enum InkSpace {
+    /// The Separation space of one spot ink.
+    Separation(SeparationSpace),
+    /// A DeviceN space for tints of the one of its inks that has this place in it.
+    OneOf(DeviceNSpace, usize),
+    /// A DeviceN space for a tint of each of its inks.
+    Shared(DeviceNSpace),
+}
+
+impl InkSpace {
+    /// The color of `tints` in the space: one tint, or for [`Self::Shared`] one for each ink.
+    fn color(&self, tints: &[f32]) -> Option<krilla::color::Color> {
+        let one = tints.first().copied().unwrap_or_default();
+        let (space, tints) = match self {
+            Self::Separation(space) => return Some(SepColor::new_f32(one, space.clone()).into()),
+            Self::OneOf(space, at) => (space, tint_at(space.colorants().len(), *at, one)),
+            Self::Shared(space) => (space, tints.to_vec()),
+        };
+        krilla::color::device_n::Color::new_f32(tints, space.clone()).map(krilla::color::Color::from)
+    }
+}
+
+/// The inks of a gradient along or across a stroke, or of a part of it, for its slices.
+struct SliceInks {
+    space: InkSpace,
+    /// The stops at their offsets in the whole gradient: the tints in `space` and the opacity.
+    stops: Vec<(f32, (Vec<f32>, f32))>,
+}
+
+/// What the slices of a gradient with a spot ink along or across a stroke are written in
+/// ([`Exporter::slice_spots`]).
+pub(super) struct SliceSpots {
+    /// The gradient the slices have pieces of.
+    gradient: vectorcraft_color::Gradient,
+    /// The inks of the whole gradient, when one space holds them.
+    whole: Option<SliceInks>,
+    /// Without `whole`: the stops around the slice written last, and their inks.
+    part: Option<(RangeInclusive<usize>, Option<SliceInks>)>,
+}
+
+impl SliceSpots {
+    /// Do all slices share one color space?
+    pub(super) fn share_a_space(&self) -> bool {
+        self.whole.is_some()
+    }
+}
+
+/// The stops of a shading from those in its colors, with offsets that do not decrease.
+fn shading_stops(colored: InkStops<krilla::color::Color>) -> Vec<Stop> {
+    let mut last = 0.0f32;
+    let mut stops = Vec::with_capacity(colored.len());
+    for (offset, color, opacity) in colored {
+        last = offset.clamp(last, 1.0);
+        stops.push(Stop { offset: norm(last), color, opacity: norm(opacity) });
+    }
+    stops
+}
+
+/// A linear shading of `stops` placed at `geom` in a space that `space` maps to the one drawn in.
+fn linear_shading(geom: &vectorcraft_color::GradientGeom, stops: Vec<Stop>, space: Affine) -> krilla::paint::Paint {
+    let (start, mut end) = (geom.start, geom.end);
+    if start.distance(end) < 1e-9 {
+        end = start + Vec2::new(1.0, 0.0);
+    }
+    LinearGradient {
+        x1: start.x as f32,
+        y1: start.y as f32,
+        x2: end.x as f32,
+        y2: end.y as f32,
+        transform: xf(space),
+        spread_method: SpreadMethod::Pad,
+        stops,
+        anti_alias: false,
+    }
+    .into()
+}
 
 /// A spot ink of a gradient with a plate of its own.
 struct SpotColorant {
@@ -829,34 +908,47 @@ impl Exporter<'_> {
         paint.into()
     }
 
-    /// The solid color of gradient `g`, opaque and without ink, in an overprinting paint of an object with a
-    /// blend mode ([`Self::inkless_blends`]). It keeps the inks below, which an image in a process color space
-    /// sets to none (ISO 32000-1, 8.6.7). `None` for any other gradient, and where an image knocks out.
-    pub(super) fn inkless_blend(&mut self, g: &vectorcraft_color::GradientPaint) -> Option<krilla::color::Color> {
-        if !self.inkless_blends || !self.image_keeps_inks_below() || self.prints_spot(&g.gradient) {
+    /// Whether gradient `g`, without ink, is in an overprinting paint of an object with a blend mode
+    /// ([`Self::inkless_blends`]) and written as the solid color [`NO_INK`]: `Some(true)` when stops or points
+    /// of it are see-through. The solid color keeps the inks below, which a shading or an image in a process
+    /// color space sets to none (ISO 32000-1, 8.6.7). `None` for any other gradient, and where an image
+    /// knocks out.
+    pub(super) fn inkless_blend(&mut self, g: &vectorcraft_color::GradientPaint) -> Option<bool> {
+        if !self.inkless_blends || !self.image_keeps_inks_below() {
+            return None;
+        }
+        let fades = self.gradient_without_ink(g)?;
+        (self.process_inks([NO_INK]) == Some([false; 4])).then_some(fades)
+    }
+
+    /// Whether gradient `g` puts down no ink, wherever it is drawn: `Some(true)` when stops or points of it
+    /// are see-through. `None` for one with ink, a contour gradient, and one that the document's mode writes
+    /// in RGB.
+    pub(super) fn gradient_without_ink(&self, g: &vectorcraft_color::GradientPaint) -> Option<bool> {
+        if g.contour().is_some() || self.prints_spot(&g.gradient) {
             return None;
         }
         let cmyk = |c: &Color| matches!(c, Color::Cmyk { .. });
         let points = g.freeform.as_ref().map(|f| &f.points).filter(|_| g.gradient.kind == GradientKind::Freeform && g.has_freeform_points());
-        let (inkless, inks) = match points {
-            Some(points) => (points.iter().all(|p| p.opacity >= 1.0 && paper(&p.color)), points.iter().any(|p| cmyk(&p.color))),
+        let (inkless, inks, fades) = match points {
+            Some(points) => (points.iter().all(|p| paper(&p.color)), points.iter().any(|p| cmyk(&p.color)), points.iter().any(|p| p.opacity < 1.0)),
             None => {
                 let stops = &g.gradient.stops;
                 let drawn = g.gradient.drawn_stops();
-                let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| s.opacity >= 1.0 && (!draws || self.inkless_stop(s)));
-                (inkless && !stops.is_empty(), stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color)))
+                let inkless = stops.iter().zip(&drawn).all(|(s, &draws)| !draws || self.inkless_stop(s));
+                let inks = stops.iter().zip(&drawn).any(|(s, &draws)| draws && cmyk(&s.color));
+                (inkless && !stops.is_empty(), inks, stops.iter().any(|s| s.opacity < 1.0))
             }
         };
-        let none = Color::cmyk(0.0, 0.0, 0.0, 0.0);
         // An RGB document writes a gradient that draws no CMYK color in RGB. The output conversion can give a CMYK
         // white ink.
         let written_in_inks = inks || self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk;
-        (inkless && written_in_inks && self.process_inks([none]) == Some([false; 4])).then(|| self.solid(&none, None, 1.0))
+        (inkless && written_in_inks).then_some(fades)
     }
 
     /// The stops of an inkless gradient that covers earlier art and fades: paper white with the opacity
     /// of each stop. It sets every process plate, with a warning where the inks below should blend with
-    /// themselves ([`Self::inkless_blends`]).
+    /// themselves ([`Self::inkless_blends`]), as they do through a soft mask ([`Self::without_ink`]).
     fn fading_cover(&mut self, g: &vectorcraft_color::Gradient) -> Option<Vec<(f32, krilla::color::Color, f32)>> {
         if !g.stops.iter().any(|s| s.opacity < 1.0) {
             return None;
@@ -877,7 +969,7 @@ impl Exporter<'_> {
 
     /// Is `c` a gray without ink that knocks out where the art around it overprints, such as a brush on an
     /// overprinting stroke? With Discard White Overprint, paper white does. As DeviceCMYK it would keep the
-    /// inks below it. In PDF/A every color knocks out.
+    /// inks below it. In PDF/A every gray sets the plates of the process inks as it is.
     fn knocks_out_white(&self, c: &Color) -> bool {
         matches!(*c, Color::Gray { k } if k <= 0.0)
             && self.doc.setup.discard_white_overprint
@@ -886,19 +978,26 @@ impl Exporter<'_> {
     }
 
     /// Is `p` a white in the art of a brush on an overprinting stroke that Discard White Overprint lets knock
-    /// out? The color it is written in would keep inks below it: `0 0 0 0 k` keeps all of them with the
-    /// overprint mode of the file, 0% of a spot ink the other ones, and a gray the spot inks. So it is written
-    /// as 0% of every plate. In an RGB file a white in process colors sets the process plates as it is, and in
-    /// PDF/A every color knocks out.
+    /// out? The color it is written in would keep inks below it. `0 0 0 0 k` keeps all of them with the
+    /// overprint mode of the file, and in PDF/A the spot inks. 0% of a spot ink keeps the other inks, and a
+    /// white in gray or RGB the spot inks. So it is written as 0% of every plate ([`Self::brush_white`]). A
+    /// file that blends in RGB can still write a CMYK white in CMYK, and a white in gray or RGB there sets
+    /// every plate of a document without spot inks as it is.
     fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
-        let Paint::Solid { swatch, .. } = p else { return false };
+        let Paint::Solid { color, .. } = p else { return false };
         self.brush_overprints
             && self.doc.setup.discard_white_overprint
             && self.keeps_inks_below()
-            && self.out.standard != Standard::PdfA2b
-            && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
-                || swatch.as_deref().is_some_and(|name| self.doc.swatch(name).is_some_and(|w| w.spot)))
             && self.paper_white(p)
+            && (self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
+                || matches!(self.output_color(color), Color::Cmyk { .. })
+                || self.doc.swatches_iter().any(|s| s.spot))
+    }
+
+    /// The color of `p` where it is a white that knocks out in overprinting brush art
+    /// ([`Self::brush_white_knocks_out`]): 0% of every plate.
+    fn brush_white(&mut self, p: &Paint) -> Option<krilla::color::Color> {
+        self.brush_white_knocks_out(p).then(|| self.solid(&Color::BLACK, Some(vectorcraft_color::swatch::REGISTRATION), 0.0))
     }
 
     /// Whether gradients of process colors in the brush art or pattern tiles being drawn knock out: the
@@ -990,25 +1089,22 @@ impl Exporter<'_> {
         colorants
     }
 
-    /// The `stops` of a gradient of tints of spot ink `ink` that covers earlier art, in a space that sets
-    /// every process plate ([`Self::one_ink_space`]). `None` when the file can't hold it: the gradient is then
+    /// The space of a gradient of tints of spot ink `ink` that covers earlier art, which sets every process
+    /// plate ([`Self::one_ink_space`]). `None` when the file can't hold it: the gradient is then
     /// written in the colors shown. It knocks out either way, with a warning.
-    fn covering_ink_stops(&mut self, ink: &str, stops: InkStops<f32>) -> Option<InkStops<krilla::color::Color>> {
+    fn covering_ink_space(&mut self, ink: &str) -> Option<InkSpace> {
         self.warn_gradient_knocks_out();
         let space =
             if self.keeps_one_ink(ink) { self.one_ink_space(ink).ok_or(DeviceNRejection::MissingColor) } else { Err(DeviceNRejection::Output) };
-        let (space, at) = match space {
-            Ok(space) => space,
+        match space {
+            Ok((space, at)) => Some(InkSpace::OneOf(space, at)),
             Err(reason) => {
                 if let Some(warning) = reason.warning(self.calculators) {
                     self.warn(warning);
                 }
-                return None;
+                None
             }
-        };
-        let inks = space.colorants().len();
-        let shade = |t| krilla::color::device_n::Color::new_f32(tint_at(inks, at, t), space.clone()).map(krilla::color::Color::from);
-        stops.into_iter().map(|(o, t, a)| Some((o, shade(t)?, a))).collect()
+        }
     }
 
     /// Warn when `g`, written in its spot and process inks, covers earlier art ([`Self::covers_art`]) and
@@ -1165,9 +1261,13 @@ impl Exporter<'_> {
     /// ([`process_image`]): not in PDF/A, in art that covers other art or is in the group of an
     /// opacity ([`Self::art_knocks_out`]), or when CMYK images are converted to RGB.
     fn image_keeps_inks_below(&self) -> bool {
-        self.keeps_inks_below()
+        self.keeps_inks_below() && self.file_images_keep_inks() && !self.art_knocks_out()
+    }
+
+    /// Whether [`Self::image_keeps_inks_below`] can be true for some art in this file.
+    pub(super) fn file_images_keep_inks(&self) -> bool {
+        !self.plain_rgb
             && self.out.standard != Standard::PdfA2b
-            && !self.art_knocks_out()
             && !(self.convert && self.out.cmyk_pixels().is_some_and(|pixels| !pixels.keeps_inks()))
     }
 
@@ -1436,21 +1536,8 @@ impl Exporter<'_> {
     /// The stops of [`Self::spot_stops`], without the warning for covered spot inks.
     fn inked_stops(&mut self, g: &vectorcraft_color::Gradient) -> Option<InkStops<krilla::color::Color>> {
         if let Some((ink, stops)) = self.one_ink_stops(g, MAX_INK_TINTS) {
-            if self.covers_art() {
-                return self.covering_ink_stops(ink, stops);
-            }
-            if let Some(plate) = process_ink(ink)
-                && self.calculators
-                && !self.shown_colors
-            {
-                // Without a solid color, the swatch is no ink.
-                self.spot_ink(ink)?;
-                let space = DeviceNSpace::new([Colorant::Process(plate)])?;
-                let shade = |t| krilla::color::device_n::Color::new_f32(vec![t], space.clone()).map(krilla::color::Color::from);
-                return stops.into_iter().map(|(o, t, a)| Some((o, shade(t)?, a))).collect();
-            }
-            let space = self.separation(ink)?;
-            return Some(stops.into_iter().map(|(o, t, a)| (o, SepColor::new_f32(t, space.clone()).into(), a)).collect());
+            let space = self.gradient_ink_space(ink)?;
+            return stops.into_iter().map(|(o, t, a)| Some((o, space.color(&[t])?, a))).collect();
         }
         let every_plate = self.keeps_registration(g);
         let named = every_plate || self.prints_spot(g) || self.names_covered_spots(g);
@@ -1462,6 +1549,115 @@ impl Exporter<'_> {
             self.warn_covering_inks(g);
         }
         stops
+    }
+
+    /// The space of a gradient whose stops are all tints of spot ink `ink` ([`Self::one_ink_stops`]).
+    fn gradient_ink_space(&mut self, ink: &str) -> Option<InkSpace> {
+        if self.covers_art() {
+            return self.covering_ink_space(ink);
+        }
+        if let Some(plate) = process_ink(ink)
+            && self.calculators
+            && !self.shown_colors
+        {
+            // Without a solid color, the swatch is no ink.
+            self.spot_ink(ink)?;
+            return Some(InkSpace::OneOf(DeviceNSpace::new([Colorant::Process(plate)])?, 0));
+        }
+        self.separation(ink).map(InkSpace::Separation)
+    }
+
+    /// The inks of the slices of gradient `g`, which runs along or across a stroke: `None` when it prints no
+    /// spot ink, or none that a slice can keep.
+    pub(super) fn slice_spots(&mut self, g: &vectorcraft_color::Gradient) -> Option<SliceSpots> {
+        if g.method.is_hue() || !self.prints_spot(g) {
+            return None;
+        }
+        // The slices are drawn in the colors shown, as their paints are.
+        let outer = std::mem::replace(&mut self.shown_colors, true);
+        let (unrolled, _) = g.unrolled_simplified(self.repeats_in(g));
+        let spots = unrolled.into_owned().into_parts().map(|gradient| {
+            let whole = self.slice_space(&gradient);
+            SliceSpots { gradient, whole, part: None }
+        });
+        self.shown_colors = outer;
+        spots
+    }
+
+    /// The space of `g`, all or a part of a gradient along or across a stroke ([`Self::slice_spots`]), and
+    /// its stops as tints in it. `None` when it can't keep its spot inks.
+    fn slice_space(&mut self, g: &vectorcraft_color::Gradient) -> Option<SliceInks> {
+        let mixes_inks = g.method.is_classic() || g.fits_ink_tints();
+        if !mixes_inks || !self.prints_spot(g) || !self.keeps_spot_stops(g) {
+            return None;
+        }
+        let (space, stops): (_, InkStops<Vec<f32>>) = if let Some((ink, stops)) = self.one_ink_stops(g, MAX_INK_TINTS) {
+            (self.gradient_ink_space(ink)?, stops.into_iter().map(|(o, t, a)| (o, vec![t], a)).collect())
+        } else {
+            let (space, stops) = self.device_n_inks(g, MAX_INK_TINTS, false, None, |tints, _| Some(tints))?;
+            self.warn_covering_inks(g);
+            (InkSpace::Shared(space), stops)
+        };
+        Some(SliceInks { space, stops: stops.into_iter().map(|(o, tints, opacity)| (o, (tints, opacity))).collect() })
+    }
+
+    /// Cache the stops around a span and the inks they can keep.
+    fn cache_slice_part(&mut self, spots: &mut SliceSpots, from: f32, to: f32) -> Option<()> {
+        let around = spots.gradient.stops_around(from, to)?;
+        if spots.part.as_ref().is_none_or(|(part, _)| *part != around) {
+            let part = spots.gradient.part(around.clone());
+            spots.part = Some((around, self.slice_space(&part)));
+        }
+        Some(())
+    }
+
+    /// Whether the slices use different parts of the gradient for their inks. A part without retained
+    /// inks uses the colors shown.
+    pub(super) fn parts_differ(&mut self, spots: &mut SliceSpots, spans: &[(f64, f64)]) -> bool {
+        if spots.whole.is_some() {
+            return false;
+        }
+        let outer = std::mem::replace(&mut self.shown_colors, true);
+        let mut parts = spans.iter().map(|&(from, to)| {
+            self.cache_slice_part(spots, from as f32, to as f32)?;
+            let (around, inks) = spots.part.as_ref()?;
+            inks.as_ref().map(|_| around.clone())
+        });
+        let differ = parts.next().is_some_and(|first| parts.any(|part| part != first));
+        self.shown_colors = outer;
+        differ
+    }
+
+    /// The stops of the slice whose piece of the gradient runs from `from` to `to`, in the space of the whole
+    /// gradient, or else in one of the stops around that piece alone. `None` when it can't keep its spot
+    /// inks: it is then written in the colors shown.
+    pub(super) fn slice_stops(&mut self, spots: &mut SliceSpots, (from, to): (f64, f64)) -> Option<InkStops<krilla::color::Color>> {
+        let (from, to) = (from as f32, to as f32);
+        let inks = match &spots.whole {
+            Some(inks) => inks,
+            None => {
+                self.cache_slice_part(spots, from, to)?;
+                spots.part.as_ref()?.1.as_ref()?
+            }
+        };
+        let mix = |a: &(Vec<f32>, f32), b: &(Vec<f32>, f32), v: f32| -> (Vec<f32>, f32) {
+            (a.0.iter().zip(&b.0).map(|(a, b)| a + (b - a) * v).collect(), a.1 + (b.1 - a.1) * v)
+        };
+        cut_stops(&inks.stops, from, to, mix).into_iter().map(|(o, (tints, opacity))| Some((o, inks.space.color(&tints)?, opacity))).collect()
+    }
+
+    /// Slice `slice` of a gradient along or across a stroke as a shading of `stops` ([`Self::slice_stops`]).
+    /// `None` when the file can't hold its coordinates.
+    pub(super) fn slice_shading(&self, s: &Surface, slice: &Paint, stops: InkStops<krilla::color::Color>) -> Option<krilla::paint::Paint> {
+        let Paint::Gradient(g) = slice else { return None };
+        let geom = g.geom?;
+        s.count_resources(1);
+        if let Some((frame, reach)) = shading_reach(GradientKind::Linear, &geom)
+            && !writable(s, frame, reach)
+        {
+            return None;
+        }
+        Some(linear_shading(&geom, shading_stops(stops), Affine::IDENTITY))
     }
 
     /// The document's spot inks with a plate of their own, which a Registration stop of `g` prints
@@ -2040,10 +2236,10 @@ impl Exporter<'_> {
     pub(super) fn paint_in(&mut self, s: &Surface, p: &Paint, bounds: Rect, space: Affine) -> Option<krilla::paint::Paint> {
         match p {
             Paint::None => None,
-            Paint::Solid { .. } if self.brush_white_knocks_out(p) => {
-                Some(self.solid(&Color::BLACK, Some(vectorcraft_color::swatch::REGISTRATION), 0.0).into())
+            Paint::Solid { color: c, swatch, tint } => {
+                let white = self.brush_white(p);
+                Some(white.unwrap_or_else(|| self.solid(c, swatch.as_deref(), *tint)).into())
             }
-            Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
                 s.count_resources(1);
                 // PDF shadings omit intervals with matching offsets. Keep the outside colors
@@ -2137,36 +2333,12 @@ impl Exporter<'_> {
                         stops.into_iter().map(|(o, c, a)| (o, written(c), a)).collect()
                     }
                 };
-                let mut stops: Vec<Stop> = Vec::new();
-                let mut last = 0.0f32;
-                for (o, color, a) in colored {
-                    let o = o.clamp(last, 1.0);
-                    last = o;
-                    stops.push(Stop { offset: norm(o), color, opacity: norm(a) });
-                }
+                let stops = shading_stops(colored);
                 if stops.is_empty() {
                     return None;
                 }
                 match g.gradient.kind {
-                    GradientKind::Linear => {
-                        let (s, mut e) = (geom.start, geom.end);
-                        if s.distance(e) < 1e-9 {
-                            e = s + Vec2::new(1.0, 0.0);
-                        }
-                        Some(
-                            LinearGradient {
-                                x1: s.x as f32,
-                                y1: s.y as f32,
-                                x2: e.x as f32,
-                                y2: e.y as f32,
-                                transform: xf(space),
-                                spread_method: SpreadMethod::Pad,
-                                stops,
-                                anti_alias: false,
-                            }
-                            .into(),
-                        )
-                    }
+                    GradientKind::Linear => Some(linear_shading(&geom, stops, space)),
                     GradientKind::Radial => {
                         let r = geom.length().max(1e-6) as f32;
                         let t = geom.radial_squash();
@@ -2883,7 +3055,8 @@ impl Exporter<'_> {
             }
             let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
             self.draw_contour(s, &paint, style, page, |ex, s| {
-                let paint = ex.stop_color(stop).into();
+                let white = ex.brush_white(&paint);
+                let paint = white.unwrap_or_else(|| ex.stop_color(stop)).into();
                 ex.fill_path(s, (geometry, path), krilla::paint::Fill { paint, opacity: norm(stop.opacity), rule }, true, page);
                 s.set_fill(None);
             });
@@ -3021,8 +3194,17 @@ impl Exporter<'_> {
     /// With [`Exporter::ink_colors`] the stops and points are separated into the document's inks.
     /// Where the most pixels a side would make the image coarser, it covers only what `page`, the
     /// part of the drawing space that shows, has of `area` ([`vectorcraft_color::gradient::image_area`]).
-    pub(super) fn field_image(&mut self, s: &mut Surface, g: &vectorcraft_color::GradientPaint, bounds: Rect, area: Rect, fill: bool, page: Rect) {
-        let Some(b) = vectorcraft_color::freeform::painted_box(bounds) else { return };
+    /// False when no image was drawn.
+    pub(super) fn field_image(
+        &mut self,
+        s: &mut Surface,
+        g: &vectorcraft_color::GradientPaint,
+        bounds: Rect,
+        area: Rect,
+        fill: bool,
+        page: Rect,
+    ) -> bool {
+        let Some(b) = vectorcraft_color::freeform::painted_box(bounds) else { return false };
         let area = area.abs();
         let on_page = self.on_page(s);
         // How many points a unit across and down is, on the page and in the stream being drawn.
@@ -3033,14 +3215,14 @@ impl Exporter<'_> {
         let sizes = |area: Rect| scales.map(|(across, down)| (area.width() * across, area.height() * down));
         let whole = sizes(area);
         if whole.iter().any(|(w, h)| !w.is_finite() || !h.is_finite()) || whole.iter().all(|&(w, h)| w.max(h) <= 1e-9) {
-            return;
+            return false;
         }
         let freeform = g.gradient.kind == GradientKind::Freeform;
         let max = if freeform { MAX_FIELD_PX } else { MAX_GRADIENT_PX };
         let density = self.doc.raster_effects_ppi / 72.0;
         // The limit on pixels is met first where the area is drawn larger.
         let largest = [scales[0].0.max(scales[1].0), scales[0].1.max(scales[1].1)];
-        let Some(area) = vectorcraft_color::gradient::image_area(area, page, largest, density, max) else { return };
+        let Some(area) = vectorcraft_color::gradient::image_area(area, page, largest, density, max) else { return false };
         // Cap each space separately so a tile keeps at least its stream resolution on each side.
         let [(page_cols, page_rows), (stream_cols, stream_rows)] = sizes(area).map(|(w, h)| {
             let k = density.min(max / w.max(h));
@@ -3063,11 +3245,12 @@ impl Exporter<'_> {
         }
         let img = spot_image.or_else(|| self.process_image(g, (b, on_page), area, (cols, rows), fill, spot));
         let (Some(img), Some(size)) = (img, Size::from_wh(area.width() as f32, area.height() as f32)) else {
-            return;
+            return false;
         };
         s.push_transform(&xf(Affine::translate(area.origin().to_vec2())));
         s.draw_image(img, size);
         s.pop();
+        true
     }
 
     /// Gradient `g`, placed on `bounds`, over `area` as an image of `cols` × `rows` pixels in process
@@ -3359,6 +3542,27 @@ fn shading_reach(kind: GradientKind, geom: &vectorcraft_color::GradientGeom) -> 
 fn padded_paint(g: &vectorcraft_color::GradientPaint, padded: vectorcraft_color::gradient::Padded) -> Paint {
     let geom = padded.geom;
     Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { gradient: padded.gradient, geom: Some(geom), angle: geom.angle_deg(), ..g.clone() }))
+}
+
+/// No ink on any process plate.
+pub(super) const NO_INK: Color = Color::Cmyk { c: 0.0, m: 0.0, y: 0.0, k: 0.0 };
+
+/// Gradient `g` in one color ([`NO_INK`]) with the opacities it has, for a mask of them. It has no dither,
+/// which changes colors alone.
+pub(super) fn opacities(g: &vectorcraft_color::GradientPaint) -> vectorcraft_color::GradientPaint {
+    let mut fade = g.clone();
+    fade.gradient.dither = false;
+    for stop in &mut fade.gradient.stops {
+        *stop = vectorcraft_color::GradientStop {
+            opacity: stop.opacity,
+            midpoint: stop.midpoint,
+            ..vectorcraft_color::GradientStop::new(stop.offset, NO_INK)
+        };
+    }
+    for point in fade.freeform.iter_mut().flat_map(|f| &mut f.points) {
+        point.color = NO_INK;
+    }
+    fade
 }
 
 /// Is `c` paper white: no ink in CMYK or gray, white in RGB or Lab?

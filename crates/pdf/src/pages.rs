@@ -288,7 +288,7 @@ impl Opened {
     /// in them and they all hold the same one, as an import of its pages does ([`crate::import_profile`]); for a document read
     /// another way (an editor's own copy of the art) that has no CMYK profile of its own.
     pub fn adopt_cmyk_profile(&self, doc: &mut vectorcraft_doc::Document, warnings: &mut Vec<String>) {
-        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf, None));
+        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf, None, true));
         crate::import_profile::adopt_cmyk(&self.pdf, painted, doc, warnings);
     }
 
@@ -386,6 +386,19 @@ impl Opened {
     /// How many pages the PDF has, as [`info`] lists them.
     pub fn page_count(&self) -> usize {
         self.pdf.pages().len()
+    }
+
+    /// Returns the distinct user-space units in points, smallest first. Page indices are zero-based.
+    /// `None` selects all pages. Indices past the last page are ignored.
+    pub fn user_units(&self, pages: Option<&[usize]>) -> Vec<f64> {
+        let all_pages = self.pdf.pages();
+        let mut units: Vec<f64> = match pages {
+            Some(indices) => indices.iter().filter_map(|&i| all_pages.get(i)).map(|page| f64::from(page.user_unit())).collect(),
+            None => all_pages.iter().map(|page| f64::from(page.user_unit())).collect(),
+        };
+        units.sort_by(f64::total_cmp);
+        units.dedup();
+        units
     }
 
     /// The pages' trim boxes and bleed, as an import of every page on its trim box takes them,

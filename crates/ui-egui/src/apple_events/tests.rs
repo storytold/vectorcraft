@@ -299,6 +299,131 @@ fn files_outside_the_automation_folders_are_not_opened_written_or_named() {
     assert_eq!(w.uids().len(), 1);
 }
 
+/// The person's setting for any file counts for events, which name no folder, in a window that has the saved folders and in
+/// one started with `--control` alone. Folders given with `--control` stay the limit. Off ends it at once.
+#[test]
+fn events_use_any_file_only_while_the_person_allows_it() {
+    /// Where the window's folders come from.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Folders {
+        Saved,
+        Launch,
+        LaunchWithout,
+    }
+    for folders in [Folders::Saved, Folders::Launch, Folders::LaunchWithout] {
+        let mut w = Window::new();
+        let agents = allowed_agents(None);
+        w.app.agents = Some(Box::new(if folders == Folders::Saved { agents } else { agents.launched_with_control(Some(1)) }));
+        if folders == Folders::LaunchWithout {
+            let any = w.app.any_file_roots();
+            w.app = w.app.with_automation_roots(Some(any));
+        }
+        std::fs::write(w.folder.path().join("outside/s.js"), "vc.log('ran')").unwrap();
+        let (outside, script) = (w.file("outside/c.svg"), w.file("outside/s.js"));
+        let refusal = match folders {
+            Folders::Saved => SAVED_FOLDERS,
+            Folders::Launch => LAUNCH_FOLDERS,
+            Folders::LaunchWithout => file_access::ANY_FILE_TURNED_OFF,
+        };
+        let refused = |w: &mut Window, event, params| {
+            let error = w.ask(event, params).unwrap_err();
+            assert!(error.number == -10000 && error.message.contains(refusal), "{folders:?}: {error:?}");
+        };
+        refused(&mut w, OPEN, vec![(codes::DIRECT, outside.clone())]);
+
+        crate::agents::set_files_outside_folders(&mut w.app, true).unwrap();
+        if folders == Folders::Launch {
+            refused(&mut w, OPEN, vec![(codes::DIRECT, outside)]);
+            continue;
+        }
+        w.open("outside/c.svg");
+        assert_eq!(w.get(property(codes::FILE, nth(1))), Ok(Some(outside.clone())), "{folders:?}");
+        let export = w.file("outside/d.svg");
+        assert_eq!(w.ask(EXPORT, vec![(codes::DIRECT, nth(1)), (codes::FILE_PARAM, export)]), Ok(None), "{folders:?}");
+        assert!(w.folder.path().join("outside/d.svg").is_file(), "{folders:?}");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script.clone())], Desc::Missing);
+        assert_eq!(finish(&mut w, &answer), Ok(Some(text("ran"))), "{folders:?}");
+        // The error names the included file in full, as the event may see it.
+        let failing = failing_script(&w, "outside");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, failing)], Desc::Missing);
+        let error = finish(&mut w, &answer).unwrap_err();
+        assert!(names_the_folder(&w, &error), "{folders:?}: {error:?}");
+
+        crate::agents::set_files_outside_folders(&mut w.app, false).unwrap();
+        assert_eq!(w.get(property(codes::FILE, nth(1))), Ok(Some(Desc::Missing)), "{folders:?}");
+        let export = w.file("outside/e.svg");
+        refused(&mut w, OPEN, vec![(codes::DIRECT, outside)]);
+        refused(&mut w, EXPORT, vec![(codes::DIRECT, nth(1)), (codes::FILE_PARAM, export)]);
+        refused(&mut w, SAVE, vec![(codes::DIRECT, nth(1))]);
+        refused(&mut w, DO_SCRIPT, vec![(codes::DIRECT, script)]);
+        assert!(!w.folder.path().join("outside/e.svg").exists());
+        assert_eq!(w.get(property(codes::NAME, nth(1))), Ok(Some(text("c.svg"))), "a command without a file still works");
+    }
+}
+
+/// In a window whose folders can't be used, a command on a file says where a person sets them, and one without a file works.
+#[test]
+fn events_without_folders_say_where_a_person_sets_them() {
+    let mut w = Window::new();
+    w.app.agents = Some(Box::new(allowed_agents(None)));
+    w.app = w.app.with_automation_roots(Some(AutomationRoots::none()));
+    w.drawn();
+    let (read, write) = (w.file("in/a.svg"), w.file("out/a.svg"));
+    let document = (codes::DIRECT, nth(1));
+    for (event, params) in [
+        (OPEN, vec![(codes::DIRECT, read)]),
+        (SAVE, vec![document.clone(), (codes::FILE_PARAM, write.clone())]),
+        (EXPORT, vec![document.clone(), (codes::FILE_PARAM, write.clone())]),
+        (CLOSE, vec![document, (codes::FILE_PARAM, write)]),
+    ] {
+        let error = w.ask(event, params).unwrap_err();
+        assert!(error.message.contains("not granted") && error.message.contains(SAVED_FOLDERS), "{error:?}");
+    }
+    let every_document = vec![(codes::DIRECT, every())];
+    assert_eq!(w.ask(COUNT, every_document), Ok(Some(Desc::Int(1))));
+}
+
+/// The error of a save to the document's own file outside the folders does not name that file.
+#[test]
+fn a_save_to_a_file_outside_the_folders_does_not_name_it() {
+    let mut w = Window::new();
+    let path = w.folder.path().join("outside/c.svg");
+    w.app.run("file.open", json!({"path": path})).unwrap();
+    w.draw();
+    let yes = (codes::SAVING_PARAM, Desc::Code(codes::YES));
+    for (event, params) in [(SAVE, vec![]), (CLOSE, vec![yes])] {
+        let error = w.ask(event, [vec![(codes::DIRECT, nth(1))], params].concat()).unwrap_err();
+        assert!(error.message.contains(LAUNCH_FOLDERS) && !error.message.contains("c.svg"), "{error:?}");
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), SVG);
+}
+
+#[test]
+fn an_event_does_not_leave_the_folders_through_a_link_or_a_parent_folder() {
+    let mut w = Window::new();
+    #[cfg(unix)]
+    for (target, link) in [("outside/c.svg", "in/link.svg"), ("outside", "out/link")] {
+        std::os::unix::fs::symlink(w.folder.path().join(target), w.folder.path().join(link)).unwrap();
+    }
+    w.drawn();
+    for (event, name, other_params) in [
+        (OPEN, "in/../outside/c.svg", vec![]),
+        (OPEN, "in/link.svg", vec![]),
+        (SAVE, "out/../outside/new.svg", vec![(codes::DIRECT, nth(1))]),
+        (EXPORT, "out/link/new.svg", vec![(codes::DIRECT, nth(1))]),
+    ] {
+        if cfg!(not(unix)) && name.contains("link") {
+            continue;
+        }
+        let key = if event == OPEN { codes::DIRECT } else { codes::FILE_PARAM };
+        let file = w.file(name);
+        let error = w.ask(event, [other_params, vec![(key, file)]].concat()).unwrap_err();
+        assert!(error.message.contains("automation path rejected: outside the"), "{name}: {error:?}");
+    }
+    assert!(!w.folder.path().join("outside/new.svg").exists());
+    assert_eq!(w.uids().len(), 1);
+}
+
 /// `file "…"` with a name the system did not turn into a file.
 fn file_named(name: &str) -> Desc {
     object(codes::FILE, codes::BY_NAME, text(name), Desc::Missing)
@@ -386,6 +511,128 @@ fn a_dialog_keeps_the_document_it_acts_on() {
     }
     assert_eq!((w.uids(), w.front()), (vec![back, front], Some(front)));
     assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1, "the dialog stays");
+}
+
+/// Opens a dialog about an update of the app with `open` and draws a frame with it.
+fn show_update_dialog(w: &mut Window, open: fn(&VectorcraftApp)) {
+    open(&w.app);
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    assert!(w.app.asking_dialog_open(), "the dialog is open");
+}
+
+/// Opens the notice about a new version of the app and draws a frame with it.
+fn show_update_notice(w: &mut Window) {
+    show_update_dialog(w, crate::updates_ui::show_prompt_for_test);
+}
+
+/// The notice about an update and the result of Check for Updates ask nothing about a document: behind them, other
+/// programs open a file and one that is open already, and save, export and close a document that is not in front. The
+/// dialog stays open.
+#[test]
+fn documents_open_save_and_close_behind_the_update_notice() {
+    for dialog in [crate::updates_ui::show_prompt_for_test as fn(&VectorcraftApp), crate::updates_ui::show_check_for_test] {
+        let mut w = Window::new();
+        let a = w.open("in/a.svg");
+        let drawn = w.drawn();
+        show_update_dialog(&mut w, dialog);
+        let path = w.folder.path().join("in/a.svg");
+        assert_eq!(crate::io::open_reporting(&mut w.app, &path.to_string_lossy()).unwrap(), Value::Null);
+        assert_eq!(w.app.opening.activate.len(), 1);
+        assert_eq!(w.front(), Some(drawn));
+        assert_eq!(w.open("in/a.svg"), a);
+        assert!(w.app.opening.activate.is_empty());
+        let b = w.open("in/b.svg");
+        for (event, name) in [(SAVE, "out/drawn.svg"), (EXPORT, "out/drawn.pdf")] {
+            let to = (codes::FILE_PARAM, w.file(name));
+            assert_eq!(w.ask(event, vec![(codes::DIRECT, by_id(drawn)), to]), Ok(None), "{name}");
+            assert!(w.folder.path().join(name).exists(), "{name}");
+        }
+        assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(drawn))]), Ok(None));
+        assert_eq!((w.uids(), w.front()), (vec![a, b], Some(b)));
+        assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1, "the dialog stays");
+    }
+}
+
+/// A file of a document behind the front one that waits to be written is written for a command behind the notice, so
+/// the document closes.
+#[test]
+fn a_waiting_file_is_written_for_a_command_behind_the_update_notice() {
+    use crate::background::{Kind, Waits, queue_for};
+    let mut w = Window::new();
+    let uid = w.open("in/a.svg");
+    let front = w.open("in/b.svg");
+    show_update_notice(&mut w);
+    let exported = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ran = exported.clone();
+    queue_for(&mut w.app, uid, Waits::Document, Kind::Export, String::new(), move |_| {
+        ran.set(true);
+        Ok(Value::Null)
+    });
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    assert!(!exported.get(), "the person's own work waits for the notice");
+    assert_eq!(w.ask(CLOSE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
+    assert_eq!((w.uids(), exported.get()), (vec![front], true));
+}
+
+/// Any other dialog or window beside the notice still stops the commands, whether the dialog host holds it or not.
+#[test]
+fn a_dialog_beside_the_update_notice_stops_commands() {
+    type Opens = fn(&mut VectorcraftApp);
+    let beside: [(&str, Opens); _] = [
+        ("a question", |app| crate::dialogs::confirm::ask(app, "Really?", "", "file.close", json!({}))),
+        ("Preferences", |app| crate::prefs_dialog::open(app, None)),
+        ("Keyboard Shortcuts", |app| drop(app.run("edit.keyboardShortcuts", json!({})).unwrap())),
+        ("What's New", |app| drop(crate::whats_new::open(app).unwrap())),
+        ("the command palette", |app| app.ui.palette_open = true),
+    ];
+    for (what, open) in beside {
+        let mut w = Window::new();
+        let uid = w.drawn();
+        show_update_notice(&mut w);
+        open(&mut w.app);
+        let (file, target) = (w.file("in/a.svg"), w.file("out/drawn.svg"));
+        for (event, params) in [(OPEN, vec![(codes::DIRECT, file)]), (SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, target)])] {
+            let error = w.ask(event, params).unwrap_err();
+            assert!(error.message.contains("a dialog is open"), "{what}: {error:?}");
+        }
+        assert_eq!(w.uids(), [uid], "{what}");
+    }
+}
+
+/// A popup that stays open as the notice comes stops the commands too, before the notice shows over it and after: what it
+/// edits may belong to the front document.
+#[test]
+fn a_popup_open_with_the_update_notice_stops_commands() {
+    use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+    use craft::ui::display::Text;
+    use craft::ui::popover::Popover;
+    let draw = |w: &mut Window, popup: bool| {
+        for _ in 0..3 {
+            crate::testing::part_frame(&mut w.app, &w.ctx, egui::RawInput::default(), |app, ui| {
+                app.tick(ui.ctx());
+                app.ui(ui);
+                if popup {
+                    let options = Popover::new("Options", Bind::given(true)).at_point(egui::pos2(100.0, 100.0)).stays_under_modal();
+                    options.show(ui, |ui, _| {
+                        Text::new("An option").show(ui);
+                    });
+                }
+            });
+        }
+    };
+    let mut w = Window::new();
+    draw(&mut w, true);
+    crate::updates_ui::show_prompt_for_test(&w.app);
+    for shown in [false, true] {
+        if shown {
+            draw(&mut w, true);
+        }
+        let file = w.file("in/a.svg");
+        let error = w.ask(OPEN, vec![(codes::DIRECT, file)]).unwrap_err();
+        assert!(error.message.contains("a dialog is open"), "the notice shows: {shown}, {error:?}");
+    }
+    draw(&mut w, false);
+    w.open("in/a.svg");
 }
 
 #[test]
@@ -625,26 +872,24 @@ fn a_file_the_window_is_reading_does_not_open_twice() {
 fn a_file_with_a_new_time_and_the_same_contents_is_saved() {
     let mut w = Window::new();
     let uid = w.drawn();
-    // Saves the document to `name`, puts a copy of that file in its place and edits the document.
-    let saved_and_synced = |w: &mut Window, name: &str| {
+    // Saves the document to `name`, puts a copy of that file in its place, edits the document and saves again.
+    let saves_over_a_copy = |w: &mut Window, name: &str| {
         let file = w.file(name);
-        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None));
+        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]), Ok(None), "{name}");
         let path = w.folder.path().join(name);
         let before = std::fs::read(&path).unwrap();
         let copy = w.folder.path().join("out/copy");
         std::fs::write(&copy, &before).unwrap();
         std::fs::rename(&copy, &path).unwrap();
         w.draw();
-        (path, before)
+        assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None), "{name}");
+        assert_ne!(std::fs::read(&path).unwrap(), before, "{name}");
     };
-    // `out` is no read folder, so the app may compare only the stamps there, and the new one counts as a change.
-    saved_and_synced(&mut w, "out/unread.vectorcraft");
-    assert_eq!(number(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))])), -10000);
+    // `out` is no read folder; the app compares the contents there all the same.
+    saves_over_a_copy(&mut w, "out/unread.vectorcraft");
     let folder = w.folder.path().to_path_buf();
     w.app = w.app.with_automation_roots(AutomationRoots::new(&[&folder], &[&folder]).unwrap());
-    let (path, before) = saved_and_synced(&mut w, "out/synced.vectorcraft");
-    assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
-    assert_ne!(std::fs::read(&path).unwrap(), before);
+    saves_over_a_copy(&mut w, "out/synced.vectorcraft");
 }
 
 #[test]
@@ -660,13 +905,66 @@ fn a_file_another_program_changed_is_not_replaced() {
     // The same file by another path.
     let respelled = w.file("in/../out/shared.svg");
     let named = |file| vec![(codes::FILE_PARAM, file)];
-    for (event, params) in [(SAVE, vec![]), (SAVE, named(file)), (SAVE, named(respelled)), (CLOSE, vec![yes])] {
+    for (event, params) in [
+        (SAVE, vec![]),
+        (SAVE, named(file.clone())),
+        (SAVE, named(respelled.clone())),
+        (CLOSE, vec![yes]),
+        (EXPORT, named(file)),
+        (EXPORT, named(respelled)),
+    ] {
         let error = w.ask(event, [vec![(codes::DIRECT, by_id(uid))], params].concat()).unwrap_err();
         assert!(error.message.contains("another program changed the file"), "{error:?}");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "another program's version");
     let other = w.file("out/mine.svg");
     assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, other)]), Ok(None));
+}
+
+#[test]
+fn exports_over_the_documents_file_are_the_apps_own_version() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    let file = w.file("out/own.svg");
+    let named = vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)];
+    for event in [SAVE, EXPORT, EXPORT, SAVE] {
+        assert_eq!(w.ask(event, named.clone()), Ok(None));
+    }
+}
+
+#[test]
+fn a_canceled_save_returns_an_event_error() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    w.app.services.save_write = Some(std::sync::Arc::new(|_, _| Err(vectorcraft_engine::EngineError::Cancelled)));
+    let name = "out/canceled.svg";
+    let file = w.file(name);
+    let reply = w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]);
+    assert_eq!(number(reply), EventError::failed("").number);
+    assert_eq!(w.app.ui.status, crate::io::save::SAVE_CANCELED);
+    assert!(!w.folder.path().join(name).exists());
+}
+
+/// `save` writes the drawing without an SVG Source edit that can't be applied, and its error says so.
+#[test]
+fn a_save_without_the_svg_source_edit_is_an_error() {
+    let mut w = Window::new();
+    let uid = w.drawn();
+    let path = w.folder.path().join("out/source.svg");
+    let file = w.file("out/source.svg");
+    w.app.run("path.create", json!({"d": "M10 10 L50 10"})).unwrap();
+    crate::panels::svg_source::stage_draft_for_test(&mut w.app, |svg| svg.replace("</svg>", ""));
+    let error = w.ask(SAVE, vec![(codes::DIRECT, by_id(uid)), (codes::FILE_PARAM, file)]).unwrap_err();
+    assert_eq!(error.message, SAVED_WITHOUT_DRAFT);
+    assert!(path.exists(), "the drawing is saved");
+    let yes = (codes::SAVING_PARAM, Desc::Code(codes::YES));
+    let error = w.ask(CLOSE, vec![(codes::DIRECT, by_id(uid)), yes]).unwrap_err();
+    assert_eq!(error.message, SAVED_WITHOUT_DRAFT);
+    assert_eq!(w.uids(), [uid], "the document stays open with the edit");
+    assert!(w.app.ui.svg_source_editor.dirty_for(uid));
+    crate::panels::svg_source::stage_draft_for_test(&mut w.app, |svg| svg.replace("L50 10", "L70 10"));
+    assert_eq!(w.ask(SAVE, vec![(codes::DIRECT, by_id(uid))]), Ok(None));
+    assert!(!w.app.ui.svg_source_editor.dirty_for(uid), "the edit is in the saved drawing");
 }
 
 #[test]
@@ -800,6 +1098,41 @@ fn finish(w: &mut Window, answer: &Receiver<EventReply>) -> EventReply {
     panic!("no answer after 1000 passes")
 }
 
+/// An AppleScript command waits for its script's alert, which opens after the update notice closes.
+#[test]
+fn do_script_alert_waits_behind_the_update_notice() {
+    use crate::dialogs::script_run::ScriptNotice;
+
+    let mut w = Window::new();
+    show_update_notice(&mut w);
+    let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, text("alert('Ready'); vc.log('Answered');"))], Desc::Missing);
+    for _ in 0..1000 {
+        crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+        if w.app.session.script_dialog().is_some() {
+            break;
+        }
+    }
+    assert!(w.app.session.script_dialog().is_some());
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    let dialogs = w.app.dialogs().unwrap();
+    assert!(w.app.only_update_notice_open());
+    assert_eq!(crate::tests_picks::open_dialogs(&w.app).len(), 1);
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+
+    crate::updates_ui::close_dialogs_for_test(&mut w.app);
+    for _ in 0..1000 {
+        crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+        if dialogs.with(|host| host.is_open::<ScriptNotice>()) {
+            break;
+        }
+    }
+    assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    assert!(dialogs.with(|host| host.confirm::<ScriptNotice>(&w.ctx)));
+    crate::testing::app_frame(&mut w.app, &w.ctx, egui::RawInput::default());
+    assert_eq!(finish(&mut w, &answer), Ok(Some(text("Answered"))));
+    assert!(!w.app.session.script_running());
+}
+
 #[test]
 fn do_script_answers_with_what_the_script_wrote_when_it_ends() {
     let mut w = Window::new();
@@ -865,6 +1198,36 @@ fn a_script_that_fails_or_cannot_be_read_gives_its_error() {
     assert_eq!(number(w.ask(DO_SCRIPT, vec![])), -1715);
 }
 
+/// A script in `folder` of the window's folder that includes a file whose error holds that file's path.
+fn failing_script(w: &Window, folder: &str) -> Desc {
+    let folder = w.folder.path().join(folder);
+    std::fs::write(folder.join("fails.jsxinc"), "throw new Error($.fileName);").unwrap();
+    std::fs::write(folder.join("fails.js"), "#include \"fails.jsxinc\"").unwrap();
+    Desc::File(folder.join("fails.js"))
+}
+
+/// Whether `error` holds the full path of a file in the window's folder.
+fn names_the_folder(w: &Window, error: &EventError) -> bool {
+    error.message.contains(w.folder.path().file_name().unwrap().to_str().unwrap())
+}
+
+/// The error of a script names its files in full only while they are still in a read folder when the script ends.
+#[test]
+fn a_script_error_follows_a_change_of_the_folders() {
+    for narrowed in [false, true] {
+        let mut w = Window::new();
+        let script = failing_script(&w, "in");
+        let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, script)], Desc::Missing);
+        poll(&mut w.app, &w.ctx);
+        if narrowed {
+            let out = w.folder.path().join("out");
+            w.app.set_automation_roots(AutomationRoots::new(&[&out], &[&out]).unwrap());
+        }
+        let error = finish(&mut w, &answer).unwrap_err();
+        assert!(error.message.contains("fails.jsxinc") && names_the_folder(&w, &error) != narrowed, "{error:?}");
+    }
+}
+
 #[test]
 fn a_script_whose_result_is_replaced_or_no_longer_allowed_gives_an_error() {
     let mut w = Window::new();
@@ -884,6 +1247,59 @@ fn a_script_whose_result_is_replaced_or_no_longer_allowed_gives_an_error() {
     let answer = start(&mut w);
     w.app.channel = None;
     assert_eq!(number(finish(&mut w, &answer)), -10004);
+}
+
+/// Turning Allow Agent Control off stops a script that an event started, also while it waits at a dialog of its own. What
+/// it drew is undone, and the event gets the error of a window that other programs may not use.
+#[test]
+fn a_running_script_stops_when_other_programs_may_no_longer_use_the_window() {
+    let mut w = Window::new();
+    w.app.agents = Some(Box::new(allowed_agents(None)));
+    w.drawn();
+    let objects = |w: &Window| w.app.session.active().unwrap().doc.node_count();
+    let before = objects(&w);
+    let source = "vc.run('shape.rectangle', {x: 0, y: 0, width: 5, height: 5}); alert('drawn');";
+    let answer = w.send(DO_SCRIPT, vec![(codes::DIRECT, text(source))], Desc::Missing);
+    poll(&mut w.app, &w.ctx);
+    for _ in 0..1000 {
+        if w.app.session.script_dialog().is_some() {
+            break;
+        }
+        crate::script_runs::poll(&mut w.app);
+    }
+    assert!(w.app.session.script_dialog().is_some(), "the script waits at its alert");
+
+    w.app.run("prefs.agents", json!({"allowAgentControl": false})).unwrap();
+    // The control channel of this window is the test's own, so the agents' link does not close it.
+    w.app.channel = None;
+    assert_eq!(number(finish(&mut w, &answer)), -10004);
+    assert!(!w.app.session.script_running());
+    assert_eq!(objects(&w), before, "what the script drew is undone");
+}
+
+/// While the app is not ready, a fixed number of events wait, and the ones that come after them get an error at once. A
+/// ready app runs every event that came.
+#[test]
+fn a_fixed_number_of_events_wait_for_the_app() {
+    let mut w = Window::new();
+    let name = || vec![(codes::DIRECT, property(codes::NAME, Desc::Missing))];
+    w.app.menus.set_behind(true);
+    let answers: Vec<_> = (0..MAX_WAITING + 2).map(|_| w.send(GET, name(), Desc::Missing)).collect();
+    poll(&mut w.app, &w.ctx);
+    let (waiting, refused) = answers.split_at(MAX_WAITING);
+    assert_eq!(refused.len(), 2);
+    for answer in refused {
+        assert_eq!(answer.try_recv(), Ok(Err(EventError::too_many())));
+    }
+    for answer in waiting {
+        assert_eq!(answer.try_recv(), Err(TryRecvError::Empty));
+    }
+    w.app.menus.set_behind(false);
+    let more: Vec<_> = (0..MAX_WAITING + 2).map(|_| w.send(GET, name(), Desc::Missing)).collect();
+    poll(&mut w.app, &w.ctx);
+    for answer in waiting.iter().chain(&more) {
+        assert_eq!(answer.try_recv(), Ok(Ok(Some(text("VectorCraft")))));
+    }
 }
 
 #[test]

@@ -19,6 +19,7 @@ pub const KIND: &str = "tileEdgeColor";
 pub(crate) static SPEC: OptionSpec = OptionSpec {
     key: KIND,
     title: || tl!("Tile Edge Color").to_owned(),
+    tool: None,
     keys: &["color"],
     colors: &["color"],
     preview: false,

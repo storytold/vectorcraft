@@ -48,12 +48,18 @@ fn main() {
     # The CLI turns on a feature of the library, so the library's features depend on the packages named with -p.
     "cli/Cargo.toml": '[package]\nname = "vectorcraft-cli"\nversion = "1.2.3"\nedition = "2021"\n\n[dependencies]\n'
     'fixture-core = { path = "../core", features = ["cli"] }\n',
-    "cli/src/main.rs": "fn main() { println!(\"vectorcraft-cli {}\", fixture_core::word()); }\n",
+    "cli/src/main.rs": """
+fn main() {
+    let version = option_env!("VECTORCRAFT_OVERRIDE_VERSION").unwrap_or(fixture_core::word());
+    println!("vectorcraft-cli {version}");
+}
+""",
     "handler/Cargo.toml": '[package]\nname = "vectorcraft-thumbnail-handler"\nversion = "1.2.3"\nedition = "2021"\n\n[lib]\ncrate-type = ["cdylib"]\n\n'
     '[dependencies]\nfixture-core = { path = "../core" }\n',
     "handler/src/lib.rs": '#[no_mangle]\npub extern "C" fn length() -> usize { fixture_core::word().len() }\n',
 }
-NOTICES = ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "ASSETS.md")
+NOTICES = ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md", "ASSETS.md",
+           "licenses/example/LICENSE", "assets/icons/LICENSE-lucide.txt", "docs/brand/LICENSE-brand.txt")
 PACKAGES = ("-p", "vectorcraft", "-p", "vectorcraft-cli", "-p", "vectorcraft-thumbnail-handler")
 # A packaging script reduced to its build: driver.sh <stage> <cargo arguments...>
 DRIVER = """
@@ -82,6 +88,7 @@ class Fixture(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
         for name in NOTICES:
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_text("notice\n")
         self.dist = self.base / "dist"
         self.target = self.base / "target"
@@ -303,6 +310,83 @@ class PackagingScripts(Fixture):
                     programs = {Path(name).name for name in archive.getnames() if Path(name).parent.name == "bin"}
                 self.assertEqual(programs, {"vectorcraft", "vectorcraft-bin", "vectorcraft-cli"})
                 shutil.rmtree(self.dist)
+
+    def test_linux_packages_ask_for_the_libraries_the_app_loads(self):
+        if platform.system() != "Linux":
+            self.skipTest("package.sh for Linux needs GNU tools")
+        self.nightly()
+        # A stand-in for nfpm: the package is the configuration it was given.
+        tools = self.base / "tools"
+        tools.mkdir()
+        (tools / "nfpm").write_text(
+            '#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do\n  case "$1" in -f) config=$2 ;; -t) target=$2 ;; esac\n  shift\ndone\ncp "$config" "$target"\n'
+        )
+        (tools / "nfpm").chmod(0o755)
+        self.env["PATH"] = f"{tools}{os.pathsep}{self.env['PATH']}"
+        script = ("bash", "packaging/linux/package.sh", "--formats", "deb rpm")
+        cases = (
+            ("x86_64", None, "2.35"),
+            ("aarch64", None, "2.35"),
+            ("riscv64", None, "2.39"),
+            ("x86_64", "2.39", "2.39"),
+        )
+        for arch, floor, asked in cases:
+            with self.subTest(arch=arch, floor=floor):
+                self.env["CROSS_ARCH"] = arch
+                if floor is None:
+                    self.env.pop("GLIBC_FLOOR", None)
+                else:
+                    self.env["GLIBC_FLOOR"] = floor
+                self.run_ok(*script)
+                needs = {
+                    ".deb": (f"libc6 (>= {asked})", "libxkbcommon-x11-0"),
+                    ".rpm": (f"libc.so.6(GLIBC_{asked})(64bit)", "libm.so.6(GLIBC_2.35)(64bit)", "libxkbcommon-x11.so.0()(64bit)"),
+                }
+                self.assertEqual([Path(name).suffix for name in self.outputs()], sorted(needs))
+                for name in self.outputs():
+                    kind = Path(name).suffix
+                    configuration = (self.dist / name).read_text()
+                    self.assertNotIn("${GLIBC_FLOOR}", configuration)
+                    own = configuration.partition(f"\n  {kind[1:]}:\n")[2]
+                    depends = own.partition("    depends:\n")[2].partition("    recommends:\n")[0].splitlines()
+                    for need in needs[kind]:
+                        self.assertIn(f"      - {need}", depends)
+                shutil.rmtree(self.dist)
+        for arch, floor, accepted in (
+            ("x86_64", "2.37", "2.35 or 2.39"),
+            ("x86_64", "", "2.35 or 2.39"),
+            ("riscv64", "2.35", "2.39"),
+        ):
+            with self.subTest(arch=arch, floor=floor):
+                self.env["CROSS_ARCH"] = arch
+                self.env["GLIBC_FLOOR"] = floor
+                done = self.run_command(*script)
+                self.assertEqual(done.returncode, 2, done.stdout)
+                self.assertIn(f"GLIBC_FLOOR must be {accepted} for {arch}", done.stdout)
+
+    def test_the_freebsd_archive_holds_the_files_of_the_desktop(self):
+        # The font folder is xtask's work, which this stand-in leaves out.
+        xtask = self.repo / "xtask"
+        (xtask / "src").mkdir(parents=True)
+        (xtask / "Cargo.toml").write_text('[package]\nname = "xtask"\nversion = "1.2.3"\nedition = "2021"\n')
+        (xtask / "src/main.rs").write_text("fn main() {}\n")
+        manifest = self.repo / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('"handler"]', '"handler", "xtask"]'))
+        self.run_ok("cargo", "generate-lockfile", "--offline")
+        release = self.target / "release"
+        release.mkdir(parents=True)
+        for name in ("vectorcraft", "vectorcraft-cli"):
+            (release / name).write_text("#!/bin/sh\n")
+            (release / name).chmod(0o755)
+        self.run_ok("bash", "packaging/freebsd/package.sh", "--skip-build")
+        self.assertEqual(len(self.outputs()), 1)
+        with tarfile.open(self.dist / self.outputs()[0]) as archive:
+            files = {name.partition("/")[2]: archive.extractfile(name).read() for name in archive.getnames() if archive.getmember(name).isfile()}
+        app = "ai.storyteller.vectorcraft"
+        for path in (f"share/applications/{app}.desktop", f"share/mime/packages/{app}.xml", f"share/metainfo/{app}.metainfo.xml"):
+            self.assertIn(path, files)
+        entry = (ROOT / f"packaging/linux/{app}.thumbnailer").read_bytes()
+        self.assertEqual(files.get(f"share/thumbnailers/{app}.thumbnailer"), entry)
 
     def test_macos_package_builds_in_stages(self):
         if platform.system() != "Darwin":

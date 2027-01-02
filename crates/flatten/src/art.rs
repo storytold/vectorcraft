@@ -53,28 +53,41 @@ pub fn with_knockout_around(doc: &Document, nodes: Vec<Node>) -> (Cow<'_, Docume
 
 /// Whether what is around all of `nodes`, objects of `doc`, makes them knock each other out, and for each
 /// of them the [`knockout_changes`] in what is around only some.
-fn shared_knockout(doc: &Document, nodes: &[Node]) -> (bool, Vec<Vec<(NodeId, bool)>>) {
+fn shared_knockout(doc: &Document, nodes: &[Node]) -> (bool, Vec<Vec<KnockoutAround>>) {
     let mut around: Vec<_> = nodes.iter().map(|n| knockout_changes(doc, n.id)).collect();
     let Some(first) = around.first().cloned() else { return (doc.page_knockout, around) };
     let shared = around.iter().fold(first.len(), |most, other| first.iter().zip(other).take(most).take_while(|(a, b)| a == b).count());
-    let knockout = shared.checked_sub(1).and_then(|last| first.get(last)).map_or(doc.page_knockout, |(_, knockout)| *knockout);
+    let knockout = shared.checked_sub(1).and_then(|last| first.get(last)).map_or(doc.page_knockout, |around| around.knocks_out);
     for changes in &mut around {
         changes.drain(..shared);
     }
     (knockout, around)
 }
 
+/// A layer or group whose knockout matters to the objects in it ([`knockout_changes`]).
+#[derive(Clone, Copy, PartialEq)]
+struct KnockoutAround {
+    id: NodeId,
+    /// Whether its members knock each other out.
+    knocks_out: bool,
+    /// Its [`Node::knockout_shape`] when it is one element of a knockout group around it. It removes there what
+    /// all of it covers.
+    element_shape: Option<bool>,
+}
+
 /// The layers and groups around object `id` of `doc`, outermost first, whose members knock each other out
-/// where the art around them does not, or the other way around, each with whether they do.
-fn knockout_changes(doc: &Document, id: NodeId) -> Vec<(NodeId, bool)> {
+/// where the art around them does not, or the other way around, and those that are elements of a knockout
+/// group.
+fn knockout_changes(doc: &Document, id: NodeId) -> Vec<KnockoutAround> {
     let mut changes = vec![];
     // A layer that is drawn apart from a knockout page counts as a change from it.
     let (mut around, mut enclosing) = (doc.page_knockout, doc.in_knockout_page(id));
     for holder in doc.ancestry(id).unwrap_or_default().into_iter().filter(|holder| *holder != id) {
         let Some(n) = doc.node(holder) else { continue };
+        let element_shape = (enclosing && !n.passes_knockout_through()).then_some(n.knockout_shape);
         enclosing = n.members_knock_out(enclosing);
-        if enclosing != around {
-            changes.push((holder, enclosing));
+        if enclosing != around || element_shape.is_some() {
+            changes.push(KnockoutAround { id: holder, knocks_out: enclosing, element_shape });
             around = enclosing;
         }
     }
@@ -84,21 +97,22 @@ fn knockout_changes(doc: &Document, id: NodeId) -> Vec<(NodeId, bool)> {
 /// `items` in paint order, each with the [`knockout_changes`] around it, with successive objects of the same
 /// layer or group in one group that has its knockout, from the `depth`th change on. A single object that a
 /// knockout group makes no difference to stays out of one.
-fn in_knockout_groups(items: Vec<(Vec<(NodeId, bool)>, Node)>, depth: usize) -> Vec<Node> {
+fn in_knockout_groups(items: Vec<(Vec<KnockoutAround>, Node)>, depth: usize) -> Vec<Node> {
     let mut out = vec![];
     let mut items = items.into_iter().peekable();
     while let Some((around, n)) = items.next() {
-        let Some((id, knocks_out)) = around.get(depth).copied() else {
+        let Some(KnockoutAround { id, knocks_out, element_shape }) = around.get(depth).copied() else {
             out.push(n);
             continue;
         };
         let mut run = vec![(around, n)];
-        while let Some(next) = items.next_if(|(around, _)| around.get(depth).is_some_and(|(other, _)| *other == id)) {
+        while let Some(next) = items.next_if(|(around, _)| around.get(depth).is_some_and(|other| other.id == id)) {
             run.push(next);
         }
         let mut members = in_knockout_groups(run, depth + 1);
-        // One object has nothing beside it to knock out, unless its own members take the setting.
-        let alone = |n: &mut Node| knocks_out && n.members_knock_out(true) == n.members_knock_out(false);
+        // One object has nothing beside it to knock out, unless its own members take the setting. An element of
+        // a knockout group removes as much as all of it covers there, and one object of it can remove more.
+        let alone = |n: &mut Node| knocks_out && element_shape.is_none() && n.members_knock_out(true) == n.members_knock_out(false);
         if members.len() == 1
             && let Some(n) = members.pop_if(alone)
         {
@@ -107,6 +121,7 @@ fn in_knockout_groups(items: Vec<(Vec<(NodeId, bool)>, Node)>, depth: usize) -> 
         }
         let mut group = Node::group(id, members.into_iter().map(Arc::new).collect());
         group.knockout = if knocks_out { Knockout::On } else { Knockout::Off };
+        group.knockout_shape = element_shape.unwrap_or_default();
         out.push(group);
     }
     out

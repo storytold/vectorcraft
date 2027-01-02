@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Character / Paragraph",
             [],
             None,
-            "{ids?|id?, kerning?: 1/1000 em -1000..10000|\"auto\"|\"optical\", baselineShift?: pt -1296..1296, hScale?, vScale?: % 1..10000 (a number outside its range is an error), rotation?: deg counter-clockwise (0: upright), underline?, strikethrough?, allCaps?, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), antiAlias?: \"none\"|\"sharp\"|\"crisp\"|\"strong\" (Character panel › Anti-aliasing Method, how the type's edges are drawn as pixels; it sets each targeted type object, with or without a range; each frame of a thread keeps its own method; graph labels keep it for every label of their kind when the graph is drawn again; new type: \"sharp\"), leftIndent?, rightIndent?, firstLineIndent?, spaceBefore?, spaceAfter?: pt -1296..1296 (outside it: an error), list?: \"none\"|\"bullet\"|\"number\", bullet?: \"none\"|\"dot\"|\"dash\"|\"circle\"|\"square\", number?: \"none\"|\"arabic\"|\"upperLetters\"|\"lowerLetters\"|\"upperRoman\"|\"lowerRoman\"|\"twoDigits\"|\"threeDigits\", listAlign?: \"left\"|\"right\", listLevel?: 1..9 (Paragraph panel › Bullets and Numbered List: each paragraph of a list starts with its marker, drawn in the font, size and color of the paragraph's first character, and its text starts at the next tab stop after the marker, the left indent counting as a stop; a bulleted list's marker is its bullet, and a numbered list's is the paragraph's number and a period: 1, 2, 3; A to Z, then AA, BB; a to z, then aa, bb; I, II, III; i, ii, iii; 01 to 99, then 100; 001 to 999, then 1000; letters and roman numerals past 3999 in Arabic digits; the numbers count the story's numbered paragraphs, its threaded frames included, from 1 after a paragraph in no list, and an empty or bulleted paragraph is not counted; list \"bullet\" keeps a list's bullet, else a dot, and list \"number\" keeps a numbered list's style, else arabic; without list, a number style makes a numbered list and a bullet makes a bulleted one; \"none\" in any of the three turns the list off; a paragraph that joins a list with left and first-line indents of 0 gets 18 and -18 unless the call sets an indent; a horizontal right-to-left list paragraph has its indents mirrored, measured from the right; listAlign \"right\" (Bullets and Numbering…'s Alignment) puts the marker against the text, and \"left\" (the default) puts it at the first line's start, the text starting at the same place with either; it sets the paragraphs that are in a list or that the call puts in one, and a list keeps it when it changes between bullets and numbers; listLevel (Tab and Shift+Tab at the start of a list paragraph, Bullets and Numbering…'s Level) is a whole number from 1 to 9 that sets the paragraphs in a list or that the call puts in one, a list keeping it when it changes between bullets and numbers, and a list turned on without listLevel starting at level 1; each level past the first sets the paragraph 18 pt further in than its left indent, and each level counts its own numbers: a list paragraph with text sets the counts of the levels deeper than its own back to 0, so a deeper numbered paragraph after it counts from 1, and a paragraph back at a shallower level goes on with that level's count), startNumber?: 1..999999999, restartNumbering?: bool (Bullets and Numbering…'s Start At, VectorCraft's own: startNumber gives the first numbered paragraph the call touches, the first that holds text or else the first, taking the type objects in the order of `ids` and passing over a threaded frame's first paragraph when it continues from the frame before, that number, and the numbered paragraphs after it at its level count on from it, through the story's threaded frames; restartNumbering true gives it 1, and false takes the number away from every paragraph the call touches but such a continued first paragraph, which then count on from the paragraph before; giving both fails the call, and when the call touches no numbered paragraph nothing changes; a paragraph made with Return does not take the number, a paragraph made bulleted keeps none, and a paragraph style made from the paragraph does not keep it, nor does a graph label when the graph is drawn again), hyphenate?: bool, wordsLongerThan?: letters 1..25 (5), afterFirst?, beforeLast?: letters 1..15 (3), hyphenLimit?: lines 0..25 (0: no limit), hyphenationZone?: pt 0..1296 (0; Single-line Composer only), hyphenateCapitalized?: bool (true) (Paragraph panel menu › Hyphenation…: only words longer than wordsLongerThan break, keeping afterFirst letters before the hyphen and beforeLast after it, a letter and the combining marks that compose with it counting as one, except in English and the Indian languages, where each character counts; at most hyphenLimit lines in a row end with a hyphen; a line whose text already ends within hyphenationZone of its right edge breaks before the next word instead of hyphenating it; the counts are rounded, and a value outside its range is an error), wordSpacing?: % 0..1000 (80, 100, 133), letterSpacing?: % of a word space -100..500 (0, 0, 0), glyphScaling?: % 50..200 (100, 100, 100): each [min, desired, max] or {min?, desired?, max?} (Paragraph panel menu › Justification…: Desired applies to every line, Minimum and Maximum bound what justified lines may use; a value outside its range is an error, and Minimum ≤ Desired ≤ Maximum must hold afterwards or nothing changes), autoLeading?: % of the size 0..500 (120; outside it: an error; the leading of characters whose leading is Auto), singleWordJustification?: \"fullJustify\"|\"alignLeft\"|\"alignCenter\"|\"alignRight\" (a justified line holding one word), mojikumi?: custom set name or \"none\"|\"yakumonoHankaku\"|\"gyomatsuYakumonoHankaku\"|\"gyomatsuYakumonoZenkaku\"|\"yakumonoZenkaku\"|\"gyomatsuYakumonoZenkakuOrHankaku\"|\"tsumeGumi\"|\"betaGumi\"|\"lineEndHalf\" (Mojikumi Set:Japanese punctuation spacing), mojikumiBeforeRoman?, mojikumiAfterRoman?: 0..100% of a Japanese em or \"preset\" to restore the set’s value, kinsoku?: \"none\"|\"hard\"|\"soft\"|name of a custom set (Kinsoku Set: Soft lets 々, ー and small kana start a line; a custom set of type.kinsokuSets.list, any case, keeps its own characters off a line's start and end, hangs its own hanging punctuation with burasagari and keeps its own inseparable sequences with bunriKinshi; a name the document has no set of fails the call), kinsokuType?: \"pushInFirst\"|\"pushOutFirst\"|\"pushOutOnly\" (Paragraph panel menu › Kinsoku Shori Type: how area type keeps those characters off a line's ends; pushInFirst sets them on the line when its gaps next to CJK characters can close up enough, by at most a tenth of an em each, pushOutFirst does so only when moving the character before them to the next line would leave the line more than an em short, and pushOutOnly, the default, moves it unless Burasagari hangs the Kinsoku Set's overflowing hanging punctuation; no effect with kinsoku \"none\"), bunriKinshi?: bool (Paragraph panel menu › Bunri-Kinshi: a line never breaks inside an inseparable pair, two em dashes, two horizontal ellipses, two two-dot leaders or the two halves of a vertical kana repeat mark, or with a custom set inside one of its inseparable sequences, and justification adds no space inside one; kept but without effect with kinsoku \"none\"; off by default), kurikaeshiMojiShori?: bool (Paragraph panel menu › Kurikaeshi Moji Shori: a repeat mark 々, ゝ, ゞ, ヽ or ヾ that starts a line is drawn as the character before it, the voiced marks ゞ and ヾ as its voiced form when it has one, and the text keeps the mark; off by default), direction?: \"auto\"|\"leftToRight\"|\"rightToLeft\" (paragraph direction; auto: from each paragraph's first strong character), leadingModel?: \"romanBaseline\"|\"emBoxTop\" (leading measured baseline to baseline, or em box top to top), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (where characters smaller than the largest on their line line up with it), proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings, as text.setRangeStyle: a tate-chu-yoko block moves up or down, right or left, and on a vertical path toward or away from the path's start, to its left or right), warichu?: bool, warichuLines?: 1..6, warichuGap?: pt 0..100, warichuScale?: % 10..100, warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", warichuCharsBefore?, warichuCharsAfter?: 1..10 (Character panel menu › Warichu and Warichu Settings, as text.setRangeStyle: the characters set smaller and stacked on lines inside their line), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options, as text.setRangeStyle: space before and after each character in reading order), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options, as text.setRangeStyle: the share of the blank space beside each character's ink taken away, down the column for an upright character in vertical type), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options, as text.setRangeStyle: the mark glyphs among the characters move right or up relative to their letters), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, as text.setRangeStyle), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options, as text.setRangeStyle: the characters drawn in one OpenType form of the font, or its default glyphs; a form other than \"default\" takes away their glyph choice), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference, as text.setRangeStyle: the height of the font that the size measures), language?: name|tag (Character panel › Language, as text.setRangeStyle), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font, as text.setRangeStyle: each axis named set in its units and clamped to its range, null back to the style's own setting), burasagari?: \"none\"|\"standard\"|\"forced\" (Paragraph panel menu › Burasagari None/Regular/Force: the Kinsoku Set's hanging punctuation ending an area type line hangs outside it: when it doesn't fit, or always; with None, Hard and Soft that is an East Asian comma or full stop, and a custom set hangs its own hanging characters; new type: \"standard\"), romanHangingPunctuation?: bool (Paragraph panel menu › Roman Hanging Punctuation: quotation marks, hyphens, full stops and commas starting or ending a line hang outside the margin, asterisks, tildes, ellipses, dashes, colons and semicolons by half; off by default), koreanLineBreakAnywhere?: bool (Paragraph panel menu › Korean Line Break Anywhere: a line may break between any two Hangul syllables; off, a word with Hangul in it breaks only at its spaces and punctuation, or where it is wider than the line; new type: false, paragraphs saved before the option: true), kashida?: \"none\"|\"short\"|\"medium\"|\"long\"|\"stylistic\" (Paragraph panel › Insert Kashidas: justified lines of horizontal area type lengthen each Arabic word with a kashida between its last pair of joined letters, at most a quarter, half or whole em long, or whole tatweels up to an em for stylistic, before they widen their word spaces; none by default), composer?: \"singleLine\"|\"everyLine\"|\"balanced\"|\"standardSingleLine\"|\"standardEveryLine\"|\"standardBalanced\" (line breaking, Every-line by default; balanced breaks area type over the whole paragraph as Every-line does, with the lines of ragged text, the last one too, as close to the same length as they can be; singleLine, everyLine and balanced are the Middle Eastern & South Asian composers, which shape Indic, Arabic and Hebrew type; the standard ones set it glyph by glyph as the font maps its characters, for legacy fonts that keep a script on Latin character codes), start?: byte, end?: byte} or {paragraphIndents: [{id, start: byte where the paragraph starts, leftIndent?, firstLineIndent?: pt -1296..1296}…]} (baselineShift is in document points and hScale includes the object transform; groups include their text descendants; with a range: the character attributes style that range and the paragraph attributes apply to the paragraphs it touches; without: all the text, and graph labels keep the character and paragraph attributes for every label of their kind when the graph is drawn again, the graph still setting each label's alignment; a number or switch given as another type, null included, fails the call; a call that gives the values the text already has records no undo step). `paragraphIndents` is given alone (Tabs panel indent markers over paragraphs with indents of their own): each entry sets one paragraph of a type object, at least one indent each, at most 100000 entries; every entry is checked before anything changes, and an unknown key, a value out of range, an object that is not type, a byte where no paragraph starts or two entries for one paragraph with other values fail the call; all of it is one edit, a threaded story flowing again once, and when no paragraph's indents change nothing is recorded → {ids}",
+            "{ids?|id?, kerning?: 1/1000 em -1000..10000|\"auto\"|\"optical\", baselineShift?: pt -1296..1296, hScale?, vScale?: % 1..10000 (a number outside its range is an error), rotation?: deg counter-clockwise (0: upright), underline?, strikethrough?, allCaps?, smallCaps?: bool, position?: \"normal\"|\"superscript\"|\"subscript\" (sizes from Document Setup), antiAlias?: \"none\"|\"sharp\"|\"crisp\"|\"strong\" (Character panel › Anti-aliasing Method, how the type's edges are drawn as pixels; it sets each targeted type object, with or without a range; each frame of a thread keeps its own method; graph labels keep it for every label of their kind when the graph is drawn again; new type: \"sharp\"), leftIndent?, rightIndent?, firstLineIndent?, spaceBefore?, spaceAfter?: pt -1296..1296 (outside it: an error), leftIndentPosition?, firstLinePosition?: pt 0..100000 (outside it: an error), moveFirstLine?: bool = false (Tabs panel indent markers over paragraphs with indents of their own: where the left indent, its list level's indent included, and the start of the first line go on the ruler, each paragraph getting indents of its own from them, which stop at 1296 pt either way; leftIndentPosition leaves the first line in its place, or moves it by as much with moveFirstLine; leftIndentPosition with leftIndent or firstLineIndent, firstLinePosition with firstLineIndent or with moveFirstLine true, and moveFirstLine true without leftIndentPosition fail the call), list?: \"none\"|\"bullet\"|\"number\", bullet?: \"none\"|\"dot\"|\"dash\"|\"circle\"|\"square\", number?: \"none\"|\"arabic\"|\"upperLetters\"|\"lowerLetters\"|\"upperRoman\"|\"lowerRoman\"|\"twoDigits\"|\"threeDigits\", listAlign?: \"left\"|\"right\", listLevel?: 1..9 (Paragraph panel › Bullets and Numbered List: each paragraph of a list starts with its marker, drawn in the font, size and color of the paragraph's first character, and its text starts at the next tab stop after the marker, the left indent counting as a stop; a bulleted list's marker is its bullet, and a numbered list's is the paragraph's number and a period: 1, 2, 3; A to Z, then AA, BB; a to z, then aa, bb; I, II, III; i, ii, iii; 01 to 99, then 100; 001 to 999, then 1000; letters and roman numerals past 3999 in Arabic digits; the numbers count the story's numbered paragraphs, its threaded frames included, from 1 after a paragraph in no list, and an empty or bulleted paragraph is not counted; list \"bullet\" keeps a list's bullet, else a dot, and list \"number\" keeps a numbered list's style, else arabic; without list, a number style makes a numbered list and a bullet makes a bulleted one; \"none\" in any of the three turns the list off. A paragraph that joins a list with left and first-line indents of 0 gets 18 pt and -18 pt unless the call sets either indent. A paragraph that leaves its list with exactly 18 pt and -18 pt gets 0 for both before the call applies any supplied left or first-line indent. A horizontal right-to-left list paragraph has its indents mirrored, measured from the right. listAlign \"right\" (Bullets and Numbering…'s Alignment) puts the marker against the text, and \"left\" (the default) puts it at the first line's start, the text starting at the same place with either; it sets the paragraphs that are in a list or that the call puts in one, and a list keeps it when it changes between bullets and numbers; listLevel (Tab and Shift+Tab at the start of a list paragraph, Bullets and Numbering…'s Level) is a whole number from 1 to 9 that sets the paragraphs in a list or that the call puts in one, a list keeping it when it changes between bullets and numbers, and a list turned on without listLevel starting at level 1; each level past the first sets the paragraph 18 pt further in than its left indent, and each level counts its own numbers: a list paragraph with text sets the counts of the levels deeper than its own back to 0, so a deeper numbered paragraph after it counts from 1, and a paragraph back at a shallower level goes on with that level's count), startNumber?: 1..999999999, restartNumbering?: bool (Bullets and Numbering…'s Start At, VectorCraft's own: startNumber gives the first numbered paragraph the call touches, the first that holds text or else the first, taking the type objects in the order of `ids` and passing over a threaded frame's first paragraph when it continues from the frame before, that number, and the numbered paragraphs after it at its level count on from it, through the story's threaded frames; restartNumbering true gives it 1, and false takes the number away from every paragraph the call touches but such a continued first paragraph, which then count on from the paragraph before; giving both fails the call, and when the call touches no numbered paragraph nothing changes; a paragraph made with Return does not take the number, a paragraph made bulleted keeps none, and a paragraph style made from the paragraph does not keep it, nor does a graph label when the graph is drawn again), hyphenate?: bool, wordsLongerThan?: letters 1..25 (5), afterFirst?, beforeLast?: letters 1..15 (3), hyphenLimit?: lines 0..25 (0: no limit), hyphenationZone?: pt 0..1296 (0; Single-line Composer only), hyphenateCapitalized?: bool (true) (Paragraph panel menu › Hyphenation…: only words longer than wordsLongerThan break, keeping afterFirst letters before the hyphen and beforeLast after it, a letter and the combining marks that compose with it counting as one, except in English and the Indian languages, where each character counts; at most hyphenLimit lines in a row end with a hyphen; a line whose text already ends within hyphenationZone of its right edge breaks before the next word instead of hyphenating it; the counts are rounded, and a value outside its range is an error), wordSpacing?: % 0..1000 (80, 100, 133), letterSpacing?: % of a word space -100..500 (0, 0, 0), glyphScaling?: % 50..200 (100, 100, 100): each [min, desired, max] or {min?, desired?, max?} (Paragraph panel menu › Justification…: Desired applies to every line, Minimum and Maximum bound what justified lines may use; a value outside its range is an error, and Minimum ≤ Desired ≤ Maximum must hold afterwards or nothing changes), autoLeading?: % of the size 0..500 (120; outside it: an error; the leading of characters whose leading is Auto), singleWordJustification?: \"fullJustify\"|\"alignLeft\"|\"alignCenter\"|\"alignRight\" (a justified line holding one word), mojikumi?: custom set name or \"none\"|\"yakumonoHankaku\"|\"gyomatsuYakumonoHankaku\"|\"gyomatsuYakumonoZenkaku\"|\"yakumonoZenkaku\"|\"gyomatsuYakumonoZenkakuOrHankaku\"|\"tsumeGumi\"|\"betaGumi\"|\"lineEndHalf\" (Mojikumi Set:Japanese punctuation spacing), mojikumiBeforeRoman?, mojikumiAfterRoman?: 0..100% of a Japanese em or \"preset\" to restore the set’s value, kinsoku?: \"none\"|\"hard\"|\"soft\"|name of a custom set (Kinsoku Set: Soft lets 々, ー and small kana start a line; a custom set of type.kinsokuSets.list, any case, keeps its own characters off a line's start and end, hangs its own hanging punctuation with burasagari and keeps its own inseparable sequences with bunriKinshi; a name the document has no set of fails the call), kinsokuType?: \"pushInFirst\"|\"pushOutFirst\"|\"pushOutOnly\" (Paragraph panel menu › Kinsoku Shori Type: how area type keeps those characters off a line's ends; pushInFirst sets them on the line when its gaps next to CJK characters can close up enough, by at most a tenth of an em each, pushOutFirst does so only when moving the character before them to the next line would leave the line more than an em short, and pushOutOnly, the default, moves it unless Burasagari hangs the Kinsoku Set's overflowing hanging punctuation; no effect with kinsoku \"none\"), bunriKinshi?: bool (Paragraph panel menu › Bunri-Kinshi: a line never breaks inside an inseparable pair, two em dashes, two horizontal ellipses, two two-dot leaders or the two halves of a vertical kana repeat mark, or with a custom set inside one of its inseparable sequences, and justification adds no space inside one; kept but without effect with kinsoku \"none\"; off by default), kurikaeshiMojiShori?: bool (Paragraph panel menu › Kurikaeshi Moji Shori: a repeat mark 々, ゝ, ゞ, ヽ or ヾ that starts a line is drawn as the character before it, the voiced marks ゞ and ヾ as its voiced form when it has one, and the text keeps the mark; off by default), direction?: \"auto\"|\"leftToRight\"|\"rightToLeft\" (paragraph direction; auto: from each paragraph's first strong character), leadingModel?: \"romanBaseline\"|\"emBoxTop\" (leading measured baseline to baseline, or em box top to top), charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (where characters smaller than the largest on their line line up with it), proportionalMetrics?: bool (full-width glyphs on the font's proportional widths: `palt` in horizontal type, `vpal` in vertical type), tateChuYoko?: bool (Character panel menu › Tate-chu-yoko, with Show East Asian Options: in vertical type those characters stand side by side across one em of the column; kept on the characters and ignored in horizontal type), tcyUpDown?, tcyLeftRight?: pt -1296..1296 (Character panel menu › Tate-chu-yoko Settings, as text.setRangeStyle: a tate-chu-yoko block moves up or down, right or left, and on a vertical path toward or away from the path's start, to its left or right), warichu?: bool, warichuLines?: 1..6, warichuGap?: pt 0..100, warichuScale?: % 10..100, warichuAlign?: \"auto\"|\"left\"|\"center\"|\"right\"|\"justifyLeft\"|\"justifyCenter\"|\"justifyRight\"|\"justifyAll\", warichuCharsBefore?, warichuCharsAfter?: 1..10 (Character panel menu › Warichu and Warichu Settings, as text.setRangeStyle: the characters set smaller and stacked on lines inside their line), akiLeft?, akiRight?: 1/1000 em 0..1000 (Character panel › Insert Aki Left and Right, with Show East Asian Options, as text.setRangeStyle: space before and after each character in reading order), tsume?: % 0..100 (Character panel › Tsume, with Show East Asian Options, as text.setRangeStyle: the share of the blank space beside each character's ink taken away, down the column for an upright character in vertical type), diacriticHorizontal?, diacriticVertical?: 1/1000 em -1000..1000 (Character panel › Adjust Horizontal and Vertical Diacritic Position, with Show Indic Options, as text.setRangeStyle: the mark glyphs among the characters move right or up relative to their letters), standardVerticalRoman?: bool (Character panel menu › Standard Vertical Roman Alignment, as text.setRangeStyle), noBreak?: bool (Character panel menu › No Break: these characters stay on one line, including across a space inside the run), kashidas?: bool (Character panel menu › Kashidas: selected characters allow insertion only when both joined neighbors have it on; on by default), charDirection?: \"default\"|\"leftToRight\"|\"rightToLeft\" (Character panel menu › Character Direction: the characters are set left to right or right to left inside their paragraph, as a Unicode bidi embedding; default: as the bidi algorithm sets them), digits?: \"default\"|\"arabic\"|\"hindi\"|\"farsi\"|\"devanagari\"|\"bengali\"|\"gurmukhi\"|\"gujarati\"|\"odia\"|\"tamil\"|\"telugu\"|\"kannada\"|\"malayalam\" (Character panel menu › Digits: the numeral system every digit is drawn in, whatever was typed: Western, Arabic-Indic (hindi), Eastern Arabic-Indic (farsi) or an Indic script's own digits), glyphForm?: \"traditional\"|\"expert\"|\"jis04\"|\"jis90\"|\"jis78\"|\"jis83\"|\"fullWidth\"|\"halfWidth\"|\"thirdWidth\"|\"quarterWidth\"|\"default\" (Glyphs panel menu, with Show East Asian Options, as text.setRangeStyle: the characters drawn in one OpenType form of the font, or its default glyphs; a form other than \"default\" takes away their glyph choice), fontHeightReference?: \"emBox\"|\"capHeight\"|\"xHeight\"|\"icfBox\" (Character panel › Set Font Height Reference, as text.setRangeStyle: the height of the font that the size measures), language?: name|tag (Character panel › Language, as text.setRangeStyle), fontAxes?: {\"wght\": 650, …} (Character panel › Variable Font, as text.setRangeStyle: each axis named set in its units and clamped to its range, null back to the style's own setting), burasagari?: \"none\"|\"standard\"|\"forced\" (Paragraph panel menu › Burasagari None/Regular/Force: the Kinsoku Set's hanging punctuation ending an area type line hangs outside it: when it doesn't fit, or always; with None, Hard and Soft that is an East Asian comma or full stop, and a custom set hangs its own hanging characters; new type: \"standard\"), romanHangingPunctuation?: bool (Paragraph panel menu › Roman Hanging Punctuation: quotation marks, hyphens, full stops and commas starting or ending a line hang outside the margin, asterisks, tildes, ellipses, dashes, colons and semicolons by half; off by default), koreanLineBreakAnywhere?: bool (Paragraph panel menu › Korean Line Break Anywhere: a line may break between any two Hangul syllables; off, a word with Hangul in it breaks only at its spaces and punctuation, or where it is wider than the line; new type: false, paragraphs saved before the option: true), kashida?: \"none\"|\"short\"|\"medium\"|\"long\"|\"stylistic\" (Paragraph panel › Insert Kashidas: justified lines of horizontal area type lengthen each Arabic word with a kashida between its last pair of joined letters, at most a quarter, half or whole em long, or whole tatweels up to an em for stylistic, before they widen their word spaces; none by default), composer?: \"singleLine\"|\"everyLine\"|\"balanced\"|\"standardSingleLine\"|\"standardEveryLine\"|\"standardBalanced\" (line breaking, Every-line by default; balanced breaks area type over the whole paragraph as Every-line does, with the lines of ragged text, the last one too, as close to the same length as they can be; singleLine, everyLine and balanced are the Middle Eastern & South Asian composers, which shape Indic, Arabic and Hebrew type; the standard ones set it glyph by glyph as the font maps its characters, for legacy fonts that keep a script on Latin character codes), start?: byte, end?: byte, typeSelection?: bool = false (true: the text named is what the Type tool has selected; an action leaves out `ids`, `id`, `start` and `end` and changes the text selected when it plays: the selected characters or their paragraphs, else the selected type objects with every frame of their stories)} or {paragraphIndents: [{id, start: byte where the paragraph starts, leftIndent?, firstLineIndent?: pt -1296..1296}…]} (baselineShift is in document points and hScale includes the object transform; groups include their text descendants; with a range: the character attributes style that range and the paragraph attributes apply to the paragraphs it touches; without: all the text, and graph labels keep the character and paragraph attributes for every label of their kind when the graph is drawn again, the graph still setting each label's alignment; a number or switch given as another type, null included, fails the call; a call that gives the values the text already has records no undo step). `paragraphIndents` is given alone: each entry sets one paragraph of a type object, at least one indent each, at most 100000 entries; every entry is checked before anything changes, and an unknown key, a value out of range, an object that is not type, a byte where no paragraph starts or two entries for one paragraph with other values fail the call; all of it is one edit, a threaded story flowing again once, and when no paragraph's indents change nothing is recorded → {ids}",
             has_doc,
             set_format
         ),
@@ -82,7 +82,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to Text",
             ["Type"],
             None,
-            "{ids?|id?, start?: byte, end?: byte} (Type › Bullets and Numbering › Convert to Text: the paragraphs of the selected type, or of `ids`, or those a start/end range touches; after Select All in a frame of threaded text, without `ids`, `id` or a range, every paragraph of every frame of the story, locked and hidden frames included) the marker of each list paragraph becomes characters of its text: the bullet, or the number and its period as the paragraph showed it, then a tab, at the start of the paragraph in the marker's font, size and color; the list is turned off. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, which keeps the text after the tab where it started; when it went to a tab stop and a stop there or past it has a leader or is not left-aligned, or a right, center or decimal stop lies between the marker and that place, the paragraph gets a left-aligned stop without a leader where the marker's tab ended, in place of any stop there and of those right, center and decimal stops before it (past the left indent only in a paragraph with no tab of its own). In threaded type the numbers are those counted through the story's frames, and a paragraph that continues into a later frame is converted where its text starts. An empty list paragraph has no marker and only leaves the list. A paragraph with no direction set gets the direction it ran in when the characters would change it (a letter or roman numeral before right-to-left text). With the Every-line Composer, a paragraph with a tab is broken line by line, so a converted paragraph can break its lines at other places. While the Type tool edits, its typing ends first and its anchor and caret move past the characters inserted at or before them (a whole story that Select All selected stays selected when the call converts all of it); in threaded type, when the caret's character moved to another frame, the tool edits that frame, which becomes the selection when it was not selected. One undo step → {ids, converted: paragraphs, inserted: [{id, at: byte before the change, length: bytes}]}",
+            "{ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)} (Type › Bullets and Numbering › Convert to Text: the paragraphs of the selected type, or of `ids`, or those a start/end range touches; after Select All in a frame of threaded text, without `ids`, `id` or a range, every paragraph of every frame of the story, locked and hidden frames included) the marker of each list paragraph becomes characters of its text: the bullet, or the number and its period as the paragraph showed it, then a tab, at the start of the paragraph in the marker's font, size and color; the list is turned off. When the marker's tab went to the left indent, the paragraph gets a left-aligned tab stop without a leader there, in place of any stop there, which keeps the text after the tab where it started; when it went to a tab stop and a stop there or past it has a leader or is not left-aligned, or a right, center or decimal stop lies between the marker and that place, the paragraph gets a left-aligned stop without a leader where the marker's tab ended, in place of any stop there and of those right, center and decimal stops before it (past the left indent only in a paragraph with no tab of its own). In threaded type the numbers are those counted through the story's frames, and a paragraph that continues into a later frame is converted where its text starts. An empty list paragraph has no marker and only leaves the list. A paragraph with no direction set gets the direction it ran in when the characters would change it (a letter or roman numeral before right-to-left text). With the Every-line Composer, a paragraph with a tab is broken line by line, so a converted paragraph can break its lines at other places. While the Type tool edits, its typing ends first and its anchor and caret move past the characters inserted at or before them (a whole story that Select All selected stays selected when the call converts all of it); in threaded type, when the caret's character moved to another frame, the tool edits that frame, which becomes the selection when it was not selected. One undo step → {ids, converted: paragraphs, inserted: [{id, at: byte before the change, length: bytes}]}",
             has_doc,
             convert_list_to_text
         ),
@@ -405,7 +405,7 @@ fn artboard_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let arts = artboards_art(s, &indices, art, locked_art, false)?;
     let all: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &all)?, ..Scaling::default() };
-    let (index, ids) = s.edit("Duplicate Artboard", |d, _| {
+    let (dv, (index, ids)) = s.edit("Duplicate Artboard", |d, _| {
         let dv = arts
             .iter()
             .filter_map(|(i, _)| d.artboards.get(*i))
@@ -413,8 +413,10 @@ fn artboard_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
             .reduce(|a, b| a.union(b))
             .map(|r| side.map_or_else(|| beside_artboards(d, r), |side| side.offset(r)))
             .unwrap_or_default();
-        copy_artboards(d, &arts, dv, sc)
+        Ok((dv, copy_artboards(d, &arts, dv, sc)?))
     })?;
+    let again = json!({ "copy": true, "moveArt": art, "patterns": sc.patterns, "lockedAndHidden": locked_art });
+    super::xform::repeat_artboards(s, &index, dv, again)?;
     Ok(json!({"index": index.first(), "indices": index, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}))
 }
 
@@ -578,6 +580,70 @@ fn format_numbers(p: &Value, c: &str) -> Result<HashMap<&'static str, f64>> {
     Ok(out)
 }
 
+/// Where `text.setFormat` puts the indent markers of the Tabs ruler in each paragraph, in points from the text's
+/// edge: `leftIndentPosition`, `firstLinePosition` and `moveFirstLine`. Each paragraph gets indents of its own from
+/// them, so one position fits paragraphs with other indents and list levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MarkerPositions {
+    /// Where the left indent goes, the list level's indent included.
+    left: Option<f64>,
+    /// Where the first line starts.
+    first_line: Option<f64>,
+    /// Whether the first line moves with the left indent. It stays in its place otherwise.
+    move_first_line: bool,
+}
+
+impl MarkerPositions {
+    /// Reads the positions from `p`. A position is an error beside the indent it sets, and `moveFirstLine` true is one
+    /// without `leftIndentPosition` or beside something that sets the first line.
+    fn read(p: &Value, c: &str) -> Result<Self> {
+        const POSITIONS: (f64, f64) = (0.0, vectorcraft_doc::text::TabStop::MAX_POSITION);
+        const LEFT: &str = "leftIndentPosition";
+        const FIRST_LINE: &str = "firstLinePosition";
+        const MOVE: &str = "moveFirstLine";
+        let left = param_in(p, LEFT, POSITIONS, c)?;
+        let first_line = param_in(p, FIRST_LINE, POSITIONS, c)?;
+        let move_first_line = switch_or(p, MOVE, false, c)?;
+        let both = |key: &str, other: &str| super::given(p, key).is_some() && super::given(p, other).is_some();
+        for (key, other) in [(LEFT, "leftIndent"), (FIRST_LINE, "firstLineIndent"), (LEFT, "firstLineIndent")] {
+            if both(key, other) {
+                return Err(bad(c, format!("give `{key}` or `{other}`, not both")));
+            }
+        }
+        if move_first_line && left.is_none() {
+            return Err(bad(c, format!("`{MOVE}` needs `{LEFT}`")));
+        }
+        if move_first_line && first_line.is_some() {
+            return Err(bad(c, format!("give `{MOVE}` or `{FIRST_LINE}`, not both")));
+        }
+        Ok(Self { left, first_line, move_first_line })
+    }
+
+    /// Whether a position is given.
+    fn any(self) -> bool {
+        self.left.is_some() || self.first_line.is_some()
+    }
+
+    /// Gives `para` the indents that put its markers there. Before the call it was laid out at `was`, its left indent
+    /// with its list level's and its first-line indent. An indent stops at [`MAX_PARA`] either way.
+    fn set(self, para: &mut vectorcraft_doc::ParaStyle, was: (f64, f64)) {
+        let bound = |v: f64| v.clamp(-MAX_PARA, MAX_PARA);
+        if let Some(at) = self.left {
+            para.left_indent = bound(at - para.list.map_or(0.0, |l| l.level_indent()));
+            let left = para.laid_out_left_indent();
+            // A paragraph whose markers are there already keeps its first-line indent exactly.
+            if self.move_first_line {
+                para.first_line_indent = was.1;
+            } else if (left, para.first_line_indent) != was {
+                para.first_line_indent = bound(was.0 + was.1 - left);
+            }
+        }
+        if let Some(at) = self.first_line {
+            para.first_line_indent = bound(at - para.laid_out_left_indent());
+        }
+    }
+}
+
 /// A justification spacing of `text.setFormat` (`wordSpacing`, `letterSpacing`, `glyphScaling`):
 /// `[min, desired, max]` or `{min?, desired?, max?}`, in percent. The values not given are kept. A value
 /// outside `range` is an error in a live call. A saved step uses the nearest limit.
@@ -680,6 +746,82 @@ fn list_start_candidates(t: &vectorcraft_doc::text::TextObject, paras: Option<st
     (with_text, first)
 }
 
+/// Gives list paragraph `i` of the type object `id` the number `start` (None: it counts on from the paragraph
+/// before). Returns whether it had another one: a paragraph that has it already is left alone, so its story does not
+/// flow again.
+fn set_list_start(d: &mut vectorcraft_doc::Document, id: NodeId, i: usize, start: Option<u32>) -> bool {
+    let other = |t: &vectorcraft_doc::TextObject| t.para_at(i).list.is_some_and(|l| l.start != start);
+    if !matches!(d.node(id).map(|node| &node.kind), Some(NodeKind::Text(t)) if other(t)) {
+        return false;
+    }
+    let Some(NodeKind::Text(t)) = d.node_mut(id).map(|node| &mut node.kind) else { return false };
+    t.edit_paras(Some(i..i + 1), |p| {
+        if let Some(l) = p.list.as_mut() {
+            l.start = start;
+        }
+    });
+    super::typecmd::refresh_bounds(t);
+    true
+}
+
+/// Gives the parts of paragraphs that go on from the frame before, and that were restyled since `before`, the number
+/// that their paragraph has where it begins. The later part of a paragraph restyled in two frames gives the paragraph
+/// its style when the story flows again, which would undo a number that was set or taken away where it begins.
+fn continue_list_starts(before: &vectorcraft_doc::Document, d: &mut vectorcraft_doc::Document) {
+    let mut parts = vec![];
+    for thread in d.text_threads.iter().filter(|thread| super::threads::frames_changed(before, d, thread)) {
+        // The number of the paragraph that the frame before ends in.
+        let mut start = None;
+        for id in thread {
+            let Some(t) = super::threads::text_of(d, *id) else { continue };
+            // A part that was not restyled takes the paragraph's style from where it begins, so it is left alone.
+            let restyled = || super::threads::text_of(before, *id).is_some_and(|old| old.para_at(0) != t.para_at(0));
+            if t.first_para_continues && restyled() {
+                parts.push((*id, start));
+            }
+            let last = t.paragraph_count() - 1;
+            // A frame that holds only a part of the paragraph passes its number on.
+            if last > 0 || !t.first_para_continues {
+                start = t.para_at(last).list.and_then(|l| l.start);
+            }
+        }
+    }
+    for (id, start) in parts {
+        set_list_start(d, id, 0, start);
+    }
+}
+
+/// Gives list paragraph `at` (a type object and the paragraph's index) the number of `list_start`, as
+/// [`list_start_param`] reads it, and then the parts of paragraphs restyled since `before` the number their paragraph
+/// has ([`continue_list_starts`]). Returns whether the paragraph `at` had another number.
+fn give_list_start(
+    before: &vectorcraft_doc::Document,
+    d: &mut vectorcraft_doc::Document,
+    list_start: Option<Option<u32>>,
+    at: Option<(NodeId, usize)>,
+) -> bool {
+    let Some(start) = list_start else { return false };
+    let changed = start.is_some() && at.is_some_and(|(id, i)| set_list_start(d, id, i, start));
+    continue_list_starts(before, d);
+    changed
+}
+
+/// Gives the type objects among `ids` the anti-aliasing method `v`. Returns whether one had another method: type that
+/// has it already is left alone, so its story does not flow again.
+fn set_anti_alias(d: &mut vectorcraft_doc::Document, ids: &[NodeId], v: vectorcraft_doc::text::TypeAntiAlias) -> bool {
+    let mut changed = false;
+    for id in ids {
+        if !matches!(d.node(*id).map(|n| &n.kind), Some(NodeKind::Text(t)) if t.anti_alias != v) {
+            continue;
+        }
+        if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
+            t.anti_alias = v;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Set the Warichu and Warichu Settings of `st` that are given: Warichu on or off, Lines, Line Gap
 /// (in the type's own units), Scale, Alignment and the Line Breaking Options (`breaks`: characters
 /// before and after a break).
@@ -730,6 +872,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         C,
     )?;
     let numbers = format_numbers(p, C)?;
+    let markers = MarkerPositions::read(p, C)?;
     let num = |k: &str| numbers.get(k).copied();
     let flag = |k: &str| p.get(k).and_then(Value::as_bool);
     let kerning = match crate::cmd::given(p, "kerning") {
@@ -761,6 +904,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         "leftIndent",
         "rightIndent",
         "firstLineIndent",
+        "leftIndentPosition",
+        "firstLinePosition",
         "spaceBefore",
         "spaceAfter",
         "list",
@@ -980,7 +1125,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
     let list_level = list_level_param(p, C)?;
     // …and `startNumber` or `restartNumbering` the number of the first numbered paragraph.
     let list_start = list_start_param(p, C)?;
-    let indents_given = num("leftIndent").is_some() || num("firstLineIndent").is_some();
+    let indents_given = num("leftIndent").is_some() || num("firstLineIndent").is_some() || markers.any();
     let word_spacing = spacing_param(p, "wordSpacing", JustificationOptions::WORD_SPACING, C)?;
     let letter_spacing = spacing_param(p, "letterSpacing", JustificationOptions::LETTER_SPACING, C)?;
     let glyph_scaling = spacing_param(p, "glyphScaling", JustificationOptions::GLYPH_SCALING, C)?;
@@ -1093,26 +1238,28 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             st.font_height_reference = v;
         }
     };
+    let list_off = list == Some("none") || bullet == Some(None) || number == Some(None);
     // The list settings of one paragraph: `list`, `bullet`, `number`, `listAlign` and `listLevel`.
     let lists = |para: &mut vectorcraft_doc::ParaStyle| {
         if list.is_some() || bullet.is_some() || number.is_some() {
-            let on = list != Some("none") && bullet != Some(None) && number != Some(None);
             let had = para.list;
             // A numbered list for list "number", or without `list` for a number style.
             let numbered = list == Some("number") || (list.is_none() && number.is_some());
             // The list's other settings (the marker's alignment) stay as they were.
             // A paragraph made bulleted keeps no number of its own.
-            para.list = on.then(|| vectorcraft_doc::text::ParaList {
+            para.list = (!list_off).then(|| vectorcraft_doc::text::ParaList {
                 bullet: bullet.flatten().or(had.map(|l| l.bullet)).unwrap_or_default(),
                 number: numbered.then(|| number.flatten().or(had.and_then(|l| l.number)).unwrap_or_default()),
                 start: had.and_then(|l| l.start).filter(|_| numbered),
                 ..had.unwrap_or_default()
             });
-            // A paragraph that joins a list with no left or first-line indent gets a
-            // hanging indent, unless the call sets an indent.
-            if on && had.is_none() && !indents_given && para.left_indent == 0.0 && para.first_line_indent == 0.0 {
-                para.left_indent = vectorcraft_doc::text::LIST_HANGING_INDENT;
-                para.first_line_indent = -vectorcraft_doc::text::LIST_HANGING_INDENT;
+            // A paragraph leaving its list loses the exact hanging indent before supplied
+            // indents apply. A paragraph joining a list gets the hanging indent only if both
+            // indents are zero and the call supplies neither.
+            match (had.is_some(), list_off) {
+                (true, true) => para.remove_list_indent(),
+                (false, false) if !indents_given => para.add_list_indent(),
+                _ => {}
             }
         }
         if let Some(l) = para.list.as_mut() {
@@ -1135,8 +1282,11 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         let (mut start_with_text, mut start_first) = (None, None);
         let out_of_order_error = |name: &str| bad(C, format!("`{name}`: Minimum must not exceed Desired, nor Desired Maximum"));
         for id in &ids {
-            let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            let before = t.clone();
+            // The change is made on a copy, so the type that stays as it was stays the same node: a story flows again
+            // when a node of it is another one.
+            let Some(NodeKind::Text(before)) = d.node(*id).map(|n| &n.kind) else { continue };
+            let mut edited = before.clone();
+            let t = &mut edited;
             let baseline_shift = num("baselineShift").map(|v| super::typecmd::local_type_value(t, v, BASELINE_SHIFTS, false, C)).transpose()?;
             let h_scale = num("hScale").map(|v| super::typecmd::local_type_value(t, v, CHAR_SCALES, true, C)).transpose()?;
             let local = |v: Option<f64>| v.map(|v| super::typecmd::local_type_value(t, v, (-1296.0, 1296.0), false, C)).transpose();
@@ -1146,6 +1296,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             super::typecmd::style_chars(t, range, |st| chars(st, baseline_shift, h_scale, tcy, gap));
             let span = super::typecmd::para_span(range, t);
             let paras = |para: &mut vectorcraft_doc::ParaStyle, out_of_order: &mut Option<&'static str>| {
+                let was = (para.laid_out_left_indent(), para.first_line_indent);
+                lists(para);
                 if let Some(v) = num("leftIndent") {
                     para.left_indent = v;
                 }
@@ -1161,7 +1313,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(v) = num("spaceAfter") {
                     para.space_after = v;
                 }
-                lists(para);
+                // After the list, whose level's indent the positions include.
+                markers.set(para, was);
                 if let Some(v) = flag("hyphenate") {
                     para.hyphenate = v;
                 }
@@ -1256,23 +1409,16 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 _ => {}
             }
-            super::typecmd::refresh_bounds(t);
-            changed |= *t != before;
+            if t != before {
+                super::typecmd::refresh_bounds(t);
+                if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
+                    *t = edited;
+                }
+                changed = true;
+            }
             para_change = Some(paras);
         }
-        if let Some(Some(n)) = list_start
-            && let Some((id, i)) = start_with_text.or(start_first)
-            && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|node| &mut node.kind)
-        {
-            let before = t.clone();
-            t.edit_paras(Some(i..i + 1), |p| {
-                if let Some(l) = p.list.as_mut() {
-                    l.start = Some(n);
-                }
-            });
-            super::typecmd::refresh_bounds(t);
-            changed |= *t != before;
-        }
+        changed |= give_list_start(&s.doc()?.doc, d, list_start, start_with_text.or(start_first));
         // Graph labels keep a change made to all of their text through the graph being drawn again.
         if range.is_none() {
             let (shift, scale) = (num("baselineShift"), num("hScale"));
@@ -1287,12 +1433,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if let Some(v) = anti_alias {
-            for id in &ids {
-                if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                    changed |= t.anti_alias != v;
-                    t.anti_alias = v;
-                }
-            }
+            changed |= set_anti_alias(d, &ids, v);
             // Graph labels keep the method through the graph being drawn again.
             changed |= super::graph::capture_label_anti_alias(d, &ids, v);
         }
@@ -1562,13 +1703,19 @@ pub(crate) fn font_reflow_selection(s: &Session) -> Option<(NodeId, usize, usize
 /// selected characters where the Type tool cannot select them.
 pub const FONT_REFLOW_SELECTION_WARNING: &str = "The selected characters moved to another frame when the type was laid out again. Select them again.";
 
-/// Restore the same characters after a font reflow. A partial range cannot be selected across
-/// frames, or inside a locked or hidden frame. Clear the selection in that case so the next edit
-/// cannot act on a different range or on all of the previously selected object.
+/// Restore the same characters after a font reflow → whether the selection was lost. A partial
+/// range cannot be selected across frames, or inside a locked or hidden frame. Clear the selection
+/// in that case so the next edit cannot act on a different range or on all of the previously
+/// selected object. The selection follows the new layout ([`Session::follow_type_layout`]).
 pub(crate) fn restore_font_reflow_selection(s: &mut Session, before: Option<(NodeId, usize, usize)>) -> bool {
-    let Some((id, anchor, caret)) = before else { return false };
+    before.is_some_and(|range| s.follow_type_layout(|s| !select_reflowed(s, range)))
+}
+
+/// Selects the characters from `anchor` to `caret` of frame `id`'s story again, or clears the selection →
+/// whether they are selected.
+fn select_reflowed(s: &mut Session, (id, anchor, caret): (NodeId, usize, usize)) -> bool {
     match select_story_range_impl(s, id, anchor, caret, true) {
-        Ok(true) => return false,
+        Ok(true) => return true,
         Ok(false) => {}
         Err(error) => log::warn!("restoring the Type selection after a font change: {error}"),
     }
@@ -1584,7 +1731,7 @@ pub(crate) fn restore_font_reflow_selection(s: &mut Session, before: Option<(Nod
     if eyedropper {
         s.after_command(None);
     }
-    true
+    false
 }
 
 /// After Convert to Text inserted `inserted` (each a frame, the byte it went in at and its length),

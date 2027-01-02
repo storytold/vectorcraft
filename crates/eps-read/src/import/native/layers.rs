@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use vectorcraft_doc::cancel;
 use vectorcraft_doc::ink_names::NameLimit;
+use vectorcraft_doc::{CanvasKind, cancel};
 
 use crate::PageFonts;
 use crate::import::rgb_profile::RgbProfile;
@@ -10,10 +10,10 @@ use super::build::{
     PAGE_MOVE, Page, ReadText, alone_scale, build, build_from, build_on_page, build_weighing, build_without_page, clear_compact_masks, reid_page_art,
     same_ink, scale_symbol_art,
 };
-use super::page_on_layers::{eps_to_page, put_eps_on_layers, put_on_layers};
+use super::page_on_layers::{OnLayers, eps_to_page, put_eps_on_layers, put_on_layers};
 use super::page_pictures::wants_page_pictures;
 use super::slots::{DREW_DIFFERENTLY, LAYERS_UNREAD};
-use super::{Affine, Arc, Cow, Document, Imported, Node, NodeKind, PathData, Rect, Texts, Vec2, ai};
+use super::{Affine, Arc, Cow, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Texts, Vec2, ai};
 
 #[cfg(test)]
 thread_local! {
@@ -26,11 +26,11 @@ thread_local! {
 /// strokes around it of the page. When the file has no editing copy, `visible` as it was; when it
 /// has one that can't be used, `visible` with a warning that says why, with the swatches of the
 /// editing copy's palette ([`use_palette`]), its graphic styles ([`use_styles`]), its symbols
-/// ([`use_symbols`]) and its variable library ([`use_variables`]) when it could be read, and with
-/// the page's art on its layers when they could be read and hold that art ([`put_eps_on_layers`]), or
-/// else with its layer tree, empty, below the page's layer (#2033). A program in the
-/// legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with its art on one
-/// layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
+/// ([`use_symbols`]), its variable library ([`use_variables`]) and its perspective grid ([`use_grid`])
+/// when it could be read, and with the page's art on its layers when they could be read and hold that
+/// art ([`put_eps_on_layers`]), or else with its layer tree, empty, below the page's layer (#2033). A
+/// program in the legacy format without layers (`dsc.illustrator`, see [`program_alone`]) is read with
+/// its art on one layer; when that can't be used, the file is `visible` as it was. The program of a `.ai`
 /// (`ai_file`) in the legacy format keeps the artboard its header gives ([`Page::Program`]), its
 /// page too when its layers can't be used ([`on_header_artboard`]).
 /// The page's spot inks take the full names that private data has for them
@@ -107,7 +107,7 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
     let by = -board.origin().to_vec2();
     let old = std::mem::replace(&mut a.rect, board + by);
     for layer in &mut doc.layers {
-        place_art(Arc::make_mut(layer), &[old], &[by]);
+        place_art(Arc::make_mut(layer), &[old], &[by], &|_| None);
     }
     doc.recenter_canvas();
     for stroke in page.line_strokes.values_mut() {
@@ -118,6 +118,12 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
 
 /// Most bytes of ink names that [`restore_ink_names`] gives a page's colors: each holds a copy.
 const MAX_RESTORED_NAMES: usize = 256 << 20;
+
+/// The warning when spot inks may keep names that the file's page shortens ([`restore_page_ink_names`]).
+pub(super) const INK_NAMES_SHORT: &str = "some spot inks may keep their shortened names: not all custom colors of the file could be read";
+
+/// The warning when colors lose the link to their ink ([`restore_ink_names`]).
+pub(super) const INK_LINKS_LOST: &str = "some colors lost the link to their spot ink: the ink names take too much memory";
 
 /// Give the spot inks of `page`, whose names the file's page shortens to `limit`, the full names the
 /// private data `data` has for them ([`restore_ink_names`]). If the custom color list fills up or a
@@ -130,16 +136,17 @@ fn restore_page_ink_names(page: &mut Imported, data: &[u8], names: ai::NameEncod
     if let Some(inks) = ai::shortened_inks(data, names, limit) {
         restore_ink_names(page, &inks, MAX_RESTORED_NAMES);
     } else {
-        page.warnings.push("some spot inks may keep their shortened names: not all custom colors of the file could be read".into());
+        page.warnings.push(INK_NAMES_SHORT.into());
     }
 }
 
 /// The document `visible` of a PDF part and its `warnings`, its spot inks with the full names that
 /// the editing data `data` has for them ([`restore_page_ink_names`]).
-fn with_ink_names(visible: Document, warnings: Vec<String>, data: &[u8], names: ai::NameEncoding) -> (Document, Vec<String>) {
-    let mut page = Imported { document: visible, warnings, preview: false, line_strokes: HashMap::new() };
+fn with_ink_names(visible: Document, mut warnings: Vec<String>, data: &[u8], names: ai::NameEncoding) -> (Document, Vec<String>) {
+    let mut page = Imported { document: visible, warnings: Vec::new(), preview: false, line_strokes: HashMap::new() };
     restore_page_ink_names(&mut page, data, names, NameLimit::PDF);
-    (page.document, page.warnings)
+    add_notes(&mut warnings, page.warnings);
+    (page.document, warnings)
 }
 
 /// Give the spot inks of `page` whose names `inks` lists (shortened → full, [`ai::shortened_inks`])
@@ -175,7 +182,7 @@ fn restore_ink_names(page: &mut Imported, inks: &HashMap<String, String>, mut ro
         vectorcraft_doc::swatches::map_shared_solid_paints(stroke, &mut restore);
     }
     if lost_links {
-        page.warnings.push("some colors lost the link to their spot ink: the ink names take too much memory".into());
+        page.warnings.push(INK_LINKS_LOST.into());
     }
 }
 
@@ -235,6 +242,7 @@ fn on_its_page(
         let style_inks = use_styles(data, &mut v.document, have, page, &mut v.warnings, &mut read);
         use_symbols(data, &mut v.document, own_palette, page, &style_inks, &mut v.warnings, &mut read);
         use_variables(data, &mut v.document, &mut v.warnings, &mut read);
+        use_grid(data, &mut v.document, page);
         add_notes(&mut v.warnings, read.notes());
     }
     if let Some((left_empty, notes)) = on_layers {
@@ -318,20 +326,22 @@ fn layer_tree(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// [`vectorcraft_pdf::is_inks_note`], when no art of the PDF part comes in with the layers and the
 /// layers' own art lost none of the inks it mixes), then the layers' notes, or a note saying why the
 /// layers weren't read when the editing data can't be decompressed or its layers can't be read. The
-/// flag returned is `true` when the document is the one read from
-/// the layers; else the document is `visible`, its pages moved by `place_pages` when the editing
-/// data was decompressed but its layers can't be read, and its swatches, brushes, graphic styles,
-/// symbols and variables those of the editing data's palette ([`use_palette`]), brushes
-/// ([`use_brushes`]), styles ([`use_styles`]), symbols ([`use_symbols`]) and variable library
-/// ([`use_variables`]) when it was decompressed: a graphic style library or a symbol library, which
-/// has no layers, opens with its styles or its symbols, and editing data with no layers opens
-/// on the page of its active artboard under the checks of `place_pages`. `outlined`: the PDF part's type was
-/// read as outlines (a file whose type shows then comes in as its PDF part).
+/// flag returned is `true` when the document is the one read from the layers; else the document is
+/// `visible`, its pages moved by `place_pages` when the editing data was decompressed but its layers
+/// can't be read, and its swatches, brushes, graphic styles, symbols, variables and perspective grid
+/// those of the editing data's palette ([`use_palette`]), brushes ([`use_brushes`]), styles
+/// ([`use_styles`]), symbols ([`use_symbols`]), variable library ([`use_variables`]) and grid
+/// ([`use_grid`]) when it was decompressed: a graphic style library or a symbol library, which has no
+/// layers, opens with its styles or its symbols, and editing data with no layers opens on the page of
+/// its active artboard under the checks of `place_pages`. `outlined`: the PDF part's type was read as
+/// outlines (a file whose type shows then comes in as its PDF part).
 /// `trust`: layers that draw differently from the PDF part are used all the same, with a warning.
 /// `unit`: the size in points of a unit of the PDF part's user space, its first page's `UserUnit`,
 /// by which its art came in scaled. Editing data whose artboard matches the page only in those
 /// units comes in `unit` times as large, and so does the artboard layout `place_pages` takes from
-/// it. Names that aren't UTF-8 are read as Windows-1252 ([`layered_ai_from`]).
+/// it. When it matches only at the large canvas scale that it declares, both come in that many times as
+/// large. A layout that would reach beyond the canvas at that size leaves the pages in a row, and a note says
+/// so. Names that aren't UTF-8 are read as Windows-1252 ([`layered_ai_from`]).
 /// Cancellation stops recovery of the editing copy.
 pub fn layered_ai(
     private: &[u8],
@@ -363,18 +373,15 @@ pub fn layered_ai_from(
 pub fn layered_ai_with_mismatch(
     layers: AiLayers,
     visible: Document,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
     outlined: bool,
     trust: bool,
     unit: f64,
     names: ai::NameEncoding,
 ) -> Result<(Document, Vec<String>, bool, bool), String> {
     cancel::check().map_err(|e| e.to_string())?;
-    let unread = |mut warnings: Vec<String>, why: &str| {
-        warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
-        warnings
-    };
-    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, mut pdf_part } = layers;
+    let srgb_but = pdf_part.srgb_but.take();
     let (page, bounding_source) = match page_frame {
         AiPageFrame::Artboard => (Page::Artboard, None),
         AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
@@ -383,83 +390,17 @@ pub fn layered_ai_with_mismatch(
     let data = match data {
         Ok(data) => data,
         Err(why) => {
-            let warnings = unread(warnings, &why);
+            note_layers(&mut warnings, Some(&why), None);
             cancel::check().map_err(|e| e.to_string())?;
             return Ok((visible, warnings, false, false));
         }
     };
-    let (visible, warnings) = with_ink_names(visible, warnings, &data, names);
+    let (mut visible, mut warnings) = with_ink_names(visible, warnings, &data, names);
+    let copy = EditingCopy { data: &data, names, page_widths: &page_widths, pdf_part: &pdf_part, trim: pdf_trim.as_deref(), unit };
     if !has_layers(&data) {
-        let (mut visible, mut warnings) = (visible, warnings);
-        let (boards, active) = ai::artboards(&data, &mut ai::Names::default());
-        if board_scale(&boards, &visible, unit).is_some() {
-            visible.opened_artboard = active_page(active, &visible);
-        }
-        let mut read = ai::Names::new(names);
-        let have = visible.patterns.len();
-        let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
-        use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
-        let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
-        use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut warnings, &mut read);
-        use_variables(&data, &mut visible, &mut warnings, &mut read);
-        add_notes(&mut warnings, read.notes());
-        cancel::check().map_err(|e| e.to_string())?;
+        copy.give_to(&mut visible, &mut warnings, &mut text, false, None)?;
         return Ok((visible, warnings, false, false));
     }
-    // The PDF part, its pages placed and named as the editing data's artboards are, when the
-    // layers can't be used (`why`).
-    let from_pdf_part = |mut visible: Document, mut warnings: Vec<String>, text: &mut ReadText, why: &str, layers_read: bool| {
-        #[cfg(test)]
-        PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
-        let mut read = ai::Names::new(names);
-        let mut board_names = ai::Names::new(names);
-        let (boards, active) = ai::artboards(&data, &mut board_names);
-        if place_pages(&boards, active, &mut visible, unit) {
-            read.absorb(board_names);
-        }
-        // The editing data's layers and locks, read again only here (and only when its layers could be
-        // read): the layers read below are spent on the editable document, which most files open as.
-        let mut on_layers = None;
-        let mut layer_notes = Vec::new();
-        if layers_read {
-            match ai::read_locks(&data, names) {
-                Ok(layers) => {
-                    on_layers = put_on_layers(&mut visible, &layers, text.texts(&data, &page_widths), unit);
-                    if on_layers.is_some() {
-                        layer_notes = layers.warnings;
-                    } else {
-                        let private_layers: Vec<LockTree> = layers.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
-                        apply_private_layer_locks(&mut visible.layers, &private_layers);
-                    }
-                }
-                Err(_) if cancel::is_cancelled() => return Err(cancel::Cancelled.to_string()),
-                Err(_) => {}
-            }
-        }
-        let have = visible.patterns.len();
-        let own_palette = use_palette(&data, &mut visible, &mut warnings, &mut read);
-        use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
-        let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
-        let mut all = match on_layers {
-            None => unread(warnings, why),
-            Some(left_empty) => {
-                warnings.push(if left_empty {
-                    format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}")
-                } else {
-                    format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}")
-                });
-                warnings
-            }
-        };
-        use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut all, &mut read);
-        use_variables(&data, &mut visible, &mut all, &mut read);
-        add_notes(&mut all, read.notes());
-        add_legacy_name_notes(&mut all, layer_notes);
-        cancel::check().map_err(|e| e.to_string())?;
-        Ok((visible, all, false))
-    };
     // The layers read, with the widths the PDF part gives the characters of its fonts.
     let read = || {
         ai::read_over_page(&data, false, names).map(|mut structure| {
@@ -476,8 +417,7 @@ pub fn layered_ai_with_mismatch(
     // to it, to be compared with them and to come in among them. The page as it was read stays for
     // when the layers aren't used.
     let profile = structure.as_ref().ok().and_then(|s| RgbProfile::of(&s.doc));
-    let in_profile = srgb_but.zip(profile.as_ref()).map(|(numbers, profile)| {
-        let (numbers, apart) = *numbers;
+    let in_profile = srgb_but.zip(profile.as_ref()).map(|((numbers, apart), profile)| {
         let mut converted = apart.map_or_else(|| visible.clone(), |page| with_ink_names(*page, vec![], &data, names).0);
         profile.convert_page(&mut converted, &numbers);
         converted
@@ -508,7 +448,7 @@ pub fn layered_ai_with_mismatch(
             build_weighing(
                 structure,
                 &data,
-                Some(visible_page),
+                Some((visible_page, &pdf_part.art_pages)),
                 None,
                 page,
                 outlined,
@@ -578,9 +518,170 @@ pub fn layered_ai_with_mismatch(
             Ok((done, all, true, false))
         }
         Err(why) => {
-            let (doc, notes, read) = from_pdf_part(visible, warnings, &mut text, &why, layers_read)?;
-            Ok((doc, notes, read, visual_mismatch))
+            #[cfg(test)]
+            PDF_PART_RECOVERIES.with(|count| count.set(count.get() + 1));
+            copy.give_to(&mut visible, &mut warnings, &mut text, layers_read, Some(&why))?;
+            Ok((visible, warnings, false, visual_mismatch))
         }
+    }
+}
+
+/// The editing data of a `.ai` whose PDF part comes in, in place of the layers of that data, and what is
+/// known of that part.
+struct EditingCopy<'a> {
+    data: &'a [u8],
+    /// The encoding of names that aren't UTF-8.
+    names: ai::NameEncoding,
+    page_widths: &'a vectorcraft_pdf::PageWidths,
+    pdf_part: &'a PdfPart,
+    trim: Option<&'a PdfTrim>,
+    /// The size in points of a unit of the first page's user space.
+    unit: f64,
+}
+
+impl EditingCopy<'_> {
+    /// Give the PDF part `visible`, with its notes `warnings`, what [`layered_ai`] says it takes from this
+    /// data: the sizes of its type, its layers or their locks ([`Self::put_on_layers`]) when the layers can
+    /// be read (`layers_read`), its artboards, its swatches and the other parts of the document beside the
+    /// art. Data without layers gives no layers, and of its artboards only which is the active one. `why`:
+    /// as [`note_layers`] takes it. `text`: as far as it was read from this data. An error only when the
+    /// import was canceled.
+    fn give_to(
+        &self,
+        visible: &mut Document,
+        warnings: &mut Vec<String>,
+        text: &mut ReadText,
+        layers_read: bool,
+        why: Option<&str>,
+    ) -> Result<(), String> {
+        let Self { data, unit, trim, .. } = *self;
+        let canvas = ai::canvas_scale(data);
+        // How many points a unit of the data can be on the pages, when it isn't one.
+        let units = [unit, canvas];
+        let page_units = if self.pdf_part.page_units.is_empty() { std::slice::from_ref(&self.unit) } else { &self.pdf_part.page_units };
+        recover_type_sizes(visible, text, data, self.page_widths, &ai::data_units(page_units, canvas));
+        let has_layers = has_layers(data);
+        // The pages are still in a row, where none lies over another: the artboards may overlap.
+        let (mut on_layers, layer_notes) = if has_layers && layers_read { self.put_on_layers(visible, text, units)? } else { (None, Vec::new()) };
+        let mut read = ai::Names::new(self.names);
+        let mut board_names = ai::Names::new(self.names);
+        let (boards, active) = ai::artboards(data, &mut board_names);
+        let page_of = on_layers.as_mut().map(|on: &mut OnLayers| std::mem::take(&mut on.page_of)).unwrap_or_default();
+        let drew = |n: &Node| page_that_drew(n, &page_of, &self.pdf_part.art_pages);
+        let placed = if has_layers { place_pages(&boards, active, visible, units, &drew) } else { None };
+        if placed.is_some() {
+            read.absorb(board_names);
+        } else if !has_layers && board_scale(&boards, visible, units).is_some() {
+            visible.opened_artboard = active_page(active, visible);
+        }
+        let have = visible.patterns.len();
+        let own_palette = use_palette(data, visible, warnings, &mut read);
+        use_brushes(data, visible, have, warnings, &mut read);
+        let page = LibraryPage::Pdf { unit, boards: &boards, trim };
+        let style_inks = use_styles(data, visible, have, page, warnings, &mut read);
+        if has_layers {
+            note_layers(warnings, why, on_layers.as_ref());
+            // A PDF part imported again has the notes of the first time.
+            warnings.retain(|note| note != PAGES_IN_A_ROW);
+            if placed == Some(false) {
+                warnings.push(PAGES_IN_A_ROW.to_string());
+            }
+        }
+        use_symbols(data, visible, own_palette, page, &style_inks, warnings, &mut read);
+        use_variables(data, visible, warnings, &mut read);
+        // The grid can be on any of several artboards: it comes in when each page lies where its artboard is with
+        // the trim box at one place in all pages, and the pages were placed at the scale of the grid, which is
+        // that of their trim boxes.
+        let pages = board_scale(&boards, visible, units).filter(|_| !self.pdf_part.trims_apart);
+        let in_place = |k: f64| pages == Some(k) && page_moves(&boards, visible, k).iter().all(|v| v.hypot() <= 0.5);
+        let trim_sizes = trim.and_then(|t| t.sizes.as_deref());
+        if boards.len() <= 1 || page_scale(visible, unit, canvas, &boards, trim_sizes).is_some_and(in_place) {
+            use_grid(data, visible, page);
+        }
+        add_notes(warnings, read.notes());
+        add_legacy_name_notes(warnings, layer_notes);
+        cancel::check().map_err(|e| e.to_string())
+    }
+
+    /// Put the art of `visible` on the layers of this data, read again for it, or give the layers of
+    /// `visible` the locks of those. `units`: as [`put_on_layers`] takes them. Returns how the art went on
+    /// the layers, when it did, and the notes of reading them. An error only when the import was canceled.
+    fn put_on_layers(&self, visible: &mut Document, text: &mut ReadText, units: [f64; 2]) -> Result<(Option<OnLayers>, Vec<String>), String> {
+        let layers = match ai::read_locks(self.data, self.names) {
+            Ok(layers) => layers,
+            Err(_) if cancel::is_cancelled() => return Err(cancel::Cancelled.to_string()),
+            Err(_) => return Ok((None, Vec::new())),
+        };
+        let texts = text.texts(self.data, self.page_widths);
+        let on_layers = put_on_layers(visible, &self.pdf_part.art_pages, &layers, texts, units);
+        if on_layers.is_none() {
+            apply_layer_locks(visible, &layers);
+            return Ok((None, Vec::new()));
+        }
+        Ok((on_layers, layers.warnings))
+    }
+}
+
+/// The PDF part `visible` of a `.ai`, imported again after [`layered_ai_from`] opened the file as that part,
+/// with what that took from the editing copy `layers` ([`EditingCopy::give_to`]), taken again. `warnings`:
+/// the notes of both imports and of the first time, returned with the notes that `visible` adds. `unit` and
+/// `names`: as in [`layered_ai_from`]. Without a copy that can be decoded, `visible` as it is. An error only
+/// when the import was canceled.
+pub fn ai_pdf_part_again(
+    layers: Option<AiLayers>,
+    visible: Document,
+    mut warnings: Vec<String>,
+    unit: f64,
+    names: ai::NameEncoding,
+) -> Result<(Document, Vec<String>), String> {
+    let Some(AiLayers { data: Ok(data), mut text, page_widths, pdf_trim, pdf_part, .. }) = layers else {
+        note_layers(&mut warnings, None, None);
+        cancel::check().map_err(|e| e.to_string())?;
+        return Ok((visible, warnings));
+    };
+    let (mut visible, mut warnings) = with_ink_names(visible, warnings, &data, names);
+    let copy = EditingCopy { data: &data, names, page_widths: &page_widths, pdf_part: &pdf_part, trim: pdf_trim.as_deref(), unit };
+    copy.give_to(&mut visible, &mut warnings, &mut text, true, None)?;
+    Ok((visible, warnings))
+}
+
+/// Say in `warnings` that the layers of the editing data aren't used because of `why`, and what the layers
+/// of the document are: those with the PDF part's art on them (`on_layers`), or that part's own. Without
+/// `why`, for a PDF part imported again, the note that is there says what they are now.
+fn note_layers(warnings: &mut Vec<String>, why: Option<&str>, on_layers: Option<&OnLayers>) {
+    let left_empty = on_layers.is_some_and(|on| on.left_empty);
+    let after = if let Some(why) = why {
+        // Each is a whole message, as a translation has it.
+        if left_empty {
+            warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}"));
+        } else if on_layers.is_some() {
+            warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}"));
+        } else {
+            warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
+        }
+        warnings.len()
+    } else {
+        warnings.retain(|note| note != PAGES_APART);
+        let Some((at, note)) = warnings.iter_mut().enumerate().find(|(_, note)| note.starts_with(LAYERS_UNREAD)) else { return };
+        let Some(end) = note.rfind(FROM_PDF_PART).or_else(|| note.rfind(HOLD_PAGE_ART)) else { return };
+        note.truncate(end);
+        note.push_str(if on_layers.is_some() { HOLD_PAGE_ART } else { FROM_PDF_PART });
+        if left_empty {
+            note.push_str(LEFT_EMPTY);
+        }
+        at + 1
+    };
+    if on_layers.is_some_and(|on| on.pages_apart) {
+        warnings.insert(after, PAGES_APART.to_string());
+    }
+}
+
+/// Recovers font sizes and character scales from the editing data using the PDF part's page units.
+fn recover_type_sizes(visible: &mut Document, text: &mut ReadText, data: &[u8], page_widths: &vectorcraft_pdf::PageWidths, units: &[f64]) {
+    if crate::holds_sized_type(visible)
+        && let Some(texts) = text.texts(data, page_widths)
+    {
+        texts.recover_page_sizes(visible, units);
     }
 }
 
@@ -594,43 +695,21 @@ pub(crate) const HOLD_PAGE_ART: &str = "they hold the art of its PDF part";
 /// What follows [`HOLD_PAGE_ART`] when a layer that the PDF part doesn't draw had art.
 const LEFT_EMPTY: &str = ", and the layers that part doesn't draw come in empty";
 
+/// The note that follows when some pages of the PDF part keep a layer of their own over those
+/// ([`OnLayers::pages_apart`]).
+pub(crate) const PAGES_APART: &str =
+    "the art of some pages wasn't matched with the file's layers: each of those pages comes in on a layer of its own";
+
+/// The note when the pages of the PDF part stay in a row ([`place_pages`]).
+pub(crate) const PAGES_IN_A_ROW: &str =
+    "the artboards come in side by side: in the file's own layout, an artboard or its art would lie beyond the canvas";
+
 /// The end of the [`LAYERS_UNREAD`] note of an EPS, or of a `.ai` in the legacy format, when its page's art
 /// is on the layers of its editing data ([`put_eps_on_layers`]).
 pub(crate) const HOLD_EPS_ART: &str = "they hold the art of its page";
 
 /// What follows [`HOLD_EPS_ART`] when a layer that the page doesn't draw had art.
 pub(crate) const EPS_LEFT_EMPTY: &str = ", and the layers its page doesn't draw come in empty";
-
-/// The PDF part `visible` of a `.ai`, imported again after [`layered_ai_from`] opened the file as that part
-/// with the notes `warnings`: its art goes on the layers of the editing copy that `private` decodes, as it
-/// did then, or the note on them says that they come from the PDF part. `unit` and `names` as there. Does
-/// nothing, and decodes nothing, when the notes don't say that the art went on those layers.
-pub fn put_back_on_layers(
-    private: impl FnOnce() -> Option<Vec<u8>>,
-    visible: &mut Document,
-    warnings: &mut Vec<String>,
-    unit: f64,
-    names: ai::NameEncoding,
-) {
-    let on_layers = |note: &str| if note.starts_with(LAYERS_UNREAD) { note.rfind(HOLD_PAGE_ART) } else { None };
-    let Some((note, end)) = warnings.iter_mut().find_map(|note| on_layers(note).map(|end| (note, end))) else { return };
-    let put = private().and_then(|data| {
-        let layers = ai::read_locks(&data, names).ok()?;
-        let left_empty = put_on_layers(visible, &layers, Texts::read(&data).as_ref(), unit)?;
-        Some((left_empty, layers.warnings))
-    });
-    note.truncate(end);
-    match put {
-        Some((left_empty, notes)) => {
-            note.push_str(HOLD_PAGE_ART);
-            if left_empty {
-                note.push_str(LEFT_EMPTY);
-            }
-            add_legacy_name_notes(warnings, notes);
-        }
-        None => note.push_str(FROM_PDF_PART),
-    }
-}
 
 /// Is there an envelope of type (one whose contents hold type) in `nodes` or what they hold?
 fn holds_type_envelope(nodes: &[Arc<Node>]) -> bool {
@@ -689,6 +768,12 @@ fn unique_name_pairs<T: std::ops::Deref<Target = Node>>(vis_nodes: &[T], priv_no
         }
     }
     pairs
+}
+
+/// Apply the locks of the layers of `data`, a file's editing data as read, to those of `visible`, its PDF part.
+fn apply_layer_locks(visible: &mut Document, data: &ai::Structure) {
+    let private_layers: Vec<LockTree> = data.doc.layers.iter().map(|l| LockTree::from_node(l)).collect();
+    apply_private_layer_locks(&mut visible.layers, &private_layers);
 }
 
 /// Apply lock states from private data layers to visible PDF layers.
@@ -767,7 +852,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
-                srgb_but: None,
+                pdf_part: Box::default(),
             });
         }
     };
@@ -780,7 +865,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
+            pdf_part: Box::default(),
         });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
@@ -795,7 +880,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
                 page_widths,
                 page_frame: AiPageFrame::Artboard,
                 pdf_trim: None,
-                srgb_but: None,
+                pdf_part: Box::default(),
             });
         }
     };
@@ -818,7 +903,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
+            pdf_part: Box::default(),
         });
     }
     match build_without_page(structure, &data, pages, unit, &mut text, fonts) {
@@ -831,7 +916,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
+            pdf_part: Box::default(),
         }),
         Err(structure) => Err(AiLayers {
             data: Ok(data),
@@ -841,7 +926,7 @@ pub fn ai_layers_alone_decoded_with_fonts(
             page_widths,
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
+            pdf_part: Box::default(),
         }),
     }
 }
@@ -870,8 +955,21 @@ pub struct AiLayers {
     text: Box<ReadText>,
     /// The widths the PDF part gives the characters of its fonts ([`Self::with_page_widths`]).
     page_widths: vectorcraft_pdf::PageWidths,
-    /// How the PDF part's RGB colors came in, and the page with them ([`Self::with_srgb_but`]).
-    srgb_but: Option<Box<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>>,
+    /// What the import of the PDF part tells about its art.
+    pdf_part: Box<PdfPart>,
+}
+
+/// What the import of a `.ai`'s PDF part tells about its art.
+#[derive(Default)]
+struct PdfPart {
+    /// How its RGB colors came in, and the page with them ([`AiLayers::with_srgb_but`]).
+    srgb_but: Option<(vectorcraft_pdf::RgbNumbers, Option<Box<Document>>)>,
+    /// The page that drew each of its objects ([`AiLayers::with_art_pages`]).
+    art_pages: vectorcraft_pdf::ArtPages,
+    /// The units of its pages ([`AiLayers::with_page_units`]), empty when they aren't known.
+    page_units: Vec<f64>,
+    /// Whether the trim box isn't at one place in its pages ([`AiLayers::with_trims_apart`]).
+    trims_apart: bool,
 }
 
 struct AlonePageFrames {
@@ -911,7 +1009,7 @@ impl AiLayers {
             page_widths: Default::default(),
             page_frame: AiPageFrame::Artboard,
             pdf_trim: None,
-            srgb_but: None,
+            pdf_part: Box::default(),
         }
     }
 
@@ -920,7 +1018,21 @@ impl AiLayers {
     /// the page those numbers are for, when it isn't the document that came in
     /// ([`vectorcraft_pdf::ImportReport::apart`]).
     pub fn with_srgb_but(mut self, srgb_but: Option<vectorcraft_pdf::RgbNumbers>, apart: Option<Box<Document>>) -> Self {
-        self.srgb_but = srgb_but.map(|numbers| Box::new((numbers, apart)));
+        self.pdf_part.srgb_but = srgb_but.map(|numbers| (numbers, apart));
+        self
+    }
+
+    /// The page that drew each object of the PDF part ([`vectorcraft_pdf::ImportReport::art_pages`]). An object
+    /// whose page isn't known is taken for the page with most of it.
+    pub fn with_art_pages(mut self, art_pages: vectorcraft_pdf::ArtPages) -> Self {
+        self.pdf_part.art_pages = art_pages;
+        self
+    }
+
+    /// Whether the trim box is at another place in one page of the PDF part than in the first
+    /// ([`vectorcraft_pdf::ImportReport::trims_apart`]).
+    pub fn with_trims_apart(mut self, apart: bool) -> Self {
+        self.pdf_part.trims_apart = apart;
         self
     }
 
@@ -963,16 +1075,23 @@ impl AiLayers {
     }
 
     /// The editing copy with `page_widths`, the widths the file's PDF part gives the characters of
-    /// its fonts ([`vectorcraft_pdf::Opened::page_widths`]): type whose font record keeps no
-    /// version is set in the installed copy of its font that sets them at those widths, where
-    /// several copies answer to its name. The layers read before take them too, and a text document
-    /// read before is read again with them, since its fonts are found once, with the widths they had
-    /// then.
+    /// its fonts ([`vectorcraft_pdf::Opened::page_widths`]). The widths can select the first
+    /// matching face when the font record gives no version, or the only matching face of the
+    /// recorded version when the search is complete. Layers already read also receive these
+    /// widths, and the text document is read again to select its fonts with them.
     pub fn with_page_widths(mut self, page_widths: vectorcraft_pdf::PageWidths) -> Self {
         if let Some(Ok(structure)) = &mut self.structure {
             structure.page_widths = page_widths.clone();
         }
-        Self { page_widths, text: Box::default(), ..self }
+        self.page_widths = page_widths;
+        self.text = Box::default();
+        self
+    }
+
+    /// Sets the user-space units in points for text size recovery from the PDF pages.
+    pub fn with_page_units(mut self, page_units: Vec<f64>) -> Self {
+        self.pdf_part.page_units = page_units;
+        self
     }
 }
 
@@ -1012,10 +1131,25 @@ pub fn ai_named_artboard(active: usize, doc: &Document) -> Option<u32> {
 /// the notes on them.
 fn use_variables(data: &[u8], doc: &mut Document, warnings: &mut Vec<String>, names: &mut ai::Names) {
     let read = ai::variables(data, names);
-    warnings.extend(read.note());
-    warnings.extend(ai::bindings_note(read.bindings.len() + read.bindings_skipped));
+    add_notes(warnings, read.note().into_iter().chain(ai::bindings_note(read.bindings.len() + read.bindings_skipped)).collect());
     if read.present {
         doc.variables = read.variables.into();
+    }
+}
+
+/// Give `doc` (a file read as its page or PDF part, in place of its layers) the perspective grid of its
+/// editing data `data` ([`ai::perspective_grid`]), where the art of that data is on `page` and as large. Data
+/// without a list of artboards has the one its header gives. Left out when the artboards of the editing data
+/// aren't the pages ([`LibraryPage::space`]), or when the page shows its art turned.
+fn use_grid(data: &[u8], doc: &mut Document, page: LibraryPage<'_>) {
+    let Some(grid) = ai::perspective_grid(data) else { return };
+    let only = grid.board.map(|board| [(String::new(), board)]);
+    let page = match (page, &only) {
+        (LibraryPage::Pdf { unit, boards: [], trim }, Some(boards)) => LibraryPage::Pdf { unit, boards, trim },
+        _ => page,
+    };
+    if let Some(space) = page.space(doc, ai::canvas_scale(data)) {
+        grid.give(doc, space);
     }
 }
 
@@ -1128,11 +1262,29 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
     }
 }
 
-/// The visible page that supplies placement and scale for the editing data's library artwork.
+/// The visible page that supplies placement and scale for the editing data's library artwork and its
+/// perspective grid.
 #[derive(Clone, Copy)]
 enum LibraryPage<'a> {
     Eps(Affine),
     Pdf { unit: f64, boards: &'a [(String, Rect)], trim: Option<&'a PdfTrim> },
+}
+
+impl LibraryPage<'_> {
+    /// The art space of the editing data, whose declared large canvas scale is `canvas`, → `doc`, the file read
+    /// as this page or PDF part. `None` when the artboards of that data aren't the PDF trim boxes
+    /// ([`page_scale`]) or the pages use different rotations or scales.
+    fn space(self, doc: &Document, canvas: f64) -> Option<Affine> {
+        match self {
+            Self::Eps(space) => Some(space * Affine::scale(canvas)),
+            Self::Pdf { unit, boards, trim } => {
+                let (_, first) = boards.first()?;
+                let k = page_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref()))?;
+                let from_trim = trim.map_or(Some(Affine::IDENTITY), |t| t.transform)?;
+                Some(from_trim * Affine::new([k, 0.0, 0.0, -k, -first.x0 * k, first.y1 * k]))
+            }
+        }
+    }
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the graphic styles of
@@ -1213,19 +1365,23 @@ fn use_styles(
     renamed
 }
 
-/// How many times as large `doc` (a file read as its PDF part) draws the art of its editing data
-/// whose declared large canvas scale is `canvas`, when it isn't 1: `unit` when the editing
-/// data's artboards are the size of the PDF trim boxes in units of `unit` points, else `canvas`
-/// when they are the trim boxes' size at that scale. Use `doc`'s page sizes without trim metadata.
+/// [`page_scale`] when it isn't 1.
 fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)], trim_sizes: Option<&[(f64, f64)]>) -> Option<f64> {
     if unit == 1.0 && canvas == 1.0 {
         return None;
     }
-    let scale = |factor| match trim_sizes {
-        Some(sizes) => board_scale_with_sizes(boards, sizes.iter().copied(), factor),
-        None => board_scale(boards, doc, factor),
-    };
-    scale(unit).or_else(|| scale(canvas)).filter(|k| *k != 1.0)
+    page_scale(doc, unit, canvas, boards, trim_sizes).filter(|k| *k != 1.0)
+}
+
+/// How many times as large `doc` (a file read as its PDF part) draws the art of its editing data
+/// whose declared large canvas scale is `canvas`: 1 when the editing data's artboards are the size of the
+/// PDF trim boxes in points, `unit` when they are in units of `unit` points, else `canvas` when they are
+/// the trim boxes' size at that scale. Use `doc`'s page sizes without trim metadata.
+fn page_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)], trim_sizes: Option<&[(f64, f64)]>) -> Option<f64> {
+    match trim_sizes {
+        Some(sizes) => board_scale_with_sizes(boards, sizes.iter().copied(), [unit, canvas]),
+        None => board_scale(boards, doc, [unit, canvas]),
+    }
 }
 
 /// `doc` (a file read as its page or PDF part, in place of its layers) with the symbols of its
@@ -1275,8 +1431,7 @@ fn use_symbols(
         limit_note,
         text_notes,
     } = read;
-    warnings.extend(guides_warning.into_iter().chain(inks_warning));
-    add_notes(warnings, swatch_warnings);
+    add_notes(warnings, guides_warning.into_iter().chain(inks_warning).chain(swatch_warnings).collect());
     add_notes(warnings, appearance_note.into_iter().chain(limit_note).chain(text_notes).map(str::to_owned).collect());
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     if let Some(k) = scale {
@@ -1391,54 +1546,72 @@ fn follow_ink(renamed: &HashMap<String, String>, link: &mut Option<String>) -> b
 
 /// How many points a unit of `boards` (the artboards of a file's editing data, in art space) is in
 /// `doc` (the file read as its PDF part: a page per artboard): 1 when there are as many artboards as
-/// pages, each the size of its page in points, or `unit` when `unit` is above 1 and each is the size
-/// of its page in units of `unit` points. `None` otherwise.
-fn board_scale(boards: &[(String, Rect)], doc: &Document, unit: f64) -> Option<f64> {
-    board_scale_with_sizes(boards, doc.artboards.iter().map(|a| (a.rect.width(), a.rect.height())), unit)
+/// pages, each the size of its page in points, else the first of `units` above 1 with which each is the
+/// size of its page in units of that many points. `None` otherwise.
+fn board_scale(boards: &[(String, Rect)], doc: &Document, units: [f64; 2]) -> Option<f64> {
+    board_scale_with_sizes(boards, doc.artboards.iter().map(|a| (a.rect.width(), a.rect.height())), units)
 }
 
-fn board_scale_with_sizes(boards: &[(String, Rect)], sizes: impl ExactSizeIterator<Item = (f64, f64)> + Clone, unit: f64) -> Option<f64> {
+/// [`board_scale`] for pages of the `sizes` given (width, height).
+fn board_scale_with_sizes(boards: &[(String, Rect)], sizes: impl ExactSizeIterator<Item = (f64, f64)> + Clone, units: [f64; 2]) -> Option<f64> {
     if boards.is_empty() || boards.len() != sizes.len() {
         return None;
     }
     let fits =
-        |k: f64| boards.iter().zip(sizes.clone()).all(|((_, b), (w, h))| (b.width() - w / k).abs() <= 0.5 && (b.height() - h / k).abs() <= 0.5);
-    if fits(1.0) {
-        Some(1.0)
-    } else if unit.is_finite() && unit > 1.0 && fits(unit) {
-        Some(unit)
-    } else {
-        None
-    }
+        |k: &f64| boards.iter().zip(sizes.clone()).all(|((_, b), (w, h))| (b.width() - w / k).abs() <= 0.5 && (b.height() - h / k).abs() <= 0.5);
+    let larger = units.into_iter().filter(|unit| unit.is_finite() && *unit > 1.0);
+    std::iter::once(1.0).chain(larger).find(fits)
+}
+
+/// How far each page of `doc` (as [`place_pages`] takes it) is from its artboard of `boards`, a unit of which
+/// is `k` points ([`board_scale`]).
+fn page_moves(boards: &[(String, Rect)], doc: &Document, k: f64) -> Vec<Vec2> {
+    let Some((_, first)) = boards.first() else { return vec![] };
+    // Art space (y up) → the document, the first artboard's top left at the origin, as `read` has it,
+    // `k` points a unit.
+    let to_doc = Affine::new([k, 0.0, 0.0, -k, -first.x0 * k, first.y1 * k]);
+    boards.iter().zip(&doc.artboards).map(|((_, b), page)| to_doc.transform_rect_bbox(*b).origin() - page.rect.origin()).collect()
 }
 
 /// The pages of `doc` (a `.ai` read as its PDF part: a page per artboard, in a row) named as
 /// `boards` (the artboards of its editing data, in art space) name them, and moved, with the art on
 /// each, to where they are, so the artboards keep their names and layout when the layers can't be
 /// read (#1068); the page of the artboard at `active` (the active one) is the active artboard. Left
-/// as they are unless there are as many artboards as pages, each the size of its page in points,
-/// or, when `unit` is above 1, each the size of its page in units of `unit` points: then the layout
-/// is drawn `unit` times as large. Whether the pages took the artboards' names.
-fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Document, unit: f64) -> bool {
-    let Some(k) = board_scale(boards, doc, unit) else { return false };
+/// as they are unless there are as many artboards as pages, each the size of its page in points or in one
+/// of `units` ([`board_scale`]): then the layout is drawn that many times as large. The pages take the
+/// names and stay in their row when that layout would put a page, or art on one, beyond the canvas
+/// ([`CanvasKind::coord_limit`]). `page_of`: the page of an object, when it is known ([`page_that_drew`]).
+/// `None` when the pages are left as they are, else whether they are where the artboards are.
+fn place_pages(
+    boards: &[(String, Rect)],
+    active: Option<usize>,
+    doc: &mut Document,
+    units: [f64; 2],
+    page_of: &dyn Fn(&Node) -> Option<usize>,
+) -> Option<bool> {
+    let k = board_scale(boards, doc, units)?;
     for ((name, _), a) in boards.iter().zip(&mut doc.artboards) {
         a.name.clone_from(name);
     }
     doc.opened_artboard = active_page(active, doc);
-    let [(_, first), _, ..] = boards else { return true };
-    // Art space (y up) → the document, the first artboard's top left at the origin, as `read` has it,
-    // `k` points a unit.
-    let to_doc = Affine::new([k, 0.0, 0.0, -k, -first.x0 * k, first.y1 * k]);
+    if boards.len() <= 1 {
+        return Some(true);
+    }
     let pages: Vec<Rect> = doc.artboards.iter().map(|a| a.rect).collect();
-    let moves: Vec<Vec2> = boards.iter().zip(&pages).map(|((_, b), page)| to_doc.transform_rect_bbox(*b).origin() - page.origin()).collect();
+    let moves = page_moves(boards, doc, k);
+    let canvas = doc.canvas;
+    let page_beyond = pages.iter().zip(&moves).any(|(page, v)| !canvas.contains_rect(*page + *v));
+    if page_beyond || doc.layers.iter().any(|layer| moves_art_beyond(layer, &pages, &moves, page_of, canvas)) {
+        return Some(false);
+    }
     for layer in &mut doc.layers {
-        place_art(Arc::make_mut(layer), &pages, &moves);
+        place_art(Arc::make_mut(layer), &pages, &moves, page_of);
     }
     for (a, v) in doc.artboards.iter_mut().zip(&moves) {
         a.rect = a.rect + *v;
     }
     doc.recenter_canvas();
-    true
+    Some(true)
 }
 
 /// The id of the page of `doc` (a `.ai` read as its PDF part: a page per artboard) for the artboard
@@ -1448,23 +1621,58 @@ fn active_page(active: Option<usize>, doc: &Document) -> Option<u32> {
     active.filter(|i| *i > 0).and_then(|i| doc.artboards.get(i)).map(|a| a.id)
 }
 
-/// The objects in `layer` (and its sublayers) moved by the move of the page they are on.
-fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2]) {
+/// The index of the page that drew the object `n`, when it is known: the one in `page_of`
+/// ([`OnLayers::page_of`]) for `n` or, for a group of pieces, for its first piece, else the one that
+/// `art_pages` gives.
+fn page_that_drew(n: &Node, page_of: &HashMap<NodeId, usize>, art_pages: &vectorcraft_pdf::ArtPages) -> Option<usize> {
+    let drawn_by = |n: &Node| page_of.get(&n.id).copied();
+    drawn_by(n).or_else(|| n.children().and_then(|pieces| pieces.first()).and_then(|piece| drawn_by(piece))).or_else(|| art_pages.page_of(n))
+}
+
+/// The objects in `layer` (and its sublayers) moved by the move of the page they are on ([`move_with_page`]).
+fn place_art(layer: &mut Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(&Node) -> Option<usize>) {
     let Some(children) = layer.children_mut() else { return };
     for child in children {
-        if matches!(child.kind, NodeKind::Layer { .. }) {
-            place_art(Arc::make_mut(child), pages, moves);
-            continue;
-        }
-        let Some(r) = child.visual_bounds() else { continue };
-        // The page it is on: the one with most of it (pages keep only the art that reaches into
-        // them), else the nearest.
-        let fit = |p: &Rect| (p.intersect(r).area().max(0.0), -(p.center() - r.center()).hypot());
-        let Some((i, _)) = pages.iter().map(fit).enumerate().max_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))) else { continue };
-        if let Some(v) = moves.get(i).filter(|v| **v != Vec2::ZERO) {
-            Arc::make_mut(child).transform(Affine::translate(*v), PAGE_MOVE);
+        if child.is_layer() {
+            place_art(Arc::make_mut(child), pages, moves, page_of);
+        } else if let Some(v) = move_with_page(child, pages, moves, page_of) {
+            Arc::make_mut(child).transform(Affine::translate(v), PAGE_MOVE);
         }
     }
+}
+
+/// How far the object `n` goes when each of `pages` goes as far as `moves` says: as far as the page that
+/// `page_of` gives, else the one with most of the object. `None` when it stays where it is.
+fn move_with_page(n: &Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(&Node) -> Option<usize>) -> Option<Vec2> {
+    let known = page_of(n).filter(|i| *i < pages.len());
+    let page = known.or_else(|| n.visual_bounds().and_then(|r| page_with_most(pages, r)))?;
+    moves.get(page).copied().filter(|v| *v != Vec2::ZERO)
+}
+
+/// Whether [`place_art`] would take an object in `layer` (or its sublayers) that is on `canvas` beyond it.
+fn moves_art_beyond(layer: &Node, pages: &[Rect], moves: &[Vec2], page_of: &dyn Fn(&Node) -> Option<usize>, canvas: CanvasKind) -> bool {
+    layer.children().into_iter().flatten().any(|child| {
+        if child.is_layer() {
+            return moves_art_beyond(child, pages, moves, page_of, canvas);
+        }
+        move_with_page(child, pages, moves, page_of).is_some_and(|v| goes_beyond(child, v, canvas))
+    })
+}
+
+/// Whether a move by `v` takes the object `n` from `canvas` beyond it. A group is looked into object by
+/// object, so the art that a clipping path hides counts too.
+fn goes_beyond(n: &Node, v: Vec2, canvas: CanvasKind) -> bool {
+    if let NodeKind::Group { children, .. } = &n.kind {
+        return children.iter().any(|c| goes_beyond(c, v, canvas));
+    }
+    n.geometric_bounds().is_some_and(|b| canvas.contains_rect(b) && !canvas.contains_rect(b + v))
+}
+
+/// Which of `pages` art with the box `r` is on: the one with most of it (pages keep only the art that
+/// reaches into them), else the nearest.
+pub(super) fn page_with_most(pages: &[Rect], r: Rect) -> Option<usize> {
+    let fit = |p: &Rect| (p.intersect(r).area().max(0.0), -(p.center() - r.center()).hypot());
+    pages.iter().map(fit).enumerate().max_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))).map(|(i, _)| i)
 }
 
 /// A `.ai` saved without its PDF part (its pages show only a placeholder) from its editing copy
@@ -1612,7 +1820,7 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
 mod canceled_page_tests {
     use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
 
-    use super::{Affine, Document, HashMap, Imported, ai, on_its_page};
+    use super::{Affine, AiLayers, Document, HashMap, Imported, ai, ai_pdf_part_again, on_its_page};
 
     /// An import canceled while the page's art is put on the layers is an error, not the page in one layer.
     #[test]
@@ -1626,6 +1834,25 @@ mod canceled_page_tests {
         assert_eq!(read(&token), Ok(1));
         token.cancel();
         assert_eq!(read(&token), Err(Cancelled.to_string()));
+    }
+
+    /// Reimporting the PDF part returns the document when the editing data is absent or undecodable,
+    /// and returns a cancellation error in both cases when canceled.
+    #[test]
+    fn reimporting_a_pdf_part_checks_cancellation_without_decoded_layers() {
+        let read = |token: &CancelToken, layers: Option<AiLayers>| {
+            let page = Document::new(100.0, 100.0);
+            let rect = page.artboards[0].rect;
+            let read = || ai_pdf_part_again(layers, page, vec![], 1.0, ai::NameEncoding::default());
+            scope(token, None, read).map(|(doc, _)| doc.artboards[0].rect == rect)
+        };
+        let token = CancelToken::new();
+        let undecodable = || Some(AiLayers::decoded(Err("bad editing data".into())));
+        assert_eq!(read(&token, None), Ok(true));
+        assert_eq!(read(&token, undecodable()), Ok(true));
+        token.cancel();
+        assert_eq!(read(&token, None), Err(Cancelled.to_string()));
+        assert_eq!(read(&token, undecodable()), Err(Cancelled.to_string()));
     }
 }
 

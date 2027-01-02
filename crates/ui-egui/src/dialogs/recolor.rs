@@ -1090,7 +1090,7 @@ fn sync_theme(app: &mut VectorcraftApp, d: &mut Fields) {
     let colors = match app.session.execute("recolor.pickTheme", &params) {
         Ok(r) => {
             if r["clipWorkLimited"].as_bool() == Some(true) {
-                app.status(crate::i18n::msg(tl!("Color theme is incomplete because checking the clipping paths takes too much work")));
+                app.status("Color theme is incomplete because checking the clipping paths takes too much work");
             }
             r["colors"].as_array().map(|a| a.iter().filter_map(color_value).collect::<Vec<_>>()).unwrap_or_default()
         }
@@ -2611,13 +2611,13 @@ fn assign_tab(
             d.fields.remove(COMPS);
             changed = true;
         }
-        if IconButton::new(IconId::new("combine")).label(tl!("Merge colors into one row")).enabled(sel.len() > 1).show(ui).clicks == 1 {
+        if IconButton::new(IconId::new("dc-merge-colors")).label(tl!("Merge colors into one row")).enabled(sel.len() > 1).show(ui).clicks == 1 {
             merge(rows, &sel);
             d.fields.insert("__sel".into(), json!([sel.iter().min()]));
             changed = true;
         }
         let can_split = sel.iter().any(|i| rows.get(*i).is_some_and(|r| r["from"].as_array().is_some_and(|a| a.len() > 1)));
-        if IconButton::new(IconId::new("ungroup")).label(tl!("Separate colors into rows")).enabled(can_split).show(ui).clicks == 1 {
+        if IconButton::new(IconId::new("dc-ungroup")).label(tl!("Separate colors into rows")).enabled(can_split).show(ui).clicks == 1 {
             separate(rows, &sel);
             d.fields.insert("__sel".into(), json!([]));
             changed = true;

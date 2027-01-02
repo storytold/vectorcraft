@@ -10,7 +10,7 @@ use vectorcraft_doc::{AppearanceItem, ColorMode, Document, LineCap, LineJoin, No
 use crate::Raster;
 use crate::import::ai::{SWATCH_NAMES_SHORTENED, short_swatch_name};
 use crate::import::data::{max_data, measured, with_data_limit};
-use crate::import::graphics::{GState, Out, tilings_compared};
+use crate::import::graphics::{FAR_AWAY, GState, Out, tilings_compared};
 use crate::import::interp::{Interp, max_ops, with_ops_limit};
 use crate::import::obj::Obj;
 use crate::import::testing::FINISHED;
@@ -323,6 +323,26 @@ fn paths_fill_and_stroke_in_document_space() {
     assert!(stroke(&o[2]).is_some());
 }
 
+/// A `moveto` with nothing after it paints nothing, whatever the caps of the line (PLRM 3rd ed., `stroke`).
+/// Alone it makes no object, and at the end of a path, or before a `charpath` of a space, it adds no point
+/// to the one painted.
+#[test]
+fn a_last_moveto_paints_nothing() {
+    let corner = "1 setlinecap 10 10 moveto 30 10 lineto 30 30 lineto";
+    let space = "/Helvetica findfont 20 scalefont setfont 90 90 moveto ( ) false charpath";
+    for paint in ["fill", "eofill", "stroke", "gsave fill grestore stroke"] {
+        let drawn = |program: String| objects(&read(&program).document);
+        let plain = drawn(format!("{corner} {paint}"));
+        assert_eq!(plain.len(), 1, "{paint}");
+        for last in ["90 90 moveto", "80 80 moveto 90 90 moveto", space] {
+            let o = drawn(format!("{corner} {last} {paint}"));
+            assert_eq!(o.len(), 1, "{last} {paint}");
+            assert_eq!(o[0].path_data(), plain[0].path_data(), "{last} {paint}");
+            assert_eq!(drawn(format!("0 0 5 5 rectfill newpath 1 setlinecap {last} {paint}")).len(), 1, "{last} {paint} alone");
+        }
+    }
+}
+
 /// Each `closepath` adds an element to the path, so on a path that holds `MAX_PATH` (1,048,576)
 /// elements it stops the reading with the same error as `lineto`, run from a procedure or from an
 /// encoded user path.
@@ -410,6 +430,75 @@ fn colours_in_every_model() {
     let r = read("0 0 0 1 setcmykcolor 0 0 5 5 rectfill 1 0 0 0 setcmykcolor 0 0 5 5 rectfill");
     assert_eq!(r.document.color_mode, ColorMode::Cmyk);
     assert_eq!(read("1 0 0 setrgbcolor 0 0 5 5 rectfill").document.color_mode, ColorMode::Rgb);
+}
+
+/// A file opens in the color mode of most of its process colors: those of fills, strokes and type, and a
+/// gradient or a mesh as one. Without any, its spot inks and images say the mode, each by the process colors
+/// behind it. Gray and Registration, which print in either mode, say nothing, and neither does an image whose
+/// pixels are all clear, or art too far from the page to come in.
+#[test]
+fn the_color_mode_is_that_of_the_art() {
+    let (cmyk, rgb) = (ColorMode::Cmyk, ColorMode::Rgb);
+    let image = |n: u32, data: &str| format!("gsave 10 10 scale 1 1 8 [1 0 0 -1 0 1] <{data}> false {n} colorimage grestore");
+    let (cmyk_image, rgb_image) = (image(4, "00ff0000"), image(3, "ff0000"));
+    let clear_cmyk = "gsave 10 10 scale /DeviceCMYK setcolorspace \
+                      << /ImageType 4 /Width 1 /Height 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] /MaskColor [0 255 0 0] \
+                      /ImageMatrix [1 0 0 -1 0 1] /DataSource <00ff0000> >> image grestore";
+    let one_ink = "gsave 10 10 scale << /ImageType 1 /Width 1 /Height 1 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [1 0 0 -1 0 1] \
+                   /DataSource <ff> >> image grestore";
+    let foil = |space: &str, tint: &str| format!("[/Separation (Foil) /{space} {{{tint}}}] setcolorspace 1 setcolor 0 0 5 5 rectfill");
+    let (cmyk_ink, rgb_ink) = (foil("DeviceCMYK", "0 exch 0 0"), foil("DeviceRGB", "1 exch sub 1 1"));
+    let axial = |space: &str, from: &str, to: &str| {
+        format!(
+            "<< /ShadingType 2 /ColorSpace /{space} /Coords [0 0 50 0] /Extend [true true] \
+             /Function << /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >> >>"
+        )
+    };
+    let (cmyk_gradient, rgb_gradient) = (axial("DeviceCMYK", "1 0 0 0", "0 1 0 0"), axial("DeviceRGB", "1 0 0", "0 0 1"));
+    let (cyan, red) = ("1 0 0 0 setcmykcolor 0 0 5 5 rectfill", "1 0 0 setrgbcolor 0 0 5 5 rectfill");
+    let line = "0 1 0 0 setcmykcolor 0 0 5 5 rectstroke";
+    let letter = "0 1 0 0 setcmykcolor /Helvetica findfont 12 scalefont setfont 10 10 moveto (A) show";
+    let mesh_shading = "<< /ShadingType 4 /ColorSpace /DeviceCMYK /DataSource [0 0 0 1 0 0 0 0 90 0 0 1 0 0 0 0 90 0 0 1 0] >>";
+    let mesh = format!("{mesh_shading} shfill");
+    let mask = |shading: &str, bits: &str| {
+        format!(
+            "<< /PatternType 2 /Shading {shading} >> matrix makepattern setpattern \
+             gsave 10 10 translate 30 20 scale 8 1 true [8 0 0 1 0 0] <{bits}> imagemask grestore"
+        )
+    };
+    for (program, mode) in [
+        (cmyk_image.clone(), cmyk),
+        (rgb_image.clone(), rgb),
+        (format!("{clear_cmyk} {clear_cmyk} {rgb_image}"), rgb),
+        (cmyk_ink.clone(), cmyk),
+        (rgb_ink, rgb),
+        (format!("{cmyk_ink} {one_ink}"), cmyk),
+        (format!("{cmyk_gradient} shfill"), cmyk),
+        (format!("{rgb_gradient} shfill"), rgb),
+        (format!("<< /PatternType 2 /Shading {cmyk_gradient} >> matrix makepattern setpattern 0 0 50 50 rectfill"), cmyk),
+        (mesh.clone(), cmyk),
+        (mask(&cmyk_gradient, "f0"), cmyk),
+        (mask(mesh_shading, "f0"), cmyk),
+        (mask(&cmyk_gradient, "ff"), cmyk),
+        (mask(mesh_shading, "ff"), cmyk),
+        (letter.into(), cmyk),
+        (line.into(), cmyk),
+        // The line of a shape filled in gray.
+        ("0 0 moveto 5 0 lineto 5 5 lineto closepath gsave fill grestore 0 1 0 0 setcmykcolor stroke".into(), cmyk),
+        // Images and spot inks in the other mode, more of them than of the process colors.
+        (format!("{cyan} {rgb_image} {rgb_image}"), cmyk),
+        (format!("{red} {cmyk_image} {cmyk_ink}"), rgb),
+        ("0.5 setgray 0 0 5 5 rectfill".into(), rgb),
+        ("[/Separation /All /DeviceCMYK {dup dup dup}] setcolorspace 1 setcolor 0 0 5 5 rectfill".into(), rgb),
+    ] {
+        let r = read(&program);
+        assert_eq!(r.document.color_mode, mode, "{program}: {:?}", r.warnings);
+    }
+    for art in [cyan, line, letter, &mesh, &cmyk_image, &cmyk_ink] {
+        let r = read(&format!("gsave 2000000 0 translate {art} {art} grestore {rgb_image}"));
+        assert!(r.warnings.iter().any(|w| w == FAR_AWAY), "{art}: {:?}", r.warnings);
+        assert_eq!(r.document.color_mode, rgb, "{art}");
+    }
 }
 
 #[test]
@@ -1373,6 +1462,17 @@ fn the_product_and_version_are_values_in_systemdict_and_statusdict() {
     check("statusdict /product (Example) put statusdict /product get (Example) eq product (Example) ne and");
 }
 
+/// A program that draws in color only where statusdict says that the device prints in four process colors
+/// draws in color.
+#[test]
+fn statusdict_says_that_the_device_prints_in_four_colors() {
+    let r = read(
+        "/inks statusdict /processcolors known { statusdict begin processcolors end } { 1 } ifelse def \
+         inks 4 eq { 1 0 0 0 setcmykcolor } { 0.5 setgray } ifelse 0 0 5 5 rectfill",
+    );
+    assert_eq!(fill(&objects(&r.document)[0]), Some(&Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))));
+}
+
 /// The interpreter's own strings are read-only (PLRM 3rd ed., `product` in §8.2): every operator
 /// that writes into a string refuses them with `invalidaccess`, through any dictionary or interval,
 /// and later reads find them unchanged. A copy a program makes of them stays writable.
@@ -2221,6 +2321,28 @@ fn stored_graphics_states_use_up_the_memory_budget() {
 fn bitshift_by_the_most_negative_integer_does_not_panic() {
     let r = read("0 0 10 10 rectfill 1 -9223372036854775808 bitshift pop -1 -9223372036854775808 bitshift pop");
     assert_eq!(objects(&r.document).len(), 1, "{:?}", r.warnings);
+}
+
+/// PostScript `bitshift` performs a logical (zero-filling) shift and yields 0 when the magnitude
+/// meets or exceeds the integer width (PLRM 3rd ed., p. 534).
+#[test]
+fn bitshift_is_logical_and_zeroes_out_of_range_shifts() {
+    let cases = [
+        ("7 3 bitshift 56 eq", "left shift"),
+        ("142 -3 bitshift 17 eq", "positive right shift"),
+        ("1 0 bitshift 1 eq", "zero shift"),
+        ("-1 -1 bitshift 9223372036854775807 eq", "logical zero-fill right shift on negative value"),
+        ("1 64 bitshift 0 eq", "left shift by width zeroes"),
+        ("-1 64 bitshift 0 eq", "left shift of negative by width zeroes"),
+        ("1 -64 bitshift 0 eq", "right shift by width zeroes"),
+        ("-1 -64 bitshift 0 eq", "right shift of negative by width zeroes"),
+        ("-1 -9223372036854775808 bitshift 0 eq", "right shift by i64::MIN zeroes"),
+        ("1 9223372036854775807 bitshift 0 eq", "left shift by i64::MAX zeroes"),
+    ];
+    for (expr, label) in cases {
+        let r = read(&format!("{expr} {{ 0 0 10 10 rectfill }} if"));
+        assert_eq!(objects(&r.document).len(), 1, "{label}: {expr} ({:?})", r.warnings);
+    }
 }
 
 /// The stops (offset, grey's black ink or red) and the start and end of the linear gradient `n` is

@@ -12,10 +12,6 @@ set -euo pipefail
 mode=${1:?save or restore}
 archive=${2:?the archive}
 home=${CARGO_HOME:-$HOME/.cargo}
-if command -v cygpath >/dev/null; then
-  archive=$(cygpath -u "$archive")
-  home=$(cygpath -u "$home")
-fi
 
 case "$mode" in
   save)
@@ -27,7 +23,7 @@ case "$mode" in
     ls -l "$archive"
     ;;
   restore)
-    tar -P --use-compress-program 'zstd -T0' -xf "$archive"
+    tar -P --use-compress-program zstd -xf "$archive"
     rm -- "$archive"
     ;;
   *)

@@ -499,6 +499,47 @@ fn links_in_art_that_a_use_shows_are_kept() {
     }
 }
 
+/// So do those of art shown in viewports of two sizes, in an `<svg>` or as a symbol, whatever in the file
+/// depends on the size.
+#[test]
+fn links_in_art_shown_in_viewports_of_two_sizes_are_kept() {
+    let clip = r##"clip-path="url(#c)""##;
+    let center = "*{transform-origin:center}";
+    let viewport = |size: u32| format!(r##"<svg width="{size}" height="{size}" overflow="visible"><use href="#g"/></svg>"##);
+    let instance = |size: u32| format!(r##"<use href="#g" width="{size}" height="{size}"/>"##);
+    for (tag, shown) in [("g", viewport(20) + &viewport(40)), ("symbol", instance(20) + &instance(40))] {
+        for (sheet, look, clips) in [
+            ("", "", 0),
+            ("", clip, 2),
+            (center, "", 0),
+            (center, clip, 2),
+            ("*{transform-origin:center!important}", clip, 2),
+            ("svg{stroke:red;stroke-width:5%}", clip, 2),
+        ] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="40"><style>{sheet}</style><defs>
+                <clipPath id="c"><circle cx="5" cy="5" r="5"/></clipPath>
+                <{tag} id="g" overflow="visible"><a href="{OUTER}" {look}><rect width="9" height="9"/></a></{tag}></defs>{shown}</svg>"#
+            );
+            let (d, warnings) = import_with_report(&svg).unwrap();
+            // The links, clip groups and masks of the objects, and of the art each symbol instance shows.
+            let (mut links, mut clipped, mut masked) = (vec![], 0, 0);
+            let mut see = |n: &Node| {
+                links.extend(n.url().map(str::to_string));
+                clipped += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. }));
+                masked += usize::from(n.extras().mask.is_some());
+            };
+            d.walk(|n| match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } => d.symbol(symbol).unwrap().art.walk(&mut see),
+                _ => see(n),
+            });
+            assert_eq!(links, [OUTER; 2], "{svg}");
+            assert_eq!((clipped, masked), (clips, 0), "{svg}");
+            assert!(warnings.is_empty(), "{svg}: {warnings:?}");
+        }
+    }
+}
+
 /// An `<a>` with both a clip path and a mask leaves no place for a mark: its link is left out with a warning.
 #[test]
 fn a_link_that_cannot_be_marked_is_left_out_with_a_warning() {

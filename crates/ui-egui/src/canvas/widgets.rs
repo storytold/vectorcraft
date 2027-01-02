@@ -66,7 +66,8 @@ fn shape_tool_idle(app: &VectorcraftApp, tool: &str) -> bool {
 /// Show Bounding Box While Moving and Drawing on, a move draws it where the drag has moved the selection and a
 /// shape tool draws it around the shape being drawn. With Real-time Drawing off the document stays at the
 /// drag's snapshot, so a resize or a shape being drawn measures the box from the pending preview; a shape being
-/// drawn shows no box until a preview has made it. `tool` is the tool whose marks the canvas shows
+/// drawn shows no box until a preview has made it. With the Control bar's Transform Each switch on, the
+/// Selection tool's box is the key object's, except while a move carries the selection. `tool` is the tool whose marks the canvas shows
 /// ([`super::shown_tool`]): while Cmd is held, the selection tool a press borrows, so the box shows only when that
 /// is the Selection tool, whose handles take the press.
 // PLAN: the sheet's `(app, st)` cannot work: `selection_box` and `deferred_transform_box` need `&mut app`, so the
@@ -85,6 +86,8 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
         return None;
     }
     let deferred = if resizing || drawing_boxed { app.session.deferred_transform_box() } else { None };
+    // The box the Selection tool's handles are on ([`vectorcraft_tools::select::transform_selection_box`]).
+    let key_box = if tool == "selection" && app.session.prefs.transform_key_object_each { app.key_object_box() } else { None };
     let st = app.session.active()?;
     let selected_whole = !st.selection.is_empty() && st.selection.anchors.is_empty();
     let first = st.selection.objects.first().map(|id| st.doc.layer_color(*id));
@@ -94,6 +97,8 @@ pub(super) fn bounding_box(app: &mut VectorcraftApp, tool: &str) -> Option<Shown
         return None;
     } else if let Some(b) = move_box {
         (b, first)
+    } else if let Some((key, obox)) = key_box {
+        (obox, Some(st.doc.layer_color(key)))
     } else {
         (app.selection_box()?, first)
     };
@@ -194,7 +199,7 @@ pub struct HollowCorners {
 
 impl HollowCorners {
     fn new(widgets: Vec<(Point, DataColor)>) -> Self {
-        HollowCorners { common: Common::new(), widgets }.label("Live Corners not picked")
+        HollowCorners { common: Common::new(), widgets }.label(tl!("Live Corners not picked"))
     }
 }
 
@@ -238,7 +243,7 @@ impl Component for HollowCorners {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.description("Live Corners not picked");
+        access.description(tl!("Live Corners not picked"));
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
@@ -462,7 +467,7 @@ pub struct CornerHover {
 
 impl CornerHover {
     fn new(cut: craft_geom::BezPath, color: DataColor) -> Self {
-        CornerHover { common: Common::new(), cut, color }.label("Corner highlight")
+        CornerHover { common: Common::new(), cut, color }.label(tl!("Corner highlight"))
     }
 }
 
@@ -500,7 +505,7 @@ impl Component for CornerHover {
     }
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.description("Corner highlight");
+        access.description(tl!("Corner highlight"));
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
@@ -530,7 +535,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &craft::u
             CornerHover::new(cut, color).show_at(ui, rect);
         }
         for (at, (color, xf, targets)) in corners(app, tool, space.view.zoom).into_iter().flatten().enumerate() {
-            CornerWidgets::new("Live Corners", Bind::given(targets))
+            CornerWidgets::new(tl!("Live Corners"), Bind::given(targets))
                 .id_salt(at)
                 .reach(TransformReach::Shown)
                 .color(color)
@@ -566,7 +571,7 @@ pub(super) fn show_hollow_corners(app: &VectorcraftApp, ui: &mut egui::Ui, space
 fn show_box(ui: &mut egui::Ui, rect: egui::Rect, b: &ShownBox, handle_side: f32) {
     let state = BoxState::new(b.obox.corners().map(doc_point), doc_point(b.obox.center()));
     let r = b.obox.rect;
-    TransformBox::new("Bounding box", Bind::given(state), Rect::new(r.x0, r.y0, r.x1, r.y1), 0.0)
+    TransformBox::new(tl!("Bounding box"), Bind::given(state), Rect::new(r.x0, r.y0, r.x1, r.y1), 0.0)
         .reach(TransformReach::Shown)
         .reference_point(false)
         .color(b.color)

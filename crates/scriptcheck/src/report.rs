@@ -114,6 +114,13 @@ pub struct Report {
     /// A list of the report, or a table of names the check keeps, reached [`Limits::entries`], and
     /// entries were left out.
     pub truncated: bool,
+    /// How many `#include` lines weren't followed, or had the search for their file end early,
+    /// because a limit was reached. Such a line counts also when [`Report::includes`] was too full to
+    /// list it, and when it is [`IncludeStatus::NotFollowed`]. Past a file's first 1,000 `#include`
+    /// lines ([`Limits::entries`]), a line counts if its name is nonempty, not absolute, names no
+    /// environment variable and is at most 4,096 bytes. The folder it leads to isn't checked, so
+    /// `../outside.jsxinc` counts. 0 when the check was asked to leave included files unread.
+    pub includes_limited: usize,
     /// The steps the check took: the tests check that they grow linearly with the input.
     pub(crate) steps: usize,
 }
@@ -157,8 +164,9 @@ pub enum IncludeStatus {
     Cycle,
     /// Includes weren't read (no loader).
     NotRead,
-    /// Not read: a limit was reached (files, depth, size, paths looked up, or the folders of an
-    /// `#includepath` line, when none of the folders looked in has the file).
+    /// Not read: a limit was reached (files, depth, size, paths looked up, the 64 MiB of names and
+    /// folders worked through to find the included files, or the folders of an `#includepath` line,
+    /// when none of the folders looked in has the file).
     Limit,
     /// A compiled file, or not text.
     Unreadable,
@@ -282,6 +290,8 @@ pub(crate) struct Acc<'l> {
     includes: Vec<Include>,
     problems: Vec<Problem>,
     truncated: bool,
+    /// [`Report::includes_limited`].
+    pub includes_limited: usize,
 }
 
 impl<'l> Acc<'l> {
@@ -301,6 +311,7 @@ impl<'l> Acc<'l> {
             includes: vec![],
             problems: vec![],
             truncated: false,
+            includes_limited: 0,
         }
     }
 
@@ -452,6 +463,7 @@ impl<'l> Acc<'l> {
             outside,
             problems: self.problems,
             truncated: self.truncated,
+            includes_limited: self.includes_limited,
             steps: self.steps,
         }
     }

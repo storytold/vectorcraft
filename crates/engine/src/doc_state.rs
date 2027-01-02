@@ -6,6 +6,11 @@ use super::swatch_state::SwatchEdit;
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 use super::{EngineError, Result};
 
+/// What the tab of a document opened from an older native file adds to its name.
+pub(crate) const CONVERTED_MARK: &str = " [Converted]";
+/// What the tab of a document Data Recovery opened adds to its name.
+pub(crate) const RECOVERED_MARK: &str = " [Recovered]";
+
 /// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IsolationChanges {
@@ -57,11 +62,41 @@ pub struct SourceStamp {
     /// when the stamp was taken); `None` in a stamp read back from a saved record.
     #[serde(skip)]
     pub(crate) link_time: Option<u64>,
+    /// What tells the file apart from another one of the same size and time: on Unix its device, inode and
+    /// change time (seconds and nanoseconds). `None` elsewhere, when it isn't known and in a stamp read back
+    /// from a saved record.
+    #[serde(skip)]
+    pub(crate) id: Option<[u64; 4]>,
 }
 
 impl PartialEq for SourceStamp {
     fn eq(&self, other: &Self) -> bool {
         (self.size, self.modified) == (other.size, other.modified)
+    }
+}
+
+impl SourceStamp {
+    /// The stamp of a file of `size` bytes last changed at `modified`, from which no link keeps its time.
+    pub(crate) fn new(size: u64, modified: Option<std::time::SystemTime>) -> Self {
+        let modified = modified.map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => (false, after),
+            Err(e) => (true, e.duration()),
+        });
+        Self { size, modified, link_time: None, id: None }
+    }
+
+    /// [`Self::new`] for the file with `metadata`, with its identity.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some([metadata.dev(), metadata.ino(), metadata.ctime().cast_unsigned(), metadata.ctime_nsec().cast_unsigned()])
+        };
+        // Windows can give a file that replaces another one the creation time of that one.
+        #[cfg(not(unix))]
+        let id = None;
+        Self { id, ..Self::new(metadata.len(), metadata.modified().ok()) }
     }
 }
 
@@ -134,6 +169,21 @@ impl WindowView {
 /// How many canceled interactions [`DocState::was_canceled`] remembers.
 const CANCELED_INTERACTIONS_KEPT: usize = 32;
 
+/// What an edit gives the undo step it records, besides the document as it was.
+#[derive(Clone, Debug)]
+pub(crate) struct EditStep {
+    /// The name shown in the undo history.
+    pub(crate) label: String,
+    /// The selection before the edit.
+    pub(crate) selection: Arc<Selection>,
+    /// The selected gradient stop, midpoint and freeform point before the edit.
+    pub(crate) gradient_marks: cmd::gradient::GradientMarks,
+    /// Whether to skip inferring which objects the edit acted on.
+    pub(crate) suppress_subject: bool,
+    /// The active Appearance row before the edit.
+    pub(crate) appearance_item: Option<cmd::appearance::ActiveItem>,
+}
+
 /// Per-document editing state.
 #[derive(Clone, Debug)]
 pub struct DocState {
@@ -144,12 +194,16 @@ pub struct DocState {
     /// Increments on every change (also selection and view-only changes); UIs re-render when it
     /// moves. Not a dirty flag: see [`DocState::is_dirty`].
     pub revision: u64,
+    /// How many of the revisions only laid type out again ([`DocState::revision_but_for_type`]).
+    pub(crate) type_revisions: u64,
     /// Increments each time the selection is set through [`crate::Session::select`] and the other
     /// selection entries, even when it ends as it was. Not saved, not undoable.
     pub selections: u64,
     /// The document as last saved (or opened). Structural sharing makes "unchanged" a pointer
     /// comparison, and undoing back to the saved state counts as clean.
     pub(crate) saved_doc: Arc<Document>,
+    /// The first and last dates stamped by saves in the current script run.
+    pub(crate) script_save_dates: Option<(i64, i64)>,
     /// The documents that changes that are not edits to save replaced ([`DocState::same_content`]).
     unsaved_changes: SameContent,
     /// The layer new art goes into (the "current layer" in the Layers panel).
@@ -214,6 +268,10 @@ pub struct DocState {
     /// value or when a transform updates the live value without a history edit. `None` uses the
     /// live value ([`crate::history::TransformAgain::at`]).
     pub(crate) history_transform_again: Option<TransformAgain>,
+    /// What Transform Again repeats as a later step of the running batch, or of the next batch of the same action:
+    /// the last transform its steps made. `None` until a step transforms something. The next batch that
+    /// starts on its own clears it.
+    pub(crate) batch_transform_again: Option<TransformAgain>,
     /// The last captured live repeat, shared by consecutive history entries.
     cached_transform_again: TransformAgain,
     /// What Select → Reselect repeats, including the selection modes used by the reference.
@@ -251,6 +309,9 @@ pub struct DocState {
     /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
     /// whether an interaction is among them. A commit adds nothing. It is not saved.
     canceled_interactions: Vec<(std::sync::Weak<Selection>, Paint, Paint)>,
+    /// The step of the last edit when that edit left the document as it was, so that no step was recorded
+    /// ([`DocState::record_unchanged_step`]). The next edit or command clears it. It is not saved.
+    pub(crate) unchanged_step: Option<Box<EditStep>>,
     /// Whether laying the document out after a change of the Language packs failed, so its threads
     /// flow again the next time it is measured ([`DocState::measuring_failed`]). It is not saved.
     pub(crate) threads_wait_for_packs: bool,
@@ -284,6 +345,8 @@ pub struct DocState {
     pub show_missing_links: bool,
     /// Last worker scan, tied to the exact document snapshot it inspected.
     pub missing_link_markers: Option<(Arc<Document>, Vec<NodeId>)>,
+    /// What the link watch's worker last found of the contents of the linked files, for the desktop views.
+    pub(crate) link_contents: Arc<crate::cmd::links::LinkContents>,
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
@@ -315,6 +378,8 @@ pub struct DocState {
     /// Restored by Data Recovery: the title says "[Recovered]" and Save asks where to save it
     /// (suggesting `path`, the file it was copied from) instead of overwriting that file.
     pub recovered: bool,
+    /// The title Data Recovery gave the document ([`Self::mark_recovered`]).
+    recovered_title: Option<String>,
     /// The document's Data Recovery copy, once one was written ([`cmd::recovery`]).
     pub recovery: Option<cmd::recovery::RecoveryCopy>,
     /// View → Show Print Tiling, per document (view state: not saved, not undoable).
@@ -337,11 +402,19 @@ pub struct DocState {
     /// writes the saved file's relative paths and leaves the open document's links as they are.
     /// `None`: the document's own file. Not saved ([`crate::cmd::links::LinkBase`]).
     pub links_from: Option<String>,
+    /// The id of the format of the file [`Self::links_from`], also for a template, which has no
+    /// [`Self::source_file`]. `None` when it isn't known, and for a file opened with import options
+    /// ([`cmd::fileio::gives_import_options`]). Not saved.
+    pub links_format: Option<&'static str>,
     /// The file the document was converted from as a whole, which Save does not write back to:
     /// opening that file again brings the document to the front while it has no file of its own
     /// ([`Self::converted_from`]). `None` for a template, for a file opened with import options
-    /// ([`cmd::fileio::gives_import_options`]) and for a font drawing. Not saved.
+    /// ([`cmd::fileio::gives_import_options`]), for a font drawing and once a save has written over
+    /// the file. Not saved.
     pub source_file: Option<SourceFile>,
+    /// The version of the document's own file that the app last read or wrote ([`Self::own_file_at`]).
+    /// Its writes in the background share the cell. Not saved.
+    pub(crate) own_file: cmd::fileio::OwnFileCell,
     /// The `textAs` the document's file was opened with (`document.open`): File › Revert reads the
     /// file again with it. Not saved.
     pub opened_text_as: vectorcraft_pdf::TextAs,
@@ -724,6 +797,21 @@ impl RecalledSelection {
         self.versions.retain(|(v, _)| v.strong_count() > 0 && !v.ptr_eq(&version));
         self.versions.push((version, ids));
     }
+    /// Whether both lists have known ids and those ids differ.
+    fn ids_differ(
+        &self,
+        a: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>,
+        b: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>,
+    ) -> bool {
+        if vectorcraft_doc::Shared::ptr_eq(a, b) {
+            return false;
+        }
+        let known = |list| {
+            let version = vectorcraft_doc::Shared::downgrade(list);
+            self.versions.iter().find(|(v, _)| v.ptr_eq(&version)).map(|(_, ids)| ids)
+        };
+        known(a).zip(known(b)).is_some_and(|(a, b)| a != b)
+    }
     /// Recall the saved selection at `index` in `list`.
     pub(crate) fn recall(&mut self, list: &vectorcraft_doc::Shared<Vec<vectorcraft_doc::SavedSelection>>, index: usize) {
         self.id = self.ids(list).get(index).copied();
@@ -784,7 +872,36 @@ impl SameContent {
     }
 }
 
+/// A document with the content it had when this was taken ([`DocState::content_stamp`]), for work that
+/// goes on later and no longer fits a document edited meanwhile, such as a file picked for it. The
+/// document's revision does not tell: type laid out again at the end of the fonts' first scan moves it
+/// too.
+#[derive(Clone, Debug)]
+pub struct ContentStamp {
+    uid: u64,
+    doc: Arc<Document>,
+}
+
 impl DocState {
+    /// The document with its content now, to compare with [`DocState::has_content`].
+    pub fn content_stamp(&self) -> ContentStamp {
+        ContentStamp { uid: self.uid, doc: Arc::clone(&self.doc) }
+    }
+
+    /// Whether this is the document `stamp` was taken of, with the same content
+    /// ([`DocState::same_content`]).
+    pub fn has_content(&self, stamp: &ContentStamp) -> bool {
+        self.uid == stamp.uid && self.same_content(&stamp.doc)
+    }
+
+    /// [`DocState::revision`] without the revisions that only laid type out again in the fonts
+    /// ([`crate::Session::poll_fonts`]), which the Type tool's selection follows to another frame. It
+    /// moves on every other change, also of the selection, so a pick armed on the document as it is
+    /// compares it.
+    pub fn revision_but_for_type(&self) -> u64 {
+        self.revision.saturating_sub(self.type_revisions)
+    }
+
     /// Keep the document fonts used by this document alive while a snapshot uses them.
     pub fn document_fonts(&self) -> Option<Arc<cmd::documentfonts::DocumentFonts>> {
         cmd::documentfonts::snapshot_fonts(self)
@@ -807,12 +924,14 @@ impl DocState {
         self.take_freed_svg_source_targets(previous_next_id);
     }
 
-    /// Take stamps for ordinary IDs freed by restoring an earlier document.
+    /// Take stamps for ordinary IDs freed by restoring an earlier document. Later entries of the Action
+    /// Studio list no longer name the objects that had them.
     pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
         let next_id = self.doc.peek_next_id();
         if next_id >= previous_next_id {
             return Vec::new();
         }
+        vectorcraft_doc::ActionStudio::note_undone(&mut self.action_studio, next_id);
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
 
@@ -863,12 +982,14 @@ impl DocState {
         let doc = Arc::new(doc);
         Self {
             saved_doc: doc.clone(),
+            script_save_dates: None,
             unsaved_changes: SameContent::default(),
             doc,
             selection: Selection::default(),
             history: History { limit: 500, ..Default::default() },
             path,
             revision: 1,
+            type_revisions: 0,
             selections: 0,
             active_layer,
             layer_rows: vec![],
@@ -888,6 +1009,7 @@ impl DocState {
             effect_step: None,
             last_transform: None,
             history_transform_again: None,
+            batch_transform_again: None,
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
@@ -902,6 +1024,7 @@ impl DocState {
             symbol_entries_taken_back: Vec::new(),
             svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
+            unchanged_step: None,
             threads_wait_for_packs: false,
             rollbacks: 0,
             opened_as_tab: true,
@@ -912,6 +1035,7 @@ impl DocState {
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,
+            link_contents: Default::default(),
             format: "vectorcraft",
             svg_open_sizing: vectorcraft_svg::ImportSizing::Legacy,
             svg_open_restored: false,
@@ -922,6 +1046,7 @@ impl DocState {
             view,
             active_artboard: None,
             recovered: false,
+            recovered_title: None,
             recovery: None,
             print_tiling: false,
             layers_open,
@@ -930,7 +1055,9 @@ impl DocState {
             import_losses: vec![],
             other_losses: Default::default(),
             links_from: None,
+            links_format: None,
             source_file: None,
+            own_file: Default::default(),
             opened_text_as: Default::default(),
             opened_from_pdf_content: false,
             preview_only: false,
@@ -1159,6 +1286,13 @@ impl DocState {
     pub fn same_content(&self, doc: &Arc<Document>) -> bool {
         Arc::ptr_eq(&self.doc, doc) || self.unsaved_changes.holds(&self.doc, doc)
     }
+    /// Whether the document has the same content and the same layer object for each id, or the
+    /// same node if it has no layer object. A member edit or layout replaces its enclosing object,
+    /// whose bounds determine whether its members are on a locked artboard.
+    pub fn same_objects(&self, doc: &Arc<Document>, ids: &[NodeId]) -> bool {
+        let object = |doc: &Document, id: &NodeId| doc.layer_object(*id).or_else(|| doc.node(*id)).map(std::ptr::from_ref);
+        Arc::ptr_eq(&self.doc, doc) || (self.same_content(doc) && ids.iter().all(|id| object(&self.doc, id) == object(doc, id)))
+    }
     /// The document a save or a recovery copy writes: the one now, or while a dialog's live preview
     /// is on show ([`Interaction::dialog_preview`]) the one the preview started from, since the
     /// dialog has not confirmed its values.
@@ -1196,9 +1330,20 @@ impl DocState {
     /// and the document before counts as having the content of the one now
     /// ([`DocState::same_content`]).
     pub(crate) fn stamp_dates(&mut self, f: impl FnOnce(&mut Arc<Document>)) {
+        if let Some(it) = &self.interaction
+            && self.interaction_is_unchanged(it)
+        {
+            let baseline = it.doc.clone();
+            self.restore_equivalent_document(&baseline);
+        }
         // A weak pointer, so a document nothing else holds gets its dates without a copy.
         let before = Arc::downgrade(&self.doc);
         f(&mut self.doc);
+        if crate::file_access::in_script_command()
+            && let Some(at) = self.doc.metadata.modified
+        {
+            self.script_save_dates.get_or_insert((at, at)).1 = at;
+        }
         if std::ptr::eq(before.as_ptr(), Arc::as_ptr(&self.doc)) {
             return;
         }
@@ -1218,7 +1363,7 @@ impl DocState {
 
     /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
     /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
-    /// itself a hand-drawn stroke with Keep Selected off.
+    /// itself a hand-drawn stroke with Keep Selected off. `made` is what it made ([`vectorcraft_doc::LiveEntry::made`]).
     pub(crate) fn record_live_entry(
         &mut self,
         label: &str,
@@ -1226,12 +1371,45 @@ impl DocState {
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
         stroke_art: Option<NodeId>,
+        made: Vec<vectorcraft_doc::MadeArt>,
     ) -> Option<crate::journal::LiveTakeBack> {
         let recorded =
-            Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
+            Arc::make_mut(&mut self.action_studio).record_tracked_with_art(label.to_owned(), command.to_owned(), params, ran_on_stroke, made)?;
         let previous_stroke =
             recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
         Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })
+    }
+
+    /// When what interaction `it` (taken from this document) did left the document as it was, the document is
+    /// the one `it` began with again, so [`DocState::keep_interaction`] records no undo step. A save made during
+    /// the interaction still counts as a save of it. Changes to new-art paints or weight, swatch names or
+    /// saved selection IDs keep the step.
+    pub(crate) fn settle_unchanged_interaction(&mut self, it: &Interaction) {
+        if self.interaction_is_unchanged(it) {
+            self.restore_equivalent_document(&it.doc);
+        }
+    }
+
+    /// Whether the interaction replaced the document without changing anything its undo step keeps.
+    fn interaction_is_unchanged(&self, it: &Interaction) -> bool {
+        !Arc::ptr_eq(&it.doc, &self.doc)
+            && it.color_mode_paints.as_ref().is_none_or(|(before, after)| before == after)
+            && it.new_art_weight.is_none_or(|(before, after)| before == after)
+            && it.swatch_edits.is_empty()
+            && self.unchanged_for_history(&it.doc)
+    }
+
+    /// Whether the document and its saved selection IDs match the earlier state.
+    pub(crate) fn unchanged_for_history(&self, before: &Arc<Document>) -> bool {
+        !self.recalled_selection.ids_differ(&before.saved_selections, &self.doc.saved_selections) && self.doc.unchanged_since(before)
+    }
+
+    /// Restore an equivalent history baseline and keep saves of the document it replaces.
+    pub(crate) fn restore_equivalent_document(&mut self, before: &Arc<Document>) {
+        let dropped = Arc::downgrade(&self.doc);
+        self.restore_document(before);
+        self.unsaved_changes.replaced(dropped, &self.doc);
+        self.revision += 1;
     }
 
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
@@ -1247,6 +1425,9 @@ impl DocState {
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
             let baseline = Arc::as_ptr(&it.doc);
             self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks), it.suppress_subject);
+            if let Some(entered) = it.symbol_entered {
+                self.note_edit_after_entry(&entered);
+            }
             if let Some(e) = self.history.undo.last_mut()
                 && Arc::as_ptr(&e.doc) == baseline
                 && e.appearance_item.is_none()
@@ -1297,6 +1478,15 @@ impl DocState {
         self.cached_transform_again.clone()
     }
 
+    /// The transform and the perspective transform that Transform Again repeats now: with `in_batch`, those the steps of
+    /// the batch made, if any.
+    pub(crate) fn transform_to_repeat(&self, in_batch: bool) -> (Option<&LastTransform>, Option<&Value>) {
+        match &self.batch_transform_again {
+            Some(made) if in_batch => made.parts(),
+            _ => (self.last_transform.as_ref(), self.last_perspective.as_ref()),
+        }
+    }
+
     /// Keep `repeat`, which `last_transform` and `last_perspective` now hold, as the snapshot
     /// [`DocState::live_transform_again`] shares.
     pub(crate) fn cache_transform_again(&mut self, repeat: TransformAgain) {
@@ -1342,6 +1532,7 @@ impl DocState {
                     }
                 }
                 self.history.recost_last(&self.doc);
+                self.note_edit_after_entry(&doc);
                 self.trim_history();
                 return;
             }
@@ -1371,6 +1562,85 @@ impl DocState {
         self.history.push_undo(e);
         self.clear_redo();
         self.trim_history();
+    }
+
+    /// Marks the newest undo step ([`HistoryEntry::edited_after_entry`]) when it is the one that entered symbol editing
+    /// and the document has changed since `was` in a way that stays when the mode is left. Called for each edit that
+    /// joins the newest step, with the document from before that edit, and for the step of a batch, a plug-in run or a
+    /// script run, with the state right after entering.
+    pub(crate) fn note_edit_after_entry(&mut self, was: &Arc<Document>) {
+        if self.history.undo.last().is_some_and(|e| !e.edited_after_entry && self.history.symbol_edit_return.entered_by(e))
+            && self.edited_apart_from_modes(was)
+            && let Some(e) = self.history.undo.last_mut()
+        {
+            e.edited_after_entry = true;
+        }
+    }
+
+    /// Whether edits changed the document the history leads to ([`DocState::history_document`]) since it was `was`, apart
+    /// from the editing layers, which go when their mode is left ([`Document::without_edit_modes`]). What changes without
+    /// an undo step does not count: type measured again in other fonts, the dates of a save, and the state
+    /// [`cmd::Unrecorded`] holds. Raised IDs alone do not count, as a script can raise them.
+    fn edited_apart_from_modes(&self, was: &Arc<Document>) -> bool {
+        let now = self.history_document();
+        if self.unsaved_changes.same(was, now) {
+            return false;
+        }
+        let now = now.without_edit_modes();
+        let mut was = Arc::new(was.without_edit_modes().into_owned());
+        cmd::put_unrecorded(cmd::Unrecorded::of(&now), &mut was);
+        Arc::make_mut(&mut was).raise_next_id(now.peek_next_id());
+        self.recalled_selection.ids_differ(&was.saved_selections, &now.saved_selections) || !now.unchanged_since(&was)
+    }
+
+    /// Whether the edit that made the document from `before` left it as it was. The document is `before` again
+    /// then, so a saved one stays saved. In an interaction this is `false`: the interaction decides when it ends.
+    pub(crate) fn settle_unchanged(&mut self, before: &Arc<Document>) -> bool {
+        if self.interaction.is_some() || !self.doc.unchanged_since(before) {
+            return false;
+        }
+        self.restore_document(before);
+        true
+    }
+
+    /// Restore the document and keep inline measurements made for it.
+    fn restore_document(&mut self, before: &Arc<Document>) {
+        self.doc = before.clone();
+        self.inline_resolved = self.inline_resolved.take().filter(|(measured, _)| Arc::ptr_eq(measured, &self.doc));
+    }
+
+    /// Record the undo step `step` of an edit of `before`. For an `unchanged` edit
+    /// ([`DocState::settle_unchanged`]) the undo and redo steps stay as they are, and the step is kept in
+    /// [`DocState::unchanged_step`].
+    pub(crate) fn record_edit(&mut self, step: EditStep, before: Arc<Document>, unchanged: bool) {
+        if unchanged {
+            self.unchanged_step = Some(Box::new(step));
+            return;
+        }
+        let baseline = Arc::as_ptr(&before);
+        self.push_undo(step.label, before, step.selection, Some(step.gradient_marks), step.suppress_subject);
+        if let Some(e) = self.history.undo.last_mut()
+            && Arc::as_ptr(&e.doc) == baseline
+            && e.appearance_item.is_none()
+        {
+            e.appearance_item = Some(step.appearance_item);
+        }
+    }
+
+    /// Whether the last edit left the document as it was, so it recorded no undo step. The newest step is then an
+    /// earlier edit's, which can be typing that this edit ended. The next edit or command clears it.
+    pub fn last_edit_unchanged(&self) -> bool {
+        self.unchanged_step.is_some()
+    }
+
+    /// Record the step of the last edit when it left the document as it was, for a command that also changed
+    /// something an undo step keeps outside the document, such as the paints of new art.
+    pub(crate) fn record_unchanged_step(&mut self) {
+        let Some(step) = self.unchanged_step.take() else { return };
+        // The states before and after a step are told apart by their address.
+        let after = Arc::new(Document::clone(&self.doc));
+        let before = std::mem::replace(&mut self.doc, after);
+        self.record_edit(*step, before, false);
     }
 
     /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
@@ -1657,21 +1927,81 @@ impl DocState {
         }
     }
 
+    /// The document's name on its tab: its file's name, else its own title, with [`CONVERTED_MARK`]
+    /// or [`RECOVERED_MARK`] in place of the file extension where one applies.
     pub fn title(&self) -> String {
-        let name = self
-            .path
-            .as_deref()
-            .and_then(|p| std::path::Path::new(p).file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| self.doc.title.clone());
+        self.title_with(&self.doc)
+    }
+
+    /// [`Self::title`] with the title that `doc`, a version of the document, has.
+    pub(crate) fn title_with(&self, doc: &Document) -> String {
         if self.converted {
-            format!("{} [Converted]", cmd::fileio::file_stem(&name))
+            format!("{}{CONVERTED_MARK}", self.name_stem_with(doc))
         } else if self.recovered {
-            format!("{} [Recovered]", cmd::fileio::file_stem(&name))
+            format!("{}{RECOVERED_MARK}", self.name_stem_with(doc))
         } else {
-            name
+            self.file_name().unwrap_or_else(|| doc.title.clone())
         }
     }
+
+    /// The document's name without a file extension: its file's, else its own title's. Only a file
+    /// extension the app knows is taken off a title ([`cmd::fileio::title_stem`]), and none off the
+    /// title Data Recovery gave a document, which has none.
+    pub fn name_stem(&self) -> String {
+        self.name_stem_with(&self.doc)
+    }
+
+    /// [`Self::name_stem`] with the title that `doc`, a version of the document, has.
+    pub(crate) fn name_stem_with(&self, doc: &Document) -> String {
+        match self.file_name() {
+            Some(name) => cmd::fileio::file_stem(&name),
+            None if self.has_recovered_title(doc) => doc.title.clone(),
+            None => cmd::fileio::title_stem(&doc.title),
+        }
+    }
+
+    /// Marks the document as restored by Data Recovery ([`Self::recovered`]) under the title it has now.
+    pub fn mark_recovered(&mut self) {
+        self.recovered = true;
+        self.recovered_title = Some(self.doc.title.clone());
+    }
+
+    /// Whether the title of `doc`, a version of the document, is still the one Data Recovery gave it. A title
+    /// entered since then can end in a file extension, as any other title can.
+    fn has_recovered_title(&self, doc: &Document) -> bool {
+        self.recovered && self.recovered_title.as_ref() == Some(&doc.title)
+    }
+
+    /// The name a save suggests: the file's stem or, without a file, [`Self::title_file_stem`].
+    pub fn save_stem(&self) -> String {
+        self.file_name().map_or_else(|| self.title_file_stem(), |name| cmd::fileio::file_stem(&name))
+    }
+
+    /// The name for a file that is written without asking for one: the stem of the document's file as
+    /// it is or, without a file, [`Self::title_file_stem`] made a valid file name
+    /// ([`cmd::fileio::written_stem`]).
+    pub fn written_stem(&self) -> String {
+        self.file_name().map_or_else(|| cmd::fileio::written_stem(&self.title_file_stem()), |name| cmd::fileio::file_stem(&name))
+    }
+
+    /// The name a file made from the document's title takes, whether or not the document has a file
+    /// ([`cmd::fileio::title_file_stem`]). A title that is the name of the document's file loses
+    /// whatever extension the file has. Data Recovery names a document without its file, and that
+    /// name has no extension until the title is changed; one that keeps its file keeps the title it
+    /// was stored with.
+    pub fn title_file_stem(&self) -> String {
+        match self.file_name() {
+            Some(name) if name == self.doc.title => cmd::fileio::file_stem(&name),
+            file => cmd::fileio::title_file_stem(&self.doc.title, self.has_recovered_title(&self.doc) && file.is_none()),
+        }
+    }
+
+    /// The name of the document's file, if it has one.
+    fn file_name(&self) -> Option<String> {
+        let path = std::path::Path::new(self.path.as_deref()?);
+        Some(path.file_name()?.to_string_lossy().into_owned())
+    }
+
     /// Where new art is inserted: the isolation container, else the active layer.
     /// The current layer, if the remembered id still names a layer (ids are reused after undo).
     pub fn current_layer(&self) -> Option<NodeId> {

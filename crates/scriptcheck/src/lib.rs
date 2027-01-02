@@ -190,6 +190,7 @@ pub fn check(name: &str, bytes: &[u8], loader: Option<&mut dyn Loader>, limits: 
         return acc.finish(Kind::Script, scan.lines);
     };
     let mut known = scan.known;
+    acc.includes_limited = scan.includes_cut;
     let read = includes::follow(&mut acc, scan.includes, loader, name, bytes.len(), &mut known);
     // Each file's text and the names it declares are worked out once for all the scans below.
     let decoded: Vec<_> = read.iter().map(|file| decode(&file.bytes)).collect();

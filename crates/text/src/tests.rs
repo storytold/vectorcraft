@@ -30,7 +30,9 @@ mod kern_order;
 mod kerning_before;
 mod ligature_carets;
 mod mac_fonts;
+mod output_layouts;
 mod packed;
+mod path_effects;
 mod path_joins;
 mod recently_added;
 pub(crate) mod regular_style;
@@ -52,6 +54,13 @@ mod vertical;
 mod vietnamese;
 mod warichu;
 mod whole_widths;
+
+/// The folder of the bundled font files. Cargo and nextest name the folder of the crate when they start a test.
+/// The one that `env!` compiled in does not exist where a test archive of another machine runs.
+pub(crate) fn font_dir() -> std::path::PathBuf {
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    std::path::Path::new(&krate).join("../../assets/fonts")
+}
 
 /// The bundled fonts only: what these tests measure doesn't change with the fonts installed.
 fn db() -> &'static FontDb {
@@ -3088,6 +3097,56 @@ fn japanese_text_uses_the_craft_fonts_mincho_after_the_bundled_fonts() {
     assert!(CRAFT_FONTS.iter().any(|f| f.family == face.family));
     // Latin keeps the bundled fallback family.
     assert_eq!(db().face_covering('a').unwrap().family, FALLBACK_FAMILY);
+}
+
+/// Korean document text uses the supplied Hangul face without relying on installed fonts.
+#[test]
+fn korean_text_uses_nanum_gothic_without_changing_latin_fallback() {
+    if !CRAFT_FONTS.iter().any(|f| f.family == "NanumGothic" && f.style == "Regular") {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "NanumGothic is required");
+        eprintln!("skipped: built without NanumGothic (set CRAFT_FONTS_DIR to a craft-fonts checkout that includes it)");
+        return;
+    }
+    let nanum_web: Vec<_> = WEB_FONTS.iter().filter(|f| f.family == "NanumGothic" && f.style == "Regular").collect();
+    assert_eq!(nanum_web.len(), 1, "NanumGothic is selected exactly once by the web font list");
+    assert!(!nanum_web[0].startup && !nanum_web[0].demand, "NanumGothic is background-loaded");
+    // The interface face the web build embeds. An older craft-fonts checkout may lack it.
+    let biz = CRAFT_FONTS.iter().find(|f| f.family == "BIZ UDPGothic" && f.style == "Regular");
+    let startup_faces: Vec<_> = WEB_FONTS
+        .iter()
+        .filter(|font| font.startup && !font.demand)
+        .map(|font| {
+            let face = CRAFT_FONTS
+                .iter()
+                .find(|face| face.family == font.family && face.style == font.style)
+                .expect("every selected startup face is in the craft-fonts folder");
+            crate::craft_fonts::font_of(face)
+        })
+        .collect();
+    let db = FontDb::with_craft_fonts_for_test(biz.map(crate::craft_fonts::font_of).into_iter().chain(startup_faces).collect());
+    db.set_system_fallback(false);
+    assert!(db.face_covering('한').is_none(), "neither the embedded interface face nor a startup web font covers Hangul");
+    let before = db.generation();
+    for font in WEB_FONTS.iter().filter(|font| !font.startup && !font.demand) {
+        let face = CRAFT_FONTS
+            .iter()
+            .find(|face| face.family == font.family && face.style == font.style)
+            .expect("every selected background face is in the craft-fonts folder");
+        let bytes = crate::craft_fonts::font_of(face).bytes().expect("selected background face unpacks");
+        assert!(db.add_font(bytes.to_vec()) > 0, "selected background face registers");
+    }
+    assert_ne!(db.generation(), before, "the canvas can see the new font database generation");
+    let hangul = db.face_covering('한').expect("the selected background face covers Hangul");
+    assert_eq!(hangul.family, "NanumGothic", "the named face is available without installed fonts");
+    assert!(hangul.covers('한'), "NanumGothic covers Hangul");
+    // Whitespace glyphs correctly have no outline, so keep the regression focused on Hangul ink.
+    let missing_family_style = CharStyle { font_family: "Noto Sans KR Missing Fixture 12677".into(), ..style(20.0) };
+    let fallback = layout(&db, &point("한글문서", missing_family_style));
+    assert!(!fallback.glyphs.is_empty());
+    assert!(fallback.glyphs.iter().all(|g| g.gid != 0), "a missing Korean family still draws Hangul");
+    assert!(fallback.glyphs.iter().all(|g| g.font_id == hangul.id()), "missing-family Hangul uses the selected NanumGothic face");
+    assert!(fallback.glyphs.iter().all(|g| !g.outline.elements().is_empty()), "fallback glyphs have real outlines");
+    assert_eq!(db.face_covering('a').unwrap().family, FALLBACK_FAMILY, "Latin keeps the existing fallback");
 }
 
 #[test]

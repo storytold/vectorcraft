@@ -165,3 +165,35 @@ fn a_click_in_a_syllable_goes_to_its_nearer_end() {
     assert_eq!(hit_byte(&p, Point::new(matra_end + 0.1, 50.0)), 0);
     assert_eq!(hit_byte(&p, Point::new(p.glyphs[1].origin.x + p.glyphs[1].advance - 0.1, 50.0)), s.len());
 }
+
+/// When an unshaped face covering Devanagari is already loaded before a shaping-capable face,
+/// fallback selects the face with OpenType `GSUB` Devanagari lookups so pre-base matras reorder.
+#[test]
+fn fallback_prefers_shaping_devanagari_face_over_unshaped_face() {
+    use crate::test_fonts::{MATRA_FAMILY, alternates_family, alternates_font, matra_font};
+    use kurbo::Shape;
+
+    let db = FontDb::empty();
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs: Vec<FileGlyph> = ['क', '\u{093F}'].into_iter().map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 }).collect();
+    let unshaped_info = FileFontInfo { family: "Unshaped Devanagari Test".into(), style: "Regular".into(), ..Default::default() };
+    assert_eq!(db.add_font(build_file_font(&unshaped_info, &glyphs).expect("unshaped font builds")), 1);
+    // Without a shaping face loaded, the unshaped face still covers Devanagari.
+    let unshaped = db.fallback_for('क', 0).expect("unshaped fallback");
+    assert_eq!(unshaped.family, "Unshaped Devanagari Test");
+
+    // Once a face with GSUB `dev2` is loaded, fallback prefers it even though it loaded later.
+    assert_eq!(db.add_font(alternates_font(true).expect("alternates font builds")), 1);
+    assert_eq!(db.add_font(matra_font().expect("matra font builds")), 1);
+    let requested = db.face(alternates_family(true), "Regular").expect("requested face");
+    assert_eq!(requested.glyph_for('क'), 0);
+    let fallback = db.fallback_for('क', requested.id()).expect("shaping fallback");
+    assert_eq!(fallback.family, MATRA_FAMILY);
+
+    let st = CharStyle { font_family: alternates_family(true).into(), font_style: "Regular".into(), size: 20.0, ..CharStyle::default() };
+    let l = layout(&db, &TextObject::point(Point::ZERO, "क\u{093F}", st));
+    let ka = fallback.glyph_for('क');
+    let sign = fallback.glyph_for('\u{093F}');
+    let drawn: Vec<_> = l.glyphs.iter().map(|g| (g.gid, g.byte)).collect();
+    assert_eq!(drawn, [(sign, 0), (ka, 0)], "the vowel sign is drawn first: {drawn:?}");
+}

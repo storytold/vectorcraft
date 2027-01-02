@@ -469,6 +469,7 @@ impl Scene<'_> {
         if left == 0 {
             return None;
         }
+        let art = self.brush_effects.measure(self.doc, art);
         let members: Vec<&Node> = art.iter().collect();
         // On a plate the art without its ink is left out as it is drawn ([`Scene::brush_art`]), so colors of
         // the brush that cover each other need cuts.
@@ -565,11 +566,13 @@ impl Scene<'_> {
         let mut paints = rows.chain(characters.flatten());
         let first = paints.next();
         let tangled = joined || paints.any(|p| Some(p) != first) || {
-            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            let layout = vectorcraft_text::laid_out(t);
             layout.glyphs.iter().any(|g| g.placed_image().is_some() || g.placed_colour(Affine::IDENTITY).is_some())
         };
         let area = n.visual_bounds_with(&self.symbols).map(|area| {
-            let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
+            let reach = vectorcraft_brush::reach_within(&self.symbols, n)
+                + self.brush_effects.reach(&self.symbols, &self.brushes, n)
+                + vectorcraft_effects::type_reach_within(&self.symbols, n);
             let hairline = frame.as_ref().map_or(0.0, |shape| self.hairlines_reach(shape));
             area.inflate(reach + hairline, reach + hairline)
         });

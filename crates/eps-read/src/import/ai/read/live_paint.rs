@@ -619,6 +619,8 @@ impl Reader<'_> {
         if !live {
             self.warn(DRAWN);
         }
+        // Live or not, the art drawn after the source paths is what shows.
+        self.leave_to_drawn_art(waiting.source);
         live
     }
 
@@ -634,8 +636,9 @@ impl Reader<'_> {
         // The name and state after the `XP` are the Live Paint group's, live or not.
         self.after_object = true;
         let gaps = waiting.gaps?;
-        // Objects the reader couldn't read come in as the page's art in their place.
-        let unread = self.unread.any_in(&source) || drawn.as_ref().is_some_and(|d| self.unread.any_in(d));
+        // Objects the reader couldn't read come in as the page's art in their place, and the source paths can lack some.
+        let lacks_objects = self.missing_in.get(&source.id).is_some_and(|lacks| lacks.missing.objects > 0);
+        let unread = lacks_objects || self.unread.any_in(&source) || drawn.as_ref().is_some_and(|d| self.unread.any_in(d));
         let group = drawn.as_ref().is_none_or(|d| matches!(d.kind, NodeKind::Group { clip: false, .. }));
         if unread || !group || self.in_compound() {
             return None;
@@ -791,6 +794,15 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_is_not_read_keeps_the_drawn_art() {
+        // GUARDS: the group was live, without the symbol among its source paths.
+        let symbol = "%_/SymbolInstance :\n%_(Absent) /SymbolRef ,\n%_;\n";
+        let sources = source(&squares(), "").replacen("%_U\n", &format!("{symbol}%_U\n"), 1);
+        let face = format!("{RED} Xa\n{}f\n", ai::rect(40.0, 40.0, 60.0, 60.0));
+        stays_drawn(&(sources + &drawn(&face, "")));
+    }
+
+    #[test]
     fn a_clipping_source_group_stays_hidden() {
         let clip: String = format!("{}W\nn\n", ai::rect(10.0, 10.0, 90.0, 90.0)).lines().map(|l| format!("%_{l}\n")).collect();
         let sources = source(&squares(), "").replacen("%_u\n", &format!("%_q\n{clip}"), 1).replacen("%_U\n", "%_Q\n", 1);
@@ -843,6 +855,8 @@ mod tests {
             reader.live_paint.work = Work(spent);
             reader.run().unwrap();
             assert!(reader.live_paint.work.0 > spent);
+            // The notes on a symbol's art come once the symbols are checked.
+            reader.check_symbols();
             assert_eq!(reader.warnings.iter().any(|w| w == DRAWN), spent == MAX_WORK);
         }
     }

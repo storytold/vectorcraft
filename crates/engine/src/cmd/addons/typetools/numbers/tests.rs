@@ -425,11 +425,20 @@ fn numbers_made_in_one_pass_keep_the_styles_and_ruby_of_one_at_a_time() {
         (vec![("1", 10.0, Some('1')), ("2", 11.0, Some('2')), (" x ", 12.0, None), ("333", 13.0, None)], vec![(0, 2), (2, 4), (5, 8)]),
         (vec![("no 1, 2 or 3", 10.0, None), ("", 11.0, None), ("44", 12.0, Some('4'))], vec![(3, 4), (4, 9), (13, 14)]),
         (vec![("a", 10.0, Some('a')), ("a", 10.0, Some('a')), (" 12 34", 10.0, None)], vec![(3, 5), (6, 8)]),
+        // A paragraph for each of three styles, with numbers at both sides of each break.
+        (vec![("12 a 3\n4", 10.0, None), ("56 b\n7", 12.0, None), (" 88", 14.0, None)], vec![(0, 2), (5, 6), (7, 10), (13, 14)]),
     ];
     for (runs, spans) in cases {
         let mut t = base.clone();
         t.runs = runs.iter().map(|(text, size, glyph)| TextRun { text: text.to_string(), style: style(*size, *glyph), inline: None }).collect();
         let text = t.plain_text();
+        t.paras = (0..text.split('\n').count())
+            .map(|i| {
+                let mut para = t.para.clone();
+                para.space_before = 1.0 + i as f64;
+                para
+            })
+            .collect();
         // Without ruby the runs are rebuilt in one pass; with it each change is made in turn.
         for with_ruby in [false, true] {
             t.ruby = if with_ruby { spans.iter().map(|(a, b)| ruby(*a, *b)).collect() } else { Vec::new() };

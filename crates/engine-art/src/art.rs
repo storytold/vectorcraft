@@ -3,9 +3,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use craft_geom::{Affine, FillRule, PathData};
+use craft_geom::{Affine, FillRule, PathData, Point};
 use vectorcraft_color::cms;
-use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
     Appearance, ChangedMasks, CharPosition, ColorMode, DocSetup, Document, Effect, Node, NodeId, NodeKind, Scaling, StrokeLayer, TextObject,
 };
@@ -65,6 +65,21 @@ pub fn unplaced_in_shape(paint: &Paint) -> Paint {
     let mut out = unplaced(paint);
     if let (Paint::Gradient(out), Paint::Gradient(given)) = (&mut out, paint) {
         out.shape = given.own_shape();
+    }
+    out
+}
+
+/// `paint` as a graph keeps it for the characters of its labels: [`unplaced_in_shape`], where a round gradient that was
+/// placed says that it is round. Without a shape, a kept gradient can also be an oval of an older file, which kept none.
+pub fn fitted_to_labels(paint: &Paint) -> Paint {
+    const ROUND: GradientGeom = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+
+    let mut out = unplaced_in_shape(paint);
+    if let (Paint::Gradient(out), Paint::Gradient(given)) = (&mut out, paint)
+        && given.geom.is_some()
+        && given.gradient.kind.is_centered()
+    {
+        out.shape.get_or_insert(ROUND);
     }
     out
 }

@@ -682,7 +682,7 @@ fn start_near_within(mut sp: SubPath, start: Point, split: bool, within: std::op
         .min_by(|a, b| a.2.total_cmp(&b.2));
     let Some((i, t, _)) = best else { return (sp, None, 0) };
     let c = sp.segment(i);
-    let at = c.eval(t);
+    let at = sp.segment_point(i, t);
     let (first, cut) = if at.distance(c.p0) <= START_SNAP {
         (i, None)
     } else if at.distance(c.p3) <= START_SNAP {
@@ -1012,4 +1012,27 @@ pub(crate) fn adaptive_auto_level<'a>(targets: impl IntoIterator<Item = (&'a Pat
     }
     let score = (acc.0 / acc.1).clamp(0.0, 1.0);
     (AUTO_MIN_LEVEL + (AUTO_MAX_LEVEL - AUTO_MIN_LEVEL) * score).round().clamp(AUTO_MIN_LEVEL, AUTO_MAX_LEVEL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The formula of a cubic misses these sides by a rounding error at many places on them.
+    #[test]
+    fn a_start_put_on_a_straight_side_is_exactly_on_it() {
+        let corners = [(100.1, 57.3), (501.3, 57.3), (501.3, 882.7), (100.1, 882.7)].map(Point::from);
+        let frame = SubPath::polyline(&corners, true);
+        for (side, from) in corners.into_iter().enumerate() {
+            let to = corners[(side + 1) % 4];
+            for k in 1..20 {
+                let near = from.lerp(to, f64::from(k) / 20.0);
+                let (out, cut, first) = start_near_within(frame.clone(), near, true, 0..4);
+                assert_eq!((out.anchors.len(), cut, first), (5, Some(side), side + 1));
+                let at = out.anchors[0].p;
+                assert!(at.distance(near) < 1e-3, "{at:?} for {near:?}");
+                assert!(if from.x == to.x { at.x == from.x } else { at.y == from.y }, "{at:?} on side {side}");
+            }
+        }
+    }
 }

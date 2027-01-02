@@ -1061,6 +1061,187 @@ fn expand_info_measures_the_gradient_on_each_painted_piece() {
     }
 }
 
+/// `object.expand.info` goes by the fills of the pieces a painted effect returns, whatever fill the
+/// object has of its own: a gradient or a pattern that only a piece has is reported, and a gradient of
+/// the object that no piece keeps is not, nor one that stays because the effect fails. Expand with only
+/// Fill on changes the object in the same cases. An effect on the fill leaves Object nothing to expand,
+/// so the menu item is on when a piece has such a fill.
+#[test]
+fn expand_info_goes_by_the_fills_of_the_painted_pieces() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let gradient = serde_json::to_value(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))).unwrap();
+    let pattern = serde_json::to_value(Paint::Pattern { pattern: "Tiles".into(), xf: craft_geom::Affine::IDENTITY }).unwrap();
+    let mut gone = solid("#00ff00");
+    gone["swatch"] = json!("Not a swatch");
+    // Whether the object has a gradient fill, the fills of the second piece, and the `fill` and `gradient` reported.
+    let cases = [
+        ("solid", false, solid("#0000ff"), (false, false)),
+        ("pattern", false, pattern, (true, false)),
+        ("gradient", false, gradient, (true, true)),
+        ("replaced", true, solid("#0000ff"), (false, false)),
+        ("failed", true, gone, (false, false)),
+    ];
+    for (name, own_gradient, second, (fill, gradient)) in cases {
+        for on_fill in [false, true] {
+            let what = format!("{name}, on_fill {on_fill}");
+            let mut s = session();
+            let id = rect(&mut s, 10.0, "#ff0000");
+            // A plain path, as Object expands a live rectangle.
+            s.edit("Set up", |d, _| {
+                if let vectorcraft_doc::NodeKind::Path { live, .. } = &mut d.node_mut(id).unwrap().kind {
+                    *live = None;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let tile = rect(&mut s, 300.0, "#00ff00");
+            run(&mut s, "object.pattern.make", json!({"ids": [tile.0], "name": "Tiles", "edit": false}));
+            if own_gradient {
+                run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+            }
+            let out = json!({"objects": [{"path": square_at(40.0), "fills": [solid("#00ff00")]}, {"path": square_at(100.0), "fills": [second]}]});
+            let plugin = format!("test.engine.infofills.{name}");
+            install_wat(&mut s, &tpl::returning(&painting(&plugin, true), &out.to_string()));
+            let item = if on_fill { json!(node(&s, id).appearance.items.iter().position(|i| i.is_fill()).unwrap()) } else { Value::Null };
+            run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": format!("plugin.{plugin}"), "item": item}));
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let info = run(&mut s, "object.expand.info", json!({}));
+            assert_eq!((&info["fill"], &info["gradient"]), (&json!(fill), &json!(gradient)), "{what}");
+            assert_eq!(info["object"], json!(!on_fill), "{what}");
+            assert_eq!(crate::cmd::expand::has_expandable(&s), fill || !on_fill, "{what}");
+            let only_fill = s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false}));
+            assert_eq!(only_fill.is_ok(), fill, "{what}: {only_fill:?}");
+        }
+    }
+}
+
+/// Installs a painted live effect `plugin` that returns one square with the fill `piece`, and puts it on
+/// object `id`, or on the object's `"fill"` or `"stroke"` when `on` names one.
+fn add_painted_square(s: &mut Session, id: NodeId, plugin: &str, piece: &Value, on: Option<&str>) {
+    let out = json!({"objects": [{"path": square_at(40.0), "fills": [piece]}]}).to_string();
+    install_wat(s, &tpl::returning(&painting(plugin, true), &out));
+    let item = on.map(|on| node(s, id).appearance.items.iter().position(|i| i.is_fill() == (on == "fill")).unwrap());
+    run(s, "effect.apply", json!({"ids": [id.0], "effect": format!("plugin.{plugin}"), "item": item}));
+}
+
+/// The fill of a linear gradient.
+fn gradient_piece() -> Value {
+    serde_json::to_value(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())))).unwrap()
+}
+
+/// A selected compound shape of two squares, its own fill `#ff0000` and no stroke.
+fn red_compound_shape(s: &mut Session) -> NodeId {
+    let members = [rect(s, 10.0, "#00ff00"), rect(s, 15.0, "#0000ff")];
+    run(s, "select.set", json!({"ids": members.map(|id| id.0)}));
+    let shape = NodeId(run(s, "object.compoundShape.make", json!({"mode": "add"}))["id"].as_u64().unwrap());
+    run(s, "paint.setFill", json!({"ids": [shape.0], "color": "#ff0000"}));
+    run(s, "select.set", json!({"ids": [shape.0]}));
+    shape
+}
+
+/// How many gradient fills the document's objects have.
+fn gradient_fills(s: &Session) -> usize {
+    let mut count = 0;
+    s.doc().unwrap().doc.walk(|n| {
+        let gradient =
+            |i: &&vectorcraft_doc::AppearanceItem| matches!(i, vectorcraft_doc::AppearanceItem::Fill(f) if matches!(f.paint, Paint::Gradient(_)));
+        count += n.appearance.items.iter().filter(gradient).count();
+    });
+    count
+}
+
+/// Stroke makes a compound shape with a stroke the pieces that a painted effect on its fill returns, and
+/// Fill then expands their gradients. `object.expand.info` reports such a gradient in `strokeArt`, and
+/// not a gradient of the shape that no piece keeps.
+#[test]
+fn expand_info_reports_the_fills_of_the_pieces_of_a_stroked_compound_shape() {
+    for fill in [true, false] {
+        let mut s = session();
+        let shape = red_compound_shape(&mut s);
+        run(&mut s, "paint.setStroke", json!({"ids": [shape.0], "color": "#0000ff"}));
+        add_painted_square(&mut s, shape, "test.engine.infoshape", &gradient_piece(), Some("fill"));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["fill"], &info["gradient"]), (&json!(true), &json!(true)));
+        assert_eq!(info["strokeArt"], json!({"fill": true, "gradient": true}));
+        run(&mut s, "object.expand", json!({"object": false, "stroke": true, "fill": fill}));
+        assert_eq!(gradient_fills(&s), usize::from(!fill), "fill {fill}");
+    }
+    let mut s = session();
+    let shape = red_compound_shape(&mut s);
+    run(&mut s, "paint.setFill", json!({"ids": [shape.0], "gradient": {"kind": "linear"}}));
+    run(&mut s, "paint.setStroke", json!({"ids": [shape.0], "color": "#0000ff"}));
+    add_painted_square(&mut s, shape, "test.engine.infoshapesolid", &solid("#00ff00"), Some("fill"));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((&info["fill"], &info["gradient"], &info["strokeArt"]), (&json!(false), &json!(false), &Value::Null));
+}
+
+/// `object.expand.info` reports no fill of a compound shape whose stroke has a painted effect that fails,
+/// although its gradient fill has none: Stroke can't make the shape a path then, and Expand fails.
+#[test]
+fn expand_info_reports_no_fill_of_a_compound_shape_whose_stroke_effect_fails() {
+    let mut gone = solid("#00ff00");
+    gone["swatch"] = json!("Not a swatch");
+    let mut s = session();
+    let shape = red_compound_shape(&mut s);
+    run(&mut s, "paint.setFill", json!({"ids": [shape.0], "gradient": {"kind": "linear"}}));
+    run(&mut s, "paint.setStroke", json!({"ids": [shape.0], "color": "#0000ff"}));
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["strokeArt"], json!({"fill": true, "gradient": true}));
+    add_painted_square(&mut s, shape, "test.engine.infoshapefails", &gone, Some("stroke"));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((&info["fill"], &info["gradient"], &info["strokeArt"]), (&json!(false), &json!(false), &Value::Null));
+    let expanded = s.execute("object.expand", &json!({"object": false}));
+    assert!(expanded.is_err(), "{expanded:?}");
+}
+
+/// Object makes a compound shape with a painted effect of its own the pieces, stroke or not, so
+/// `object.expand.info` reports their gradient without `strokeArt`.
+#[test]
+fn expand_info_reports_the_fills_of_the_pieces_of_a_compound_shape_with_an_effect() {
+    for fill in [true, false] {
+        let mut s = session();
+        let shape = red_compound_shape(&mut s);
+        add_painted_square(&mut s, shape, "test.engine.infoshapeown", &gradient_piece(), None);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["fill"], &info["gradient"]), (&json!(true), &json!(true), &json!(true)));
+        assert_eq!(info["strokeArt"], Value::Null);
+        run(&mut s, "object.expand", json!({"fill": fill}));
+        assert_eq!(gradient_fills(&s), usize::from(!fill), "fill {fill}");
+    }
+}
+
+/// `strokeArt` is left out when the pieces of another selected path have a gradient too, which Fill
+/// expands with Stroke off.
+#[test]
+fn expand_info_leaves_out_stroke_art_beside_a_path_whose_piece_has_a_gradient() {
+    let mut s = session();
+    let shape = red_compound_shape(&mut s);
+    run(&mut s, "paint.setFill", json!({"ids": [shape.0], "gradient": {"kind": "linear"}}));
+    run(&mut s, "paint.setStroke", json!({"ids": [shape.0], "color": "#0000ff"}));
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["strokeArt"], json!({"fill": true, "gradient": true}));
+    let path = rect(&mut s, 60.0, "#ff0000");
+    add_painted_square(&mut s, path, "test.engine.infobeside", &gradient_piece(), Some("fill"));
+    run(&mut s, "select.set", json!({"ids": [shape.0, path.0]}));
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!((&info["fill"], &info["gradient"], &info["strokeArt"]), (&json!(true), &json!(true), &Value::Null));
+}
+
+/// `object.expand.info` reports a gradient that only a piece in the art of a symbol instance has in
+/// `symbolArt`, as Fill reaches it with Object on.
+#[test]
+fn expand_info_reports_the_fills_of_the_pieces_in_symbol_art() {
+    for (piece, gradient) in [(gradient_piece(), true), (solid("#00ff00"), false)] {
+        let mut s = session();
+        let path = rect(&mut s, 10.0, "#ff0000");
+        add_painted_square(&mut s, path, "test.engine.infosymbol", &piece, Some("fill"));
+        run(&mut s, "select.set", json!({"ids": [path.0]}));
+        let instance = run(&mut s, "symbol.new", json!({"name": "Art"}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [instance]}));
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["fill"], &info["gradient"]), (&json!(gradient), &json!(gradient)));
+        assert_eq!(info["symbolArt"], json!({"fill": gradient, "stroke": false, "gradient": gradient}));
+    }
+}
+
 /// Object › Expand of a pattern fill works piece by piece: a piece that keeps the pattern has its
 /// tiles expanded, and a piece with a paint of its own keeps that paint.
 #[test]
@@ -3449,6 +3630,52 @@ fn a_filter_run_made_elsewhere_keeps_its_document_data() {
     assert_eq!(s.doc().unwrap().doc.plugin_data(id), Some(&json!({"pens": 2})), "undone with its objects");
 }
 
+/// A run that waits for its document to be laid out in the fonts ([`cmd::plugin::WaitingRun`]) can
+/// start after that, on the document as it then is. Any other change ends the wait.
+#[test]
+fn a_waiting_filter_run_ends_with_any_change_but_a_new_layout() {
+    use cmd::plugin::{Ready, WaitingRun};
+    /// What a change is called, and what makes it.
+    type Change = (&'static str, fn(&mut Session));
+    const ID: &str = "test.engine.waiting";
+    fn install_filter(s: &mut Session) {
+        install_wat(s, &tpl::returning(&tpl::manifest(ID, "filter", "{}"), r#"{"objects":[]}"#));
+    }
+    let mut s = session();
+    install_filter(&mut s);
+    let a = rect(&mut s, 10.0, "#ff0000");
+    run(&mut s, "text.create", json!({"x": 10, "y": 80, "text": "Type"}));
+    let p = json!({"id": ID});
+    let changes: [Change; _] = [
+        ("an edit", |s| {
+            run(s, "paint.setFill", json!({"color": "#00ff00"}));
+        }),
+        ("another selection", |s| {
+            run(s, "select.none", json!({}));
+        }),
+        ("another document in front", |s| {
+            run(s, "file.new", json!({"width": 400, "height": 200}));
+        }),
+        ("the plug-in installed again", install_filter),
+    ];
+    for (change, make) in changes {
+        s.set_active(0);
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        let mut waiting = WaitingRun::new(&s, p.clone()).unwrap();
+        let st = s.doc().unwrap();
+        let revision = st.revision;
+        st.doc.type_measured.set(u64::MAX);
+        s.poll_fonts();
+        assert!(s.doc().unwrap().revision > revision, "{change}: the type was not laid out again before it");
+        assert!(waiting.current(&s), "{change}: laying type out again ended the wait");
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Now, "{change}");
+        assert!(waiting.run().current(&s), "{change}: the run needs the new layout");
+        make(&mut s);
+        assert!(!waiting.current(&s), "{change}");
+        assert_eq!(waiting.prepare(&mut s).unwrap(), Ready::Never, "{change}");
+    }
+}
+
 /// A plug-in of API level 2 that uses the host imports lists `progress`, which the user grants like
 /// any permission; a filter run made elsewhere then reports its progress, as a share, to the
 /// progress the caller shows, and sees the caller's Cancel.
@@ -4186,6 +4413,44 @@ fn install_draw_rectangle_then_remove(s: &mut Session, id: &str) {
     let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 15) (i32.const 0x2100) (i32.const 34)))";
     let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, r#"{"objects":[]}"#)).unwrap();
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+}
+
+/// A command-calling filter that moves a path out and back leaves undo and redo alone.
+#[test]
+fn a_calling_filter_with_canceling_moves_keeps_redo() {
+    let mut s = session();
+    let path = run(&mut s, "path.create", json!({"d": "M 10 10 H 30 V 30 Z"}))["id"].as_u64().unwrap();
+    run(&mut s, "object.move", json!({"dx": 4, "dy": 0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.none", json!({}));
+    let id = "test.engine.calls.cancelingmoves";
+    let grant = json!(["doc.read", "doc.write", "commands"]);
+    let command = "object.transform";
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["{command}"]}}"#);
+    let mut imports = format!(
+        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+           (data (i32.const 0x2000) "{command}")"#
+    );
+    let mut calls = String::new();
+    for (at, dx) in [(0x2100, 8), (0x2200, -8)] {
+        let params = json!({"ids": [path], "matrix": [1, 0, 0, 1, dx, 0]}).to_string();
+        imports.push_str(&format!(r#" (data (i32.const {at}) "{}")"#, tpl::string(&params)));
+        calls.push_str(&format!(
+            " (drop (call $vc_call (i32.const 0x2000) (i32.const {}) (i32.const {at}) (i32.const {})))",
+            command.len(),
+            params.len()
+        ));
+    }
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &calls, r#"{"objects":[]}"#)).unwrap();
+    run(&mut s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true}));
+    let st = s.doc().unwrap();
+    let (before, undo) = (st.doc.clone(), st.history.undo.len());
+    assert_eq!(st.history.redo.len(), 1);
+    run(&mut s, "plugin.run", json!({"id": id}));
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&before));
+    assert_eq!((st.history.undo.len(), st.history.redo.len()), (undo, 1));
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A filter may return a gradient of its input, with a contour distance no command sets, once a

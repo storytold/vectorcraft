@@ -6,6 +6,9 @@
 //! space: an RGB, CMYK or Lab color keeps its model, and a Gray color or a tint of a global swatch
 //! becomes a process color in the document's color mode. The HSB picked last stays while the
 //! objects, the proxy, the color and the color settings are unchanged, so a gray keeps its hue.
+//! A hue picked on the ring or the box's hue strip for a color without one (black, white or a gray)
+//! is at full saturation and brightness, as with None; a hue given to a gray in the slider rows only
+//! turns the rows.
 //!
 //! The panel menu's Box View puts a box in the wheel's place: a color field with a vertical
 //! channel strip at its right, for the channel picked under Box Channel (Hue, Saturation,
@@ -76,6 +79,7 @@ use std::sync::Arc;
 // PLAN: assumed `craft-color-ui`, `craft-theme`, `craft-behavior` and `craft-keymap` are dependencies of
 // vectorcraft-ui-egui (Cargo.toml is not in this set's table); `craft_ui` does not re-export them at the base.
 use craft::behavior::ColumnWidth;
+use craft::behavior::EditEvent;
 use craft::behavior::GestureId;
 use craft::behavior::Mixed;
 use craft::behavior::Selection;
@@ -91,8 +95,9 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::{Label, with_env};
+use craft::ui::runtime::focus::is_focused;
 use craft::ui::text::TextField;
-use egui::{Color32, Rect, Stroke, Ui};
+use egui::{Color32, Id, Pos2, Rect, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, ProofSetup, ProofTarget};
@@ -741,6 +746,12 @@ pub struct WheelUi {
     /// The gesture of the wheel or the box that began as the hex field's text changed the color, with the
     /// components it sets.
     typed_pick: Option<(GestureId, [bool; 3])>,
+    /// The gesture that picks from the wheel or the box, until the pointer is up.
+    hue_gesture: Option<HueGesture>,
+    /// The wheel as last drawn.
+    wheel: Option<Id>,
+    /// The harmony marker a press holds, with its HSB as the press began.
+    held_marker: Option<(usize, [f32; 3])>,
     /// The OKLCH the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
     oklch: Option<(Owner, [f32; 3], [f64; 3])>,
     /// The HSL the slider rows asked for last, with the [`Owner`] and display sRGB of the color they stored.
@@ -763,6 +774,50 @@ pub struct WheelUi {
     backdrop: Option<(RatioKey, Option<Backdrop>)>,
     /// The contrast lines of the square or the field, with the [`LinesKey`] they were found for.
     pub(super) lines: Option<(LinesKey, Lines)>,
+}
+
+impl WheelUi {
+    /// The values `widget` began with while it picks hues at full saturation and brightness.
+    /// The widget ends a gesture whose value the panel changes to another than the one it picked. None
+    /// without such a gesture, for one that began without values, and after another change of the color,
+    /// which ends it.
+    fn held_values(&mut self, ui: &Ui, widget: PickWidget) -> Option<ModelValues> {
+        if !pointer_picks(ui) {
+            self.hue_gesture = None;
+        }
+        self.hue_gesture.filter(|held| held.widget == widget && held.full && self.hsb.is_some()).and_then(|held| held.given)
+    }
+
+    /// Whether the pointer goes down in this frame on the ring, where the last frame drew it.
+    fn ring_pressed(&self, ui: &Ui) -> bool {
+        let Some(wheel) = self.wheel else { return false };
+        let Some(at) = ui.input(|i| if i.pointer.primary_pressed() { i.pointer.press_origin().or(i.pointer.interact_pos()) } else { None }) else {
+            return false;
+        };
+        let rect = |id| ui.ctx().read_response(id).map(|r| r.rect);
+        rect(square_id(wheel)).is_some_and(|square| outside_square(square, at))
+            && rect(wheel).is_some_and(|wheel| wheel.center().distance(at) <= wheel.size().min_elem() / 2.0)
+    }
+}
+
+/// The square's id in the wheel `wheel`, whose child named `square` it is.
+fn square_id(wheel: Id) -> Id {
+    wheel.with("square")
+}
+
+/// Whether `at` lies outside the circle through the corners of `square`, where the wheel's ring is. The ring
+/// also takes presses a little inside that circle.
+fn outside_square(square: Rect, at: Pos2) -> bool {
+    square.center().distance(at) > square.size().length() / 2.0
+}
+
+/// Whether `at` is near the ring and points at `hue`, allowing half a step for rounding or Shift snapping.
+fn points_at_ring_hue(square: Rect, at: Pos2, hue: f32, shift: bool) -> bool {
+    let offset = at - square.center();
+    let radius = square.size().length() / 2.0;
+    let away = ((-offset.y).atan2(offset.x).to_degrees() - hue).rem_euclid(360.0);
+    let tolerance = if shift { 22.5 } else { 0.5 };
+    offset.length() >= 0.85 * radius && away.min(360.0 - away) <= tolerance
 }
 
 /// The colors the row shows and whether they are the selection's, read with `color.used` once per
@@ -843,12 +898,9 @@ fn document_colors_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut U
 pub(crate) fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
     let Some((name, tint)) = &u.link else { return apply(app, tgt, u.color, Live::Released, behind) };
     let applied = match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } if !behind => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.set_color(u.color, Some((name.clone(), *tint)));
-            }
-            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, false, Live::Released))
+        Target::Stop { paint: Paint::Gradient(_), index, .. } if !behind => {
+            let patch = json!({"color": super::color_json(&u.color), "swatch": name, "tint": f64::from(*tint) * 100.0});
+            super::color::recolor_stop(app, *index, |app| super::gradient::edit_stop(app, *index, patch, true, None, Live::Released))
         }
         Target::Point { .. } if !behind => return apply(app, tgt, u.color, Live::Released, behind),
         _ => {
@@ -1663,9 +1715,9 @@ impl Remembered {
 }
 
 /// What a pick needs to become a color of the target: the target, the color settings, Alt (`behind`),
-/// the document's color mode and the HSB the panel showed. `drawn` is the HSB the wheel or the box
-/// was drawn with when the hex field's text changed the color in the same frame: the pick then
-/// sets only its own components ([`Sets`]).
+/// the document's color mode and the HSB the panel showed. `typed`: the hex field's text changed the
+/// color in the same frame, after the wheel or the box was drawn. The pick then sets only its own
+/// components ([`Sets`]).
 struct Pick<'a> {
     tgt: &'a Target,
     color: Option<Color>,
@@ -1673,7 +1725,7 @@ struct Pick<'a> {
     behind: bool,
     cmyk_doc: bool,
     shown: [f32; 3],
-    drawn: Option<[f32; 3]>,
+    typed: bool,
 }
 
 /// The values `hsb` gives in `model`, the widgets' HSB or RGB.
@@ -1707,6 +1759,68 @@ impl Sets {
             }
         }
     }
+}
+
+/// Which picks of a widget set a hue alone.
+#[derive(Clone, Copy)]
+enum HuePicks {
+    /// None: a box's field, the strip of another channel than Hue, and the wheel with the pointer in its
+    /// square.
+    Never,
+    /// All: the strip of the Hue box.
+    Strip,
+    /// Those of the wheel's ring: the picks that change the hue, and with the pointer or the key focus
+    /// `on_ring` also one of the hue shown.
+    Ring { on_ring: bool },
+}
+
+impl HuePicks {
+    /// Whether the pick `v` of a widget drawn with the values `was` is one of them.
+    fn contain(self, v: &ModelValues, was: &ModelValues) -> bool {
+        let moved = |i: usize| (v.values[i] - was.values[i]).abs() > 1e-3;
+        match self {
+            HuePicks::Never => false,
+            HuePicks::Strip => true,
+            HuePicks::Ring { on_ring } => moved(0) || (on_ring && !moved(1) && !moved(2)),
+        }
+    }
+}
+
+/// A widget of the panel that picks a color: the wheel, a box's field or the strip of a box's channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickWidget {
+    Wheel,
+    Field,
+    Strip(Channel),
+}
+
+/// A gesture of the wheel, the field or the strip: whether its picks are hues at full saturation and
+/// brightness, and the values its widget was given when it began.
+#[derive(Clone, Copy, Debug)]
+struct HueGesture {
+    id: GestureId,
+    widget: PickWidget,
+    full: bool,
+    given: Option<ModelValues>,
+}
+
+/// The largest difference between the RGB channels of a gray, and the most colored ink of a CMYK one: half
+/// an 8-bit level, so a tint too faint for an 8-bit color counts as none.
+const NEUTRAL: f32 = 0.5 / 255.0;
+/// The largest difference between the display channels of a CMYK or Lab gray, whose conversion rounds.
+const CONVERTED_NEUTRAL: f32 = 2.5 / 255.0;
+
+/// Whether `c`, shown as HSB `shown`, has no hue of its own: black, white or a gray. Even RGB channels,
+/// black ink alone and a Lab color on the L axis are a gray, also when a profile displays them with a
+/// tint. A CMYK or Lab color that displays as a gray within the rounding of the conversion is one too.
+pub(super) fn has_no_hue(c: &Color, shown: [f32; 3]) -> bool {
+    let (neutral, rounding) = match *c {
+        Color::Rgb { r, g, b } => (r.max(g).max(b) - r.min(g).min(b) < NEUTRAL, NEUTRAL),
+        Color::Cmyk { c, m, y, .. } => (c.max(m).max(y) < NEUTRAL, CONVERTED_NEUTRAL),
+        Color::Gray { .. } => (true, NEUTRAL),
+        Color::Lab { a, b, .. } => (a.abs() < 0.5 && b.abs() < 0.5, CONVERTED_NEUTRAL),
+    };
+    neutral || shown[1] * shown[2] < rounding
 }
 
 /// Whether a pick of this frame comes from the pointer.
@@ -1769,21 +1883,42 @@ impl Pick<'_> {
     /// Apply the picks a wheel, field or strip edit carries. The gesture that began as the hex field's
     /// text changed the color keeps the other components of the widget as it was drawn then, so it sets
     /// only its own ones until it ends.
-    fn edits(&self, app: &mut VectorcraftApp, panel: &mut WheelUi, edit: &EditResponse<ModelValues>, sets: Sets) {
+    fn edits(&self, app: &mut VectorcraftApp, panel: &mut WheelUi, picked: &WidgetEdit) {
+        let edit = &picked.edit;
         let gesture = edit.events.iter().rev().find_map(|e| e.id());
         let kept = panel.typed_pick.filter(|(id, _)| gesture == Some(*id)).map(|(_, set)| set);
+        let full = self.picks_full_hue(panel, picked, gesture);
         apply_edits(app, edit, EditPath::Preview, |app, v, phase| {
-            let set = match self.drawn {
-                Some(drawn) => {
-                    let set = sets.components(v, &values_in(v.model, drawn));
-                    panel.typed_pick = gesture.map(|id| (id, set));
-                    Some(set)
-                }
-                None => kept,
+            let set = if self.typed {
+                let set = picked.sets.components(v, &picked.drawn);
+                panel.typed_pick = gesture.map(|id| (id, set));
+                Some(set)
+            } else {
+                kept
             };
             let v = set.map_or(*v, |set| rebased(*v, set, self.shown));
-            self.hsb(app, panel, picked_hsb(&v, self.shown), phase);
+            let [h, s, b] = picked_hsb(&v, self.shown);
+            self.hsb(app, panel, if full { [h, 1.0, 1.0] } else { [h, s, b] }, phase);
         });
+        // The next press can come in the next frame, and it starts from the color this gesture left.
+        if edit.events.iter().any(|e| matches!(e, EditEvent::Commit { .. } | EditEvent::Cancel { .. })) {
+            panel.hue_gesture = None;
+        }
+    }
+
+    /// Whether the picks of an edit take their hue at full saturation and brightness: a hue picked for a
+    /// color that has none ([`has_no_hue`]). The first frame of a `gesture` with a value decides for all of
+    /// it.
+    fn picks_full_hue(&self, panel: &mut WheelUi, picked: &WidgetEdit, gesture: Option<GestureId>) -> bool {
+        if let Some(held) = panel.hue_gesture.filter(|held| gesture == Some(held.id) && held.widget == picked.widget) {
+            return held.full;
+        }
+        let Some(v) = picked.edit.events.value() else { return false };
+        let full = picked.hues.contain(v, &picked.drawn) && self.color.is_some_and(|c| has_no_hue(&c, self.shown));
+        if let Some(id) = gesture {
+            panel.hue_gesture = Some(HueGesture { id, widget: picked.widget, full, given: picked.given.then_some(picked.drawn) });
+        }
+        full
     }
 
     /// Apply what the wheel or the box reported in the frame.
@@ -1791,19 +1926,32 @@ impl Pick<'_> {
         if let Some(hsb) = picked.marker {
             self.hsb(app, panel, hsb, Live::Released);
         }
-        for (edit, sets) in &picked.edits {
-            self.edits(app, panel, edit, *sets);
+        for edit in &picked.edits {
+            self.edits(app, panel, edit);
         }
     }
 }
 
 /// What the wheel or the box reported in a frame: the color of a harmony marker clicked, and the
-/// edits of the wheel, the field and the strip, each with the components it sets. They are applied
-/// after the hex field's text.
+/// edits of the wheel, the field and the strip. They are applied after the hex field's text.
 #[derive(Default)]
 struct Picked {
     marker: Option<[f32; 3]>,
-    edits: Vec<(EditResponse<ModelValues>, Sets)>,
+    edits: Vec<WidgetEdit>,
+}
+
+/// The edit of the wheel, the field or the strip in a frame.
+struct WidgetEdit {
+    edit: EditResponse<ModelValues>,
+    widget: PickWidget,
+    /// The components it sets.
+    sets: Sets,
+    /// Which of its picks set a hue alone.
+    hues: HuePicks,
+    /// The values the widget was drawn with.
+    drawn: ModelValues,
+    /// Whether the panel gave the widget those values: without a value the widget draws its own.
+    given: bool,
 }
 
 /// The colors of the track of OKLCH row `i`, from the cache while the other two components are
@@ -2034,15 +2182,12 @@ pub(crate) fn hex_text(color: Option<&Color>, o: Option<f32>) -> String {
 pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
     let alpha = alpha.filter(|_| shown_opacity(app, tgt).1).map(|a| a.clamp(0.0, 1.0));
     let applied = match tgt {
-        Target::Stop { paint: Paint::Gradient(g), index, .. } => {
-            let mut stops = g.gradient.stops.clone();
-            if let Some(s) = stops.get_mut(*index) {
-                s.set_color(c, None);
-                if let Some(a) = alpha {
-                    s.opacity = a;
-                }
+        Target::Stop { paint: Paint::Gradient(_), index, .. } => {
+            let mut patch = json!({"color": super::color_json(&c)});
+            if let Some(a) = alpha {
+                patch["opacity"] = json!(a);
             }
-            super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, Live::Released))
+            super::color::recolor_stop(app, *index, |app| super::gradient::edit_stop(app, *index, patch, true, None, Live::Released))
         }
         Target::Point { index, .. } => {
             let mut p = json!({"index": index, "color": super::color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});
@@ -2119,49 +2264,84 @@ fn apply_text(app: &mut VectorcraftApp, ui: &Ui, text: &str, opacity_set: bool, 
 }
 
 /// The wheel: the hue ring around the saturation and brightness square, with Show Harmony's markers
-/// on the ring. A click on a marker applies its color; a press held on one keeps the ring from
-/// picking. Returns the picks and the square's rect.
-fn show_wheel(app: &VectorcraftApp, ui: &mut Ui, cx: &Pick, set: &Settings) -> (Picked, Option<Rect>) {
-    let marked = cx.color.is_some();
-    let others: Vec<[f32; 3]> = if set.harmony && marked { set.harmony_rule.apply_hsb(cx.shown).into_iter().skip(1).collect() } else { Vec::new() };
+/// on the ring. A click on a marker applies its color; while the press is held the ring previews the
+/// hue there. For a color without a hue the markers show the harmony of its hue at full saturation and
+/// brightness. A press on the ring gives such a color a full hue, so the wheel is drawn without a value
+/// then, as with None. An Alt pick leaves the color shown as it is, and the wheel keeps its value.
+/// Returns the picks and the square's rect.
+fn show_wheel(app: &VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pick, set: &Settings) -> (Picked, Option<Rect>) {
+    let no_hue = cx.color.is_some_and(|c| has_no_hue(&c, cx.shown));
+    let base = if no_hue { [cx.shown[0], 1.0, 1.0] } else { cx.shown };
+    let harmony = set.harmony && cx.color.is_some();
+    let others: Vec<[f32; 3]> = if harmony { set.harmony_rule.apply_hsb(base).into_iter().skip(1).collect() } else { Vec::new() };
     let markers: Vec<Srgba> = others.iter().map(|&hsb| srgb(hsb_to_rgb(hsb))).collect();
     let names: Vec<Label> = others.iter().map(|_| Label::from(tl!("Harmony color").to_string())).collect();
-    let mut wheel = ColorWheel::new(tl!("Color wheel").to_string(), bind(marked.then(|| hsb_values(cx.shown))))
-        .inner(WheelInner::Square)
-        .markers(&markers)
-        .marker_names(names);
+    let given = cx.color.is_some() && !(no_hue && !cx.behind && panel.ring_pressed(ui));
+    let drawn = match panel.held_values(ui, PickWidget::Wheel) {
+        Some(held) if given => held,
+        _ => hsb_values(if given { cx.shown } else { unset_hsb(set) }),
+    };
+    let mut wheel =
+        ColorWheel::new(tl!("Color wheel").to_string(), bind(given.then_some(drawn))).inner(WheelInner::Square).markers(&markers).marker_names(names);
     if set.gamut {
         wheel = wheel.gamut(gamut(app));
     }
     let out = wheel.show(ui);
-    // The square is the wheel's child named `square`.
-    let square = ui.ctx().read_response(out.edit.response.id.with("square")).map(|r| r.rect);
-    let at = ui.input(|i| i.pointer.latest_pos());
+    let id = out.edit.response.id;
+    panel.wheel = Some(id);
+    let square = ui.ctx().read_response(square_id(id)).map(|r| r.rect);
+    // Where the press began, also when the pointer has moved on in the same frame.
+    let at = ui.input(|i| i.pointer.press_origin().or(i.pointer.latest_pos()));
     let in_square = square.zip(at).is_some_and(|(square, at)| square.contains(at));
-    let sets = if pointer_picks(ui) { Sets::Wheel { in_square } } else { Sets::Changed };
-    let picked = match out.picked.and_then(|i| others.get(i)) {
-        Some(&hsb) => Picked { marker: Some(hsb), edits: Vec::new() },
-        None => Picked { marker: None, edits: vec![(out.edit, sets)] },
+    let pointed = pointer_picks(ui);
+    let hues = match square.zip(at).filter(|_| pointed) {
+        Some(_) if in_square => HuePicks::Never,
+        Some((square, at)) => {
+            let shift = ui.input(|i| i.modifiers.shift);
+            HuePicks::Ring { on_ring: outside_square(square, at) || points_at_ring_hue(square, at, drawn.values[0], shift) }
+        }
+        // The square is a component of its own, so this is the focus on the ring.
+        None => HuePicks::Ring { on_ring: is_focused(ui.ctx(), id) },
+    };
+    let sets = if pointed { Sets::Wheel { in_square } } else { Sets::Changed };
+    // A press on a marker also turns the ring there, which moves the markers: the click applies the color
+    // the marker had when the press began.
+    let held = panel.held_marker;
+    let marker = |i: usize| others.get(i).map(|&hsb| held.filter(|(at, _)| *at == i).unwrap_or((i, hsb)));
+    panel.held_marker = out.held.and_then(marker);
+    let picked = match out.picked.and_then(marker) {
+        Some((_, hsb)) => Picked { marker: Some(hsb), edits: Vec::new() },
+        None => Picked { marker: None, edits: vec![WidgetEdit { edit: out.edit, widget: PickWidget::Wheel, sets, hues, drawn, given }] },
     };
     (picked, square)
 }
 
 /// The box: the field of channel `set.channel` and its strip. Returns the picks and the field's
 /// rect.
-fn show_box(app: &VectorcraftApp, ui: &mut Ui, cx: &Pick, set: &Settings) -> (Picked, Option<Rect>) {
+fn show_box(app: &VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pick, set: &Settings) -> (Picked, Option<Rect>) {
+    panel.held_marker = None;
     let ch = set.channel;
     let mode = area_mode(ch);
-    let values = cx.color.map(|_| box_values(ch, cx.shown));
-    let mut area = ColorArea::new(tl!("Color box").to_string(), mode, bind(values));
+    let given = cx.color.is_some();
+    let drawn = box_values(ch, cx.shown);
+    let mut area = ColorArea::new(tl!("Color box").to_string(), mode, bind(given.then_some(drawn)));
     if set.gamut {
         area = area.gamut(gamut(app));
     }
     let field = area.show(ui);
     let rect = field.response.rect;
-    let strip = ColorStrip::new(ch.name().to_string(), mode, bind(values)).show(ui);
+    let widget = PickWidget::Strip(ch);
+    let held = panel.held_values(ui, widget).filter(|_| given && ch == Channel::Hue);
+    let strip_drawn = held.unwrap_or(drawn);
+    let strip = ColorStrip::new(ch.name().to_string(), mode, bind(given.then_some(strip_drawn))).show(ui);
     let pointed = pointer_picks(ui);
     let own = |channels: &[usize]| if pointed { Sets::Channels([0, 1, 2].map(|i| channels.contains(&i))) } else { Sets::Changed };
-    (Picked { marker: None, edits: vec![(field, own(&mode.area())), (strip, own(&[mode.strip()]))] }, Some(rect))
+    let hues = if ch == Channel::Hue { HuePicks::Strip } else { HuePicks::Never };
+    let edits = vec![
+        WidgetEdit { edit: field, widget: PickWidget::Field, sets: own(&mode.area()), hues: HuePicks::Never, drawn, given },
+        WidgetEdit { edit: strip, widget, sets: own(&[mode.strip()]), hues, drawn: strip_drawn, given },
+    ];
+    (Picked { marker: None, edits }, Some(rect))
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -2195,7 +2375,7 @@ fn show_with(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui) {
     let hsb = shown_hsb(app, panel, &tgt, color, &cms);
     let behind = alt_held(ui);
     let cmyk_doc = app.session.active().is_some_and(|d| d.doc.color_mode == ColorMode::Cmyk);
-    let cx = Pick { tgt: &tgt, color, cms: &cms, behind, cmyk_doc, shown: hsb, drawn: None };
+    let cx = Pick { tgt: &tgt, color, cms: &cms, behind, cmyk_doc, shown: hsb, typed: false };
     let set = app.ui.color_wheel.clone();
     let now = ui.input(|i| i.time);
     // The stack's gap separates the rows. With no document open the panel has nothing to paint: its rows are dimmed.
@@ -2218,9 +2398,9 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pi
         super::proxy(app, ui);
         match set.view {
             View::Box => {
-                Row::new().fill_width().show(ui, |ui, _| (picked, field) = show_box(app, ui, cx, set));
+                Row::new().fill_width().show(ui, |ui, _| (picked, field) = show_box(app, panel, ui, cx, set));
             }
-            View::Wheel => (picked, field) = show_wheel(app, ui, cx, set),
+            View::Wheel => (picked, field) = show_wheel(app, panel, ui, cx, set),
         }
     });
     // The hex field shows the text of the frame's start, so a text committed when a press on the
@@ -2276,9 +2456,9 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pi
     // After a text that changed the color, a pick sets the components it moved on the color the
     // text applied; a text that left the color as it was keeps the remembered hue.
     let shown = if changed { shown_hsb(app, panel, tgt, color, cms) } else { hsb };
-    let drawn = (typed.is_some() && shown != hsb).then_some(hsb);
-    let any_pick = picked.marker.is_some() || picked.edits.iter().any(|(e, _)| e.events.iter().next().is_some());
-    let pick = Pick { tgt, color, cms, behind, cmyk_doc, shown, drawn };
+    let typed = typed.is_some() && shown != hsb;
+    let any_pick = picked.marker.is_some() || picked.edits.iter().any(|e| !e.edit.events.is_empty());
+    let pick = Pick { tgt, color, cms, behind, cmyk_doc, shown, typed };
     pick.picked(app, panel, picked);
     // The slider rows show the target as the picks left it.
     let after_pick;
@@ -2290,7 +2470,7 @@ fn show_rows(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cx: &Pi
     };
     let color = if any_pick { tgt.color() } else { color };
     let shown = if any_pick { shown_hsb(app, panel, tgt, color, cms) } else { shown };
-    let rows = Pick { tgt, color, cms, behind, cmyk_doc, shown, drawn: None };
+    let rows = Pick { tgt, color, cms, behind, cmyk_doc, shown, typed: false };
     let cx = &rows;
     match set.sliders {
         Sliders::None => {}

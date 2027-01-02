@@ -426,6 +426,7 @@ fn rasterize_bands_keep_the_largest_repeat_charges_only_when_admitted() {
             px: 1.0,
             center: rect.center(),
             size: rect.size().to_vec2(),
+            painted: None,
             channels: Channels::Rgb,
             line: 1.0,
             extent: 0.0,

@@ -28,7 +28,7 @@ use crate::import_mask::{
 use crate::import_scan::{FontNames, MAX_NESTING, Ocgs, Scan, TextOverprint, Walked, all_on, reopen_changes_visibility, scan_page, tag_key};
 use crate::import_shading::{
     FunctionBudget, FunctionPaint, background_paint, box_clip, clipped, extend_clip, fold_stop_opacity, function_paint, gradient_shape, mesh_shading,
-    note_added_stops, shading_gradient,
+    note_added_stops, outside_band, shading_gradient,
 };
 use crate::import_text::{Families, LineFacts, Look, Placement, TextLine, TypeStroke, Upright};
 use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
@@ -36,13 +36,18 @@ use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 mod actual_text;
 mod actual_text_parts;
 mod apart;
+mod art_size;
+mod brackets;
 mod builder;
 mod cid;
 mod cover;
 mod device;
 mod entry;
 mod layer_clips;
+mod links;
+mod note_kind;
 mod overlap;
+mod pattern_readings;
 mod reshaped;
 mod state;
 mod stretched;
@@ -51,6 +56,7 @@ mod type3_size;
 
 #[cfg(test)]
 pub(crate) use apart::TEST_MAX_WORK;
+pub(crate) use brackets::{type_pairs, type_unpaired};
 pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};
@@ -68,6 +74,10 @@ pub use entry::{
 };
 #[cfg(any(test, feature = "read-count"))]
 pub use entry::{form_content_of, function_evaluations_of, imports_of};
+pub use links::LinkAreas;
+#[cfg(test)]
+pub(crate) use links::{LINK_NAME, LINKS_LAYER, LINKS_LEFT_OUT};
+pub use note_kind::is_loss;
 pub(crate) use state::{OutlinedLines, closed_subpaths, round3};
 #[cfg(test)]
 pub(crate) use turns::TEST_MAX_COMPARISONS;

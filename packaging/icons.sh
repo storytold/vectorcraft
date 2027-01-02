@@ -33,7 +33,13 @@ for s in 16 24 32 48 64 128 256 512; do
   render "$SVG" "$s" "$DIR/hicolor/${s}x${s}/apps/$ID.png"
 done
 mkdir -p "$DIR/hicolor/scalable/apps"
-cp "$DIR/vectorcraft-small.svg" "$DIR/hicolor/scalable/apps/$ID.svg"
+# QtSvg stops reading a path after about 32,700 points, and the ink path of vectorcraft-small.svg has
+# about 48,700. The scalable icon therefore holds the 512 px render. packaging/icons-tests.py checks it.
+png="$DIR/hicolor/512x512/apps/$ID.png"
+b64="$(base64 <"$png" | tr -d '\n')"
+# The QtSvg of Qt 5.15 reads only xlink:href on <image>, so the wrapper has both attributes.
+printf '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512"><image width="512" height="512" href="data:image/png;base64,%s" xlink:href="data:image/png;base64,%s"/></svg>\n' "$b64" "$b64" \
+  >"$DIR/hicolor/scalable/apps/$ID.svg"
 
 # Windows .ico.
 ICO_PNGS=()

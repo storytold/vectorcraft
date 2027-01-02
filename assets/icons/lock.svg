@@ -1,16 +1,1 @@
-<!-- @license lucide-static v1.49.0 - ISC -->
-<svg
-  class="lucide lucide-lock"
-  xmlns="http://www.w3.org/2000/svg"
-  width="24"
-  height="24"
-  viewBox="0 0 24 24"
-  fill="none"
-  stroke="currentColor"
-  stroke-width="2"
-  stroke-linecap="round"
-  stroke-linejoin="round"
->
-  <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
-  <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.492 10.246V7.942C6.492 4.9 8.958 2.434 12 2.434s5.508 2.466 5.508 5.508v2.497" stroke-width="2.5"/><path d="M5.141 11.08h11.535v11.016H5.349c-1.09 0-1.974-.884-1.974-1.975v-7.274c0-.976.79-1.767 1.766-1.767Z" fill="currentColor" stroke="none" fill-opacity=".22"/><path d="M16.676 11.08h2.183c.975 0 1.766.791 1.766 1.767v7.274c0 1.091-.884 1.975-1.974 1.975h-1.975Z" fill="currentColor" stroke="none" fill-opacity=".45"/><path d="M5.141 11.08h13.718c.975 0 1.766.791 1.766 1.767v7.274c0 1.091-.884 1.975-1.974 1.975H5.349c-1.09 0-1.974-.884-1.974-1.975v-7.274c0-.976.79-1.767 1.766-1.767Z"/><path d="M6.18 13.938h2.442" stroke-width=".75" opacity=".7"/><path d="M10.857 17.118c-.626-.63-.623-1.648.005-2.275.629-.627 1.647-.627 2.275 0 .629.627.632 1.645.006 2.275l.644 1.954c.04.12.02.252-.054.355s-.193.164-.32.164h-2.826c-.127 0-.246-.061-.32-.164s-.095-.235-.055-.355Z" fill="currentColor" stroke="none"/></svg>

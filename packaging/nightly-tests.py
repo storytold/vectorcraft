@@ -15,6 +15,7 @@ def main() -> int:
         ("vector_release_dispatch_suite", "nightly-release-tests.py"),
         ("vector_mac_sign_suite", "macos/nightly_sign_tests.py"),
         ("vector_build_stage_suite", "build-stage-tests.py"),
+        ("vector_font_license_suite", "font-license-tests.py"),
         ("vector_freebsd_rustc_wrapper_suite", "freebsd/rustc-wrapper-tests.py"),
     ):
         spec = importlib.util.spec_from_file_location(name, here / relative)

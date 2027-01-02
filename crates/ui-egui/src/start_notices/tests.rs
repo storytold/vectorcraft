@@ -152,6 +152,33 @@ fn the_notices_stay_until_the_start_has_ended() {
     assert_eq!(status_message(&app), "Opened", "a start without notices adds none");
 }
 
+/// A notice that says something else later changes where it stands: in the status text, and before the message of a file
+/// that the start opened. That message stays.
+#[test]
+fn a_notice_is_reworded_where_it_stands() {
+    let (old, new) = ("not copied", "copied later");
+    let reworded = NOTICES.map(|notice| notice.replace(old, new)).join("; ");
+    let mut app = started(Ok(document()));
+    assert!(!reword(&mut app, "another notice", new));
+    assert_eq!(status_message(&app), NOTICES.join("; "));
+    assert!(reword(&mut app, old, new));
+    assert_eq!(status_message(&app), reworded, "the status text is the notices themselves");
+    assert_eq!(app.status_parts().len(), NOTICES.len(), "each notice is still translated as it is alone");
+    app.status("Opened");
+    assert_eq!(status_message(&app), format!("{reworded}; Opened"));
+
+    let mut app = started(Ok(document()));
+    app.status("Opened");
+    files_asked(&mut app);
+    poll(&mut app);
+    assert!(reword(&mut app, old, new));
+    poll(&mut app);
+    assert_eq!(app.ui.status, "Opened");
+    assert_eq!(status_message(&app), format!("{reworded}; Opened"), "after the start's work too");
+    app.status("Later");
+    assert_eq!(status_message(&app), "Later");
+}
+
 /// Keeps the notices while a script, a question, or an activation queued behind a question is the only work left.
 #[test]
 fn the_notices_wait_for_scripts_questions_and_activations() {

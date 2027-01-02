@@ -2166,7 +2166,9 @@ impl Features {
             return Ok(());
         }
         let masters = if cff { BTreeMap::new() } else { self.metric_masters()? };
-        let weight_sources: BTreeSet<_> = masters.values().flatten().copied().collect();
+        // A family with a character that has no artboard takes no part.
+        let drawn = |family: &(&char, &Vec<char>)| letters.contains_key(family.0) && family.1.iter().all(|ch| letters.contains_key(ch));
+        let weight_sources: BTreeSet<_> = masters.iter().filter(drawn).flat_map(|(_, sources)| sources).copied().collect();
         // Component sources are measured too. Composed glyphs are joined first and converted afterward, as export does.
         let (sampled, required) = self.kerning_outline_sources(sample, &masters)?;
         let position = |letters: &Letters, ch: char| -> Result<Option<(craft_geom::BezPath, i32)>, String> {
@@ -2178,12 +2180,14 @@ impl Features {
             let sources = masters.get(&ch).into_iter().flatten().copied();
             let glyph = match Self::true_type_metric_outline(letters, ch, sources) {
                 // A master with no custom bearing can still be measured from its source path.
-                Err(_) if metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => return Ok(None),
+                Err(error) if error == crate::design::COLLAPSED && metric.is_none() && !masters.contains_key(&ch) && weight_sources.contains(&ch) => {
+                    return Ok(None);
+                }
                 result => result?,
             };
             let offset = metric.map_or(0, |metric| crate::design::bearing_translation(&glyph, metric.left_bearing));
             let glyph = crate::design::translate_glyph(glyph, offset)?;
-            Ok(Some((crate::design::glyph_path(&glyph).ok_or("Remove stray points and collapsed contours.")?, offset)))
+            Ok(Some((crate::design::glyph_path(&glyph).ok_or(crate::design::COLLAPSED)?, offset)))
         };
         // Glyphs with custom metrics are placed first. Their weight families contain no composed glyphs.
         let mut positioned = Vec::new();
@@ -2251,7 +2255,7 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
     let regular = compiled.next().ok_or("Missing regular outline.")??;
     let compiled: Vec<_> = compiled.collect::<Result<_, _>>()?;
     // Rounding to the font grid can reverse a thin contour that matched when it was drawn.
-    let rounded = |glyph: &SimpleGlyph| crate::design::glyph_path(glyph).ok_or("Remove stray points and collapsed contours.");
+    let rounded = |glyph: &SimpleGlyph| crate::design::glyph_path(glyph).ok_or(crate::design::COLLAPSED);
     let regular_path = rounded(&regular)?;
     for (master, glyph) in letters.plan.weight_sources(ch).zip(&compiled) {
         if crate::design::contours_reverse(&regular_path, &rounded(glyph)?)? {

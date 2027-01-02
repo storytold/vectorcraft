@@ -225,6 +225,10 @@ impl<'a> SymbolShapes<'a> {
         if let Some(mask) = &n.extras().mask {
             self.visit(&mask.art, false, true);
         }
+        // A Repeat measures the instances in this object by the art of their symbols.
+        if let Some(laid_out) = &n.extras().laid_out_as {
+            self.visit(laid_out, false, true);
+        }
         self.visit_effect_symbols(n);
         self.queue_brushes(n);
         match &n.kind {
@@ -420,6 +424,24 @@ mod tests {
             *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(plain), Arc::new(holder)];
             let drawn = without_clear_art(&d);
             assert_eq!(drawn.symbols[0].art.children().map(Vec::len), Some(left), "{case}, {symbol}");
+        }
+    }
+
+    /// A Repeat lays out its copies by the art of the symbols whose instances print replaced in its source, so
+    /// that art stays whole, also when no instance of the symbol is left in the document.
+    #[test]
+    fn a_symbol_keeps_the_clear_art_that_a_repeat_measures_in_place_of_its_source() {
+        for (symbol, kept, left) in [("Pair", true, 2), ("Outer", true, 2), ("Pair", false, 1)] {
+            let mut d = with_symbols();
+            let mut drawn = Arc::unwrap_or_clone(square(&mut d, 0.0, 1.0));
+            if kept {
+                drawn.extras_mut().laid_out_as = Some(Arc::new(instance(&mut d, symbol)));
+            }
+            let repeat = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(drawn)], 5.0, 5.0);
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(repeat));
+            let output = without_clear_art(&d);
+            assert_eq!(output.symbols[0].art.children().map(Vec::len), Some(left), "{symbol}, kept: {kept}");
         }
     }
 

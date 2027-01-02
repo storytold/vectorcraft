@@ -273,7 +273,7 @@ pub(crate) fn text_geom(t: &TextObject) -> TextGeom {
 /// The glyph outlines of `t` in document space with the glyphs on whole pixels, as
 /// [`text_geom_snapped`] puts them for `snap`. `None` when no glyph moves.
 pub(crate) fn snapped_outline(t: &TextObject, snap: Affine) -> Option<BezPath> {
-    let mut layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)));
+    let mut layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| vectorcraft_text::laid_out(t));
     if !Arc::make_mut(&mut layout).snap_to_pixels(snap) {
         return None;
     }
@@ -284,11 +284,10 @@ pub(crate) fn snapped_outline(t: &TextObject, snap: Affine) -> Option<BezPath> {
 
 /// Glyph geometry of `t`; `snap` (text space → device pixels) puts the glyphs on whole pixels.
 pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeom {
-    let db = vectorcraft_text::FontDb::global();
     let mut layout = vectorcraft_text::shared_layout(t)
-        .unwrap_or_else(|| Arc::new(vectorcraft_text::take_kept_layout(t).unwrap_or_else(|| vectorcraft_text::layout(db, t))));
+        .unwrap_or_else(|| vectorcraft_text::take_kept_layout(t).map_or_else(|| vectorcraft_text::laid_out(t), Arc::new));
     if let Some(xf) = snap {
-        // A shared layout is copied first: the Type tool reads it unsnapped.
+        // A shared layout is copied first: the Type tool and the checks of an export read it unsnapped.
         Arc::make_mut(&mut layout).snap_to_pixels(xf);
     }
     laid_out_geom(t, &layout)

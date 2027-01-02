@@ -2,8 +2,9 @@
 //! ([`vectorcraft_ui_egui::hang_beacon`]) every [`POLL`]. When the interface thread has made no
 //! mark for [`STALL`] while inside a stage of its frame, the thread writes what the app knows to the
 //! log (`logs/vectorcraft.log`) and to `logs/hang-report-<process id>.txt`: the stage, a clipboard
-//! call in progress, the last commands, the last frames' times, the platform, the window system, the
-//! graphics processor, its driver when known, and the present mode the app asked for, and how long
+//! call in progress, the last commands, the last frames' times, whether the last drawn frame built
+//! the accessibility tree, whether the graphics device was lost, the platform, the window system,
+//! the graphics processor, its driver when known, and the present mode the app asked for, and how long
 //! the session has run with how many documents open. The process holds a lock on the file until the interface thread answers
 //! again; then the log says after how long and the file is removed. A file nobody holds at a later
 //! launch was left by a session that was closed while it did not answer, and a locked one belongs to
@@ -179,6 +180,15 @@ fn clean(v: &str) -> String {
     v.chars().filter(|c| !c.is_control()).take(MAX_VALUE_CHARS).collect::<String>().trim().to_string()
 }
 
+/// Milliseconds as a report lists them; `None` while the interface thread is writing them.
+fn time_list(times: Option<Vec<f32>>) -> String {
+    match times {
+        Some(times) if times.is_empty() => "none".to_string(),
+        Some(times) => times.iter().map(|ms| format!("{ms:.1}")).collect::<Vec<_>>().join(", "),
+        None => "unavailable (being written)".to_string(),
+    }
+}
+
 /// The marks other than the stage: the last commands, the last frames and the session.
 fn activity_lines(beacon: &Beacon, uptime: Duration) -> String {
     let commands = match beacon.recent_commands() {
@@ -186,18 +196,15 @@ fn activity_lines(beacon: &Beacon, uptime: Duration) -> String {
         Some(c) => c.join(", "),
         None => "unavailable (being written)".to_string(),
     };
-    let (work, total) = match beacon.recent_frames() {
-        Some(frames) => {
-            let list = |f: &dyn Fn(&FrameTime) -> Option<f32>| {
-                let times: Vec<String> = frames.iter().filter_map(f).map(|ms| format!("{ms:.1}")).collect();
-                if times.is_empty() { "none".to_string() } else { times.join(", ") }
-            };
-            (list(&|t| Some(t.work_ms)), list(&|t| t.previous_total_ms))
-        }
-        None => ("unavailable (being written)".to_string(), "unavailable (being written)".to_string()),
-    };
+    let frames = beacon.recent_frames();
+    let of_frames = |f: &dyn Fn(&FrameTime) -> Option<f32>| time_list(frames.as_ref().map(|frames| frames.iter().filter_map(f).collect()));
     format!(
-        "Recent commands, oldest first: {commands}\nApp work per frame (ms), oldest first: {work}\nWork and drawing per frame, without waiting for the display (ms), oldest first: {total}\nSession: running for {} s, {} documents open\n",
+        "Recent commands, oldest first: {commands}\nApp work per frame (ms), oldest first: {}\nWork and drawing per frame, without waiting for the display (ms), oldest first: {}\nFrom a main window frame with input to the next one's start, with the wait for the display (ms), oldest first: {}\nAccessibility tree in the last drawn frame: {}; graphics device: {}\nSession: running for {} s, {} documents open\n",
+        of_frames(&|t| Some(t.work_ms)),
+        of_frames(&|t| t.previous_total_ms),
+        time_list(beacon.recent_drawings()),
+        if beacon.accessibility() { "built" } else { "not built" },
+        if beacon.graphics_lost() { "lost" } else { "no loss reported" },
         uptime.as_secs(),
         beacon.documents(),
     )

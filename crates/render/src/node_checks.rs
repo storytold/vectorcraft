@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 
@@ -245,39 +245,66 @@ pub(crate) fn shows_type(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bo
 }
 
 /// Does `n` hold art that effect and export measurements measure otherwise than viewport bounds do: a
-/// Pathfinder operation ([`holds_pathfinder`]), a symbol instance or a placed document?
+/// Pathfinder operation ([`holds_pathfinder`]), a symbol instance, a placed document or a Shaper group,
+/// whose original shapes paint nothing?
 pub(crate) fn holds_output_art(n: &Node) -> bool {
-    holds_pathfinder(n) || holds_instance(n) || holds_placed_document(n)
+    holds_pathfinder(n) || holds_instance(n) || holds_placed_document(n) || holds_shaper(n)
+}
+
+/// Does `n` hold a Shaper group?
+fn holds_shaper(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= c.extras().shaper.is_some());
+    holds
 }
 
 /// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
 /// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
 /// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.
 pub(crate) fn holds_brush(n: &Node) -> bool {
-    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
     let mut holds = false;
-    n.walk(&mut |c| {
-        holds = holds
-            || brushed(&c.appearance)
-            || matches!(&c.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed))
-            || effects::has_painted_effects(c);
-    });
+    n.walk(&mut |c| holds = holds || has_own_brush(c));
     holds
 }
 
+/// [`holds_brush`] of `n` alone, without the objects in it.
+pub(crate) fn has_own_brush(n: &Node) -> bool {
+    let brushed = |a: &vectorcraft_doc::Appearance| a.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    brushed(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(brushed)) || effects::has_painted_effects(n)
+}
+
 /// Do the cull bounds of `n` measure symbol art: does it hold a symbol instance
-/// ([`holds_instance`]), or type with an inline graphic, whose art can hold type that paints past
-/// the graphic?
+/// ([`holds_instance`]), type with an inline graphic, whose art can hold type that paints past
+/// the graphic, a 3D effect that maps symbols onto its faces ([`crate::live::mapped_symbols`]),
+/// whose art can be all that the effect draws, or a Repeat whose number of copies depends on symbol
+/// art ([`counts_masked_instance`])?
 pub(crate) fn measures_symbol_art(n: &Node) -> bool {
     let mut measures = false;
     n.walk(&mut |c| {
-        measures |= match &c.kind {
-            NodeKind::SymbolInstance { .. } => true,
-            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
-            _ => false,
-        }
+        measures = measures
+            || match &c.kind {
+                NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            }
+            || !crate::live::mapped_symbols(c).is_empty();
     });
-    measures
+    measures || counts_masked_instance(n, false, &mut HashSet::new())
+}
+
+/// Does a Repeat in `n` copy an object with an enabled opacity mask that holds a symbol instance? A Repeat
+/// makes fewer copies when the art of that symbol makes many. `repeated` is whether `n` is in a Repeat, and
+/// `seen` holds the mask art that is searched already.
+fn counts_masked_instance(n: &Node, repeated: bool, seen: &mut HashSet<*const Node>) -> bool {
+    if repeated
+        && let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+        && seen.insert(Arc::as_ptr(&mask.art))
+        && (holds_instance(&mask.art) || counts_masked_instance(&mask.art, true, seen))
+    {
+        return true;
+    }
+    let inside = repeated || matches!(n.kind, NodeKind::Repeat(_));
+    n.children().into_iter().flatten().any(|c| counts_masked_instance(c, inside, seen))
 }
 
 /// Does `n` hold an object that is measured by art the document keeps elsewhere: symbol art
@@ -604,7 +631,7 @@ pub fn draws_plugin_effects(doc: &Document) -> bool {
 /// ([`vectorcraft_text::layout_inputs`]) can change how it draws? It does when an object in its
 /// layers, in the art of its symbols or patterns, or in the art of its brushes holds type
 /// ([`holds_type`]) or holds a placed document, whose file's art can hold type.
-pub(crate) fn draws_type(doc: &Document) -> bool {
+pub fn draws_type(doc: &Document) -> bool {
     any_art(doc, |a| holds_type(a) || holds_placed_document(a))
 }
 

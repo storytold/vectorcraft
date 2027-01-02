@@ -245,6 +245,27 @@ fn grid_repeat_controls_leave_a_large_handles_whole_square_to_it() {
     }
 }
 
+/// A press held past the longest click drags a handle by a movement smaller than the click's slop. On the Shaper widget
+/// it stays a click.
+#[test]
+fn a_slow_small_drag_moves_a_handle_and_clicks_the_shaper_widget() {
+    for (widget, clicks) in [(Widget::Radial, false), (Widget::Shaper, true)] {
+        let at = Pos2::new(100.0, 100.0);
+        let mut layout = Layout::default();
+        layout.item(widget, HitShape::circle(at, 20.0), craft::behavior::CursorIcon::Grab.into(), 0);
+        let phases = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = phases.clone();
+        let mut fixture = craft::ui::testing::Fixture::new(move |ui| {
+            let shown = SelectionWidgets::new(layout.clone()).show_at(ui, Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0)));
+            seen.borrow_mut().extend(shown.presses.into_iter().map(|(_, press)| press.phase));
+        });
+        fixture.drag_slowly_at(at, Vec2::new(2.0, 0.0));
+        let phases = phases.borrow();
+        assert_eq!(phases.iter().any(PressPhase::is_drag), !clicks, "{widget:?}: {phases:?}");
+        assert_eq!(phases.iter().any(PressPhase::is_click), clicks, "{widget:?}: {phases:?}");
+    }
+}
+
 #[test]
 fn radial_repeat_handles_set_instances_and_radius_in_one_undo_step_each() {
     let mut app = app();

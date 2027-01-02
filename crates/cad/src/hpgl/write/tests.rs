@@ -2990,25 +2990,191 @@ fn a_distorted_repeater_in_a_clipping_mask_warns_only_when_copies_are_plotted() 
     }
 }
 
-/// A Pathfinder group whose effect would take in more copies of a distorted Repeater, in the art of an
-/// instance, than one export may make is plotted without its effect, with a warning.
-#[test]
-fn a_pathfinder_group_over_an_instance_whose_repeater_does_not_fit_warns() {
+/// Distorted Repeater of a square of 10 pt in a square boundary of 60 pt, whose copies move by 5 pt.
+fn moved_copies(d: &mut Document) -> Node {
+    let tile = Arc::new(filled(d, rect(0.0, 0.0, 10.0, 10.0), Color::BLACK));
+    let boundary = Arc::new(filled(d, rect(0.0, 0.0, 60.0, 60.0), Color::BLACK));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![tile], boundary);
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A Pathfinder group over an instance of the symbol `Copies`, a distorted Repeater ([`moved_copies`]).
+fn group_over_copies() -> Document {
     let mut d = doc_with(|d| {
         let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Copies".into(), xf: Affine::IDENTITY });
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
         group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
         vec![group]
     });
-    let tile = Arc::new(filled(&mut d, rect(0.0, 0.0, 10.0, 10.0), Color::BLACK));
-    let boundary = Arc::new(filled(&mut d, rect(0.0, 0.0, 60.0, 60.0), Color::BLACK));
-    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![tile], boundary);
-    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-    grid.distorted = true;
-    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
-    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
-    let art = Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(spec)));
+    let art = Arc::new(moved_copies(&mut d));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Copies".into(), art });
+    d
+}
+
+/// Of the plots of a region with a group that keeps its effects, one with other art and an empty one, only the
+/// first warns of effects that combine the members. The second one warns too when an effect can move art.
+#[test]
+fn a_plot_warns_of_a_kept_group_effect_only_when_its_region_can_show_the_group() {
+    for (moves, warns) in [(false, [true, false, false]), (true, [true, true, false])] {
+        let mut d = group_over_copies();
+        if moves {
+            let group = d.layers[0].children().unwrap()[0].id;
+            let params = serde_json::json!({ "moveH": 5 });
+            let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+            d.node_mut(group).unwrap().appearance.effects.push(effect);
+        }
+        let beside = filled(&mut d, rect(130.0, 10.0, 150.0, 30.0), Color::BLACK);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, beside).unwrap();
+        let regions = [(0.0, 0.0), (120.0, 0.0), (0.0, 200.0)].map(|(x, y)| Rect::new(x, y, x + 80.0, y + 100.0));
+        let plots = vectorcraft_effects::with_repeater_allowance(0, || export_regions(&d, &opts(&d), &regions)).unwrap();
+        let warned: Vec<bool> = plots.iter().map(|out| out.warnings.iter().any(|w| w == vectorcraft_effects::GROUP_EFFECTS_LEFT_OUT)).collect();
+        assert_eq!(plots.iter().map(|out| out.empty).collect::<Vec<_>>(), [false, false, true], "moves: {moves}");
+        assert_eq!(warned, warns, "moves: {moves}");
+    }
+}
+
+/// The effects of a member of a blend and of a clipping path count for the object that holds them. Those of a
+/// member of a group and of a clipped member do not, as a plot draws these members as objects of their own.
+#[test]
+fn kept_effects_count_for_a_blend_and_a_clip_group_that_hold_them() {
+    let mut d = Document::new(200.0, 100.0);
+    let plain = filled(&mut d, rect(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+    let member = filled(&mut d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
+    let mut combined = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    combined.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    let mut group = |members: [&Node; 2], clips: bool| {
+        let mut group = Node::group(d.alloc_id(), members.map(|n| Arc::new(n.clone())).to_vec());
+        group.set_clips(clips);
+        group
+    };
+    let clipped_by_it = group([&combined, &plain], true);
+    let clips_it = group([&plain, &combined], true);
+    let around_it = group([&combined, &plain], false);
+    let blend = blend_of(&mut d, vec![combined, plain], 1);
+    assert_eq!([&blend, &clipped_by_it, &clips_it, &around_it].map(keeps_effects), [true, true, false, false]);
+}
+
+/// A kept effect that moves art counts for the plots of all regions, also deep in a layer. One that combines
+/// the members where they are, and one of a hidden group, do not. A hidden key of a blend counts, as it shows
+/// in the steps.
+#[test]
+fn a_kept_effect_that_moves_art_is_told_from_one_that_combines_it() {
+    let holds = |id: &str, visible: bool, in_blend: bool| {
+        let d = doc_with(|d| {
+            let member = filled(d, rect(10.0, 10.0, 20.0, 20.0), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+            assert!(keeps_effects(&group), "{id}");
+            group.visible = visible;
+            if in_blend {
+                let key = filled(d, rect(30.0, 10.0, 40.0, 20.0), Color::BLACK);
+                return vec![blend_of(d, vec![group, key], 1)];
+            }
+            vec![Node::group(d.alloc_id(), vec![Arc::new(group)])]
+        });
+        holds_moving_effect(&d.layers, false)
+    };
+    let found = [holds("distort.transform", true, false), holds("pathfinder.add", true, false), holds("distort.transform", false, false)];
+    assert_eq!(found, [true, false, false]);
+    assert_eq!([holds("distort.transform", false, true), holds("pathfinder.add", false, true)], [true, false], "a hidden key");
+}
+
+/// A plot makes nothing of the art in opacity masks, which it leaves out: a group whose effect would move a
+/// distorted Repeater in the mask of a member takes no more work than one with an empty mask.
+#[test]
+fn the_repeater_in_an_opacity_mask_takes_no_work_from_a_plot() {
+    const ROOM: usize = 1_000_000;
+    let plotted = |repeater: bool| {
+        let d = doc_with(|d| {
+            let art = if repeater { moved_copies(d) } else { Node::group(d.alloc_id(), vec![]) };
+            let mut member = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+            member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            let params = serde_json::json!({ "moveV": 5 });
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            vec![group]
+        });
+        let mut left = ROOM;
+        let (out, _) = vectorcraft_doc::live::with_placement_work(&mut left, || (plot(&d, &opts(&d)), 0)).unwrap();
+        assert_warnings(&out, &[MASKS], if repeater { "a Repeater" } else { "an empty mask" });
+        (text(&out), ROOM - left)
+    };
+    let (lines, work) = plotted(false);
+    assert_eq!(polylines_of(&lines).len(), 1, "{lines}");
+    assert_eq!(plotted(true), (lines, work));
+}
+
+/// Masks whose art is made when it is drawn get empty art that hides nothing, in groups, layers and
+/// symbols. A mask of plain paths stays as it is.
+#[test]
+fn masks_with_live_art_are_emptied_for_a_plot() {
+    let masked = |d: &mut Document, art: Node| {
+        let mut n = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        n
+    };
+    let plain = doc_with(|d| {
+        let art = filled(d, rect(0.0, 0.0, 30.0, 30.0), Color::WHITE);
+        vec![masked(d, art)]
+    });
+    assert!(left_out::document_without_made_masks(&plain).is_none());
+
+    let mut live = plain;
+    let copies = moved_copies(&mut live);
+    let member = Arc::new(masked(&mut live, copies.clone()));
+    let group = Node::group(live.alloc_id(), vec![member.clone()]);
+    let layer = live.layers[0].id;
+    live.insert(Some(layer), usize::MAX, group).unwrap();
+    live.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Masked".into(), art: member });
+    Arc::make_mut(&mut live.layers[0]).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(copies, true)));
+    let out = left_out::document_without_made_masks(&live).unwrap();
+    let mask = |n: &Node| n.extras().mask.as_ref().map(|m| (m.clip, m.art.children().map(Vec::len)));
+    let emptied = Some((false, Some(0)));
+    let shapes = out.layers[0].children().unwrap();
+    assert_eq!(mask(&shapes[0]), Some((true, None)), "a mask of one path");
+    assert_eq!(mask(&shapes[1].children().unwrap()[0]), emptied, "in a group");
+    assert_eq!([mask(&out.layers[0]), mask(&out.symbols[0].art)], [emptied, emptied], "on a layer and in a symbol");
+}
+
+/// A mask of a plain path is emptied when a geometry effect is on the path, its fill or its stroke, and stays
+/// when that effect is hidden.
+#[test]
+fn a_mask_with_a_geometry_effect_on_a_fill_or_stroke_is_emptied_for_a_plot() {
+    for place in ["the object", "the fill", "the stroke"] {
+        for visible in [true, false] {
+            let d = doc_with(|d| {
+                let mut art = filled(d, rect(0.0, 0.0, 30.0, 30.0), Color::WHITE);
+                art.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0).into();
+                let effects = match place {
+                    "the object" => &mut art.appearance.effects,
+                    "the fill" => &mut art.appearance.fill_mut().unwrap().effects,
+                    _ => &mut art.appearance.stroke_mut().unwrap().effects,
+                };
+                effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "copies": 3 }), visible });
+                let mut n = filled(d, rect(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+                n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                vec![n]
+            });
+            let out = left_out::document_without_made_masks(&d);
+            let members = out.as_ref().map(|out| {
+                let n = &out.layers[0].children().unwrap()[0];
+                n.extras().mask.as_ref().unwrap().art.children().map(Vec::len)
+            });
+            assert_eq!(members, visible.then_some(Some(0)), "{place}, visible: {visible}");
+        }
+    }
+}
+
+/// A Pathfinder group whose effect would take in more copies of a distorted Repeater, in the art of an
+/// instance, than one export may make is plotted without its effect, with a warning.
+#[test]
+fn a_pathfinder_group_over_an_instance_whose_repeater_does_not_fit_warns() {
+    let d = group_over_copies();
     for (limit, warned) in [(0, true), (vectorcraft_doc::live::MAX_GENERATED, false)] {
         let out = vectorcraft_effects::with_repeater_allowance(limit, || plot(&d, &opts(&d)));
         assert!(text(&out).contains("PD"), "room for {limit}: {}", text(&out));

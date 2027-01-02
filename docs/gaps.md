@@ -169,7 +169,7 @@ The documented features that are still missing are in each area's
 | Area | Current gap | Existing work |
 |---|---|---|
 | G1, G9 | Confirm the reported layer structure mismatch in real Illustrator import. The normal import of the reported artwork kept 14 top-level layers in the latest recorded retest; the reported 109-layer result was not reproduced. | [#951](https://github.com/storytold/vectorcraft/issues/951) remains open. |
-| G12 | Global transparency grid appearance exists. Its default visibility is separate from its appearance. | [#11977](https://github.com/storytold/vectorcraft/pull/11977) merged; [#10358](https://github.com/storytold/vectorcraft/pull/10358) open. |
+| G12 | Global transparency grid appearance and default visibility exist, as separate preferences. | [#11977](https://github.com/storytold/vectorcraft/pull/11977) and [#10358](https://github.com/storytold/vectorcraft/pull/10358) merged. |
 | G6, G12 | The SVG Source panel accepts selected attributes and ordinary path geometry. Full XML document editing remains open. | [#6410](https://github.com/storytold/vectorcraft/issues/6410), with merged partial features [#11963](https://github.com/storytold/vectorcraft/pull/11963) and [#12940](https://github.com/storytold/vectorcraft/pull/12940). |
 | G12 | Confirm remaining Paragraph panel docking and shortcut symptoms on the reporter's configuration. Empty numeric dropdowns were corrected in shared controls. | [#13406](https://github.com/storytold/vectorcraft/issues/13406); shared [#10346](https://github.com/storytold/craft-libs/pull/10346) and [#10357](https://github.com/storytold/craft-libs/pull/10357) merged and pinned. |
 | G1, G12 | None: Locate Object scrolls the Layers panel to an offscreen selection. | [#13273](https://github.com/storytold/vectorcraft/issues/13273) closed; merged interaction regression [#13466](https://github.com/storytold/vectorcraft/pull/13466) with fixture correction [#13492](https://github.com/storytold/vectorcraft/pull/13492). |
@@ -358,8 +358,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Rotation (codes 4, 5 and 6) come in as those channels instead of Random. Others keep their drawn look.
   Paths with an Art brush open the same way when the brush bends art of paths in solid fills and strokes along the
   path, and the path has no swatch stroke in Tints. With live effects it opens with both where the brush, drawn along the
-  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow, or a Transform that
-  makes copies, keeps the drawn look. A path that gives its brush settings of its own
+  outline the effects leave, matches the drawn look; a visible Scribble, Feather or Inner Glow keeps the drawn look.
+  With a Transform that makes copies, a path with a Calligraphic or Art brush opens with both where the drawn look
+  holds every copy. It keeps the drawn look in an opacity mask or with one, as part of a compound path, in a brush's
+  art, with a gradient, a pattern, a stroke whose variable width is one centered array or dashes aligned to corners,
+  beside a stroke with an arrowhead, or when its brushed
+  stroke is hidden. A path that gives its brush settings of its own
   (Calligraphic angle, roundness, size, variations and channels; Art width, flips, colorization, scale and guides),
   or whose Art brush follows a variable width, scales its art proportionately or has strokes in its art, opens with them where the brush then draws the path's drawn look, for up to 256
   such paths in a file; saving writes them the same way. The brush may be
@@ -368,6 +372,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Other Art brushes (Hue Shift, a width that follows the pen, guides
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
   gradients, patterns, effects or masks, or with strokes past 10,000 subpaths, segments, dashes, width points and custom arrowhead anchors) and type with an Art brush keep the drawn look.
+  Paths with a Calligraphic or an Art brush in version 8 files, which hold the brush's settings in a record after the
+  drawn look, open the same way. A path that is dashed, flips its art or scales it proportionately keeps the drawn look (2026-12-30).
 
 - **Done (2026-11-14):** Calligraphic paths whose brush filter holds an entry that isn't read or a variable width
   keep their drawn look. So do paths followed by samples of the pen (`(…) Xt n XD`) whose Calligraphic brush varies
@@ -377,7 +383,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-12):** Explicitly requested editing data retains a single artboard larger than a capped 14,400 pt PDF page (#6865); the default import and other size mismatches remain unchanged. Synthetic importer regression; scores unchanged.
 - **Missing:** faithful layer and group structure from the editing data in real files (#951: 109 layers instead
   of 14), open speed on large files (#758), the live effects that do not come in live, Scatter, Pattern and Bristle brushes on paths, the Art
-  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; groups with their own fill or stroke come in live where that paint can be rebuilt over their members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type, and on other art with the open pull request [#6063](https://github.com/storytold/vectorcraft/pull/6063), not in `main` yet, which opens them as their drawn look; plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
+  brushes listed above as keeping the drawn look, a Calligraphic angle measured from the path, dynamic symbol changes from other apps other than solid paints, opacity and blend, and graphs with settings, customizations or art that a live graph doesn't keep (#637; groups with their own fill or stroke come in live where that paint can be rebuilt over their members, and as their drawn look otherwise ([#14396](https://github.com/storytold/vectorcraft/pull/14396)); qualifying gradient strokes in art styles stay live on editable type and on paths and compound paths ([#16726](https://github.com/storytold/vectorcraft/pull/16726), [conditions](progress/ai-gradient-strokes-of-styles.md)); plain art styles read Drop Shadow, Outer Glow, Feather and Gaussian Blur as live effects, apart from a blurred object whose style paints a gradient that isn't its own; pattern fills and global colours are read since #1025, placed (linked) files since #1264). A PDF-compatible `.ai` carries an editing copy of the art in the form
   VectorCraft's reader reads (layers, groups, paths, colors, gradients, patterns, images, transparency, opacity masks,
   clipping, type as text and symbols), with live effects kept only on paths, compound paths, groups and, except on a large canvas, symbol instances, gradient meshes, blends and envelopes that
   qualify (at most a fill and a stroke, a non-zero fill rule when filled) and on type and images that qualify, when the art-style writer supports their appearance and effects, other objects' effects other than geometry effects left out, and other live objects written as their art
@@ -479,7 +485,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Implemented (#6470):** Scissors hover and cuts use the Pen's path, alignment, intersection and anchor snapping, following the existing Smart Guides, Snap to Point, Snap to Pixel and Snap to Grid options. Alt still adds an anchor without cutting, and a cut still leaves one new endpoint selected. Headless regressions are in `crates/tools/src/draw2/anchor/tests.rs`; broader G11 scope and estimates unchanged.
 
-- **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), divided over the lines and styles its glyphs cover; separately styled or differently rotated clusters and external viewer search/copy remain outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
+- **Export-only improvement (#6309):** PDF export keeps harakat and zero-advance Noto Arabic dot glyphs in one compatible batch per layout line, with per-glyph vertical offsets (#6309). `crates/pdf/src/tests/realtext.rs` (`mark_text_*`) checks decoded cluster mappings, mixed Arabic/Latin/digits, contour placement against outline export, vertical columns, differing path rotations and PDF/X-1a/3/4. Editable-text import preserves authored ActualText separately (#6165), divided over the lines and styles its glyphs cover. A cluster whose glyphs are turned differently along a path, or have another style, is also read once (`mark_text_on_a_curved_path_is_read_once`, `a_mark_of_another_color_is_read_with_its_letter`); external viewer search/copy remains outside this export-only evidence. Broader G11 scope, scores and estimates unchanged.
 
 - **Done (#3380):** selecting a path segment draws filled endpoint markers and represents the selection as segment-only in the canvas overlay. The document's editable anchor selection includes both endpoints (`select.segments`), so anchor-only edits can consume them. Deleting anchors or segments that disconnect an ordinary contour creates independent selected path objects, preserving appearance, baked transforms, sibling order and one-step Undo/Redo. Existing multi-subpath paths and compound members stay intact. A second Delete removes all selected survivors. Bounds-fitted gradients keep their original placement on the new objects; already placed gradients stay unchanged. Broader G11 scope, scores and estimates are unchanged. Evidence: `selected_segments_render_endpoint_markers_without_overlay_anchor_selection`, `clicking_a_segment_selects_its_endpoint_anchors_in_the_document` and `the_anchor_marks_paint_what_the_bezier_overlay_paints` in `crates/ui-egui/src/canvas/selection/tests.rs`, `crates/engine/tests/it/delete_path_pieces.rs` and the Delete/Backspace frame regression in `crates/ui-egui-tests-canvas/src/tests/removeanchors.rs`.
 
@@ -588,15 +594,21 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   each glyph is its largest strike's PNG, placed and transformed with the type, its fill and stroke ignored; PDF writes
   it in the font's Type 3 glyphs (or as an image), SVG as an image when type is outlined (live text leaves emoji to the
   viewer, and their fonts aren't embedded), EPS and legacy `.ai` as images, and Create Outlines makes embedded images.
-  Fonts with bitmaps but no outlines (Noto Color Emoji) are now found among the installed fonts. Limits: `sbix`
-  duplicate, flipped, JPEG and TIFF glyphs and `CBDT` BGRA and mask data draw nothing, nor do emoji in ruby or in
-  enveloped or warped type; estimate unchanged.
+  Fonts with bitmaps but no outlines (Noto Color Emoji) are now found among the installed fonts. `sbix`
+  duplicate and flipped glyphs draw the picture of the glyph they name, mirrored when flipped (a glyph with
+  a PNG of its own draws that one, and a named glyph must have one); PDF with real text writes these as images over
+  invisible text. In PDF with real text, a glyph with an oversized PNG or unreadable COLR layers is left out of the text
+  with a warning. Its outline, if it has one, is drawn where the text has paint. Tagged files
+  spell out its characters if the type draws anything. Envelopes and Warp effects bend bitmap glyphs as images.
+  Limits: `sbix` JPEG and TIFF glyphs, `CBDT` BGRA and mask data, and emoji in ruby draw nothing; estimate unchanged.
 - **Done:** COLR colour fonts (v0 and v1): a glyph's layers are vector art (solid colours, linear and radial
   gradients, clips, blend modes, palette 0, the foreground colour from the run's fill), placed with the type, drawn on
   the canvas, written as paths in SVG, EPS, legacy `.ai` and PDF with outlined text, as text in PDF, and editable
   paths with Create Outlines. Limits: glyphs using sweep gradients, Porter-Duff compositing or radial gradients from a
   circle that isn't the centre are images of the glyph until documents have those paints, and glyphs using repeating
   or reflecting gradients are images until the color font reader maps them to a gradient's spread; estimate unchanged.
+- **Done:** the Glyphs panel and the canvas row of character alternates draw bitmap, COLR and OpenType SVG glyphs in
+  their own colors, and in the interface's text color where a glyph uses the foreground; estimate unchanged.
 - **Done:** OpenType SVG colour fonts: each glyph's SVG document is read by the SVG importer into vector art,
   in the run's colours where it uses `currentColor` (or the legacy `context-fill`/`context-stroke`), then drawn, exported and outlined as COLR
   glyphs are (PDF real text writes them as text that draws nothing, their art drawn where they sit). Images in glyph documents
@@ -743,7 +755,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** the pixel-filter pipeline and all 57 Photoshop-style filters (Artistic, Blur, Brush Strokes, Distort, Pixelate,
   Sharpen, Sketch, Stylize, Texture, Video), with live preview and editable native settings. Smart Blur supports Edge Only and Overlay Edge
   modes. Per-filter detail: [effects-parity.md](effects-parity.md).
-- **Done:** the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). A second pass is on the main branch for Ink Outlines, Crosshatch, Sumi-e, six Sketch filters, Stained Glass, Crystallize, Smart Blur, Cutout, Film Grain, Smudge Stick, Fresco, Watercolor and Sponge (#15783, #15790, #15792, #15798, #15888). It is in an open pull request for Plastic Wrap, Rough Pastels, Colored Pencil and Underpainting (#15795).
+- **Done:** the look of 42 filters has been reworked (#14095, #14101, #14109, #14110, #14118, #14285, #14720). A second pass is on the main branch for Ink Outlines, Crosshatch, Sumi-e, six Sketch filters, Stained Glass, Crystallize, Smart Blur, Cutout, Film Grain, Smudge Stick, Fresco, Watercolor, Sponge, Plastic Wrap, Rough Pastels, Colored Pencil and Underpainting (#15783, #15790, #15792, #15795, #15798, #15888).
 - **Missing:** a closer look for Colored Pencil, Charcoal and Radial Blur. All filters are original approximations.
 - **Estimate:** 4–10 h.
 
@@ -1066,9 +1078,11 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Evidence:** Brazilian Portuguese catalog complete under the tests (menus, literals, messages; one|other plurals; #1914). Vietnamese catalog complete under the tests (menus, literals, messages; one plural form). Czech render-site bypasses reduced in file dialogs, diagnostics, preset names and contributor tooltips; gradient grammar and printer-mark context corrected (see [localization-parity.md](localization-parity.md)). Native review and the remaining missing-language work remain.
 
 - **Missing:** right-to-left interface layout and native review for Arabic; current gaps in other catalogs and native
-  review; Hindi wording/layout review. The web build fetches NanumGothic for Korean, Noto Sans
-  Devanagari for Hindi, Noto Sans Gujarati for Gujarati and Noto Sans Tamil for Tamil when the interface needs them
-  (`crates/text/web-fonts.txt`, `demand`).
+  review; Hindi wording/layout review. The web build fetches NanumGothic in the background for
+  Korean document fallback and also keeps its face in the interface stack, with the same
+  content-addressed URL. Noto Sans Devanagari for Hindi, Noto Sans Gujarati for Gujarati,
+  and Noto Sans Tamil for Tamil remain demand-loaded, for the interface and for document type
+  (`crates/text/web-fonts.txt`).
   Hindi now has a catalog and the pinned egui fork shapes Devanagari. Indonesian already has a
   catalog (see [localization-parity.md](localization-parity.md)); it is not an absent language.
 - **Estimate:** 50–85 h plus human review (Brazilian Portuguese completed 2026-10-14).
@@ -1183,7 +1197,8 @@ darker one (Reverse Traps: the other way, but not a rich black), with Thickness,
 Traps with Process Color, and in the effect Precision and Remove Redundant Points. The panel's Trap is one undo
 step and groups the traps above the topmost selected object, or inside the clip group or see-through group that holds
 the art they trap. Effect › Pathfinder is complete (13/13); the Live
-vector effects missing list names only Trap's freeform and contour gradients. Gradient and pattern fills trap too, by
+vector effects missing list names only Trap's freeform and contour gradients. Gradient and pattern fills trap too, and
+a trap has the opacity of the shape it spreads from, by
 VectorCraft's own rules (`docs/mcp.md`). Left: freeform and contour gradients don't trap, and
 the defaults (0.25 pt, 100%, 40%) are VectorCraft's own, the pages give none. Tests:
 `crates/engine-tests-files/src/tests/trap.rs`, `crates/effects/src/trap.rs`, craft-libs' `crates/pathops/src/trap.rs`.

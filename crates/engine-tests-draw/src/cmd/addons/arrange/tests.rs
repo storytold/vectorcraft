@@ -976,6 +976,91 @@ fn match_turns_art_with_a_moving_effect_about_its_measured_point() {
     assert!((after - before).hypot() < 1e-6, "{before:?} -> {after:?}");
 }
 
+/// The pixel-aligned object in a group that a Transform effect moves snaps once, from where the turned
+/// group ends, and not also from where the turn alone puts it.
+#[test]
+fn match_rotation_snaps_a_member_of_a_group_with_a_moving_effect_once() {
+    let turned = |aligned: bool| {
+        let mut s = session();
+        s.prefs.use_preview_bounds = true;
+        let source = rect(&mut s, 200.0, 200.0, 20.0, 40.0);
+        select(&mut s, &[source]);
+        s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+        let outer = rect(&mut s, 0.0, 0.0, 100.0, 50.6);
+        let member = rect(&mut s, 10.0, 10.0, 10.0, 10.0);
+        s.execute("object.setPixelAligned", &json!({"on": aligned})).unwrap();
+        select(&mut s, &[outer, member]);
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("effect.apply", &json!({"ids": [group.0], "effect": "distort.transform", "params": {"moveH": 30.4}})).unwrap();
+        select(&mut s, &[source, group]);
+        s.execute("select.key", &json!({"id": source.0})).unwrap();
+        s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap();
+        bounds(&s, member)
+    };
+    let (exact, snapped) = (turned(false), turned(true));
+    // Each edge is off the grid by less than half a point, on one side or the other.
+    let off = (exact.x0 - exact.x0.round()).abs();
+    assert!((off - 0.3).abs() < 1e-6, "{exact:?}");
+    assert!(near(snapped, (exact.x0.round(), exact.y0.round(), 10.0, 10.0)), "{exact:?} -> {snapped:?}");
+}
+
+/// A path of a pixel-aligned compound path moves as the compound path snaps, so a turn that can't keep
+/// its reference point is refused as it is for a pixel-aligned path.
+#[test]
+fn match_rotation_refuses_a_path_that_its_pixel_aligned_compound_path_moves() {
+    let mut s = session();
+    let source = rect(&mut s, 200.0, 200.0, 20.0, 40.0);
+    select(&mut s, &[source]);
+    s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+    let target = rect(&mut s, 0.0, 0.0, 10.0, 11.0);
+    let other = rect(&mut s, 40.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[target, other]);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    select(&mut s, &[source, target]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let e = s.execute("addon.arrange.match", &json!({"rotate": true})).unwrap_err().to_string();
+    assert!(e.contains("can't keep its size and reference point"), "{e}");
+    assert!(*s.doc().unwrap().doc == *before);
+}
+
+/// Effects can draw a target so far out that its box can't be measured to a billionth of a point: the size
+/// counts as reached at what those coordinates can tell apart.
+#[test]
+fn match_size_reaches_a_small_size_far_from_the_page() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = true;
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    for _ in 0..2 {
+        s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "params": {"moveH": 5_000_000.3, "moveV": 5_000_000.7}}))
+            .unwrap();
+    }
+    let source = rect(&mut s, 0.0, 100.0, 0.1, 0.1);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    let b = bounds(&s, target);
+    assert!((b.width() - 0.1).abs() < 1e-7 && (b.height() - 0.1).abs() < 1e-7, "{b:?}");
+}
+
+/// Art that an effect draws far to the side takes a height as exactly as art on the page.
+#[test]
+fn match_size_far_to_the_side_keeps_the_height_exact() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = true;
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    for _ in 0..2 {
+        s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "params": {"moveH": 5_000_000.3}})).unwrap();
+    }
+    let source = rect(&mut s, 0.0, 1.0, 0.1, 0.1);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    let b = bounds(&s, target);
+    assert!((b.width() - 0.1).abs() < 1e-7 && (b.height() - 0.1).abs() < 1.1e-9, "{b:?}");
+}
+
 /// The box of a line painted by a scatter brush grows in steps, as copies are added. The copies here are
 /// 10 points wide and are centered 15 and 45 points along the line. A box 35 points wide and high needs a
 /// line too long for one copy, and the second copy makes the box larger. The line then takes the size

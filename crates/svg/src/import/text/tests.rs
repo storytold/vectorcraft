@@ -42,12 +42,33 @@ fn more_text_is_built_for_uses_in_more_chunks() {
 /// A list of names full of hyphens is read a few times over, not once for each hyphen.
 #[test]
 fn names_full_of_hyphens_are_read_a_few_times() {
-    let name = "a-".repeat(2_000);
+    let name = "a-".repeat(500);
     let list = format!("{name}, {name}b, {name}c");
     let before = LETTERS_READ.get();
     assert_eq!(listed_family(&list, None), Some((name, None)));
     let read = LETTERS_READ.get() - before;
     assert!((1..=4 * list.len() as u64).contains(&read), "{read} characters read of a list of {}", list.len());
+}
+
+/// A family name too long to copy onto every character is left out, quoted or not, first in its list
+/// or later; the longest one allowed is kept.
+#[test]
+fn overlong_family_names_are_left_out() {
+    let long = "A".repeat(MAX_FAMILY_BYTES + 1);
+    let longest = &long[1..];
+    let family = |v: &str| listed_family(v, None).map(|(family, _)| family);
+    for name in [long.clone(), format!("'{long}'"), format!("\"{long}\"")] {
+        assert_eq!(family(&name), None);
+        assert_eq!(family(&format!("{name}, Inter")).as_deref(), Some("Inter"));
+        // Only four names of a list are read.
+        assert_eq!(family(&format!("{name}, {name}, {name}, Inter")).as_deref(), Some("Inter"));
+        assert_eq!(family(&format!("{name}, {name}, {name}, {name}, Inter")), None);
+        assert_eq!(family(&format!("Inter, {name}")).as_deref(), Some("Inter"));
+    }
+    assert_eq!(family(&format!("'{longest}'")).as_deref(), Some(longest));
+    // The style that export gives beside the family is copied too.
+    let face = |style: &str| exported_face(&format!("'Inter', 'Inter', '{style}', 400 normal")).map(|f| f.style);
+    assert_eq!((face(&long), face(longest).as_deref()), (None, Some(longest)));
 }
 
 /// `font-feature-settings` values as CSS reads them: the last setting of a tag, and none of a value
@@ -104,6 +125,23 @@ fn a_font_size_is_a_number_with_a_css_unit() {
     }
     for v in ["", "1bogus", "1e", "1 px", "px", "%", "-1px", "1px%", "inf", "+inf%", "nan%", "12deg", "1px 2px"] {
         assert!(!is_value("font-size", v), "{v}");
+    }
+}
+
+/// A paint opacity is a number or a percentage, kept from 0 to 1. A declaration with another value is no
+/// declaration, so the one before it holds.
+#[test]
+fn a_paint_opacity_is_a_number_or_a_percentage() {
+    for (v, opacity) in [("0.5", 0.5), (" 25% ", 0.25), ("2", 1.0), ("-1", 0.0), ("INITIAL", 1.0)] {
+        assert_eq!(paint_opacity(v), Some(opacity), "{v}");
+        assert!(is_value("fill-opacity", v) && is_value("stroke-opacity", v), "{v}");
+    }
+    for v in ["", "half", "5px", "nan", "bogus(0.5)"] {
+        assert_eq!(paint_opacity(v), None, "{v}");
+        assert!(!is_value("fill-opacity", v), "{v}");
+    }
+    for v in ["inherit", "unset"] {
+        assert!(is_value("stroke-opacity", v), "{v}");
     }
 }
 

@@ -114,6 +114,25 @@ fn objects_on_path_groups_are_read_back_live() {
     }
 }
 
+/// A key path with an inside stroke keeps both its art style and its attachment record.
+#[test]
+fn an_objects_on_path_group_keeps_its_key_paths_inside_stroke() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = Document::new(200.0, 200.0);
+    let mut path = spine(&mut doc, ring());
+    path.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+    let members = tags(&mut doc);
+    let g = attached(&mut doc, path, members, CENTER, 0.0);
+    let doc = holding(doc, g);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH || w == writer::STROKES), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let g = first(&back);
+    let rec = record(g).expect("the attachment record");
+    assert_eq!(rec.members.len(), 3);
+    assert_eq!(child(g, rec.path).appearance.stroke().unwrap().align, StrokeAlign::Inside);
+}
+
 /// A group with a Drop Shadow along the path that fits the object limit only without its art style is
 /// written without it and keeps its place on the path.
 #[test]
@@ -287,6 +306,43 @@ fn a_shadowed_group_written_again_without_its_effect_stays_an_object_on_its_path
     }
 }
 
+/// A path with a Warp on its fill or on its stroke stays an object on its path, with the Warp live. So
+/// does one with a Warp of the earlier map that has no bend or is hidden.
+#[test]
+fn a_warped_path_stays_an_object_on_its_path() {
+    let arc = || fx("warp.arc", serde_json::json!({"bend": 40.0}));
+    // GUARDS: a path with one of these was written as its drawn look, without the Warp.
+    let flat = || earlier_warp("warp.arc", serde_json::json!({"bend": 0.0}));
+    let hidden = || Effect { visible: false, ..earlier_warp("warp.arc", serde_json::json!({"bend": 40.0})) };
+    let fill = || AppearanceItem::Fill(FillLayer::new(solid(LEAF)));
+    let stroke = || AppearanceItem::Stroke(StrokeLayer::new(solid(Color::BLACK), 1.0));
+    let looks = [
+        ("on a fill", vec![with_effect(fill(), arc())]),
+        ("on a stroke", vec![fill(), with_effect(stroke(), arc())]),
+        ("of the earlier map without a bend", vec![with_effect(fill(), flat())]),
+        ("of the earlier map, hidden", vec![with_effect(fill(), hidden())]),
+    ];
+    for (what, items) in looks {
+        let mut doc = Document::new(200.0, 200.0);
+        let path = spine(&mut doc, bend());
+        let mut members = tags(&mut doc);
+        members[1].appearance = Appearance { items, ..Appearance::default() }.into();
+        let bent = members[1].id;
+        let g = attached(&mut doc, path, members, CENTER, 0.0);
+        let at = record(&g).unwrap().members.iter().position(|m| m.id == bent).unwrap();
+        let doc = holding(doc, g);
+        assert!(!warns(&doc), "{what}");
+        let back = read_back(&doc);
+        let g = first(&back);
+        let rec = record(g).unwrap_or_else(|| panic!("{what}: a plain group"));
+        let read = child(g, rec.members[at].id);
+        assert!(matches!(read.kind, NodeKind::Path { .. }), "{what}: {read:?}");
+        let warps: Vec<&str> = read.appearance.items.iter().flat_map(|i| i.effects()).map(|e| e.id.as_str()).collect();
+        assert_eq!(warps, ["warp.arc"], "{what}");
+        assert_near(&along(g), &along(first(&doc)), what);
+    }
+}
+
 /// An Objects on Path group in a group with a drop shadow is written plain, with the warning, only
 /// where the shadow is kept: without room for that, it stays live and the warning is not given.
 #[test]
@@ -404,7 +460,11 @@ fn objects_on_path_groups_without_a_form_are_written_plain_with_a_warning() {
         ("an object in a frame of almost no area", |_, g| options(g, |o| o.members[1].frame *= Affine::scale_non_uniform(1e-13, 1.0))),
         ("a child the record doesn't list", |_, g| options(g, |o| o.members.truncate(2))),
         ("an object listed twice", |_, g| options(g, |o| o.members[1] = o.members[0])),
-        ("a stroke inside the path", |_, g| path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside),
+        ("a stroke inside the path", |_, g| {
+            path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+            // Written without an art style, which would keep the stroke on the path.
+            path(g).knockout_shape = true;
+        }),
         ("two strokes on the path", |_, g| {
             path(g).appearance.items.push(AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, ..StrokeLayer::new(solid(LEAF), 4.0) }));
             // Written without an art style, which would hold both on one path.

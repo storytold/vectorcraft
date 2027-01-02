@@ -615,6 +615,52 @@ fn a_resized_window_fits_the_tiled_documents_again_unless_one_was_zoomed() {
     assert_eq!(app.views[1].zoom, zoomed.zoom, "the zoomed document keeps its zoom");
 }
 
+/// A pane zooms in the range of its own document, whichever document is current. Beside a standard document, a
+/// 30,000 pt wide one fits its pane below the least zoom of the standard one, and the wheel takes each of the two
+/// down to its own least zoom.
+#[test]
+fn a_large_document_in_a_pane_zooms_out_to_its_own_least_zoom() {
+    let mut app = app_with(0);
+    app.session.prefs.zoom_with_mouse_wheel = true;
+    app.session.prefs.animated_zoom = false;
+    app.session.prefs.display_print_size = false;
+    app.run("file.new", json!({"width": 30_000, "height": 20_000})).unwrap();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("window.arrange.tile", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!((panes(&app).0, app.session.active_index()), (vec![0, 1], Some(1)));
+    let percent = |app: &VectorcraftApp, document: usize| crate::state::zoom_display_percent(app.views[document].zoom, None);
+    let least_percent = |document: usize| {
+        let doc = &app.session.documents()[document].doc;
+        let canvas = doc.canvas;
+        let large = !canvas.is_infinite() && doc.is_large_canvas();
+        crate::state::zoom_display_percent(canvas.zoom_range_for(large).0, None)
+    };
+    let [large, standard] = [0, 1].map(least_percent);
+    let fitted = percent(&app, 0);
+    assert!(large < fitted && fitted < standard, "the large document fits its pane at {fitted}%");
+    for (document, least) in [(0, large), (1, standard)] {
+        let over = app.views[document].rect.center();
+        // A turn of the wheel stays with the pane it began over until the wheel rests.
+        let later = ctx.input(|i| i.time) + craft::behavior::GESTURE_GAP * 2.0;
+        timed_frame(&mut app, &ctx, Some(later), vec![egui::Event::PointerMoved(over)]);
+        for _ in 0..20 {
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, -5.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            };
+            frame(&mut app, &ctx, vec![wheel]);
+        }
+        let shown = percent(&app, document);
+        assert!((shown - least).abs() < 0.001, "document {document} is at {shown}%");
+    }
+}
+
 /// A turn asked for before the first fit turns the view the fit gives inside the rulers, and that view counts as
 /// fitted: the first reading of the display's density keeps its zoom.
 #[test]

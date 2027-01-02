@@ -116,14 +116,13 @@ pub fn paints_beside_letters(n: &Node) -> bool {
 /// trailing spaces, so they can stand outside the layout bounds: they come from the cached ink
 /// ([`TextObject::ink`]), and type that has bars and no cached ink is laid out.
 pub(crate) fn laid_box(t: &TextObject) -> Rect {
-    let db = FontDb::global();
     if !has_bars(t) {
-        return t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(db, t).bounds);
+        return t.cached_bounds.unwrap_or_else(|| vectorcraft_text::laid_out(t).bounds);
     }
     let (bounds, ink) = match (t.cached_bounds, t.ink()) {
         (Some(bounds), Some(ink)) => (bounds, ink),
         (cached, _) => {
-            let (laid, ink) = vectorcraft_text::layout_and_ink(db, t);
+            let (laid, ink) = vectorcraft_text::layout_and_ink(FontDb::global(), t);
             (cached.unwrap_or(laid.bounds), ink)
         }
     };
@@ -199,7 +198,7 @@ fn reaching_inlines(symbols: &SymbolBoxes, bounds: &InlineBounds, t: &TextObject
         return vec![];
     }
     let t = bounds.resolve(t);
-    let layout = vectorcraft_text::layout(FontDb::global(), &t);
+    let layout = vectorcraft_text::laid_out(&t);
     let placed = layout.inlines.iter().filter_map(|inline| {
         let run = t.runs.get(inline.run)?;
         let art = run.inline.as_ref()?;

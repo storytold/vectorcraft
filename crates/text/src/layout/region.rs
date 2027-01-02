@@ -911,6 +911,26 @@ fn grown_band(polys: &[Vec<Point>], off: f64, top: f64, bottom: f64, (lo, hi): (
     Some(out)
 }
 
+/// The joined outline of the group `members`, whose outlines are together `original`. `None` when joining
+/// them takes more than `budget`, which bounds the sweep work across all the groups in one text frame.
+fn united<'a>(members: impl Iterator<Item = &'a [craft_geom::SubPath]>, original: &BezPath, budget: &mut usize) -> Option<Vec<Vec<Point>>> {
+    let segments = original.elements().len();
+    *budget = budget.checked_sub(segments.saturating_mul(segments))?;
+    let paths: Vec<_> = members.map(|subpaths| craft_geom::PathData::new(subpaths.to_vec())).collect();
+    polygons(&vectorcraft_doc::WrapShape::unite_members(&paths).ok()?.to_bezpath())
+}
+
+/// For each of the shapes `wrap` of one frame, whether type wraps around its bounding rectangle, or in one
+/// member for Invert Wrap, because it is a group whose members take too much work to join.
+pub fn wraps_by_box(wrap: &[vectorcraft_doc::WrapShape]) -> Vec<bool> {
+    let mut budget = MAX_INVERT_WRAP_WORK;
+    let by_box = |w: &vectorcraft_doc::WrapShape| {
+        let original = w.path.to_bezpath();
+        w.group_members().is_some_and(|members| in_range(&original) && united(members, &original, &mut budget).is_none())
+    };
+    wrap.iter().map(by_box).collect()
+}
+
 /// A group is filled as the union of its members before the wrap offset is measured.
 /// If the bounded curve sweep refuses a group, keep text outside its bounding rectangle
 /// (or inside one member for Invert Wrap). These conservative shapes admit less text
@@ -925,16 +945,8 @@ fn flat_wrap(w: &vectorcraft_doc::WrapShape, union_budget: &mut usize) -> Vec<Fl
     if !in_range(&original) {
         return vec![];
     }
-    // Bound the additional sweep work across all the groups in one text frame.
-    let segments = original.elements().len();
-    if let Some(remaining) = union_budget.checked_sub(segments.saturating_mul(segments)) {
-        *union_budget = remaining;
-        let paths = members.clone().map(|subpaths| craft_geom::PathData::new(subpaths.to_vec())).collect::<Vec<_>>();
-        if let Ok(path) = vectorcraft_doc::WrapShape::unite_members(&paths)
-            && let Some(p) = polygons(&path.to_bezpath())
-        {
-            return vec![(p, offset, invert)];
-        }
+    if let Some(p) = united(members.clone(), &original, union_budget) {
+        return vec![(p, offset, invert)];
     }
     if invert {
         members

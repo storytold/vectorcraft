@@ -4,9 +4,11 @@
 use craft::behavior::{EditEvent, Mixed, SelectionChange};
 use craft::keymap::{CommandRef, Mods};
 use craft::layers::ui::panel::{LayerColumn, LayerDrop, LayerMove, LayerPosition, LayerSelect, LayersEvent};
+use craft::layers::ui::thumbs::LayerThumb;
 use craft::layers::ui::tree::{LayerRowKey, LayerTree};
 use craft::ui::contract::ReorderMove;
 use craft::ui::menu::PanelRow;
+use craft::ui::primitives::textures::{TextureStoreOptions, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use egui::vec2;
 use serde_json::json;
@@ -186,6 +188,10 @@ fn closing_a_document_releases_only_its_layer_thumbnails() {
     app.session.execute("file.close", &json!({"index": 0})).unwrap();
     crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     assert!(app.session.documents().iter().all(|d| d.uid != first), "the first document closed");
+    // A store that exists keeps the options it was made with, so new options show that this one is gone.
+    let options = TextureStoreOptions::frames();
+    let made = Thumbnails::<LayerThumb<RowId>>::in_context(&ctx, thumbs::layer_store(first), ThumbnailOptions::new().store(options));
+    assert_eq!(made.cache().options(), options, "the closed document's store is removed");
     assert_eq!(stored(&ctx, first).0, 0, "the closed document's pictures are released");
     assert!(stored(&ctx, second).0 > 0, "the open document's pictures stay");
 }

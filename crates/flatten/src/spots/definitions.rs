@@ -5,6 +5,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use vectorcraft_doc::{Document, Node, NodeKind, symbol_overrides};
 
+/// Visits the objects in `art`, including the art of enabled opacity masks.
+pub(crate) fn walk_with_enabled_masks<'a>(art: &'a Node, visit: &mut impl FnMut(&'a Node)) {
+    art.walk(&mut |n| {
+        visit(n);
+        if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            walk_with_enabled_masks(&mask.art, visit);
+        }
+    });
+}
+
+/// The symbols that `n` itself shows, as an instance or in inline graphics.
+pub(crate) fn own_symbols(n: &Node) -> impl Iterator<Item = &str> {
+    let (instance, runs) = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => (Some(symbol.as_str()), &[][..]),
+        NodeKind::Text(t) => (None, t.runs.as_slice()),
+        _ => (None, &[][..]),
+    };
+    instance.into_iter().chain(runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()))
+}
+
 /// What to look for in the art of a symbol and of the symbols that it shows.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Question {
@@ -19,6 +39,8 @@ pub(super) enum Question {
     /// An instance that repaints its symbol ([`symbol_overrides::repaints`]), or a blend whose steps can be
     /// such instances.
     Repaints,
+    /// A placed document.
+    PlacedDocuments,
 }
 
 /// The symbols of a document that were looked at.
@@ -62,7 +84,8 @@ impl<'a> Definitions<'a> {
                 self.answers.insert((question, symbol.name.as_str()), true);
                 return true;
             }
-            pending.extend(definition.shown.iter().copied().filter(|name| seen.insert(*name)));
+            let masks = definition.mask_symbols.iter().filter(|_| question == Question::PlacedDocuments);
+            pending.extend(definition.shown.iter().chain(masks).copied().filter(|name| seen.insert(*name)));
         }
         // None of the symbols it shows has it either.
         self.answers.extend(seen.into_iter().map(|name| ((question, name), false)));
@@ -91,30 +114,42 @@ struct Definition<'a> {
     mixed_paints: bool,
     repaints: bool,
     has_instance: bool,
+    has_placed: bool,
     /// The symbols that its instances and inline graphics show.
     shown: BTreeSet<&'a str>,
+    /// The symbols shown in enabled opacity masks.
+    mask_symbols: BTreeSet<&'a str>,
 }
 
 impl<'a> Definition<'a> {
     fn of(art: &'a Node) -> Self {
         let mut found = Self { overprints: art.has_overprint(), ..Self::default() };
-        art.walk(&mut |n| match &n.kind {
-            NodeKind::Text(t) => {
-                for r in &t.runs {
-                    found.overprints |= r.style.overprint_fill || r.style.overprint_stroke;
-                    found.shown.extend(r.inline.as_ref().map(|inline| inline.symbol.as_str()));
+        art.walk(&mut |n| {
+            match &n.kind {
+                NodeKind::Text(t) => {
+                    for r in &t.runs {
+                        found.overprints |= r.style.overprint_fill || r.style.overprint_stroke;
+                        found.shown.extend(r.inline.as_ref().map(|inline| inline.symbol.as_str()));
+                    }
                 }
+                NodeKind::SymbolInstance { symbol, .. } => {
+                    found.has_instance = true;
+                    found.mixed_paints |= symbol_overrides::mixes_paints(n);
+                    found.repaints |= symbol_overrides::repaints(n);
+                    found.shown.insert(symbol.as_str());
+                }
+                NodeKind::Blend { .. } if symbol_overrides::blends_a_stain(n) => {
+                    (found.mixed_paints, found.repaints) = (true, true);
+                }
+                NodeKind::PlacedDocument(_) => found.has_placed = true,
+                _ => {}
             }
-            NodeKind::SymbolInstance { symbol, .. } => {
-                found.has_instance = true;
-                found.mixed_paints |= symbol_overrides::mixes_paints(n);
-                found.repaints |= symbol_overrides::repaints(n);
-                found.shown.insert(symbol.as_str());
+            if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+                walk_with_enabled_masks(&mask.art, &mut |n| {
+                    found.has_placed |= matches!(n.kind, NodeKind::PlacedDocument(_));
+                    found.mask_symbols.extend(own_symbols(n));
+                });
             }
-            NodeKind::Blend { .. } if symbol_overrides::blends_a_stain(n) => {
-                (found.mixed_paints, found.repaints) = (true, true);
-            }
-            _ => {}
         });
         found
     }
@@ -125,6 +160,7 @@ impl<'a> Definition<'a> {
             Question::OverprintsOrInstances => self.overprints || self.has_instance,
             Question::MixedPaints => self.mixed_paints,
             Question::Repaints => self.repaints,
+            Question::PlacedDocuments => self.has_placed,
         }
     }
 }

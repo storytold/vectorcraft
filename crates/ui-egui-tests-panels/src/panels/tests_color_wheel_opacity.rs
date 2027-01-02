@@ -214,18 +214,20 @@ fn without_a_selected_stop_the_first_takes_the_opacity() {
     assert!((o[0] - 0.3).abs() < 1e-6 && (o[1] - 1.0).abs() < 1e-6, "{o:?}");
 }
 
-/// The hue picked last for a white gradient stop stays on the box's strip after the row sets the
-/// stop's opacity.
+/// The hue a gradient stop had when the square took it to white stays on the box's strip after the row
+/// sets the stop's opacity.
 #[test]
 fn an_opacity_edit_keeps_the_hue_picked_for_a_white_stop() {
     let mut app = app();
-    app.run("ui.colorWheel", json!({"view": "box", "channel": "hue"})).unwrap();
-    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#0000ff"}]);
+    let stops = json!([{"offset": 0, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
     app.run("paint.setFill", json!({"gradient": {"stops": stops, "start": [10, 35], "end": [60, 35]}})).unwrap();
     app.select_tool("gradient");
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
     let mut p = Panel::new(app);
-    p.set("Hue", 120.0);
+    let white = p.node("Saturation and brightness").rect.left_top();
+    p.fx.click_at(white).idle(2);
+    assert_eq!(first_stop(&p).color.to_hex(), "#ffffff", "the square picks white");
+    p.run("ui.colorWheel", json!({"view": "box", "channel": "hue"}));
     assert_eq!(p.number("Hue"), Some(120.0), "the strip shows the hue picked for white");
     act(&mut p, AccessActionKind::SetValue(30.0));
     let Paint::Gradient(g) = crate::panels::current_paints(&p.app()).0 else { panic!("still a gradient") };

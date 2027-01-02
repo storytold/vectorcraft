@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_three_d::fold::raster::{Image, MAX_PIXELS, MAX_SIDE};
 
-use super::{PrintKey, Settings, Shown, View, inside_color, show, status};
+use super::{DRAG_TURN, PrintKey, Settings, Shown, View, inside_color, show, status};
 use crate::VectorcraftApp;
 use crate::thumb_worker::SETTLE_SECS;
 
@@ -78,11 +78,11 @@ fn tick(app: &mut VectorcraftApp) {
     app.now_override = Some(app.now() + TICK_SECS);
 }
 
-/// Whether the print shown is the one of the document and Show Fold Lines setting as they are.
+/// Whether the print shown is the one of the document, Show Fold Lines setting and pure black as they are.
 fn print_ready(app: &VectorcraftApp) -> bool {
     let view = &app.addon_panels.fold_view;
-    let wanted = (app.session.active().map(|st| st.revision), app.ui.fold_preview.show_fold_lines);
-    view.pending.is_none() && view.print.as_ref().map(|(k, _)| (Some(k.revision), k.fold_lines)) == Some(wanted)
+    let wanted = (app.session.active().map(|st| st.revision), crate::panels::picture_key(), app.ui.fold_preview.show_fold_lines);
+    view.pending.is_none() && view.print.as_ref().map(|(k, _)| (Some(k.revision), k.pictures, k.fold_lines)) == Some(wanted)
 }
 
 /// Waits until the queued print has rendered, so the next frame takes it in.
@@ -196,6 +196,47 @@ fn the_window_draws_the_print_on_the_folded_panels_and_the_inside_on_their_backs
     let after = app.addon_panels.fold_view.print.clone();
     let same = matches!((&before, &after), (Some((k, p)), Some((k2, p2))) if k == k2 && Arc::ptr_eq(p, p2));
     assert!(same, "no new print without a change");
+}
+
+/// The print shows pure CMYK black as the canvas does, and is rendered again when that changes.
+#[test]
+fn the_print_follows_the_black_on_screen() {
+    use crate::testing::black_on_screen;
+    if !crate::testing::in_own_process("addons::packaging::preview::tests::the_print_follows_the_black_on_screen") {
+        return;
+    }
+    let (mut app, mut window) = flat_in(black_on_screen::pure_black());
+    let [rich, accurate, again] = [true, false, true].map(|rich| {
+        black_on_screen::choose(rich);
+        let [r, g, b, _] = middle(&window.settle(&mut app).image);
+        [r, g, b]
+    });
+    assert_eq!(rich, [0; 3], "RGB black");
+    assert!(accurate.into_iter().min() > Some(10), "the dark gray of the ink: {accurate:?}");
+    assert_eq!(again, rich);
+}
+
+/// The print shows its colors as in the color settings of the frame that asks for it.
+#[test]
+fn the_print_keeps_its_color_settings() {
+    use crate::testing::black_on_screen;
+    let (mut app, mut window) = flat_in(black_on_screen::cyan());
+    let own = middle(&window.settle(&mut app).image);
+    let other = vectorcraft_color::cms::with_active(black_on_screen::uncalibrated(), || middle(&window.settle(&mut app).image));
+    assert_ne!(other, own, "the ink in the settings of the later frames");
+}
+
+/// The app with its art in `fill`, and the window that shows it flat, from the front.
+fn flat_in(fill: vectorcraft_color::Paint) -> (VectorcraftApp, Window) {
+    let (mut app, square) = app();
+    app.session
+        .edit("Fill", |d, _| {
+            d.node_mut(vectorcraft_doc::NodeId(square)).expect("the square").appearance.set_fill(fill);
+            Ok(())
+        })
+        .unwrap();
+    app.run("ui.foldPreview", json!({"amount": 0, "view": "front"})).unwrap();
+    (app, Window::new(1.0, vec2(520.0, 440.0)))
 }
 
 #[test]
@@ -407,6 +448,19 @@ impl Rig {
     }
 }
 
+/// A press held past the longest click turns the view by a movement smaller than the click's slop. One that stays still
+/// turns nothing.
+#[test]
+fn a_slow_small_drag_turns_the_view() {
+    for by in [0.0, 2.0] {
+        let mut rig = Rig::front();
+        let at = rig.center();
+        rig.fx.drag_slowly_at(at, vec2(by, 0.0));
+        let turned = rig.settings().rotate_y;
+        assert!((turned - f64::from(by) * DRAG_TURN).abs() < 1e-3, "moved by {by}: turned by {turned}");
+    }
+}
+
 /// One way of working the view with the pointer, the wheel or the keys.
 enum Gesture {
     Drag(Vec2),
@@ -541,11 +595,12 @@ fn the_view_is_folded_and_drawn_again_only_when_something_changes() {
 
 #[test]
 fn a_print_of_another_blank_or_setting_is_not_drawn_while_the_new_one_renders() {
-    let key = PrintKey { uid: 1, revision: 5, trim: 0, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1 };
+    let key = PrintKey { uid: 1, revision: 5, pictures: 0, trim: 0, fold_lines: false, region: [0, 0, 10, 10], width: 1, height: 1 };
     let region = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
     let print = vectorcraft_three_d::fold::raster::Print::new(region, 1, 1, vec![255; 4]).expect("a print");
     let view = View { print: Some((key, Arc::new(print))), ..Default::default() };
     assert!(view.print_for(&PrintKey { revision: 6, ..key }).is_some(), "a newer revision of the same blank keeps the last print");
+    assert!(view.print_for(&PrintKey { pictures: 1, ..key }).is_some(), "other colors or another pure black keep the last print");
     assert!(view.print_for(&PrintKey { trim: 2, ..key }).is_some(), "the same effective trim setting keeps the last print");
     for other in
         [PrintKey { uid: 2, ..key }, PrintKey { fold_lines: true, ..key }, PrintKey { trim: 1, ..key }, PrintKey { region: [0, 0, 20, 10], ..key }]

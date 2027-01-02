@@ -188,6 +188,57 @@ fn a_cell_with_a_blending_paint_for_a_pattern_nested_too_deep_knocks_out() {
     }
 }
 
+/// `d` with the patterns "Level 2" to "Level 5", each in the tile of the one before it, and `last` in the
+/// tile of the fifth, which is written as one paint.
+fn nested(mut d: Document, last: Node) -> Document {
+    let painted = |name: &str| {
+        let mut n = square(0.0, 8.0, CYAN);
+        n.appearance.fill_mut().unwrap().paint = pattern_paint(name);
+        n
+    };
+    for (level, art) in [(2, painted("Level 3")), (3, painted("Level 4")), (4, painted("Level 5")), (5, last)] {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new(&format!("Level {level}"), vec![Arc::new(art)]) });
+    }
+    d
+}
+
+/// An object in the tile of a pattern nested too deep keeps its Isolate Blending in the one paint written
+/// for the tiles: a Screen fill in it does not blend with the art below, so the cell that holds the paint
+/// overprints like the others.
+#[test]
+fn the_paint_for_an_isolated_object_nested_too_deep_does_not_blend() {
+    let mut holder = square(0.0, 8.0, CYAN);
+    holder.appearance.fill_mut().unwrap().paint = pattern_paint("Level 2");
+    let mut last = square(0.0, 5.0, CYAN);
+    last.isolate = true;
+    last.appearance.fill_mut().unwrap().blend = BlendMode::Screen;
+    let d = nested(overprinting(vec![holder]), last);
+    let r = export_with_report(&d, &options()).unwrap();
+    assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{:?}", r.warnings);
+    assert!(!r.warnings.iter().any(|w| w == TILES_KNOCK_OUT), "{:?}", r.warnings);
+    assert_eq!(cell_states(&d, &options()), [Some(SET); 4]);
+    assert!(!text(&r).contains("/BM/Screen"));
+}
+
+/// The one paint written for a pattern nested too deep overprints as the fill in its tile does, unless
+/// that object isolates its blending: its overprint then stays inside it.
+#[test]
+fn the_paint_for_an_isolated_object_nested_too_deep_does_not_overprint() {
+    for isolate in [false, true] {
+        let mut holder = square(0.0, 8.0, CYAN);
+        holder.appearance.fill_mut().unwrap().paint = pattern_paint("Level 2");
+        let mut d = tiled(vec![holder]);
+        add_painted(&mut d, false, false);
+        let mut last = square(0.0, 5.0, MAGENTA);
+        last.isolate = isolate;
+        last.appearance.fill_mut().unwrap().overprint = true;
+        let r = export_with_report(&nested(d, last), &options()).unwrap();
+        assert!(r.warnings.iter().any(|w| w == vectorcraft_doc::pattern::NESTED_WARNING), "{:?}", r.warnings);
+        assert_eq!(text(&r).contains("/VCopgs"), !isolate, "isolated: {isolate}");
+    }
+}
+
 /// A pattern whose art crosses many of its tiles may be written as one paint in the cell that holds it. In
 /// a blend mode, that paint would reach the art below the fill, so the cell knocks out.
 #[test]
@@ -352,6 +403,25 @@ fn tiles_that_cannot_overprint_with_their_colors_knock_out() {
         assert!(!text(&r).contains("/Ktrue"), "{case}");
     }
     assert_eq!(cell_states(&overprinting(vec![square(0.0, 5.0, CYAN)]), &old), [Some(SET)], "tiles without overlaps need no group");
+}
+
+/// Type with a fill at zero opacity is written, so in a knockout group it would cut through the objects
+/// below it: the tile knocks out instead. Type without a fill leaves the tile as it is.
+#[test]
+fn clear_type_over_covered_objects_of_a_tile_knocks_out() {
+    let magenta = || Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    for (case, fill, fill_opacity, state) in [("a clear fill", magenta(), 0.0, RESET), ("no fill", Paint::None, 1.0, SET)] {
+        let style = CharStyle { size: 5.0, fill, fill_opacity, ..Default::default() };
+        let type_above = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(1.0, 7.0), "A", style))));
+        let d = overprinting(vec![square(0.0, 10.0, CYAN), square(0.0, 5.0, MAGENTA), type_above]);
+        assert_eq!(cell_states(&d, &options()), [Some(state)], "{case}");
+        let r = export_with_report(&d, &options()).unwrap();
+        assert_eq!((knocks_out(&r), text(&r).contains("/Ktrue")), (state == RESET, state == SET), "{case}: {:?}", r.warnings);
+        if state == RESET {
+            // Text rendering mode 0 fills the glyphs (ISO 32000-1, 9.3.6).
+            assert_eq!(cells(&r)[0].matches("BT 0 Tr").count(), 1, "{case}: the type is filled: {:?}", cells(&r));
+        }
+    }
 }
 
 /// The opacity of a see-through paint of several objects in a tile is a mask, which lets it overprint.

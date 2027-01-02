@@ -25,6 +25,7 @@ mod live_shape;
 mod opacity;
 mod ops;
 mod shown_image;
+mod solid_members;
 mod wire;
 
 pub(crate) use ops::presized_bezpath;
@@ -33,8 +34,8 @@ pub use attributes::{
     ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies,
 };
 #[cfg(test)]
-pub(crate) use changed::COUNTERPART_LOOKUPS;
-pub use changed::changed_nodes;
+pub(crate) use changed::{COUNTERPART_LOOKUPS, COUNTERPARTS_LISTED};
+pub use changed::{changed_nodes, changed_nodes_where};
 pub use clip::{ClipArea, ClipHooks, ClipPaint, ClipShapes, Intersector, Uniter};
 pub use extras::{BentType, ClipPaintBounds, Extras, ExtrasMut, HiddenTextPaint, ImageMarks, NodeExtras, ShapeSource, WovenPart};
 pub use ids::{LAYER_COLORS, LayerColor, NodeId};
@@ -45,6 +46,7 @@ pub use opacity::{ChangedMasks, Knockout, MaskId, OpacityMask, whiten};
 pub use ops::{Clipped, SnappedArt, TransformedMasks, clipping_path_in, flattens, keeps_gradient_fit, split_clipping_path};
 pub(crate) use ops::{MaskChange, held_guides, map_held, shared_box, strip_held, three_d};
 pub(crate) use shown_image::Looked;
+pub use solid_members::{MAX_THREE_D_MEMBERS, fewest_solid_members};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
 pub(crate) use wire::with_separate_node_budget;

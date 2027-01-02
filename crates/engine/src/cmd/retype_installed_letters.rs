@@ -32,9 +32,9 @@ pub(in crate::cmd::retype) fn outline_limit(key: NearKey) -> usize {
 
 /// The matching faces kept while the files are read, at most: the best ones.
 const KEPT: usize = 32;
-/// The bytes of the files of the faces kept, at most: a face holds its file's bytes until it loads or
-/// is dropped. The best face is kept whatever its file holds.
-const KEPT_BYTES: u64 = 256 << 20;
+/// The byte limit on font files held for matching traced letters or stroked outlines. Each file counts once
+/// per set of matches. The best letter match and the first outside match are kept whatever their file holds.
+pub(super) const KEPT_BYTES: u64 = 256 << 20;
 /// Fewer point comparisons than this left do not fit one more outline.
 const LEAST_WORK: u64 = 1 << 16;
 /// Two letters whose [`near_key`]s are this close in their area-to-squared-length ratio, relative to

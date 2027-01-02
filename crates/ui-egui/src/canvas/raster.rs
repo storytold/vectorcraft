@@ -1292,6 +1292,14 @@ pub(super) fn picture(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace
     RasterDisplay::painted(tl!("Artwork"), size, paint).picture().show_at(ui, rect);
 }
 
+/// Outline and the held Image Trace source for a live canvas or a display-only pane.
+pub(super) fn canvas_trace_inputs(app: &VectorcraftApp, pane: Option<Win>) -> (bool, Option<std::sync::Arc<Vec<vectorcraft_doc::NodeId>>>) {
+    match pane {
+        Some(win) => (crate::doc_windows::view(app, win).is_some_and(|view| view.outline), None),
+        None => (app.outline_view(), app.ui.trace_hold_source.clone()),
+    }
+}
+
 /// What the cached frame depends on.
 pub(super) fn cache_key(
     app: &VectorcraftApp,
@@ -1304,6 +1312,7 @@ pub(super) fn cache_key(
 ) -> CacheKey {
     // Paths made into guides are drawn as the ruler guides are (Preferences › Guides & Grid).
     let [r, g, b, _] = guide_color(&app.session.prefs, t).0;
+    let (outline, trace_source) = canvas_trace_inputs(app, None);
     CacheKey {
         guide: ([r, g, b], app.session.prefs.guide_style == "dots"),
         doc: st.uid as usize,
@@ -1314,7 +1323,7 @@ pub(super) fn cache_key(
         cy: v.center.y,
         w,
         h,
-        outline: app.outline_view(),
+        outline,
         trim: app.ui.view.trim_view,
         templates: app.ui.view.templates,
         guides: app.ui.view.guides_shown(),
@@ -1344,7 +1353,7 @@ pub(super) fn cache_key(
         // A tool's drag on the canvas, during an interaction (not a dialog's preview).
         dragging: app.session.in_interaction() && in_gesture(app, ctx),
         three_d_draft: crate::panels::three_d::drafting(app) && app.session.active().is_some_and(|active| active.uid == st.uid),
-        trace_source: app.ui.trace_hold_source.clone(),
+        trace_source,
         // Preferences › User Interface › Use Monitor Profile for Canvas.
         display: app.display_profile.key(app.session.prefs.monitor_profile_display),
         backdrop: backdrop(app, st, app.outline_view()),
@@ -1662,8 +1671,10 @@ pub(super) fn frame_options(
     mask_view: Option<vectorcraft_doc::NodeId>,
     smooth_images: bool,
 ) -> vectorcraft_render::RenderOptions {
-    let opts = vectorcraft_render::RenderOptions { outline: key.outline, background: None, artboards: false, ..Default::default() };
+    let opts = trace_options(key.outline, key.trace_source.clone());
     vectorcraft_render::RenderOptions {
+        background: None,
+        artboards: false,
         proof: vectorcraft_render::proof::active_proof(),
         color_single_plate: vectorcraft_render::proof::color_single_plate(),
         overprint_preview: vectorcraft_render::proof::overprint_preview_on(),
@@ -1685,9 +1696,6 @@ pub(super) fn frame_options(
         // pattern tiles stay smooth).
         anti_alias: if app.session.prefs.anti_aliased_artwork { vectorcraft_render::AntiAlias::Art } else { vectorcraft_render::AntiAlias::None },
         progressive_placed: true,
-        trace_views: true,
-        // Image Trace › the eye button held: the source image of the selected objects.
-        trace_source: key.trace_source.clone(),
         smooth_images,
         // Out of Pixel Preview only enlarged images show their pixels.
         smooth_shrunk_images: key.pixel.is_none(),
@@ -1714,6 +1722,11 @@ pub(super) fn frame_options(
         rich_black: key.rich_black,
         ..opts
     }
+}
+
+/// Image Trace options shared by the canvas frame and its object center overlay.
+pub(super) fn trace_options(outline: bool, trace_source: Option<std::sync::Arc<Vec<vectorcraft_doc::NodeId>>>) -> vectorcraft_render::RenderOptions {
+    vectorcraft_render::RenderOptions { outline, trace_views: true, trace_source, ..Default::default() }
 }
 
 /// Samples one pixel of the canvas artwork and the paper under it in sRGB. Display monitor

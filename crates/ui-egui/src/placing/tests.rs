@@ -523,6 +523,30 @@ fn pixel_width(app: &VectorcraftApp, id: u64) -> u32 {
     }
 }
 
+/// While the file of a recorded Update Link is read, Stop is refused and the recording goes on. The action gets
+/// the step, and Stop then ends the recording.
+#[test]
+fn a_recording_does_not_stop_before_the_file_of_its_command_is_read() {
+    use crate::panels::actions::{START_RECORDING, STILL_READING, STOP_RECORDING};
+
+    if !crate::testing::in_own_process("placing::tests::a_recording_does_not_stop_before_the_file_of_its_command_is_read") {
+        return;
+    }
+    let (mut app, id, _) = updating_app("update-recorded", true);
+    app.run(START_RECORDING, json!({})).unwrap();
+    crate::menus::invoke(&mut app, "links.update", json!({ "ids": [id] }));
+    assert_eq!(app.placing.pending.len(), 1);
+    assert_eq!(app.run(STOP_RECORDING, json!({})).unwrap_err().to_string(), STILL_READING);
+    assert!(app.ui.recording.is_some(), "the recording goes on");
+    wait(&mut app);
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(app.ui.recording.is_none());
+    let recorded: Vec<&str> = app.ui.actions.actions().last().unwrap().steps.iter().map(|step| step.command.as_str()).collect();
+    assert_eq!(recorded, ["links.update"]);
+}
+
 /// OK of the question about modified links for image `id`.
 fn ok_update_question(app: &mut VectorcraftApp, id: u64) {
     crate::dialogs::confirm::ask_in_document(app, "Update Modified Links", "", "links.update", json!({ "ids": [id] }));
@@ -649,6 +673,27 @@ fn the_open_notes_show_again_after_the_question_about_modified_links() {
         }
         assert_eq!(pixel_width(&app, id), width, "{what}");
     }
+}
+
+/// The startup script notes that show again after an update of a link keep the script's name as it is in a translated
+/// interface.
+#[test]
+fn startup_notes_that_show_again_after_an_update_keep_the_script_s_name() {
+    use crate::i18n::LangExt as _;
+
+    let (mut app, id, _) = updating_app("update-startup-notes", true);
+    let failed = json!({"name": "script file read refused: demo.js", "error": "line 1, column 1: SyntaxError (syntax)"});
+    crate::script_runs::reply_notes(&mut app, &json!({"failed": [failed]}));
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let translated = |app: &VectorcraftApp| -> Vec<Option<String>> {
+        app.ui.status_startup_note_text.iter().map(|text| text.as_ref().map(|text| text.localized(swedish, &app.ui.status))).collect()
+    };
+    let (note, before) = (app.ui.status.clone(), translated(&app));
+    assert_eq!(before.iter().map(Option::is_some).collect::<Vec<_>>(), [true]);
+    ok_update_question(&mut app, id);
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    assert_eq!(app.ui.status, note);
+    assert_eq!(translated(&app), before);
 }
 
 /// An image that automation updated from a newer file while Update Link read the earlier one keeps the
@@ -2828,6 +2873,26 @@ fn an_edit_that_keeps_the_selection_still_restores_it() {
     assert_eq!(app.session.doc().unwrap().selection.objects, vec![other], "the edit keeps the selection");
     reselect(&mut app, &back);
     assert_eq!(app.session.doc().unwrap().selection.objects, vec![mine], "the user's selection comes back");
+}
+
+/// Selected type that was laid out again in new fonts is as the user left it. Anchors selected in an object that changed with
+/// it are not restored.
+#[test]
+fn type_laid_out_again_is_selected_again() {
+    for anchors in [false, true] {
+        let mut app = app(false);
+        let (mine, other) = two_rectangles(&mut app);
+        let text = crate::testing::add_stand_in_type(&mut app, 20.0, 200.0);
+        app.run("select.set", json!({"ids": [mine.0, text.0]})).unwrap();
+        let mut back = swapped_out(&mut app, other);
+        if anchors {
+            back.user.anchors.insert(text, [(0, 0)].into());
+        }
+        crate::testing::lay_type_out_again(&mut app);
+        reselect(&mut app, &back);
+        let expected = if anchors { vec![other] } else { vec![mine, text] };
+        assert_eq!(app.session.doc().unwrap().selection.objects, expected, "anchors selected: {anchors}");
+    }
 }
 
 #[test]

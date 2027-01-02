@@ -179,10 +179,7 @@ fn move_into(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
-    }
+    use crate::root;
 
     #[test]
     fn writes_the_bundled_fonts_and_the_craft_fonts_faces_with_their_licenses() {

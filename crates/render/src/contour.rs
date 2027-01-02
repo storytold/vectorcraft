@@ -345,6 +345,26 @@ pub fn contour_reductions() -> usize {
     COUNTED.get().reduced
 }
 
+/// The contour counts of this thread, for [`crate::carry`].
+pub(crate) fn counted_contours() -> ContourCounts {
+    COUNTED.get()
+}
+
+/// Sets the contour counts of this thread ([`counted_contours`]).
+pub(crate) fn set_counted_contours(counts: ContourCounts) {
+    COUNTED.set(counts);
+}
+
+/// The most work for a picture on this thread ([`with_contour_work_limit`]), for [`crate::carry`].
+pub(crate) fn work_limits() -> (usize, usize) {
+    WORK_LIMITS.get()
+}
+
+/// Sets the most work for a picture on this thread ([`work_limits`]).
+pub(crate) fn set_work_limits(limits: (usize, usize)) {
+    WORK_LIMITS.set(limits);
+}
+
 impl FrameStats {
     /// The contour gradients counted so far.
     pub(crate) fn contours(&self) -> ContourCounts {
@@ -371,6 +391,7 @@ impl FrameStats {
 }
 
 impl Renderer {
+    /// Draw a contour gradient, widening thin strips that meet a neighbor when `beside` is set.
     pub(crate) fn draw_contour(
         &mut self,
         ctx: &mut RenderContext,
@@ -378,10 +399,10 @@ impl Renderer {
         g: &GradientPaint,
         path: &BezPath,
         rule: FillRule,
-        (fill, made): (bool, bool),
+        (fill, made, beside): (bool, bool, bool),
     ) {
         let sampling = Sampling { even_odd: rule == FillRule::EvenOdd, fill, hard_edges: f.opts.anti_alias == crate::AntiAlias::None, ink: f.ink };
-        if draw(ctx, f, g, path, sampling, (self, made)) {
+        if draw(ctx, f, g, path, sampling, (self, made, beside)) {
             self.stats.add_contours(ContourCounts::FALLBACK);
         }
     }
@@ -390,14 +411,14 @@ impl Renderer {
 /// Draw a contour in frame `f`, returning true when it painted its first stop as a fallback. A
 /// draft (including one that falls back when sampling exceeds its work limit), a picture whose cells
 /// depend on the frame's size, and a reduction to fit the cell or work limit are counted in the renderer's stats.
-/// Its thin shapes are drawn a pixel thick where the renderer widens them ([`Renderer::widens`]).
+/// Draw thin shapes with smooth edges or widen them when they meet neighboring strips.
 fn draw(
     ctx: &mut RenderContext,
     f: &Frame,
     g: &GradientPaint,
     path: &BezPath,
     mut sampling: Sampling,
-    (renderer, made): (&mut Renderer, bool),
+    (renderer, made, beside): (&mut Renderer, bool, bool),
 ) -> bool {
     let Some(contour) = g.contour() else { return false };
     if path.elements().is_empty() || g.has_only_transparent_stops() {
@@ -415,13 +436,9 @@ fn draw(
         sampling.ink = sampling.ink.base();
     }
     let g = adjusted.as_ref().unwrap_or(g);
-    let widened_in = renderer.widens(f).then_some(view);
-    // The path that shows, and its fill rule.
-    let edge = || shown(widened_in, path, if sampling.even_odd { FillRule::EvenOdd } else { FillRule::NonZero });
-    let first_stop = |ctx: &mut RenderContext, count: (&mut Renderer, bool)| {
-        let (path, rule) = edge();
-        fallback(ctx, g, &path, sampling.ink, rule == FillRule::EvenOdd, count)
-    };
+    let thin = (renderer.shows_thin(f).then_some(view), beside);
+    let rule = if sampling.even_odd { FillRule::EvenOdd } else { FillRule::NonZero };
+    let first_stop = |ctx: &mut RenderContext, count: (&mut Renderer, bool)| fallback(ctx, g, (path, rule), sampling.ink, thin, count);
     if !contour.valid() || !ContourField::can_sample(path) || !crate::node_checks::device_bounds(screen) {
         return first_stop(ctx, (renderer, made));
     }
@@ -489,32 +506,42 @@ fn draw(
     ctx.set_paint(Image { image: ImageSource::Pixmap(art.pixels), sampler });
     ctx.set_paint_transform(place * grid.to_cells.inverse() * Affine::translate((art.cells.x0 as f64, art.cells.y0 as f64)));
     if let Some(edge) = &art.outer_edge {
-        ctx.set_fill_rule(Fill::NonZero);
-        fill_near(ctx, &shown(widened_in, &(place * edge.as_ref()), FillRule::NonZero).0, (renderer, made));
+        fill_near_shown(ctx, thin, (&(place * edge.as_ref()), FillRule::NonZero), (renderer, made));
     } else if art.field.is_outward() {
         ctx.set_fill_rule(Fill::NonZero);
         fill_near(ctx, &bounds.to_path(0.0), (renderer, made));
     } else {
-        let (path, rule) = edge();
-        ctx.set_fill_rule(if rule == FillRule::EvenOdd { Fill::EvenOdd } else { Fill::NonZero });
-        fill_near(ctx, &path, (renderer, made));
+        fill_near_shown(ctx, thin, (path, rule), (renderer, made));
     }
     ctx.reset_paint_transform();
     false
 }
 
-/// `path` with its thin shapes drawn a pixel thick under the transform `view`, if there is one, and the
-/// rule that fills it.
-fn shown(view: Option<Affine>, path: &BezPath, rule: FillRule) -> (Cow<'_, BezPath>, FillRule) {
-    match view {
-        Some(view) => crate::thin::shown(view, Cow::Borrowed(path), Outline::Fill(rule)),
-        None => (Cow::Borrowed(path), rule),
+/// Fill a path near the view, with smooth thin shapes or with widened strips that meet.
+fn fill_near_shown(
+    ctx: &mut RenderContext,
+    (view, beside): (Option<Affine>, bool),
+    (path, rule): (&BezPath, FillRule),
+    (renderer, made): (&mut Renderer, bool),
+) {
+    let path = near_path(ctx, path);
+    if let (Some(view), true) = (view, beside) {
+        let (path, rule) = crate::thin::shown(view, path, Outline::Fill(rule));
+        ctx.set_fill_rule(crate::paint::fill_rule(rule));
+        renderer.fill_counted(ctx, &path, made);
+    } else {
+        crate::thin::fill(ctx, view, path, Outline::Fill(rule), |ctx, path| renderer.fill_counted(ctx, path, made));
     }
 }
 
-/// Fill `path` in the space that `ctx` draws in, with the paint and the fill rule it has. A path
-/// that reaches far past the target is cut to the band around it first ([`guard`]).
+/// Fill the part of `path` near the target with the current paint and fill rule.
 fn fill_near(ctx: &mut RenderContext, path: &BezPath, (renderer, made): (&mut Renderer, bool)) {
+    let path = near_path(ctx, path);
+    renderer.fill_counted(ctx, &path, made);
+}
+
+/// Cut `path` to the guard band if it reaches far past the render target.
+fn near_path<'a>(ctx: &RenderContext, path: &'a BezPath) -> Cow<'a, BezPath> {
     let view = *ctx.transform();
     let control = path.control_box();
     let target = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
@@ -524,9 +551,9 @@ fn fill_near(ctx: &mut RenderContext, path: &BezPath, (renderer, made): (&mut Re
         && visible.is_finite()
         && let Some(tolerance) = view_cut_tolerance(view)
     {
-        renderer.fill_counted(ctx, &guard::clip_fill(path, guard::band(visible, 0.0), tolerance), made);
+        Cow::Owned(guard::clip_fill(path, guard::band(visible, 0.0), tolerance))
     } else {
-        renderer.fill_counted(ctx, path, made);
+        Cow::Borrowed(path)
     }
 }
 
@@ -709,7 +736,15 @@ fn sample(field: &ContourField, to_cells: Affine, (cells, soft): (Cells, bool), 
     Ok(Pixmap::from_parts(data, cells.width() as u16, cells.height() as u16))
 }
 
-fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink, even_odd: bool, count: (&mut Renderer, bool)) -> bool {
+/// Fill a path by its rule with the first stop of `g`. Returns true when it painted.
+fn fallback(
+    ctx: &mut RenderContext,
+    g: &GradientPaint,
+    (path, rule): (&BezPath, FillRule),
+    ink: Ink,
+    thin: (Option<Affine>, bool),
+    count: (&mut Renderer, bool),
+) -> bool {
     let Some(stop) = g.gradient.stops.first() else { return false };
     if !crate::node_checks::device_bounds(ctx.transform().transform_rect_bbox(path.control_box())) {
         return false;
@@ -717,8 +752,7 @@ fn fallback(ctx: &mut RenderContext, g: &GradientPaint, path: &BezPath, ink: Ink
     static WARNING: Once = Once::new();
     WARNING.call_once(|| log::warn!("A contour gradient could not be rasterized. The canvas uses its first stop."));
     ctx.set_paint(ink.color(&stop.color, stop.opacity));
-    ctx.set_fill_rule(if even_odd { Fill::EvenOdd } else { Fill::NonZero });
-    fill_near(ctx, path, count);
+    fill_near_shown(ctx, thin, (path, rule), count);
     true
 }
 

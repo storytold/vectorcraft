@@ -8,7 +8,12 @@
 //! that order, and goes to that object's layer. The order of the page's art stays as it is, so it looks
 //! the same.
 
+mod pages;
+
 use std::collections::HashMap;
+
+use pages::{put_pages_on_layers, scattered};
+use vectorcraft_pdf::ArtPages;
 
 use super::ai::slot_frame;
 use super::build::undrawn;
@@ -71,17 +76,40 @@ enum Entry {
     Place { name: Option<String>, locked: bool, is_type: bool },
 }
 
-/// Put the art of `visible`, the PDF part of a `.ai` read as one page on one layer named for the page, on
-/// the layers of `data`, its editing data as read. `texts`: the text document of that data. `unit`: the
-/// size in points of a unit of the page's user space. Returns what [`put_art_on_layers`] does, and `None`
-/// too when the data has only one layer or its artboard isn't the page.
-pub(super) fn put_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, unit: f64) -> Option<bool> {
+/// How the art of a PDF part went on the layers of the editing data.
+pub(super) struct OnLayers {
+    /// A layer that the pages don't draw had art in the data and has none now.
+    pub(super) left_empty: bool,
+    /// The art of some pages isn't on those layers, but on a layer for each of those pages.
+    pub(super) pages_apart: bool,
+    /// The index of the page that drew each piece on those layers, by the piece's id. Empty for one page.
+    pub(super) page_of: HashMap<NodeId, usize>,
+}
+
+/// Put the art of `visible`, the PDF part of a `.ai`, on the layers of `data`, its editing data as read.
+/// `art_pages`: the page that drew each object of `visible`. `texts`: the text document of that data.
+/// `units`: how many points a unit of that data can be on the pages, when it isn't one.
+/// `None`, with the layers of `visible` as they were, when [`put_art_on_layers`], for one page on one layer
+/// named for it, or [`put_pages_on_layers`], for several pages, gives that. `None` too when the data has
+/// only one layer for one page, when the art of several pages already is on the file's layers
+/// ([`scattered`]), or when the artboards of the data aren't the pages.
+pub(super) fn put_on_layers(
+    visible: &mut Document,
+    art_pages: &ArtPages,
+    data: &Structure,
+    texts: Option<&Texts>,
+    units: [f64; 2],
+) -> Option<OnLayers> {
+    if visible.artboards.len() > 1 {
+        let to_pages = to_pages(visible, &data.doc, units).filter(|_| scattered(&visible.layers, &data.doc.layers))?;
+        return put_pages_on_layers(visible, art_pages, data, texts, &to_pages);
+    }
     let [page_layer] = visible.layers.as_slice() else { return None };
     if !is_page_layer(page_layer) || layer_count(&data.doc.layers) < 2 {
         return None;
     }
-    let to_page = to_page(visible, &data.doc, unit)?;
-    put_art_on_layers(visible, data, texts, to_page, false)
+    let to_page = to_page(visible, &data.doc, units)?;
+    put_art_on_layers(visible, data, texts, to_page, false).map(|left_empty| OnLayers { left_empty, pages_apart: false, page_of: HashMap::new() })
 }
 
 /// Put the art of `visible`, an EPS or a `.ai` in the legacy format read as its page, on the layers of
@@ -115,24 +143,56 @@ pub(super) fn eps_to_page(visible: &Document, data: &Structure) -> Option<Affine
 fn put_art_on_layers(visible: &mut Document, data: &Structure, texts: Option<&Texts>, to_page: Affine, non_printing: bool) -> Option<bool> {
     let [page_layer] = visible.layers.as_slice() else { return None };
     let art = page_layer.children()?.clone();
-    let symbols = data.doc.symbol_boxes();
-    let bounds = |n: &Node| n.visual_bounds_with(&symbols).map(|r| to_page.transform_rect_bbox(r));
-    let type_of = SlotType { data, texts, to_page, sizes: HashMap::new(), read: HashMap::new(), left: MAX_TEXT };
-    let mut read = Read { bounds: &bounds, type_of, objects: vec![], left_empty: false };
-    let entries = read.entries(&data.doc.layers, true, non_printing);
-    let (objects, left_empty) = (read.objects, read.left_empty);
+    let (entries, objects) = layers_read(data, texts, to_page, non_printing);
     let drawn: Vec<Object> = art.iter().map(|n| object_of(n, &|n| n.visual_bounds(), &mut |_| None, false)).collect();
     let matched = in_order(&drawn, &objects)?;
     let mut pieces: Vec<Pieces> = objects.iter().map(|_| vec![]).collect();
     for (node, (place, fits)) in art.into_iter().zip(matched) {
-        pieces.get_mut(place)?.push((node, fits));
+        pieces.get_mut(place)?.push((node, fits.then_some(0)));
     }
     let layers = filled(entries, &mut pieces.into_iter(), &mut || visible.alloc_id());
     if vectorcraft_doc::depth::nested_deeper(&layers, 1) {
         return None;
     }
+    let left_empty = left_empty(&data.doc.layers, &layers, non_printing);
     visible.layers = layers;
     Some(left_empty)
+}
+
+/// The layers of `data` without their art, and the objects on them that a page draws, with their boxes moved
+/// by `to_page`. The other parameters as in [`put_art_on_layers`].
+fn layers_read(data: &Structure, texts: Option<&Texts>, to_page: Affine, non_printing: bool) -> (Vec<Entry>, Vec<Object>) {
+    let symbols = data.doc.symbol_boxes();
+    let bounds = |n: &Node| n.visual_bounds_with(&symbols).map(|r| to_page.transform_rect_bbox(r));
+    let type_of = SlotType { data, texts, to_page, sizes: HashMap::new(), read: HashMap::new(), left: MAX_TEXT };
+    let mut read = Read { bounds: &bounds, type_of, objects: vec![] };
+    let entries = read.entries(&data.doc.layers, true, non_printing);
+    (entries, read.objects)
+}
+
+/// Did a layer of `own`, the layers of the editing data, that the page doesn't draw have art, and has none
+/// in `now`, the same layers with the page's art? `non_printing` as in [`undrawn`].
+fn left_empty(own: &[Arc<Node>], now: &[Arc<Node>], non_printing: bool) -> bool {
+    fn layers(nodes: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
+        nodes.iter().filter(|n| n.is_layer())
+    }
+    fn inside(n: &Node) -> &[Arc<Node>] {
+        n.children().map_or(&[], Vec::as_slice)
+    }
+    layers(own).zip(layers(now)).any(|(own, now)| {
+        if undrawn(own, non_printing) { emptied(own, now) } else { left_empty(inside(own), inside(now), non_printing_in(own, non_printing)) }
+    })
+}
+
+/// Did the layer `own` or a sublayer of it have art, and has none in `now`, the same layer with other art?
+fn emptied(own: &Node, now: &Node) -> bool {
+    let sublayers = |n: &Node| n.children().into_iter().flatten().filter(|c| c.is_layer()).cloned().collect::<Vec<_>>();
+    holds_art(own) && !holds_art(now) || sublayers(own).iter().zip(&sublayers(now)).any(|(own, now)| emptied(own, now))
+}
+
+/// Does the layer `n` or a sublayer of it hold an object?
+fn holds_art(n: &Node) -> bool {
+    n.children().is_some_and(|c| c.iter().any(|c| !c.is_layer() || holds_art(c)))
 }
 
 /// Is `layer` the one the PDF import makes for a page's art outside every layer (`Page 1`)? A layer of the
@@ -154,20 +214,40 @@ fn layer_count(nodes: &[Arc<Node>]) -> usize {
 }
 
 /// The document of the editing data → the page, when each has one artboard and they are of the same size
-/// in points or in units of `unit` points.
-fn to_page(visible: &Document, data: &Document, unit: f64) -> Option<Affine> {
+/// in points or in units of one of `units` points.
+fn to_page(visible: &Document, data: &Document, units: [f64; 2]) -> Option<Affine> {
     let ([page], [board]) = (visible.artboards.as_slice(), data.artboards.as_slice()) else { return None };
     let (page, board) = (page.rect, board.rect);
     let fits = |k: &f64| {
         k.is_finite() && *k > 0.0 && (board.width() * k - page.width()).abs() <= 0.5 * k && (board.height() * k - page.height()).abs() <= 0.5 * k
     };
-    let k = [1.0, unit].into_iter().find(fits)?;
-    Some(Affine::translate(page.origin().to_vec2()) * Affine::scale(k) * Affine::translate(-board.origin().to_vec2()))
+    let k = std::iter::once(1.0).chain(units).find(fits)?;
+    Some(board_to_page(board, page, k))
+}
+
+/// The document of the editing data → the document of the pages, `k` points a unit, with `board` on `page`.
+fn board_to_page(board: Rect, page: Rect, k: f64) -> Affine {
+    Affine::translate(page.origin().to_vec2()) * Affine::scale(k) * Affine::translate(-board.origin().to_vec2())
+}
+
+/// [`to_page`] for each of several artboards, when each document has as many.
+fn to_pages(visible: &Document, data: &Document, units: [f64; 2]) -> Option<Vec<Affine>> {
+    let (pages, boards) = (&visible.artboards, &data.artboards);
+    if pages.len() < 2 || pages.len() != boards.len() {
+        return None;
+    }
+    let pairs = || boards.iter().zip(pages).map(|(board, page)| (board.rect, page.rect));
+    let fits = |k: &f64| {
+        let same = |a: f64, b: f64| (a * k - b).abs() <= 0.5 * k;
+        k.is_finite() && *k > 0.0 && pairs().all(|(board, page)| same(board.width(), page.width()) && same(board.height(), page.height()))
+    };
+    let k = std::iter::once(1.0).chain(units).find(fits)?;
+    Some(pairs().map(|(board, page)| board_to_page(board, page, k)).collect())
 }
 
 /// The characters of `text` that a page draws, in lower case: small capitals and capitals can come out of
 /// a page as either. Spaces and line ends are left out.
-fn letters(text: &str) -> Arc<str> {
+pub(in super::super) fn letters(text: &str) -> Arc<str> {
     text.chars().filter(|c| !c.is_whitespace() && !c.is_control()).flat_map(char::to_lowercase).collect::<String>().into()
 }
 
@@ -258,8 +338,6 @@ struct Read<'a> {
     type_of: SlotType<'a>,
     /// The objects that the page draws, in painting order.
     objects: Vec<Object>,
-    /// A layer that the page doesn't draw has art.
-    left_empty: bool,
 }
 
 impl Read<'_> {
@@ -279,8 +357,6 @@ impl Read<'_> {
                 let is_type = is_slot(n);
                 let name = if is_type { self.type_of.data.slot_names.get(&n.id) } else { n.name.as_ref() };
                 out.push(Entry::Place { name: name.cloned(), locked: n.locked, is_type });
-            } else {
-                self.left_empty |= !drawn;
             }
         }
         out
@@ -301,10 +377,12 @@ fn without_art(layer: &Node) -> Node {
     empty
 }
 
-/// The page pieces assigned to one object of the layers and whether each lies on it.
-type Pieces = Vec<(Arc<Node>, bool)>;
+/// The pieces of the pages' art assigned to one object of the layers, each with the index of its page when it
+/// lies on the object.
+type Pieces = Vec<(Arc<Node>, Option<usize>)>;
 
-/// `entries` with the art of the page, `pieces` for each place in their order. `id` gives new ids. Art that
+/// `entries` with the art of the pages, `pieces` for each place in their order. `id` gives new ids. Pieces of
+/// different pages stay apart, so that each can move with its page. Art that
 /// lies on an object and has no name takes the object's: the first of it alone when the name is longer than
 /// [`MAX_REPEATED_NAME`].
 fn filled(entries: Vec<Entry>, pieces: &mut std::vec::IntoIter<Pieces>, id: &mut dyn FnMut() -> NodeId) -> Vec<Arc<Node>> {
@@ -321,9 +399,9 @@ fn filled(entries: Vec<Entry>, pieces: &mut std::vec::IntoIter<Pieces>, id: &mut
             }
             Entry::Place { mut name, locked, is_type } => {
                 let Some(art) = pieces.next() else { continue };
-                for run in art.chunk_by(|a, b| !is_type && a.1 && b.1) {
+                for run in art.chunk_by(|a, b| !is_type && a.1.is_some() && a.1 == b.1) {
                     let (mut node, fits) = match run {
-                        [(node, fits)] => (node.clone(), *fits),
+                        [(node, page)] => (node.clone(), page.is_some()),
                         _ => (Arc::new(Node::group(id(), run.iter().map(|(node, _)| node.clone()).collect())), true),
                     };
                     if fits {
@@ -388,6 +466,17 @@ fn type_cost(art: &Object, object: &Object) -> f64 {
     art.texts.iter().map(on_object).fold(unread, f64::max)
 }
 
+/// How much [`in_order`] searches for the type of `art` in that of `objects`, counted as for [`MAX_SEARCHED`].
+fn searched(art: &[Object], objects: &[Object]) -> usize {
+    let (bytes, regions) = objects
+        .iter()
+        .flat_map(|o| &o.texts)
+        .fold((0_usize, 0_usize), |(bytes, regions), t| (bytes.saturating_add(t.letters.len().saturating_add(1)), regions.saturating_add(1)));
+    let text_searches = art.iter().map(|a| a.texts.len()).fold(0, usize::saturating_add);
+    let region_scans = art.iter().filter(|a| a.unread_type).count();
+    bytes.saturating_mul(text_searches).saturating_add(regions.saturating_mul(region_scans))
+}
+
 /// The object of the layers for each of the page's `art`, both in painting order, and whether the art lies
 /// on it. An object never comes before that of the art under it. `None` when there is nothing to match or
 /// too much, or when over a quarter of the art doesn't lie on its object.
@@ -400,14 +489,7 @@ fn in_order(art: &[Object], objects: &[Object]) -> Option<Vec<(usize, bool)>> {
     if art.is_empty() || width == 0 || art.len().checked_mul(width).is_none_or(|n| n > MAX_PAIRS) {
         return None;
     }
-    let (bytes, regions) = objects
-        .iter()
-        .flat_map(|o| &o.texts)
-        .fold((0_usize, 0_usize), |(bytes, regions), t| (bytes.saturating_add(t.letters.len().saturating_add(1)), regions.saturating_add(1)));
-    let text_searches = art.iter().map(|a| a.texts.len()).fold(0, usize::saturating_add);
-    let region_scans = art.iter().filter(|a| a.unread_type).count();
-    let searched = bytes.saturating_mul(text_searches).saturating_add(regions.saturating_mul(region_scans));
-    if searched > MAX_SEARCHED {
+    if searched(art, objects) > MAX_SEARCHED {
         return None;
     }
     let mut steps = vec![0_u8; art.len() * width];
@@ -607,7 +689,7 @@ mod tests {
             if !fits {
                 node.name = Some("Page piece".into());
             }
-            (Arc::new(node), fits)
+            (Arc::new(node), fits.then_some(0))
         });
         let entries = vec![Entry::Place { name: Some("Object".into()), locked: true, is_type: false }];
         let out = filled(entries, &mut vec![art.collect()].into_iter(), &mut || doc.alloc_id());
@@ -636,7 +718,7 @@ mod tests {
             let pieces = [(None, true), (None, false), (Some("Page piece"), true), (None, true)].map(|(own, fits)| {
                 let mut node = Node::group(doc.alloc_id(), vec![]);
                 node.name = own.map(String::from);
-                (Arc::new(node), fits)
+                (Arc::new(node), fits.then_some(0))
             });
             let entries = vec![Entry::Place { name: Some(name.clone()), locked: false, is_type: true }];
             let out = filled(entries, &mut vec![pieces.to_vec()].into_iter(), &mut || doc.alloc_id());
@@ -644,6 +726,32 @@ mod tests {
             let name = name.as_str();
             assert_eq!(names, [Some(name), None, Some("Page piece"), repeats.then_some(name)], "{} bytes", name.len());
         }
+    }
+
+    /// A hidden layer counts as left empty when one of its sublayers has lost its art, though another has art.
+    #[test]
+    fn a_hidden_layer_with_one_empty_sublayer_is_left_empty() {
+        let layer = |name: &str, children: Vec<Arc<Node>>| {
+            let mut layer = Node::layer(NodeId(1), name, vectorcraft_doc::LayerColor::Preset(0));
+            layer.visible = name != "Hidden";
+            *layer.children_mut().unwrap() = children;
+            Arc::new(layer)
+        };
+        let art = || vec![Arc::new(Node::group(NodeId(2), vec![]))];
+        let hidden = |second| [layer("Hidden", vec![layer("A", art()), layer("B", second)])];
+        assert!(left_empty(&hidden(art()), &hidden(vec![]), false));
+        assert!(!left_empty(&hidden(art()), &hidden(art()), false));
+        assert!(!left_empty(&hidden(vec![]), &hidden(vec![]), false), "a sublayer that never had art");
+    }
+
+    /// The pieces that each page draws of an object form a group of their own.
+    #[test]
+    fn the_pieces_of_an_object_on_two_pages_stay_apart() {
+        let mut doc = Document::new(100.0, 100.0);
+        let pieces = [0, 0, 1, 1].map(|page| (Arc::new(Node::group(doc.alloc_id(), vec![])), Some(page)));
+        let entries = vec![Entry::Place { name: None, locked: false, is_type: false }];
+        let out = filled(entries, &mut vec![pieces.to_vec()].into_iter(), &mut || doc.alloc_id());
+        assert_eq!(out.iter().map(|n| n.children().map_or(0, Vec::len)).collect::<Vec<_>>(), [2, 2]);
     }
 
     #[test]

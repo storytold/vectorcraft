@@ -1,0 +1,1 @@
+Placing a file unevenly no longer fails because the search for symbol copies with cut corners used up the work that the placement needs without them. The search has half of that limit for itself, and past it the symbols keep their live corners.

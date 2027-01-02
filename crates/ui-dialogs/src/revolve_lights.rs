@@ -283,7 +283,7 @@ impl Component for LightSphere<'_> {
             // The selected light wins an overlap, as it is drawn last.
             let level = u8::from(index == self.selected);
             cx.part(LIGHT.at(index as u64), HitShape::circle(center + light.offset() * radius, SUN + 4.0))
-                .sense(Sense::DRAG | Sense::CLICK)
+                .sense(Sense::DRAG | Sense::CLICK | Sense::HOLD_DRAGS)
                 .priority(HitPriority::new(HitLevel::Handle, level))
                 .cursor(CursorIcon::Grab)
                 .drag_cursor(CursorIcon::Grabbing)

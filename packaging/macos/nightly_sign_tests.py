@@ -29,6 +29,8 @@ ASSET = f"vectorcraft-{VERSION}-macos-aarch64-nightly.zip"
 APP = "VectorCraft Nightly.app"
 APP_NOTICES = ("README.md", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTRIBUTION.md")
 OPTIONAL_NOTICES = ("LICENSE", "COPYRIGHT")
+# License files whose texts the nightly NOTICE ends with, in that order.
+NOTICE_LICENSES = ("licenses/acadrust-0.6.6/LICENSE", "assets/icons/LICENSE-lucide.txt", "docs/brand/LICENSE-brand.txt")
 TEAM = "ABCDE12345"
 IDENTITY = "0123456789ABCDEF0123456789ABCDEF01234567"
 # Every fixture credential carries the same value, so no line here reads like a real one.
@@ -193,7 +195,7 @@ class Fixture:
         checkout = self.root / "source"
         checkout.mkdir()
         notices = APP_NOTICES + tuple(name for name in OPTIONAL_NOTICES if (source / name).is_file())
-        for relative in (*notices, "packaging/env.sh", "packaging/build-stage.sh", "packaging/nightly-common.sh", "packaging/nightly_paths.py",
+        for relative in (*notices, *NOTICE_LICENSES, "packaging/env.sh", "packaging/build-stage.sh", "packaging/nightly-common.sh", "packaging/nightly_paths.py",
                          "packaging/macos/nightly.sh", "packaging/macos/nightly-lib.sh",
                          "packaging/macos/Info.plist.in", "packaging/macos/nightly_plist.py",
                          "assets/app-icon/vectorcraft-nightly.icns"):
@@ -491,6 +493,7 @@ class Build(unittest.TestCase):
         notice_files = {name: (source / name).read_bytes() for name in APP_NOTICES}
         notice_files.update({name: (source / name).read_bytes() for name in OPTIONAL_NOTICES if (source / name).is_file()})
         notice_files.update({f"OFL-{family}.txt": data for family, data in fonts.items()})
+        notice_files["NOTICE"] += b"".join(f"\n===== {path} =====\n\n".encode() + (source / path).read_bytes() for path in NOTICE_LICENSES)
         # Shipped Launcher v0.20.3 accepts these leaves only in Resources/docs, except for the root icon.
         expected_files = {f"{resources}/docs/{name}": data for name, data in notice_files.items()}
         expected_files[f"{resources}/{icon}"] = (source / "assets/app-icon" / icon).read_bytes()

@@ -47,3 +47,27 @@ fn the_canvas_numbers_the_print_tiles_of_print_preview() {
     app.run("tool.options", json!({"tool": "printTiling"})).unwrap();
     assert_eq!(app.session.execute("print.setup", &json!({})).unwrap()["settings"]["tileOrigin"]["placed"], false);
 }
+
+/// The canvas draws the paper a document never set up prints on: the region's, then the one another document's print
+/// settings kept, though nothing in this document changed.
+#[test]
+fn the_canvas_tiles_follow_the_paper_of_a_first_print() {
+    let mut app = app();
+    app.session.use_print_region(&craft::i18n::Region::from_tag("de-DE"));
+    let ctx = crate::testing::ui_context();
+    app.run("view.printTiling", json!({})).unwrap();
+    // The 400 × 300 artboard turns the paper, so the page is as wide as the paper's long side.
+    let page_width = |app: &mut VectorcraftApp| {
+        assert_eq!(tile_numbers(app, &ctx), ["1"]);
+        let page = app.canvas.print_tiling.as_ref().unwrap().1[0].page;
+        (page[2] - page[0]).round()
+    };
+    assert_eq!(page_width(&mut app), 842.0, "A4");
+    app.session.prefs.last_print_paper = [("media".to_string(), json!("legal"))].into_iter().collect();
+    assert_eq!(page_width(&mut app), 1008.0, "Legal");
+    for height in [500.0, 700.0] {
+        let custom = json!({"media": "custom", "width": 300.0, "height": height});
+        app.session.prefs.last_print_paper = custom.as_object().unwrap().clone();
+        assert_eq!(page_width(&mut app), height, "a custom paper of another size");
+    }
+}

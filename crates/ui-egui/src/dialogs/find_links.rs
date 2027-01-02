@@ -42,6 +42,7 @@ use vectorcraft_engine::file_access::ScopeHandle;
 use super::missing_links::{Asked, LinkAsk, flag_field, ids, label, notes_on_cancel, show_notes_again, text_field};
 use crate::VectorcraftApp;
 use crate::file_asks::{self, Owner};
+use crate::panels::links::NO_PICKER;
 
 /// The dialog kind of Find Linked Files.
 pub const KIND: &str = "findLinks";
@@ -337,7 +338,7 @@ pub(super) fn from_missing_links(
 }
 
 /// The selected linked images and placed documents of the active document.
-fn selected_linked(app: &VectorcraftApp) -> Vec<Value> {
+pub(crate) fn selected_linked(app: &VectorcraftApp) -> Vec<Value> {
     let Some(st) = app.session.active() else { return vec![] };
     let linked = |id: &vectorcraft_doc::NodeId| {
         st.doc.node(*id).is_some_and(|n| match &n.kind {
@@ -370,18 +371,26 @@ fn linked_files(app: &mut VectorcraftApp, ids: Option<&[Value]>) -> Result<Vec<V
 
 /// `ui.findLinksInFolder` (the Links panel's Find in Folder…): ask for a folder (or take `folder`),
 /// then open Find Linked Files searching it for the files of linked objects `ids` (default: the
-/// selected linked images and placed documents, else the files that are missing).
-pub(crate) fn find_in_folder_command(app: &mut VectorcraftApp, folder: Option<String>, ids: Option<Vec<Value>>) -> Result<Value, String> {
-    let ids = ids.filter(|ids| !ids.is_empty()).or_else(|| Some(selected_linked(app)).filter(|ids| !ids.is_empty()));
-    // Nothing to look for: no folder is asked for.
+/// selected linked images and placed documents). With none, it looks for the files that are missing.
+pub(crate) fn find_in_folder_command(app: &mut VectorcraftApp, folder: Option<String>, ids: Option<&Value>) -> Result<Value, String> {
+    let ids = match ids {
+        None => selected_linked(app),
+        Some(Value::Array(ids)) => ids.clone(),
+        Some(_) => return Err("`ids` must be an array of non-negative integer object ids".into()),
+    };
+    let ids = Some(ids).filter(|ids| !ids.is_empty());
+    // links.check validates the list entries and checks that there is something to look for.
     linked_files(app, ids.as_deref())?;
     match folder {
         Some(folder) => find_in(app, ids, &folder),
-        // PLAN: assumed `file_asks::Owner::Document` and `ask(app, request, owner, then) -> Value` (fl.A3, files-w5).
-        None => Ok(file_asks::ask(app, PickRequest::folder("links"), Owner::Document, move |app, picked| {
-            let folder = picked.first_path().ok_or("cancelled")?;
-            find_in(app, ids, &folder.to_string_lossy())
-        })),
+        None if !file_asks::can(app, PickKind::Folder) => Err(NO_PICKER.into()),
+        None => {
+            let asked = file_asks::ask(app, PickRequest::folder("links"), Owner::Document, move |app, picked| {
+                let folder = picked.first_path().ok_or("cancelled")?;
+                find_in(app, ids, &folder.to_string_lossy())
+            });
+            if asked.is_null() { Err(NO_PICKER.into()) } else { Ok(asked) }
+        }
     }
 }
 

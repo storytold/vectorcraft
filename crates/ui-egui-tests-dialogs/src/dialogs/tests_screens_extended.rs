@@ -3,6 +3,7 @@
 //! preference is off, and with it on Export Preset with Save and Delete, Folders, Insert, Start at,
 //! the example file name and the format rows' Preset list.
 
+use craft::behavior::Mixed;
 use craft::ui::contract::Role;
 use serde_json::{Value, json};
 
@@ -392,6 +393,94 @@ fn clear_selection_unchecks_the_layers() {
     panel.frame();
     assert_eq!(fields(&panel)["layers"], json!([]));
     assert!(!panel.enabled("Export Layer"), "nothing is checked");
+}
+
+/// All Layers shows whether every layer, some or none are checked, and a click checks the listed layers or unchecks them
+/// without changing the checked assets.
+#[test]
+fn all_layers_checks_every_layer_or_none() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    assert!(!panel.shows("All Layers"), "the Artboards tab has Select");
+    set(&panel, "tab", json!("layers"));
+    panel.frame();
+    let assets = fields(&panel)["assets"].clone();
+    assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Mixed), "the sublayer starts unchecked");
+    for (checked, shown) in [(json!([second, inner, first]), true), (json!([]), false)] {
+        panel.click_role("All Layers", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(fields(&panel)["layers"], checked);
+        assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Same(shown)));
+        assert_eq!(panel.enabled("Export Layer"), shown);
+    }
+    assert_eq!(fields(&panel)["assets"], assets);
+}
+
+/// All Layers, Clear Selection and Select announce how many items are then selected and how many files the export writes.
+#[test]
+fn a_bulk_pick_announces_the_new_counts() {
+    let (mut panel, _) = layered(false);
+    set(&panel, "tab", json!("layers"));
+    panel.frame();
+    let counts = |panel: &mut Panel| {
+        panel.frame();
+        panel.frame();
+        panel.take_said().into_iter().filter(|line| line.contains("Selected: ")).collect::<Vec<_>>()
+    };
+    for (role, name, said) in [
+        (Role::CHECK_BOX, "All Layers", "Selected: 3, Total number of files to export: 3"),
+        (Role::BUTTON, "Clear Selection", "Selected: 0, Total number of files to export: 0"),
+    ] {
+        panel.focus_role(name, role);
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        assert_eq!(counts(&mut panel), [said], "{name}");
+        assert!(panel.focused_role(name, role), "{name} keeps the focus");
+    }
+    // Select's All does the same for the artboards.
+    set(&panel, "tab", json!("artboards"));
+    panel.click("Clear Selection");
+    assert_eq!(counts(&mut panel), ["Selected: 0, Total number of files to export: 0"]);
+    panel.click_role("All", Role::RADIO_BUTTON);
+    assert_eq!(counts(&mut panel), ["Selected: 2, Total number of files to export: 2"]);
+}
+
+/// With every layer hidden while the dialog is open, All Layers is unchecked and disabled, although the hidden layers
+/// were checked.
+#[test]
+fn all_layers_is_off_without_layers_to_list() {
+    let (mut panel, [second, inner, first]) = layered(true);
+    set(&panel, "tab", json!("layers"));
+    set(&panel, "layers", json!([second, inner, first]));
+    panel.frame();
+    assert!(panel.enabled_role("All Layers", Role::CHECK_BOX));
+    for id in [second, first] {
+        panel.app().run("layer.setProps", json!({"id": id, "visible": false})).unwrap();
+    }
+    panel.frame();
+    panel.frame();
+    assert_eq!(panel.toggled_role("All Layers", Role::CHECK_BOX), Some(Mixed::Same(false)));
+    assert!(!panel.enabled_role("All Layers", Role::CHECK_BOX), "there is nothing to check");
+}
+
+/// A drag from All Layers over Use Artboard Size, or back, changes neither.
+#[test]
+fn a_drag_does_not_set_all_layers_with_use_artboard_size() {
+    for extended in [true, false] {
+        let (mut panel, _) = layered(extended);
+        set(&panel, "tab", json!("layers"));
+        set(&panel, "layers", json!([]));
+        panel.frame();
+        panel.frame();
+        let [all, size] = ["All Layers", "Use Artboard Size"].map(|name| panel.rect_role(name, Role::CHECK_BOX));
+        // Each drag ends past the second check box.
+        for (from, to) in [(all.center(), size.center_bottom()), (size.center(), all.center_top())] {
+            let past = (to - from).normalized() * 4.0;
+            panel.drag_hold_between(from, to + past);
+            panel.release();
+            panel.frame();
+            let now = fields(&panel);
+            assert_eq!([&now["layers"], &now["artboardSize"]], [&json!([]), &json!(false)], "more options {extended}: {from:?} to {to:?}");
+        }
+    }
 }
 
 /// Use Artboard Size takes the place of Select on the Assets tab, also without More Options, and a saved preset keeps it.

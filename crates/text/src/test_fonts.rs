@@ -235,7 +235,7 @@ pub struct HeldScan {
 /// A database whose scan reads `font_dirs` and nothing else, and doesn't end before the
 /// [`HeldScan`] is dropped, which a test that panics does too. A test whose own thread waits for the
 /// scan while it holds it hangs, until nextest's time limit for a test.
-pub(crate) fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
+pub fn held_scan(font_dirs: Vec<std::path::PathBuf>) -> (crate::FontDb, HeldScan) {
     held_scan_telling(font_dirs, || {})
 }
 
@@ -850,6 +850,26 @@ pub fn rare_repeat_mark_font() -> Option<Vec<u8>> {
     repeat_font(RARE_REPEAT_MARK_FAMILY, &[('龘', 'A'), ('々', 'B')])
 }
 
+/// The family of [`symbols_font`].
+pub const SYMBOLS_FAMILY: &str = "Symbolstest Sans";
+
+/// The characters of [`symbols_font`] that Unicode stands upright in vertical type: infinity,
+/// therefore, eject, a Bopomofo tone mark, a Canadian syllable, a Tangut ideograph, an archaic
+/// kana, a private use character, a geta mark, and an ideographic comma and a fullwidth full stop
+/// without vertical forms.
+pub const UPRIGHT_SYMBOLS: [char; 11] = ['∞', '∴', '⏏', '˪', 'ᐁ', '\u{17000}', '\u{1B001}', '\u{F0000}', '〓', '、', '．'];
+
+/// The characters of [`symbols_font`] that lie on their side: a sum, not equal to, and a musical
+/// format control, which draws nothing.
+pub const SIDEWAYS_SYMBOLS: [char; 3] = ['∑', '≠', '\u{1D173}'];
+
+/// A test-only cmap over bundled Source Sans 3: [`UPRIGHT_SYMBOLS`] and [`SIDEWAYS_SYMBOLS`] use the
+/// glyph of F, so vertical type is tested without OS fonts.
+pub fn symbols_font() -> Option<Vec<u8>> {
+    let chars: Vec<(char, char)> = UPRIGHT_SYMBOLS.into_iter().chain(SIDEWAYS_SYMBOLS).map(|c| (c, 'F')).collect();
+    repeat_font(SYMBOLS_FAMILY, &chars)
+}
+
 /// A font named `family` over bundled Source Sans 3 whose cmap maps each of `chars` to the glyph of
 /// the Latin capital beside it, and the space to its own glyph.
 fn repeat_font(family: &str, chars: &[(char, char)]) -> Option<Vec<u8>> {
@@ -887,6 +907,41 @@ pub const THAI_OTHER_FAMILY: &str = "Thaiothertest Sans";
 /// range (bit 24) set; without, neither that range nor the Thai code page (bit 16). `None` when it
 /// can't be built.
 pub fn thai_font(family: &str, claimed: bool) -> Option<Vec<u8>> {
+    thai_font_with(family, claimed, &[])
+}
+
+/// The family of [`thai_mark_font`].
+pub const THAI_MARK_FAMILY: &str = "Thaimarktest Sans";
+
+/// [`thai_font`] as family [`THAI_MARK_FAMILY`], which also maps the tone mark mai tho (U+0E49) to the
+/// glyph of the combining acute accent and keeps Source Sans 3's `GPOS` table. `None` when it can't be
+/// built.
+pub fn thai_mark_font() -> Option<Vec<u8>> {
+    thai_font_with(THAI_MARK_FAMILY, true, &[('\u{0E49}', '\u{0301}')])
+}
+
+/// The family of [`thai_variable_font`].
+pub const THAI_VARIABLE_FAMILY: &str = "Thaivaritest Sans";
+
+/// [`variable_font`] as family [`THAI_VARIABLE_FAMILY`] with the characters of [`thai_mark_font`]. With
+/// `varies`, its `GDEF` table is of version 1.3 and has nothing but an empty variation store of one
+/// axis, at byte 18, as a font does whose mark positions change along the axis. `None` when it can't be
+/// built.
+pub fn thai_variable_font(varies: bool) -> Option<Vec<u8>> {
+    // The same glyph ids: both are Source Sans 3 Regular.
+    let thai = thai_mark_font()?;
+    let cmap = skrifa::FontRef::new(&thai).ok()?.table_data(skrifa::Tag::new(b"cmap"))?.as_bytes().to_vec();
+    let mut changes: Vec<(&[u8; 4], Option<Vec<u8>>)> = vec![(b"cmap", Some(cmap))];
+    if varies {
+        let mut gdef = vec![0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 18];
+        gdef.extend([0, 1, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0]);
+        changes.push((b"GDEF", Some(gdef)));
+    }
+    with_tables(&variable_font_with(THAI_VARIABLE_FAMILY, *b"wght")?, &changes)
+}
+
+/// [`thai_font`], with the first character of each of `more` mapped to the glyph of the second.
+fn thai_font_with(family: &str, claimed: bool, more: &[(char, char)]) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
 
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
@@ -896,6 +951,9 @@ pub fn thai_font(family: &str, claimed: bool) -> Option<Vec<u8>> {
     let mut mappings: Vec<(char, write_fonts::types::GlyphId)> = vec![('\u{0E01}', glyph('A')?), ('\u{0E32}', glyph('B')?)];
     for c in ('A'..='Z').chain('a'..='z').chain([' ']) {
         mappings.push((c, glyph(c)?));
+    }
+    for (c, drawn_as) in more {
+        mappings.push((*c, glyph(*drawn_as)?));
     }
     let cmap = Cmap::from_mappings(mappings).ok()?;
     let full = format!("{family} Regular");
@@ -3328,21 +3386,83 @@ pub fn colour_bitmap_font_with(sbix: bool, png: &[u8]) -> Option<Vec<u8>> {
 
 /// [`colour_bitmap_font_with`] as `family`.
 pub fn colour_bitmap_font_as(family: &str, sbix: bool, png: &[u8]) -> Option<Vec<u8>> {
-    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
-    let font = skrifa::FontRef::new(BASE).ok()?;
-    let glyphs = font.maxp().ok()?.num_glyphs();
-    let gid = u16::try_from(font.charmap().map(COLOUR_CHAR)?.to_u32()).ok()?;
+    if sbix {
+        let small = solid_png((COLOUR_PPEM / 2).into(), COLOUR_SMALL);
+        let picture = |png| [(COLOUR_CHAR, SbixRecord::Png(png, (0, 0)))];
+        return sbix_font(family, &[(COLOUR_PPEM / 2, &picture(&small)), (COLOUR_PPEM, &picture(png))]);
+    }
+    let (cblc, cbdt) = cbdt_tables(source_sans_gid(COLOUR_CHAR)?, png);
+    source_sans_with(family, vec![(Tag::new(b"CBLC"), cblc), (Tag::new(b"CBDT"), cbdt)])
+}
+
+/// A face named `family` that maps [`COLOUR_CHAR`] to a glyph with no outline and `png` as its `sbix`
+/// bitmap, the glyph that shapers also put in place of format characters, and `F` to its letter.
+/// `None` when it can't be built.
+pub fn colour_bitmap_font_without_outline(family: &str, png: &[u8]) -> Option<Vec<u8>> {
+    let bitmaps = sbix_font(family, &[(COLOUR_PPEM, &[(' ', SbixRecord::Png(png, (0, 0)))])])?;
+    let sbix = skrifa::FontRef::new(&bitmaps).ok()?.table_data(skrifa::Tag::new(b"sbix"))?.as_bytes().to_vec();
+    let postscript = format!("{}-Regular", family.replace(' ', ""));
+    let mapped = remapped_source_sans(family, &postscript, &[(COLOUR_CHAR, ' '), (' ', ' '), ('F', 'F')])?;
+    with_tables(&mapped, &[(b"sbix", Some(sbix))])
+}
+
+/// A glyph's record in a strike of [`sbix_font`].
+#[derive(Clone, Copy)]
+pub enum SbixRecord<'a> {
+    /// A PNG, its bottom left corner this many pixels right of and above its default place.
+    Png(&'a [u8], (i16, i16)),
+    /// No picture: a graphic type (`dupe`, `flip`) and the character whose glyph it names.
+    Named(&'a [u8; 4], char),
+    /// Any graphic type and data.
+    Raw(&'a [u8; 4], &'a [u8]),
+}
+
+/// The bundled Source Sans 3 Regular as `family` with an `sbix` table of `strikes`: the pixels per
+/// em of each and its glyphs' records, by character. The outlines stay too. `None` when it can't be
+/// built, as with two records for a glyph in one strike.
+pub fn sbix_font(family: &str, strikes: &[(u8, &[(char, SbixRecord<'_>)])]) -> Option<Vec<u8>> {
+    let mut tables = vec![];
+    for (ppem, records) in strikes {
+        let mut glyphs = std::collections::BTreeMap::new();
+        for (ch, record) in *records {
+            let mut bytes = Vec::new();
+            match record {
+                SbixRecord::Png(png, (x, y)) => {
+                    bytes.extend(x.to_be_bytes());
+                    bytes.extend(y.to_be_bytes());
+                    bytes.extend(b"png ");
+                    bytes.extend(*png);
+                }
+                SbixRecord::Named(kind, target) => {
+                    bytes.extend([0, 0, 0, 0]);
+                    bytes.extend(*kind);
+                    bytes.extend(source_sans_gid(*target)?.to_be_bytes());
+                }
+                SbixRecord::Raw(kind, data) => {
+                    bytes.extend([0, 0, 0, 0]);
+                    bytes.extend(*kind);
+                    bytes.extend(*data);
+                }
+            }
+            if glyphs.insert(source_sans_gid(*ch)?, bytes).is_some() {
+                return None;
+            }
+        }
+        tables.push((*ppem, glyphs));
+    }
+    let count = skrifa::FontRef::new(SOURCE_SANS).ok()?.maxp().ok()?.num_glyphs();
+    source_sans_with(family, vec![(Tag::new(b"sbix"), sbix_table(count, &tables))])
+}
+
+/// The bundled Source Sans 3 Regular as `family`, with `tables` added.
+fn source_sans_with(family: &str, tables: Vec<(Tag, Vec<u8>)>) -> Option<Vec<u8>> {
+    let font = skrifa::FontRef::new(SOURCE_SANS).ok()?;
     let ps = family.replace(' ', "");
     let name = name_table(&[(1, family), (2, "Regular"), (4, &format!("{family} Regular")), (6, &format!("{ps}-Regular"))])?;
     let mut builder = FontBuilder::new();
     builder.add_raw(Tag::new(b"name"), name);
-    if sbix {
-        let small = solid_png((COLOUR_PPEM / 2).into(), COLOUR_SMALL);
-        builder.add_raw(Tag::new(b"sbix"), sbix_table(glyphs, gid, &[(COLOUR_PPEM / 2, &small), (COLOUR_PPEM, png)]));
-    } else {
-        let (cblc, cbdt) = cbdt_tables(gid, png);
-        builder.add_raw(Tag::new(b"CBLC"), cblc);
-        builder.add_raw(Tag::new(b"CBDT"), cbdt);
+    for (tag, table) in tables {
+        builder.add_raw(tag, table);
     }
     for r in font.table_directory.table_records() {
         let tag = Tag::new(&r.tag().to_be_bytes());
@@ -3353,29 +3473,28 @@ pub fn colour_bitmap_font_as(family: &str, sbix: bool, png: &[u8]) -> Option<Vec
     Some(builder.build())
 }
 
-/// An `sbix` table of `strikes` (ppem, PNG), each holding a PNG for glyph `gid` alone.
-fn sbix_table(glyphs: u16, gid: u16, strikes: &[(u8, &[u8])]) -> Vec<u8> {
+/// An `sbix` table of `strikes` for a font of `glyphs` glyphs: each its ppem and the records (origin
+/// offsets, graphic type, data) of the glyphs it holds any for.
+fn sbix_table(glyphs: u16, strikes: &[(u8, std::collections::BTreeMap<u16, Vec<u8>>)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(1u16.to_be_bytes()); // version
     out.extend(1u16.to_be_bytes()); // flags
     out.extend((strikes.len() as u32).to_be_bytes());
     let header = 8 + 4 * strikes.len();
     let mut data = Vec::new();
-    for (ppem, png) in strikes {
+    for (ppem, records) in strikes {
         out.extend(((header + data.len()) as u32).to_be_bytes());
         let offsets = 4 + 4 * (usize::from(glyphs) + 1);
         let mut strike = Vec::new();
         strike.extend(u16::from(*ppem).to_be_bytes());
         strike.extend(72u16.to_be_bytes()); // ppi
-        // Glyph data offsets: empty but for `gid`'s (origin offsets 0, `png `, the PNG).
-        let record = 8 + png.len();
+        // Glyph data offsets: a glyph without a record starts where the next one does.
+        let mut at = offsets;
         for g in 0..=glyphs {
-            let at = offsets + if g > gid { record } else { 0 };
             strike.extend((at as u32).to_be_bytes());
+            at += records.get(&g).map_or(0, Vec::len);
         }
-        strike.extend([0, 0, 0, 0]);
-        strike.extend(b"png ");
-        strike.extend(*png);
+        strike.extend(records.values().flatten());
         data.extend(strike);
     }
     out.extend(data);
@@ -3570,6 +3689,17 @@ pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
     let mut colr = Colr::new(0, None, None, 0);
     let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), GlyphId16::new(o));
     colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(base), paint)])).into();
+    colr_font_with(family, &colr)
+}
+
+/// [`colr_font`] (v1) as `family`, with a [`COLOUR_CHAR`] whose paint graph paints the glyph
+/// itself, so its layers don't read. `None` when it can't be built.
+pub fn colr_loop_font(family: &str) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr, Paint};
+    use write_fonts::types::GlyphId16;
+    let base = GlyphId16::new(source_sans_gid(COLOUR_CHAR)?);
+    let mut colr = Colr::new(0, None, None, 0);
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(base, Paint::colr_glyph(base))])).into();
     colr_font_with(family, &colr)
 }
 

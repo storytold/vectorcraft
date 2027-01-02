@@ -280,15 +280,15 @@ fn every_3d_effect_lays_a_gradient_or_pattern_over_the_art() {
 fn meshes_built_apart(fx: &Effect, shapes: &[Profile], total: &mut usize, limit: usize) -> Result<Vec<SolidMesh>, String> {
     let p = crate::merged_params(&fx.id, &fx.params);
     let view = view_options(&p);
-    let (parts, bounds) = solid_parts(shapes, union_bounds(shapes).unwrap());
+    let (parts, bounds) = beveled_parts(&fx.id, &p, shapes, union_bounds(shapes).unwrap());
     let drawn = built_solids(&fx.id, &p, &parts, bounds, MAX_OBJECT_FACES).map(|r| r.map(|f| f.is_some()));
     let mut inflated = (fx.id == INFLATE).then(|| {
-        let shapes: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, _, area, rule, _, _)| (area, *rule)).collect();
+        let shapes: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, _, area, rule, ..)| (area, *rule)).collect();
         vectorcraft_three_d::inflate_meshes(&shapes, bounds, inflate_options(&p), view)
     });
     let extrude = if fx.id == CLASSIC_EXTRUDE { classic_extrude_options(&p) } else { extrude_options(&p) };
     let mut out = vec![];
-    for ((item, opacity, area, rule, _, _), drawn) in parts.iter().zip(drawn) {
+    for ((item, opacity, area, rule, _, _, upright_holes), drawn) in parts.iter().zip(drawn) {
         let item: &AppearanceItem = item;
         if !drawn? {
             if let Some(built) = inflated.as_mut() {
@@ -298,7 +298,7 @@ fn meshes_built_apart(fx: &Effect, shapes: &[Profile], total: &mut usize, limit:
         }
         let mesh = match inflated.as_mut() {
             Some(built) => built.next().unwrap_or_else(|| Ok(Mesh::default())),
-            None => vectorcraft_three_d::extrude_mesh(area, *rule, bounds, extrude, view),
+            None => vectorcraft_three_d::extrude_mesh(area, *rule, bounds, Extrude { upright_holes: *upright_holes, ..extrude }, view),
         };
         match mesh {
             Ok(mesh) => {

@@ -19,6 +19,27 @@ fn press(app: &mut VectorcraftApp, act: ManagerAction) {
     pump(app);
 }
 
+/// The manager compares a saved preset with [Default], which is on A4 in a region that prints on A4: one on Letter
+/// differs in Size alone, since Width and Height print only with custom paper.
+#[test]
+fn the_manager_lists_a_letter_preset_as_changed_in_an_a4_region() {
+    use super::preset_manager::Detail;
+
+    let mut app = new_app(Default::default());
+    app.session.use_print_region(&craft::i18n::Region::from_tag("de-DE"));
+    for (name, settings) in [("European", json!({})), ("American", json!({"media": "letter", "width": 612, "height": 792}))] {
+        app.run("print.presets.save", json!({"name": name, "settings": settings})).unwrap();
+    }
+    let lines = |name: &str| -> Vec<String> {
+        let details = super::print_presets::detail(&app, name);
+        details.into_iter().filter_map(|d| if let Detail::Text(line) = d { Some(line) } else { None }).collect()
+    };
+    assert_eq!(lines("European"), Vec::<String>::new());
+    let american = lines("American");
+    assert_eq!(american.len(), 1, "{american:?}");
+    assert!(american[0].ends_with(" Letter"), "{american:?}");
+}
+
 #[test]
 fn the_manager_adds_edits_and_deletes_presets_through_the_editor() {
     // Edit → Print Presets works without a document too.

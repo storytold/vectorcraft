@@ -93,7 +93,7 @@ impl Shared {
     }
 
     /// The next job, or `None` once the transport is done and the queue empty (or the output
-    /// failed). The job counts as running until [`Shared::finished`].
+    /// failed). A message counts as running until [`Shared::finished`].
     pub(crate) fn next(&self) -> Option<Job> {
         let mut st = lock(&self.state);
         loop {
@@ -121,6 +121,7 @@ impl Shared {
         }
     }
 
+    /// The running message is done and the engine is free. Called before its reply is sent.
     pub(crate) fn finished(&self) {
         lock(&self.state).running = None;
         self.wake.notify_all();
@@ -349,7 +350,11 @@ fn cancel(shared: &Shared, params: &Value) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+
     use super::*;
+    use crate::{Backend, Server};
 
     #[test]
     fn parse_errors_wait_for_room_in_the_queue() {
@@ -373,10 +378,125 @@ mod tests {
             while let Some(job) = shared.next() {
                 assert!(matches!(&job, Job::Canned(r) if r.contains("parse error")));
                 answered += 1;
-                shared.finished();
             }
             assert_eq!(answered, lines);
             reader.join().unwrap().unwrap();
+        });
+    }
+
+    /// How long the tests below wait for a call to finish or a reply. It only ends a test whose
+    /// call never does.
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// A backend whose calls each take three seconds on the server's clock.
+    struct Long {
+        secs: Arc<AtomicU64>,
+        /// Told when a call has used up its three seconds.
+        started: Sender<()>,
+        /// Holds each call until the test drops its end.
+        go: Receiver<()>,
+    }
+
+    impl Backend for Long {
+        fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+            self.secs.fetch_add(3, Ordering::SeqCst);
+            self.started.send(()).ok();
+            self.go.recv().ok();
+            Ok(json!({}))
+        }
+
+        fn has_ui(&self) -> bool {
+            false
+        }
+
+        fn describe(&self) -> String {
+            "long".into()
+        }
+    }
+
+    const CANCEL_1: &str = r#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}"#;
+
+    fn call(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "doc_inspect", "arguments": {}}})
+    }
+
+    /// Waits until the queue is empty and no call counts as running.
+    fn wait_until_free(shared: &Shared) {
+        let working = |st: &mut State| !st.queue.is_empty() || st.running.is_some();
+        let waited = shared.wake.wait_timeout_while(lock(&shared.state), WAIT, working);
+        let (st, timeout) = waited.unwrap_or_else(PoisonError::into_inner);
+        drop(st);
+        assert!(!timeout.timed_out(), "a call still counts as running");
+    }
+
+    /// Takes the engine's next reply and checks that it is the result of call `id`.
+    fn expect_result(replies: &Receiver<String>, id: u64) {
+        let reply: Value = serde_json::from_str(&replies.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+
+    /// The test's ends of the engine thread's channels.
+    struct Engine {
+        started: Receiver<()>,
+        go: Sender<()>,
+        /// The engine thread holds each reply until the test takes it.
+        replies: Receiver<String>,
+    }
+
+    /// Runs `test` next to an engine thread on a [`Long`] backend, with a busy limit of two
+    /// seconds.
+    fn beside_long_calls(test: impl FnOnce(&Shared, Engine)) {
+        let secs = Arc::new(AtomicU64::new(0));
+        let read = secs.clone();
+        let clock: Clock = Arc::new(move || Duration::from_secs(read.load(Ordering::SeqCst)));
+        let shared = &Shared::new(Arc::new(AtomicBool::new(false)), Duration::from_secs(2), clock);
+        let (out, replies) = sync_channel(0);
+        let (started_tx, started) = channel();
+        let (go, go_rx) = channel();
+        std::thread::scope(|scope| {
+            // The end of the input and of `Engine` lets the engine thread end when `test` panics.
+            let _end = EndOfInput(shared);
+            scope.spawn(move || {
+                let backend = Long { secs, started: started_tx, go: go_rx };
+                Server::new(Box::new(backend)).work(shared, &out);
+            });
+            test(shared, Engine { started, go, replies });
+        });
+    }
+
+    #[test]
+    fn a_long_call_is_finished_before_its_reply_goes_out() {
+        beside_long_calls(|shared, engine| {
+            // Every call ends by itself.
+            drop(engine.go);
+            let (out, reader_replies) = sync_channel(1);
+            intake(shared, &out, &call(1).to_string());
+            // The first reply has not been taken yet.
+            wait_until_free(shared);
+            // Too late to stop call 1, and call 2 is queued rather than refused.
+            intake(shared, &out, CANCEL_1);
+            intake(shared, &out, &call(2).to_string());
+            assert_eq!(reader_replies.try_recv(), Err(TryRecvError::Empty));
+            expect_result(&engine.replies, 1);
+            expect_result(&engine.replies, 2);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_long_call_leaves_the_engine_free() {
+        beside_long_calls(|shared, engine| {
+            let (out, reader_replies) = sync_channel(1);
+            intake(shared, &out, &call(1).to_string());
+            engine.started.recv_timeout(WAIT).unwrap();
+            // Call 1 is past the busy limit when it is cancelled, and then ends.
+            intake(shared, &out, CANCEL_1);
+            drop(engine.go);
+            wait_until_free(shared);
+            intake(shared, &out, &call(2).to_string());
+            assert_eq!(reader_replies.try_recv(), Err(TryRecvError::Empty));
+            // Call 1 gets no reply.
+            expect_result(&engine.replies, 2);
         });
     }
 }

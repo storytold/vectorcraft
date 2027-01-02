@@ -21,11 +21,12 @@
 //! block alone. It does not check which anchors get the handles, or whether an assignment puts a subpath of
 //! another path into the one from `from_bezpath`.
 
-use super::flow::{Callable, Source, Span, arguments, callables, receiver, source, unborrowed, whole_call};
+use super::flow::{Callable, Source, Span, arguments, bare, callables, plain_let, receiver, source, unborrowed, whole_call};
 use super::loops::{loops, shipped};
+use super::os_paths::grouping_paren;
 use super::{
     File, Hit, Rule, arm_end, calls_at, closure_body_end, closure_body_start, closure_param_patterns, closure_params_end, contains, enclosing_block,
-    enclosing_open, is_assignment, is_ident, matching, name_byte, norm, skip_ws, split_args, words,
+    enclosing_open, is_assignment, is_ident, matching, name_at, name_byte, norm, skip_ws, split_args, words,
 };
 
 /// What tells whether a fill covers anything.
@@ -86,9 +87,16 @@ fn passes(m: &[u8], all: &[Callable]) -> Vec<Pass> {
     found.filter_map(|(pattern, over, body)| Some(Pass { entry: entry_name(pattern)?, body, handles: !is_from_bezpath(m, all, over) })).collect()
 }
 
-/// Whether `at` is in no bracket that `span` opens.
+/// Whether `at` is in no bracket that `span` opens, other than parentheses that only group.
 fn is_outer(m: &[u8], span: Span, at: usize) -> bool {
-    enclosing_open(m, at).is_none_or(|open| open < span.0)
+    let mut inside = at;
+    while let Some(open) = enclosing_open(m, inside).filter(|&open| open >= span.0) {
+        if m[open] != b'(' || !grouping_paren(m, open) {
+            return false;
+        }
+        inside = open;
+    }
+    true
 }
 
 /// The name in `sp`, `mut sp` or `sp: &mut SubPath`. `None` for another pattern.
@@ -103,7 +111,11 @@ fn entry_name(pattern: &[u8]) -> Option<String> {
 /// Whether the subpath or the list at `place` is in a path that `from_bezpath` makes, directly or through
 /// one local. A list with a `chain` can have entries of another path.
 fn is_from_bezpath(m: &[u8], all: &[Callable], place: Span) -> bool {
-    let (from, to) = unborrowed(m, place);
+    let (mut from, mut to) = bare(m, place);
+    // `(&mut edge.subpaths).into_iter()` starts with a group too.
+    while m[from..to].starts_with(b"(") && grouping_paren(m, from) {
+        (from, to) = unborrowed(m, (from + 1, to));
+    }
     let outer: Vec<String> = calls_at(m, from, to).into_iter().filter(|&(at, ..)| is_outer(m, (from, to), at)).map(|(_, name, _)| name).collect();
     if outer.iter().any(|name| name == "chain") {
         return false;
@@ -186,7 +198,23 @@ fn copies_closed(m: &[u8], all: &[Callable], at: usize) -> bool {
     let base = fields.iter().find(|&&(from, to)| m[from..to].strip_prefix(b"..").is_some_and(|base| !base.trim_ascii().is_empty()));
     let copies = base.is_some_and(|&(from, to)| !is_from_bezpath(m, all, (from + "..".len(), to)));
     let closed = named(b"closed").is_some_and(|value| m[value.0..value.1].trim_ascii() == b"true" || measures(m, value));
-    closed && copies && named(b"anchors").is_none()
+    closed && copies && named(b"anchors").is_none() && !base.is_some_and(|&(from, _)| straightens(m, at, from + "..".len()))
+}
+
+/// Whether the block around the `SubPath` at `at` sets the handles of the subpath that it copies, which starts at
+/// `base`, or those of the copy.
+fn straightens(m: &[u8], at: usize, base: usize) -> bool {
+    let Some((open, _)) = enclosing_block(m, at) else { return false };
+    let block = (open + 1, matching(m, open).unwrap_or(m.len()));
+    let copy = words(m, b"let", block.0, at).pop().and_then(|bound| plain_let(m, bound)).filter(|(_, value)| value.0 <= at && at < value.1);
+    let base = skip_ws(m, base);
+    let copied = String::from_utf8_lossy(&m[base..name_at(m, base).1]).into_owned();
+    let of_either = |anchors: usize| {
+        let place = receiver(m, anchors).0;
+        let root = &m[place..name_at(m, place).1];
+        root == copied.as_bytes() || copy.as_ref().is_some_and(|(copy, _)| root == copy.as_bytes())
+    };
+    sets_handles(m, block) && words(m, b"anchors", block.0, block.1).into_iter().any(of_either)
 }
 
 #[cfg(test)]
@@ -227,6 +255,8 @@ mod tests {
             "path.subpaths.iter_mut().for_each(|sp| if !sp.closed {\nsp.closed = true; });",
             "path.subpaths\n.iter_mut().filter(|s| !s.closed).for_each(|s: &mut SubPath| { s.closed = true; });",
             "for sp in &mut path.subpaths {\nsp.closed = true;\n}",
+            "for sp in (&mut path.subpaths) {\nsp.closed = true;\n}",
+            "(&mut path.subpaths).into_iter()\n.for_each(|sp| sp.closed = true);",
             "for sp in &mut path.subpaths { if !sp.closed {\nsp.closed = true;\n} }",
             "for sp in &mut path.subpaths { sp.anchors[0].h_in = sp.anchors[0].p;\nsp.closed = true;\n}",
             "let mut edge = PathData::from_bezpath(bp); edge.subpaths.push(line);\nedge.subpaths.iter_mut().for_each(|s| s.closed = true);",
@@ -248,6 +278,16 @@ mod tests {
         ] {
             assert_eq!(lines(&format!("let s = &path.subpaths[0];\nlet shut = {value};")), [2], "{value}");
         }
+        let straight =
+            "let mut s = path.subpaths[0].clone(); { s.anchors[0].h_in = s.anchors[0].p; HOUT }\nlet shut = SubPath { closed: true, ..s };";
+        assert_eq!(lines(&straight.replace("HOUT", "")), [2], "the last handle still bends the edge");
+        let both = straight.replace("HOUT", "if let Some(a) = s.anchors.last_mut() { a.h_out = a.p; }");
+        assert_eq!(lines(&both), [0; 0], "both handles are on their anchors");
+        assert_eq!(lines(&both.replace("..s }", "..other.clone() }")), [2], "the handles of another subpath");
+        let copy = "let mut shut = SubPath { closed: true, ..s.clone() };\nlet last = shut.anchors.len() - 1;\n\
+                    shut.anchors[0].h_in = shut.anchors[0].p;\nshut.anchors[last].h_out = shut.anchors[last].p;";
+        assert_eq!(lines(copy), [0; 0], "the handles of the copy");
+        assert_eq!(lines(&format!("{both}\nlet other = || {{ SubPath {{ closed: true, ..path.subpaths[1].clone() }} }};")), [3], "another block");
     }
 
     #[test]
@@ -255,6 +295,8 @@ mod tests {
         for body in [
             "let mut edge = craft_geom::PathData::from_bezpath(bp);\nedge.subpaths.iter_mut().for_each(|sp| sp.closed = true);",
             "let meets = |bp: &BezPath| {\nlet mut edge = PathData::from_bezpath(bp);\nfor sp in &mut edge.subpaths {\nsp.closed = true;\n}\n};",
+            "let mut edge = PathData::from_bezpath(bp);\nfor sp in (&mut edge.subpaths) {\nsp.closed = true;\n}",
+            "let mut edge = PathData::from_bezpath(bp);\n(&mut edge.subpaths).into_iter().for_each(|sp| sp.closed = true);",
             "let shut = PathData::from_bezpath(bp).subpaths.into_iter().map(|mut s| { s.closed = true; s });",
             "let mut edge = PathData::from_bezpath(bp);\nfor sp in &mut edge.subpaths {\nif po::encloses_area(sp) {\nsp.closed = true;\n}\n}",
             "let mut edge = PathData::from_bezpath(bp);\nedge.subpaths[0].closed = po::encloses_area(&edge.subpaths[0]);",

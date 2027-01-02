@@ -78,11 +78,68 @@ struct Counting {
     left_out: bool,
     /// How many objects of each id were counted since the document was last baked again.
     seen: HashMap<NodeId, usize>,
+    /// The changes to `held` and `seen` in order, for [`Mark::put_back`].
+    changes: Vec<Change>,
+}
+
+/// What a change to the maps of a [`Counting`] replaced.
+enum Change {
+    /// An object of this id was counted.
+    Seen(NodeId),
+    /// The copies of this object held this before.
+    Held(Baked, Option<Held>),
+    /// [`Counting::seen`] was this before the document was baked again.
+    Again(HashMap<NodeId, usize>),
+}
+
+/// What the copies in [`with_copied_anchor_limit`] held at a moment, for a bake that runs a second time.
+pub(crate) struct Mark {
+    anchors: usize,
+    in_instances: usize,
+    refused: usize,
+    steps_refused: usize,
+    left_out: bool,
+    changes: usize,
+}
+
+impl Mark {
+    /// `None` outside [`with_copied_anchor_limit`].
+    pub(crate) fn now() -> Option<Self> {
+        counting(|c| Self {
+            anchors: c.anchors,
+            in_instances: c.in_instances,
+            refused: c.refused,
+            steps_refused: c.steps_refused,
+            left_out: c.left_out,
+            changes: c.changes.len(),
+        })
+    }
+
+    /// Take back what the copies baked since then hold, as if they were not baked.
+    pub(crate) fn put_back(&self) {
+        counting(|c| {
+            for change in c.changes.split_off(self.changes.min(c.changes.len())).into_iter().rev() {
+                match change {
+                    Change::Seen(id) => {
+                        if let Some(seen) = c.seen.get_mut(&id) {
+                            *seen = seen.saturating_sub(1);
+                        }
+                    }
+                    Change::Held(baked, Some(before)) => drop(c.held.insert(baked, before)),
+                    Change::Held(baked, None) => drop(c.held.remove(&baked)),
+                    Change::Again(before) => c.seen = before,
+                }
+            }
+            (c.anchors, c.in_instances) = (self.anchors, self.in_instances);
+            (c.refused, c.steps_refused, c.left_out) = (self.refused, self.steps_refused, self.left_out);
+        });
+    }
 }
 
 impl Counting {
     /// The next object of id `id`. An object without an id is another one each time.
     fn next(&mut self, id: NodeId) -> Baked {
+        self.changes.push(Change::Seen(id));
         let seen = self.seen.entry(id).or_default();
         *seen += 1;
         (id, *seen)
@@ -108,7 +165,9 @@ impl Counting {
             self.left_out = true;
             return;
         };
-        let before = self.held.get(&baked).copied().unwrap_or_default();
+        let held = self.held.get(&baked).copied();
+        self.changes.push(Change::Held(baked, held));
+        let before = held.unwrap_or_default();
         let most = if now.anchors > before.anchors { now } else { before };
         self.held.insert(baked, most);
         self.anchors = (self.anchors - before.anchors).saturating_add(most.anchors);
@@ -147,8 +206,17 @@ pub fn with_copied_anchor_limit<T>(limit: usize, bake: impl FnOnce() -> T) -> (T
             COUNTING.with(|c| *c.borrow_mut() = self.0.take());
         }
     }
-    let counting =
-        Counting { limit, held: HashMap::new(), anchors: 0, in_instances: 0, refused: 0, steps_refused: 0, left_out: false, seen: HashMap::new() };
+    let counting = Counting {
+        limit,
+        held: HashMap::new(),
+        anchors: 0,
+        in_instances: 0,
+        refused: 0,
+        steps_refused: 0,
+        left_out: false,
+        seen: HashMap::new(),
+        changes: vec![],
+    };
     let _outer = Outer(COUNTING.with(|c| c.borrow_mut().replace(counting)));
     let out = bake();
     let copies = COUNTING.with(|c| {
@@ -171,6 +239,7 @@ fn counting<T>(f: impl FnOnce(&mut Counting) -> T) -> Option<T> {
 /// in one bake, and those left out before are tried again.
 pub fn bake_copies_again() {
     counting(|c| {
+        c.changes.push(Change::Again(c.seen.clone()));
         c.seen.retain(|id, _| *id == NodeId(0));
         (c.refused, c.steps_refused) = (0, 0);
     });
@@ -211,6 +280,8 @@ pub(crate) struct Spent {
     effects_lost: u64,
     /// [`super::group_effects_kept`].
     effects_kept: u64,
+    /// [`crate::geometry::incomplete_bake_counts`].
+    incomplete: (u64, u64),
     art_lost: u64,
     steps_lost: u64,
     lost_since: (u64, Vec<NodeId>),
@@ -229,6 +300,7 @@ impl Spent {
             hidden_repeaters: HIDDEN_REPEATERS.get(),
             effects_lost: GROUP_EFFECTS_LOST.get(),
             effects_kept: GROUP_EFFECTS_KEPT.get(),
+            incomplete: crate::geometry::incomplete_bake_counts(),
             art_lost: ART_LOST.get(),
             steps_lost: blend_steps_left_out(),
             lost_since: (blend_steps_left_out(), vec![]),
@@ -253,6 +325,7 @@ impl Spent {
         HIDDEN_REPEATERS.set(self.hidden_repeaters);
         GROUP_EFFECTS_LOST.set(self.effects_lost);
         GROUP_EFFECTS_KEPT.set(self.effects_kept);
+        crate::geometry::restore_incomplete_bake_counts(self.incomplete);
         ART_LOST.set(self.art_lost);
         BLEND_STEPS_LOST.with_borrow_mut(|lost| {
             lost.forget_since(self.lost_since.0);
@@ -559,6 +632,13 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     if !needs_bake(n) || !copies_art(n) {
         return bake(d);
     }
+    counted_apart(d, n, &bake)
+}
+
+/// [`counted`] for the outermost object whose copies count. Apart from it, as each level of a deep document
+/// keeps the frame of [`counted`], and at most one object around another keeps this one.
+#[inline(never)]
+fn counted_apart(d: &mut Document, n: &Node, bake: &dyn Fn(&mut Document) -> Option<Node>) -> Option<Node> {
     let _inside = Inside::enter();
     let _masks = FreshMasks::enter();
     let Some((object, room, limit, keys_alone)) = counting(|c| {

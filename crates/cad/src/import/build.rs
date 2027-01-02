@@ -25,6 +25,7 @@ use super::parts::{CANCELED, CHUNK_MEMORY, Parts};
 use super::reader::{self, Drawing, LayoutDef, block_name};
 use super::xref::not_drawn;
 use crate::dwg::NO_MEMORY;
+use crate::scene::FLATNESS;
 use crate::{CAP_HEIGHT, MAX_NEST, cap_height};
 
 /// Points per millimetre.
@@ -321,6 +322,11 @@ pub(crate) struct Build<'d, 'a> {
     failed: Option<String>,
     conv: Converter,
     doc: Document,
+    /// A little more than the distance (drawing units) that the DXF export flattens the curves of a
+    /// hatch to.
+    flatness: f64,
+    /// Whether every layer has plain lines ([`Drawing::has_plain_lines`]).
+    plain_layers: bool,
     /// Block items by upper-case name.
     blocks: HashMap<String, Rc<Vec<Item>>>,
     /// What the items of the layout and of `blocks` take ([`item_cost`]).
@@ -464,6 +470,8 @@ impl<'d, 'a> Build<'d, 'a> {
             stack: vec![],
             in_symbol: 0,
             clip_reach: None,
+            flatness: 0.0,
+            plain_layers: d.layers.iter().all(|l| d.has_plain_lines(&l.name)),
             symbol_reach: HashMap::new(),
             symbol_cost: HashMap::new(),
             uses: HashMap::new(),
@@ -708,7 +716,15 @@ impl<'d, 'a> Build<'d, 'a> {
             }
         }
         self.measure(&mut art);
+        self.join_fills(&mut art.items, false);
         Ok(art)
+    }
+
+    /// Joins the fills of `items` that are written as outlines and a hatch. In a block, art on layer 0
+    /// takes the looks of the layer each insert is on, which can be any.
+    fn join_fills(&self, items: &mut Vec<Item>, in_block: bool) {
+        let plain = |layer: &str| if in_block && layer == "0" { self.plain_layers } else { self.d.has_plain_lines(layer) };
+        super::outline::join_fills(items, plain, self.flatness, self.d.header.insunits == 0);
     }
 
     /// Keeps to the limits of one chunk from here on when the items held are past them and there isn't the
@@ -801,6 +817,9 @@ impl<'d, 'a> Build<'d, 'a> {
         if layout.block.is_some() {
             self.conv.points.leave_model_view();
         }
+        // The export writes a unit code only at 1:1. For a unitless drawing, also allow for
+        // export in points or at the requested import scale.
+        self.flatness = if self.d.header.insunits == 0 { 1.5 * FLATNESS / natural.min(1.0).min(ratio) } else { 1.5 * FLATNESS / natural };
         let several_chunks = self.conv.chunks != Chunks::default();
         let Art { items, bounds, .. } = self.layout_art(layout, parts)?;
         self.check()?;
@@ -845,7 +864,7 @@ impl<'d, 'a> Build<'d, 'a> {
             warnings.push(format!("entities of these types are left out: {}", list.join(", ")));
         }
         if bounds.is_none() {
-            warnings.push(format!("the {} layout has no art", layout.name));
+            warnings.push(format!("the {}{}", layout.name, crate::note_kind::NO_ART));
         }
         Ok(Built { document: doc, warnings, refused })
     }
@@ -937,6 +956,7 @@ impl<'d, 'a> Build<'d, 'a> {
         if let Some(images) = &def.images {
             resolve_images(&mut items, images);
         }
+        self.join_fills(&mut items, true);
         let items = Rc::new(items);
         self.blocks.insert(name.to_string(), items.clone());
         Some(items)
@@ -2715,6 +2735,33 @@ mod tests {
         // Desktop saves use the file's per-chunk limits.
         assert_eq!(SAVE_LIMITS.is_none(), !cfg!(target_family = "wasm"));
         assert!(!run(None).warnings.contains(&TOO_LARGE_TO_SAVE.to_string()));
+    }
+
+    /// What the import leaves out or changes is a loss. A limit of the saved copy, a check that was not made
+    /// and an empty layout, whatever its name, are not.
+    #[test]
+    fn warnings_tell_whether_the_drawing_holds_more_than_the_document() {
+        for note in [
+            NESTED,
+            TOO_MANY,
+            UNGROUPED,
+            TOO_MANY_POINTS,
+            TOO_MUCH_BLOCK_WORK,
+            TOO_MANY_DASHES,
+            TOO_SMALL,
+            TOO_MUCH_TEXT,
+            UNWRAPPED,
+            PLOT_LOST,
+            NO_IMAGE_FILE,
+            FAR_CLIPS,
+            IMAGE_SIZE,
+        ] {
+            assert!(crate::is_loss(note), "{note}");
+        }
+        let empty = format!("the left out{}", crate::note_kind::NO_ART);
+        for note in [TOO_LARGE_TO_SAVE, UNCHECKED_COLUMNS, &empty] {
+            assert!(!crate::is_loss(note), "{note}");
+        }
     }
 
     /// Two dashes and two dots: the group, its two paths and four pieces, in 8 path elements.

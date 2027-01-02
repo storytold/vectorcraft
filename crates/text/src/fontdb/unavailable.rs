@@ -295,6 +295,7 @@ impl FontDb {
         let t = carried.as_ref().map_or(t, |(set, _)| set);
         let split = self.composite_split(t);
         let runs = split.as_ref().map_or(&t.runs, |(split, _)| &split.runs);
+        let mirrored = crate::MirroredBytes::of(t);
         for piece in crate::shape::shaped_pieces(runs).iter().filter(|piece| !piece.inline) {
             if lacking.len() >= MAX_NAMED {
                 return;
@@ -308,7 +309,7 @@ impl FontDb {
                 let (face, found) = self.resolve(family, name)?;
                 (found != FontMatch::Missing).then(|| self.face_version(family, name, version.as_deref()).unwrap_or(face))
             });
-            if let Some(face) = drawn_in.take_if(|face| crate::shape::lacks_a_glyph(face, piece)) {
+            if let Some(face) = drawn_in.take_if(|face| crate::shape::lacks_a_glyph(face, piece, &mirrored)) {
                 let name = format!("{} {}", face.family, face.style);
                 if !lacking.contains(&name) {
                     lacking.push(name);
@@ -456,6 +457,18 @@ mod tests {
         assert_eq!(notes, [format!("{MISSING_FONTS_NOTE}: Unavtest Nowhere"), format!("{MISSING_STYLES_NOTE}: Unavtest Sans Condensed Black")]);
         assert!(notes.iter().all(|n| UnavailableFonts::is_note(n)));
         assert!(!UnavailableFonts::is_note("the file draws nothing"));
+    }
+
+    /// A font with one bracket of a pair draws the other one where it is set right to left, so it is listed
+    /// as lacking a glyph only for text set left to right.
+    #[test]
+    fn a_font_with_the_mirrored_bracket_lacks_no_glyph_of_right_to_left_text() {
+        let db = db();
+        let font = crate::test_fonts::remapped_source_sans("Unavtest Bracket", "UnavtestBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]);
+        assert_eq!(db.add_font(font.unwrap()), 1);
+        let lacking = |text| db.unavailable_fonts(&document(&[("Unavtest Bracket", "Regular", text)])).lacking;
+        assert_eq!(lacking("א)"), Vec::<String>::new());
+        assert_eq!(lacking("a)"), ["Unavtest Bracket Regular"]);
     }
 
     #[test]

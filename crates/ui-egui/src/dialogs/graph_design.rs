@@ -666,7 +666,7 @@ fn column_options(ui: &mut egui::Ui, options: &mut ColumnOptions) {
 fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
     let shown = key.and_then(|key| lists.art(key));
     let trim = vectorcraft_render::effects::stroke::trim_key();
-    let revision = shown.as_ref().map(|(.., revision)| Revision::of(&(revision.get(), trim))).unwrap_or_default();
+    let revision = shown.as_ref().map(|(.., revision)| picture_revision(*revision, trim)).unwrap_or_default();
     let image = || {
         shown
             .as_ref()
@@ -675,17 +675,23 @@ fn preview(ui: &mut egui::Ui, lists: &Lists, key: Option<&DesignKey>) {
     Picture::new("", Revision::of(&key).get(), image).revision(revision).extent(PictureSize::Sample(ThumbSize::Large)).show(ui);
 }
 
+/// The version of a design's picture now, from the revision of its document and the stroke trimming key.
+fn picture_revision(document: Revision, trim: u64) -> Revision {
+    Revision::of(&(document.get(), trim, crate::panels::picture_key()))
+}
+
 fn blank() -> egui::ColorImage {
     egui::ColorImage::filled([1, 1], egui::Color32::TRANSPARENT)
 }
 
-/// `art` drawn on white at the preview's side.
+/// `art` drawn on white at the preview's side, with pure CMYK black as the canvas shows it.
 fn thumbnail(doc: &Document, art: &Node) -> egui::ColorImage {
     thread_local! {
         static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
+    let opts = vectorcraft_render::RenderOptions::for_preview();
     RENDERER
-        .with(|r| r.borrow_mut().render_node_thumbnail_words(doc, art, PREVIEW_PX, Some([255, 255, 255, 255])))
+        .with(|r| r.borrow_mut().render_node_thumbnail_words_with(doc, art, PREVIEW_PX, Some([255, 255, 255, 255]), &opts))
         .map_or_else(blank, crate::canvas::color_image_owned)
 }
 
@@ -936,6 +942,21 @@ mod tests {
         let image = super::thumbnail(doc, &design.art);
         assert_eq!(image.size, [super::PREVIEW_PX as usize; 2], "the preview's size");
         crate::canvas::assert_handed_over(&image, "the design's preview");
+    }
+
+    /// A design's preview shows pure CMYK black as the canvas does.
+    #[test]
+    fn a_designs_preview_follows_the_black_on_screen() {
+        use craft::ui::primitives::textures::ThumbRender;
+
+        use crate::testing::black_on_screen;
+
+        if !crate::testing::in_own_process("dialogs::graph_design::tests::a_designs_preview_follows_the_black_on_screen") {
+            return;
+        }
+        let doc = black_on_screen::page();
+        let art = &doc.layers[0].children().unwrap()[0];
+        black_on_screen::assert_followed(|| (super::picture_revision(super::Revision::new(1), 0), ThumbRender::Ready(super::thumbnail(&doc, art))));
     }
 
     /// The designs list is as tall with no designs as with one, and as with all the rows it shows.

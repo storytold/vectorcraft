@@ -1024,6 +1024,89 @@ fn apply_with_an_index_replaces_an_applied_filter() {
     assert_eq!((names(&mut s), steps(&s)), (vec!["Shift".to_string()], before));
 }
 
+/// The names of the SVG filters in the own effects of `id`, in order.
+fn own_filters(s: &Session, id: NodeId) -> Vec<String> {
+    let effects = &s.doc().unwrap().doc.node(id).unwrap().appearance.effects;
+    effects.iter().map(|e| e.params["name"].as_str().unwrap().to_string()).collect()
+}
+
+/// Three rectangles: one with `Shift`, one with `Soft` and then `Shift`, one without effects.
+fn shared_filter() -> (Session, [NodeId; 3]) {
+    let mut s = session();
+    run(&mut s, "svgFilter.define", json!({"xml": SHIFT}));
+    run(&mut s, "svgFilter.define", json!({"xml": BLUR}));
+    let [a, b, c] = [10.0, 20.0, 30.0].map(|x| rect(&mut s, x));
+    for (id, name) in [(a, "Shift"), (b, "Soft"), (b, "Shift")] {
+        run(&mut s, "svgFilter.apply", json!({"name": name, "ids": [id.0], "item": null}));
+    }
+    (s, [a, b, c])
+}
+
+/// With `aligned`, the filter at `index` of the first object is also replaced in an object that has it at another
+/// index, and an object without it is left out, in one undo step with a default's copy. Without `aligned`, `index` is
+/// each object's.
+#[test]
+fn an_aligned_apply_replaces_the_shared_filter_in_every_object() {
+    let (mut s, [a, b, c]) = shared_filter();
+    let before = s.doc().unwrap().doc.clone();
+    let r = run(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0, b.0, c.0], "index": 0, "item": null, "aligned": true}));
+    assert_eq!(r["ids"], json!([a.0, b.0]));
+    assert_eq!((own_filters(&s, a), own_filters(&s, b)), (vec!["Invert".into()], vec!["Soft".into(), "Invert".into()]));
+    assert!(own_filters(&s, c).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc == before, "one undo restores every object");
+
+    run(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0, b.0, c.0], "index": 0, "item": null}));
+    assert_eq!((own_filters(&s, a), own_filters(&s, b)), (vec!["Invert".into()], vec!["Invert".into(), "Shift".into()]));
+}
+
+/// The aligned rows are the first of `ids`' or the first selected object's, whatever is at the back.
+#[test]
+fn an_aligned_apply_reads_the_index_in_the_first_object() {
+    for select in [false, true] {
+        let (mut s, [a, b, _]) = shared_filter();
+        let mut p = json!({"name": "Invert", "index": 1, "item": null, "aligned": true});
+        if select {
+            run(&mut s, "select.set", json!({"ids": [b.0, a.0]}));
+        } else {
+            p["ids"] = json!([b.0, a.0]);
+        }
+        run(&mut s, "svgFilter.apply", p);
+        assert_eq!((own_filters(&s, a), own_filters(&s, b)), (vec!["Invert".into()], vec!["Soft".into(), "Invert".into()]), "by selection: {select}");
+    }
+}
+
+/// On a fill's filters, `aligned` finds the equal fill: another fill at the same place keeps its own filter.
+#[test]
+fn an_aligned_apply_on_a_fill_finds_the_equal_fill() {
+    let (mut s, [a, b, _]) = shared_filter();
+    run(&mut s, "svgFilter.apply", json!({"name": "Shift", "ids": [a.0, b.0], "item": 0}));
+    s.edit("Fill below", |d, _| {
+        let items = &mut d.node_mut(b).unwrap().appearance.items;
+        let mut below = items[0].clone();
+        below.effects_mut()[0].params = json!({"name": "Soft", "xml": BLUR});
+        items.insert(0, below);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "svgFilter.apply", json!({"name": "Invert", "ids": [a.0, b.0], "index": 0, "item": 0, "aligned": true}));
+    let on = |id: NodeId, item: usize| s.doc().unwrap().doc.node(id).unwrap().appearance.items[item].effects()[0].params["name"].clone();
+    assert_eq!((on(a, 0), on(b, 0), on(b, 1)), (json!("Invert"), json!("Soft"), json!("Invert")));
+}
+
+#[test]
+fn apply_refuses_an_aligned_that_is_not_a_boolean() {
+    let (mut s, [a, ..]) = shared_filter();
+    let before = steps(&s);
+    for index in [json!({}), json!({"index": 0})] {
+        let mut p = json!({"name": "Invert", "ids": [a.0], "item": null, "aligned": "yes"});
+        p.as_object_mut().unwrap().extend(index.as_object().unwrap().clone());
+        let e = err(&mut s, "svgFilter.apply", p);
+        assert!(e.contains("`aligned` must be"), "{e}");
+    }
+    assert_eq!(steps(&s), before);
+}
+
 /// A default needs room in the document: at 64 filters applying one is refused, and a filter the
 /// document holds still applies.
 #[test]

@@ -54,6 +54,34 @@ fn control_bounds_count_the_anchors_they_visit() {
     assert!(e.contains("passed more data"), "{e}");
 }
 
+/// The search for the next layer above a layer counts toward the data a run passes by the objects it
+/// can look at: a layer at the bottom has thousands above it and none below it.
+#[test]
+fn stepping_a_layer_counts_the_objects_it_looks_at() {
+    let (mut s, art, _) = doc();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let sub = s.execute("layer.newSublayer", &json!({"parent": layer.0, "name": "sub"})).unwrap()["id"].as_u64().unwrap();
+    s.edit("Wide layer", |d, _| {
+        for _ in 0..2000 {
+            let n = d.reid(&d.node(art).unwrap().clone());
+            d.insert(Some(layer), usize::MAX, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("node.move", &json!({"id": sub, "parent": layer.0, "index": 0})).unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let step = |s: &mut Session, method: &str| {
+        run(s, &format!("var l = app.activeDocument.layers[0].layers[0]; for (var n = 0; n < 100; n++) l.zOrder(ZOrderMethod.{method});"))
+    };
+    let down = step(&mut s, "SENDBACKWARD");
+    let up = step(&mut s, "BRINGFORWARD");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    down.unwrap();
+    let e = up.unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 /// Finding the clipping path of a wide clip group counts toward the data a run passes, so reading
 /// its `controlBounds` again and again ends the run where reading its `visibleBounds` does not.
 #[test]
@@ -396,6 +424,47 @@ fn group_path_items_remove_all_walks_only_the_group() {
     let visits = crate::script::dom::REMOVE_ALL_VISITS.with(|n| n.get()) - start;
     assert_eq!(out, vec![json!(0), json!(500)]);
     assert!(visits <= 3, "{visits} objects walked to empty a group of two paths");
+}
+
+/// The walk of a group's `pathItems.removeAll()` is charged by the objects it looks at.
+#[test]
+fn group_path_items_remove_all_is_charged_for_its_walk() {
+    // The least a run may pass for `src` to finish on a group of one path and a group of `n` others.
+    let needed = |n: i32, src: &str| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, f64::from(i % 40) * 10.0, 10.0, 5.0, 5.0).0).collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let path = rect(&mut s, 10.0, 60.0, 5.0, 5.0);
+        s.execute("select.set", &json!({"ids": [inner, path.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let (mut refused, mut enough) = (0_u64, 1 << 16);
+        while enough - refused > 1 {
+            let limit = refused.midpoint(enough);
+            crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(limit)));
+            let r = run(&mut s, src);
+            crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+            match r {
+                Ok(_) => {
+                    enough = limit;
+                    if s.doc().unwrap().doc.node(path).is_none() {
+                        s.execute("edit.undo", &json!({})).unwrap();
+                    }
+                }
+                Err(e) => {
+                    assert!(e.to_string().ends_with("(limit)"), "{e}");
+                    refused = limit;
+                }
+            }
+        }
+        enough
+    };
+    // Finding the group lists the document's objects, which is charged for each object too.
+    let more = |src: &str| needed(500, src) - needed(10, src);
+    let listing = more("app.activeDocument.groupItems[0].pathItems.length;");
+    assert_eq!(more("app.activeDocument.groupItems[0].pathItems.removeAll();") - listing, 490);
 }
 
 #[test]

@@ -154,6 +154,219 @@ fn character_stroke_options_round_trip_through_live_text() {
     assert_eq!(st.stroke_dash.map(|d| d.pattern), Some(vec![3.0, 1.0]));
 }
 
+/// Characters with a see-through fill are text while their fills stay apart, and outlines where a reader
+/// would fill the overlap twice. Type with a see-through stroke stays text, with a note where strokes meet.
+#[test]
+fn see_through_type_is_outlined_only_where_its_fills_overlap() {
+    for (tracking, fill_opacity, stroke_opacity, stroke_width, live, noted) in [
+        (100.0, 0.5, 1.0, 0.0, true, false),
+        (-500.0, 0.5, 1.0, 0.0, false, true),
+        (-500.0, 1.0, 1.0, 0.0, true, false),
+        (100.0, 1.0, 0.5, 1.0, true, false),
+        (100.0, 1.0, 0.5, 20.0, true, true),
+    ] {
+        let stroke = if stroke_width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+        let st = CharStyle { size: 40.0, tracking, fill_opacity, stroke, stroke_opacity, stroke_width, ..Default::default() };
+        let d = text_doc(TextObject::point(Point::new(20.0, 100.0), "HHH", st), vec![]);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        let what = format!("{tracking}, {fill_opacity}, {stroke_opacity}: {}", out.svg);
+        assert_eq!(out.svg.contains("<text"), live, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("see-through")), noted, "{:?} {what}", out.warnings);
+        assert_eq!(out.svg.matches("fill-opacity=\"0.5\"").count(), usize::from(fill_opacity < 1.0), "{what}");
+    }
+}
+
+/// A see-through fill paints the glyphs and decoration bars in one path.
+#[test]
+fn see_through_decorated_type_is_outlined() {
+    for (underline, strikethrough) in [(true, false), (false, true)] {
+        for fill_opacity in [0.5, 1.0] {
+            let st = CharStyle { size: 40.0, fill_opacity, underline, strikethrough, ..Default::default() };
+            let d = text_doc(TextObject::point(Point::new(20.0, 100.0), "Hg", st), vec![]);
+            let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+            let outlined = fill_opacity < 1.0;
+            assert_eq!(out.svg.contains("<text"), !outlined, "{}", out.svg);
+            assert_eq!(out.svg.matches("fill-opacity=\"0.5\"").count(), usize::from(outlined), "{}", out.svg);
+            assert_eq!(out.warnings.iter().any(|w| w.contains("text decorations")), outlined, "{:?}", out.warnings);
+        }
+    }
+}
+
+/// Gradient alpha counts for overlapping letters and decoration bars.
+#[test]
+fn see_through_gradient_fills_outline_overlaps_and_decorations() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    for (tracking, underline, overlap) in [(100.0, false, false), (-500.0, false, true), (100.0, true, true)] {
+        for (first, last, fill_opacity) in [(0.5, 1.0, 1.0), (1.0, 1.0, 1.0), (0.0, 0.0, 1.0), (0.0, 0.0, 0.5)] {
+            let mut gradient = Gradient::default();
+            gradient.stops[0].opacity = first;
+            gradient.stops[1].opacity = last;
+            let fill = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+            let st = CharStyle { size: 40.0, tracking, underline, fill, fill_opacity, ..Default::default() };
+            let d = text_doc(TextObject::point(Point::new(20.0, 100.0), "HHH", st), vec![]);
+            let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+            let outlined = overlap && first == 0.5;
+            assert_eq!(out.svg.contains("<text"), !outlined, "{}", out.svg);
+            assert_eq!(out.warnings.iter().any(|w| w.contains("see-through fill")), outlined, "{:?}", out.warnings);
+        }
+    }
+}
+
+/// Only live character strokes warn about overlapping translucent strokes.
+#[test]
+fn translucent_aligned_strokes_do_not_warn_about_overlap() {
+    for stroke_align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
+        let st = CharStyle { tracking: 100.0, stroke_align, stroke_width: 20.0, stroke_opacity: 0.5, stroke_dash: None, ..stroked() };
+        let d = text_doc(TextObject::point(Point::new(20.0, 100.0), "HHH", st), vec![]);
+        let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
+        assert!(out.svg.contains("<text"), "{}", out.svg);
+        assert_eq!(out.warnings.iter().any(|w| w.contains("see-through stroke")), stroke_align == StrokeAlign::Center, "{:?}", out.warnings);
+    }
+}
+
+/// A `url(#…)` paint that comes down to one color keeps the alpha of that color, and a rule for paths has no
+/// part in it.
+#[test]
+fn a_paint_server_that_is_one_color_keeps_its_alpha_on_type() {
+    for rule in ["", "<style>path { fill-opacity: 0.5 !important }</style>", "<style>path:not([id]) { fill-opacity: 0.5 !important }</style>"] {
+        for fill in ["url(#one)", "url(#missing) rgba(255, 0, 0, 0.4)"] {
+            let input = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">{rule}<defs><linearGradient id="one">
+                <stop stop-color="red" stop-opacity="0.4"/></linearGradient></defs>
+                <text x="20" y="45" font-size="24" fill="{fill}" fill-opacity="0.5">Aa</text></svg>"##
+            );
+            let runs = live_runs(&import(&input).unwrap());
+            let [(_, st, _)] = runs.as_slice() else { panic!("expected one run, got {runs:?}") };
+            assert_eq!(st.fill, Paint::solid(Color::rgb8(255, 0, 0)), "{fill} {rule}");
+            assert!((st.fill_opacity - 0.2).abs() < 2e-3, "{fill} {rule}: {}", st.fill_opacity);
+        }
+    }
+}
+
+/// Stroke-first type keeps the paint server's alpha on the stroke below the characters.
+#[test]
+fn a_single_color_paint_server_keeps_alpha_on_the_stroke_under_text() {
+    let input = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">
+        <defs><linearGradient id="one"><stop stop-color="red" stop-opacity="0.4"/></linearGradient></defs>
+        <text x="20" y="45" font-size="24" fill="blue" stroke="url(#one)" stroke-width="4" stroke-opacity="0.5" paint-order="stroke">Aa</text>
+        </svg>"##;
+    let d = import(input).unwrap();
+    let mut texts = vec![];
+    d.walk(|n| {
+        if matches!(&n.kind, NodeKind::Text(_)) {
+            texts.push(n.id);
+        }
+    });
+    let [id] = texts.as_slice() else { panic!("expected one text, got {texts:?}") };
+    let n = d.node(*id).unwrap();
+    let (below, above) = n.appearance.split_contents();
+    let [AppearanceItem::Stroke(stroke)] = below else { panic!("expected one stroke below the characters, got {below:?}") };
+    assert!(above.is_empty());
+    assert_eq!(stroke.paint, Paint::solid(Color::rgb8(255, 0, 0)));
+    assert!((stroke.opacity - 0.2).abs() < 2e-3, "{}", stroke.opacity);
+    assert!(live_runs(&d).iter().all(|(_, st, _)| !st.has_stroke()));
+}
+
+/// The text, the style and the object's opacity of each run of live type in `doc`.
+fn live_runs(doc: &Document) -> Vec<(String, CharStyle, f32)> {
+    let mut runs = Vec::new();
+    doc.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            runs.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.clone(), n.opacity)));
+        }
+    });
+    runs
+}
+
+/// The opacity of a text's fill or stroke is that of its characters, and is written back on them.
+#[test]
+fn text_fill_and_halo_stroke_opacities_round_trip() {
+    for (attrs, fill, stroke, expected_attr) in [
+        (r##"fill="#ffffff" fill-opacity="0.3" stroke="none""##, Some(0.3), None, r#"fill-opacity="0.3""#),
+        (r##"fill="none" stroke="#ffffff" stroke-width="4" stroke-opacity="30%""##, None, Some(0.3), r#"stroke-opacity="0.3""#),
+    ] {
+        let painted =
+            |st: &CharStyle| ((!st.fill.is_none()).then_some(st.fill_layer().opacity), (!st.stroke.is_none()).then_some(st.stroke_layer().opacity));
+        let input =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100"><text x="160" y="45" font-size="24" {attrs}>Aa</text></svg>"#);
+        let doc = import(&input).unwrap();
+        let runs = live_runs(&doc);
+        assert_eq!(runs.len(), 1);
+        let (text, st, opacity) = &runs[0];
+        assert_eq!(text, "Aa");
+        assert_eq!(painted(st), (fill, stroke));
+        assert_eq!(*opacity, 1.0);
+
+        let svg = export(&doc, &ExportOptions::default());
+        assert!(svg.contains("<text") && svg.contains(expected_attr), "{svg}");
+        let back = live_runs(&import(&svg).unwrap());
+        assert_eq!(back.len(), 1);
+        assert_eq!((back[0].0.as_str(), painted(&back[0].1), back[0].2), ("Aa", (fill, stroke), 1.0));
+    }
+}
+
+/// Characters inherit each paint opacity, a `<tspan>` can set its own, and the color's alpha counts too.
+#[test]
+fn text_paint_opacities_inherit_and_reset_independently() {
+    let input = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">
+        <g fill-opacity="0.5" stroke-opacity="30%">
+            <text x="20" y="45" font-size="24" fill="#ffffff80" stroke="#ffffff" opacity="0.6">A<tspan
+                fill="#fff" style="fill-opacity:200%;stroke-opacity:-0.1">B</tspan>C</text>
+        </g>
+    </svg>"##;
+    let doc = import(input).unwrap();
+    let runs = live_runs(&doc);
+    let [a, b, c] = runs.as_slice() else { panic!("expected three editable runs, got {runs:?}") };
+    assert_eq!((a.0.as_str(), b.0.as_str(), c.0.as_str()), ("A", "B", "C"));
+    for (_, st, opacity) in [a, c] {
+        assert!((st.fill_layer().opacity - 64.0 / 255.0).abs() < 1e-6);
+        assert_eq!(st.stroke_layer().opacity, 0.3);
+        assert_eq!(*opacity, 0.6);
+    }
+    assert_eq!((b.1.fill_layer().opacity, b.1.stroke_layer().opacity, b.2), (1.0, 0.0, 0.6));
+
+    let svg = export(&doc, &ExportOptions::default());
+    for attr in [r#"fill-opacity="0.251""#, r#"fill-opacity="1""#, r#"stroke-opacity="0.3""#, r#"stroke-opacity="0""#, r#"opacity="0.6""#] {
+        assert!(svg.contains(attr), "{attr}: {svg}");
+    }
+    let back = live_runs(&import(&svg).unwrap());
+    assert_eq!(back.iter().map(|r| r.0.as_str()).collect::<String>(), "ABC");
+    let reset = back.iter().find(|r| r.0 == "B").unwrap();
+    assert_eq!((reset.1.fill_opacity, reset.1.stroke_opacity, reset.2), (1.0, 0.0, 0.6));
+}
+
+/// A rule for paths changes the paths of the file, and no text with a gradient.
+#[test]
+fn author_path_opacity_does_not_leak_into_text_paint_servers() {
+    let input = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 100">
+        <style>path { fill-opacity: 0.5 !important } text { stroke-opacity: 40% !important }</style>
+        <defs><linearGradient id="g"><stop stop-color="white" stop-opacity="0.5"/>
+            <stop offset="1" stop-color="black"/></linearGradient></defs>
+        <path id="authored" d="M0 0h10v10H0z" style="fill-opacity:1"/>
+        <text x="20" y="45" font-size="24" fill="url(#g)" fill-opacity="30%" stroke="url(#g)" style="stroke-opacity:0.8">Aa</text>
+    </svg>"##;
+    let doc = import(input).unwrap();
+    let mut authored_opacity = None;
+    doc.walk(|n| {
+        if n.name.as_deref() == Some("authored") {
+            authored_opacity = n.appearance.fill().map(|f| f.opacity);
+        }
+    });
+    assert_eq!(authored_opacity, Some(0.5));
+    let runs = live_runs(&doc);
+    assert_eq!(runs.len(), 1);
+    let st = &runs[0].1;
+    for paint in [&st.fill, &st.stroke] {
+        let Paint::Gradient(g) = paint else { panic!("expected a gradient, got {paint:?}") };
+        assert_eq!(g.gradient.stops[0].opacity, 0.5);
+    }
+    assert_eq!((st.fill_opacity, st.stroke_opacity), (0.3, 0.4));
+    let svg = export(&doc, &ExportOptions::default());
+    for attr in [r#"fill-opacity="0.3""#, r#"stroke-opacity="0.4""#, r#"stop-opacity="0.5""#] {
+        assert!(svg.contains(attr), "{attr}: {svg}");
+    }
+}
+
 #[test]
 fn outlined_type_scales_the_glyphs_and_their_strokes_together() {
     for (outline_text, stroke_align) in [(true, StrokeAlign::Center), (true, StrokeAlign::Outside), (false, StrokeAlign::Outside)] {

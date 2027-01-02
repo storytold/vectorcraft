@@ -52,7 +52,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Magic Wand",
             [],
             None,
-            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings; subtract takes one inside a selected group out too, and the rest of that group stays selected; with add and subtract, the selected paths that do not match keep their picked points and segments → {count}",
+            "{id, mode?: set|add|subtract} select objects similar to `id` by the Magic Wand settings, paths made into guides left out while guides are locked or hidden; subtract takes one inside a selected group out too, and the rest of that group stays selected; with add and subtract, the selected paths that do not match keep their picked points and segments → {count}",
             has_doc,
             magic_wand
         ),
@@ -233,15 +233,15 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = st.doc.color_mode;
     // In isolation mode only the isolated group's contents can be picked, as for Select Same.
     let inside = st.isolation.map(|iso| selectable_ids(&st.doc, Some(iso)));
-    let mut hits: Vec<NodeId> = paintable(&st.doc)
+    // Paths made into guides can't be picked while guides are locked or hidden.
+    let no_guides = s.menu.guides_locked || !s.last_view.guides;
+    let hits: Vec<NodeId> = paintable(&st.doc)
         .into_iter()
         .filter(|i| inside.as_ref().is_none_or(|set| set.contains(i)))
+        .filter(|i| !locked_guide_path(&st.doc, *i, no_guides))
         .filter(|i| st.doc.node(*i).is_some_and(|n| w.matches(&reference, n, mode)))
         .collect();
     let change = super::recorded_text(p, "mode", "select.magicWand")?.unwrap_or("set");
-    if change == "subtract" {
-        hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
-    }
     let matching: HashSet<NodeId> = hits.iter().copied().collect();
     let ids: Vec<NodeId> = match change {
         "add" => added(&st.selection.objects, hits),
@@ -273,6 +273,26 @@ mod tests {
     use super::*;
 
     include!("../tests/support/cmd/wand/tests.rs");
+
+    /// A path made into a guide is not picked, or counted, while guides are locked or hidden.
+    #[test]
+    fn the_wand_leaves_out_guides_that_are_locked_or_hidden() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+        let ids = [0.0, 20.0].map(|x| rect(&mut s, x, "#ff0000", 1.0));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Path { guide, .. }) = doc.node_mut(NodeId(ids[1])).map(|n| &mut n.kind) else { panic!("a path") };
+        *guide = true;
+        for (locked, shown, want) in [(false, true, &ids[..]), (true, true, &ids[..1]), (false, false, &ids[..1])] {
+            s.menu.guides_locked = locked;
+            s.last_view.guides = shown;
+            for mode in ["set", "add"] {
+                s.execute("select.none", &json!({})).unwrap();
+                let count = s.execute("select.magicWand", &json!({"id": ids[0], "mode": mode})).unwrap()["count"].clone();
+                assert_eq!((selected(&s).as_slice(), count), (want, json!(want.len())), "locked {locked}, shown {shown}, {mode}");
+            }
+        }
+    }
 
     /// With add and subtract, the selected paths that do not match keep their picked points and segments and the key
     /// anchor. The matching objects, and every object with set, are selected as whole objects.

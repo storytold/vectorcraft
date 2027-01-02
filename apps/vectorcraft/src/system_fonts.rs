@@ -288,7 +288,9 @@ mod tests {
         let temp = tempfile::Builder::new().prefix("vc-gdi-fonts-").tempdir().unwrap();
         let dir = temp.path();
         let file = dir.join("29457");
-        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/SourceSans3-Regular.ttf");
+        // The crate's folder where the test runs, which a test archive can take to another machine.
+        let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+        let source = std::path::Path::new(&krate).join("../../assets/fonts/SourceSans3-Regular.ttf");
         let mut data = std::fs::read(source).unwrap();
         // Renamed (to a name as long) so no installed Source Sans 3 stands in for it.
         let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();

@@ -325,7 +325,8 @@ fn laid_out(first: TextRun, more: Option<TextRun>, system_layout: bool) -> TextO
     if t.runs.len() == 2
         && let (Some(label), Some(sample)) = (ink[0], ink[1])
     {
-        let overlap = label.y1 - sample.y0;
+        let strokes: f64 = t.runs.iter().map(|run| run.style.stroke_outset()).sum();
+        let overlap = label.y1 - sample.y0 + strokes;
         if overlap > 0.0
             && let Some(run) = t.runs.get_mut(1)
         {
@@ -337,9 +338,10 @@ fn laid_out(first: TextRun, more: Option<TextRun>, system_layout: bool) -> TextO
 }
 
 /// How far the ink of laid-out type `t` reaches above and below its first baseline, underline and
-/// strikethrough bars included; none when nothing draws.
+/// strikethrough bars and the characters' strokes included; none when nothing draws.
 fn ink_extent(t: &TextObject) -> (f64, f64) {
-    t.cached_ink.and_then(|(_, ink)| ink).map_or((0.0, 0.0), |b| ((-b.y0).max(0.0), b.y1.max(0.0)))
+    let stroke = t.char_stroke_outset();
+    t.cached_ink.and_then(|(_, ink)| ink).map_or((0.0, 0.0), |b| ((stroke - b.y0).max(0.0), (b.y1 + stroke).max(0.0)))
 }
 
 /// The warning a sheet that left fonts out gives, naming the first few.

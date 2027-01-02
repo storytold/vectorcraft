@@ -11,6 +11,32 @@ use crate::*;
 
 include!("../../../engine/src/tests/support/interaction_commands.rs");
 
+/// A pattern tile made while type is typed has the text as typed, also when Real-time Drawing is off and the
+/// document does not show it yet.
+#[test]
+fn a_pattern_made_while_typing_has_the_typed_text() {
+    for real_time in [true, false] {
+        let (mut s, other) = session(real_time);
+        s.execute("object.pattern.make", &json!({"ids": [other.0], "name": "Replaced", "edit": false})).unwrap();
+        for (command, params, name) in [
+            ("object.pattern.make", json!({"name": "Made", "edit": false}), "Made"),
+            ("object.pattern.replaceArt", json!({"name": "Replaced"}), "Replaced"),
+        ] {
+            let id = s.execute("text.create", &json!({"x": 100, "y": 200, "text": "Hello", "size": 12})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            s.select_tool("type", view()).unwrap();
+            s.set_tool_option("textSelection", &json!({"editing": id, "anchor": 5, "caret": 5}));
+            s.tool_text("!", view()).unwrap();
+            assert!(s.in_interaction(), "real time {real_time}, {command}: the typing is in progress");
+            s.execute(command, &params).unwrap();
+            let art = &s.doc().unwrap().doc.pattern(name).unwrap().art;
+            let [tile] = &art[..] else { panic!("one object: {art:?}") };
+            let vectorcraft_doc::NodeKind::Text(t) = &tile.kind else { panic!("not text") };
+            assert_eq!((t.plain_text(), plain_text(&s, id)), ("Hello!".into(), "Hello!".into()), "real time {real_time}, {command}");
+        }
+    }
+}
+
 #[test]
 fn a_command_during_a_drag_is_a_step_of_its_own_before_the_drag() {
     for real_time in [true, false] {
@@ -940,6 +966,7 @@ fn a_rebased_dialog_preview_replays_with_its_saves_dates_and_the_caps_lock_flag(
     assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "the replay keeps the save's dates");
     assert_eq!(replayed.doc().unwrap().selection, s.doc().unwrap().selection);
     assert_eq!(replayed.caps_lock_set, s.caps_lock_set, "the preview's Caps Lock step sets no override");
+    assert_eq!(replayed.caps_lock, s.caps_lock, "the canceled preview's Caps Lock state is gone in both");
 }
 
 /// Save As writes the drawing on show during a panel field gesture.

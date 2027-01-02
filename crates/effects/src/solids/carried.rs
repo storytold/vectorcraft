@@ -283,8 +283,8 @@ pub(crate) fn solid_members(n: &Node, label: &str, before: &[Effect], fx: (&str,
 pub(super) fn past_limits((id, p): (&str, &serde_json::Value), shapes: &[Profile]) -> bool {
     let solids = Drawn::by(id) == Drawn::Solids;
     let Some(b) = union_bounds(shapes).filter(|_| solids) else { return false };
-    let (parts, bounds) = super::solid_parts(shapes, b);
     let p = crate::merged_params(id, p);
+    let (parts, bounds) = super::beveled_parts(id, &p, shapes, b);
     super::built_solids(id, &p, &parts, bounds, super::object_face_limit()).any(|solid| solid.is_err())
 }
 

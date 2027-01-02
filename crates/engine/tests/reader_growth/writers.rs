@@ -264,6 +264,51 @@ fn expand_appearance_leaves_raster_placements_that_exceed_the_object_limit() {
     assert_eq!(images, 13);
 }
 
+/// The repeats in the symbol of an instance in perspective take from one limit, those evaluated before the
+/// instance's geometry effects and those in a 3D group, which are evaluated after them.
+#[test]
+fn the_repeats_of_an_instance_in_perspective_share_one_limit() {
+    use vectorcraft_doc::live::subtree_has_live;
+    use vectorcraft_render::effects::{EXTRUDE, new_effect, reshape};
+
+    let _one = measuring();
+    set_up();
+    let mut d = Document::new(100.0, 100.0);
+    let repeat = |d: &mut Document| {
+        let mut grid = RepeatSpec::grid(vec![Arc::new(square(d, 0))], 2.0, 2.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (6, 6);
+        }
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(grid)))
+    };
+    let plain = repeat(&mut d);
+    let extruded = repeat(&mut d);
+    let mut solid = Node::group(d.alloc_id(), vec![extruded]);
+    solid.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+    let solid = Arc::new(solid);
+    let mut placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    placed.appearance.effects.push(new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
+    let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+    placed.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment { projection, ..Default::default() }));
+
+    // The lowest limit that all of the repeats fit.
+    let id = d.alloc_id();
+    let least = |members: &[&Arc<Node>]| {
+        let art = Node::group(id, members.iter().map(|&m| Arc::clone(m)).collect());
+        let fits = |limit| with_max_generated(limit, || !subtree_has_live(&reshape(Some(&d), &placed, Some(&art)).unwrap()));
+        let (mut below, mut most) = (0, 10_000);
+        assert!(!fits(below) && fits(most));
+        while most - below > 1 {
+            let middle = usize::midpoint(below, most);
+            if fits(middle) { most = middle } else { below = middle }
+        }
+        most
+    };
+    let (alone, in_solid, both) = (least(&[&plain]), least(&[&solid]), least(&[&plain, &solid]));
+    let (more, fewer) = (alone.max(in_solid), alone.min(in_solid));
+    assert!(both > more + fewer / 2, "{both} objects for both, {alone} and {in_solid} for each");
+}
+
 /// A group with a wide brush on its own stroke, whose member makes 40 copies and whose own copy carries a
 /// blur. Measuring them takes more than the limit allows, so the boards that only the brush art reaches,
 /// beside the first line and beside the last copy, are found by the room the canvas leaves for that art.

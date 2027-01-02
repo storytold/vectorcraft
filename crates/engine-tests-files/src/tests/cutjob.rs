@@ -171,6 +171,13 @@ fn export_over_the_file_a_lossy_import_came_from_needs_acknowledge_loss() {
     assert!(std::fs::read(&source).unwrap().starts_with(b"IN;"));
 }
 
+/// Whether Send may write the job that the params `p` ask for to `file`, or the refusal.
+pub(super) fn check_send(s: &Session, p: &Value, file: &std::path::Path) -> std::result::Result<(), String> {
+    let (plan, _) = crate::cmd::cutjob::program(s, p).unwrap();
+    let source = crate::cmd::fileio::lossy_source(s.doc().unwrap(), &json!({})).unwrap().writing(Some(plan.language.id()));
+    crate::cmd::cutjob::check_send(&source, &file.to_string_lossy()).map_err(|e| e.to_string())
+}
+
 #[test]
 fn export_through_a_hard_link_to_the_lossy_source_needs_acknowledge_loss() {
     let mut s = session();
@@ -185,7 +192,7 @@ fn export_through_a_hard_link_to_the_lossy_source_needs_acknowledge_loss() {
     let e = s.execute("cut.export", &json!({"ids": [l], "path": linked.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("acknowledgeLoss"), "{e}");
     assert_eq!(std::fs::read(&source).unwrap(), b"%!PS");
-    let e = crate::cmd::cutjob::program(&s, &json!({"ids": [l]}), Some(&linked.to_string_lossy())).unwrap_err().to_string();
+    let e = check_send(&s, &json!({"ids": [l]}), &linked).unwrap_err();
     assert!(e.contains("read from"), "{e}");
 }
 
@@ -199,7 +206,7 @@ fn the_program_to_send_refuses_the_lossy_source_and_keeps_the_encoding_warnings(
     let previewed = s.execute("cut.preview", &p).unwrap();
     let past = |w: &Value| w.as_str().is_some_and(|w| w.contains("32,767"));
     assert!(!previewed["warnings"].as_array().unwrap().iter().any(past), "{previewed}");
-    let (plan, program) = crate::cmd::cutjob::program(&s, &p, None).unwrap();
+    let (plan, program) = crate::cmd::cutjob::program(&s, &p).unwrap();
     assert!(plan.warnings.iter().any(|w| w.contains("32,767")), "{:?}", plan.warnings);
     let exported = s.execute("cut.export", &p).unwrap();
     assert_eq!(program.to_stream(), vectorcraft_format::base64_decode(exported["dataBase64"].as_str().unwrap()).unwrap());
@@ -208,9 +215,18 @@ fn the_program_to_send_refuses_the_lossy_source_and_keeps_the_encoding_warnings(
     std::fs::write(&source, b"%!PS").unwrap();
     s.doc_mut().unwrap().imported_from = Some(source.to_string_lossy().into_owned());
     s.doc_mut().unwrap().import_losses = vec!["hidden text".into()];
-    let e = crate::cmd::cutjob::program(&s, &p, Some(&source.to_string_lossy())).unwrap_err().to_string();
+    let e = check_send(&s, &p, &source).unwrap_err();
     assert!(e.contains("read from"), "{e}");
-    assert!(crate::cmd::cutjob::program(&s, &p, Some(&dir.join("cut.plt").to_string_lossy())).is_ok());
+    assert_eq!(check_send(&s, &p, &dir.join("cut.plt")), Ok(()));
+
+    // The check by name alone gives the same refusal, and leaves a link to the check that finds the files.
+    let linked = dir.join("linked.plt");
+    std::fs::hard_link(&source, &linked).unwrap();
+    let kept = crate::cmd::fileio::lossy_source(s.doc().unwrap(), &json!({})).unwrap();
+    let by_name = |file: &std::path::Path| crate::cmd::cutjob::check_send_name(&kept, &file.to_string_lossy()).map_err(|e| e.to_string());
+    assert_eq!(by_name(&source), Err(e.clone()));
+    assert_eq!(by_name(&linked), Ok(()));
+    assert_eq!(check_send(&s, &p, &linked), Err(e));
 }
 
 #[test]

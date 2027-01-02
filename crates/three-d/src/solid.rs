@@ -318,11 +318,25 @@ pub struct Extrude {
     /// Graphics are mapped onto the side: the pieces of the walls and bevels of the solid's longest
     /// contour carry a [`Facet::surface`]. Off by default, which leaves the facets without one.
     pub map_surface: bool,
+    /// The bevel leaves the edges of the holes narrower than this on average (twice their area
+    /// over their perimeter) as they are, so it neither widens nor closes them. Zero bevels every
+    /// hole. Nonfinite and negative values count as zero. Values above 1e8 are clamped to 1e8.
+    pub upright_holes: f64,
 }
 
 impl Default for Extrude {
     fn default() -> Self {
-        Self { depth: 50.0, twist: 0.0, taper: 1.0, cap: true, bevel: None, hidden: false, map_surfaces: false, map_surface: false }
+        Self {
+            depth: 50.0,
+            twist: 0.0,
+            taper: 1.0,
+            cap: true,
+            bevel: None,
+            hidden: false,
+            map_surfaces: false,
+            map_surface: false,
+            upright_holes: 0.0,
+        }
     }
 }
 
@@ -578,6 +592,7 @@ impl Extrude {
                 space: finite(b.space, 0.0, 0.0, 0.9),
                 ..b
             }),
+            upright_holes: finite(self.upright_holes, 0.0, 0.0, 1e8),
             ..self
         }
     }

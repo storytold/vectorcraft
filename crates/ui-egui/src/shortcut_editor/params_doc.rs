@@ -4,12 +4,14 @@
 /// Does a params doc name a field a call must give? Its fields are the top-level parts of its
 /// first `{…}`. A field is optional when it is empty, starts with `…`, gives a default (`rows=10`)
 /// or each of its names ends with `?` (`id?|ids?: [id…]`); `{index | indices}` names a required
-/// field. A doc that does not start with `{` names none.
+/// field. A part whose names have spaces goes on describing the field before it, as `both or neither` in
+/// `{first?, last?: numbers of lines, both or neither}`. A doc that does not start with `{` names none.
 pub(super) fn names_a_required_field(params: &str) -> bool {
     let required = |f: &str| {
         let f = f.trim();
         let end = f.find([':', '=', '(']).unwrap_or(f.len());
-        !(f.is_empty() || f.starts_with('…') || f[end..].starts_with('=') || f[..end].split('|').all(|n| n.trim().ends_with('?')))
+        let must_give = |name: &str| !name.is_empty() && !name.ends_with('?') && !name.contains(char::is_whitespace);
+        !f.starts_with('…') && !f[end..].starts_with('=') && f[..end].split('|').any(|name| must_give(name.trim()))
     };
     let Some(rest) = params.strip_prefix('{') else { return false };
     let mut start = 0;

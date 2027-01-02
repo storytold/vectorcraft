@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
 use crate::VectorcraftApp;
+use crate::testing::panel_harness::Panel;
 use crate::tests_synthetic::key_frame;
 
 include!("../tests/support/shortcuts/tests.rs");
@@ -825,6 +826,119 @@ fn a_key_runs_a_ui_command_whose_params_are_all_optional() {
         key_frame(&mut app, &ctx, tap(Key::F12, cmd() | Modifiers::ALT | Modifiers::SHIFT));
         key_frame(&mut app, &ctx, vec![]);
         assert!(dialog_kind(&app).is_some() || !app.ui.status.is_empty(), "{id}: the key opens a dialog or reports why not");
+    }
+}
+
+/// The whole app in a window with room for Keyboard Shortcuts.
+fn whole_window(app: VectorcraftApp) -> Panel {
+    let mut window = Panel::new(app, |app, ui| {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    window.exact_window(egui::vec2(1600.0, 1000.0));
+    window
+}
+
+/// "?" typed with Shift and the key at `place` of a US keyboard.
+fn question_mark(place: Key) -> Vec<egui::Event> {
+    let mut events = tap_over(Key::Questionmark, place, Modifiers::SHIFT);
+    events.insert(2, egui::Event::Text("?".into()));
+    events
+}
+
+/// Records `events` in place of the shortcut `now` of Help › Search Commands in the open Keyboard Shortcuts dialog.
+fn record_search_shortcut(window: &mut Panel, now: craft::keymap::Chord, events: Vec<egui::Event>) {
+    window.click(&format!("Replace {} for Search Commands…", now.display(crate::keymap::platform())));
+    window.frame_with(events);
+    window.frame();
+}
+
+/// The shortcut that Help › Search Commands has in the open Keyboard Shortcuts dialog.
+fn search_shortcut_in_dialog(window: &Panel) -> craft::keymap::Chord {
+    let app = window.app();
+    let keymap = app.shortcuts_dialog.as_ref().and_then(|dialog| dialog.keymap.as_ref()).expect("the dialog's keymap");
+    keymap.shown_chord(&crate::keymap::command_of("help.commandPalette")).expect("the command has a shortcut")
+}
+
+/// Opens Keyboard Shortcuts at the row of Help › Search Commands.
+fn open_search_shortcut(window: &mut Panel) {
+    crate::shortcut_editor::open(&mut window.app());
+    window.app().shortcuts_dialog.as_mut().expect("the dialog is open").state.select(&crate::keymap::command_of("help.commandPalette"));
+    window.frame();
+}
+
+/// A shortcut recorded in Keyboard Shortcuts runs right after OK, as it does in the next session (#16859): "?" on Search
+/// Commands, on a US keyboard, where Shift+/ types it, and on a German one, where Shift and the key at the place of the
+/// US - do.
+#[test]
+fn a_question_mark_recorded_in_the_dialog_runs_after_ok_and_in_the_next_session() {
+    let default = craft::keymap::Chord::parse("Cmd+Shift+/").unwrap();
+    for (layout, place) in [("US", Key::Slash), ("German", Key::Minus)] {
+        let mut window = whole_window(new_app());
+        open_search_shortcut(&mut window);
+        record_search_shortcut(&mut window, default, question_mark(place));
+        window.click("OK");
+        assert!(window.app().shortcuts_dialog.is_none(), "{layout}: OK closes the dialog");
+        let saved = serde_json::to_value(&window.app().ui).unwrap();
+        let live = window.app().shortcut_overrides.clone();
+        window.frame_with(question_mark(place));
+        window.frame();
+        assert!(window.app().ui.palette_open, "{layout}: the shortcut runs after OK");
+
+        let mut next = new_app();
+        next.ui = serde_json::from_value::<crate::UiState>(saved).unwrap().sanitized();
+        crate::shortcut_editor::use_active_set(&mut next);
+        assert_eq!(next.shortcut_overrides, live, "{layout}: the next session reads the shortcuts that ran");
+        let ctx = ready(&mut next);
+        key_frame(&mut next, &ctx, question_mark(place));
+        idle(&mut next, &ctx, 1);
+        assert!(next.ui.palette_open, "{layout}: the shortcut runs in the next session");
+    }
+}
+
+/// Cancel in Keyboard Shortcuts after Save keeps the saved shortcut and undoes the edit made after it, and the kept
+/// shortcut runs.
+#[test]
+fn cancel_after_save_keeps_the_saved_shortcut_running() {
+    let default = craft::keymap::Chord::parse("Cmd+Shift+/").unwrap();
+    let mut app = new_app();
+    app.ui.shortcut_sets.save_as("Mine", Default::default(), &crate::shortcut_editor::BUILTINS).unwrap();
+    crate::shortcut_editor::use_active_set(&mut app);
+    let mut window = whole_window(app);
+    open_search_shortcut(&mut window);
+    record_search_shortcut(&mut window, default, question_mark(Key::Slash));
+    let recorded = search_shortcut_in_dialog(&window);
+    assert_ne!(recorded, default, "the dialog recorded the new shortcut");
+    window.click("Save");
+    record_search_shortcut(&mut window, recorded, tap(Key::F13, Modifiers::NONE));
+    assert_eq!(search_shortcut_in_dialog(&window).to_string(), "F13", "the dialog took the edit after Save");
+    window.click("Cancel");
+    assert!(window.app().shortcuts_dialog.is_none(), "Cancel closes the dialog");
+    let texts = [recorded.to_string()];
+    {
+        let app = window.app();
+        let stored = app.ui.shortcut_sets.active_overrides(&crate::shortcut_editor::BUILTINS);
+        assert_eq!(app.ui.shortcut_sets.active(), "Mine");
+        assert_eq!(stored.get("help.commandPalette"), Some(&texts[..]), "the set keeps what Save stored");
+        assert_eq!(app.shortcut_overrides.get("help.commandPalette"), Some(&texts[..]), "and the window uses it");
+    }
+    window.frame_with(question_mark(Key::Slash));
+    window.frame();
+    assert!(window.app().ui.palette_open, "the saved shortcut runs");
+}
+
+/// The tip of a tool with two shortcuts names both, and the tip of a tool without one names none.
+#[test]
+fn a_tools_tip_lists_every_shortcut_of_the_tool() {
+    let pen = vectorcraft_tools::catalog::tool_info("pen").expect("the Pen tool");
+    for (keys, tip) in [(vec!["P", "F13"], "Pen Tool (P, F13)"), (vec![], "Pen Tool")] {
+        let mut set = craft::keymap::Overrides::new();
+        assert!(set.insert(crate::keymap::stored_key("tool:pen"), keys.into_iter().map(str::to_owned).collect()));
+        let mut app = new_app();
+        app.ui.shortcut_sets.save_as("Mine", set, &crate::shortcut_editor::BUILTINS).unwrap();
+        crate::shortcut_editor::use_active_set(&mut app);
+        let ctx = ready(&mut app);
+        assert_eq!(crate::toolbar::tip(&ctx, pen), tip);
     }
 }
 

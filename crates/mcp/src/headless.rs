@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use craft::platform::open::same_file;
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::{SaveMode, gives_import_options, saves_library_graphic};
+use vectorcraft_engine::cmd::fileio::{SaveMode, check_data_file, gives_import_options, saves_library_graphic, write_file_with};
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
+use vectorcraft_tools::{Mods, PointerEvent, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
 
@@ -92,23 +92,6 @@ fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, String> {
 
 fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
     opt(p, k, |v| v.as_str().map(str::to_owned), "a string")
-}
-
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(p: &Value) -> Result<Option<Mods>, String> {
-    opt(p, "mods", |m| m.as_object().and_then(|_| serde_json::from_value(m.clone()).ok()), "an object of true or false values")
-}
-
-pub(crate) fn pointer_kind(k: &str) -> Option<PointerKind> {
-    Some(match k {
-        "down" => PointerKind::Down,
-        "drag" => PointerKind::Drag,
-        "up" => PointerKind::Up,
-        "move" => PointerKind::Move,
-        "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-        "tripleclick" => PointerKind::TripleClick,
-        _ => return None,
-    })
 }
 
 fn tool_key(name: &str) -> Option<ToolKey> {
@@ -276,7 +259,7 @@ impl Headless {
 
     fn pointer(&mut self, p: &Value) -> Result<Value, String> {
         let events = p.get("events").and_then(Value::as_array).ok_or("missing `events`")?;
-        let base = packet_mods(p)?.unwrap_or_default();
+        let base = PointerEvent::json_mods(p)?.unwrap_or_default();
         let default = PointerEvent::json_backquote(p, false)?;
         let held = events.iter().map(|e| PointerEvent::json_backquote(e, default)).collect::<Result<Vec<_>, _>>()?;
         // Every event is read before any is sent, so a malformed packet sends none of them.
@@ -284,19 +267,23 @@ impl Headless {
             .iter()
             .zip(held)
             .map(|(e, backquote)| {
-                let mods = packet_mods(e)?.unwrap_or(base);
-                let kind = s(e, "kind").unwrap_or("");
-                let kind = pointer_kind(kind).ok_or_else(|| format!("unknown pointer kind `{kind}` (down|drag|up|move|doubleclick|tripleclick)"))?;
-                PointerEvent::json_check(e)?;
+                let mods = PointerEvent::json_mods(e)?.unwrap_or(base);
+                let step = PointerEvent::json_step(e)?;
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }
-                Ok((e, kind, PointerEvent::json_position(e)?, mods, backquote))
+                Ok((e, step, mods, backquote))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.ensure_document();
+        if read.iter().any(|(_, step, _, _)| step.is_some()) {
+            self.ensure_document();
+        }
         let mut requests = vec![];
-        for (e, kind, pos, mods, backquote) in read {
+        for (e, step, mods, backquote) in read {
+            let Some((kind, pos)) = step else {
+                self.session.pointer_left(self.view);
+                continue;
+            };
             let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
             let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut requests)?;
@@ -318,9 +305,12 @@ impl Headless {
     }
 
     fn key(&mut self, p: &Value) -> Result<Value, String> {
-        let key = s(p, "key").ok_or("missing `key`")?;
-        let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
-        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        let p = craft::automation::protocol::Params(p).only(None, &["key", "shift", "alt", "cmd", "command", "ctrl"])?;
+        let key = s(&p, "key").ok_or("missing `key`")?;
+        let b = |n: &str| opt_bool(&p, n).map(|on| on.unwrap_or(false));
+        let cmd = b("cmd")?;
+        let cmd = opt_bool(&p, "command")?.unwrap_or(cmd);
+        let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd, ctrl: b("ctrl")?, ..Mods::default() };
         // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
         // is typed in it, ahead of what the key does otherwise. Shift uppercases letters; a digit
         // or punctuation key produces a different character when shifted and stays out.
@@ -359,10 +349,11 @@ impl Headless {
             }
         }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
-        // a selection marquee is dragged); otherwise it is a shortcut.
+        // a selection marquee is dragged); otherwise it is a shortcut. B of a Rotate drag also
+        // comes with Alt, which turns a copy there.
         let mut tk = tool_key(key);
-        if let Some(k @ ToolKey::Letter(_)) = tk
-            && (mods.cmd || mods.ctrl || mods.alt || !self.session.tool_claims_key(k, self.view))
+        if let Some(k @ ToolKey::Letter(letter)) = tk
+            && (mods.cmd || mods.ctrl || mods.alt && letter != 'b' || !self.session.tool_claims_key(k, self.view))
         {
             tk = None;
         }
@@ -436,7 +427,8 @@ impl Headless {
         match path.as_deref() {
             Some(path) => {
                 file_access::check_write(path)?;
-                vectorcraft_format::write_atomic(std::path::Path::new(path), &png).map_err(|e| format!("write {path}: {e}"))?;
+                check_data_file(&self.session, path)?;
+                write_file_with(path, &mut |file| file.write_all(&png)).map_err(|e| e.to_string())?;
                 out["path"] = json!(path);
                 // `data: true` asks for the image as well as the file.
                 if data {

@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use vectorcraft_brush::{self as brush, Bristle, Brush, BrushKind};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration};
-use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
 use super::library::layers::FLOWS_BETWEEN_LAYERS;
@@ -47,7 +46,7 @@ mod symbolism;
 mod symbols;
 mod variants;
 
-pub(crate) use variants::{derive_variants, drop_unused_variants, placed_symbols, refresh_symbol_variants};
+pub(crate) use variants::{derive_variants, drop_unused_variants, placed_symbols, refresh_symbol_variants, same_symbols};
 
 pub(crate) use brushes::{apply_brush, brush_stroke, frame_marker, referenced_brush_names};
 use brushes::{
@@ -285,7 +284,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Exit Symbol Editing Mode",
             [],
             None,
-            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry; ruler guides changed or reordered while editing stay in the document, and leaving is then an undo step of its own, or part of the step of the undo group or batch it runs in, whose undo takes back everything in it (object.exitIsolation also leaves it) → {name?}",
+            "{} leave symbol editing mode; after an edit, select the instance it was entered from; leaving with nothing changed since entry adds no undo step and restores the selection from before entry, unless the step that entered also holds earlier edits, as a batch's can; ruler guides and art outside the symbol changed since entry, also by the undo group, batch, script or plug-in that entered the mode, stay in the document, and leaving is then an undo step of its own, or in an open undo group part of the group's step, whose undo takes back everything in it; in a batch that changes other art and then leaves, only the leaving is an undo step, and undoing it goes back into the mode and keeps the change (object.exitIsolation also leaves it) → {name?}",
             has_doc,
             super::symboledit::leave
         ),

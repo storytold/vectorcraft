@@ -78,6 +78,60 @@ fn create_outlines_turns_svg_glyphs_into_groups() {
     assert!(matches!(ch[1].kind, NodeKind::Path { .. } | NodeKind::Compound { .. }), "the `F` an outline");
 }
 
+/// The colors that fill the outlines Create Outlines makes, from the bottom up, of 32 pt type of `text` with
+/// Rotate and a green fill of its own below its characters. The characters are black, and the glyph of
+/// [`SVG_CHAR`] is one red path that is in no group.
+fn fills_of_3d_outlines(family: &str, text: &str, underline: bool) -> Vec<[f32; 3]> {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer};
+
+    let g = source_sans_gid(SVG_CHAR).unwrap();
+    let document = format!(r##"<svg xmlns="http://www.w3.org/2000/svg"><path id="glyph{g}" fill="#f00" d="M0 0h500v-700h-500z"/></svg>"##);
+    let mut s = session();
+    vectorcraft_text::FontDb::global().add_font(svg_font(family, &[(g, g, &document)]).unwrap());
+    let r = s.execute("text.create", &json!({"x": 10, "y": 50, "text": text, "size": 32, "font": family})).unwrap();
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(r["id"].as_u64().unwrap())).unwrap();
+    n.appearance =
+        Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(0, 255, 0))))], ..Default::default() }.into();
+    n.appearance.set_contents_at(1);
+    n.appearance.effects.push(Effect { id: "threeD.rotate".into(), params: json!({}), visible: true });
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    for run in &mut t.runs {
+        run.style.fill = Paint::solid(Color::rgb8(0, 0, 0));
+        run.style.underline = underline;
+    }
+    let r = ids(&s.execute("type.createOutlines", &json!({})).unwrap());
+    let outlines = node(&s, r[0]);
+    let outlines = outlines.children().unwrap();
+    assert!(outlines.iter().all(|c| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })), "{text}: paths only");
+    outlines.iter().map(|c| c.appearance.fill_paint().color().unwrap().to_rgb().map(f32::round)).collect()
+}
+
+const GREEN: [f32; 3] = [0.0, 1.0, 0.0];
+const RED: [f32; 3] = [1.0, 0.0, 0.0];
+const BLACK: [f32; 3] = [0.0; 3];
+
+/// Create Outlines of type with a 3D effect and paint of its own makes one path of the letters and keeps the
+/// art of a color glyph, also when that art is a path in no group.
+#[test]
+fn create_outlines_of_3d_type_keeps_an_svg_glyph_that_is_one_path() {
+    let _fonts = crate::adding_fonts();
+    assert_eq!(fills_of_3d_outlines("Svgtest Bare", &format!("{SVG_CHAR}F"), false), [GREEN, RED]);
+}
+
+/// Type with a 3D effect whose characters are all color glyphs keeps the paths that Create Outlines makes of
+/// type without one: an underline keeps the paint of its characters. A space makes no difference.
+#[test]
+fn create_outlines_of_3d_type_of_color_glyphs_keeps_the_paint_of_its_underline() {
+    let _fonts = crate::adding_fonts();
+    for text in [SVG_CHAR.to_string(), format!("{SVG_CHAR} {SVG_CHAR}")] {
+        assert!(!fills_of_3d_outlines("Svgtest Lines", &text, false).contains(&BLACK), "{text}: no underline");
+        let fills = fills_of_3d_outlines("Svgtest Lines", &text, true);
+        assert!(fills.contains(&BLACK), "{text}: the underline in the color of the characters: {fills:?}");
+        assert_eq!((fills[0], fills.contains(&RED)), (GREEN, true), "{text}: the type's own fill and the glyphs: {fills:?}");
+    }
+}
+
 /// The stroke of a group around type with an SVG glyph does not go around the paths in the glyph's art, so
 /// Create Outlines makes a path of it first.
 #[test]

@@ -273,6 +273,100 @@ fn a_preview_left_open_by_a_menu_that_is_gone_is_undone() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
 }
 
+/// A document font that arrives while a row of the font menu shows on the type does not lay the documents
+/// out under the preview. The end of the preview asks for the frame that does.
+#[test]
+fn a_font_that_arrives_during_a_preview_waits_for_its_end() {
+    use std::sync::atomic::Ordering;
+
+    if !crate::testing::in_own_process("tests::font_menu::a_font_that_arrives_during_a_preview_waits_for_its_end") {
+        return;
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    apply_preview(&mut app, owner(), Preview::Shows("Source Serif 4".into()), None);
+    app.note_document_fonts_changed();
+    app.follow_fonts();
+    assert!(app.fonts_changed.load(Ordering::Acquire), "the font waits for the preview");
+    assert!(crate::font_menu::owns_preview(&app));
+    assert_eq!(font_of(&app, id), "Source Serif 4");
+
+    for _ in 0..8 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+    }
+    assert!(!ctx.has_requested_repaint(), "the window settles");
+    apply_preview(&mut app, owner(), Preview::Ended, None);
+    assert!(ctx.has_requested_repaint(), "the end of the preview asks for a frame");
+    assert_eq!(font_of(&app, id), "Inter");
+    app.follow_fonts();
+    assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
+}
+
+/// A document font that arrives between two steps of a wheel run over a font field waits for the end of the run. The
+/// frames go on meanwhile, so the one after the run lays the documents out.
+#[test]
+fn a_font_that_arrives_during_a_wheel_run_waits_for_its_end() {
+    use std::sync::atomic::Ordering;
+
+    if !crate::testing::in_own_process("tests::font_menu::a_font_that_arrives_during_a_wheel_run_waits_for_its_end") {
+        return;
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    let wheel = GestureId::new(1);
+    apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font Family".into(), None), None);
+    apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    let next_frame = |app: &mut VectorcraftApp| {
+        let mut frame = ctx.run_ui(Default::default(), |_| app.follow_fonts());
+        frame.textures_delta.clear();
+        frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    assert!((0..8).any(|_| next_frame(&mut app) == std::time::Duration::MAX), "the window settles");
+    app.note_document_fonts_changed();
+    assert!(next_frame(&mut app) <= std::time::Duration::from_millis(100), "a frame looks for the end of the run");
+    assert!(app.fonts_changed.load(Ordering::Acquire), "the font waits for the run");
+    apply_family(&mut app, EditEvent::update(wheel, "JetBrains Mono".into()), None);
+    app.follow_fonts();
+    assert!(app.fonts_changed.load(Ordering::Acquire), "the font waits for the next step too");
+
+    apply_family(&mut app, EditEvent::commit(wheel, Mixed::Same("Inter".into()), "JetBrains Mono".into()), None);
+    assert_eq!(font_of(&app, id), "JetBrains Mono");
+    app.follow_fonts();
+    assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
+}
+
+#[test]
+fn a_wheel_run_with_a_replaced_preview_does_not_hold_arriving_fonts() {
+    use std::sync::atomic::Ordering;
+
+    if !crate::testing::in_own_process("tests::font_menu::a_wheel_run_with_a_replaced_preview_does_not_hold_arriving_fonts") {
+        return;
+    }
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let id = selected_inter(&mut app);
+    let wheel = GestureId::new(1);
+    apply_family(&mut app, EditEvent::begin(wheel, Mixed::Same("Inter".into()), "Font Family".into(), None), None);
+    apply_family(&mut app, EditEvent::update(wheel, "Source Serif 4".into()), None);
+    assert!(crate::font_menu::wheel_previews(&app));
+    app.session.preview("text.setStyle", &json!({"ids": [id], "font": "Source Sans 3"})).unwrap();
+    assert_eq!(font_of(&app, id), "Source Sans 3");
+    assert!(app.session.in_interaction());
+
+    app.note_document_fonts_changed();
+    app.follow_fonts();
+    assert!(!app.fonts_changed.load(Ordering::Acquire), "the documents take up the font");
+}
+
 #[test]
 fn picker_events_leave_a_preview_that_replaced_a_font_hover_open() {
     for event in ["leave row", "remove picker", "hover another row"] {

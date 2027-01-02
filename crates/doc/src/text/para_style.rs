@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
+use crate::mojikumi_names::known;
+
 use super::char_style::CharStyle;
 use super::kinsoku_set::KinsokuSet;
 use super::mojikumi_set::MojikumiSet;
-use super::tabs_lists::{ParaList, TabStop};
+use super::tabs_lists::{LIST_HANGING_INDENT, ParaList, TabStop};
 use super::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +269,7 @@ pub struct ParaStyle {
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
     /// A copy of the named custom set, carried with the paragraph and its styles.
-    /// The built-in `mojikumi` value is the fallback for older applications.
+    /// The file also stores the closest preset for older apps.
     pub mojikumi_set: Option<Arc<MojikumiSet>>,
     /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
     /// Each unset side uses the selected Mojikumi set.
@@ -447,6 +449,24 @@ impl ParaStyle {
         self.left_indent + self.list.map_or(0.0, |l| l.level_indent())
     }
 
+    /// Gives a paragraph that joins a list the hanging indent ([`LIST_HANGING_INDENT`]), when its
+    /// left and first-line indents are both 0.
+    pub fn add_list_indent(&mut self) {
+        if self.left_indent == 0.0 && self.first_line_indent == 0.0 {
+            self.left_indent = LIST_HANGING_INDENT;
+            self.first_line_indent = -LIST_HANGING_INDENT;
+        }
+    }
+
+    /// Takes the hanging indent [`ParaStyle::add_list_indent`] gives from a paragraph that leaves
+    /// its list: both indents become 0 when they are exactly that indent, and stay otherwise.
+    pub fn remove_list_indent(&mut self) {
+        if self.left_indent == LIST_HANGING_INDENT && self.first_line_indent == -LIST_HANGING_INDENT {
+            self.left_indent = 0.0;
+            self.first_line_indent = 0.0;
+        }
+    }
+
     /// The leading of characters styled `st` in this paragraph, as the layout sets it: their own
     /// leading, or for Auto leading the paragraph's Justification › Auto Leading share of their
     /// size (exactly [`CharStyle::effective_leading`] at the default 120%, or when the share is
@@ -585,7 +605,7 @@ impl From<ParaStyle> for ParaStyleFile {
             default_tab_interval,
             list,
             style_name,
-            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| known(set.base).unwrap_or(set.base)),
             mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,

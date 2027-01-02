@@ -185,6 +185,7 @@ fn a_nullable_length_row_restores_null_when_its_typing_is_canceled() {
     static NULL_LENGTH: OptionSpec = OptionSpec {
         key: "nullableLengthTest",
         title: || "Nullable Length".into(),
+        tool: None,
         keys: &["length"],
         colors: &[],
         preview: false,

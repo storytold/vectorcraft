@@ -5,6 +5,7 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
+mod object_centers;
 mod turned;
 
 include!("../../../../ui-egui/src/tests/support/canvas/selection/tests.rs");

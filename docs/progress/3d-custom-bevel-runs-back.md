@@ -1,0 +1,1 @@
+A custom bevel of Extrude & Bevel whose profile runs back on its way, toward the front or toward the edge of the cap, gives a closed solid. Before, the part that runs back could be turned inside out in the drawing and in the exported mesh. Tests: `crates/three-d/src/mesh/tests.rs`.

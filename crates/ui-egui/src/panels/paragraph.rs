@@ -32,6 +32,7 @@ use vectorcraft_doc::{
     Burasagari, Composer, HyphenationOptions, JustificationOptions, Justify, KinsokuShoriType, LeadingModel, Mojikumi, NodeKind, ParaDirection,
     ParaStyle, SingleWordJustify,
 };
+use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
 use super::character::{Metric, Shared, apply_text_event, doc_unit, edited_doc, paragraph_target, text_style};
 use super::option_rows;
@@ -158,6 +159,7 @@ pub(crate) fn target_paragraphs(app: &mut VectorcraftApp, p: &mut Value) -> Resu
                 p["end"] = json!(b);
             }
         }
+        p[TYPE_SELECTION] = json!(true);
     } else {
         super::character::target_selected_stories(app, p);
     }

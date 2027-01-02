@@ -34,6 +34,43 @@ fn closed_path_frame() -> TextObject {
     t
 }
 
+/// Type that hides text its file shows is found, with the file's count of characters or only its number
+/// of lines. White space alone isn't text that is missed (#6332).
+#[test]
+fn type_that_hides_text_its_file_shows_is_found() {
+    let db = FontDb::global();
+    let hides = |text: &str, shown: ShownText| {
+        let mut t = frame(0.0);
+        // Room for one line of 12 points.
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 18.0)) };
+        t.runs = vec![TextRun { text: text.into(), style: CharStyle::default(), inline: None }];
+        assert_eq!(layout(db, &t).lines.len(), 1, "{text:?}");
+        let mut d = Document::new(200.0, 100.0);
+        let id = d.alloc_id();
+        d.text_shown.insert(id, shown);
+        let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
+        let found = hiding_shown_text(db, &d, [&n]);
+        n.visible = false;
+        assert!(hiding_shown_text(db, &d, [&n]).is_empty(), "hidden type isn't counted");
+        assert!(found.is_empty() || found == [id]);
+        !found.is_empty()
+    };
+    use ShownText::{Characters, Lines};
+    for (text, shown, hidden) in [
+        ("First\nSecond", Lines(2), true),
+        ("First\nSecond", Lines(1), false),
+        ("First\n   ", Lines(2), false),
+        ("First\n\n \u{3000}", Lines(3), false),
+        ("First", Lines(1), false),
+        ("First\nSecond", Characters(12), true),
+        ("First\nSecond", Characters(6), false),
+        ("First\n   Second", Characters(9), false),
+    ] {
+        assert_eq!(hides(text, shown), hidden, "{text:?} {shown:?}");
+    }
+    assert_eq!(hidden_text_note(0), None);
+}
+
 /// A frame that keeps the lines its file laid its text out in takes the share of a story that it
 /// shows once it is composed, not the longer one its file's lines would end at.
 #[test]
@@ -584,6 +621,309 @@ fn list_levels_count_on_through_the_frames() {
     let expected: Vec<String> = std::iter::once("1.".to_string()).chain((1..=11).map(|n| format!("{n}."))).collect();
     assert_eq!(both, expected);
     assert_eq!((parts[1].list_count, parts[1].list_level_counts.clone()), (1, vec![first.len() as u32 - 1]));
+}
+
+/// Frame `f` holding slice `p` as a frame of a thread does, with what goes on from the frames before it.
+fn threaded(f: &TextObject, p: &Slice) -> TextObject {
+    let mut t = f.clone();
+    t.runs = p.runs.clone();
+    t.set_paragraph_styles(p.paras.clone());
+    t.set_list_counts(p.list_counts());
+    t.first_para_continues = p.continues;
+    t.polytonic_ends = p.polytonic_ends;
+    t
+}
+
+/// Type `own` draws the glyphs and list markers that type `was` draws, in the same places.
+fn assert_same_look(db: &FontDb, was: &TextObject, own: &TextObject, case: &str) {
+    use craft_geom::Point;
+    let (was, own) = (layout(db, was), layout(db, own));
+    let gids = |l: &crate::TextLayout| l.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+    assert_eq!(gids(&own), gids(&was), "{case}");
+    // A glyph's pen, and where its outline is drawn: the corner and the sides of a square of 1,000 font units.
+    let drawn = |g: &PositionedGlyph| [g.origin, g.xf * Point::ZERO, g.xf * Point::new(1000.0, 0.0), g.xf * Point::new(0.0, 1000.0)];
+    let differ = |(a, b): &([Point; 4], [Point; 4])| a.iter().zip(b).any(|(a, b)| (*a - *b).hypot() > 1e-6);
+    let moved = was.glyphs.iter().zip(&own.glyphs).map(|(a, b)| (drawn(a), drawn(b))).find(differ);
+    assert_eq!(moved, None, "{case}");
+    let markers = |l: &crate::TextLayout| l.markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>();
+    assert_eq!(markers(&own), markers(&was), "{case}");
+}
+
+/// Frames taken out of a story show what they showed in it, and nothing in them goes on from a frame that is
+/// gone. Neighbors that a paragraph runs through hold it with the same attributes, as the frames of one
+/// story do. The first frames of a story stay as they are.
+#[test]
+fn frames_taken_out_of_a_story_show_what_they_showed() {
+    use vectorcraft_doc::text::{Bullet, NumberStyle, ParaList};
+    let db = FontDb::global();
+    let listed =
+        |list: ParaList| ParaStyle { left_indent: 18.0, first_line_indent: -18.0, right_indent: 6.0, list: Some(list), ..Default::default() };
+    let numbered = |level: u8| listed(ParaList::numbered(NumberStyle::Arabic).at_level(level));
+    let indented = ParaStyle { left_indent: 6.0, first_line_indent: 30.0, ..Default::default() };
+    let long = "The quick brown fox jumps over the lazy dog. ".repeat(4);
+    let levels = [1, 2, 2, 2, 2, 2, 1, 1, 2, 3, 3, 3, 2, 2, 1, 1];
+    let items = (1..=levels.len()).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
+    let stories = [
+        (format!("{long}{long}\nSecond paragraph."), vec![indented.clone(), indented]),
+        (format!("One\nTwo\n{long}\nFour\nFive"), vec![numbered(1); 5]),
+        (items, levels.map(numbered).to_vec()),
+        // The indents of a right-to-left list are measured from the other sides.
+        ("שלום עולם ".repeat(30), vec![listed(ParaList::bulleted(Bullet::Dot))]),
+    ];
+    let (mut inside_paragraph, mut counted_on) = (0, 0);
+    for (text, paras) in stories {
+        let story = [TextRun { text: text.clone(), style: CharStyle::default(), inline: None }];
+        for vertical in [false, true] {
+            let mut frames = [frame(0.0), frame(200.0), path_frame(300.0), sized(600.0, 120.0, 300.0)];
+            frames.iter_mut().for_each(|t| t.vertical = vertical);
+            let parts = distribute(db, &frames.iter().collect::<Vec<_>>(), &story, &paras);
+            let held: Vec<TextObject> = frames.iter().zip(&parts).map(|(f, p)| threaded(f, p)).collect();
+            for (from, to) in (0..held.len()).flat_map(|from| (from + 1..=held.len()).map(move |to| (from, to))) {
+                let case = format!("{text:.20}, vertical {vertical}, frames {from}..{to}");
+                let was: Vec<&TextObject> = held[from..to].iter().collect();
+                let own = apart(db, &was);
+                if from == 0 {
+                    assert_eq!(own, vec![None; to], "{case}");
+                    continue;
+                }
+                inside_paragraph += usize::from(was[0].first_para_continues);
+                counted_on += usize::from(!was[0].first_para_continues && was[0].list_counts() != ListCounts::default());
+                let own: Vec<TextObject> = own.into_iter().zip(&was).map(|(own, was)| own.unwrap_or_else(|| (*was).clone())).collect();
+                let marks: Vec<bool> = own.iter().map(|t| t.first_para_continues).collect();
+                assert_eq!(marks, continued(&own.iter().collect::<Vec<_>>()), "{case}");
+                assert_eq!(own[0].list_counts(), ListCounts::default(), "{case}");
+                for (was, own) in was.iter().zip(&own) {
+                    assert_same_look(db, was, own, &case);
+                }
+                for (a, b) in own.iter().zip(&own[1..]).filter(|(_, b)| b.first_para_continues) {
+                    assert_eq!(a.paragraph_styles().last(), b.paragraph_styles().first(), "{case}");
+                }
+            }
+        }
+    }
+    assert!(inside_paragraph > 0 && counted_on > 0, "{inside_paragraph} {counted_on}");
+}
+
+/// A frame alone that started inside a numbered paragraph has the text of that paragraph outside the list, at the
+/// indent of its later lines. The next numbered paragraph is given the number it shows, and the ones after it
+/// count on from there.
+#[test]
+fn a_frame_taken_out_of_a_numbered_list_keeps_its_numbers() {
+    use vectorcraft_doc::text::{NumberStyle, ParaList};
+    let db = FontDb::global();
+    let numbered =
+        ParaStyle { left_indent: 18.0, first_line_indent: -18.0, list: Some(ParaList::numbered(NumberStyle::Arabic)), ..Default::default() };
+    let text = format!("One\nTwo\n{}\nFour\nFive", "The quick brown fox jumps over the lazy dog. ".repeat(4));
+    let story = [TextRun { text, style: CharStyle::default(), inline: None }];
+    let (a, b) = (frame(0.0), sized(200.0, 120.0, 300.0));
+    let parts = distribute(db, &[&a, &b], &story, &vec![numbered; 5]);
+    assert!(parts[1].continues);
+    let own = alone(db, &threaded(&b, &parts[1])).expect("changed");
+    let paras = own.paragraph_styles();
+    assert_eq!(paras.iter().map(|p| p.list.map(|l| l.start)).collect::<Vec<_>>(), [None, Some(Some(4)), Some(None)]);
+    assert_eq!((paras[0].left_indent, paras[0].first_line_indent), (18.0, 0.0));
+    assert_eq!(layout(db, &own).markers.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["4.", "5."]);
+}
+
+/// Each frame sets its part of a list paragraph without a direction of its own by the text it holds. Neighboring
+/// frames that set their parts in two directions show them from the same sides outside the story.
+#[test]
+fn a_list_paragraph_set_in_two_directions_keeps_its_look_in_frames_taken_out_of_their_story() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+    let db = FontDb::global();
+    let listed = ParaStyle {
+        left_indent: 18.0,
+        first_line_indent: -18.0,
+        right_indent: 6.0,
+        list: Some(ParaList::bulleted(Bullet::Dot)),
+        ..Default::default()
+    };
+    let held = ["שלום עולם ", "Hello world"].map(|text| {
+        let mut t = frame(0.0);
+        t.runs = vec![TextRun { text: text.into(), style: CharStyle::default(), inline: None }];
+        t.set_paragraph_styles(vec![listed.clone()]);
+        t.first_para_continues = true;
+        t
+    });
+    let own = apart(db, &held.iter().collect::<Vec<_>>());
+    let indents = |t: &TextObject| (t.para_at(0).left_indent, t.para_at(0).right_indent);
+    assert_eq!(own.iter().flatten().map(indents).collect::<Vec<_>>(), [(6.0, 18.0), (18.0, 6.0)]);
+    for (was, own) in held.iter().zip(own.iter().flatten()) {
+        assert_same_look(db, was, own, &was.plain_text());
+    }
+}
+
+/// The font whose repeat marks and the characters they repeat have glyphs of different widths, and 20 pt type in it.
+fn repeat_mark_type() -> (FontDb, CharStyle) {
+    use crate::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(repeat_mark_font().expect("test font"));
+    let style = CharStyle { size: 20.0, font_family: REPEAT_MARK_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
+    (db, style)
+}
+
+/// Frame `t` of a story with `text` in style `style`, in a paragraph with Kurikaeshi Moji Shori that goes on from the
+/// frame before, where `lead` is the last character that a repeat mark can repeat.
+fn after_lead(lead: char, mut t: TextObject, text: &str, style: &CharStyle) -> TextObject {
+    t.runs = vec![TextRun { text: text.into(), style: style.clone(), inline: None }];
+    t.para.kurikaeshi_moji_shori = true;
+    t.first_para_continues = true;
+    t.first_para_lead = Some(lead);
+    t
+}
+
+/// A repeat mark drawn as a character of the frame before becomes that character when its frame is taken out of
+/// the story, with the combining voicing mark drawn with it. It starts the frame, or a later line with nothing
+/// before it there that it can repeat. The character is as wide as the mark and drawn in its place, so the text
+/// after it stays where it is. A mark that is drawn as itself stays.
+#[test]
+fn a_repeat_mark_keeps_its_look_in_a_frame_taken_out_of_its_story() {
+    let (db, style) = repeat_mark_type();
+    let after = |lead: char, t: TextObject, text: &str| after_lead(lead, t, text, &style);
+    let cases = [
+        // 々 repeats a Han character, and ゝ a hiragana, voiced with U+3099.
+        ("々す\n々", '時', "時す\n々"),
+        ("々す\n々", 'す', "々す\n々"),
+        ("ゝ\u{3099}あ", 'す', "ずあ"),
+        ("\u{2028}々す々", '時', "\u{2028}時す々"),
+        ("々\u{2028}々す", '時', "時\u{2028}々す"),
+    ];
+    for (text, lead, shown) in cases {
+        let mut vertical = frame(0.0);
+        vertical.vertical = true;
+        for (t, kind) in [(frame(0.0), "area"), (vertical, "vertical area"), (path_frame(300.0), "path")] {
+            let case = format!("{text:?} after {lead}, {kind} type");
+            let t = after(lead, t, text);
+            let own = alone(&db, &t).expect("changed");
+            // Type on a path is one line, which starts with its first character.
+            if kind != "path" {
+                assert_eq!(own.plain_text(), shown, "{case}");
+            }
+            assert!(!holds_frame_state(&own), "{case}");
+            assert_same_look(&db, &t, &own, &case);
+        }
+    }
+    // The first frame holds nothing that a mark can repeat, so the mark in the next one repeats what the mark
+    // repeated in the whole story.
+    let held = [after('時', frame(0.0), "\u{2028}"), after('時', frame(200.0), "々す")];
+    let own = apart(&db, &held.iter().collect::<Vec<_>>());
+    let next = own[1].as_ref().expect("changed");
+    assert_eq!(next.plain_text(), "時す");
+    assert_same_look(&db, &held[1], next, "the second frame");
+}
+
+/// The character in place of a repeat mark is drawn where the story draws it, in the place of the mark's own glyph,
+/// also where its own glyph would be elsewhere: centered across a column, set closer by Tsume, or turned. This is so
+/// in area type and on a path, also with Stair Step on a path that runs to the left, where upright characters turn
+/// half a turn.
+#[test]
+fn a_repeated_character_is_drawn_in_the_place_of_its_mark() {
+    use vectorcraft_doc::PathEffect;
+    let (db, plain) = repeat_mark_type();
+    let mut leftward = path_frame(300.0);
+    leftward.kind = TextKind::OnPath { path: shapes::line((300.0, 0.0).into(), (0.0, 60.0).into()), start: 0.0, end: None };
+    leftward.path_effect = PathEffect::StairStep;
+    for (t, kind) in [(frame(0.0), "area"), (curved_path_frame(), "path"), (leftward, "leftward path")] {
+        for vertical in [false, true] {
+            for (tsume, rotation) in [(0.0, 0.0), (50.0, 0.0), (0.0, 30.0), (50.0, -75.0)] {
+                let case = format!("{kind} type, vertical {vertical}, Tsume {tsume}, turned by {rotation}");
+                let style = CharStyle { tsume, rotation, ..plain.clone() };
+                let t = after_lead('時', TextObject { vertical, ..t.clone() }, "々す", &style);
+                let own = alone(&db, &t).expect("changed");
+                assert_eq!(own.plain_text(), "時す", "{case}");
+                assert_same_look(&db, &t, &own, &case);
+            }
+        }
+    }
+    // Centered across the column, the narrower glyph of 時 starts farther right than that of 々 by half the difference
+    // in their widths. A baseline shift takes it back. The font sets す closer to 時 than to 々, so before す a manual
+    // kerning of 0 keeps 時 as wide as the mark. It sets あ alike after both, and there nothing else changes.
+    let half = half_width(&db, &plain);
+    assert!(half('時') < half('々') - 0.1, "{} {}", half('時'), half('々'));
+    for (text, kerning) in [("々す", Some(0.0)), ("々あ", None)] {
+        let t = after_lead('時', TextObject { vertical: true, ..frame(0.0) }, text, &plain);
+        let held = alone(&db, &t).expect("changed").runs[0].clone();
+        assert_eq!((held.text.as_str(), held.style.kerning, held.style.kerning_before), ("時", kerning, 0.0), "{text}");
+        let shift = held.style.baseline_shift;
+        assert!((shift - (half('時') - half('々'))).abs() < 1e-5, "{text}: {shift}");
+    }
+}
+
+/// Half the width of the glyph of a character in style `style`, in points.
+fn half_width(db: &FontDb, style: &CharStyle) -> impl Fn(char) -> f64 {
+    let (face, size) = (db.style_face(style).expect("face"), style.size);
+    move |c| face.advance(face.glyph_for(c)) / face.units_per_em() * size / 2.0
+}
+
+/// The character in place of a repeat mark that is alone on a centered or right-aligned line stays where it is: the
+/// line leaves the tracking after it out of its length, as it does after the mark, but not the kerning that makes it as
+/// wide as the mark.
+#[test]
+fn a_repeated_character_alone_on_an_aligned_line_stays_in_place() {
+    let (db, plain) = repeat_mark_type();
+    let style = CharStyle { tracking: 100.0, ..plain };
+    for (t, kind) in [(frame(0.0), "area"), (path_frame(300.0), "path")] {
+        for justify in [Justify::Left, Justify::Center, Justify::Right] {
+            let case = format!("{kind} type, {justify:?}");
+            let mut t = after_lead('時', t.clone(), "々", &style);
+            t.para.justify = justify;
+            let own = alone(&db, &t).expect("changed");
+            assert_eq!(own.plain_text(), "時", "{case}");
+            assert_same_look(&db, &t, &own, &case);
+        }
+    }
+}
+
+/// A repeat mark can also start a line that wraps before it, after a mark of another kind. Layout sets no space before
+/// a character there, so a turned one in a column stands off the mark's place by that space alone. It keeps the space
+/// in its style, so that a file that can't hold such a space is written with a warning.
+#[test]
+fn a_repeated_character_after_a_wrap_holds_the_space_that_its_place_needs() {
+    let (db, plain) = repeat_mark_type();
+    let style = CharStyle { rotation: 30.0, ..plain };
+    // One character fits in a column, and it is centered there.
+    let mut t = after_lead('時', sized(0.0, 200.0, 25.0), "ゝ々す", &style);
+    (t.vertical, t.para.kinsoku, t.para.justify) = (true, vectorcraft_doc::Kinsoku::Soft, Justify::Center);
+    let own = alone(&db, &t).expect("changed");
+    assert_eq!(own.plain_text(), "ゝ時す");
+    let at = "ゝ".len();
+    // Turned with its glyph, half the difference in the two widths goes across the column and down it.
+    let half = half_width(&db, &style);
+    let gap = craft_geom::rotate_deg(-style.rotation) * craft_geom::Point::new(half('時') - half('々'), 0.0);
+    let held = style_at(&own.runs, at + "時".len());
+    // The font sets す closer to 時 than to 々. A manual kerning of 0 keeps 時 as wide as the mark, so its column starts
+    // where the mark's does. It takes nothing back for the space before 時, which isn't set here.
+    let pen = |t: &TextObject| glyph_at(&layout(&db, t), at).expect("drawn").origin;
+    assert!((pen(&own) - pen(&t)).hypot() < 1e-6, "{:?} {:?}", pen(&own), pen(&t));
+    assert_eq!(held.kerning, Some(0.0));
+    assert!((held.baseline_shift - gap.x).abs() < 1e-5, "{} {gap:?}", held.baseline_shift);
+    assert!((held.kerning_before - gap.y / style.size * 1000.0).abs() < 1e-3, "{} {gap:?}", held.kerning_before);
+    let off = place_at(&db, &t, at).expect("drawn") - place_at(&db, &own, at).expect("drawn");
+    assert!((off - Vec2::new(0.0, gap.y)).hypot() < 1e-5, "{off:?} {gap:?}");
+}
+
+/// The character that takes the place of a repeat mark stays in the font that the type's file carried, with the
+/// other characters of the frame.
+#[test]
+fn a_frame_taken_out_of_its_story_keeps_the_font_its_file_carried() {
+    use crate::test_fonts::{REPEAT_MARK_FAMILY, repeat_mark_font};
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    let db = FontDb::with_font_dirs(vec![]);
+    let blob = ImageBlob::new(FILE_FONT_MIME, repeat_mark_font().expect("test font"));
+    let style = CharStyle { size: 20.0, font_family: REPEAT_MARK_FAMILY.into(), font_style: "Regular".into(), ..CharStyle::default() };
+    let mut t = frame(0.0);
+    t.runs = vec![TextRun { text: "々す".into(), style, inline: None }];
+    t.para.kurikaeshi_moji_shori = true;
+    (t.first_para_continues, t.first_para_lead) = (true, Some('時'));
+    let font = FileFont { family: REPEAT_MARK_FAMILY.into(), style: "Regular".into(), key: "kept".into() };
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![font], "々す")));
+    assert!(db.bind_file_fonts(&mut t, |_| Some(&blob)));
+    let own = alone(&db, &t).expect("changed");
+    assert_eq!(own.plain_text(), "時す");
+    let glyphs = layout(&db, &own).glyphs;
+    assert_eq!(glyphs.len(), 2);
+    assert!(glyphs.iter().all(|g| db.is_file_font(g.font_id)));
+    assert_same_look(&db, &t, &own, "a font from a file");
 }
 
 /// The shares the frames would take if each one were measured with the whole rest of the story:

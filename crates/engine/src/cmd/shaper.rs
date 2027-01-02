@@ -422,7 +422,14 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     out
 }
 
-fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &BuilderMap, undrawn: &[Undrawn]) -> Result<Vec<Arc<Node>>> {
+/// The faces and strokes of a Shaper Group, each with an id from `fresh`.
+fn generated(
+    fresh: &mut dyn FnMut() -> NodeId,
+    src: &[Arc<Node>],
+    spec: &ShaperSpec,
+    map: &BuilderMap,
+    undrawn: &[Undrawn],
+) -> Result<Vec<Arc<Node>>> {
     if spec.faces.len() + spec.edges.len() > MAX_EDITS {
         return Err(bad("shaper.scribble", "too many Shaper edits"));
     }
@@ -447,7 +454,7 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
         let Some(source) = edit.and_then(|e| e.paint_source).or_else(|| fill_source(src, region)).and_then(|i| src.get(i)) else { continue };
         let path = po::unite_all(&indices.iter().filter_map(|i| map.regions.get(*i).map(|r| (&r.0.path, FillRule::NonZero))).collect::<Vec<_>>());
         let style = edit.and_then(|e| e.paint.clone()).unwrap_or_else(|| (*source.appearance).clone());
-        let mut n = Node::path(d.alloc_id(), path, fill_style(style));
+        let mut n = Node::path(fresh(), path, fill_style(style));
         n.opacity = source.opacity;
         n.blend = source.blend;
         n.name = Some(format!("{FILL_PREFIX}{i}"));
@@ -475,7 +482,7 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
         if style.stroke_paint().is_none() {
             continue;
         }
-        let mut n = Node::path(d.alloc_id(), piece.path.clone(), stroke_style(style));
+        let mut n = Node::path(fresh(), piece.path.clone(), stroke_style(style));
         n.opacity = source.opacity;
         n.blend = source.blend;
         n.name = Some(format!("{STROKE_PREFIX}{i}"));
@@ -483,6 +490,40 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
     }
     out.extend(join_strokes(strokes));
     Ok(out)
+}
+
+/// The children of the Shaper Group `group` with the faces and strokes `made` in place of its own. One with the
+/// name of an earlier one keeps that one's id.
+fn with_generated(group: &Node, made: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
+    let mut children = group.children().and_then(|c| c.first()).cloned().into_iter().collect::<Vec<_>>();
+    let old_ids: BTreeMap<&str, NodeId> =
+        group.children().into_iter().flatten().skip(1).filter_map(|n| n.name.as_deref().map(|name| (name, n.id))).collect();
+    for mut n in made {
+        if let Some(id) = n.name.as_deref().and_then(|name| old_ids.get(name)) {
+            Arc::make_mut(&mut n).id = *id;
+        }
+        children.push(n);
+    }
+    children
+}
+
+/// Makes the result of `group`, a Shaper Group in stored art, again when its originals changed since `before`,
+/// with ids from `fresh` for faces and strokes that it did not have. It keeps the result it has when its
+/// originals no longer make one.
+pub(super) fn follow_originals(before: &Node, group: &mut Node, fresh: &mut dyn FnMut() -> NodeId) {
+    if source_group(group).is_none() {
+        return;
+    }
+    let src = sources(group);
+    if sources(before) == src {
+        return;
+    }
+    let spec = group.extras().shaper.as_deref().cloned().unwrap_or_default();
+    let Ok(made) = map_of(&src).and_then(|(map, undrawn)| generated(fresh, &src, &spec, &map, &undrawn)) else { return };
+    let children = with_generated(group, made);
+    if let Some(own) = group.children_mut() {
+        *own = children;
+    }
 }
 
 fn changed_shaper_groups(before: &[Arc<Node>], after: &[Arc<Node>], out: &mut Vec<NodeId>) {
@@ -603,15 +644,8 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
                 }
             }
         }
-        let mut children = current.children().and_then(|c| c.first()).cloned().into_iter().collect::<Vec<_>>();
-        let old_ids: BTreeMap<&str, NodeId> =
-            current.children().into_iter().flatten().skip(1).filter_map(|n| n.name.as_deref().map(|name| (name, n.id))).collect();
-        for mut n in generated(d, &src, &spec, &map, &undrawn)? {
-            if let Some(id) = n.name.as_deref().and_then(|name| old_ids.get(name)) {
-                Arc::make_mut(&mut n).id = *id;
-            }
-            children.push(n);
-        }
+        let made = generated(&mut || d.alloc_id(), &src, &spec, &map, &undrawn)?;
+        let children = with_generated(&current, made);
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = Some(Box::new(spec));
         if let Some(ch) = n.children_mut() {
@@ -866,7 +900,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         source.name = Some(SOURCES.into());
         source.opacity = 0.0;
         let mut children = vec![Arc::new(source)];
-        children.extend(generated(d, &src, &spec, &map, &undrawn)?);
+        children.extend(generated(&mut || d.alloc_id(), &src, &spec, &map, &undrawn)?);
         let id = d.alloc_id();
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
@@ -1076,6 +1110,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn expand(s: &mut Session, p: &Value) -> Result<Value> {
     let id = target(s, p, "shaper.expand")?;
+    // test-lint: allow kept-box the box of a Shaper Group does not hold the original shapes, which are removed
     s.edit_keeping_template_sources("Expand Shaper Group", &[id], |d, sel| {
         let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
         n.extras_mut().shaper = None;
@@ -1101,8 +1136,8 @@ fn holder(d: &Document, source: NodeId) -> Option<NodeId> {
 
 /// Take each of `shapes` (group, original shape) out of its Shaper Group and put it just above that
 /// group; the shapes taken out are selected, alone when `only`, else along with what was
-/// selected. A shape has the text wrap options of its group when the group has some
-/// ([`Node::text_wrap_to_give`]). [`refresh`] then computes each group's result again, or removes a
+/// selected. A shape has the text wrap options of its group when the group has some for it
+/// ([`Node::text_wrap_to_give`], [`Node::gives_text_wrap_to`]). [`refresh`] then computes each group's result again, or removes a
 /// group that holds no shape any more. Construction mode ends when one of those groups was in it.
 fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<()> {
     let sources: Vec<NodeId> = {
@@ -1118,7 +1153,8 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         let before = d.clone();
         d.keep_template_sources(&taken, |d| -> Result<()> {
             for (group, source) in order {
-                let wrap = d.node(group).and_then(|g| g.text_wrap_to_give(d.node(source)));
+                let takes = |g: &&Node| d.node(source).is_some_and(|n| g.gives_text_wrap_to(n));
+                let wrap = d.node(group).filter(takes).and_then(|g| g.text_wrap_to_give(d.node(source)));
                 let node = Node::with_text_wrap(&d.remove(source)?, wrap);
                 let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
                 d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;

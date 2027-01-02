@@ -216,13 +216,31 @@ fn brush_draws(doc: &Document, node: &Node, stroke: &StrokeLayer, brushes: &Brus
 }
 
 /// Checks the path length only if the object, the brushed stroke, and all enclosing groups and
-/// layers are free of visible effects. All other cases count as placing a copy.
+/// layers are free of visible effects. A compound path of plain paths counts each contour, hidden
+/// members included, as its strokes follow them all ([`Node::stroke_path`]). All other cases count as
+/// placing a copy.
 fn scatter_places_copy(doc: &Document, node: &Node, brush: &Brush, art_width: f64, stroke: &StrokeLayer) -> bool {
-    let NodeKind::Path { path, .. } = &node.kind else { return true };
+    let contours: Vec<&PathData> = match &node.kind {
+        NodeKind::Path { path, .. } => vec![path],
+        NodeKind::Compound { children, .. } => {
+            let paths: Option<Vec<_>> = children.iter().map(|member| plain_contour(member)).collect();
+            let Some(paths) = paths else { return true };
+            paths
+        }
+        _ => return true,
+    };
     let mut effects = node.appearance.effects.iter().chain(&stroke.effects);
     effects.any(|effect| effect.visible)
         || ancestor_has_visible_effects(doc, node).unwrap_or_default()
-        || vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke)
+        || contours.iter().any(|path| vectorcraft_brush::scatter_places_copy(brush, art_width, &path.to_bezpath(), stroke))
+}
+
+/// The path of `member` of a compound path, unless a visible effect of its own can change it.
+fn plain_contour(member: &Node) -> Option<&PathData> {
+    let NodeKind::Path { path, .. } = &member.kind else { return None };
+    let appearance = &member.appearance;
+    let mut effects = appearance.effects.iter().chain(appearance.items.iter().flat_map(AppearanceItem::effects));
+    (!effects.any(|effect| effect.visible)).then_some(path)
 }
 
 fn ancestor_has_visible_effects(doc: &Document, node: &Node) -> Option<bool> {
@@ -261,7 +279,7 @@ fn brush_definition_coverage(doc: &Document, kind: &BrushKind, page: Tiles) -> B
     match kind {
         BrushKind::Art(brush) => BrushArtCoverage { body: vectorcraft_brush::art_brush_placeable(brush) && bent(&brush.art), ..Default::default() },
         BrushKind::Scatter(brush) => {
-            let width = vectorcraft_brush::scatter_art_width(brush);
+            let width = vectorcraft_brush::scatter_art_width_in(doc, brush);
             BrushArtCoverage { body: width.is_some() && stamped(&brush.art), scatter_width: width.unwrap_or_default(), ..Default::default() }
         }
         BrushKind::Pattern(brush) => {
@@ -494,22 +512,23 @@ fn keep_enclosed(path: &mut PathData, paint: Coverage) {
     }
 }
 
-/// Object or ancestor paint covers the entire outline. Character paint is local to its run.
+/// Object or ancestor paint covers the entire outline. Character paint is local to its run. `None` when
+/// the text shows an inline graphic, an image glyph or a color glyph, which draw without a painted run too.
 fn painted_glyphs(doc: &Document, text: &TextObject, paint: Coverage, brushes: &BrushCoverage) -> Option<PathData> {
     let text = doc.inline_resolved(text);
     let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
     let runs: Vec<_> =
         if paint == Coverage::None { text.runs.iter().map(|run| character_can_draw(doc, &run.style, brushes.page())).collect() } else { Vec::new() };
     let painted = |run| paint != Coverage::None || runs.get(run) == Some(&true);
-    if layout.inlines.iter().any(|inline| painted(inline.run) && layout.glyphs.get(inline.glyph).is_some_and(|glyph| !glyph.off_path)) {
+    if layout.inlines.iter().any(|inline| layout.glyphs.get(inline.glyph).is_some_and(|glyph| !glyph.off_path)) {
         return None;
     }
     let mut outline = BezPath::new();
-    for glyph in layout.glyphs.iter().chain(&layout.ruby) {
-        if !glyph.off_path && painted(glyph.run) {
-            if glyph.image.is_some() || glyph.colour.is_some() {
-                return None;
-            }
+    for glyph in layout.glyphs.iter().chain(&layout.ruby).filter(|glyph| !glyph.off_path) {
+        if glyph.image.is_some() || glyph.colour.is_some() {
+            return None;
+        }
+        if painted(glyph.run) {
             outline.extend(glyph.outline.iter());
         }
     }

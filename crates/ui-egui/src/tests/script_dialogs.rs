@@ -649,6 +649,20 @@ fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
     }
 }
 
+/// An answer that `ui.dialog.confirm` gives a script's dialog is marked as automation's own, so the
+/// frame that takes it later, which automation does not drive, still knows who gave it.
+#[test]
+fn an_answer_confirmed_by_automation_says_so_when_it_is_taken() {
+    let mut app = app();
+    start(&mut app, "confirm('Go?');");
+    assert!(until_dialog(&mut app));
+    let id = open_id(&app, NOTICE_KIND);
+    assert!(script_run::with_host(&app, |host, ctx| host.confirm_by_id(ctx, id)).unwrap());
+    let taken = script_run::with_host(&app, |host, _| host.take::<ScriptNotice>()).unwrap();
+    let Some(craft::ui::dialog::DialogResult::Ok(answer)) = taken else { panic!("the dialog has an answer") };
+    assert_eq!((answer.answer, answer.automated), ("yes", true));
+}
+
 /// Only the person at the keyboard turns off the external script warning: Yes from automation, set
 /// as the answer or given in a pass automation drives, is refused, the warning stays on and the
 /// question opens again; No is taken from automation.

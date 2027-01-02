@@ -666,6 +666,7 @@ pub(crate) mod tests {
             ("Smaller Steps for X, Y, W and H in Large Units", |app| {
                 app.session.prefs.transform_unit_steps = !app.session.prefs.transform_unit_steps;
             }),
+            ("Right-Click W or H to Choose a Unit", |app| app.session.prefs.size_unit_menu = !app.session.prefs.size_unit_menu),
             ("Trim Inner Stroke Lobes", |app| {
                 app.session.prefs.trim_inner_stroke_lobes = !app.session.prefs.trim_inner_stroke_lobes;
             }),

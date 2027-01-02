@@ -3586,7 +3586,10 @@ impl Interp {
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = Value::Object(o);
                 }
-                self.temp_roots.push(Value::Object(o));
+                // One root for each proxy: a proxy met again has the root of its first visit.
+                if !listed.contains_key(&o) {
+                    self.temp_roots.push(Value::Object(o));
+                }
                 let keys = self.own_keys(o)?;
                 let mut positions = Vec::new();
                 for k in keys {
@@ -3609,7 +3612,10 @@ impl Interp {
                         positions.push(pos);
                     }
                 }
-                held.add(self, LISTED_ENTRY_BYTES)?;
+                // One entry for each proxy, however often the chain comes back to it.
+                if !listed.contains_key(&o) {
+                    held.add(self, LISTED_ENTRY_BYTES)?;
+                }
                 cur = self.get_prototype_of(o)?;
                 let prototype = cur.filter(|&p| self.is_proxy(p));
                 // A proxy met again on the chain keeps the names its earlier visits listed.

@@ -1,0 +1,1 @@
+The Properties panel offers Merge Live Paint only when an object other than the receiving Live Paint group has an outline to merge. A group that holds live type offers Create Outlines among its Quick Actions, as the Type menu does. When a kind of selection already holds 64 Quick Actions, adding a command first drops saved commands that no longer exist.

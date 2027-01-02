@@ -14,7 +14,7 @@ use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::Env;
 
 use crate::i18n::{Lang, LangExt as _};
-use crate::prefs_dialog::moved::{of_command, window_command};
+use crate::prefs_dialog::moved::window_command;
 use crate::{VectorcraftApp, menus};
 
 mod panel_options;
@@ -230,9 +230,14 @@ pub(crate) fn listed_engine_commands() -> impl Iterator<Item = &'static vectorcr
     })
 }
 
-/// The UI commands that are no result of their own ([`drafts`] tells why).
-const UI_SKIPPED: [&str; 5] =
-    ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE, crate::shortcuts::switches::TOGGLE, crate::shortcuts::switches::WHILE_HELD];
+/// Lists UI command `id` unless it is the palette toggle, sets the size of the Libraries panel's thumbnails, which its
+/// panel menu picks, only returns a value, or its params doc names a field the caller must supply to run the command's
+/// named action.
+fn lists_ui_command(id: &str) -> bool {
+    ![PALETTE_TOGGLE, crate::panels::libraries::THUMBNAILS].contains(&id)
+        && !crate::shortcut_editor::UI_ANSWERS.contains(&id)
+        && !crate::shortcut_editor::ui_command_needs_params(id)
+}
 
 /// The palette's results before their names are made distinct: every listed engine command and
 /// plug-in command, UI command, tool, panel and Effect menu item.
@@ -244,13 +249,9 @@ fn drafts() -> Vec<Draft> {
     for c in vectorcraft_engine::cmd::plugin::command_specs() {
         out.push(Draft { plugin_command: true, ..Draft::new(&c.menu.join(" › "), c.label, c.id.to_string()) });
     }
-    // `plugin.dialog` runs nothing without an id: [`named_drafts`] lists each filter instead. A
-    // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
-    // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
-    // engine command's id, takes that command's menu path, so a search for the path still finds it.
-    // A UI command that only answers when it runs with no params is no result either, nor are the two that only a row of
-    // Keyboard Shortcuts gives their params.
-    for c in menus::UI_COMMANDS.iter().filter(|c| !UI_SKIPPED.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
+    // A UI command that wraps an engine command, or has an engine command's id, takes that command's menu path, so a
+    // search for the path still finds it.
+    for c in menus::UI_COMMANDS.iter().filter(|c| lists_ui_command(c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -957,9 +958,9 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
 }
 
 /// Can a toolbar made with New Toolbar hold the result `id` as a command button now: is it a
-/// palette result other than a tool, and not a UI command that fails without params a click does
-/// not give ([`crate::shortcut_editor::ui_command_needs_params`]: `toolbar.addTool` needs a
-/// `tool`)? The ids are listed again when the plug-ins change, not on every call.
+/// palette result other than a tool? A click gives no params, as a pick does, so a command that no
+/// pick can run ([`lists_ui_command`]) is no button. The ids are listed again when the plug-ins
+/// change, not on every call.
 pub(crate) fn is_command(id: &str) -> bool {
     type Ids = (u64, Arc<std::collections::HashSet<String>>);
     static IDS: std::sync::Mutex<Option<Ids>> = std::sync::Mutex::new(None);
@@ -970,10 +971,7 @@ pub(crate) fn is_command(id: &str) -> bool {
     let kept = IDS.lock().ok().and_then(|ids| ids.as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()));
     let ids = kept.unwrap_or_else(|| {
         let filters: Vec<String> = crate::shortcut_editor::filter_items().iter().map(|f| format!("plugin:{}", f.id)).collect();
-        let ids = drafts()
-            .into_iter()
-            .map(|d| d.id)
-            .filter(|id| !id.starts_with("tool:") && id != menus::TODO && !crate::shortcut_editor::ui_command_needs_params(id));
+        let ids = drafts().into_iter().map(|d| d.id).filter(|id| !id.starts_with("tool:") && id != menus::TODO);
         let ids: Arc<std::collections::HashSet<String>> = Arc::new(ids.chain(filters).collect());
         if let Ok(mut kept) = IDS.lock() {
             *kept = Some((key, ids.clone()));
@@ -1003,7 +1001,8 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 /// paths of panels and `window.` commands are searched. The build key includes the menu layout, so a layout change
 /// rebuilds the index. When the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
 /// labels are searched. The options of the panels are read again when the palette opens and when the
-/// menus' states change while it is open, and the index is made again only when their names change.
+/// menus' states or, with settings listed, the preferences change while it is open, and the index is made again only when their
+/// names change.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
@@ -1011,6 +1010,7 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         Some((kept, built)) if kept == key => built,
         _ => {
             app.canvas.palette_options = Some(app.menus.states.revision());
+            app.canvas.palette_prefs = app.session.prefs.search_finds_settings.then(|| Box::new(app.session.prefs.clone()));
             Arc::new(build(app, ui))
         }
     };
@@ -1034,8 +1034,14 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
         renamed = true;
     }
     let states_now = Some(app.menus.states.revision());
-    if app.ui.palette_open && app.canvas.palette_options != states_now {
+    // The menus' states do not follow every preference that a row shows.
+    let prefs = &app.session.prefs;
+    let prefs_changed = prefs.search_finds_settings && app.canvas.palette_prefs.as_deref() != Some(prefs);
+    if app.ui.palette_open && (app.canvas.palette_options != states_now || prefs_changed) {
         app.canvas.palette_options = states_now;
+        if prefs_changed {
+            app.canvas.palette_prefs = Some(Box::new(app.session.prefs.clone()));
+        }
         let options = panel_options::rows(app, ui.ctx(), &built.entries, &built.by_id);
         let b = Arc::make_mut(&mut built);
         renamed |= !panel_options::same_names(&b.options, &options);
@@ -1224,6 +1230,7 @@ pub(crate) fn refusal(app: &VectorcraftApp, command: &CommandRef) -> Option<Stri
 pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if !app.ui.palette_open {
         app.canvas.palette_options = None;
+        app.canvas.palette_prefs = None;
         return;
     }
     let built = kept_build(app, ui);
@@ -1240,11 +1247,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let before = recent_commands.clone();
     let shown =
         CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
-    // A setting picked is listed among the recent picks as its panel, as the other settings of a panel are.
-    if let Some(setting) = recent_commands.first().filter(|command| of_command(command).is_some()) {
-        let panel = window_command(setting);
+    // A setting picked is listed among the recent picks as its panel or Preferences page, as the other settings of a
+    // panel are.
+    if let Some(window) = recent_commands.first().map(window_command).filter(|window| recent_commands.first() != Some(window)) {
         *recent_commands = before;
-        CommandPalette::remember(recent_commands, panel);
+        CommandPalette::remember(recent_commands, window);
     }
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;
@@ -1819,8 +1826,6 @@ mod tests {
             ("window.brushLibrary.other", "Window › Brush Libraries › Other Library…"),
             ("type.fitHeadline", "Type › Fit Headline (type.fitHeadline)"),
             ("text.fitHeadline", "Type › Fit Headline (text.fitHeadline)"),
-            ("ui.action.play", "Play Action (ui.action.play)"),
-            ("ui.action.playAt", "Play Action (ui.action.playAt)"),
             ("ui.batchDialog", "Batch…"),
             ("ui.flattenerPreview", "Flattener Preview"),
         ] {
@@ -2129,18 +2134,40 @@ mod tests {
         assert!(app.ui.status.contains("agents can't use this window"), "{}", app.ui.status);
     }
 
-    /// The UI commands that open an engine command's dialog or ask first are still listed, and the
-    /// engine commands they wrap are not.
+    /// The UI commands that open an engine command's dialog or ask first are listed, and the engine
+    /// commands they wrap are not. A UI command that needs a param a pick does not give is no result.
+    /// Rotate View, which opens its dialog without the angle, is one, and so are the commands whose
+    /// params are all optional.
     #[test]
     fn the_wrapping_ui_commands_stay_listed() {
         let ids: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
         for (engine, ui) in WRAPPED {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
+        for id in [
+            "ui.panelView",
+            "toolbar.addTool",
+            "plugin.dialog",
+            "window.swatchLibrary",
+            "ui.colorGuideLimit",
+            crate::shortcuts::switches::TOGGLE,
+            crate::scripts_menu::COMMAND,
+        ] {
+            assert!(menus::UI_COMMANDS.iter().any(|c| c.0 == id), "{id} is a UI command");
+            assert!(!ids.contains(id), "{id} needs a param");
+        }
+        for id in ["view.rotate", "ui.copyScriptConsole", "ui.foldPreview", "ui.rename"] {
+            assert!(ids.contains(id), "{id} runs without params");
+        }
+        let failing: Vec<&String> = ids.iter().filter(|id| crate::shortcut_editor::ui_command_needs_params(id)).collect();
+        assert_eq!(failing, [""; 0], "results that need a param");
         let answers = crate::shortcut_editor::UI_ANSWERS;
-        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !UI_SKIPPED.contains(c) && !answers.contains(c)).collect();
-        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - UI_SKIPPED.len() - answers.len(), "each skipped command is a UI command");
-        assert!(kept.iter().all(|c| ids.contains(*c)));
+        let missing: Vec<&str> = menus::UI_COMMANDS
+            .iter()
+            .map(|c| c.0)
+            .filter(|id| !ids.contains(*id) && *id != PALETTE_TOGGLE && !answers.contains(id) && !crate::shortcut_editor::ui_command_needs_params(id))
+            .collect();
+        assert_eq!(missing, [""; 0], "commands that run without params and are no result");
     }
 
     /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick

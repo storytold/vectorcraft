@@ -10,8 +10,9 @@ use vectorcraft_doc::hit::drawn_as_stored;
 use vectorcraft_doc::{NodeId, Selection};
 
 use crate::direct::Masks;
+use crate::guides::DrawSnap;
 use crate::pen;
-use crate::{Cursor, Overlay, ToolContext};
+use crate::{ContinuedEnd, Cursor, Overlay, ToolContext};
 
 /// The key of the option.
 pub(crate) const OPTION: &str = "join";
@@ -44,6 +45,15 @@ impl PathEnd {
             v["subpath"] = json!(self.subpath);
         }
         v
+    }
+
+    /// This end as [`crate::Tool::continued_end`] gives it, with the subpath's other end where it was
+    /// before the drawing's previews.
+    pub fn continued(&self, cx: &ToolContext) -> Option<ContinuedEnd> {
+        let doc = cx.interaction_doc.unwrap_or(cx.doc);
+        let anchors = &doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?.anchors;
+        let other = if self.at_first { anchors.last() } else { anchors.first() }?.p;
+        Some(ContinuedEnd { path: self.id, subpath: self.subpath, other })
     }
 
     /// The other end of the subpath; none for a subpath of one anchor, and for an end that a clipping
@@ -153,6 +163,21 @@ impl JoinEnds {
         self.start
     }
 
+    /// The end held by a press or click, or the path the drawn line or arc joins.
+    pub fn continued(&self, cx: &ToolContext, drawn: Option<(Point, Point)>) -> Option<ContinuedEnd> {
+        let (start, end) = drawn.map_or((self.start, None), |(from, to)| self.named_ends(from, to));
+        let mut continued = start.or(end)?.continued(cx)?;
+        // A join that removes an earlier subpath shifts the continued subpath by one.
+        if let (Some(start), Some(end), Some(before)) = (start, end, cx.interaction_doc)
+            && start.id == end.id
+            && end.subpath < start.subpath
+            && cx.doc.node(start.id)?.path_data()?.subpaths.len() < before.node(start.id)?.path_data()?.subpaths.len()
+        {
+            continued.subpath -= 1;
+        }
+        Some(continued)
+    }
+
     /// The end under the pointer.
     pub fn landing(&self) -> Option<Landing> {
         self.landing
@@ -167,6 +192,15 @@ impl JoinEnds {
             self.start = [raw, snapped].into_iter().filter(|_| places_start).find_map(|p| end_near(cx, p, None));
         }
         self.start
+    }
+
+    /// The path that a press at `raw` would continue ([`Self::press`]), by an end at the pointer or else
+    /// where the last hover of `snap` put it.
+    pub fn continues(&self, cx: &ToolContext, raw: Point, snap: &DrawSnap) -> Option<NodeId> {
+        if !self.on {
+            return None;
+        }
+        snap.end_places(cx, raw, reach(cx)).find_map(|p| end_near(cx, p, None)).map(|end| end.id)
     }
 
     /// The drawing continues `end`, which the tool found itself.
@@ -205,21 +239,24 @@ impl JoinEnds {
         self.landing
     }
 
-    /// Adds `join` to `params` of a line or arc from `from` to `to` that starts or ends on one of the
-    /// ends found, with `joinStart` and `joinEnd` naming those it is on. One without a length joins
-    /// nothing.
-    pub fn name_ends(&self, cx: &ToolContext, from: Point, to: Point, params: &mut Value) {
+    /// The path ends that a line or arc from `from` to `to` joins.
+    fn named_ends(&self, from: Point, to: Point) -> (Option<PathEnd>, Option<PathEnd>) {
         if !self.on || from.distance(to) < SAME {
-            return;
+            return (None, None);
         }
-        // The ends' subpaths are those of the paths as they were before the drawing's previews.
-        let before = ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), ..*cx };
         let start = self.start.filter(|s| s.at.distance(from) < SAME);
         let end = self.landing.filter(|l| l.at().distance(to) < SAME).and_then(|l| match l {
             // Only a path that is continued closes.
             Landing::Closes(at) => start.map(|s| PathEnd { at_first: !s.at_first, at, ..s }),
             Landing::Joins(end) => Some(end),
         });
+        (start, end)
+    }
+
+    /// Names the path ends the preview joins, using their indices before the preview.
+    pub fn name_ends(&self, cx: &ToolContext, from: Point, to: Point, params: &mut Value) {
+        let (start, end) = self.named_ends(from, to);
+        let before = ToolContext { doc: cx.interaction_doc.unwrap_or(cx.doc), ..*cx };
         for (key, end) in [("joinStart", start), ("joinEnd", end)] {
             if let Some(end) = end {
                 params[OPTION] = json!(true);

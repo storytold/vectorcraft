@@ -1,13 +1,15 @@
 //! The raised surfaces of Texture › Craquelure, Mosaic Tiles and Patchwork.
 //!
 //! Craquelure and Mosaic Tiles paint the object on a surface as high as its colours are bright, with
-//! cracks or grout sunk into it, lit from the top of the page: what falls away downwards turns dark
-//! and what rises downwards turns bright. The cracks, tiles and squares lie in document space
-//! around the object's centre, as every Texture pattern does, and the object keeps its outline.
+//! cracks or grout sunk into it, lit from the top: what falls away downwards turns dark and what
+//! rises downwards turns bright. The cracks, tiles and squares lie in document space around the
+//! object's centre, as every Texture pattern does, and the object keeps its outline. The top is that
+//! of the page, or the way a later Transform effect turns it, with the pattern
+//! ([`PixelSpace::carried`]).
 
 use std::collections::HashMap;
 
-use craft_geom::Point;
+use craft_geom::{Point, Vec2};
 
 use super::pixelate::{Around, Place, cell, rand, value_noise};
 use super::texture::{premultiply, straight};
@@ -178,36 +180,72 @@ fn whole_means(src: &[f32], out: &mut [f32], len: usize, r: usize) {
     }
 }
 
+/// The value of `v` (`w` × `h` pixels) that lies `by` pixels from the center of pixel (`x`, `y`),
+/// between the four around it, with white (1) past the raster.
+fn between(v: &[f32], (w, h): (usize, usize), (x, y): (usize, usize), by: Vec2) -> f64 {
+    let at = |x: i64, y: i64| {
+        let inside = usize::try_from(x).ok().filter(|x| *x < w).zip(usize::try_from(y).ok().filter(|y| *y < h));
+        f64::from(inside.and_then(|(x, y)| v.get(y * w + x)).copied().unwrap_or(1.0))
+    };
+    let (left, top) = (by.x.floor(), by.y.floor());
+    let (fx, fy) = (by.x - left, by.y - top);
+    let (i, j) = ((x as i64).saturating_add(left as i64), (y as i64).saturating_add(top as i64));
+    if fx == 0.0 && fy == 0.0 {
+        return at(i, j);
+    }
+    let (right, below) = (i.saturating_add(1), j.saturating_add(1));
+    let row = |j: i64| at(i, j) * (1.0 - fx) + at(right, j) * fx;
+    row(j) * (1.0 - fy) + row(below) * fy
+}
+
+/// The most places on each side of a pixel that [`means_along`] reads.
+const MOST_BESIDE: f64 = 8.0;
+
+/// The mean of `v` (`w` × `h` pixels of `px` points) along a line through each pixel, `length` points
+/// long, that runs `way` pixels a point: that of an odd number of places on it about a pixel apart,
+/// or farther where the line is longer than 17 pixels.
+fn means_along(v: &[f32], (w, h): (usize, usize), way: Vec2, length: f64, px: f64) -> Vec<f32> {
+    let beside = (0.5 * (length / px - 1.0)).round().clamp(0.0, MOST_BESIDE) as i32;
+    if beside == 0 {
+        return v.to_vec();
+    }
+    let places = f64::from(2 * beside + 1);
+    let ways: Vec<Vec2> = (-beside..=beside).map(|n| way * (f64::from(n) * length / places)).collect();
+    let mean = |k: usize| ways.iter().map(|by| between(v, (w, h), (k % w, k / w), *by)).sum::<f64>() / places;
+    (0..v.len()).map(|k| mean(k) as f32).collect()
+}
+
 /// Light a surface `high` over the pixels (0..1 each, as high as white where there is no art) from
-/// the top of the page as strongly as `gain` says, and give each pixel the value it shows in its
-/// own hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
+/// the top of `place` as strongly as `gain` says, and give each pixel the value it shows in its own
+/// hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
 /// pattern scaled below the smallest the dialog offers. The surface and the light change a tone as
 /// much as [`takes`] says; its neighbours are lit by the whole surface.
 fn light_from_above(px: &mut [[u8; 4]], space: &PixelSpace, place: &Place, value: &[f32], high: &[f32], (gain, point): (f64, f64)) {
     let (w, h) = (place.w, place.h);
     let (across, step) = (ACROSS * point, STEP * point);
-    // The box each side of the slope covers: `across` along the page's x, `step` along its y.
-    let [a, b, c, d, _, _] = place.to_px.as_coeffs();
-    let half = |x: f64, y: f64| (0.5 * (x.abs() * across + y.abs() * step - 1.0)).round();
-    let mean = means(high, w, h, (half(a, c), half(b, d)));
-    // One step down the page, at least a pixel.
+    // One step down the pattern, at least a pixel.
     let k = step.max(place.px);
-    let (dx, dy) = ((c * k).round() as i64, (d * k).round() as i64);
+    // The box each side of the slope covers, `across` along the pattern's x and `step` along its y, and
+    // the pixels from its middle to the pixel it shades.
+    let [a, b, c, d, _, _] = place.to_px.as_coeffs();
+    let (right, down) = (Vec2::new(a, b), Vec2::new(c, d));
+    let (mean, ahead) = if a.abs().min(b.abs()) <= 1e-9 * a.abs().max(b.abs()) {
+        // The pattern's axes are those of the pixels.
+        let half = |x: f64, y: f64| (0.5 * (x.abs() * across + y.abs() * step - 1.0)).round();
+        (means(high, w, h, (half(a, c), half(b, d))), Vec2::new((c * k).round(), (d * k).round()))
+    } else {
+        let wide = means_along(high, (w, h), right, across, place.px);
+        (means_along(&wide, (w, h), down, step, place.px), down * k)
+    };
     // Three points across add up, as three pixels do at 72 ppi.
     let gain = ACROSS * gain * step / k;
-    let at = |x: i64, y: i64| {
-        // White lies past the raster's edge too.
-        let inside = usize::try_from(x).ok().filter(|x| *x < w).zip(usize::try_from(y).ok().filter(|y| *y < h));
-        f64::from(inside.and_then(|(x, y)| mean.get(y * w + x)).copied().unwrap_or(1.0))
-    };
     place.each(px, |x, y, p| {
         let i = y * w + x;
         let (Some(v), Some(own)) = (value.get(i), high.get(i)) else { return };
         if p[3] == 0 {
             return;
         }
-        let (x, y) = (x as i64, y as i64);
-        let slope = at(x + dx, y + dy) - at(x - dx, y - dy);
+        let slope = between(&mean, (w, h), (x, y), ahead) - between(&mean, (w, h), (x, y), -ahead);
         let tone = f64::from(*v);
         let shown = (tone + (f64::from(*own) - tone + gain * slope) * takes(space, tone)).clamp(0.0, 1.0) as f32;
         // Near black a colour has no hue to speak of: the light added to it is white.

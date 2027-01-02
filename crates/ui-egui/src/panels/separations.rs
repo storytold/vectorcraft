@@ -22,12 +22,17 @@ use craft::ui::contract::{
 };
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::{List, ListRow, ThumbSize, ToggleCell};
+use craft::ui::list::{LabelLeast, List, ListRow, ThumbSize, ToggleCell};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::runtime::env::Label;
+#[cfg(not(target_arch = "wasm32"))]
+use craft::{
+    behavior::Proposal,
+    ui::{runtime::env::Env, style::StyleCx},
+};
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Policy, ProfileKind};
@@ -302,6 +307,32 @@ fn announce_added_plates(ctx: &egui::Context, names: &[String]) {
     announce(ctx, text, Politeness::Polite);
 }
 
+/// The list row of `row` with what its name column holds: the name, the chip and the menu of a plate.
+fn named_row(row: &PlateRow) -> ListRow<'static> {
+    let named = ListRow::new(row.shown.clone()).label_least(LabelLeast::Short);
+    let Some(ink) = row.chip else { return named };
+    named.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
+        painter.painter.rect_filled(rect, 2.0, ink);
+    })
+}
+
+/// The widths of the name and the Ink Coverage columns for `rows` in the room of `ui`. The names take the width they
+/// need, and Ink Coverage takes the rest. Names too wide for the room are cut there, beside a column that still holds a
+/// percentage.
+#[cfg(not(target_arch = "wasm32"))]
+fn column_widths(ui: &Ui, rows: &[PlateRow]) -> (ColumnWidth, ColumnWidth) {
+    let control = StyleCx::of_env(ui.ctx(), &Env::of(ui)).control();
+    // The eye's column is a control and its gap wide, and a list's columns are at least two controls wide. A second gap
+    // allows for rounding.
+    let others = 3.0 * control.height + 2.0 * control.gap;
+    let names = rows.iter().map(|row| named_row(row).measure_in(ui, Proposal::Ideal).x).fold(0.0, f32::max);
+    if names + others <= ui.available_width() {
+        (ColumnWidth::Content, ColumnWidth::fill(1.0))
+    } else {
+        (ColumnWidth::fill(1.0), ColumnWidth::fill(0.0))
+    }
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut v = proof::view();
@@ -344,17 +375,21 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         visible: v.shows_plate(&p.name),
     }));
     let rows = Plates(rows);
-    let columns = vec![
-        ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye")),
-        ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0)),
-        #[cfg(not(target_arch = "wasm32"))]
-        ColumnSpec::new(COVERAGE, tl!("Ink Coverage"), ColumnWidth::Content),
-    ];
+    let eye = ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye"));
+    #[cfg(target_arch = "wasm32")]
+    let columns = vec![eye, ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
+    #[cfg(not(target_arch = "wasm32"))]
+    let columns = {
+        let (name, coverage) = column_widths(ui, &rows.0);
+        // The heading can be cut, so its tooltip shows it whole.
+        let coverage = ColumnSpec::new(COVERAGE, tl!("Ink Coverage"), coverage).tip(tl!("Ink Coverage"));
+        vec![eye, ColumnSpec::new(NAME, Label::Empty, name), coverage]
+    };
     // Disabled while the preview is off: the eyes then take no press and the rows read dim.
     let out = List::new(tl!("Plates"))
         .id(ui.scope_id().with(("plates", document)))
         .select(SelectMode::None)
-        .sizing(Sizing::Content)
+        .sizing(Sizing::FillWidth)
         .natural_height(true)
         .enabled(on)
         .columns(columns)
@@ -362,12 +397,8 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             let Some(row) = rows.0.get(item.at) else { return ListRow::new(Label::Empty) };
             let tooltip =
                 if key.is_none() { tl!("Show all plates") } else { tl!("Show/hide plate (Alt-click: only this plate; Alt-click again: all plates)") };
-            let mut list_row = ListRow::new(row.shown.clone()).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
-            if let Some(ink) = row.chip {
-                list_row = list_row.row_menu().thumb(ThumbSize::Small, move |painter, rect| {
-                    painter.painter.rect_filled(rect, 2.0, ink);
-                });
-            }
+            #[cfg_attr(target_arch = "wasm32", expect(unused_mut, reason = "the web build has no Ink Coverage cell to add"))]
+            let mut list_row = named_row(row).toggle(ToggleCell::eye(EYE, row.visible).tooltip(tooltip));
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(percent) = item.at.checked_sub(1).and_then(|i| coverage.as_ref()?.get(i).copied().flatten()) {
                 list_row = list_row.cell(COVERAGE, format!("{percent:.0}%"));
@@ -536,7 +567,7 @@ fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Asks for an ICC profile file, off the UI thread; the answer loads it.
 fn load_profile(app: &mut VectorcraftApp) {
-    let request = PickRequest::open("profile").filter("ICC Profiles", &["icc", "icm"]);
+    let request = PickRequest::open("profile").filter(crate::file_asks::filter_name(crate::i18n::current(), "ICC Profiles"), &["icc", "icm"]);
     // The answer comes later; what `ask` returns now is only the pending marker.
     let _ = ask(app, request, Owner::Free, |app, picked| match picked {
         Picked::Paths(paths) => match paths.first() {
@@ -846,6 +877,54 @@ mod tests {
         };
         assert!(shown(&after), "a sample taken after the read is shown");
         assert!(!shown(&before), "the percentages of the saved preview are not");
+    }
+
+    /// In a docked panel's default width every plate name is whole, and so are the percentages beside them. The names
+    /// take their room before the Ink Coverage heading does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn plate_names_are_whole_beside_the_ink_coverage() {
+        // Plate visibility belongs to the process-wide proof view.
+        if !crate::testing::in_own_process("panels::separations::tests::plate_names_are_whole_beside_the_ink_coverage") {
+            return;
+        }
+        const ROOM: egui::Vec2 = egui::vec2(234.0, 600.0);
+        const PROCESS: [&str; 5] = ["CMYK", "Cyan", "Magenta", "Yellow", "Black"];
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.separationsPreview", json!({"on": true})).unwrap();
+        let mut panel = Panel::new(app, plates_section);
+        panel.room(ROOM);
+        panel.frame();
+        panel.frame();
+        panel.assert_whole(&PROCESS, ROOM.x);
+        panel.assert_whole(&["Ink Coverage"], ROOM.x);
+
+        // Adds spot ink `name`, shows a sample with 60% of it and 100% of each other ink, and checks the row of `name`.
+        let with_spot = |panel: &mut Panel, name: &str| {
+            let ink = json!({"name": name, "color": {"c": 0, "m": 60, "y": 100, "k": 0}, "spot": true});
+            panel.app().run("swatch.new", ink).unwrap();
+            panel.app().hover_doc = Some(craft_geom::Point::new(10.0, 10.0));
+            let point = ink_point(&panel.app(), &proof::view()).unwrap();
+            let sample = point.plates.iter().map(|plate| Some(if plate == name { 60.0 } else { 100.0 })).collect();
+            let id = ink_readout_id(panel.ctx());
+            panel.ctx().data_mut(|data| data.insert_temp(id, InkReadout::Sampled(point, Arc::new(sample))));
+            panel.frame();
+            panel.frame();
+            panel.assert_whole(&PROCESS, ROOM.x);
+            panel.assert_whole(&["100%", "60%"], ROOM.x);
+            let (row, percent) = (panel.painted(&format!("{name} (spot)")), panel.painted("60%"));
+            assert_eq!((row.len(), percent.len()), (1, 1), "one row of {name}: {:?}", panel.texts());
+            assert!((row[0].center().y - percent[0].center().y).abs() < 4.0, "the percentage is on the row of {name}: {row:?} {percent:?}");
+        };
+        with_spot(&mut panel, "Gloss");
+        panel.assert_whole(&["Gloss (spot)"], ROOM.x);
+
+        // A name longer than the panel is cut beside its percentage.
+        let long = "Transparent High Gloss Overprint Varnish 2";
+        with_spot(&mut panel, long);
+        assert!(panel.elided(&format!("{long} (spot)")), "the long name is cut: {:?}", panel.texts());
+        panel.assert_whole(&["Gloss (spot)"], ROOM.x);
     }
 
     #[test]

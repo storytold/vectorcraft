@@ -1827,6 +1827,131 @@ fn the_tangent_circle_tool_adding_points_draws_behind_the_selection() {
     assert!(p == q && c + 1 == o, "the circle is right behind the selected line: {c} and {o}");
 }
 
+/// The Tangent Circle tool draws on the current layer, also when Add Points to Existing Paths puts
+/// back a selection on another layer, and shows the warning of an anchor point that expands Live
+/// Corners.
+#[test]
+fn the_tangent_circle_tool_adding_points_keeps_the_layer_and_shows_the_warning() {
+    let mut s = session();
+    let selected = line(&mut s, &[(100.0, 280.0), (300.0, 280.0)], false);
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    s.execute("object.setLiveShape", &json!({"radius": 40})).unwrap();
+    line(&mut s, &[(250.0, 20.0), (250.0, 200.0)], false);
+    s.execute("layer.new", &json!({"top": true})).unwrap();
+    let top = s.doc().unwrap().doc.layers[1].id;
+    select(&mut s, &[selected]);
+    s.execute("layer.setCurrent", &json!({"id": top.0})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    // The middle of the top right corner's curve, 40 pt from (160, 140), and the line beside it.
+    let reach = 40.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let (x, y) = (160.0 + reach, 140.0 - reach);
+    let mut shown = vec![];
+    for (kind, x, y) in [(PointerKind::Down, x, y), (PointerKind::Up, x, y), (PointerKind::Down, 250.0, 86.0), (PointerKind::Up, 250.0, 86.0)] {
+        shown = s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    let st = s.doc().unwrap();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert_eq!((st.doc.layer_containing(circle), st.current_layer()), (Some(top), Some(top)));
+    assert_eq!(st.highlighted_rows(), [top]);
+    assert!(shown.iter().any(|r| matches!(r, crate::UiRequest::Status(w) if w.contains("Live Corners"))), "{shown:?}");
+}
+
+/// Add Points to Existing Paths splits a path just drawn on a locked artboard, and Draw Behind still puts the circle
+/// behind it: the selection put back keeps it editable.
+#[test]
+fn the_tangent_circle_tool_adding_points_splits_new_art_on_a_locked_artboard() {
+    let mut s = session();
+    let below = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+    s.execute("artboard.setProps", &json!({"index": 0, "height": 120})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    assert!(s.doc().unwrap().selection.new_art.contains(&new));
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let view = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("tangentCircle", view).unwrap();
+    s.set_tool_option("addPoints", &json!(true));
+    let undo = steps(&s);
+    for (kind, x, y) in
+        [(PointerKind::Down, 150.0, 101.0), (PointerKind::Up, 150.0, 101.0), (PointerKind::Down, 200.0, 139.0), (PointerKind::Up, 200.0, 139.0)]
+    {
+        s.pointer(&PointerEvent::new(kind, x, y), view).unwrap();
+    }
+    assert_eq!((path(&s, new).anchor_count(), path(&s, below).anchor_count(), steps(&s)), (3, 3, undo + 1));
+    let st = s.doc().unwrap();
+    let order: Vec<NodeId> = st.doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+    let [circle] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
+    assert_eq!(order, [below, circle, new]);
+}
+
+/// A batch step that puts the selection back keeps only the art editable on a locked artboard that was new when the
+/// batch started. Anywhere else `restoredNewArt` is an unknown parameter.
+#[test]
+fn a_batch_restores_only_art_that_was_new_when_it_started() {
+    let mut s = session();
+    let old = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = line(&mut s, &[(100.0, 140.0), (300.0, 140.0)], false);
+    let step = |id: NodeId| json!({"command": "select.set", "params": {"ids": [id.0], "restoredNewArt": [id.0]}});
+    let restore = |id: NodeId| {
+        let mut step = step(id);
+        step["restoredSelection"] = json!(true);
+        json!({"commands": [{"command": "select.none", "params": {}}, step]})
+    };
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (st.selection.objects.clone(), st.doc.is_editable(old), st.doc.is_editable(new))
+    };
+
+    for (command, params) in [("command.batch", json!({"commands": [step(new)]})), ("select.set", step(new)["params"].clone())] {
+        match s.execute(command, &params) {
+            Err(crate::EngineError::BadParams { cmd, msg }) => {
+                assert_eq!((cmd.as_str(), msg.as_str()), ("select.set", "unknown parameter `restoredNewArt`; the command takes: ids"));
+            }
+            other => panic!("{command}: {other:?}"),
+        }
+        assert_eq!(state(&s), (vec![new], false, true), "{command}");
+    }
+
+    s.execute("command.batch", &restore(new)).unwrap();
+    assert_eq!(state(&s), (vec![new], false, true));
+    // Other art fails the batch, and so does a malformed list before the first step runs: nothing is left of either.
+    let journaled = s.journal.len();
+    let refused = s.execute("command.batch", &restore(old)).unwrap_err().to_string();
+    assert!(refused.ends_with(&format!("object {} was not new art when the batch started", old.0)), "{refused}");
+    let mut malformed = restore(new);
+    malformed["commands"][1]["params"]["restoredNewArt"] = json!(["new"]);
+    let error = s.execute("command.batch", &malformed).unwrap_err();
+    assert!(matches!(&error, crate::EngineError::BadParams { cmd, .. } if cmd == "select.set"), "{error:?}");
+    assert_eq!((state(&s), s.journal.len()), ((vec![new], false, true), journaled));
+
+    // A type selection that adds to the current one restores nothing.
+    let adding = json!({"commands": [
+        {"command": "select.typePath", "params": {"ids": [new.0], "mode": "add", "restoredNewArt": [new.0]}, "restoredSelection": true}
+    ]});
+    let error = s.execute("command.batch", &adding).unwrap_err().to_string();
+    assert!(error.contains("unknown parameter `restoredNewArt`"), "{error}");
+}
+
+/// Revert keeps a document's id, but its art is no longer the art that was new when the batch started.
+#[test]
+fn a_batch_restores_no_new_art_after_a_revert() {
+    let mut s = session();
+    let dir = vectorcraft_testkit::TempDir::new("restored-new-art-revert");
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    let new = line(&mut s, &[(100.0, 100.0), (300.0, 100.0)], false);
+    s.execute("document.save", &json!({"path": dir.join("new.vectorcraft").to_string_lossy()})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [new.0], "name": "Changed after the save"})).unwrap();
+    assert!(s.doc().unwrap().selection.new_art.contains(&new));
+    let revert = json!({"commands": [
+        {"command": "file.revert", "params": {}},
+        {"command": "select.set", "params": {"ids": [new.0], "restoredNewArt": [new.0]}, "restoredSelection": true}
+    ]});
+    let refused = s.execute("command.batch", &revert).unwrap_err().to_string();
+    assert!(refused.ends_with(&format!("object {} was not new art when the batch started", new.0)), "{refused}");
+}
+
 #[test]
 fn divide_into_dashes_cuts_a_path_into_open_pieces_keeping_its_look() {
     let mut s = session();

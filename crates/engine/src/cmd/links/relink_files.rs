@@ -7,14 +7,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
-use vectorcraft_doc::{Document, LinkInfo, NodeId, NodeKind, PageBox};
+use vectorcraft_doc::{Document, LinkInfo, LinkedPixels, NodeId, NodeKind, PageBox};
 
 use super::super::fileio;
 use super::super::place::{dcs, document};
 use super::super::{EngineError, Result, Session, bad};
 use super::{
-    EmbedLinks, FileRead, LinkGiven, PlateNames, RasterImage, RelinkImageGroups, ShownInks, ids_json, is_eps_postscript, link_given, link_info,
-    linked, linked_image, relink_plan, rename_link_image, same_link, stays_image, stored, str_param, with_brush_art,
+    EmbedLinks, FileRead, LinkGiven, PlateNames, RasterImage, RelinkImageGroups, ids_json, is_eps_postscript, link_given, link_info, linked,
+    newly_linked_image, relink_plan, rename_link_image, same_link, stays_image, stored, str_param, with_brush_art,
 };
 
 const CMD: &str = "links.relink";
@@ -167,11 +167,11 @@ impl RelinkTarget {
         }
         let mut images = BTreeMap::new();
         let mut profile_note = None;
-        if let Some((img, note)) = image {
+        if let Some((img, pixels, note)) = image {
             profile_note = note;
             // Each mapping is checked separately, so a narrower call only sees its own errors.
             for names in &wanted.image_names {
-                let mapped = LinkInfo { plate_names: names.clone(), ..link.clone() };
+                let mapped = LinkInfo { plate_names: names.clone(), pixels: pixels.clone(), ..link.clone() };
                 let read = rename_link_image((mapped, img.clone())).map_err(RelinkFailure::from);
                 images.insert(names.clone(), read);
             }
@@ -179,25 +179,25 @@ impl RelinkTarget {
         Ok(RelinkFile { link, bytes: self.copied.then(|| Arc::clone(bytes)), kind, images, image_failure, profile_note, pages })
     }
 
+    /// The image, what its link says of its colors, and the note about the profile its inks show through.
     fn read_image(
         &self,
         bytes: &Arc<Vec<u8>>,
         policies: &fileio::ImagePolicies,
-    ) -> std::result::Result<(RasterImage, Option<String>), RelinkFailure> {
+    ) -> std::result::Result<(RasterImage, LinkedPixels, Option<String>), RelinkFailure> {
         let path = self.path.as_str();
-        let read = cms::with_active(Arc::clone(policies.color_settings()), || linked_image(bytes, Some(path), Some(&ShownInks::taken_in(policies))));
-        let mut img = read.map_err(|e| match e {
+        let read = cms::with_active(Arc::clone(policies.color_settings()), || newly_linked_image(bytes, path, policies));
+        let (img, pixels, note) = read.map_err(|e| match e {
             EngineError::Cancelled => RelinkFailure::from(EngineError::Cancelled),
             e => RelinkFailure { not_an_image: !fileio::is_raster_image(bytes) && !dcs::is_dcs(bytes), error: bad(CMD, format!("{path}: {e}")) },
         })?;
-        let note = policies.choose_linked_profile(&mut img);
         let note = note.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
         // A copy beside the document would point at plate files it can't find there.
         if self.copied && !img.blob.plate_files().is_empty() {
             let why = "copy takes a DCS file only when its plates are inside it; relink to it where its plate files are";
             return Err(bad(CMD, format!("{path}: {why}")).into());
         }
-        Ok((img, note))
+        Ok((img, pixels, note))
     }
 
     /// Whether `file`, which was read of the file at the same path, holds what is read of it.
