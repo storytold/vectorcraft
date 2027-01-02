@@ -3512,8 +3512,10 @@ fn a_moved_setting_left_alone_follows_its_preference() {
         let shown = |a: &VectorcraftApp| a.prefs.as_ref().and_then(|w| w.nested.get_by_id::<HostedParamDialog>(id)?.fields().bool(switch));
         assert_eq!(shown(&a), Some(true), "{key}: the options show the changed preference");
         set_in_options_dialog(&mut a, switch, json!(false));
-        crate::dialogs::host::reset_top(&mut a).unwrap();
+        let reset = crate::dialogs::host::reset_top(&mut a).unwrap();
         assert_eq!(shown(&a), Some(true), "{key}: Reset acts on the options over Preferences");
+        assert_eq!(reset["id"], id.value().to_string(), "{key}: the reply is those options");
+        assert_eq!(reset["fields"][switch], true, "{key}: the reply has their fields after the reset");
         answer_options_dialog(&mut a, Some((switch, json!(false))));
         assert_eq!(a.session.prefs.to_json()[key], json!(false), "{key}: OK stores the change");
     }

@@ -12,6 +12,7 @@ use super::{
     TextLine, TextShow, TypeStroke,
 };
 use crate::import_fonts::{FileFontGlyphs, FileProgram};
+use crate::import_forms::FormSearch;
 use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, hash128};
 use kurbo::{Line, Point, Vec2};
@@ -1171,17 +1172,25 @@ pub(super) struct Builder<'p> {
     /// Font (cache key) → the character of each glyph its embedded font program maps
     /// ([`font_chars`]), for glyphs the file's ToUnicode map doesn't name (#708).
     pub(super) font_chars: HashMap<u128, Option<Arc<HashMap<u32, char>>>>,
-    /// Font (cache key) → the installed face that draws its glyphs, decided from its first glyph
-    /// that can be compared ([`matching_face`]); `None`: its glyphs differ, so it stays outlines.
+    /// Font (cache key) → the installed face that draws its glyphs, once they tell it
+    /// ([`Builder::told_face`]); `None`: its glyphs differ, so it stays outlines.
     pub(super) matched: HashMap<u128, Option<Arc<vectorcraft_text::FontFace>>>,
-    /// Font (cache key) whose glyphs so far took the face of its name → what those compared so tell.
+    /// Font (cache key) whose glyphs so far leave its face open → what those compared tell.
     pub(super) undecided: HashMap<u128, Undecided>,
+    /// Font (cache key) → the installed face that its type is set in so far ([`Builder::settle_face`]).
+    pub(super) settled: HashMap<u128, Arc<vectorcraft_text::FontFace>>,
+    /// Whether a glyph was placed by the cell that another face than the one of its type gives it in a column.
+    pub(super) cells_moved: bool,
+    /// Whether this is the second reading of the pages, which a third one never follows.
+    pub(super) again: bool,
     /// (Font, glyph) → the character its outline matches in the installed face, for glyphs no
     /// mapping names ([`Builder::identified_char`]).
     pub(super) identified: HashMap<(u128, u32), Option<char>>,
-    /// Per font: the installed version its type names, when it isn't the one its family and style
-    /// resolve to (see `CharStyle::font_version`).
-    pub(super) versions: HashMap<u128, Option<String>>,
+    /// The forms that the glyphs draw their characters in ([`Builder::glyph_form`]).
+    pub(super) forms: FormSearch,
+    /// Per font: the id of the installed face of its type, and the version of it that the type names, when it
+    /// isn't the one its family and style resolve to (see `CharStyle::font_version`).
+    pub(super) versions: HashMap<u128, (u32, Option<String>)>,
     /// The soft mask of the graphics state, the art drawn through it so far, and the masks read.
     pub(super) mask: Option<Arc<MaskSpec>>,
     pub(super) masked: MaskedRun,

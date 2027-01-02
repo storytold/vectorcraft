@@ -2572,7 +2572,7 @@ cannot be captured, the press acts at once.
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. In the desktop app, while a tool's on-canvas value box has the keys, `edit.paste` and `edit.pasteWithoutFormatting` without `params`, or with `params` null or an empty object, type the first line of the clipboard's text, trimmed, in the box as the menu items do, leaving out the characters the value does not take, and reply `{handledBy: "valueBox"}`, or fail with "The clipboard holds no text to paste", "The value box took none of the pasted text" or, while another app holds the clipboard open, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again."; with a non-empty `params` object, and through `run_command`, they paste objects. While the box also shows a value, `select.all`, `edit.copy` and `edit.cut` without `params`, or with `params` null or an empty object, act on its active value as the shortcuts do (`press_key`) and reply `{handledBy: "valueBox"}`, or fail with the tool's error when it refuses the edit; with a non-empty `params` object, and through `run_command`, they act on the document. A paste, `select.all` and `edit.cut` in the box cancel a paste shortcut whose text has not been typed yet, and the status bar says so; `edit.copy` leaves one whose clipboard read is running or done, and cancels one that still waits for an earlier Copy or Cut to be written, which it replaces. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window. An artboard render draws linked images and placed documents from their files and the artboard's background color behind its art, leaves out the temporary layer of symbol or opacity mask editing, and its text block has `warnings` when a PNG `export` gives them, in its order and wording: type on the artboard that doesn't fit its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded and is missing from the picture, a Rasterize image made at the resolution of the drawing around it, type in a font or style that isn't available, and a linked file that can't be read (its preview is drawn). `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
-| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), AVIF (`.avif`, in native builds), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). When the file is a picture that opens as a single image object (including one wrapped in its file's clipping group), the reply has `imageId`, the image object's id, so `image.info` and `imageTrace.make` can use it without changing the selection; `imageId` comes when the file is read, not when an open document is brought to the front (`activated: true`). When an open document was opened from or saved to this file, under this or another spelling of its path, it comes to the front with its unsaved edits instead, and the reply is `{index, title, fileInfoTitle, format, warnings: [], activated: true}`, without `restored` and the link lists that reading a file gives; of several such documents the active one stays in front. In the desktop app, while a dialog, a question or a drag holds the active document, the reply is `null` instead: the open document comes to the front once that ends, and no second reply is sent. When the file is the open document's own file, it is not read again even if another program has changed it. To read it into a new document, specify `importer` or use `run_command document.open`. A document converted from a file Save does not write back to (a PNG, a `.ai` without its VectorCraft document) counts until it is saved under a name, and `format` is then the file's. That file opens as a new document if it has changed on disk since conversion, if the document was opened with import options (some pages of a PDF, the layers of a PSD file, a DXF layout, also when a dialog asked for them), or if `params` contains at least one value (`null` and `{}` do not count). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply for a file that is read is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). `run_command document.formats` lists the formats. |
+| `open_file` | `{path, importer?, params?}` | Opens any readable file as a new active document: `.vectorcraft`/`.drawcraft`, `.vctemplate`, `.svg`/`.svgz`, `.pdf`/`.ai`, `.ait`, `.eps`/`.epsf`, `.ps`, `.dxf`, `.emf`, `.wmf`, PICT (`.pct`/`.pic`/`.pict`, and a version 2 picture of any extension but `.txt`), binary CGM (`.cgm`, and a binary CGM of any extension but `.txt`), HP-GL (`.plt`/`.hpgl`/`.hgl`/`.hpg`, and a file of an extension no other format reads that starts with plotter instructions), PNG (`.png`/`.pns`), JPEG (`.jpg`/`.jpeg`/`.jpe`/`.jfif`/`.jfi`/`.jif`), GIF, WebP, TIFF, BMP (`.bmp`/`.dib`/`.rle`), Targa (`.tga`/`.vda`/`.icb`/`.vst`), PCX, Pixar (`.pxr`), JPEG 2000 (`.jpf`/`.jpx`/`.jp2`/`.j2k`/`.j2c`/`.jpc`), HEIC/HEIF (`.heic`/`.heif`), AVIF (`.avif`, in native builds), JPEG XL (`.jxl`), PSD (`.psd`/`.pdd`)/PSB (an image opens as a document of its pixel size; a PSD or PSB file with its layers as layers, or as its merged image through `run_command document.open` with `layers: false`; a JPEG XL file as its first frame), CDR drawings of versions 1 to 27 (`.cdr`, `.cdt`), CMX files with 32-bit coordinates (`.cmx`), layered raster `.pcraft` documents (as one image at the canvas size; a warning says when only the smaller preview could be read), DWG drawings (`.dwg`, `.dws`, `.dwt`). When the file is a picture that opens as a single image object (including one wrapped in its file's clipping group), the reply has `imageId`, the image object's id, so `image.info` and `imageTrace.make` can use it without changing the selection; `imageId` comes when the file is read, not when an open document is brought to the front (`activated: true`). When an open document was opened from or saved to this file, under this or another spelling of its path, it comes to the front with its unsaved edits instead, and the reply is `{index, title, fileInfoTitle, format, warnings: [], activated: true}`, without `restored` and the link lists that reading a file gives; of several such documents the active one stays in front. In the desktop app, while a dialog, a question or a drag holds the active document, the reply is `null` instead: the open document comes to the front once that ends, and no second reply is sent. When the file is the open document's own file, it is not read again even if another program has changed it. To read it into a new document, specify `importer` or use `run_command document.open`. A document converted from a file Save does not write back to (a PNG, a `.ai` without its VectorCraft document) counts until it is saved under a name, and `format` is then the file's. That file opens as a new document if it has changed on disk since conversion, if the document was opened with import options (some pages of a PDF, the layers of a PSD file, a DXF layout, also when a dialog asked for them), or if `params` contains at least one value (`null` and `{}` do not count). Templates (`.vctemplate`, `.ait`, `.cdt`, `.dwt`) open as a new untitled document. A text, RTF or Word file (`.txt`, `.rtf`, `.docx`, `.doc`) opens as a new letter-size document named after the file, its text area type 36 pt inside the artboard as `file.place` sets it; `run_command document.open` with `text` gives a `.txt` file's Text Import Options, and Save asks for a name. A `.txt` file without text, and an RTF file that ends inside a group, are refused and open nothing. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. PDF, `.ai` and SVG files saved with Preserve Editing reopen as the document they carry. The reply for a file that is read is `document.open`'s: its `warnings` say what didn't come in as it was (an EPS whose PostScript can't be read opens as its preview, and the warning names the PostScript error, the operator and the procedure). A file of an extension only an installed importer plug-in lists opens with that importer ([Plug-ins](#plug-ins)); `importer: "plugin.<id>"` opens the file with the importer it names, which must list the file's extension, also one a built-in format reads (in the app, as File › Open With does), and `params` gives that importer's parameters (their defaults when omitted). In the desktop app a plug-in file (`.wasm`, `.vcplugin`) is installed instead: the reply is `plugin.install`'s result, or `{pending: "pluginInstall", approval: "personMustStartInstall"}` while the question whether to install it is open. Nothing is installed then, and `answer_dialog` can't approve it: the person has to choose Object › Plug-ins › Install Plug-in…, open the file with File › Open or drop it on the window. `run_command document.formats` lists the formats. |
 | `save_file` | `{path?, compress?, version?, preview?, precision?, options?, acknowledgeLoss?}` | Runs `document.save`: the document's own file in its own format (native `.vectorcraft` unless it was opened from or saved as SVG, PDF or a restorable `.ai`; then `warnings` say what that format loses). A document that `library.editGraphic` or `library.editText` opened, saved without a path, format or option (other than `acknowledgeLoss`) while it has no file of its own and its library holds the item, puts its art or text back into the library instead of a file, and the reply is `{library, kind: "graphic" or "text", item, name, warnings}`. A path's extension picks the format (`.vectorcraft`, `.vctemplate`, `.pdf`, `.svg`, `.svgz`, `.ai`: a PDF carrying the native document, which reopens editable; `.eps`: by default one file whose bounding box fits the visible art, the first artboard when no art shows; `options.useArtboards: true` makes the chosen artboard the page and, with two or more chosen, the file at the path is the central file of the visible art and each artboard is also written to `<name>_<artboard>.eps` beside it, listed in the reply's `files`). For a native file, `compress: true` gzips it (default: the `useCompression` preference, Preferences › File Handling › Use Compression), `version` (1 to 6; default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when the document still goes with it; otherwise 6 for a document on an infinite canvas, with a Pucker & Bloat amount past 100% either way or with the Mojikumi set GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi or BetaGumi, and 5 for any other; VectorCraft 0.25.3 to 0.27 open version 5 and refuse version 6) writes it for an older VectorCraft (1 and 2 are never compressed, and `version: 2` with `compress: true` is an error; a document on an infinite canvas can't be written below version 6, and an older version is an error; versions 1 to 4 get each live star as a plain path of its outline, without its point count and ratio, and versions 1 to 3 get placed documents as the art they show), a PNG of the first artboard is embedded unless `preview: false` is given or remembered, and `precision` (0 to 9) rounds path anchors and handles to that many decimal places for that save only (colors, transforms and type stay exact). `options` passes the format's save options as `run_command document.formats` lists them. When `compress`, `version`, `preview` or `precision` is given both at the top level and in `options` with different values, the call is an error (`` `compress: true` and `options.compress: false` disagree: give the option once ``) and nothing is written. A key in `options` that no save format takes is an error, and nothing is written (see Parameter keys). The save drops each option the written format doesn't read. The reply's `warnings` then name each such option given (for example `` `compress` was not used: SVG files don't read it `` for an `.svg` path, and `` `options.preview` was not used: … `` for a key in `options`; a PDF-compatible `.ai` file reads `compress` but not `version`, `preview`, `precision`, `outlineText`, `hiddenObjects`, `transparentImages` or `preserveEditing`, and a legacy `.ai` file reads only its own options). For a `.ai` file, these warnings name the kind of `.ai` written: a legacy .ai (version 7) for `aiVersion: "7"`, a non-PDF-compatible .ai for `pdfCompatible: false`, and a PDF-compatible .ai otherwise, including a save that reuses the options the document was last saved with. `run_command document.save` and the other save commands refuse any option given beside the path and in `options` with different values, and give the same warnings for each key given beside the path or in `options` that the file doesn't read. The headless session and the app receive the same `app.save` params, and the app is also sent `wait: true`: the call returns once the file is written, or with the error (such as a path outside the write root), even with Background Save on. When the save asks first (the question before replacing a file that opened with losses, or on macOS and Linux the file dialog for an untitled document without `path`), the reply is `{pending}` or `"cancelled"` as before, and the save that runs after the answer uses the Background Save preference. `acknowledgeLoss: true` replaces a file that opened with losses without asking. The default (`false`, omitted or `null`) keeps that safeguard. A list of up to 2,000 absolute paths accepts the loss for a file only if the list includes its real path. Other values are errors. Location refusals return `READ_ONLY_LOCATION: <reason>` without a fallback panel for automation; see [Save location errors](#save-location-errors). In the desktop app, a save that runs in the background shows in the progress window after 0.4 s with a moving bar. `file.cancelSave` stops every such save before it replaces its file → `{cancelled: n}`: the file stays as it was, and the document keeps its file and format and stays modified. A save whose file was already being replaced finishes and is reported as saved. `file.saveInBackground` closes the window while the saves go on → `{hidden: n}`. |
 | `export` | `{path?, format?, scale?, artboard?, range?, selection?, outlineText?, options?, acknowledgeLoss?}` | `svg`, `svgz`, `pdf`, `ai` (the PDF-compatible `.ai` that Save writes, which carries the document when every artboard is written in order), `eps`, `dxf`, `dwg` (unavailable in web and FreeBSD on 64-bit ARM builds), `emf`, `wmf`, `pict` (a QuickDraw `.pct` picture), `hpgl` (a `.plt` plot file for plotters and cutters), `png`, `jpg`, `webp`, `jxl` (lossless JPEG XL), `gif`, `png8` (an indexed `.png`), `tiff`, `bmp`, `tga`, `psd` (layered), `txt` (the document's text), `vectorcraft` or `template` (a native template). The tool's `format` enum and `document.formats` list them, generated from the engine's format table. When `format` is omitted, it comes from the path's extension. PDF and `.ai` write one page per artboard: all of them, or `artboard` (0-based) / `range` (`"1-3, 5"`, 1-based). SVG and SVGZ write one file per chosen artboard. EPS writes one file of the visible art; with `artboard`, `range`, `options.artboards` or `options: {"useArtboards": true}` it writes one file per chosen artboard, after a central file of the visible art when there are two or more, and `useArtboards: false` keeps the one file. Rasters, DXF, EMF, WMF, PICT and HP-GL write one artboard, or one file per chosen artboard with `options: {"useArtboards": true}`. Rasters also take `options: {"rect": [x, y, width, height]}` (page points, y down): that area of the page at the given `ppi`/`scale`, without an artboard and without changing the document; it is refused with `artboard`, `artboards`, `range` or `useArtboards`, with a non-positive or non-finite size, and for non-raster formats. `options` carries more format options (e.g. `{"quality": 80}` for JPEG). `selection: true` exports the selected objects cropped to their bounds (the reply adds their `bounds`, and reports `format` and the encoder's `warnings` as a whole-document export does); `outlineText: true` writes SVG text as paths. Template layers are left out (in rasters, PDF, SVG, EPS, DXF, DWG, EMF, WMF, PICT, HP-GL and CMX, a layer's own fills, strokes and effects are drawn without its template sublayers), live effects are kept, and exporting `vectorcraft` never changes the document's path. `acknowledgeLoss: true` allows export to replace a file that opened with losses. The default (`false`, omitted or `null`) blocks that replacement. Other values are errors, including in `options`. A top-level `true` or `false` replaces the value in `options`. Without `path` the bytes come back as `dataBase64`. Both backends run the same `document.export` call. |
 | `add_text` | `{text, x?, y?, width?, height?, fit?, fitMinPercent?, path?, mode?, pathEffect?, size?, font?, color?, justify?, vertical?}` | Point type at (x, y) (`justify`: `left`, `center` or `right` starts, centres or ends each line on x); area type with `width`/`height` (`fit`: `none`, `autoHeight`, `shrinkText`, as `text.areaOptions`); or `path` + `mode` (`area`/`onPath`) to flow text in or along a path, with `pathEffect` for type on a path (`rainbow`, `skew`, `3dRibbon`, `stairStep`, `gravity`; SVG export writes type on a path with any effect other than `rainbow` as outlines, with a warning). An invalid effect is rejected before editing. `justify` (also `auto`, `justifyAll`) aligns the paragraphs of every kind, as `text.setStyle` does later. `color` is one color in the forms of `text.create`; `set_paint` gives the type a gradient, swatch or pattern. `vertical: true` uses the existing vertical writing mode for every kind (default `false`, horizontal). Returns `{id}`, with `overflow: true` when the text doesn't fit its frame or path. |
@@ -3799,7 +3799,8 @@ live when the recorded gain matches the filter's slope.
 
 In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
 A step comes from the `<filter>` element whose region, color space, primitives and subregions it has on that object. If
-several elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
+several elements fit that can draw differently, more than 256 different elements nearly fit, or document styles make the
+origin ambiguous, the list uses the fallback.
 Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
 It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
 any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. When `primitiveUnits` is
@@ -3813,7 +3814,10 @@ The approximation warning appears when the importer falls back to the nearest li
 including when that fallback leaves no effect.
 It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
 that no live effect draws exactly. The warning also appears when a filter list needs more than four region cuts before
-its last filter. A filter that cannot be imported is left out and listed in `warnings`.
+its last filter. When more than 256 `<filter>` elements nearly fit a CSS function, import may be unable to tell whether
+one of them is its source. In that case it cuts the result to the region that the SVG reader gives the function, and the
+warning appears when this cut changes what the object paints. A filter that cannot be imported is left out and listed in
+`warnings`.
 A glow painted from the alpha of partly transparent art, not made solid, becomes a Drop Shadow with no offset, because
 an Outer Glow follows a solid silhouette.
 In a fallback, a blur that differs by direction gets an even blur, primitive cuts are dropped, a moved solid silhouette
@@ -4099,8 +4103,12 @@ omit it to write text from the whole document unless `selectedOnly` or `exportSe
 
 In the Save PDF dialog, `ui.dialogReset {}` (Cancel while Alt, or Option on macOS, is held) puts every option back to
 the chosen preset's settings, clears the passwords, and leaves the dialog open with its preset, path, artboard range and
-section; `answer_dialog {action: "cancel"}` still closes it without saving. If the chosen saved preset was deleted
-while the dialog is open, `ui.dialogReset` returns an error naming it and leaves every field, passwords included, as it is.
+section; `answer_dialog {action: "cancel"}` still closes it without saving. The reply of `ui.dialogReset`, for this and
+every other dialog, is the dialog as `ui.inspect` lists it, with its fields after the reset. For a dialog without a Reset
+it returns the error `the dialog has no Reset`. Some dialogs return that error as well when their fields already have the
+values that Reset sets. If the chosen saved preset was deleted or renamed while the Save PDF dialog is open,
+`ui.dialogReset` returns an error naming it and leaves every field, passwords included, as it is. With no preset chosen,
+it also returns an error and changes nothing.
 
 Raster exports default to the document's raster effects resolution. An explicit `scale` sets pixels per
 point (72 times that value in ppi); `options.ppi` wins over either scale option. CLI `run --export` and
@@ -17790,7 +17798,8 @@ half of that box are enough. Any other link, such as one on a part of a line of 
 object it covers, becomes a rectangle without a fill or stroke that has the address as its URL and the name
 `<Hyperlink>`. The rectangle is on top of the page's layer, or on a top layer named Hyperlinks in a file with layers, and
 it does not move with the object below it. Where two links with different addresses overlap, the upper one becomes a
-rectangle too when its object lies below the lower link. Where two such links do not overlap, the box of one's object
+rectangle too when its object lies below the lower link, or when the box of its object is smaller than its area and
+would leave a part of that area to the lower link. Where two such links do not overlap, the box of one's object
 can still reach into the area of the other link. Whether they overlap or not, the upper link becomes a rectangle when
 the object in front would cover more than a quarter of the other link's area in addition to what its own link covers of
 that area. A link inside a lower link with the same address is left out when that address still opens on at least three
@@ -17801,10 +17810,13 @@ An import compares the areas of links with the boxes of objects and with each ot
 still has to be compared after that becomes such a rectangle, also where it fits an object or repeats another link, so it
 does not move with that object.
 A file that opens from its editing data has only the URLs of that data, also on type and art that it takes from its
-pages. The import leaves out links to pages and files, relative addresses, scripts and the other kinds of annotations.
-It also leaves out, with a warning, an address that is not valid in the encoding that its byte order mark names, and one
+pages. The import leaves out links to pages and files, scripts and the other kinds of annotations.
+A relative address is resolved against the base address in the file's catalog (`/URI /Base`), and the object gets the
+whole address. The import leaves out, with a warning, a relative address in a file without an `http:` or `https:` base
+address, an address that is not valid in the encoding that its byte order mark names, and one
 that takes more than 32,767 bytes after percent encoding. That encoding writes each byte of a space, a control character
 or a character past ASCII as three, so an address that is shorter in the file can be too long.
+An address with a control character in it becomes a URL in percent encoding.
 The same warning covers the links past the first 200,000 annotations, 50,000 link areas or 16 MB of addresses of a
 file, and the rectangles past the number of objects that an import can make. A file that opens from its editing data
 does not give this warning, and neither does a PDF that is placed in that data, as the links of their pages are not
@@ -18821,6 +18833,12 @@ group whose Pathfinder effect combines or divides its members, which use the pat
 groups' clipping and look. The offset of a path keeps the path's fills, strokes, effects, opacity, blend mode, isolated
 blending, knockout and opacity mask. In the groups of offsets above those last two, whose result is drawn without the
 opacity masks, isolated blending and knockout of their paths, it has none of these three.
+
+`object.path.cleanUp` with `emptyTextPaths`, which is on by default, removes type without characters and type whose white
+space would draw nothing given character paint and enough room. White space that would draw an underline, a
+strikethrough, a tab leader, a list marker, a ruby reading or a shape of its font stays regardless of character fill
+and stroke. Vertical type and type on a path show no underline or strikethrough. Type with crop marks, or with a painted
+frame or path, also stays.
 
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
@@ -21610,7 +21628,10 @@ off, an empty window, and the Home button or `app.home` still shows the screen; 
 default: on, a click away from a panel popped out of the icon column puts it away), `panelDividers` (`gray`, the
 default, `tint` or `glow`: the look of the lines between the sections of panels and between the groups of the toolbars,
 the Control bar, the Document Bar and the status bar, where `glow` is the plain line of `tint`; `tint` and `glow` use the
-accent color, and with high contrast the setting has no effect), `hideStatusBarSnapping` (off by
+accent color, and with high contrast the setting has no effect), `underlinePanelLabels` (on by default: the labels in the
+Control bar and the panels that open a panel or more settings, such as Stroke, Opacity and Style, are underlined; off, a
+label is underlined only while the pointer is over it or it has the keyboard focus, and with high contrast always; the
+letters X, Y, W and H have no underline in any case), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
 and Snapping menus), `showStatusBarTimings` (off by default: on, the status bar shows how long the last canvas render
 and the last interface frame took, and the frame rate, when it has room for them; `ui.inspect` gives these values in `perf` either way),
@@ -25376,13 +25397,13 @@ result carries the same files as a zip (`{name: "<name>.zip", dataBase64}`, entr
 `document.info {selectionOnly?, category?, format?: "text"}` adds `sections` (`[{id, title, rows: [[label, value]]}]`:
 document, objects, graphicStyles, brushes, spotColors, patterns, gradients, symbols, fonts, fontDetails, linkedImages,
 embeddedImages, repeats), `fonts` (the fonts the document's type uses, the type in opacity masks and in the art of
-its symbols, pattern swatches and graph designs included, type in a composite font giving the fonts of the parts its
+its symbols, pattern swatches, brushes and graph designs included, type in a composite font giving the fonts of the parts its
 characters fall in, which the fonts and fontDetails categories list; with `selectionOnly`, the fonts of the selected type),
 `fontUses` (`[{font, type, uses}]`: each font of `fonts`, in order, as the fonts
 category's rows give it, such as `TrueType; 2 uses`: `type` is `truetype` or `opentype` by the outlines of the face
 the type is drawn in (`glyf`, or `CFF` or `CFF2`), `unknown` for a font not installed in the family and style it
 names; `uses` is the number of text objects set in the font, each counted once however many of its runs use it, the
-type in a mask or in a symbol's, pattern's or graph design's art once however many objects show it), `fontDetails`
+type in a mask or in a symbol's, pattern's, brush's or graph design's art once however many objects show it), `fontDetails`
 (`[{font, match, family, style, file, embedding}]`: each font of `fonts`, in order, as the fontDetails category's rows give it: `match` is `exact`, `style` (a style the family lacks, shown in
 `family` `style`), `missingWithFallback` (not installed, shown in `family` `style`) or `missing`; `file` is the face's
 file name, null for a built-in face; `embedding` is `allowed`, `editing`, `previewPrint` or `forbidden`, null when no
@@ -28907,7 +28928,8 @@ path `from` into one more frame, put right after it in its thread (a new thread 
 right before it with `before: true` (the in port): `to`, a closed path (converted to an empty frame), area type or
 type on a path that is not threaded yet; `rect`, a new rectangular frame (positive width and height); or `at`, a new
 frame of `from`'s kind, shape and size whose top-left is at `at`. Give exactly one of the three. New frames take
-`from`'s type options, paint and first character and paragraph attributes, and go just above it. The story reflows
+`from`'s type options, paint and first character attributes, and go just above it. The paragraphs of the story keep their
+attributes, also an empty last one that goes on in a new or converted frame. The story reflows
 through the thread, the two frames are selected, and it returns `{id}`, the frame threaded into. It refuses an `id`
 that doesn't exist, a `from` that is point type, a `to` that is an open path, `from` itself, inside a compound path
 or already in a thread (`from` may be threaded already: the frame goes in beside it), coordinates that aren't finite
@@ -28926,8 +28948,8 @@ doesn't exist, a `port` other than `in` or `out`, and a side where no frame of a
 for `previous`) and `neighbor` the first (the last) frame of another story, and the second story's text flows on after
 the first's (one undo step, Thread Text). With `null` it breaks the link on that side, and the frames on each side
 form a story of their own (one undo step, Break Thread): no text moves across the break, and the frames after it flow
-their own text again from their first frame, which now starts a paragraph. It refuses point type and
-other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a story with a
+their own text again from their first frame, which now starts a paragraph and keeps the look described below. It refuses
+point type and other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a story with a
 hidden or locked frame, with nothing changed. A link that is already there, or a break where there is no link, changes
 nothing and records no undo step. The selection is kept. It returns `{changed, threads}`, `threads` listing the
 stories of the frames involved after the change, a story of one frame as `[id]`.
@@ -28945,11 +28967,42 @@ story in the fonts its file carries.
 
 In every thread, a paragraph that continues from one frame into the next has its first line, first-line indent and
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
-and it has no bullet or number. In a frame that is no longer threaded (after `text.thread.releaseSelection` or
-`text.thread.remove`), in a copy of a frame and in point type converted from one, the first paragraph has its first-line
-indent and bullet or number again. When every frame of a thread is copied or cut together, a paste command links the
-pasted frames to each other in the same order, one thread for each place they are pasted, and a continued paragraph
-stays continued. Frames copied without the rest of their thread paste unlinked, with the text they hold. The
+and it has no bullet or number.
+
+Type that leaves its thread with the text it holds keeps the indents, bullets and numbers that it shows in the thread.
+This is VectorCraft's own rule. It applies to the frames that `text.thread.remove` separates, the frames after a link
+that `text.thread.setNeighbor` breaks, a frame converted to point type or released from its path, and a frame that the
+`threads` of a `document.patch` take out of its thread. It also applies to the frames that stay threaded, or stay alone,
+after a frame before them became point type, outlines, an image or a symbol instance. These paragraph attributes change
+to keep that look:
+
+- A first paragraph that went on from a frame which no longer comes before it is taken out of its list. Its first-line
+  indent becomes 0, and its left indent becomes the place where its lines start, the indent of its list level included.
+  In a horizontal right-to-left list paragraph the left and right indents also change places, because they are mirrored
+  only in a list.
+- A numbered paragraph that would count from another number gets the number it shows as its own (`startNumber`, at most
+  999999999, also for a paragraph that shows a larger number), and the numbered paragraphs after it count on from it.
+  The paragraph keeps that number when its frame joins a thread again; `text.setFormat {restartNumbering: false}` makes
+  it count on from the paragraph before.
+
+When the frame before the one that left ends inside a paragraph and the frame after it goes on inside a paragraph with
+the same attributes, a start number apart, the two parts are one paragraph from then on. When the frame after it starts
+a paragraph or goes on inside one with other attributes, a paragraph break ends the last paragraph of the frame before,
+so its last line is aligned as the last line of a paragraph. When the frame before ends with a paragraph break, the
+frame after it keeps the attributes of the paragraph it starts, also when the same `document.patch` changes those of the
+empty paragraph after that break.
+
+In a copy of a frame, the first paragraph has its first-line indent and its bullet or number again, and numbers without
+a `startNumber` before them count from 1; only the point type that `addon.type.releasePath` makes with `keepOriginal`
+has the look of its frame. An exported file that holds only some frames of a story is no such copy: its frames keep the
+indents and the numbers that they show in the document.
+The first paragraph also starts again, and numbers without a `startNumber` count from 1, in a thread that a patch
+makes of frames in another order or of several stories. After `text.thread.releaseSelection` the frames that stay
+hold the whole story, so its first paragraph starts in the first of them and its numbers count from there.
+
+When every frame of a thread is copied or cut together, a paste command links the pasted frames to each other in the
+same order, one thread for each place they are pasted, and a continued paragraph stays continued. Frames copied without
+the rest of their thread paste unlinked, with the text they hold. The
 `application/x-craft-objects-v1` clipboard format holds a thread that has a gradient fitted to its type as separate
 frames, so a paste that reads only that format leaves them unlinked.
 
@@ -30115,7 +30168,8 @@ marked `warichu` are stacked with their block instead of being set across the co
 characters are set in their bidi order, so right-to-left text reads from the right. The Insert Aki before the block's
 first character and after its last is space before and after the block. The text is split between the lines where
 their lengths come nearest an even share, after a space or a CJK character when there are enough such places, and
-between any two characters otherwise; a block has no more lines than characters. The Line Breaking Options
+between any two characters otherwise, next to a word joiner (U+2060 or U+FEFF) only when the other places are too few; a
+block has no more lines than characters. The Line Breaking Options
 `warichuCharsBefore` and `warichuCharsAfter` (whole numbers from 1 to 10, default 1) set the fewest characters a line
 of the block holds before a break to its next line and after one (a ligature counts as every character it draws); a
 line between two breaks holds at least the larger of the two, places after a space or a CJK character are kept when
@@ -30275,7 +30329,10 @@ A composite font taken out of the document leaves its type naming it, and the ty
 installed font of that name. Composite fonts are saved with the document. When a document opens with a composite font
 that has the name of an installed font, it keeps the composite font and its name: type naming it is set in the composite
 font in that document, the font menus list the name once, and `warnings` of `document.open` names the font. Type in the
-installed font of that name is available again once the document's composite font is taken out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
+installed font of that name is available again once the document's composite font is taken out. Until then,
+`text.replaceFont` (for the font in `to`), `text.compareFonts`, `text.keepFont`, `addon.cleanup.replaceFonts` and
+`addon.type.fontSheet` refuse the installed font also by its other names, such as its PostScript name, with
+`` `<name>` is also the name of a composite font of the document, which hides that font ``. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
 
@@ -30289,13 +30346,22 @@ The `warnings` field of `library.use` is a separate list
 of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
-name, and the type keeps its style. `text.fonts` lists a composite font by its name. Its `status` is the worst among the parts
-that draw its base text and Ruby readings. `missingGlyphs` counts the distinct characters those parts' fonts lack.
+name. The type keeps its style unless `to` of `text.replaceFont` names a style. `text.fonts` lists a composite font by
+its name. Its `status` is the worst among the parts that draw its base text and Ruby readings. `missingGlyphs` counts the
+distinct characters those parts' fonts lack.
 In any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in.
 A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right
 to left when the font has the one that mirrors it.
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.
+
+`select.font`, and `text.fonts` and `text.replaceFont` with `selectionOnly`, follow a brushed stroke to the art that it
+can draw of its brush. A Scatter brush draws the type in its art, and a Pattern brush draws the type in its corner
+tiles. Of an Art brush and of the other tiles of a Pattern brush, a stroke draws only the type in their patterns and
+opacity masks. A Pattern brush draws only the tiles that the path uses, and no brush draws the opacity mask of a compound
+path's member. Without `selectionOnly`,
+`text.fonts` lists all type that is stored in the brushes, and `text.replaceFont` changes it, but for hidden or locked
+type, which it counts in `skipped`.
 
 `type.compositeFonts.export {path?, names?, fonts?}` writes the document's composite fonts (all, or those `names`
 lists), or the `fonts` given, to a `.vccomposite` file; without `path` it returns the file's text as `data`. Fonts
@@ -30408,7 +30474,9 @@ indents are measured from the right edge, and the right indent from the left edg
 the right, and the lines it wraps to start at the right where the first line's text starts after the marker. A
 right-to-left paragraph without a list keeps its left and first-line indents at the left, and vertical type keeps its
 indents as they are. In threaded type, a list paragraph that continues into the next frame starts that frame where its
-wrapped lines start, without the bullet or number, and the paragraph after it takes the next number.
+wrapped lines start, without the bullet or number, and the paragraph after it takes the next number. A list given to one
+frame of a thread, without a range, does not change the paragraph that the next frame starts
+([Paragraph attributes per paragraph](#paragraph-attributes-per-paragraph)).
 
 The layout draws the marker (the bullet, or the number and its period) before the first line of each list paragraph
 that has text, in the font, size, scales and color of the paragraph's first character, without that character's
@@ -30455,11 +30523,13 @@ shallower level goes on with that level's count. Letters run from A to Z, then A
 001 keep every digit past 99 and 999; letters and roman numerals past 3999 are written in Arabic digits. In a
 right-to-left paragraph the number reads left to right with its period at its left. Each threaded frame saves the count
 that its earlier frames carry into it at level 1 (`listCount`, only when it is not 0) and at the levels past it
-(`listLevelCounts`, level 2 first, only when one of them is not 0). Type that is in no thread counts from 1:
-after Remove Threading or Release Selection, in a frame converted to point type, and in every copy of a frame (pasted,
-duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). A symbol, a pattern or an opacity
-mask made of a thread keeps the numbers in its art, also while `symbol.edit`, `object.pattern.edit` or
-`transparency.editOpacityMask` has that art on its editing layer and after edits there.
+(`listLevelCounts`, level 2 first, only when one of them is not 0). Type that is in no thread counts from 1, as every
+copy of a frame does (pasted, duplicated, copied in the Layers panel, or taken out of a symbol or a placed file). Type
+that leaves its thread with the text it holds, such as a frame converted to point type or the frames that Remove
+Threading separates, keeps its numbers: a paragraph that would count from another number gets its number as
+`startNumber` gives one ([Threading text from the in and out ports](#threading-text-from-the-in-and-out-ports)). A
+symbol, a pattern or an opacity mask made of a thread keeps the numbers in its art, also while `symbol.edit`,
+`object.pattern.edit` or `transparency.editOpacityMask` has that art on its editing layer and after edits there.
 
 `text.setFormat {startNumber: 1..999999999}` gives a numbered paragraph a number of its own, and
 `text.setFormat {restartNumbering: true}` gives it 1. Both are VectorCraft's own. The number goes to the first numbered
@@ -30551,7 +30621,10 @@ Type tool edits, `text.convertListToText` ends its typing first and moves its an
 inserted at or before them, whether the call comes from the menu, MCP or the control channel.
 After Select All in a frame of threaded text, a call without `ids`, `id`, `start` or `end` converts every paragraph of
 every frame of the story, locked and hidden frames included. `ids` naming a locked or hidden frame converts its
-paragraphs too. When the call converts every frame of the story, the whole story stays selected.
+paragraphs too. Without a range, a frame that ends with a paragraph break converts the paragraphs before that break; the
+paragraph that a later frame's text starts stays in its list unless the call converts that frame too, named in `ids` or
+after Select All ([Paragraph attributes per paragraph](#paragraph-attributes-per-paragraph)).
+When the call converts every frame of the story, the whole story stays selected.
 In threaded type, when the caret's character moved to another frame, the Type tool edits that frame with the caret
 next to the same character, and that frame becomes the selection when it was not selected.
 
@@ -31654,7 +31727,10 @@ paragraph style. `text.setStyle {justify}`, `text.setFormat {leftIndent, rightIn
 spaceBefore, spaceAfter, hyphenate, mojikumi, burasagari, direction, leadingModel}`, `text.tabs.set` / `text.tabs.clear` and `paraStyle.apply` take optional
 `start` / `end` byte offsets of the plain text (as `text.setRangeStyle` does): they change the paragraphs the range
 touches (a caret, `start == end`, touches its paragraph). Without a range they change every paragraph of the
-targeted objects, as before. With a range, the character attributes of `text.setStyle` and `text.setFormat` style
+targeted objects. In a frame of threaded text that ends with a paragraph break while a later frame of its thread holds
+text, the empty paragraph after that break is the one that the later frame's text is in, so without a range it changes
+only when the later frame is targeted as well (VectorCraft's own rule, which `appearance.copyFrom` and
+`text.convertListToText` follow too). With a range, the character attributes of `text.setStyle` and `text.setFormat` style
 that range of characters. When every paragraph that `text.tabs.set` or `text.tabs.clear` targets already has those
 stops, the command changes nothing and records no undo step. `text.tabs.set` rejects a supplied `align`, `leader`, or
 `alignOn` value that is not a string, an empty `alignOn` value or one of more than one character, a leader of more than
@@ -32504,7 +32580,8 @@ chosen font, so text that mixed fonts uses one family. With Enable Missing Glyph
 lacks stay in the font they had when that font has them. Ruby readings follow their base characters' font. A thread
 takes the font in all its frames. Both commands fail when the object is not a text object, when neither it nor any frame
 of its thread holds text, when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is
-new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable, or
+new art there that is still selected), or in a locked or hidden group or layer, when a font or style is unavailable,
+when a composite font of the document has the name of the font's family, which hides that font, or
 when a composite font is given a style. The UI command `type.compareFonts {id?, fonts}` shows the copies beside the text
 on the canvas until one is clicked, or kept with Enter while it has the focus, or the comparison is canceled. Without
 parameters it opens Type › Compare Fonts….
@@ -32518,7 +32595,7 @@ parameters it opens Type › Compare Fonts….
 ```
 
 `text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
-swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
+swatches, its brushes and its graph designs, the type in opacity masks included, and that aren't available as named:
 `{fonts: [{family, style, status, resolved, type1?}], count, fontsNextToDocument?}`. `status` is `missing` or
 `substitute`, as in `text.fonts`. `type1` is the font's PostScript name when it is installed only as a Type 1 file
 (`.pfb`, `.pfa`, `.t1`), which VectorCraft can't read. CSS generic families such as `sans-serif`, which no font file provides, and names
@@ -34386,7 +34463,7 @@ envelopes, graphs, symbols), are left out.
 
 | Kind | Finds | Fix |
 |---|---|---|
-| `emptyText` | Text with no characters, or only spaces (not clipping paths) | Removes it |
+| `emptyText` | Text with no characters or only white space that would draw nothing given character paint and enough room. The check ignores character fill and stroke and skips clipping paths and text with crop marks or a painted frame or path. | Removes it |
 | `strayPoints` | Paths of one anchor (not clipping paths) | Removes them |
 | `unpainted` | Paths and compound paths with no fill and no stroke | Removes them |
 | `zeroOpacity` | Objects at 0 % opacity | Removes them |
@@ -34512,8 +34589,9 @@ lands where it was drawn.
   size and the centre of its text. With `scale: true` the horizontal scale goes too, the object's and each character's.
 - `addon.cleanup.replaceFonts {font?}` replaces unavailable font families and retained PostScript names that differ
   from the face the text displays in. It uses `font` (Source Sans 3 by default) in the closest available style. The
-  type in the art of the document's symbols, pattern swatches and graph designs and in opacity masks is replaced too,
-  including hidden or locked type and the type in disabled masks. Type drawn in a composite font part whose font is
+  type in the art of the document's symbols, pattern swatches, brushes and graph designs and in opacity masks is replaced
+  too, including hidden or locked type and the type in disabled masks. Type that a font embedded in the file draws keeps
+  its PostScript name when its family is available. Type drawn in a composite font part whose font is
   unavailable stays in the composite font. When a missing part family draws type, the replacement goes into every
   part where that family is unavailable, keeping the part's size, baseline and scales. When the replacement is a
   composite font, the type is set in it instead. Only a composite replacement can return warnings. They cover
@@ -36429,7 +36507,8 @@ VectorCraft addition and changes no parity score.
   on (`type.dynamicText`) becomes point type with it off, at the sizes it was drawn at: each size, leading and
   baseline shift is multiplied by the fit factor. Without `keepOriginal` the type object itself becomes the point
   type, keeping its id, so a frame of threaded text leaves its thread with the text it holds, as
-  `type.convertToPointType` does for area type.
+  `type.convertToPointType` does for area type. With or without `keepOriginal` the point type made from such a frame
+  keeps the indents, bullets and numbers that the frame shows in its thread.
 - It acts on the type on a path among `ids` (or `id`, else the selection), groups included; other objects are left
   alone. With none among them nothing changes and no undo step is made. Otherwise the whole run is one undo step and
   the released objects are selected.
@@ -36485,7 +36564,7 @@ the fonts can be compared on the artboard or printed.
 | `size` | the sample's size, pt 1…1296 (12) |
 | `sizes` | a list of 1 to 8 different point sizes from 1 to 1296. When given, it replaces `size`. Each family gets the sample in each size. |
 | `filter` | only the families whose name contains this text, in any case; empty: every family |
-| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. Giving both is an error, even with an empty `filter` |
+| `families` | instead of `filter`: these family names, in this order; each must be available and named once. The error for an unavailable family includes any font folder problems. An installed font whose family has the name of a composite font of the document is refused, because the composite font hides it. Giving both is an error, even with an empty `filter` |
 | `allStyles` | false; true: one entry for each style of each family |
 | `labels` | true; false: the sample alone |
 | `columns` | whole number 1…50 (2) |

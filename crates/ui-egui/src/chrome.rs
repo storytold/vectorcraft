@@ -334,6 +334,81 @@ mod slot_tests {
         status_readouts(app, ui);
     }
 
+    /// With Underline Labels That Open a Panel off, the labels of the Control bar that open a panel are underlined only
+    /// under the pointer and with the keyboard focus, and with high contrast always. The next frame after a change of the
+    /// setting shows it, also in a replayed bar, and the labels stay where they are.
+    #[test]
+    fn control_bar_labels_are_underlined_only_under_the_pointer_with_the_setting_off() {
+        use craft::ui::testing::{MemoRun, last_pass_memo_runs};
+
+        let _steady = crate::testing::steady_inputs();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(2400.0, 500.0));
+        // The bar of an empty selection is replayed. That of a selected shape runs in every frame.
+        let labels = ["Stroke:", "Opacity:", "Style:", "Transform"];
+        for (labels, replayed) in [(&labels[..2], true), (&labels[..], false)] {
+            if !replayed {
+                panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+            }
+            let set = |panel: &Panel, key: &str, value: serde_json::Value| {
+                panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            };
+            // Each call draws one frame.
+            let lines = |panel: &mut Panel| -> Vec<Vec<bool>> {
+                let shapes = panel.clipped_shapes();
+                labels.iter().map(|label| crate::testing::labels::underlined(&shapes, label)).collect()
+            };
+            let places = |panel: &Panel| -> Vec<Vec<egui::Rect>> { labels.iter().map(|label| panel.painted(label)).collect() };
+            let all = |lined: bool| vec![vec![lined]; labels.len()];
+
+            (0..12).for_each(|_| panel.frame());
+            let settled = (0..256).any(|_| {
+                panel.frame();
+                !panel.next_frame_asked()
+            });
+            assert!(settled, "{labels:?}: the shell settles");
+            panel.frame();
+            assert_eq!(control_version(&panel.app(), panel.ctx()).is_some(), replayed, "{labels:?}");
+            if replayed {
+                let runs = last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<"));
+                let replays: Vec<bool> = runs.map(|(_, _, run)| matches!(run, MemoRun::Replayed)).collect();
+                assert_eq!(replays, [true; 4], "an idle frame replays the bar and the other slots");
+            }
+            assert_eq!(lines(&mut panel), all(true), "the labels are underlined by default");
+            let before = places(&panel);
+            set(&panel, "underlinePanelLabels", json!(false));
+            assert_eq!(lines(&mut panel), all(false), "off, no label has a line at rest");
+            for (at, label) in labels.iter().enumerate() {
+                let over = panel.painted(label)[0].center();
+                panel.frame_with(vec![egui::Event::PointerMoved(over)]);
+                let mut one = all(false);
+                one[at] = vec![true];
+                assert_eq!(lines(&mut panel), one, "{label} has its line under the pointer");
+                assert_eq!(places(&panel), before, "the labels stay where they are while hovering over {label}");
+            }
+            panel.frame_with(vec![egui::Event::PointerGone]);
+            assert_eq!(lines(&mut panel), all(false), "the line goes with the pointer");
+            assert_eq!(places(&panel), before, "the labels stay where they are");
+            if !replayed {
+                let link = craft::ui::contract::Role::LINK;
+                // "Stroke:" and "Opacity:" label a field, and a field's label takes no keyboard focus.
+                panel.focus_role("Style:", link);
+                assert!(panel.focused_role("Style:", link), "Style: has the keyboard focus");
+                assert_eq!(lines(&mut panel), [vec![false], vec![false], vec![true], vec![false]], "only Style: has its line");
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                assert!(panel.focused_role("Transform", link), "Tab goes from Style: to Transform");
+                assert_eq!(lines(&mut panel), [vec![false], vec![false], vec![false], vec![true]], "only Transform has its line");
+            }
+            set(&panel, "uiContrast", json!("high"));
+            assert_eq!(lines(&mut panel), all(true), "with high contrast the labels keep their line");
+            set(&panel, "uiContrast", json!("standard"));
+            set(&panel, "underlinePanelLabels", json!(true));
+            assert_eq!(lines(&mut panel), all(true), "on, the lines are back");
+        }
+    }
+
     #[test]
     fn versioned_shell_slots_route_home_options_and_status_controls() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

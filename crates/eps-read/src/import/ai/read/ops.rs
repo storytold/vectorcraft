@@ -234,10 +234,12 @@ impl<'a> Reader<'a> {
 
     /// `/identifier (string) XT` (version 7 specification §7): a tag on the object before it. The
     /// `AdobeURL` tag sets the object's URL, and every other tag is added to the object's data in
-    /// order, up to [`MAX_TAGS`]. The brushed-path tag ([`super::brushed_path::TAG`]) is ignored when
-    /// its string is empty. Tags with no preceding object, an empty identifier, or an identifier or
-    /// string longer than [`MAX_TAG_TEXT`] bytes are ignored, as are tags in a pattern's or brush's
-    /// art. A compound clipping path's tags stay with the clipping path itself.
+    /// order, up to [`MAX_TAGS`]. The tags of a group whose place the object took stay after them
+    /// ([`Reader::group_tags`]), and a note tells when one of those goes for lack of room. The
+    /// brushed-path tag ([`super::brushed_path::TAG`]) is ignored when its string is empty. Tags with
+    /// no preceding object, an empty identifier, or an identifier or string longer than
+    /// [`MAX_TAG_TEXT`] bytes are ignored, as are tags in a pattern's or brush's art. A compound
+    /// clipping path's tags stay with the clipping path itself.
     fn object_tag(&mut self, vals: &[V], hidden: bool) {
         let [.., V::Name(id), V::Str(value)] = vals else {
             self.note_unknown("XT", hidden);
@@ -254,13 +256,23 @@ impl<'a> Reader<'a> {
             at -= 1;
         }
         let Some(n) = kids.get_mut(at) else { return };
-        n.edit_attrs(|a| {
+        let object = n.id;
+        let of_group = self.group_tags.filter(|(of, _)| *of == object).map_or(0, |(_, tags)| tags);
+        let left_out = n.edit_attrs(|a| {
+            let own = a.data.len().saturating_sub(of_group);
             if id == URL_TAG {
                 a.url = value;
-            } else if a.data.len() < MAX_TAGS {
-                a.data.push((id, value));
+            } else if own < MAX_TAGS {
+                a.data.insert(own, (id, value));
             }
+            let left_out = a.data.len() > MAX_TAGS;
+            a.data.truncate(MAX_TAGS);
+            left_out
         });
+        if left_out {
+            self.group_tags = Some((object, of_group.saturating_sub(1)));
+            self.warn(super::brushed_path::GROUP_TAGS);
+        }
     }
 
     pub(super) fn op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
@@ -1693,19 +1705,21 @@ impl<'a> Reader<'a> {
         }
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
         self.lock_origins.replace(look.id, &object);
-        stand_for(look, &object);
+        let tags_left_out = stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
         take_object_mask(look, &object, &self.alpha_masked);
-        self.drawn_parts.extend(stands_for_part.then_some(look.id));
+        let look = look.id;
+        self.drawn_parts.extend(stands_for_part.then_some(look));
         if hidden {
             // One that stays in an opacity mask is counted already.
             if !look_stays {
-                self.inner_looks.insert(look.id);
+                self.inner_looks.insert(look);
             }
         } else {
             self.drawn_looks += 1;
         }
+        self.pass_group_tags(object.id, look, tags_left_out);
         self.leave_to_drawn_art(object.id);
         self.note_object_wrap();
         self.leave_type_hidden(object.id);
@@ -1946,15 +1960,16 @@ fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
 
 /// `look` stands for `object`: it takes the object's name, visibility, lock, attributes
 /// ([`take_attributes`]) and text wrap options, these unless its outline is too large for them
-/// ([`Node::text_wrap_to_give`]).
-pub(super) fn stand_for(look: &mut Node, object: &Node) {
+/// ([`Node::text_wrap_to_give`]). Returns how many of the object's tags it has no room for.
+pub(super) fn stand_for(look: &mut Node, object: &Node) -> usize {
     look.name = object.name.clone().or(look.name.take());
     look.visible = object.visible;
     look.locked = object.locked;
-    take_attributes(look, object);
+    let left_out = take_attributes(look, object);
     if let Some(wrap) = object.text_wrap_to_give([&*look]) {
         look.extras_mut().wrap = Some(wrap);
     }
+    left_out
 }
 
 /// A locked fallback group takes the original object's lock. Its members keep only the locks
@@ -1976,23 +1991,25 @@ fn clear_child_locks(parent: &mut Node, origins: &LockOrigins, origin: u64) {
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
-/// for it, in place of the look's own where the object has them.
-pub(crate) fn take_attributes(look: &mut Node, object: &Node) {
-    if let Some(a) = object.extras().attrs.as_deref().cloned() {
-        look.edit_attrs(|l| {
-            if a.show_center.is_some() {
-                l.show_center = a.show_center;
-            }
-            if !a.url.is_empty() {
-                l.url = a.url;
-            }
-            if !a.note.is_empty() {
-                l.note = a.note;
-            }
-            let room = MAX_TAGS.saturating_sub(l.data.len());
-            l.data.extend(a.data.into_iter().take(room));
-        });
-    }
+/// for it, in place of the look's own where the object has them. The object's tags go after the
+/// look's own, up to [`MAX_TAGS`] in all. Returns how many of its last ones have no room there.
+pub(crate) fn take_attributes(look: &mut Node, object: &Node) -> usize {
+    let Some(a) = object.extras().attrs.as_deref().cloned() else { return 0 };
+    look.edit_attrs(|l| {
+        if a.show_center.is_some() {
+            l.show_center = a.show_center;
+        }
+        if !a.url.is_empty() {
+            l.url = a.url;
+        }
+        if !a.note.is_empty() {
+            l.note = a.note;
+        }
+        let room = MAX_TAGS.saturating_sub(l.data.len());
+        let left_out = a.data.len().saturating_sub(room);
+        l.data.extend(a.data.into_iter().take(room));
+        left_out
+    })
 }
 
 /// The opacity mask of `object` that its drawn look `look` doesn't have and needs: none when the look has

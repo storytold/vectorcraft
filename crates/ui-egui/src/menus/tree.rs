@@ -66,7 +66,15 @@ impl Listed {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread built the menu tree.
+    pub(super) static TREE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn menu_tree_named(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec<Node>)> {
+    #[cfg(test)]
+    TREE_BUILDS.set(TREE_BUILDS.get() + 1);
     let mut tree = built_in_tree(english_names, listed);
     crate::dialogs::plugin::place_commands(&mut tree);
     tree

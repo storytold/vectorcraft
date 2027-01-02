@@ -971,9 +971,9 @@ impl TypedBlends {
 
     /// Until [`Self::settle`], have area type wrap around the drawn steps in `doc` as around the live blend,
     /// whose bounds are those of its key objects and spine, for each blend with text wrap options that its
-    /// steps don't have. A blend that is to keep its steps, as the document is now or once their own area
-    /// type wraps around the objects above it, has type wrap around those. `pending_bound` holds the objects
-    /// that wait to bind. `part_of` is as in [`Self::settle`].
+    /// steps don't have. A blend that is to keep its steps, as the document is now, with its hidden objects
+    /// shown or once their own area type wraps around the objects above it, has type wrap around those.
+    /// `pending_bound` holds the objects that wait to bind. `part_of` is as in [`Self::settle`].
     pub(crate) fn wrap_as_live(
         &self,
         doc: &mut Document,
@@ -990,12 +990,13 @@ impl TypedBlends {
         let (mut held, scale, mut budget) = (Held::of(doc), self.grown.unwrap_or(1.0), self.budget);
         held.bound.extend(pending_bound);
         let wrapped = vectorcraft_doc::text::wrapped_area_type(doc);
+        let with_hidden = self.wrap_sources_with_hidden(doc);
         for b in &self.blends {
             let Some((own, steps)) = doc.node(b.edit).zip(doc.node(b.drawn)) else { continue };
-            let wraps = wraps_drawn(doc, steps, &sources);
-            if b.wrapped_steps && wraps {
+            if b.wrapped_steps && wraps_drawn(doc, steps, &with_hidden) {
                 continue;
             }
+            let wraps = wraps_drawn(doc, steps, &sources);
             let mut steps = Arc::new(steps.clone());
             mark_wrapped(&mut steps, &wrapped);
             let Some((kind, _)) = b.live((own, &steps), &held, &part_of, scale, &mut budget) else { continue };
@@ -1007,6 +1008,16 @@ impl TypedBlends {
                 steps.extras_mut().blend_box = bounds;
             }
         }
+    }
+
+    /// The objects of `doc` with text wrap options that have area type below them in their layer once every
+    /// object shows, the waiting blends' own art left out. Empty when no blend has such options on its
+    /// steps ([`TypedBlend::wrapped_steps`]).
+    fn wrap_sources_with_hidden(&self, doc: &Document) -> HashSet<NodeId> {
+        if !self.blends.iter().any(|b| b.wrapped_steps) {
+            return HashSet::new();
+        }
+        vectorcraft_doc::text::wrap_ids_with_any_area_type_below(doc, &self.own_groups()).collect()
     }
 
     /// Does area type wrap around one of the blends in `doc` as [`Self::wrap_as_live`] has it?
@@ -1058,15 +1069,16 @@ impl TypedBlends {
     /// steps under their id, with all they carry. A blend keeps its drawn steps where its keys or its
     /// steps hold threaded type, its steps an object bound to a variable or held by an Asset Export
     /// asset, or its steps have text wrap options of their own ([`TypedBlend::wrapped_steps`]) and area
-    /// type wraps around them ([`wraps_drawn`]). Steps that share such options with no area type to wrap
-    /// give them to the live blend. The options that the file gives the blend itself, or a group around
-    /// it, leave it live, and area type wraps around its bounds.
+    /// type wraps around them ([`wraps_drawn`]), or would once every object shows. Steps that share such
+    /// options with no area type to wrap give them to the live blend. The options that the file gives the
+    /// blend itself, or a group around it, leave it live, and area type wraps around its bounds.
     /// The blend's own art leaves the document either way. Returns how many kept their drawn steps.
     pub(crate) fn settle(self, doc: &mut Document, part_of: impl Fn(NodeId) -> Option<NodeId>) -> usize {
-        let Self { blends, mut budget, grown } = self;
-        if blends.is_empty() {
+        if self.blends.is_empty() {
             return 0;
         }
+        let sources = self.wrap_sources_with_hidden(doc);
+        let Self { blends, mut budget, grown } = self;
         // The blends' own art leaves in one walk of the layers.
         let edits: HashSet<NodeId> = blends.iter().map(|b| b.edit).collect();
         let mut taken = HashMap::with_capacity(edits.len());
@@ -1075,10 +1087,6 @@ impl TypedBlends {
         }
         doc.drop_lookup_cache();
         let (held, scale) = (Held::of(doc), grown.unwrap_or(1.0));
-        let sources: HashSet<NodeId> = match blends.iter().any(|b| b.wrapped_steps) {
-            true => vectorcraft_doc::text::wrap_ids_with_area_type_below(doc).collect(),
-            false => HashSet::new(),
-        };
         // The ids of the blends' own art that is no part of a live blend.
         let mut gone: HashSet<NodeId> = HashSet::new();
         let mut kept = 0;
@@ -5347,17 +5355,21 @@ mod tests {
         id
     }
 
+    /// Blends spend one budget, both for the wrap until they settle and when they settle. A hidden blend that
+    /// keeps its steps over area type spends none of it.
     #[test]
     fn earlier_blends_share_the_budget_for_live_wrap() {
         // The five objects of type in each blend cost 18 units to lay out and compare.
-        for (budget, second_live) in [(18, false), (36, true)] {
+        for (budget, first_keeps, second_live) in [(18, false, false), (36, false, true), (18, true, true)] {
             let mut doc = Document::new(200.0, 100.0);
             let layer = doc.layers[0].id;
             doc.insert(Some(layer), usize::MAX, wrap_test_text(40, true)).unwrap();
             let mut blends = vec![];
             for base in [0, 100] {
                 let (edit, mut drawn, roles) = two_type_keys("Word");
-                if base == 100 {
+                let wrapped_steps = base == 0 && first_keeps;
+                drawn.visible = !wrapped_steps;
+                if base == 100 || wrapped_steps {
                     drawn.extras_mut().wrap = Some(Default::default());
                 }
                 let [edit, drawn] = [edit, drawn].map(|mut n| {
@@ -5369,15 +5381,57 @@ mod tests {
                 });
                 let roles = roles.into_iter().map(|(id, role)| (NodeId(id.0 + base), role)).collect();
                 let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
-                blends.push(TypedBlend { edit, drawn, record, roles, slots: vec![NodeId(base + 1), NodeId(base + 2)], wrapped_steps: false });
+                blends.push(TypedBlend { edit, drawn, record, roles, slots: vec![NodeId(base + 1), NodeId(base + 2)], wrapped_steps });
             }
+            let what = format!("budget {budget}, the first keeps its steps: {first_keeps}");
             let waiting = TypedBlends { blends, budget, grown: None };
             waiting.wrap_as_live(&mut doc, [], Some);
-            assert!(doc.node(NodeId(11)).unwrap().extras().blend_box.is_none());
-            assert_eq!(doc.node(NodeId(111)).unwrap().extras().blend_box.is_some(), second_live);
-            assert_eq!(waiting.settle(&mut doc, Some), usize::from(!second_live));
-            assert!(matches!(doc.node(NodeId(11)).unwrap().kind, NodeKind::Blend { .. }));
-            assert_eq!(matches!(doc.node(NodeId(111)).unwrap().kind, NodeKind::Blend { .. }), second_live);
+            assert!(doc.node(NodeId(11)).unwrap().extras().blend_box.is_none(), "{what}");
+            assert_eq!(doc.node(NodeId(111)).unwrap().extras().blend_box.is_some(), second_live, "{what}");
+            assert_eq!(waiting.settle(&mut doc, Some), usize::from(first_keeps) + usize::from(!second_live), "{what}");
+            assert_eq!(matches!(doc.node(NodeId(11)).unwrap().kind, NodeKind::Blend { .. }), !first_keeps, "{what}");
+            assert_eq!(matches!(doc.node(NodeId(111)).unwrap().kind, NodeKind::Blend { .. }), second_live, "{what}");
+        }
+    }
+
+    /// A waiting blend with text wrap options on its steps keeps the steps over area type also where the blend,
+    /// the type, or the group or the layer around both is hidden. Area type in the blend's own art isn't below it.
+    #[test]
+    fn a_waiting_blend_keeps_its_steps_over_area_type_while_either_is_hidden() {
+        let area = |text: &mut Node| {
+            let NodeKind::Text(t) = &mut text.kind else { panic!("type") };
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0)) };
+        };
+        for (hidden, type_below, live) in [
+            ("nothing", true, false),
+            ("the blend", true, false),
+            ("the type", true, false),
+            ("the group", true, false),
+            ("the layer", true, false),
+            ("the group", false, true),
+        ] {
+            let what = format!("{hidden} hidden, area type below: {type_below}");
+            let (mut edit, mut drawn, roles) = two_type_keys("Word");
+            if !type_below {
+                edit.children_mut().into_iter().chain(drawn.children_mut()).flatten().for_each(|n| area(Arc::make_mut(n)));
+            }
+            edit.visible = false;
+            drawn.extras_mut().wrap = Some(Default::default());
+            drawn.visible = hidden != "the blend";
+            let mut text = wrap_test_text(40, type_below);
+            text.visible = hidden != "the type";
+            let mut group = Node::group(NodeId(41), [text, edit, drawn].map(Arc::new).into());
+            group.visible = hidden != "the group";
+            let mut doc = Document::new(200.0, 100.0);
+            Arc::make_mut(&mut doc.layers[0]).visible = hidden != "the layer";
+            doc.insert(Some(doc.layers[0].id), usize::MAX, group).unwrap();
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)], wrapped_steps: true };
+            let kept = TypedBlends { blends: vec![waiting], budget: 1000, grown: None }.settle(&mut doc, Some);
+            assert_eq!(kept, usize::from(!live), "{what}");
+            let made = doc.node(NodeId(11)).unwrap();
+            assert_eq!(matches!(made.kind, NodeKind::Blend { .. }), live, "{what}");
+            assert!(made.extras().wrap.is_some(), "{what}");
         }
     }
 

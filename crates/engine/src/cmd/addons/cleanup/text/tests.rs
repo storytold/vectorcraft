@@ -38,6 +38,35 @@ fn embedded_faces_leave_composite_parts_unused() {
     assert!(super::part_fonts(&db, &t)[0].is_empty());
 }
 
+/// Type that an embedded face draws keeps its PostScript name, which the installed face of its family does
+/// not have. Drawn in the installed face, the same type takes the replacement font, and so does type of a
+/// family that is not installed, also while an embedded face draws it.
+#[test]
+fn a_kept_name_is_not_missing_while_an_embedded_face_draws_it() {
+    use craft_geom::{Rect, Shape};
+    use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+
+    const STYLE: &str = "Kept Name";
+    let db = FontDb::global();
+    let to = super::Replacement { db, family: "Source Sans 3".into(), composite: false };
+    for (family, taken) in [("Inter", false), ("No Such Embedded Family", true)] {
+        let style =
+            CharStyle { font_family: family.into(), font_style: STYLE.into(), font_postscript: Some("Kept-Name".into()), ..Default::default() };
+        let mut t = TextObject::point(Point::ZERO, "x", style);
+        assert_eq!(to.taken(&t), [true], "{family}");
+
+        let info = FileFontInfo { family: family.into(), style: STYLE.into(), ..Default::default() };
+        let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 600.0, 700.0).to_path(0.1), advance: 700.0 };
+        let blob = ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap());
+        let file = FileFont { family: family.into(), style: STYLE.into(), key: "kept-name".into() };
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![file], "x")));
+        assert!(db.bind_file_fonts(&mut t, |_| Some(&blob)), "{family}");
+        assert!(db.file_faces(&t)[0].is_some(), "{family}");
+        assert_eq!(to.taken(&t), [taken], "{family}");
+    }
+}
+
 /// Threaded frames in the selection stay as they are and are reported as skipped; the other type
 /// is broken. The document's threads are gone through once for the whole selection, not once
 /// per object.

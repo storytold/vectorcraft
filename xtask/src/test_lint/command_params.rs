@@ -749,7 +749,8 @@ impl<'a> Walk<'a> {
     }
 }
 
-pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
+/// The hits of a file. `module_cfgs` are the `cfg` predicates that its module inherits.
+pub(super) fn hits(file: &File, module_cfgs: &[String], known: &Known) -> Vec<Hit> {
     let nothing = Brought::default();
     let brought = known.brought.get(file.path).unwrap_or(&nothing);
     let runs = runs_commands(&file.m) || unknown_command::concerns(file.path, &file.m);
@@ -806,7 +807,7 @@ pub(super) fn hits(file: &File, known: &Known) -> Vec<Hit> {
             hits.push((what, hit));
         }
     }
-    hits.into_iter().map(|(_, hit)| hit).collect()
+    hits.into_iter().map(|(_, hit)| hit).chain(unknown_command::shipped(file, module_cfgs, &known.ids)).collect()
 }
 
 /// The lines of the call at `at`, up to the `.` or the `?` after it.
@@ -930,7 +931,7 @@ fn is_value(m: &[u8], all: &[Callable], own: usize, mut from: usize, mut next: u
 
 /// Where the `if`, the `match` or the plain block with the `{` at `open` starts, the first `if` for an
 /// `else`. `None` for a block that gives its last value to nothing around it, such as a loop.
-fn block_start(m: &[u8], mut open: usize) -> Option<usize> {
+pub(super) fn block_start(m: &[u8], mut open: usize) -> Option<usize> {
     loop {
         let mut from = open;
         while from > 0 && !matches!(m[from - 1], b';' | b'{' | b'}' | b',' | b'(' | b'[') && !m[..from].ends_with(b"=>") {

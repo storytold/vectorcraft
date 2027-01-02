@@ -1,8 +1,9 @@
 use craft_geom::{BezPath, shapes};
 use serde_json::json;
-use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop};
+use vectorcraft_doc::color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
 use vectorcraft_doc::{StrokeLayer, Symbol};
 
+use super::super::super::tests::side_face;
 use super::super::super::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, solid_art_in, validate_three_d_at_in, validate_three_d_in,
 };
@@ -234,6 +235,7 @@ fn art_on_a_facet_with_a_curved_edge_is_clipped_to_that_edge() {
         surface: None,
         membrane: None,
         cell: None,
+        cuts: vec![],
     };
     let cell = MapCell { surface: 0, page: quad.clone(), uv: quad.clone() };
     let whole = Rect::new(0.0, 0.0, 10.0, 10.0);
@@ -280,6 +282,7 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
         surface: None,
         membrane: None,
         cell: None,
+        cuts: vec![],
     };
     let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
     // Art that covers the facet and more.
@@ -351,6 +354,7 @@ fn the_bounds_tests_of_contours_away_from_a_cell_count_as_cuts() {
         surface: None,
         membrane: None,
         cell: None,
+        cuts: vec![],
     };
     let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
     // Small contours on either side of the cell: the piece's bounds reach across it, but no
@@ -397,6 +401,7 @@ fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
         surface: None,
         membrane: None,
         cell: None,
+        cuts: vec![],
     };
     let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
     let bounds = Rect::new(-2.0, -2.0, 12.0, 12.0);
@@ -460,6 +465,90 @@ fn a_bridged_part_still_draws_when_the_sweep_budget_is_nearly_used() {
     assert!(cell_art(NodeId(1), &art, (&cell, &reaching), &facet, &|c| c, &mut budget, &mut 0).is_none());
 }
 
+/// Opaque red art that fills the polygons with the corners `polygons` under Even-odd.
+fn red(polygons: &[[(f64, f64); 4]]) -> Unrolled {
+    let polygons: Vec<Vec<Point>> = polygons.iter().map(|p| p.map(Point::from).to_vec()).collect();
+    let boxes: Vec<Rect> = polygons.iter().map(|p| box_of(p).unwrap()).collect();
+    Unrolled {
+        bounds: boxes.iter().copied().reduce(|a, b| a.union(b)).unwrap(),
+        polygons,
+        boxes,
+        rule: FillRule::EvenOdd,
+        paint: Paint::solid(RED),
+        opacity: 1.0,
+        blend: Default::default(),
+        place: Affine::IDENTITY,
+    }
+}
+
+/// Two cells of one surface beside each other on the page, 10 and 2 wide, of which the second one shows
+/// 20 of the surface. With `collapsed`, one of the two triangles of the first cell has no area there.
+fn cells_at_two_scales(collapsed: bool) -> [Facet; 2] {
+    let mut left = side_face(Rect::new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    let mut right = side_face(Rect::new(10.0, 0.0, 12.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    let mut page = left.contours[0].clone();
+    let mut uv = page.clone();
+    if collapsed {
+        page = [(0.0, 0.0), (5.0, 0.0), (10.0, 0.0), (10.0, 10.0)].map(Point::from).to_vec();
+        uv = page.clone();
+        uv[1].y = -2.0;
+        left.contours = vec![page.clone()];
+    }
+    left.cell = Some(Box::new(MapCell { surface: 0, page, uv }));
+    let page = right.contours[0].clone();
+    let uv = page.iter().map(|p| Point::new(10.0 + 10.0 * (p.x - 10.0), p.y)).collect();
+    right.cell = Some(Box::new(MapCell { surface: 0, page, uv }));
+    [left, right]
+}
+
+/// The strips beside the first of `facets`, if it has any, and how far its art reaches, with its patch.
+fn patched_reach(facets: &[Facet]) -> (Option<lap::Strips>, [lap::Reach; 2]) {
+    let (edges, ids) = cell_edges(facets);
+    let cell = facets[0].cell.as_deref().unwrap();
+    let face = lap::Face { surface: 0, uv: &cell.uv, page: &cell.page, outline: facets[0].outline.as_ref(), highlighted: false };
+    let (at, mut reaching) = (ids[0].unwrap(), edges.reach(face, 0.75));
+    let [laps, _] = lap::Laps::of(0.75, false, &reaching);
+    let strips = edges.strips(at, laps);
+    let patches = edges.patches(at, None, [Some(laps), None], &mut lap::PatchWork::default());
+    let [patch, _] = patches.expect("the patch fits the limits");
+    reaching[0].patch = patch;
+    (strips, reaching)
+}
+
+/// Each piece looked at to find out whether a cell needs a patch counts against the limits of the
+/// patches, and nothing is looked at past them.
+#[test]
+fn the_classic_patch_search_counts_pieces_it_rejects() {
+    let (strips, _) = patched_reach(&cells_at_two_scales(false));
+    let strips = strips.unwrap();
+    let mut piece = Unrolled { opacity: 0.5, ..red(&[[(2.0, 2.0), (12.0, 2.0), (12.0, 8.0), (2.0, 8.0)]]) };
+    let mut budget = MapBudget::default();
+    let mut once = budget.patches.clone();
+    once.cut(1).unwrap();
+    assert!(!budget.takes_patch(&strips, std::slice::from_ref(&piece)));
+    assert_eq!(budget.patches, once);
+    piece.opacity = 1.0;
+    assert!(budget.takes_patch(&strips, std::slice::from_ref(&piece)));
+    while budget.patches.cut(1 << 20).is_some() {}
+    let spent = budget.patches.clone();
+    assert!(!budget.takes_patch(&strips, &[piece]));
+    assert_eq!(budget.patches, spent);
+}
+
+/// A triangle of a cell that has no area on the page takes no part of a patch: art that ends 2 past the
+/// edge of the surface ends 0.2 past it on the next cell, which shows the surface at a tenth of its size.
+#[test]
+fn a_classic_cell_with_one_collapsed_triangle_keeps_its_patch() {
+    let facets = cells_at_two_scales(true);
+    let (strips, reaching) = patched_reach(&facets);
+    assert!(strips.is_some() && reaching[0].patch.is_some());
+    let (art, cell) = ([red(&[[(8.0, 2.0), (12.0, 2.0), (12.0, 4.0), (8.0, 4.0)]])], facets[0].cell.as_deref().unwrap());
+    let out = cell_art(NodeId(1), &art, (cell, &reaching), &facets[0], &|c| c, &mut MapBudget::default(), &mut 0).unwrap();
+    assert_eq!(out.len(), 1);
+    let end = out[0].path_data().unwrap().bounds().unwrap().x1;
+    assert!((end - 10.2).abs() < 1e-9, "{end}");
+}
+
 #[test]
 fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
     let quad = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(Point::from).to_vec();
@@ -480,6 +569,7 @@ fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
         surface: None,
         membrane: None,
         cell: None,
+        cuts: vec![],
     };
     let cell = MapCell { surface: 0, page: quad.clone(), uv: quad };
     let polygons: Vec<Vec<Point>> = [[(1.0, 4.0), (9.0, 4.0), (9.0, 6.0), (1.0, 6.0)], [(4.0, 1.0), (6.0, 1.0), (6.0, 9.0), (4.0, 9.0)]]
@@ -501,6 +591,28 @@ fn points_added_by_the_facet_outline_cut_count_against_the_budget() {
     let drawn: usize = out.iter().filter_map(|n| n.path_data()).map(anchors).sum();
     assert!(drawn > cut_points);
     let mut budget = MapBudget { points: MAX_SURFACE_POINTS - cut_points, ..MapBudget::default() };
+    assert!(draw(&mut budget).is_none());
+}
+
+/// The cut of a patch to a curved outline breaks a cross of two bars where they meet, and the points that
+/// this adds count against the limit of the surface.
+#[test]
+fn points_added_by_a_patch_count_against_the_classic_surface_budget() {
+    let mut facet = side_face(Rect::new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 1.0], 0.0);
+    let page = facet.contours[0].clone();
+    facet.cell = Some(Box::new(MapCell { surface: 0, uv: page.clone(), page }));
+    facet.outline = Some(PathData::from_bezpath(&BezPath::from_svg("M0 0Q5 -1 10 0V10H0Z").unwrap()));
+    let (_, reaching) = patched_reach(std::slice::from_ref(&facet));
+    assert!(reaching[0].patch.is_some());
+    let cell = facet.cell.as_deref().unwrap();
+    let art = [red(&[[(1.0, 4.0), (9.0, 4.0), (9.0, 6.0), (1.0, 6.0)], [(4.0, 1.0), (6.0, 1.0), (6.0, 9.0), (4.0, 9.0)]])];
+    let draw = |budget: &mut MapBudget| cell_art(NodeId(1), &art, (cell, &reaching), &facet, &|c| c, budget, &mut 0);
+    let mut budget = MapBudget::default();
+    let out = draw(&mut budget).unwrap();
+    let drawn: usize = out.iter().filter_map(|node| node.path_data()).map(anchors).sum();
+    assert!(drawn > 8);
+    assert_eq!(budget.points, drawn);
+    let mut budget = MapBudget { points: MAX_SURFACE_POINTS - 8, ..MapBudget::default() };
     assert!(draw(&mut budget).is_none());
 }
 
@@ -1005,6 +1117,101 @@ fn no_edge_of_a_mapped_ring_crosses_its_hole() {
         let inside = |s: craft_geom::PathSeg| (0..=40).any(|k| hole.contains(s.eval(f64::from(k) / 40.0)));
         for path in &drawn {
             assert!(!path.to_bezpath().segments().any(inside), "{rule:?}: {path:?}");
+        }
+    }
+}
+
+/// Art that ends on a part of a wall seen at a tenth of the scale of the part beside it ends at its
+/// place there, drawn with either part.
+#[test]
+fn mapped_art_ends_at_its_place_on_a_face_seen_at_another_scale() {
+    let corners = |r: Rect| [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from).to_vec();
+    let facet = |page: Rect, uv: Rect| Facet {
+        cell: Some(Box::new(MapCell { surface: 0, page: corners(page), uv: corners(uv) })),
+        ..side_face(page, [0.0, 0.0, 1.0], 0.0)
+    };
+    let wide = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let facets = [facet(wide, wide), facet(Rect::new(10.0, 0.0, 12.0, 10.0), Rect::new(10.0, 0.0, 30.0, 10.0))];
+    let wall = SolidSurface { kind: SurfaceKind::Wall, width: 30.0, height: 10.0, center: None };
+    let layout = SolidLayout { first: 0, surfaces: vec![wall], ends: None };
+    let d = document();
+    for (end, at) in [(10.5, 10.05), (13.0, 10.3), (18.0, 10.8)] {
+        // The symbol is 10 wide, and the middle of the wall is at 15.
+        let map = json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": end - 20.0}]});
+        let art = MapArt::of(Some(&d), CLASSIC_EXTRUDE, &map).unwrap();
+        let mut budget = MapBudget::default();
+        let parts = art.parts(NodeId(0), &facets, &layout, &|_, c| c, &mut budget, &mut 0).unwrap();
+        let [wide, narrow] = parts.as_slice() else { panic!("a list for each face") };
+        // Over the wide face, the part of the narrow one starts 0.875 before their edge.
+        for (on, start) in [(wide, end - 10.0), (narrow, 9.125)] {
+            let drawn = bounds_of(&on.iter().filter_map(|n| n.path_data().cloned()).collect::<Vec<_>>());
+            assert!(close(drawn, Rect::new(start, 0.0, at, 10.0)), "art to {end}: {drawn:?}");
+        }
+        // The four corners of the art on each face, or more where the line between its triangles cuts it.
+        assert!(budget.points >= 8, "art to {end}: {} points counted", budget.points);
+    }
+}
+
+/// In the strip past an edge, a gradient is placed as in the art drawn with the face there, which
+/// takes the map at the middle of that face for it. Only the parts on the faces count against their
+/// allowance.
+#[test]
+fn a_mapped_gradient_past_an_edge_is_placed_as_on_the_next_face() {
+    let wall = SolidSurface { kind: SurfaceKind::Wall, width: 30.0, height: 10.0, center: None };
+    let layout = SolidLayout { first: 0, surfaces: vec![wall], ends: None };
+    let mut d = document();
+    let mark = Arc::make_mut(&mut d.symbols.iter_mut().find(|s| s.name == "Mark").unwrap().art);
+    let mut blend = GradientPaint::new(Gradient::default());
+    blend.pin(mark.path_data().and_then(PathData::bounds).unwrap());
+    let blend = Paint::Gradient(Box::new(blend));
+    let bytes = crate::revolve::paint_bytes(&blend);
+    mark.appearance = Appearance::basic(blend, Paint::None, 0.0).into();
+    // The art goes from 3 to 13 on the wall, whose two parts meet at 10.
+    let art = MapArt::of(Some(&d), CLASSIC_EXTRUDE, &json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": -7.0}]})).unwrap();
+    let facet = |page: [(f64, f64); 4], (from, to): (f64, f64)| {
+        let [page, uv] = [page, [(from, 0.0), (to, 0.0), (to, 10.0), (from, 10.0)]].map(|corners| corners.map(Point::from).to_vec());
+        Facet {
+            contours: vec![page.clone()],
+            cell: Some(Box::new(MapCell { surface: 0, page, uv })),
+            ..side_face(Rect::new(0.0, 0.0, 10.0, 10.0), [0.0, 0.0, 1.0], 0.0)
+        }
+    };
+    // How much lower the top of the wall lies on the page where the two parts meet and at its far end:
+    // without a perspective and with one.
+    for (middle, end) in [(0.0, 0.0), (1.0, 2.5)] {
+        let wide = facet([(0.0, 0.0), (10.0, middle), (10.0, 10.0 - middle), (0.0, 10.0)], (0.0, 10.0));
+        let narrow = facet([(10.0, middle), (12.0, end), (12.0, 10.0 - end), (10.0, 10.0 - middle)], (10.0, 30.0));
+        let faces = [wide, narrow];
+        let draw = |copies: &mut usize| art.parts(NodeId(0), &faces, &layout, &|_, c| c, &mut MapBudget::default(), copies).unwrap();
+        let mut copies = 0;
+        let parts = draw(&mut copies);
+        let full = crate::revolve::MAX_PAINT_COPIES;
+        let mut tight = full - 2 * bytes;
+        let limited = draw(&mut tight);
+        assert_eq!(tight, full);
+        assert_eq!(limited.len(), parts.len());
+        for (on, expected) in limited.iter().zip(&parts) {
+            assert_eq!(on.len(), expected.len());
+            for (part, expected) in on.iter().zip(expected) {
+                assert_eq!(part.path_data(), expected.path_data());
+                assert_eq!(part.appearance.fill().unwrap().paint, expected.appearance.fill().unwrap().paint);
+            }
+        }
+        let placed = |on: &Vec<Arc<Node>>| -> Vec<GradientGeom> {
+            let gradient = |n: &Arc<Node>| match &n.appearance.fill().unwrap().paint {
+                Paint::Gradient(g) => g.geom.unwrap(),
+                other => panic!("a gradient, not {other:?}"),
+            };
+            on.iter().map(gradient).collect()
+        };
+        let [wide, narrow] = [&parts[0], &parts[1]].map(placed);
+        assert_eq!((wide.len(), narrow.len()), (2, 2), "the part on the face and the one in the strip");
+        assert_eq!([wide[0], wide[1]], [narrow[1], narrow[0]], "{middle} lower where the parts meet");
+        assert_eq!(copies, 2 * bytes);
+        if middle == 0.0 {
+            assert!((wide[0].end.x - 13.0).abs() < 1e-6 && (wide[1].end.x - 10.3).abs() < 1e-6, "{wide:?}");
+        } else {
+            assert_ne!(wide[0], wide[1]);
         }
     }
 }

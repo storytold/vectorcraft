@@ -432,8 +432,8 @@ fn refresh_edit_text_layout(
     if !doc.text_threads.is_empty() {
         cmd::fileio::reflow_edited_threads(before, Arc::make_mut(doc));
     }
-    // Type in no thread, frames the re-flow took out of their threads included, numbers its list
-    // paragraphs from 1.
+    // Type in no thread is a story of its own, whose list paragraphs count from 1. A frame that left its
+    // thread, in the re-flow too, keeps the numbers it shows, as start numbers.
     cmd::threads::restart_unthreaded_counts(before, doc);
     // Opacity-mask editing: the mask follows the final layout on its editing layer.
     if doc.mask_edit.is_some() {

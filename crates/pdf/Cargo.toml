@@ -35,6 +35,8 @@ chrono = { workspace = true }
 smallvec = "1"
 siphasher = "1"
 unicode-script = "0.5"
+# The relative addresses of links (import/links.rs).
+url = "2.5.8"
 serde = { workspace = true }
 # The XMP packet that File Info is read from (file_info.rs).
 craft-xml = { workspace = true }

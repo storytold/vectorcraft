@@ -122,7 +122,7 @@ fn element_at(sp: &SubPath, o: usize) -> PathEl {
 }
 
 /// The point a path element ends at (`None` for a ClosePath).
-fn end(el: &PathEl) -> Option<Point> {
+pub(crate) fn end(el: &PathEl) -> Option<Point> {
     match *el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => Some(p),
         PathEl::ClosePath => None,
@@ -130,7 +130,7 @@ fn end(el: &PathEl) -> Option<Point> {
 }
 
 /// The box of the points of segment `s`: its ends and its control points.
-fn segment_controls(s: PathSeg) -> Rect {
+pub(crate) fn segment_controls(s: PathSeg) -> Rect {
     match s {
         PathSeg::Line(l) => Rect::from_points(l.p0, l.p1),
         PathSeg::Quad(q) => Rect::from_points(q.p0, q.p2).union_pt(q.p1),

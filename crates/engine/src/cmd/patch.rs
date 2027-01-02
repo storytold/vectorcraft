@@ -310,6 +310,7 @@ fn slot(value: &Value, inserts: usize, what: &str) -> Result<Slot> {
 /// Applies `ops` to `doc`. Returns the new ids of the inserts.
 fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     let locked = (!ops.edit_locked).then(|| Locked::of(doc, !ops.symbols.is_empty()));
+    let before = (!ops.threads.is_empty()).then(|| doc.clone());
     // Tags from the client get ids of their own, as a file's do:
     let sent = ops.inserts.iter_mut().map(|(_, _, node)| node).chain(ops.replaces.iter_mut().map(|(node, _)| node));
     let pattern_art = ops.patterns.iter_mut().flat_map(|p| p.art.iter_mut().flatten()).filter(|node| !node.is_ruler_guide());
@@ -430,13 +431,13 @@ fn apply(doc: &mut Document, ops: &mut Ops) -> Result<Vec<Option<u64>>> {
     follow_orders(doc, &numbered);
     lists.extend(orders.iter().map(|(parent, _)| *parent));
     settle_lists(doc, lists)?;
-    if !ops.threads.is_empty() {
+    if let Some(before) = &before {
         let threads = ops
             .threads
             .iter()
             .map(|slots| slots.iter().map(|slot| resolve(Parent::from(slot), &fresh)?.ok_or_else(|| bad(CMD, "threads: no such object"))).collect())
             .collect::<Result<Vec<Vec<NodeId>>>>()?;
-        super::threads::set_threads(doc, &threads).map_err(|e| bad(CMD, format!("threads: {e}")))?;
+        super::threads::set_threads(before, doc, &threads).map_err(|e| bad(CMD, format!("threads: {e}")))?;
     }
     // As with deleting layers, the last one stays, but a patch may replace it with a new one.
     if doc.layers.is_empty() {

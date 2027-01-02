@@ -2922,42 +2922,42 @@ impl Renderer {
             return;
         }
         self.render_queued(ctx);
-        let layer = |ctx: &mut RenderContext, clip: Option<&BezPath>, compose: Compose| {
+        let layer = |s: &mut Self, ctx: &mut RenderContext, clip: Option<&BezPath>, compose: Compose| {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));
-            ctx.push_layer(clip, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+            s.push_clipped_layer(ctx, clip.map(|path| (path, FillRule::NonZero)), BlendMode::new(Mix::Normal, compose), 1.0)
         };
         let (shown, shape) = outline.unzip();
-        layer(ctx, shape, if as_shape { Compose::SrcOver } else { Compose::DestOut });
+        let taken = layer(self, ctx, shape, if as_shape { Compose::SrcOver } else { Compose::DestOut });
         ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
         // One after the other, as they are painted below: in a pixel that two pieces cover in part, one
         // path of both would erase the sum of what they cover, which is more than they paint there.
         for shape in pieces.iter().filter_map(|p| p.knockout_outline()?.path_data()) {
             ctx.fill_path(&shape.to_bezpath());
         }
-        ctx.pop_layer();
+        self.pop_clipped_layer(ctx, taken);
         if as_shape {
             return;
         }
         // The outline cuts the pieces before they are added, as a clip does in
         // [`Self::group_offscreen`].
-        layer(ctx, None, Compose::Plus);
-        if shown.is_some() {
-            layer(ctx, shown, Compose::SrcOver);
-        }
+        let added = layer(self, ctx, None, Compose::Plus);
+        let cut = shown.map(|shown| layer(self, ctx, Some(shown), Compose::SrcOver));
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
+            // A clip path left on `ctx` shows all or nothing of each pixel that the outline shows.
+            let cover = if cut.is_some() || self.clip_paths.is_empty() { self.piece_cover(ctx, f, piece) } else { None };
             let made = self.made_art();
-            self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
+            self.knockout_pass_in(ctx, f, piece, Compose::DestOut, cover.as_ref());
+            self.drawing_again(made, |r| r.knockout_pass_in(ctx, f, piece, Compose::Plus, cover.as_ref()));
         }
         self.in_warp_run = outer;
         self.nested -= 1;
-        if shown.is_some() {
-            ctx.pop_layer();
+        if let Some(taken) = cut {
+            self.pop_clipped_layer(ctx, taken);
         }
-        ctx.pop_layer();
+        self.pop_clipped_layer(ctx, added);
     }
 
     /// Whether `n` is the knockout element being drawn as its shape (see [`Self::draw_knockout`]).

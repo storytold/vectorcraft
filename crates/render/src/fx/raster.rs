@@ -1695,6 +1695,14 @@ pub(super) fn filter_spread(blur: f64) -> f64 {
     blur.max(0.0) * 1.5 + 2.0
 }
 
+/// Returns the width in pixels of a filter layer's blur of `blur` document units in `view`.
+/// The filter blurs evenly using the mean of the view's largest and smallest stretches.
+pub(super) fn filter_blur(blur: f64, view: Affine) -> f64 {
+    let [a, b, c, d, _, _] = view.as_coeffs();
+    // The square of the sum of both stretches is the sum of the squared coefficients and twice the size of the determinant.
+    blur * (a * a + b * b + c * c + d * d + 2.0 * view.determinant().abs()).sqrt() / 2.0
+}
+
 /// [`filter_region_within`] at a scale of at most `most`: when that is below 1, on a grid through
 /// `origin` ([`grid_start`]).
 fn filter_region_up_to(reach: Rect, screen: (u16, u16), blur: f64, budget: f64, most: f64, origin: Vec2) -> Option<(f64, f64, u16, u16, f64)> {

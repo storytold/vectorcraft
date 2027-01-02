@@ -652,9 +652,9 @@ fn set_neighbor_links_and_breaks_frames_by_id_without_a_selection() {
 }
 
 /// Breaking a link where a paragraph starts makes the frames after it a story whose numbered
-/// paragraphs count from 1, also when that story keeps two frames.
+/// paragraphs keep their numbers, also when that story keeps two frames.
 #[test]
-fn a_break_at_a_paragraph_start_numbers_the_later_story_from_one() {
+fn a_break_at_a_paragraph_start_leaves_the_later_story_its_numbers() {
     let mut s = new_doc();
     let items = (1..=12).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
     let ids = [area(&mut s, 10.0, 150.0, 60.0, &items), area(&mut s, 200.0, 150.0, 60.0, ""), area(&mut s, 400.0, 150.0, 200.0, "")];
@@ -673,8 +673,8 @@ fn a_break_at_a_paragraph_start_numbers_the_later_story_from_one() {
     let r = s.execute("text.thread.setNeighbor", &json!({"id": ids[0].0, "side": "next", "neighbor": null})).unwrap();
     assert_eq!(r, json!({"changed": true, "threads": [[ids[0].0], [ids[1].0, ids[2].0]]}));
     let later = [numbers(&s, ids[1]), numbers(&s, ids[2])].concat();
-    let expected: Vec<String> = (1..=later.len()).map(|n| format!("{n}.")).collect();
-    assert_eq!(later, expected, "the later story counts from 1");
+    let expected: Vec<String> = (first.len() + 1..=12).map(|n| format!("{n}.")).collect();
+    assert_eq!(later, expected, "the later story goes on from the first frame's numbers");
     assert_eq!(numbers(&s, ids[0]), first);
 }
 

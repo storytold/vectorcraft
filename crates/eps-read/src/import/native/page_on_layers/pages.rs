@@ -1,7 +1,7 @@
 //! The art of a PDF part of several pages put on the layers of the file's editing data. Each page is
 //! matched on its own, with the objects that lie on its artboard.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::LayerColor;
 
@@ -188,12 +188,9 @@ pub(super) fn put_pages_on_layers(
         return None;
     }
     let mut layers = filled(entries, &mut pieces.into_iter(), &mut || visible.alloc_id());
-    let own = layers.len();
-    let mut original_children = HashMap::new();
-    for layer in undrawn_layers {
-        put_undrawn(&mut layers, own, layer, &mut original_children)?;
-    }
-    let on_layers = OnLayers { left_empty: left_empty(&data.doc.layers, &layers, false), pages_apart: !unmatched.is_empty(), page_of };
+    let added = put_undrawn(&mut layers, &undrawn_layers, art_pages)?;
+    let left_empty = left_empty(&data.doc.layers, &layers, &added, false);
+    let on_layers = OnLayers { left_empty, pages_apart: !unmatched.is_empty(), page_of };
     layers.extend(unmatched.into_iter().map(|(i, art)| page_layer(visible.alloc_id(), i, art)));
     if vectorcraft_doc::depth::nested_deeper(&layers, 1) {
         return None;
@@ -212,40 +209,101 @@ fn page_layer(id: NodeId, index: usize, art: Vec<Arc<Node>>) -> Arc<Node> {
     Arc::new(layer)
 }
 
-/// `None` if `layer` shows, since moving it could change what covers its art. Put a plain hidden layer's
-/// art on the only layer of its name among the first `own` of `layers` if that layer is hidden too.
-/// Otherwise keep the hidden layer itself above the others.
-fn put_undrawn(layers: &mut Vec<Arc<Node>>, own: usize, layer: Arc<Node>, original_children: &mut HashMap<NodeId, usize>) -> Option<()> {
-    if layer.visible {
-        return None;
-    }
-    let mut named = layers.iter_mut().take(own).filter(|l| l.is_layer() && l.name.is_some() && l.name == layer.name);
-    if let (Some(own), None) = (named.next(), named.next())
-        && !own.visible
-        && is_plain(&layer)
-    {
-        merge_children(Arc::make_mut(own), &layer, original_children);
-        return Some(());
-    }
-    layers.push(layer);
-    Some(())
-}
+/// Objects and sublayers of the PDF's layers, in painting order.
+type Run<'a> = Vec<&'a Arc<Node>>;
 
-/// Give matching sublayers the PDF layer's art, using only the file's original sublayers.
-fn merge_children(own: &mut Node, pdf: &Node, original_children: &mut HashMap<NodeId, usize>) {
-    let id = own.id;
-    let Some(children) = own.children_mut() else { return };
-    let count = *original_children.entry(id).or_insert(children.len());
-    for child in pdf.children().into_iter().flatten() {
-        let mut named = children[..count].iter_mut().filter(|l| l.is_layer() && l.name.is_some() && l.name == child.name);
-        if let (Some(own), None) = (named.next(), named.next())
-            && is_plain(child)
-        {
-            merge_children(Arc::make_mut(own), child, original_children);
-        } else {
-            children.push(child.clone());
+/// The places in `layers` of those whose name no other one of them has, by that name.
+fn named_places(layers: &[Arc<Node>]) -> HashMap<&str, usize> {
+    let mut places: HashMap<&str, Option<usize>> = HashMap::new();
+    for (at, layer) in layers.iter().enumerate().filter(|(_, l)| l.is_layer()) {
+        if let Some(name) = layer.name.as_deref() {
+            places.entry(name).and_modify(|place| *place = None).or_insert(Some(at));
         }
     }
+    places.into_iter().filter_map(|(name, place)| Some((name, place?))).collect()
+}
+
+/// The place that `places` ([`named_places`]) has for the art of the PDF's layer `layer`, which has to be plain.
+fn place_for(layer: &Node, places: &HashMap<&str, usize>) -> Option<usize> {
+    layer.name.as_deref().and_then(|name| places.get(name).copied()).filter(|_| is_plain(layer))
+}
+
+/// Puts the PDF's layers `undrawn`, which the pages don't draw, on the file's `layers`. The only layer of the
+/// name of a plain one takes its art if it is hidden too ([`merge_children`]). Each other one goes above the
+/// file's layers as it is. `art_pages`: the page that drew each object. Returns the ids of the PDF's sublayers
+/// that are among the file's then. `None`, with `layers` as they were, if one of `undrawn` shows, since moving it
+/// could change what covers its art.
+fn put_undrawn(layers: &mut Vec<Arc<Node>>, undrawn: &[Arc<Node>], art_pages: &ArtPages) -> Option<HashSet<NodeId>> {
+    if undrawn.iter().any(|layer| layer.visible) {
+        return None;
+    }
+    let places = named_places(layers);
+    // What each of the file's layers takes, with the page of each run, and the layers that stay apart.
+    let mut taken: Vec<Vec<(Option<usize>, Run<'_>)>> = layers.iter().map(|_| vec![]).collect();
+    let mut apart = vec![];
+    for layer in undrawn {
+        let Some(at) = place_for(layer, &places).filter(|at| !layers[*at].visible) else {
+            apart.push(layer.clone());
+            continue;
+        };
+        let (page, children) = (art_pages.page_of(layer), layer.children().into_iter().flatten());
+        match taken[at].last_mut() {
+            // Only the art of different pages lies apart. Art whose page isn't known can be on any of them.
+            Some((known, run)) if known.is_none() || page.is_none() || *known == page => {
+                *known = known.and(page);
+                run.extend(children);
+            }
+            _ => taken[at].push((page, children.collect())),
+        }
+    }
+    let mut added = HashSet::new();
+    for (layer, runs) in layers.iter_mut().zip(taken).filter(|(_, runs)| !runs.is_empty()) {
+        let runs: Vec<Run<'_>> = runs.into_iter().map(|(_, run)| run).collect();
+        merge_children(Arc::make_mut(layer), &runs, &mut added);
+    }
+    layers.extend(apart);
+    Some(added)
+}
+
+/// Puts the art `runs` of the PDF's layers on `own`, the file's layer for it. The only sublayer of the name of a
+/// plain sublayer of the PDF takes its art, when that stays over the art before it in its run and under the art
+/// after it. Each other object or sublayer of a run goes on `own` as it is, right below the next sublayer that takes
+/// art of the run, or above all of them. `added` gets the ids of the PDF's sublayers that do.
+fn merge_children(own: &mut Node, runs: &[Run<'_>], added: &mut HashSet<NodeId>) {
+    let Some(children) = own.children_mut() else { return };
+    let places = named_places(children);
+    // What goes below each child of `own`, with what goes above all of them last, and what each takes.
+    let mut below: Vec<Vec<Arc<Node>>> = vec![vec![]; children.len() + 1];
+    let mut taken: Vec<Vec<Run<'_>>> = vec![vec![]; children.len()];
+    for run in runs {
+        let mut waiting = vec![];
+        let mut last = None;
+        for child in run {
+            let place = place_for(child, &places);
+            if let Some(at) = place.filter(|at| last.is_none_or(|last| last < *at)) {
+                below[at].append(&mut waiting);
+                taken[at].push(child.children().into_iter().flatten().collect());
+                last = Some(at);
+            } else if let Some(at) = place.filter(|at| last == Some(*at) && waiting.is_empty())
+                && let Some(run) = taken[at].last_mut()
+            {
+                run.extend(child.children().into_iter().flatten());
+            } else {
+                added.extend(child.is_layer().then_some(child.id));
+                waiting.push(Arc::clone(child));
+            }
+        }
+        below[children.len()].append(&mut waiting);
+    }
+    let mut below = below.into_iter();
+    for (mut child, runs) in std::mem::take(children).into_iter().zip(taken) {
+        children.extend(below.next().into_iter().flatten());
+        if !runs.is_empty() {
+            merge_children(Arc::make_mut(&mut child), &runs, added);
+        }
+        children.push(child);
+    }
+    children.extend(below.flatten());
 }
 
 #[cfg(test)]
@@ -349,13 +407,11 @@ mod tests {
         };
         let put = |own: bool, art: bool| {
             let mut layers = vec![state(own, 0)];
-            put_undrawn(&mut layers, 1, state(art, 2), &mut HashMap::new())
-                .map(|()| layers.iter().map(|l| (l.visible, l.children().map_or(0, Vec::len))).collect())
+            put_undrawn(&mut layers, &[state(art, 2)], &ArtPages::default())
+                .map(|_| layers.iter().map(|l| (l.visible, l.children().map_or(0, Vec::len))).collect())
         };
         let mut layers = vec![];
-        let mut original_children = HashMap::new();
-        assert!(put_undrawn(&mut layers, 0, state(false, 1), &mut original_children).is_some());
-        assert!(put_undrawn(&mut layers, 0, state(false, 2), &mut original_children).is_some());
+        assert!(put_undrawn(&mut layers, &[state(false, 1), state(false, 2)], &ArtPages::default()).is_some());
         assert_eq!(layers.len(), 2, "two layers that the file doesn't have stay two");
         assert_eq!(put(false, false), Some(vec![(false, 2)]));
         assert_eq!(put(true, true), None);
@@ -379,9 +435,83 @@ mod tests {
         let extra = layer("Extra", 1);
         let other_extra = layer("Extra", 2);
         let pdf = hidden(vec![art.clone(), extra.clone(), other_extra.clone()]);
-        assert_eq!(put_undrawn(&mut layers, 1, pdf, &mut HashMap::new()), Some(()));
+        assert_eq!(put_undrawn(&mut layers, &[pdf], &ArtPages::default()), Some(HashSet::from([extra.id])));
         shared.children_mut().unwrap().clone_from(art.children().unwrap());
         assert_eq!(layers, [hidden(vec![Arc::new(shared), extra, other_extra])]);
+    }
+
+    /// The id of what has the name `name` in a test of the order: its first letter's number.
+    fn id_of(name: &str) -> NodeId {
+        NodeId(u64::from(name.as_bytes()[0]))
+    }
+
+    fn object(name: &str) -> Arc<Node> {
+        let mut node = Node::group(id_of(name), vec![]);
+        node.name = Some(name.to_string());
+        Arc::new(node)
+    }
+
+    /// A hidden layer. Those of the file are `locked` here, which tells them from those of the PDF.
+    fn hidden(name: &str, locked: bool, children: Vec<Arc<Node>>) -> Arc<Node> {
+        let mut layer = Node::layer(id_of(name), name, LayerColor::Preset(0));
+        (layer.visible, layer.locked) = (false, locked);
+        *layer.children_mut().unwrap() = children;
+        Arc::new(layer)
+    }
+
+    /// The names of `nodes` in their order, with what each layer holds in brackets and a star for a locked one.
+    fn order_of(nodes: &[Arc<Node>]) -> String {
+        let one = |n: &Arc<Node>| {
+            let name = n.name.as_deref().unwrap_or_default();
+            let star = if n.locked { "*" } else { "" };
+            if n.is_layer() { format!("{name}{star}({})", order_of(n.children().unwrap())) } else { name.to_string() }
+        };
+        nodes.iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The file's layer `H`, with the sublayers `S`, which has one of its own, and `T`, after it takes the PDF's layers
+    /// `pdf`, and the ids of the PDF's sublayers in it.
+    fn with_hidden_art(pdf: &[Arc<Node>], art_pages: &ArtPages) -> (String, HashSet<NodeId>) {
+        let own = vec![hidden("S", true, vec![hidden("U", true, vec![])]), hidden("T", true, vec![])];
+        let mut layers = vec![hidden("H", true, own)];
+        let added = put_undrawn(&mut layers, pdf, art_pages).unwrap();
+        (order_of(&layers), added)
+    }
+
+    /// The art of a hidden layer keeps its painting order among the file's sublayers. A sublayer of the PDF whose
+    /// art would change its place on the file's sublayer of its name stays a sublayer of its own.
+    #[test]
+    fn hidden_art_keeps_its_order_among_the_files_sublayers() {
+        let sub = |name: &str, art: &[&str]| hidden(name, false, art.iter().map(|name| object(name)).collect());
+        let nested = hidden("S", false, vec![object("a"), sub("U", &["b"]), object("c")]);
+        let rows = [
+            (vec![object("a"), sub("S", &["b"])], "H*(a S*(U*() b) T*())", false),
+            (vec![sub("S", &["a"]), object("b"), sub("T", &["c"])], "H*(S*(U*() a) b T*(c))", false),
+            (vec![sub("S", &["a"]), object("b"), sub("S", &["c"])], "H*(S*(U*() a) T*() b S(c))", true),
+            (vec![sub("S", &["a"]), sub("S", &["b"])], "H*(S*(U*() a b) T*())", false),
+            (vec![sub("T", &["a"]), sub("S", &["b"])], "H*(S*(U*()) T*(a) S(b))", true),
+            (vec![nested], "H*(S*(a U*(b) c) T*())", false),
+        ];
+        for (art, order, apart) in rows {
+            let added = if apart { HashSet::from([id_of("S")]) } else { HashSet::new() };
+            assert_eq!(with_hidden_art(&[hidden("H", false, art)], &ArtPages::default()), (order.to_string(), added));
+        }
+    }
+
+    /// Two hidden layers of one name keep the order between them when they can be on one page. The art of two pages
+    /// doesn't meet, so the file's sublayer takes that of both.
+    #[test]
+    fn hidden_layers_of_one_page_keep_the_order_between_them() {
+        let first = hidden("H", false, vec![hidden("S", false, vec![object("a")]), object("b")]);
+        let second = hidden("H", false, vec![hidden("S", false, vec![object("c")])]);
+        let pages = |starts: &[&str]| ArtPages::new(starts.iter().map(|name| id_of(name)).collect(), id_of("d"));
+        for (art_pages, order) in [
+            (ArtPages::default(), "H*(S*(U*() a) T*() b S(c))"),
+            (pages(&["a"]), "H*(S*(U*() a) T*() b S(c))"),
+            (pages(&["a", "c"]), "H*(S*(U*() a c) T*() b)"),
+        ] {
+            assert_eq!(with_hidden_art(&[first.clone(), second.clone()], &art_pages).0, order, "{art_pages:?}");
+        }
     }
 
     #[test]

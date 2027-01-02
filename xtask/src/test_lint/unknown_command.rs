@@ -1,4 +1,4 @@
-//! The `unknown-command` rule: a test that runs a command by an id that no command has.
+//! The `unknown-command` rule: a test or the desktop app that runs a command by an id that no command has.
 //!
 //! `s.execute("document.close", &json!({})).unwrap()` fails, because the engine has `file.close`. With
 //! `.ok();` or `let _ =` the test passes and goes on without the step it is about.
@@ -15,12 +15,18 @@
 //! It does not report a run that the test expects to be refused, or one whose result it reads. It leaves
 //! out the ids of the plug-ins that tests install (`plugin.<plugin>.<command>`), and in `app.run` the ids
 //! that panels put together from parts (`ui.<panel>.<command>`, less the ones in [`LISTED`]).
+//!
+//! In the desktop app's code that ships, it reads an id that comes before a `json!(…)`, a `&json!(…)` or a
+//! `serde_json::json!(…)`, as the first argument of a call or the first part of a tuple ([`shipped`]). A
+//! tuple can hold the command for a later `app.run(command, params)`, so the id counts wherever the two are
+//! run. Names of settings have the same form (`("security.openPassword", json!(text))`), so the id has to be
+//! in the family of a command, as `pdf.preset.rename` is in the one of `pdf.preset.save`.
 
 use std::collections::HashSet;
 
 use super::command_params::after;
 use super::flow::{Callable, path_start, receiver, std_drop};
-use super::{File, command_specs, contains, dropped_frame, is_ident, literals_in, mask, matching, skip_ws};
+use super::{File, Hit, Rule, command_specs, contains, dropped_frame, is_ident, literals_in, loops, mask, matching, skip_ws};
 use crate::ui_commands::MIRROR;
 
 /// The commands that the app runs and its list leaves out.
@@ -70,6 +76,12 @@ impl Ids {
     pub(super) fn app_lacks(&self, id: &str) -> bool {
         !self.app.is_empty() && self.lacks(id) && !of_panel(id) && !self.app.contains(id)
     }
+
+    /// Whether a command of the engine or of the app has the same id as `id` up to the last `.`.
+    fn has_family(&self, id: &str) -> bool {
+        let Some((family, _)) = id.rsplit_once('.') else { return false };
+        self.engine.iter().chain(&self.app).any(|known| known.rsplit_once('.').is_some_and(|(own, _)| own == family))
+    }
 }
 
 /// Whether the file is in a desktop app crate where `app.run(…)` runs a command.
@@ -77,9 +89,35 @@ pub(super) fn in_app(path: &str) -> bool {
     path.starts_with("crates/ui-egui/") || path.starts_with("crates/ui-dialogs/")
 }
 
-/// Whether the file can have an `app.run(…)`.
+/// Whether the file can have an `app.run(…)`, or an id for one with its parameters.
 pub(super) fn concerns(path: &str, src: &[u8]) -> bool {
-    in_app(path) && contains(src, b"run")
+    in_app(path) && (contains(src, b"run") || contains(src, b"json!"))
+}
+
+/// The ids with parameters in the app's code that ships which no command has: `("document.close", json!({…}))`.
+/// `module_cfgs` are the `cfg` predicates that the module of the file inherits.
+pub(super) fn shipped(file: &File, module_cfgs: &[String], ids: &Ids) -> Vec<Hit> {
+    if !in_app(file.path) {
+        return vec![];
+    }
+    let Some(m) = loops::shipped(file, module_cfgs) else { return vec![] };
+    let opens = (0..m.len()).filter(|&at| m[at] == b'(');
+    let named = opens.filter_map(|open| before_json(file, open)).filter(|(_, id)| ids.app_lacks(id) && ids.has_family(id));
+    named.map(|(at, id)| file.hit(at, Rule::UnknownCommand, "", note(&id, false))).collect()
+}
+
+/// The string literal right after the `(` at `open`, with its place, when a `json!` is the next value, also one with a
+/// `&` or a `serde_json::` before it.
+fn before_json(file: &File, open: usize) -> Option<(usize, String)> {
+    let m = &file.m;
+    let at = |from: usize, byte: u8| Some(skip_ws(m, from)).filter(|&at| m.get(at) == Some(&byte));
+    let start = at(open + 1, b'"')?;
+    let end = start + 1 + m[start + 1..].iter().position(|&c| c == b'"')?;
+    let next = at(end + 1, b',')? + 1;
+    let next = skip_ws(m, at(next, b'&').map_or(next, |borrow| borrow + 1));
+    let value = m[next..].strip_prefix(b"serde_json::").unwrap_or(&m[next..]);
+    let text = value.starts_with(b"json!").then(|| file.src[start + 1..end].to_vec())?;
+    Some((start, String::from_utf8(text).ok()?))
 }
 
 /// Whether the id has the form of an installed plug-in's command, `plugin.<plugin>.<command>`.
@@ -141,6 +179,8 @@ pub(super) fn statement(m: &[u8], at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::super::command_params::Known;
     use super::super::{Ctx, Hit, finish, lint_file, touches};
     use super::{MIRROR, is_id};
@@ -170,10 +210,17 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
 
     /// The hits in a file that can include `tests/support.rs`, which holds `support`.
     fn hits_beside(path: &str, src: &str, support: &str) -> Vec<Hit> {
+        hits_under(path, src, support, &[])
+    }
+
+    /// The hits in a file of a module that inherits the `cfg` predicates `preds`.
+    fn hits_under(path: &str, src: &str, support: &str, preds: &[&str]) -> Vec<Hit> {
         let own = |(path, src): (&str, &str)| (path.to_owned(), src.to_owned());
         let declaring = [("crates/engine/src/cmd/file.rs", COMMANDS), (MIRROR, CATALOG)].map(own);
         let known = Known::of(&declaring, &[own((path, src))], &|path| path.ends_with("/support.rs").then(|| support.to_owned()));
-        let ctx = Ctx { params: known, ..Ctx::default() };
+        let preds: Vec<String> = preds.iter().map(|pred| (*pred).to_owned()).collect();
+        let module_cfgs = HashMap::from([(path.to_owned(), preds)]);
+        let ctx = Ctx { params: known, module_cfgs, ..Ctx::default() };
         lint_file(path, src, &ctx).into_iter().filter(|h| h.rule.id() == "unknown-command").collect()
     }
 
@@ -342,6 +389,52 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         ] {
             assert_eq!(app_notes(body), [""; 0], "{body}");
         }
+    }
+
+    #[test]
+    fn an_unknown_id_with_its_parameters_in_code_of_the_app_that_ships_is_reported() {
+        let shipped = |code: &str| format!("fn go(app: &mut App, event: Event) -> Result<(), String> {{\n{code}\n}}\n");
+        let notes_in = |path: &str, src: &str| hits_in(path, src).into_iter().map(|hit| hit.note).collect::<Vec<_>>();
+        let notes = |code: &str| notes_in("crates/ui-egui/src/dialogs/x.rs", &shipped(code));
+        let chosen = "let (command, params) = match event {\n    Event::Shut => (\"file.shut\", json!({\"force\": true})),\n    _ => return Ok(()),\n};\napp.run(command, params).map(|_| ())";
+        for code in [
+            chosen,
+            "app.run(\"file.shut\", json!({}))?;",
+            "if let Err(e) = app.run(\"file.shut\", json!({})) {\n    app.status(e);\n}",
+            "let step = (\n    \"file.shut\",\n    // No parameters.\n    json!({}),\n);",
+            "app.session.execute(\"file.shut\", &json!({}))?;",
+            "app.run(\"file.shut\", serde_json::json!({}))?;",
+            "app.session.execute(\n    \"file.shut\",\n    &serde_json::json!({}),\n)?;",
+        ] {
+            assert_eq!(notes(code), ["no command has the id `file.shut`"], "{code}");
+        }
+        assert_eq!(notes("app.run(\"window.panel.hide\", json!({}))?;").len(), 1, "the family of a command of the app");
+        assert_eq!(hits_in("crates/ui-dialogs/src/x.rs", &shipped(chosen)).iter().map(|hit| hit.line).collect::<Vec<_>>(), [3]);
+        for code in [
+            "app.run(\"file.close\", json!({}))?;",
+            "app.run(\"window.next\", json!({}))?;",
+            "app.run(\"window.panel.minimize\", json!({}))?;",
+            "app.session.execute(\"file.close\", &json!({}))?;",
+            "app.run(\"file.close\", serde_json::json!({}))?;",
+            "row(\"ui.swatches.menu\", json!({}));",
+            "app.run(id, json!({}))?;",
+            "let field = (\"name\", json!(name));",
+            "settings.insert(\"security.openPassword\", json!(password));",
+            "let fields = [(\"window.panel.dock.side\", json!(side)), (\"fileName.text\", json!(name))];",
+            "host.set_json_field(ctx, id, \"file.shut\", json!(true))?;",
+            "let text = (\"file.shut\", label);",
+            "let text = \"(\\\"file.shut\\\", json!({}))\"; // (\"file.shut\", json!({}))",
+            "// test-lint: allow unknown-command the id is made up\napp.run(\"file.shut\", json!({}))?;",
+        ] {
+            assert_eq!(notes(code), [""; 0], "{code}");
+        }
+        let refused = in_test("assert!(app.run(\"file.shut\", json!({})).is_err());");
+        assert_eq!(notes(&format!("}}\n#[cfg(test)]\nmod tests {{\n{refused}")), [""; 0], "a test that expects the refusal");
+        // A helper in a file of its own, whose `mod` can have a `cfg`.
+        let helper = "pub fn refuses(app: &mut App) {\n    assert!(app.run(\"file.shut\", json!({})).is_err());\n}\n";
+        let under = |preds: &[&str]| hits_under("crates/ui-egui/src/refusals.rs", helper, "", preds).len();
+        assert_eq!([under(&[]), under(&["windows"]), under(&["test"]), under(&["all(test, windows)"])], [1, 1, 0, 0]);
+        assert_eq!(notes_in("crates/mcp/src/x.rs", &shipped(chosen)), [""; 0], "another crate's ids are not commands of the app");
     }
 
     #[test]

@@ -578,6 +578,10 @@ pub struct Prefs {
     /// "gray" (the default), "tint" (toned with the accent color) or "glow" (a soft glow in the accent color; the bars
     /// and upright lines show it as "tint"). With high contrast it has no effect.
     pub panel_dividers: String,
+    /// User Interface › Underline Labels That Open a Panel: a line under the labels of the Control bar and the panels
+    /// that open a panel or more settings, such as "Stroke:" and "Style:". On by default. Off, a label shows its line
+    /// only while the pointer is over it or it has the keyboard focus. With high contrast the labels keep their line.
+    pub underline_panel_labels: bool,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
@@ -1499,6 +1503,7 @@ impl Default for Prefs {
             ui_color_scheme: s("classic"),
             ui_contrast: s("standard"),
             panel_dividers: s("gray"),
+            underline_panel_labels: true,
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,

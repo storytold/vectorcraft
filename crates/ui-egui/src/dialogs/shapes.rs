@@ -12,13 +12,13 @@
 // PLAN: `mod tool_options;` in dialogs.rs and the `shapes::open` arms of `open_tool_dialog` in dialogs/tools.rs
 // belong to object-dialogs-w5.
 use craft::behavior::Mixed;
-use craft::ui::contract::{Bind, Politeness, Show as _, SideLabel, announce};
+use craft::ui::contract::{Bind, LinkLabelLook, Politeness, Show as _, SideLabel, announce};
 use craft::ui::dialog::{FieldRefusal, dialog_id};
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
-use craft::ui::runtime::env::{Label, LengthUnits};
+use craft::ui::runtime::env::{Label, LengthUnits, with_values};
 use craft::ui::style::DataColor;
 use craft::ui::text::{LinkMode, LinkedFields, LinkedLayout};
 use craft::ui::value_drag::SliderScale;
@@ -420,7 +420,8 @@ fn size_row(ui: &mut egui::Ui, fields: &mut DialogFields, lengths: LengthUnits, 
         // (widgets-w2, row requested in fix/requests/sheets-widgets-1.md).
         row = row.caption_with(1, SideLabel::new().link().tooltip(tl!("Copy Width to Height")));
     }
-    let out = row.show(ui);
+    // The Height caption copies a value and opens no panel: Underline Labels That Open a Panel leaves its line.
+    let out = with_values(ui, |values| _ = values.set(LinkLabelLook::Underlined), |ui| row.show(ui));
     for (key, part) in ["width", "height"].into_iter().zip(parts) {
         if let Some(side) = part.same().copied().flatten().filter(|side| fields.number(key) != Some(*side)) {
             fields.set(key, side);
@@ -939,6 +940,20 @@ mod tests {
         assert!(!is_open(&app, "lineSegment"));
         assert_eq!(drawn(&app), 0);
         assert_eq!(app.session.tool_options_of("lineSegment")["length"], json!(72.0));
+    }
+
+    /// The Height caption of the Ellipse dialog copies Width and opens no panel, so it keeps its line with Underline
+    /// Labels That Open a Panel off.
+    #[test]
+    fn the_caption_that_copies_width_stays_underlined() {
+        let (mut app, mut fx) = shown();
+        app.run("prefs.set", json!({"key": "underlinePanelLabels", "value": false})).unwrap();
+        open(&mut app, "ellipse", Some(Click { at: Point::new(10.0, 10.0), alt: false }));
+        crate::testing::fixture_input(&mut app, &mut fx);
+        settle(&mut app, &mut fx);
+        let shapes = fx.frame_clipped_shapes();
+        let lined = |label| crate::testing::labels::underlined(&shapes, label);
+        assert_eq!((lined("Width:"), lined("Height:")), (vec![false], vec![true]), "only the caption that is a link has a line");
     }
 
     /// The arc dialog's fields as the Arc's Tool Options hold them, with `fields` over them.

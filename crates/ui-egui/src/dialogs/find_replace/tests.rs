@@ -148,17 +148,19 @@ fn confirm_presses_the_button_the_action_names() {
 }
 
 /// A set with `action: "cancel"` closes the dialog, presses no button and replies `{dialog, result}` with a null
-/// `result`, whether or not it gives the `action` field.
+/// `result`. The dialog in the reply has the `action` that `ui.inspect` lists, also when the set does not give that field.
 #[test]
 fn a_set_that_cancels_replies_with_the_dialog_it_set() {
     let find = json!({"field": "find", "value": "cat"});
-    for fields in [json!([find]), json!([find, {"field": "action", "value": "replaceAll"}])] {
+    for (fields, action) in [(json!([find]), "replace"), (json!([find, {"field": "action", "value": "replaceAll"}]), "replaceAll")] {
         let (app, ids) = app_with(&["cat"]);
         let mut p = Panel::new(app, draw);
         choose(&p);
         p.frame();
+        set_action(&p, "replace");
         let r = control(&p, "ui.dialog.set", json!({"dialog": "top", "fields": fields, "action": "cancel"})).unwrap();
-        assert_eq!((&r["dialog"]["fields"]["find"], r.get("result")), (&json!("cat"), Some(&Value::Null)), "{fields}: {r}");
+        let shown = &r["dialog"]["fields"];
+        assert_eq!((&shown["find"], &shown["action"], r.get("result")), (&json!("cat"), &json!(action), Some(&Value::Null)), "{fields}: {r}");
         assert_eq!((plain(&p, ids[0]), is_open(&p)), ("cat".to_string(), false), "{fields}");
     }
 }

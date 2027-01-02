@@ -78,7 +78,9 @@ pub use face::{DecorationMetrics, FALLBACK_FAMILY, FontFace, IcfMargins, Outline
 #[cfg(test)]
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
-pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, LigatureText, Substitution, SubstitutionKind};
+pub use gsub::{
+    FeatureGlyph, FeatureGlyphs, GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, LigatureText, Substitution, SubstitutionKind,
+};
 pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]

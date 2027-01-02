@@ -3,7 +3,7 @@ use super::{
     blob_key_with, blob_pixmap_with, fill_rule, image_mip, ink, lookup, mip_level, peniko, proof, vello_cpu,
 };
 use craft_geom::Point;
-use vello_cpu::peniko::{BlendMode, Compose, Mix};
+use vello_cpu::peniko::{BlendMode, Compose};
 
 use crate::images;
 
@@ -120,7 +120,7 @@ impl Renderer {
         {
             // The pieces along the edges reach past the corners: the corners clip them.
             ctx.set_transform(f.view);
-            ctx.push_layer(Some(edge), Some(BlendMode::new(Mix::Normal, Compose::SrcOver)), None, None, None);
+            let taken = self.push_clipped_layer(ctx, Some((edge, FillRule::NonZero)), BlendMode::default(), 1.0);
             let pieces = vectorcraft_doc::image_quad::distorted_pieces(&art);
             let read = self.read_warp_tiles(f, pieces, true);
             let outer = std::mem::replace(&mut self.in_warp_piece, true);
@@ -137,6 +137,7 @@ impl Renderer {
                         continue;
                     }
                 }
+                // A clip path left on `ctx` shows all or nothing of each pixel inside the corners.
                 let cover = self.pixels_over(ctx, f, &region.0);
                 crate::group::push_piece_layer(ctx, cover.as_ref(), Compose::DestOut);
                 ctx.set_transform(f.view);
@@ -151,7 +152,7 @@ impl Renderer {
             }
             self.in_warp_piece = outer;
             self.warp_tiles.truncate(read);
-            ctx.pop_layer();
+            self.pop_clipped_layer(ctx, taken);
         }
         if let Some(bp) = &frame {
             self.hairline(ctx, f, bp, [0, 0, 0, 255]);
@@ -382,11 +383,10 @@ impl Renderer {
     /// with `area` (see [`Self::draw_image_in`]) only inside that region.
     fn draw_undecoded_mark(&mut self, ctx: &mut RenderContext, f: &Frame, im: &vectorcraft_doc::ImageObject, area: Option<&(BezPath, FillRule)>) {
         let (w, h) = (im.width as f64, im.height as f64);
-        if let Some((bp, rule)) = area {
+        let taken = area.map(|(bp, rule)| {
             ctx.set_transform(f.view);
-            ctx.set_fill_rule(fill_rule(*rule));
-            ctx.push_clip_layer(bp);
-        }
+            self.push_clipped_layer(ctx, Some((bp, *rule)), BlendMode::default(), 1.0)
+        });
         let rect = Rect::new(0.0, 0.0, w, h);
         ctx.set_transform(f.view * im.xf);
         ctx.set_paint(f.editor_paint([128, 128, 128, 40]));
@@ -398,8 +398,8 @@ impl Renderer {
         cross.line_to((0.0, h));
         cross.apply_affine(im.xf);
         self.hairline(ctx, f, &cross, [128, 128, 128, 255]);
-        if area.is_some() {
-            ctx.pop_layer();
+        if let Some(taken) = taken {
+            self.pop_clipped_layer(ctx, taken);
         }
     }
 

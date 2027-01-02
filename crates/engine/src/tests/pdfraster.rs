@@ -1857,8 +1857,8 @@ fn glow_loses_blend(mut d: Document, n: Node, mode: &str, in_group: bool) -> boo
 }
 
 /// An Inner Glow with a blend mode blends with the art behind a mesh through its translucent points,
-/// and with the art behind type inside the characters that have a stroke and no fill. Spaces draw no
-/// such characters, and a tab only those of its leader.
+/// and with the art behind type inside the characters that have a stroke and no fill. Plain spaces, line
+/// breaks and control characters draw nothing, and a tab draws only its leader.
 #[test]
 fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() {
     for in_group in [false, true] {
@@ -1876,6 +1876,7 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
         // tab stop, and the glow.
         for (filled, after, leader, mode, warned) in [
             (true, "", "", "multiply", false),
+            (true, "\u{0001}", "", "multiply", false),
             (true, " \n", "", "multiply", false),
             (true, "\t", "", "multiply", false),
             (true, "\t", ". ", "multiply", true),
@@ -1886,8 +1887,9 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
         ] {
             let (d, mut n) = over_blue_square(true);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
+            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 100.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
             let style = &mut t.runs[0].style;
+            style.size = 40.0;
             (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
             let stroked = style.clone();
             if filled {
@@ -1898,6 +1900,44 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             }
             let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
             assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
+        }
+    }
+}
+
+/// A list marker has the stroke of the run that starts its paragraph, be that a space or an inline graphic, which has
+/// paints of its own. An Inner Glow blends with the art behind a marker with a stroke and no fill, where the type has
+/// room for the marker.
+#[test]
+fn pdf_warns_of_the_inner_glow_of_a_stroked_list_marker() {
+    use vectorcraft_doc::text::ParaList;
+    use vectorcraft_doc::{InlineArt, TextKind, TextRun};
+
+    fn space(style: CharStyle) -> TextRun {
+        TextRun::new(" ", style)
+    }
+    fn graphic(style: CharStyle) -> TextRun {
+        TextRun::inline(InlineArt::new("Square"), style)
+    }
+    // What starts the paragraph, whether it is in a list, how high its area is, and the warning.
+    type Case = (fn(CharStyle) -> TextRun, bool, f64, bool);
+    let cases: [Case; _] = [
+        (space, true, 100.0, true),
+        (space, true, 2.0, false),
+        (space, false, 100.0, false),
+        (graphic, true, 100.0, true),
+        (graphic, false, 100.0, false),
+    ];
+    for (case, (start, list, height, warned)) in cases.into_iter().enumerate() {
+        for in_group in [false, true] {
+            let (mut d, mut n) = over_blue_square(true);
+            let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+            d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, -100.0, 100.0, height - 100.0)) };
+            t.para.list = list.then(ParaList::default);
+            let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..t.runs[0].style.clone() };
+            t.runs = vec![start(style)];
+            assert_eq!(glow_loses_blend(d, n, "multiply", in_group), warned, "case {case}, in a group: {in_group}");
         }
     }
 }

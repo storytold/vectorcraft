@@ -189,12 +189,12 @@ impl Unexpanded {
     }
 
     /// Adds type `n` (`t`), which becomes outlines, to those that keep their strokes or fills when all of its
-    /// outlines do. Those have the paint of the characters, and the fills and strokes of the type below and above
-    /// them.
+    /// outlines do. Those have the paint of the characters that draw, which spaces with an underline do, and the
+    /// fills and strokes of the type below and above them.
     fn add_outlines(&mut self, d: &Document, n: &Node, t: &TextObject, at: NodeId, faces: &mut KeptFaces) {
         let (below, above) = n.appearance.split_contents();
         let own = [below, above].map(|items| Appearance { items: items.to_vec(), ..Appearance::default() });
-        let runs = t.runs.iter().filter(|run| !run.text.trim().is_empty()).map(|run| run.style.appearance());
+        let runs = t.runs.iter().zip(effects::drawn_runs(t)).filter(|(_, drawn)| *drawn).map(|(run, _)| run.style.appearance());
         let (mut strokes, mut fills) = (true, true);
         for look in runs.chain(own) {
             let stroked = look.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st)));

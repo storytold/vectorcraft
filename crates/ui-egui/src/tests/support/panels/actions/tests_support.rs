@@ -7,9 +7,14 @@ pub(crate) fn new_app() -> VectorcraftApp {
 /// [`new_app`] in the window of `ctx` ([`crate::testing::window_context`]), which a test can reuse for a new app at
 /// each step.
 pub(crate) fn new_app_in(ctx: &egui::Context) -> VectorcraftApp {
-    let mut app = crate::testing::windowed_in(VectorcraftApp::new(Session::new(), Default::default()), ctx);
+    let mut app = undrawn_app_in(ctx);
     crate::testing::app_frame(&mut app, ctx, Default::default());
     app
+}
+
+/// [`new_app_in`] without the first frame, in a window where another app has drawn one.
+pub(crate) fn undrawn_app_in(ctx: &egui::Context) -> VectorcraftApp {
+    crate::testing::windowed_in(VectorcraftApp::new(Session::new(), Default::default()), ctx)
 }
 
 pub(crate) use crate::testing::actions::*;

@@ -144,9 +144,10 @@ impl Members<'_> {
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => painted,
             NodeKind::Text(t) => {
-                let mut fills = drawn_runs(t).map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
+                let runs: Vec<&TextRun> = drawn_runs(t).collect();
+                let mut fills = runs.iter().map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
                 let characters = fills.peek().is_some();
-                fills.any(see_through) || drawn_runs(t).any(stroked_only) || (painted && !characters)
+                fills.any(see_through) || runs.iter().copied().any(stroked_only) || (painted && !characters)
             }
             NodeKind::Image(im) => self.doc.image_blob(im).is_some_and(|blob| {
                 blob.mime != "image/jpeg" && *self.transparency.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| blob.has_transparency())
@@ -156,19 +157,14 @@ impl Members<'_> {
     }
 }
 
-/// The runs of `t` that draw something. Spaces, tabs and line breaks draw only their underline or
-/// strikethrough, and a tab the leader of its tab stop in the paint of its run. When any tab stop of
-/// `t` has a leader, all its tabs count.
+/// The runs of `t` that draw something in their own paint ([`effects::drawn_runs`]).
 pub(super) fn drawn_runs(t: &TextObject) -> impl Iterator<Item = &TextRun> {
-    let leaders = t.para_styles().any(|p| p.tabs.iter().any(|s| !s.leader.is_empty()));
-    let marks = move |c: char| (leaders && c == '\t') || (!c.is_whitespace() && !c.is_control());
-    t.runs.iter().filter(move |r| r.style.underline || r.style.strikethrough || r.text.chars().any(marks))
+    t.runs.iter().zip(effects::drawn_runs(t)).filter_map(|(run, draws)| draws.then_some(run))
 }
 
-/// Do the characters of `run` have a stroke and no fill? The paint of a run does not apply to an inline
-/// graphic.
+/// Does `run`, one of [`drawn_runs`], have a stroke and no fill?
 pub(super) fn stroked_only(run: &TextRun) -> bool {
-    run.inline.is_none() && run.style.fill.is_none() && run.style.has_stroke()
+    run.style.fill.is_none() && run.style.has_stroke()
 }
 
 /// Does `n`, or an object in it, paint all of `frame` opaquely over what is behind the art? It counts

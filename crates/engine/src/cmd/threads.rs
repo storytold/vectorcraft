@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::text::{TypeChanges, TypeStyles};
+use vectorcraft_doc::text::{ListCounts, MAX_LIST_START, ParaList, TypeChanges, TypeStyles};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, PolytonicEnds, TextKind, TextObject, TextRun, TypeFragment};
 pub(super) use vectorcraft_text::thread::holds_frame_state;
 
@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Threading",
             ["Type", "Threaded Text"],
             None,
-            "{} break the selected frames' threads; each frame keeps the text it shows",
+            "{} break the selected frames' threads; each frame keeps the text it shows, with its indents, bullets and numbers",
             has_thread_selection,
             remove
         ),
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Thread Text",
             [],
             None,
-            "{id, side: \"next\"|\"previous\", neighbor: id|null} link area type or type on a path `id` to the frame that follows it (`next`) or comes before it (`previous`) in its story, or with null break that one link, as a script's `nextFrame` and `previousFrame` assignments do. Linking joins two stories: `id` must be the last frame of its story for `next` (the first for `previous`) and `neighbor` the first (the last) of another one, and the second story's text flows on after the first's. Breaking a link makes each side of it a story of its own: no text moves across the break, and the frames after it flow their own text again from their first frame, which now starts a paragraph. An error, with nothing changed, for point type or other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a frame of either story that is hidden or locked; a link that is already there, or a break where there is no link, changes nothing and records no undo step; the selection is kept → {changed: bool, threads: [[id…]] (the stories of the frames involved, after the change, a one-frame story as [id])}",
+            "{id, side: \"next\"|\"previous\", neighbor: id|null} link area type or type on a path `id` to the frame that follows it (`next`) or comes before it (`previous`) in its story, or with null break that one link, as a script's `nextFrame` and `previousFrame` assignments do. Linking joins two stories: `id` must be the last frame of its story for `next` (the first for `previous`) and `neighbor` the first (the last) of another one, and the second story's text flows on after the first's. Breaking a link makes each side of it a story of its own: no text moves across the break, and the frames after it flow their own text again from their first frame, which now starts a paragraph and keeps its indents, bullets and numbers. An error, with nothing changed, for point type or other art, a frame linked to itself, a link that would make a loop or go to a frame inside a story, and a frame of either story that is hidden or locked; a link that is already there, or a break where there is no link, changes nothing and records no undo step; the selection is kept → {changed: bool, threads: [[id…]] (the stories of the frames involved, after the change, a one-frame story as [id])}",
             has_doc,
             set_neighbor
         ),
@@ -178,8 +178,9 @@ pub(crate) fn story_part<'a>(before: &'a Document, doc: &'a Document, id: NodeId
 
 /// Re-flow every thread with a frame that changed between `before` and `doc` (structural sharing
 /// makes "changed" a pointer comparison). Deleted frames' text flows into the remaining ones; a
-/// frame that is now point type leaves its thread with the text it holds. The frames of a story that
-/// had no text and gets none keep their own character styles ([`own_empty_runs`]).
+/// frame that is now point type leaves its thread with the text it holds, and the other frames keep the
+/// numbers and the indents they show ([`StoryEnd::pass`]). The frames of a story that had no text and
+/// gets none keep their own character styles ([`own_empty_runs`]).
 pub(crate) fn reflow(before: &Document, doc: &mut Document) {
     // A frame is in one thread, once: a file that lists it again (in its thread or another) would
     // copy its text into the story each time, and write the grown story back for the next thread
@@ -219,55 +220,49 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         if thread.iter().filter(|id| text_of(doc, **id).is_some()).count() >= 2 {
             dynamic_text_off(doc, &thread);
         }
-        // The story: live frames' runs, plus the text of frames deleted by this edit.
-        let mut story: Vec<TextRun> = vec![];
+        // The sources of the story: live frames, plus frames deleted by this edit.
         let mut sources: Vec<TextObject> = vec![];
         let mut source_ids = vec![];
-        let mut later_wins = vec![];
-        let mut earlier_wins = vec![];
+        let mut restyled = vec![];
         let mut live = vec![];
+        // For each source, whether a frame that is point type now came right before it.
+        let mut cuts = vec![];
+        let mut cut = false;
         for id in &thread {
             if let Some(t) = text_of(doc, *id) {
-                let old = text_of(before, *id);
-                let source = story_source(t);
-                story.extend(source.runs.iter().cloned());
-                // A frame whose first paragraph was just restyled gives the paragraph it
-                // shares with the frame before it that style.
-                later_wins.push(old.is_some_and(|o| o.para_at(0) != t.para_at(0)));
-                // A frame whose last paragraph was just restyled keeps that style in the
-                // paragraph it shares with the frame after it, even when it is empty.
-                earlier_wins.push(old.is_some_and(|o| o.para_at(o.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1)));
-                sources.push(source);
+                restyled.push(Restyled::since(before, *id, t));
+                sources.push(story_source(t));
+                cuts.push(std::mem::take(&mut cut));
                 source_ids.push(*id);
                 live.push(*id);
             } else if let Some(old) = deleted_frame(before, doc, *id) {
-                let source = story_source(old);
-                story.extend(source.runs.iter().cloned());
-                later_wins.push(false);
-                earlier_wins.push(false);
-                sources.push(source);
+                restyled.push(Restyled::default());
+                sources.push(story_source(old));
+                cuts.push(std::mem::take(&mut cut));
                 source_ids.push(*id);
+            } else {
+                cut |= text_of(before, *id).is_some();
             }
         }
         if live.is_empty() {
             continue;
         }
+        // A frame that is point type now took its text with it: the frames after it keep their look.
+        if cuts.contains(&true) {
+            keep_sources_look(doc, &source_ids, &mut sources, &restyled, &cuts);
+        }
         let source_refs: Vec<&TextObject> = sources.iter().collect();
+        let (later_wins, earlier_wins): (Vec<bool>, Vec<bool>) = restyled.iter().map(|r| (r.first, r.last)).unzip();
         let paras = vectorcraft_text::thread::story_paras_restyled(&source_refs, &later_wins, &earlier_wins);
         let styles = TypeStyles::of(doc);
-        if styles.holds_chars() {
-            story = story_runs(&sources, &paras, styles);
-        }
+        let mut story =
+            if styles.holds_chars() { story_runs(&sources, &paras, styles) } else { sources.iter().flat_map(|t| t.runs.iter().cloned()).collect() };
         let own = own_empty_runs(before, &old_threads, &source_ids, &live, &story);
         vectorcraft_text::edit::normalize(&mut story);
         if live.len() >= 2 {
             // Threaded frames keep their size: Auto Size is off for them (as in Illustrator).
+            auto_size_off(doc, &live);
             for id in &live {
-                if text_of(doc, *id).is_some_and(|t| t.area.fit == vectorcraft_doc::AreaFit::AutoHeight)
-                    && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
-                {
-                    t.area.fit = vectorcraft_doc::AreaFit::None;
-                }
                 // Nor the lines a file laid one of them out in: the story is composed.
                 if text_of(doc, *id).is_some_and(|t| t.source_lines.is_some())
                     && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
@@ -375,21 +370,36 @@ fn story_runs(frames: &[TextObject], paras: &[ParaStyle], styles: TypeStyles) ->
     let mut changes = TypeChanges::new(styles.clone(), styles);
     let (mut story, mut first) = (vec![], 0);
     for t in frames {
-        let mut runs = t.runs.clone();
-        let names = |i: usize| (t.para_at(i).style_name.as_deref(), paras.get(first + i).and_then(|p| p.style_name.as_deref()));
-        vectorcraft_text::edit::restyle_paragraphs(
-            &mut runs,
-            0,
-            usize::MAX,
-            names,
-            |_, &(from, to), st| {
-                if from == to { None } else { changes.follow(from, to, st) }
-            },
-        );
+        story.extend(runs_in_paras(t, paras.get(first..).unwrap_or_default(), &mut changes));
         first += t.paragraph_count() - 1;
-        story.extend(runs);
     }
     story
+}
+
+/// The runs of the frame `t` when its paragraphs take the attributes `paras`: the characters of a paragraph that goes
+/// to another style take the character attributes of that style. `changes` has the document's type styles.
+fn runs_in_paras(t: &TextObject, paras: &[ParaStyle], changes: &mut TypeChanges) -> Vec<TextRun> {
+    let mut runs = t.runs.clone();
+    let names = |i: usize| (t.para_at(i).style_name.as_deref(), paras.get(i).and_then(|p| p.style_name.as_deref()));
+    vectorcraft_text::edit::restyle_paragraphs(
+        &mut runs,
+        0,
+        usize::MAX,
+        names,
+        |_, &(from, to), st| {
+            if from == to { None } else { changes.follow(from, to, st) }
+        },
+    );
+    runs
+}
+
+/// Gives the paragraphs of the frame `t` the attributes `paras`, and its characters what the styles of these give them
+/// ([`runs_in_paras`]).
+fn take_paras(t: &mut TextObject, paras: Vec<ParaStyle>, changes: &mut TypeChanges) {
+    if changes.holds_chars() {
+        t.runs = runs_in_paras(t, &paras, changes);
+    }
+    t.set_paragraph_styles(paras);
 }
 
 /// The parts that other frames of a thread hold of the first or the last paragraph of the frames in
@@ -493,7 +503,8 @@ pub(super) fn fitted_frame(
 /// numbered list paragraphs count from 1, and only its own text can make a paragraph polytonic Greek.
 /// Each such type object that holds the state of a frame ([`holds_frame_state`]: a copy of a frame, a
 /// frame taken out of its thread or moved off an editing layer, a frame converted to point type, which
-/// [`reflow`] takes out of its thread) loses it and is laid out again. The art of a symbol, pattern tile
+/// [`reflow`] takes out of its thread) loses it and is laid out again. One that was a frame of a thread in
+/// `before` keeps the look it has there ([`part_from_thread`]). The art of a symbol, pattern tile
 /// or opacity mask made of a thread keeps it, also on the layer where it is edited
 /// ([`frames_of_edited_art`]).
 ///
@@ -522,7 +533,8 @@ pub(crate) fn restart_unthreaded_counts(before: &Document, doc: &mut std::sync::
         stale.retain(|id| !kept.contains(id));
     }
     if !stale.is_empty() {
-        restart_counts(&stale, std::sync::Arc::make_mut(doc));
+        let left: std::collections::HashSet<NodeId> = before.text_threads.iter().flatten().copied().collect();
+        restart_counts(&stale, &left, std::sync::Arc::make_mut(doc));
     }
 }
 
@@ -601,6 +613,271 @@ pub(crate) fn restart_all_unthreaded_counts(doc: &mut Document) {
             start_story(t);
         }
     }
+}
+
+/// Whether an edit gave the first or the last paragraph of a frame other attributes. The paragraph that the
+/// frame shares with the frame beside it then takes them
+/// ([`vectorcraft_text::thread::story_paras_restyled`]), also when its part in the frame is empty.
+#[derive(Clone, Copy, Default)]
+struct Restyled {
+    first: bool,
+    last: bool,
+}
+
+impl Restyled {
+    /// What the edit made from `before` changed in `t`, the frame `id`.
+    fn since(before: &Document, id: NodeId, t: &TextObject) -> Self {
+        text_of(before, id).map_or_else(Self::default, |old| Self {
+            first: old.para_at(0) != t.para_at(0),
+            last: old.para_at(old.paragraph_count() - 1) != t.para_at(t.paragraph_count() - 1),
+        })
+    }
+}
+
+/// Where a story stands after some of its frames, for the frames that a change of the threads leaves with
+/// the text they hold ([`StoryEnd::pass`]).
+#[derive(Default)]
+struct StoryEnd {
+    /// The numbered list paragraphs counted at each level in this story, and those counted in the numbers
+    /// that its frames show, both without the last paragraph, which the next frame counts.
+    counts: ListCounts,
+    shown: ListCounts,
+    /// Whether the last paragraph goes on in the next frame, the attributes it has in this story, and the
+    /// list it shows.
+    goes_on: bool,
+    para: ParaStyle,
+    shown_list: Option<ParaList>,
+    /// Whether a frame that left the thread came after the last frame with text.
+    cut: bool,
+}
+
+/// What a frame with text takes to look as it does in the thread it was in ([`StoryEnd::pass`]).
+struct FrameLook {
+    /// When it starts a paragraph and a different frame came right before it: the attributes of that paragraph,
+    /// for the empty paragraph that the frame with text before it ends with, and whether that frame gets a
+    /// paragraph break for it ([`end_with_paragraph`]).
+    start: Option<(ParaStyle, bool)>,
+    /// The attributes of its paragraphs, when they change.
+    paras: Option<Vec<ParaStyle>>,
+}
+
+impl StoryEnd {
+    /// What keeps frame `t` looking as it does in the thread it was in, when `t` comes next in this story;
+    /// `None` when `t` has no text. `cut` tells that a different frame came right before `t` in the thread.
+    /// Such a frame still has the state it had in the thread ([`holds_frame_state`]), and what follows it
+    /// goes on from there:
+    /// - A paragraph break ends the paragraph that the frame before `t` ends inside, unless `t` goes on
+    ///   inside a paragraph with the same attributes, a start number apart. The empty paragraph after the
+    ///   break is the one that `t` starts.
+    /// - A first paragraph that went on from a frame which is not before `t` any more starts in `t` as its
+    ///   lines did: in no list and without its first-line indent ([`start_unmarked`]).
+    /// - A numbered paragraph that would count from another number is given the one it shows
+    ///   ([`ParaList::start`]).
+    ///
+    /// Before the first cut the numbers count on from frame to frame, by the text that each one holds now.
+    fn pass(&mut self, t: &TextObject, cut: bool) -> Option<FrameLook> {
+        self.cut |= cut;
+        let text = t.plain_text();
+        if text.is_empty() {
+            return None;
+        }
+        let cut = std::mem::take(&mut self.cut);
+        let own = t.paragraph_styles();
+        let parted =
+            cut && self.goes_on && !(t.first_para_continues && own.first().is_some_and(|first| same_paragraph_attributes(&self.para, first)));
+        if parted {
+            ParaList::next_marker(self.para.list, false, &mut self.counts);
+            self.goes_on = false;
+        }
+        let starts = cut && !self.goes_on;
+        let mut paras = own.clone();
+        if let Some(first) = paras.first_mut().filter(|_| starts && t.first_para_continues) {
+            start_unmarked(first, text.split('\n').next().unwrap_or_default(), t.vertical);
+        }
+        let (mut shown, mut counts) = (if cut { t.list_counts() } else { self.shown }, self.counts);
+        for (i, ((piece, was), para)) in text.split('\n').zip(&own).zip(&mut paras).enumerate() {
+            let shared = i == 0 && self.goes_on;
+            (self.shown, self.counts) = (shown, counts);
+            if cut || !shared {
+                self.shown_list = was.list;
+            }
+            if !shared {
+                self.para = para.clone();
+            }
+            ParaList::next_marker(self.shown_list, piece.is_empty(), &mut shown);
+            ParaList::next_marker(self.para.list, piece.is_empty(), &mut counts);
+            let Some(numbered) = self.para.list.filter(|l| l.number.is_some() && !shared && !piece.is_empty()) else { continue };
+            let level = numbered.depth() - 1;
+            if let (Some(count), Some(&number)) = (counts.0.get_mut(level), shown.0.get(level))
+                && *count != number
+            {
+                *count = number;
+                para.list = Some(numbered.starting_at(Some(number.min(MAX_LIST_START))));
+                self.para.list = para.list;
+            }
+        }
+        self.goes_on = !text.ends_with('\n');
+        let start = paras.first().filter(|_| starts).map(|first| (first.clone(), parted));
+        Some(FrameLook { start, paras: (paras != own).then_some(paras) })
+    }
+}
+
+/// Whether the paragraphs have the same attributes apart from their list start numbers.
+fn same_paragraph_attributes(a: &ParaStyle, b: &ParaStyle) -> bool {
+    let without_start = |para: &ParaStyle| {
+        let mut para = para.clone();
+        para.list = para.list.map(|list| list.starting_at(None));
+        para
+    };
+    without_start(a) == without_start(b)
+}
+
+/// Gives paragraph `para`, whose part `text` starts in a frame without the bullet or number and the
+/// first-line indent, as it goes on from the frame before, the attributes that set that part so on its
+/// own. A horizontal right-to-left paragraph has its indents mirrored only while it is in a list.
+fn start_unmarked(para: &mut ParaStyle, text: &str, vertical: bool) {
+    let indent = para.laid_out_left_indent();
+    if para.list.is_some() && !vertical && vectorcraft_text::paragraph_is_rtl(text, para.direction) {
+        (para.left_indent, para.right_indent) = (para.right_indent, indent);
+    } else {
+        para.left_indent = indent;
+    }
+    para.first_line_indent = 0.0;
+    para.list = None;
+}
+
+/// Gives the empty paragraph that `t` ends with the attributes `next` of the paragraph that the next frame starts,
+/// which is the same one. When `t` ends inside a paragraph (`parted`), a paragraph break ends that one first, and `t`
+/// stays in the fonts that a file carries for its text.
+fn end_with_paragraph(t: &mut TextObject, next: ParaStyle, parted: bool) {
+    let mut paras = t.paragraph_styles();
+    if !parted {
+        paras.pop();
+    } else if let Some(style) = t.runs.last().map(|r| r.style.clone()) {
+        let in_use = !t.file_fonts_in_use().is_empty();
+        t.runs.push(TextRun::new("\n", style));
+        if in_use && let Some(fonts) = &mut t.file_fonts {
+            fonts.text = vectorcraft_doc::text::text_hash(t.runs.iter().map(|r| r.text.as_str()));
+        }
+    }
+    paras.push(next);
+    t.set_paragraph_styles(paras);
+}
+
+/// The frames `story` of the thread `was`, in its order, are a story of their own from now on, each with the
+/// text it holds and still with the state it had in the thread: gives their paragraphs the attributes, and
+/// the breaks between them, that keep the look they have there ([`StoryEnd::pass`]), for [`reflow`] to count
+/// the story anew. `was` may start with the frame that comes right before `story` in the thread. `flows`: whether
+/// the story flows again in any case. When it does not, the empty paragraph that a frame ends with keeps its
+/// attributes: changing the frame would make the story flow, and text could move between the frames. `before` is
+/// the document that the edit started from, when the edit can also have restyled the frames ([`settled_paras`]).
+/// Frames that stay threaded have Auto Size turned off first, so that measuring them here does not resize them.
+fn keep_look(before: Option<&Document>, d: &mut Document, was: &[NodeId], story: &[NodeId], flows: bool) {
+    if story.iter().filter(|id| text_of(d, **id).is_some()).count() >= 2 {
+        auto_size_off(d, story);
+    }
+    let mut rest = was.iter();
+    let cuts: Vec<bool> = story.iter().map(|id| rest.position(|w| w == id) != Some(0)).collect();
+    if let Some(before) = before {
+        let frame = |(id, cut): (&NodeId, &bool)| text_of(d, *id).map(|t| (*id, (t, Restyled::since(before, *id, t), *cut)));
+        let (ids, frames): (Vec<NodeId>, Vec<_>) = story.iter().zip(&cuts).filter_map(frame).unzip();
+        let settled = settled_paras(&frames);
+        let styles = TypeStyles::of(d);
+        let mut changes = TypeChanges::new(styles.clone(), styles);
+        for (id, paras) in ids.into_iter().zip(settled) {
+            if let Some(paras) = paras
+                && let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind)
+            {
+                take_paras(t, paras, &mut changes);
+                // The flow measures a frame only when it gives the frame something else.
+                refresh_bounds(t);
+            }
+        }
+    }
+    let mut end = StoryEnd::default();
+    let mut previous = None;
+    for (id, cut) in story.iter().zip(cuts) {
+        let Some(look) = text_of(d, *id).and_then(|t| end.pass(t, cut)) else { continue };
+        if let Some((next, parted)) = look.start.filter(|(_, parted)| *parted || flows)
+            && let Some(NodeKind::Text(t)) = previous.and_then(|id| d.node_mut(id)).map(|n| &mut n.kind)
+        {
+            end_with_paragraph(t, next, parted);
+            refresh_bounds(t);
+        }
+        if let Some(paras) = look.paras
+            && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
+        {
+            t.set_paragraph_styles(paras);
+        }
+        previous = Some(*id);
+    }
+}
+
+/// The attributes that [`reflow`] gives the paragraphs of each of the `frames`, as far as they change: a paragraph
+/// that two frames hold takes those of the frame in which the edit restyled it. The frames are in the order of their
+/// story, each with what the edit restyled in it and whether a different frame came right before it, where a
+/// paragraph does not go on with its attributes.
+fn settled_paras(frames: &[(&TextObject, Restyled, bool)]) -> Vec<Option<Vec<ParaStyle>>> {
+    let parts = frames.chunk_by(|_, (_, _, cut)| !cut);
+    parts
+        .flat_map(|part| {
+            let texts: Vec<&TextObject> = part.iter().map(|(t, _, _)| *t).collect();
+            let (later_wins, earlier_wins): (Vec<bool>, Vec<bool>) = part.iter().map(|(_, restyled, _)| (restyled.first, restyled.last)).unzip();
+            let story = vectorcraft_text::thread::story_paras_restyled(&texts, &later_wins, &earlier_wins);
+            let mut first = 0;
+            let settled = |t: &&TextObject| {
+                let own = t.paragraph_styles();
+                let paras: Vec<ParaStyle> = story.iter().skip(first).take(own.len()).cloned().collect();
+                first += own.len().saturating_sub(1);
+                (paras != own).then_some(paras)
+            };
+            texts.iter().map(settled).collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Gives the `sources` of a story that [`reflow`] flows, the text of the frames `ids` in their order, the attributes
+/// and the breaks that keep the look they have ([`StoryEnd::pass`]). `restyled` and `cuts` tell for each one what the
+/// edit restyled in it ([`settled_paras`]) and whether a frame that is point type now came right before it.
+fn keep_sources_look(doc: &mut Document, ids: &[NodeId], sources: &mut [TextObject], restyled: &[Restyled], cuts: &[bool]) {
+    let frames: Vec<_> = sources.iter().zip(restyled).zip(cuts).map(|((t, restyled), cut)| (t, *restyled, *cut)).collect();
+    let settled = settled_paras(&frames);
+    let styles = TypeStyles::of(doc);
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    for (source, paras) in sources.iter_mut().zip(settled) {
+        if let Some(paras) = paras {
+            take_paras(source, paras, &mut changes);
+        }
+    }
+    let mut end = StoryEnd::default();
+    let mut previous: Option<(NodeId, &mut TextObject)> = None;
+    for ((id, source), cut) in ids.iter().zip(sources).zip(cuts) {
+        let Some(look) = end.pass(source, *cut) else { continue };
+        if let (Some((next, parted)), Some((earlier, t))) = (look.start, previous) {
+            end_with_paragraph(t, next, parted);
+            // The flow gives the frame that text, with the break: it stays in the fonts that a file carries for it.
+            if parted
+                && t.file_fonts.is_some()
+                && let Some(NodeKind::Text(frame)) = doc.node_mut(earlier).map(|n| &mut n.kind)
+            {
+                frame.file_fonts = t.file_fonts.clone();
+            }
+        }
+        if let Some(paras) = look.paras {
+            source.set_paragraph_styles(paras);
+        }
+        previous = Some((*id, source));
+    }
+}
+
+/// Makes `t`, which leaves its thread with the text it holds, a story of its own with the look it has in
+/// the thread ([`StoryEnd::pass`]). Its caches stay as they are.
+pub(crate) fn part_from_thread(t: &mut TextObject) {
+    if let Some(paras) = StoryEnd::default().pass(t, true).and_then(|look| look.paras) {
+        t.set_paragraph_styles(paras);
+    }
+    t.set_first_para_continues(false);
+    t.set_list_counts(ListCounts::default());
 }
 
 /// Make `t` the start of a story, as type in no thread is, and leave it unmeasured.
@@ -722,10 +999,14 @@ fn unthreaded(mut stale: Vec<NodeId>, doc: &Document) -> Vec<NodeId> {
     stale
 }
 
-/// Make each type object of `stale` the start of a story ([`start_story`]), and lay it out again.
-fn restart_counts(stale: &[NodeId], doc: &mut Document) {
+/// Make each type object of `stale` the start of a story ([`start_story`]), those of `left` with the look
+/// they have in the thread they were in ([`part_from_thread`]), and lay it out again.
+fn restart_counts(stale: &[NodeId], left: &std::collections::HashSet<NodeId>, doc: &mut Document) {
     for &id in stale {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            if left.contains(&id) {
+                part_from_thread(t);
+            }
             start_story(t);
             refresh_bounds(t);
         }
@@ -769,12 +1050,18 @@ pub(crate) fn keep_frame_sizes(doc: &mut Document) {
             continue;
         }
         dynamic_text_off(doc, &live);
-        for id in live {
-            if text_of(doc, id).is_some_and(|t| t.area.fit == vectorcraft_doc::AreaFit::AutoHeight)
-                && let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind)
-            {
-                t.area.fit = vectorcraft_doc::AreaFit::None;
-            }
+        auto_size_off(doc, &live);
+    }
+}
+
+/// Turn Auto Size off on the frames among `ids` that have it on, each keeping the size it has: the frames of a
+/// thread do not fit their size to the text they hold.
+fn auto_size_off(doc: &mut Document, ids: &[NodeId]) {
+    for id in ids {
+        if text_of(doc, *id).is_some_and(|t| t.area.fit == vectorcraft_doc::AreaFit::AutoHeight)
+            && let Some(NodeKind::Text(t)) = doc.node_mut(*id).map(|n| &mut n.kind)
+        {
+            t.area.fit = vectorcraft_doc::AreaFit::None;
         }
     }
 }
@@ -994,6 +1281,39 @@ pub(crate) fn with_threads(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     out
 }
 
+/// The frames among `ids` whose text ends with a paragraph break while their story goes on with text in a
+/// later frame. The empty paragraph after that break is the one which that text starts, so a paragraph
+/// format given to such a frame as a whole leaves it to the later frame.
+pub(crate) fn ending_before_text(d: &Document, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+    let given: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    let mut found = std::collections::HashSet::new();
+    for thread in d.text_threads.iter().filter(|t| t.iter().any(|id| given.contains(id))) {
+        let mut text_after = false;
+        for id in thread.iter().rev() {
+            let last = text_of(d, *id).and_then(|t| t.runs.iter().rev().find_map(|r| r.text.bytes().next_back()));
+            if text_after && last == Some(b'\n') && given.contains(id) {
+                found.insert(*id);
+            }
+            text_after |= last.is_some();
+        }
+    }
+    found
+}
+
+/// After a command formatted the type objects `ids` as a whole: the empty last paragraph of each that a later
+/// frame starts with text ([`ending_before_text`]) gets the attributes back that it has in `before`.
+pub(crate) fn restore_shared_ends(before: &Document, d: &mut Document, ids: &[NodeId]) {
+    for id in ending_before_text(before, ids) {
+        let Some(old) = text_of(before, id).map(|t| t.para_at(t.paragraph_count() - 1)) else { continue };
+        let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
+        let last = t.paragraph_count() - 1;
+        if t.para_at(last) != old {
+            t.edit_paras(Some(last..last + 1), |p| p.clone_from(old));
+            refresh_bounds(t);
+        }
+    }
+}
+
 /// Fit the threads of `d`, a copy of a document for a file that holds some of its art, to the frames on its
 /// layers. When a thread loses frames, each run of two or more remaining neighbors stays threaded if they
 /// agree on the styles of shared paragraphs. Otherwise each frame stands alone. Every frame keeps the text
@@ -1052,12 +1372,13 @@ pub(crate) fn frames(d: &Document) -> Vec<(NodeId, TextObject)> {
 /// type under a new id (Expand Appearance groups type with its shadows, outer glows or Crop Marks),
 /// that type takes the frame's place in its thread. Otherwise (Create Outlines and Expand Appearance
 /// made outlines of it) the frame leaves its thread with the text it shows, and the other frames keep
-/// the text they hold. When a thread's last frame leaves, the text it has no room for goes after the
-/// text of the last frame that stays. A thread left with one frame is no longer a thread. Each frame
-/// that stays continues a paragraph ([`TextObject::first_para_continues`]) only when it is still
-/// threaded and the frames before it end inside one, and its first and last paragraphs are in
-/// polytonic Greek ([`TextObject::polytonic_ends`]) by the text of the frames that stay. A threaded
-/// frame whose marks change lays out its lines again, so its thread re-flows after the edit.
+/// the text they hold, with the numbers and the indents it shows ([`keep_look`]). When a thread's last
+/// frame leaves, the text it has no room for goes after the text of the last frame that stays. A thread
+/// left with one frame is no longer a thread. Each frame that stays continues a paragraph
+/// ([`TextObject::first_para_continues`]) only when it is still threaded and the frames before it end
+/// inside one, and its first and last paragraphs are in polytonic Greek ([`TextObject::polytonic_ends`])
+/// by the text of the frames that stay. A threaded frame whose marks change lays out its lines again, so
+/// its thread re-flows after the edit.
 pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
     // Each frame that left, with the type that takes its place.
     let gone: std::collections::HashMap<NodeId, (&TextObject, Option<NodeId>)> =
@@ -1082,6 +1403,9 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
         if let (Some((last, None)), Some(stay)) = (thread.last().and_then(find), keep.last()) {
             take_overflow(d, *stay, last);
         }
+        // The thread as it was, with the type that takes a frame's place in that place.
+        let old: Vec<NodeId> = thread.iter().map(|id| find(id).and_then(|(_, kept)| *kept).unwrap_or(*id)).collect();
+        keep_look(None, d, &old, &keep, false);
         changed.push(keep.clone());
         d.text_threads[i] = keep;
     }
@@ -1251,10 +1575,17 @@ fn closed_path(n: &Node) -> Option<&craft_geom::PathData> {
     }
 }
 
-/// A closed path converted to an empty area-type frame with `style`.
-fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: bool) -> Option<Node> {
+/// The attributes of the last paragraph of `t`. An empty frame threaded after `t` has them too, so that the story keeps
+/// them when that paragraph is empty.
+fn last_para(t: &TextObject) -> &ParaStyle {
+    t.para_at(t.paragraph_count() - 1)
+}
+
+/// A closed path converted to an empty area-type frame with the attributes `style` and `para`.
+fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, para: ParaStyle, system_layout: bool) -> Option<Node> {
     let path = closed_path(n)?;
     let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
+    t.set_all_paras(para);
     t.set_new_frame(path.clone());
     t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
@@ -1291,14 +1622,8 @@ fn create(s: &mut Session, _: &Value) -> Result<Value> {
     let out = ids.clone();
     // The frames that lose Dynamic Text: those of the new thread and the threads it takes in.
     let off: Vec<u64> = with_threads(d, &ids).into_iter().filter(|i| text_of(d, *i).is_some_and(|t| t.dynamic_text)).map(|i| i.0).collect();
+    let paths: Ids = ids.iter().filter(|i| text_of(d, **i).is_none()).copied().collect();
     s.edit("Thread Text", |d, _| {
-        for id in &ids {
-            if text_of(d, *id).is_none() {
-                let n = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
-                let f = frame_from_path(&n, style.clone(), d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
-                *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = f;
-            }
-        }
         // Existing threads containing any of these frames merge into the new one, keeping order:
         // each frame takes in the first thread not yet taken in that lists it.
         let mut threads: Vec<Option<Vec<NodeId>>> = std::mem::take(&mut d.text_threads).into_iter().map(Some).collect();
@@ -1328,6 +1653,17 @@ fn create(s: &mut Session, _: &Value) -> Result<Value> {
             }
         }
         d.text_threads = threads.into_iter().flatten().collect();
+        // A path before the first text keeps the defaults: the story starts with the attributes of that text.
+        let mut para = ParaStyle::default();
+        for id in &order {
+            if let Some(t) = text_of(d, *id) {
+                para = last_para(t).clone();
+            } else if paths.contains(id) {
+                let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+                let f = frame_from_path(n, style.clone(), para.clone(), d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                *d.node_mut(*id).ok_or(EngineError::NoNode(*id))? = f;
+            }
+        }
         d.text_threads.push(order);
         // Force a re-flow of the new thread on this edit.
         touch(d, ids[0]);
@@ -1355,8 +1691,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(v), None, None) => {
             let to = checked_id(s, v, C)?;
             let parent = d.parent_of(to).and_then(|i| d.node(i));
-            let system = d.setup.system_layout;
-            let frame = text_of(d, to).is_some() || d.node(to).is_some_and(|n| frame_from_path(n, style.clone(), system).is_some());
+            let frame = text_of(d, to).is_some() || d.node(to).is_some_and(|n| closed_path(n).is_some());
             if to == from || !frame || parent.is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
                 return Err(bad(C, "`to` must be a closed path, area type or type on a path other than `from`"));
             }
@@ -1402,9 +1737,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => {
                 if text_of(d, to).is_none() {
-                    let n = d.node(to).cloned().ok_or(EngineError::NoNode(to))?;
-                    *d.node_mut(to).ok_or(EngineError::NoNode(to))? =
-                        frame_from_path(&n, style, d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                    let para = text_of(d, from).map(|t| last_para(t).clone()).unwrap_or_default();
+                    let n = d.node(to).ok_or(EngineError::NoNode(to))?;
+                    let f = frame_from_path(n, style, para, d.setup.system_layout).ok_or_else(|| bad(C, "not a closed path"))?;
+                    *d.node_mut(to).ok_or(EngineError::NoNode(to))? = f;
                 }
                 to
             }
@@ -1430,13 +1766,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
-/// `src`.
+/// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options and the last paragraph's
+/// attributes of `src`.
 fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
     t.ruby.clear();
-    t.set_all_paras(src.para_at(0).clone());
+    t.set_all_paras(last_para(src).clone());
     t.dynamic_text = false;
     t.fitted = None;
     // Paint is stored in document coordinates even though the frame is in text space.
@@ -1460,8 +1796,10 @@ fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKi
 /// Makes each of `threads` exactly one thread, in its order, as `document.patch` does: the threads
 /// its frames were in lose them, and one left with fewer than two frames is no thread; a list of
 /// one frame takes it out of its thread. Every frame must be area type or type on a path, in one list at most. The
-/// stories of the threads this changes flow again ([`reflow`]).
-pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::result::Result<(), String> {
+/// stories of the threads this changes flow again ([`reflow`]). What is cut out of one thread, a frame alone or frames
+/// that stay in their order, keeps the look it has there ([`keep_look`], [`restart_unthreaded_counts`]); joined stories
+/// count their lists through. `before` is the document without the changes that the patch already made to `d`.
+pub(crate) fn set_threads(before: &Document, d: &mut Document, threads: &[Vec<NodeId>]) -> std::result::Result<(), String> {
     let mut listed = std::collections::HashSet::new();
     for id in threads.iter().flatten() {
         if text_of(d, *id).is_none() {
@@ -1471,19 +1809,27 @@ pub(crate) fn set_threads(d: &mut Document, threads: &[Vec<NodeId>]) -> std::res
             return Err(format!("{} is in more than one thread", id.0));
         }
     }
-    let changed: Vec<NodeId> = d.text_threads.iter().filter(|t| t.iter().any(|id| listed.contains(id))).flatten().copied().collect();
+    let changed: Vec<Vec<NodeId>> = d.text_threads.iter().filter(|t| t.iter().any(|id| listed.contains(id))).cloned().collect();
     for thread in &mut d.text_threads {
         thread.retain(|id| !listed.contains(id));
     }
     d.text_threads.extend(threads.iter().filter(|t| t.len() >= 2).cloned());
     d.text_threads.retain(|t| t.len() >= 2);
-    for id in changed.iter().chain(threads.iter().flatten()) {
-        // A frame no longer in a thread starts its own story, as a released one does:
-        if !d.text_threads.iter().any(|t| t.contains(id))
-            && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
-        {
-            t.set_first_para_continues(false);
-        }
+    // The thread each frame was in, and its place there.
+    let places: std::collections::HashMap<NodeId, (usize, usize)> =
+        changed.iter().enumerate().flat_map(|(i, t)| t.iter().enumerate().map(move |(at, id)| (*id, (i, at)))).collect();
+    let in_order = |w: &[NodeId]| matches!((places.get(&w[0]), places.get(&w[1])), (Some(a), Some(b)) if a.0 == b.0 && a.1 < b.1);
+    // The old thread from the frame before the part, or from its first frame if it starts the thread.
+    let thread_of = |t: &[NodeId]| {
+        let &(i, at) = places.get(t.first()?)?;
+        changed.get(i)?.get(at.saturating_sub(1)..)
+    };
+    let parts: Vec<(&[NodeId], Vec<NodeId>)> =
+        d.text_threads.iter().filter(|t| t.windows(2).all(in_order)).filter_map(|t| Some((thread_of(t)?, t.clone()))).collect();
+    for (was, part) in &parts {
+        keep_look(Some(before), d, was, part, true);
+    }
+    for id in changed.iter().chain(threads).flatten() {
         touch(d, *id);
     }
     Ok(())
@@ -1514,7 +1860,11 @@ fn release(s: &mut Session, _: &Value) -> Result<Value> {
             // re-flow to share it out among them once.
             empty_of_story(d, keep.iter().skip(1), &parts, true);
             if let Some(first) = keep.first() {
-                // It starts the story, also when it is left alone and so out of a thread.
+                // It starts the story, also when it is left alone and so out of a thread: no list paragraphs are
+                // counted before it.
+                if let Some(NodeKind::Text(t)) = d.node_mut(*first).map(|n| &mut n.kind) {
+                    t.set_list_counts(ListCounts::default());
+                }
                 hold_story(d, *first, &parts, false);
             }
             d.text_threads[i] = keep;
@@ -1531,12 +1881,12 @@ fn remove(s: &mut Session, _: &Value) -> Result<Value> {
         let (gone, kept): (Vec<Vec<NodeId>>, Vec<Vec<NodeId>>) =
             std::mem::take(&mut d.text_threads).into_iter().partition(|t| t.iter().any(|i| ids.contains(i)));
         d.text_threads = kept;
-        // Each frame's first paragraph now starts in it.
+        // Each frame is a story of its own now, with the text it holds and the look it has.
         for id in gone.iter().flatten() {
-            if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
-                && t.first_para_continues
+            if text_of(d, *id).is_some_and(holds_frame_state)
+                && let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind)
             {
-                t.set_first_para_continues(false);
+                part_from_thread(t);
                 refresh_bounds(t);
             }
         }
@@ -1636,8 +1986,9 @@ fn set_neighbor(s: &mut Session, p: &Value) -> Result<Value> {
                     d.text_threads.push(part.clone());
                 }
             }
-            // The first frame after the break starts its story, which flows again on this edit so
-            // that its numbered paragraphs count from 1.
+            // The first frame after the break starts its story, which keeps the look it has and flows
+            // again on this edit.
+            keep_look(None, d, &chain, &tail, true);
             if let Some(f) = tail.first() {
                 touch(d, *f);
             }

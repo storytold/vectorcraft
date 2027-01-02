@@ -416,10 +416,13 @@ fn seen(h: &Window, screen: Rect) -> Vec<(String, Rect)> {
     found
 }
 
-/// Scroll the wheel down over `at` in small steps, far enough to reach the end of a window; the texts [`seen`] on
-/// the way.
-fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
-    let mut found = vec![];
+/// Scroll the wheel down over `at` in small steps until `done` holds for the texts [`seen`] so far, or far enough to
+/// reach the end of a window; the texts seen from the start on.
+fn scroll_down(h: &mut Window, screen: Rect, at: Pos2, done: impl Fn(&[(String, Rect)]) -> bool) -> Vec<(String, Rect)> {
+    let mut found = seen(h, screen);
+    if done(&found) {
+        return found;
+    }
     h.input_mut().events.push(egui::Event::PointerMoved(at));
     for _ in 0..400 {
         h.input_mut().events.push(egui::Event::MouseWheel {
@@ -431,6 +434,9 @@ fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
         });
         step(h);
         found.extend(seen(h, screen));
+        if done(&found) {
+            return found;
+        }
     }
     for _ in 0..4 {
         step(h);
@@ -523,16 +529,16 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
             }
             let top = seen(&h, screen);
             let at = aim.and_then(|aim| top.iter().find(|(s, _)| s == aim)).map_or(screen.center(), |(_, r)| r.center());
-            let scrolled = scroll_down(&mut h, screen, at);
+            let reached = |found: &[(String, Rect)], label: &str| found.iter().any(|(s, _)| s == label);
+            let rows_reached = |found: &[(String, Rect)]| !rows_seen || rows.iter().any(|row| found.iter().any(|(s, _)| s.contains(row)));
+            let found = scroll_down(&mut h, screen, at, |found| labels.iter().all(|label| reached(found, label)) && rows_reached(found));
             let end = seen(&h, screen);
-            let reached = |label: &str| top.iter().chain(&scrolled).any(|(s, _)| s == label);
             for label in labels {
-                if !reached(label) {
+                if !reached(&found, label) {
                     wrong.push(format!("{name} at {height}: {label} cannot be scrolled into view: {top:?} {end:?}"));
                 }
             }
-            let row_reached = |row: &str| top.iter().chain(&scrolled).any(|(s, _)| s.contains(row));
-            if rows_seen && !rows.iter().any(|r| row_reached(r)) {
+            if !rows_reached(&found) {
                 wrong.push(format!("{name} at {height}: its lists or rows cannot be scrolled into view: {top:?} {end:?}"));
             }
         }

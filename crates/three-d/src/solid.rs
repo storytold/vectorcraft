@@ -477,9 +477,26 @@ pub struct Facet {
     /// built with its surfaces laid out ([`Extrude::map_surfaces`], [`Revolve::map_surface`],
     /// [`Revolve::map_runs`]), and for the ends, whose art is placed through a [`FaceMap`].
     pub cell: Option<Box<MapCell>>,
+    /// For a piece of a facet that was cut, the cuts that pass near it. Empty for a whole facet.
+    pub cuts: Vec<FacetCut>,
     /// The contours in view space, before projection, for tests that measure depths.
     #[cfg(test)]
     view: Vec<Vec<V3>>,
+}
+
+/// A line that a facet was cut along because it passes through another face there. As far as the other
+/// face goes, it lies between the two pieces. Past its edges they lie side by side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacetCut {
+    /// The ends of the line, on the page. On a facet with a curved [`Facet::outline`] they may lie past
+    /// that outline.
+    pub line: [Point; 2],
+    /// The ends of the part of the line that the other face covers, in the same order. Equal when it
+    /// covers none of it.
+    pub wall: [Point; 2],
+    /// Two points of a line across each of those ends: on the edge of the other face, on the tangent of
+    /// its curved outline there, or at the end of the facet when the other face goes on past it.
+    pub ends: [[Point; 2]; 2],
 }
 
 /// A facet's plane in view space (x right, y down, z toward the viewer): the points `v` with
@@ -569,6 +586,7 @@ impl Facet {
             surface: None,
             membrane: None,
             plane: face.plane,
+            cuts: vec![],
             #[cfg(test)]
             view: vec![],
         }

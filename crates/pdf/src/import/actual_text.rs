@@ -15,6 +15,7 @@ use super::{
     Upright,
 };
 use crate::import_fonts::{FileProgram, NewGlyphs};
+use crate::import_forms::DrawnForm;
 use crate::import_text::{SpanGlyphId, TextContent, draws_spaces, same_opacity};
 use crate::unpainted::has_open_subpath;
 use std::collections::VecDeque;
@@ -582,11 +583,15 @@ impl ActualText {
         self.waiting.glyphs.len()
     }
 
-    /// Set the waiting glyphs in the font of `look` in the face it names ([`Look::take_face`]).
-    pub(super) fn take_face(&mut self, look: &Look) {
+    /// Set the waiting glyphs in the font of `look` in the face it names ([`Look::take_face`]), and make the form
+    /// of each the one of that face with `take_form`.
+    pub(super) fn take_face(&mut self, look: &Look, take_form: impl Fn(&mut Arc<DrawnForm>)) {
         // The last look that the glyphs shared, and what it became.
         let mut taken: Option<(Arc<Look>, Arc<Look>)> = None;
         for g in self.waiting.glyphs.iter_mut().filter(|g| g.look.font == look.font) {
+            if let Some(form) = &mut g.form {
+                take_form(form);
+            }
             let shared = taken.take().filter(|(old, _)| Arc::ptr_eq(old, &g.look));
             let (old, new) = shared.unwrap_or_else(|| {
                 let mut new = Look::clone(&g.look);
@@ -656,6 +661,8 @@ pub(super) struct ActualGlyph {
     pub(super) overprint: bool,
     /// Whether the file places the glyph upright in a vertical column.
     pub(super) upright: bool,
+    /// The form of its characters it is, when a feature of its font gives it.
+    pub(super) form: Option<Arc<DrawnForm>>,
 }
 
 /// What the file does between the glyphs of a span other than draw: it waits with them, and is made
@@ -769,6 +776,8 @@ pub(super) struct SpanGlyph {
     top: Option<Upright>,
     /// The characters the glyph itself stands for, which may be empty.
     own: String,
+    /// The form of them it is, when a feature of its font gives it.
+    form: Option<Arc<DrawnForm>>,
     /// What it is drawn from; `None` for a Type 3 glyph.
     outline: Option<Box<SpanOutline>>,
     /// What a Type 3 glyph is drawn from; `None` for any other.
@@ -1405,12 +1414,14 @@ impl Builder<'_> {
         opacity: f32,
         glyph: ActualGlyph,
     ) {
-        let ActualGlyph { own, stroke, ctm, overprint, upright } = glyph;
+        let ActualGlyph { own, stroke, ctm, overprint, upright, form } = glyph;
         let font = o.font_cache_key();
         let width = o.advance_width().filter(|w| w.is_finite());
         let vx = upright.then(|| self.fonts.get(&font).and_then(|f| f.vertical.as_ref()).map_or(500.0, |v| v.centre(o.glyph_id().to_u32())));
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
-        let top = vx.map(|vx| Upright { top: m * kurbo::Point::new(vx, 880.0) });
+        // A glyph in a vertical form can use either a horizontal advance or a column cell.
+        let top =
+            vx.map(|vx| Upright { top: m * kurbo::Point::new(vx, 880.0), advance: None }).or_else(|| form.as_ref()?.upright(m, at.size, advance));
         let text = GlyphText { spanned: true, ..self.glyph_text() };
         let outline = SpanOutline { glyph: o.clone(), m, stroke, ctm, overprint, text, width, vx };
         let glyph = Some(o.glyph_id().to_u32());
@@ -1429,6 +1440,7 @@ impl Builder<'_> {
             advance,
             top,
             own,
+            form,
             outline,
             letter,
             over,
@@ -1457,6 +1469,7 @@ impl Builder<'_> {
             advance,
             top,
             own,
+            form: None,
             outline,
             letter,
             over,
@@ -2236,6 +2249,7 @@ impl Builder<'_> {
                 line.note_filled_glyph(SpanGlyphId(g.glyph), spaces.is_some());
             }
             line.note_span_glyph(&text, g.draws(spaces.is_some()));
+            line.note_span_form(g.form.clone());
             if let Some(part) = &part {
                 line.runs_on = part.end < self.actual.replacement.len();
             }
@@ -2352,6 +2366,7 @@ mod tests {
             advance: 10.0,
             top: None,
             own: "a".into(),
+            form: None,
             outline: None,
             letter: None,
             over: false,

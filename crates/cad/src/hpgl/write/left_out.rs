@@ -83,7 +83,7 @@ fn holds_art(doc: &Document, n: &Node) -> bool {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => members(n).any(|c| holds_art(doc, c)),
         NodeKind::Path { path, .. } => path_has_length(path),
         NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(path_has_length),
-        NodeKind::Text(t) => !t.plain_text().trim().is_empty(),
+        NodeKind::Text(_) => vectorcraft_effects::type_draws(n),
         NodeKind::Image(_) => adds_plot_art(doc, n),
         _ => true,
     }

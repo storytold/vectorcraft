@@ -2164,6 +2164,82 @@ fn clean_up_removes_junk() {
     assert!(d.node(unpainted).is_none() && d.node(stray).is_none() && d.node(empty).is_none());
 }
 
+/// Clean Up removes type that the page shows nothing of. Type of white space stays when it shows an underline, a
+/// strikethrough, a tab leader, a list marker, a painted frame or crop marks. The page looks the same either way.
+#[test]
+fn clean_up_keeps_type_whose_white_space_draws() {
+    use vectorcraft_doc::marks::CROP_MARKS;
+    use vectorcraft_doc::text::ParaList;
+    use vectorcraft_doc::{Effect, Node, TabAlign, TabStop, TextKind, TextObject};
+
+    fn picture(s: &Session) -> Vec<u8> {
+        let page = Rect::new(0.0, 0.0, 400.0, 200.0);
+        vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, page, 1.0, true).pixels
+    }
+    fn type_in(n: &mut Node) -> &mut TextObject {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t
+    }
+    fn lead(n: &mut Node, leader: &str) {
+        type_in(n).para.tabs = vec![TabStop { position: 100.0, align: TabAlign::Left, leader: leader.into(), align_on: '.' }];
+    }
+    /// Puts the type in a frame with the look `frame`.
+    fn put_in(n: &mut Node, frame: Appearance) {
+        let t = type_in(n);
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(60.0, 20.0, 140.0, 100.0)) };
+        t.type_path_paint = Some(Box::new(frame));
+    }
+    fn unpainted() -> Appearance {
+        Appearance::basic(Paint::None, Paint::None, 0.0)
+    }
+    fn crop_marks() -> Effect {
+        Effect { id: CROP_MARKS.into(), params: json!({}), visible: true }
+    }
+    fn mark_frame(n: &mut Node) {
+        let mut look = unpainted();
+        look.effects.push(crop_marks());
+        put_in(n, look);
+    }
+    fn mark_type(n: &mut Node) {
+        put_in(n, unpainted());
+        n.appearance.effects.push(crop_marks());
+    }
+    type Case = (&'static str, &'static str, fn(&mut Node), bool);
+    let cases: [Case; _] = [
+        ("no characters", "", |_| {}, false),
+        ("plain spaces", "   ", |_| {}, false),
+        ("plain spaces in a frame", "   ", |n| put_in(n, unpainted()), false),
+        ("a tab without a leader", "\t", |n| lead(n, ""), false),
+        ("underlined spaces", "   ", |n| type_in(n).runs[0].style.underline = true, true),
+        ("struck spaces", "   ", |n| type_in(n).runs[0].style.strikethrough = true, true),
+        ("a tab with a leader", "\t", |n| lead(n, "."), true),
+        ("a space in a list", " ", |n| type_in(n).para.list = Some(ParaList::default()), true),
+        ("spaces in a painted frame", "   ", |n| put_in(n, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0)), true),
+        ("no characters in a frame with crop marks", "", mark_frame, true),
+        ("no characters with crop marks around the type", "", mark_type, true),
+    ];
+    for (what, characters, change, stays) in cases {
+        let mut s = session();
+        let empty_page = picture(&s);
+        let id = text(&mut s, "Type", 40.0);
+        s.edit("t", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            type_in(n).runs[0].text = characters.into();
+            change(n);
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s);
+        assert_eq!(before != empty_page, stays, "{what}: only type that the page shows stays");
+
+        let steps = s.doc().unwrap().history.undo.len();
+        let r = s.execute("object.path.cleanUp", &json!({})).unwrap();
+        assert_eq!((&r["removed"], s.doc().unwrap().doc.node(id).is_some()), (&json!(usize::from(!stays)), stays), "{what}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + usize::from(!stays), "{what}: undo steps");
+        assert!(picture(&s) == before, "{what}: the page looks the same");
+    }
+}
+
 /// A path drawn by `d`, filled black with no stroke.
 fn filled(s: &mut Session, d: &str) -> NodeId {
     let id = NodeId(s.execute("path.create", &json!({ "d": d })).unwrap()["id"].as_u64().unwrap());

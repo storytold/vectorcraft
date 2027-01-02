@@ -894,6 +894,69 @@ fn insert_child_before_and_after_take_fuel_for_each_child_they_scan() {
 }
 
 #[test]
+fn appending_a_child_does_not_visit_the_children_before_it() {
+    let setup = |children: usize| format!("var x = <a/>; for (var i = 0; i < {children}; i++) x.appendChild(<b/>);");
+    for value in ["<c/>", "'text'", "7", "<a>text</a>.*[0]", "<><c/><d/></>"] {
+        let action = format!("x.appendChild({value})");
+        let (n, w) = (fuel_of(&setup(10), &action), fuel_of(&setup(2000), &action));
+        assert!(w < n + 50, "{action}: {n} after 10 children, {w} after 2000");
+    }
+}
+
+#[test]
+fn append_child_refuses_text_past_the_depth_limit() {
+    let setup = "var s = '', e = ''; for (var i = 0; i < 32; i++) { s += '<a>'; e += '</a>'; } var x = new XML(s + e); \
+                 var c = x; while (c.a.length()) c = c.a[0]; var y = <y p='v'>t</y>;";
+    for value in ["'text'", "7", "y.@p[0]", "y.@p", "y.*[0]", "({ toString: function () { return 't'; } })"] {
+        let action = format!("c.appendChild({value}); c.toString()");
+        let run_at = |max_depth: usize| {
+            let mut r = Realm::with_options(Options { max_depth, ..e4x() }, Limits::default());
+            r.run(setup).unwrap();
+            let kind = r.run(&action).map(|_| ()).map_err(|e| e.kind);
+            (kind, r.run("c.*.length()"))
+        };
+        assert_eq!(run_at(32), (Err(RunErrorKind::Limit(LimitKind::Heap)), Ok(JsValue::Number(0.0))), "{value}");
+        assert_eq!(run_at(33), (Ok(()), Ok(JsValue::Number(1.0))), "{value}");
+    }
+}
+
+#[test]
+fn append_child_takes_every_kind_of_value() {
+    for src in [
+        // A text node and an attribute give their text and stay where they are.
+        "var a = <a>hi</a>, b = <b/>; b.appendChild(a.*[0]); a == 'hi' && b == 'hi' && b.*[0] !== a.*[0]",
+        "var a = <a k='v'/>, b = <b/>; b.appendChild(a.@k[0]); a.@k == 'v' && b.*.length() === 1 && b.*[0].nodeKind() === 'text' && b == 'v'",
+        "var a = <a k='v'/>, b = <b/>; b.appendChild(a.@k); a.@k == 'v' && b.*.length() === 1 && b.*[0].nodeKind() === 'text' && b == 'v'",
+        // The items of a list go last in their order, out of their old places.
+        "var a = <a><b/><c/><d/></a>; a.appendChild(a.b + a.c); a.*.length() === 3 && a.*[0].localName() === 'd' && a.*[1].localName() === 'b' && a.*[2].localName() === 'c'",
+        "var a = <a><b/></a>; a.appendChild(<></>); a.*.length() === 1",
+        "var a = <a><b/><c/></a>, b = a.b[0]; a.appendChild(b + b); a.*.length() === 2 && a.*[0].localName() === 'c' && a.*[1] === b",
+        // Comments and processing instructions go in as they are.
+        "XML.ignoreComments = XML.ignoreProcessingInstructions = false; var a = <a/>; a.appendChild(<r><!--n--></r>.*[0]); a.appendChild(<r><?p q?></r>.*[0]); \
+         a.*.length() === 2 && a.*[0].nodeKind() === 'comment' && a.*[1].nodeKind() === 'processing-instruction'",
+        // Anything else gives its text, the missing argument too.
+        "var a = <a><b/></a>; a.appendChild(7); a.*.length() === 2 && a.*[1].nodeKind() === 'text' && a.*[1] == '7'",
+        "var a = <a/>; a.appendChild(); a == 'undefined'",
+        "var a = <a/>; a.appendChild(null); a == 'null'",
+        // An attribute has no children.
+        "var a = <a k='v'/>; a.@k[0].appendChild(<b/>); a.@k == 'v' && a.*.length() === 0",
+        // A child that `toString` appends comes after the text it returns.
+        "var a = <a/>; a.appendChild({ toString: function () { a.appendChild(<b/>); return 't'; } }); a.*.length() === 2 && a.*[0] == 't' && a.*[1].localName() === 'b'",
+        // The text of a text node and of an attribute comes from a `toString` that a script sets.
+        "var a = <a/>, y = <y p='v'>t</y>; XML.prototype.toString = function () { a.appendChild(<b/>); return 's'; }; a.appendChild(y.*[0]); a.appendChild(y.@p[0]); \
+         delete XML.prototype.toString; var k = a.*; \
+         k.length() === 4 && k[0].nodeKind() === 'text' && k[1].localName() === 'b' && k[2].nodeKind() === 'text' && k[3].localName() === 'b'",
+        // A conversion that throws adds nothing, and one that removes the children adds nothing.
+        "var a = <a><b/></a>, e = 0; try { a.appendChild({ toString: function () { throw 1; } }); } catch (x) { e = x; } e === 1 && a.*.length() === 1",
+        "var a = <a><b/></a>; a.appendChild({ toString: function () { a.setChildren(<c/>); return 't'; } }); a.*.length() === 1 && a.*[0].localName() === 'c'",
+        // A text node has no children, and its argument is not converted.
+        "var t = <a>hi</a>.*[0], ran = false; t.appendChild({ toString: function () { ran = true; return 't'; } }); t.appendChild(<b/>); t == 'hi' && !ran",
+    ] {
+        truth(src);
+    }
+}
+
+#[test]
 fn namespace_lookups_take_fuel_for_each_ancestor_they_climb() {
     let shallow = "var x = <a><a/></a>; var leaf = x.children()[0];";
     let deep = "var x = <a/>; var leaf = x; for (var i = 0; i < 150; i++) { var c = <a/>; leaf.appendChild(c); leaf = c; }";

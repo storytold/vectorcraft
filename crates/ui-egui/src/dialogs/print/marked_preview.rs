@@ -657,6 +657,7 @@ mod tests {
 
     #[test]
     fn marked_preview_inverts_negative_output_without_marks() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         app.dialogs().unwrap().with(|host| {
@@ -763,6 +764,7 @@ mod tests {
             }
         }
 
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         app.dialogs().unwrap().with(|host| {
@@ -813,6 +815,7 @@ mod tests {
 
     #[test]
     fn marked_preview_survives_native_preferences_output() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
         let (mut app, open) = app();
         app.print_dialog.open = Some(open);
         app.dialogs().unwrap().with(|host| {

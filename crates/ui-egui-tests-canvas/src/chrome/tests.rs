@@ -3467,6 +3467,22 @@ fn control_bar_widths_from(bar: &mut Shown, names: &[&str], widest: u16) -> Vec<
         .collect()
 }
 
+/// Whether the Control bar shows `kept` with `left` at some width of [`control_bar_widths`], and whether it shows `kept`
+/// without `left` at one. The widths go down until both have been seen.
+fn control_bar_leaves_out(bar: &mut Shown, kept: &str, left: &str) -> [bool; 2] {
+    let mut seen = [false; 2];
+    for w in (15_u16..=240).rev() {
+        bar.room(egui::vec2(f32::from(w) * 10.0, 300.0)).settle();
+        if bar.find(kept).is_some() {
+            seen[usize::from(bar.find(left).is_none())] = true;
+        }
+        if seen == [true; 2] {
+            break;
+        }
+    }
+    seen
+}
+
 /// As its room runs short the Control bar leaves its members out in its priority order: some width shows the first
 /// of each pair without the second, which goes before it. Select Similar never shows while one of a selected image's
 /// controls is left out, and the X, Y, W and H fields show or go together, before the groups ahead of them.
@@ -3490,9 +3506,9 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     };
     // A wide bar shows `kept` and `left`, and some width shows `kept` without `left`.
     let left_first = |bar: &mut Shown, case: &str, kept: &str, left: &str| {
-        let seen = control_bar_widths(bar, &[kept, left]);
-        assert!(seen.iter().any(|s| s[0] && s[1]), "{case}: a wide bar shows {kept} and {left}");
-        assert!(seen.iter().any(|s| s[0] && !s[1]), "{case}: some width shows {kept} without {left}");
+        let [both, alone] = control_bar_leaves_out(bar, kept, left);
+        assert!(both, "{case}: a wide bar shows {kept} and {left}");
+        assert!(alone, "{case}: some width shows {kept} without {left}");
     };
 
     select(&mut bar, json!([rect]));
@@ -3525,12 +3541,13 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
 
     select(&mut bar, json!([rect]));
     let [x, y, w, h] = BAR_FIELDS;
-    let seen = control_bar_widths(&mut bar, &["Horizontal Align Left", x, y, w, h]);
+    let seen = control_bar_widths(&mut bar, &["Horizontal Align Left", x, y, w, h, "Opacity:"]);
     assert_eq!(seen.len(), 226);
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
     assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without X and Y");
     assert!(seen.iter().all(|s| !s[0] || s[3] && s[4]), "the Align buttons leave before Width and Height");
-    left_first(&mut bar, "a rectangle", x, "Opacity:");
+    assert!(seen.iter().any(|s| s[1] && s[5]), "a wide bar shows X and Opacity");
+    assert!(seen.iter().any(|s| s[1] && !s[5]), "some width shows X without Opacity");
 }
 
 #[test]

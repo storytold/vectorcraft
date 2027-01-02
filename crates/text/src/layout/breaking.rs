@@ -556,7 +556,7 @@ fn measured_word(g: &[SGlyph], i: usize, kinsoku: KinsokuRules<'_>, burasagari: 
             // A line breaks after one of these spaces only where kinsoku allows it, as in
             // [`break_line_with_mojikumi`]; where it allows none (after 「, or before 」), the word goes on past them.
             let run = end + g[end..].iter().take(start + MAX_GLYPHS - end).take_while(|h| h.is_space()).count();
-            if end == start || (end..run).any(|k| g[k].break_after() && g[k].len > 0 && kinsoku_allows(g, k, kinsoku) && !splits_no_break(g, k + 1)) {
+            if end == start || (end..run).any(|k| g[k].break_after() && g[k].len > 0 && kinsoku_allows(g, k, kinsoku) && !keeps_together(g, k + 1)) {
                 return set(w, trailing, ink);
             }
             let spaces: f64 = g[end..run].iter().map(|h| h.adv).sum();
@@ -564,7 +564,7 @@ fn measured_word(g: &[SGlyph], i: usize, kinsoku: KinsokuRules<'_>, burasagari: 
             continue;
         }
         let forced_next = g.get(end + 1).is_some_and(|n| n.ch == '\u{2028}');
-        if gl.is_soft_hyphen() && !forced_next && kinsoku_allows(g, end, kinsoku) && !splits_no_break(g, end + 1) {
+        if gl.is_soft_hyphen() && !forced_next && kinsoku_allows(g, end, kinsoku) && !keeps_together(g, end + 1) {
             return w + hyphen_glyph(gl).adv;
         }
         w += gl.adv;
@@ -578,7 +578,7 @@ fn measured_word(g: &[SGlyph], i: usize, kinsoku: KinsokuRules<'_>, burasagari: 
         // Hanging punctuation of one glyph may end the line with Burasagari, as in [`break_line_with_mojikumi`].
         let alone = cluster_ends && end.checked_sub(2).and_then(|k| g.get(k)).is_none_or(|p| p.byte != gl.byte);
         let hang_break = burasagari != Burasagari::None && alone && hangs(gl, kinsoku);
-        if (gl.break_after() || hang_break) && cluster_ends && kinsoku_allows(g, end - 1, kinsoku) && !splits_no_break(g, end) {
+        if (gl.break_after() || hang_break) && cluster_ends && kinsoku_allows(g, end - 1, kinsoku) && !keeps_together(g, end) {
             return set(w, trailing, ink);
         }
     }
@@ -763,8 +763,9 @@ pub(super) fn break_line_with_mojikumi<'k>(
     // A list marker (length 0) is a cluster of its own; the line holds it and at least the first
     // cluster after it.
     let first = i + g.get(i..).unwrap_or_default().iter().take_while(|h| h.len == 0).count();
-    // Where the word being read starts, after a legal break even when the line is too wide there. A
-    // list marker starting the line is not part of a word.
+    // Where the word being read starts, after a legal break even when the line is too wide there or
+    // a word joiner keeps the line from ending there. A list marker starting the line is not part
+    // of a word.
     let mut word_start = first;
     let mut j = i;
     while j < g.len() {
@@ -829,13 +830,13 @@ pub(super) fn break_line_with_mojikumi<'k>(
         let overflows = drawn - end_credit.max(0.0) > width + EPS;
         if j > first && !gl.is_space() && (overflows || (!boundary_fits && ends_at_paragraph_or_return(g, cluster_end))) {
             // It ends the line with the spaces after it, when it hangs alone: not with the rest of a
-            // No Break run or an inseparable sequence it starts, and only as one glyph, the one the
-            // line's geometry hangs. Once the line holds a tab and is measured as drawn, the mark
-            // hangs only where it is drawn at the line's right end (its cluster is last in the
-            // line's visual order, [`drawn_last`]) and the line before it fits as drawn with no
-            // line-end trim on its last glyph; otherwise the line ends at a legal break that fits as
-            // drawn.
-            let alone = cluster_end == j + 1;
+            // No Break run or an inseparable sequence it starts, nor before a word joiner, and only
+            // as one glyph, the one the line's geometry hangs. Once the line holds a tab and is
+            // measured as drawn, the mark hangs only where it is drawn at the line's right end (its
+            // cluster is last in the line's visual order, [`drawn_last`]) and the line before it
+            // fits as drawn with no line-end trim on its last glyph; otherwise the line ends at a
+            // legal break that fits as drawn.
+            let alone = cluster_end == j + 1 && !gl.joins_next;
             let hangs_as_drawn = || match fits.filter(|_| tabbed) {
                 None => true,
                 Some(fits) => {
@@ -868,14 +869,16 @@ pub(super) fn break_line_with_mojikumi<'k>(
         // Hanging punctuation that would hang alone where it overflows may end the line where it
         // fits too: a custom set's may be a character no other rule breaks after.
         let hang_break = burasagari != Burasagari::None && cluster_end == j + 1 && hangs(last, kinsoku);
-        if (last.break_after() || hang_break) && last.len > 0 && kinsoku_allows(g, cluster_end - 1, kinsoku) && !splits_no_break(g, cluster_end) {
-            // Once the line holds a tab, whether a break fits as drawn is settled when the line ends.
-            let hyphenated = last.is_soft_hyphen();
+        let word_ends =
+            (last.break_after() || hang_break) && last.len > 0 && kinsoku_allows(g, cluster_end - 1, kinsoku) && !splits_no_break(g, cluster_end);
+        let hyphenated = last.is_soft_hyphen() && !last.joins_next;
+        if word_ends && !hyphenated {
+            word_start = cluster_end;
+        }
+        if word_ends && !last.joins_next {
             // The line ends here, so its last glyph has the spacing of a line's end.
             let break_fits = drawn - break_credit <= width + EPS;
-            if !hyphenated {
-                word_start = cluster_end;
-            }
+            // Once the line holds a tab, whether a break fits as drawn is settled when the line ends.
             if ((break_fits || least) && !hyphenated) || (tabbed && fits.is_some()) || (hyphenated && x + hyphen_glyph(last).adv <= width + EPS) {
                 last_break = Some((cluster_end, hyphenated));
                 word_start = cluster_end;
@@ -919,7 +922,7 @@ pub(super) fn break_line_with_mojikumi<'k>(
         let x_ws: f64 = g[i..word_start].iter().map(|g| g.adv).sum();
         let pts: Vec<usize> = hyphen_breaks(text, g, word_start, we, opts)
             .into_iter()
-            .filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
+            .filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !keeps_together(g, k))
             .collect();
         // The points the line may end at, the latest first.
         // A hyphen after the cluster that overflows takes the place of a custom gap after it, so the
@@ -1079,13 +1082,20 @@ fn may_end_after(g: &[SGlyph], end: usize, kinsoku: KinsokuRules<'_>) -> bool {
         return true;
     }
     let Some(last) = e.checked_sub(1).and_then(|k| g.get(k)) else { return false };
-    last.break_after() && last.len > 0 && !last.is_soft_hyphen() && kinsoku_allows(g, e - 1, kinsoku) && !splits_no_break(g, e)
+    last.break_after() && last.len > 0 && !last.is_soft_hyphen() && kinsoku_allows(g, e - 1, kinsoku) && !keeps_together(g, e)
 }
 
 /// Would a line ending at glyph index `end` split a No Break run, an inseparable Bunri-Kinshi
 /// pair, or a Tate-chu-yoko block sharing a single vertical cell?
 fn splits_no_break(g: &[SGlyph], end: usize) -> bool {
     end > 0 && g.get(end - 1).zip(g.get(end)).is_some_and(|(a, b)| a.keeps_next || (a.no_break && b.no_break) || b.continues_tcy())
+}
+
+/// Would a line ending at glyph index `end` split what [`splits_no_break`] finds, or end next to a
+/// word joiner ([`SGlyph::joins_next`])? No line is given such a break. A word with a joiner that is
+/// longer than its line breaks where the line is full, as a word with a non-breaking hyphen does.
+fn keeps_together(g: &[SGlyph], end: usize) -> bool {
+    splits_no_break(g, end) || end.checked_sub(1).and_then(|k| g.get(k)).is_some_and(|a| a.joins_next)
 }
 
 /// Does kinsoku allow a line break after glyph `j`? Not after an opening bracket, nor before a
@@ -1161,7 +1171,7 @@ fn push_in(
         k >= g.len()
             || (g[k].byte != g[k - 1].byte
                 && kinsoku_allows(g, k - 1, kinsoku)
-                && !splits_no_break(g, k)
+                && !keeps_together(g, k)
                 && (g[k].is_space() || (g[k - 1].break_after() && !g[k - 1].is_soft_hyphen())))
     };
     let (mut end, mut x) = (cluster_end, x);
@@ -1367,7 +1377,7 @@ pub(super) fn candidates<'k>(
                 && j > ws
             {
                 for k in
-                    hyphen_breaks(text, g, ws, j, opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
+                    hyphen_breaks(text, g, ws, j, opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !keeps_together(g, k))
                 {
                     let h = hyphen_glyph(&g[k - 1]);
                     v.push(Breakpoint { end: k, hyphen: h.adv, drawn: hyphen_drawn(&h) });
@@ -1375,7 +1385,7 @@ pub(super) fn candidates<'k>(
             }
             let h = gl.is_soft_hyphen().then(|| hyphen_glyph(gl));
             let hy = h.as_ref().map_or(0.0, |h| h.adv);
-            if j + 1 < g.len() && g[j + 1].byte != gl.byte && !g[j + 1].is_space() && kinsoku_allows(g, j, kinsoku) && !splits_no_break(g, j + 1) {
+            if j + 1 < g.len() && g[j + 1].byte != gl.byte && !g[j + 1].is_space() && kinsoku_allows(g, j, kinsoku) && !keeps_together(g, j + 1) {
                 v.push(Breakpoint { end: j + 1, hyphen: hy, drawn: h.as_ref().is_some_and(hyphen_drawn) });
             }
             ws = j + 1;
@@ -1385,7 +1395,7 @@ pub(super) fn candidates<'k>(
         && g.len() > ws
     {
         for k in
-            hyphen_breaks(text, g, ws, g.len(), opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !splits_no_break(g, k))
+            hyphen_breaks(text, g, ws, g.len(), opts).into_iter().filter(|&k| k > 0 && kinsoku_allows(g, k - 1, kinsoku) && !keeps_together(g, k))
         {
             let h = hyphen_glyph(&g[k - 1]);
             v.push(Breakpoint { end: k, hyphen: h.adv, drawn: hyphen_drawn(&h) });

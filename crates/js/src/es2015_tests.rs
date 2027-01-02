@@ -897,14 +897,28 @@ fn spread_counts_each_index_name_against_the_heap() {
         measure.interp().collect_garbage();
         let base = measure.interp().heap.bytes;
         let mut spread_all = 0;
+        // The realm of the first limit that the setup fits in, which the greater limits use again.
+        let mut made: Option<Realm> = None;
+        let mut emptied = None;
         for extra in (0..1280usize).map(|k| k * 2048) {
             let heap_bytes = base + extra;
-            let mut realm = Realm::with_options(es_options(), Limits { heap_bytes, ..Limits::default() });
-            // Only the heap limit may stop the setup.
-            if let Err(e) = realm.run(setup) {
-                assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Heap), "setup at {heap_bytes}: {e:?}");
-                continue;
-            }
+            let limits = Limits { heap_bytes, ..Limits::default() };
+            let mut realm = if let Some(mut realm) = made.take() {
+                realm.set_limits(Limits::default());
+                assert_eq!(realm.run("var b; b = undefined; 0"), Ok(JsValue::Number(0.0)));
+                let left = realm.collect_garbage();
+                assert_eq!(*emptied.get_or_insert(left), left, "{spread} at {heap_bytes}: each run starts with the same heap");
+                realm.set_limits(limits);
+                realm
+            } else {
+                let mut realm = Realm::with_options(es_options(), limits);
+                // Only the heap limit may stop the setup.
+                if let Err(e) = realm.run(setup) {
+                    assert_eq!(e.kind, RunErrorKind::Limit(LimitKind::Heap), "setup at {heap_bytes}: {e:?}");
+                    continue;
+                }
+                realm
+            };
             match realm.run(&format!("var b = {spread}; b.length")) {
                 Ok(v) => {
                     assert_eq!(v, JsValue::Number(4000.0), "{spread} at {heap_bytes}");
@@ -915,6 +929,7 @@ fn spread_counts_each_index_name_against_the_heap() {
             // A collection counts what is live, without the bytes the spread held while it ran.
             realm.interp().collect_garbage();
             assert!(realm.interp().heap.bytes <= heap_bytes, "{spread}: {} > {heap_bytes}", realm.interp().heap.bytes);
+            made = Some(realm);
         }
         assert!(spread_all > 0, "{spread}: no limit in the range fit the whole spread");
     }

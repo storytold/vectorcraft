@@ -1145,19 +1145,21 @@ fn set_leading(texts: &[(&TextObject, &LineFacts)], size: f64, step: f64) -> Opt
     explicit.then_some((step * 1000.0).round() / 1000.0)
 }
 
-/// Append `text` set in `style` to `runs`, in the last run when it has that style.
+/// Append `text` set in `style` to `runs`, in the last run when it has that style. A glyph chosen for a
+/// character is for one character of its run.
 fn push_run(runs: &mut Vec<TextRun>, text: &str, style: CharStyle) {
     match runs.last_mut() {
-        Some(last) if last.style == style => last.text.push_str(text),
+        Some(last) if last.style == style && style.glyph_alternate.is_none() => last.text.push_str(text),
         _ => runs.push(TextRun { text: text.to_string(), style, inline: None }),
     }
 }
 
-/// Append `end` (a space or a line break) set in `style` to `runs` after those of `line`, unless an
-/// ActualText goes on to the next line, or the line's own text ends in it.
+/// Append `end` (a space or a line break) set in `style`, without the glyph it may have for a character,
+/// to `runs` after those of `line`, unless an ActualText goes on to the next line, or the line's own
+/// text ends in it.
 fn end_line(runs: &mut Vec<TextRun>, line: (&TextObject, &LineFacts), end: &str, style: CharStyle) {
     if !line.1.runs_on && !line.0.runs.last().is_some_and(|r| r.text.ends_with(end)) {
-        push_run(runs, end, style);
+        push_run(runs, end, CharStyle { glyph_alternate: None, ..style });
     }
 }
 

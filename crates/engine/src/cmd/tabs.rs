@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TabAlign, TabStop};
 
-use super::typecmd::{TextRange, para_span, refresh_bounds, text_targets};
+use super::typecmd::{ParaSpans, TextRange, refresh_bounds, text_targets};
 use super::{CommandSpec, Result, Session, bad, cmd, has_selection};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -13,7 +13,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Tab Stops",
             ["Window", "Tabs"],
             None,
-            "{stops: [{position: pt, align?: left|center|right|decimal, leader?: \". \", alignOn?: \".\"}], ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)} replace the tab stops of the selected text (with a range: of the paragraphs it touches); at most 256 stops, or no more than each targeted paragraph already holds, positions 0..=100000 pt; supplied align, leader and alignOn must be strings, a leader has at most 8 characters and alignOn exactly one; stops are sorted by position, and of stops at one position the first given is kept",
+            "{stops: [{position: pt, align?: left|center|right|decimal, leader?: \". \", alignOn?: \".\"}], ids?|id?, start?: byte, end?: byte, typeSelection?: bool = false (as text.setFormat)} replace the tab stops of the selected text (with a range: of the paragraphs it touches; without: of the paragraphs that text.setFormat would change); at most 256 stops, or no more than each targeted paragraph already holds, positions 0..=100000 pt; supplied align, leader and alignOn must be strings, a leader has at most 8 characters and alignOn exactly one; stops are sorted by position, and of stops at one position the first given is kept",
             has_selection,
             set
         ),
@@ -106,10 +106,11 @@ fn fewest_held(s: &Session, p: &Value) -> Result<usize> {
     let ids = text_targets(s, p, "text.tabs.set")?;
     let range = TextRange::parse(p, "text.tabs.set")?;
     let doc = &s.doc()?.doc;
+    let spans = ParaSpans::new(doc, &ids, range);
     let mut fewest: Option<usize> = None;
     for id in &ids {
         if let Some(NodeKind::Text(t)) = doc.node(*id).map(|node| &node.kind) {
-            let held = match para_span(range, t) {
+            let held = match spans.of(*id, t) {
                 None => t.para_styles().map(|pa| pa.tabs.len()).min(),
                 Some(r) => r.map(|i| t.para_at(i).tabs.len()).min(),
             };
@@ -133,8 +134,9 @@ fn apply(s: &mut Session, p: &Value, stops: Vec<TabStop>, label: &str) -> Result
     }
     // Every targeted paragraph already holds these stops: no edit and no undo step.
     let doc = &s.doc()?.doc;
+    let spans = ParaSpans::new(doc, &ids, range);
     let unchanged = ids.iter().all(|id| match doc.node(*id).map(|node| &node.kind) {
-        Some(NodeKind::Text(t)) => match para_span(range, t) {
+        Some(NodeKind::Text(t)) => match spans.of(*id, t) {
             None => t.para_styles().all(|pa| pa.tabs == stops),
             Some(mut r) => r.all(|i| t.para_at(i).tabs == stops),
         },
@@ -146,7 +148,7 @@ fn apply(s: &mut Session, p: &Value, stops: Vec<TabStop>, label: &str) -> Result
     s.edit(label, |d, _| {
         for id in &ids {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                let span = para_span(range, t);
+                let span = spans.of(*id, t);
                 t.edit_paras(span, |pa| pa.tabs = stops.clone());
                 refresh_bounds(t);
             }
@@ -161,7 +163,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     let range = TextRange::parse(p, "text.tabs.get")?;
     let st = s.doc()?;
     let tabs = ids.iter().find_map(|id| match st.doc.node(*id).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => Some(t.para_at(para_span(range, t).map_or(0, |r| r.start)).tabs.clone()),
+        Some(NodeKind::Text(t)) => Some(t.para_at(range.map_or(0, |r| r.paras(t).start)).tabs.clone()),
         _ => None,
     });
     Ok(json!({ "stops": serde_json::to_value(tabs.unwrap_or_default()).unwrap_or(Value::Null) }))

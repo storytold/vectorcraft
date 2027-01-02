@@ -1547,11 +1547,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Take back from `sub`, which read a definition (`read`), its count of the objects read, after
-    /// [`Self::take_back_budgets`]. A definition that the limit of objects stopped is noted, and so is one in it.
+    /// [`Self::take_back_budgets`]. A definition that the limit of objects stopped is noted, and so are one that is
+    /// left out for a placed PDF past a limit and one in it.
     fn take_back_objects(&mut self, sub: &Reader<'_>, read: &Result<(), String>) {
         self.nodes = sub.nodes;
         let stopped = read.is_err() && self.node_room.check(self.nodes).is_err();
-        if stopped || sub.definitions_note().is_some() {
+        if stopped || sub.definition_past_limit || sub.definitions_note().is_some() {
             self.warn(DEFINITIONS_LEFT_OUT);
         }
     }
@@ -2085,6 +2086,9 @@ mod tests {
         assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT]);
     }
 
+    /// Reads the section of a definition of one kind.
+    type Define = for<'r, 's> fn(&mut Reader<'r>, &'s [u8]);
+
     /// Definitions that the reader has no room for are noted once: those past the limit of objects, and those
     /// past the number of patterns and of sections of brush art.
     #[test]
@@ -2104,7 +2108,6 @@ mod tests {
         }
         assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT]);
         // One reader for each kind, as the first one stopped would leave the others no room.
-        type Define = for<'r, 's> fn(&mut Reader<'r>, &'s [u8]);
         let kinds: [(&str, Define, &str); 3] = [
             ("symbol", |r, s| r.define_symbol(s), &symbol),
             ("pattern", |r, s| r.define_pattern(s), &pattern),
@@ -2432,7 +2435,8 @@ mod tests {
 
     /// Placed PDFs in symbols' definitions share their reader's limits on their objects and on the
     /// bytes of their images. The symbol whose PDF goes past what is left isn't kept, nor is one
-    /// with a PDF after it, while a symbol without one still is.
+    /// with a PDF after it, while a symbol without one still is. That symbols are left out is noted,
+    /// except by a reader that reads no PDFs in symbols.
     #[test]
     fn placed_pdfs_in_symbol_definitions_share_the_imports_limits() {
         use crate::import::ai::read::art::{MIN_SYMBOL_PDF_OBJECTS, SymbolPdfs};
@@ -2451,18 +2455,32 @@ mod tests {
             assert_eq!(reader.doc.symbols.len(), 2, "{content}");
             assert_eq!(reader.symbol_pdfs.bytes, left, "{content}");
 
-            // Room for one PDF of squares, and for less than the image.
+            // Room for one PDF of squares, and for less than the image. A PDF left out that way, one that there is no
+            // room to start and one where there is no room at all are each noted on their own.
             reader.symbol_pdfs = SymbolPdfs::default();
             reader.symbol_pdfs.objects = objects;
             reader.symbol_pdfs.bytes = bytes;
             for name in ["One", "Two", "Three"] {
+                let symbols = reader.doc.symbols.len();
+                reader.warnings.clear();
                 reader.define_symbol(section(name).as_bytes());
+                let left_out = reader.doc.symbols.len() == symbols;
+                assert_eq!(reader.definitions_note(), left_out.then_some(DEFINITIONS_LEFT_OUT), "{content}: {name}");
             }
+            reader.symbol_pdfs.objects = MIN_SYMBOL_PDF_OBJECTS - 1;
+            reader.warnings.clear();
+            reader.define_symbol(section("Less than one").as_bytes());
+            assert_eq!(reader.warnings, [DEFINITIONS_LEFT_OUT], "{content}");
             reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
             let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
             let kept: &[&str] = if content == squares { &["One", "Plain"] } else { &["Plain"] };
             assert_eq!(names[2..], *kept);
             assert!(!reader.symbol_pdfs.has_room());
+            let mut reader = Reader::new(b"");
+            reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+            reader.symbol_pdfs = SymbolPdfs::none();
+            reader.define_symbol(section("Not used").as_bytes());
+            assert_eq!((reader.doc.symbols.len(), reader.definitions_note()), (0, None), "{content}");
         }
     }
 
@@ -2560,20 +2578,68 @@ mod tests {
     }
 
     /// A placed PDF with more objects than the reader has room for is left out, and what follows it
-    /// still reads.
+    /// still reads. The symbol or the brush art that holds it is left out with it, which is noted.
     #[test]
     fn a_placed_pdf_past_the_objects_limit_is_left_out_alone() {
         use crate::import::ai::tests::{placed_pdf, tiny_pdf};
         let squares: String = (0..5).map(|i| format!("0.{i} 0 1 rg 1 {} 4 1 re f ", 2 + i)).collect();
-        let section = symbol_section("Large", &placed_pdf(&tiny_pdf(10.0, &squares), -8104.0, 8257.0));
-        for (nodes, kept) in [(0, &["Large", "Plain"][..]), (MAX_NODES - 5, &["Plain"][..])] {
+        let large = placed_pdf(&tiny_pdf(10.0, &squares), -8104.0, 8257.0);
+        let plain = "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n";
+        for (nodes, kept, note) in [(0, &["Large", "Plain"][..], None), (MAX_NODES - 5, &["Plain"][..], Some(DEFINITIONS_LEFT_OUT))] {
             let mut reader = Reader::new(b"");
             reader.template = Some([100.5, 50.5, 100.5, 50.5]);
             reader.nodes = nodes;
-            reader.define_symbol(section.as_bytes());
-            reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
+            reader.define_symbol(symbol_section("Large", &large).as_bytes());
+            assert_eq!(reader.definitions_note(), note, "{nodes}");
+            reader.define_symbol(symbol_section("Plain", plain).as_bytes());
             let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
             assert_eq!(names, kept, "{nodes}");
+            let mut reader = Reader::new(b"");
+            reader.nodes = nodes;
+            reader.define_brush_art(format!("(Large)\n{large}").as_bytes());
+            assert_eq!(reader.definitions_note(), note, "{nodes}, brush art");
+            reader.define_brush_art(format!("(Plain)\n{plain}").as_bytes());
+            let mut names: Vec<&str> = reader.brush_art.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(names, kept, "{nodes}, brush art");
+        }
+    }
+
+    /// A symbol and brush art with a placed PDF that has a pattern past the most that are kept are left out, which is
+    /// noted. A pattern is kept without what that pattern paints, with the warning on the placed PDF.
+    #[test]
+    fn definitions_with_a_pattern_of_a_placed_pdf_past_the_most_are_noted() {
+        use crate::import::ai::tests::{patterned_pdf, placed_pdf, tiling_pattern};
+        let pdf = patterned_pdf(&[&tiling_pattern(1, "", "0 0 1 rg 0 0 1 1 re f")], "", "/Pattern cs /P0 scn 1 2 4 6 re f");
+        let art = format!("0 g\n0 0 m\n4 0 L\n4 4 L\nf\n{}", placed_pdf(&pdf, 0.0, 30.0));
+        let pattern = format!("(P) 0 0 20 20\n0 A\n0 Xw\n0 Ae\n{art}E\n");
+        let kinds: [(&str, Define, &str, bool); 3] = [
+            ("symbol", |r, s| r.define_symbol(s), &symbol_section("S", &placed_pdf(&pdf, -8104.0, 8257.0)), true),
+            ("brush art", |r, s| r.define_brush_art(s), &format!("(B)\n{art}"), true),
+            ("pattern", |r, s| r.define_pattern(s), &pattern, false),
+        ];
+        let tile = |i: usize| {
+            let mut def = PatternDef::new(&format!("P{i}"), vec![]);
+            def.tile = Rect::new(0.0, 0.0, i as f64, 1.0);
+            def
+        };
+        for (what, define, section, left_out) in kinds {
+            for (before, past) in [(MAX_PATTERNS - 1, false), (MAX_PATTERNS, true)] {
+                let mut reader = Reader::new(b"");
+                reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+                let mut full = Document::new(10.0, 10.0);
+                full.patterns = (1..=before).map(tile).collect();
+                let mut parts = PlacedParts::default();
+                let brought = parts.read(&full, &None, &mut reader.global_names);
+                parts.keep(brought);
+                reader.placed_parts = Some(parts);
+                define(&mut reader, section.as_bytes());
+                let kept = reader.doc.symbols.len() + reader.brush_art.len() + reader.doc.patterns.len();
+                let lost = past && left_out;
+                assert_eq!((kept, reader.definitions_note()), (usize::from(!lost), lost.then_some(DEFINITIONS_LEFT_OUT)), "{what}, {before}");
+                let warned = reader.warnings.iter().any(|w| w.starts_with("patterns in placed PDFs are left out"));
+                assert_eq!(warned, past && !left_out, "{what}, {before}: {:?}", reader.warnings);
+            }
         }
     }
 

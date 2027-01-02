@@ -941,15 +941,16 @@ fn add_namespace(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> J
     Ok(this)
 }
 
+/// Puts the argument after the last child of an element, without a list of the children already
+/// there. A text node or an attribute gives its text, and the items of a list go in one after
+/// another.
 fn append_child(interp: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let x = this_node(interp, &this)?;
+    if interp.xml_kind(x)? != XmlKind::Element {
+        return Ok(this);
+    }
     let v = arg(args, 0);
-    interp.rooted(&[this.clone(), v.clone()], |i| {
-        let list = i.xml_select(x, &star())?;
-        i.xml_keep(list);
-        let at = i.list_len(list)?;
-        i.xml_put(&Value::Object(list), &Value::Number(at as f64), &v)
-    })?;
+    interp.rooted(&[this.clone(), v.clone()], |i| i.xml_append(x, &v))?;
     Ok(this)
 }
 

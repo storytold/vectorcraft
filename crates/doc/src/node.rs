@@ -97,6 +97,8 @@ thread_local! {
     pub(crate) static NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many nodes [`Node::transform`] transformed on this thread, descendants included.
     pub(crate) static NODES_TRANSFORMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes were copied on this thread. Members that a copy shares do not count.
+    pub(crate) static NODES_CLONED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Written out and never inlined: a derived `clone` is `#[inline]`, so every codegen unit that copies
@@ -104,6 +106,8 @@ thread_local! {
 impl Clone for Node {
     #[inline(never)]
     fn clone(&self) -> Self {
+        #[cfg(test)]
+        NODES_CLONED.with(|c| c.set(c.get() + 1));
         // Every field is named, so that a new one is not left out.
         let Self { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = self;
         Self {

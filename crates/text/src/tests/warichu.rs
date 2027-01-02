@@ -457,6 +457,19 @@ fn a_block_gets_its_lines_when_places_to_break_run_short() {
     assert_eq!(ys.len(), 3, "{ys:?}");
 }
 
+/// A word joiner takes away the places to split the block next to it. With no place left where a line
+/// may break, the block is split near its middle, and next to the joiner only without another place.
+#[test]
+fn a_block_is_split_next_to_a_word_joiner_only_without_another_place() {
+    let lines = |text: &str| per_line(&layout(db(), &with_block(text, marked(20.0))), text.chars().count());
+    assert_eq!(lines("i-iiiiiiii"), [2, 8]);
+    for joiner in ['\u{2060}', '\u{FEFF}'] {
+        assert_eq!(lines(&format!("i-{joiner}iiiiiiii")), [6, 5], "{joiner:?} after a hyphen");
+        assert_eq!(lines(&format!("iiim{joiner}iiiiii")), [6, 5], "{joiner:?} near the middle");
+        assert_eq!(lines(&format!("i{joiner}i")), [1, 2], "{joiner:?} between two letters");
+    }
+}
+
 /// With System Layout on, the block takes a whole number of points, and the text after it starts
 /// where the block ends.
 #[test]

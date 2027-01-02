@@ -8,10 +8,20 @@ use vectorcraft_engine::Session;
 use super::super::tests_export::save_panel;
 use super::*;
 use crate::Services;
+use crate::tests::panel_harness::Panel;
 use craft::ui::dialog::{DialogHost, DialogId};
 use craft::ui::patterns::form_dialogs::{HostedPdfExport, PdfExportWords};
 
 include!("../../../../ui-egui/src/tests/support/dialogs/save_pdf/tests.rs");
+
+/// Asserts that `lines` is the Summary's line for the page thumbnails, with the value `on`, and no other line.
+#[track_caller]
+fn assert_thumbnails_line(app: &VectorcraftApp, lines: &[&str], on: bool) {
+    let words = app.host.words().set::<PdfExportWords>();
+    let value = if on { &words.on } else { &words.off };
+    let [line] = lines else { panic!("one line, for the thumbnails: {lines:?}") };
+    assert!(line.contains(words.thumbnails.as_str()) && line.ends_with(value.as_str()), "{line:?}");
+}
 
 /// `ui.pdfSummary.save` writes the Summary as the dialog shows it, as UTF-8 text with LF line
 /// endings. The dialog stays open and the document does not change.
@@ -32,7 +42,12 @@ fn save_summary_writes_the_summary_as_text() {
     assert_eq!(r["bytes"], w[0].1.len());
     let text = String::from_utf8(w[0].1.clone()).expect("UTF-8");
     assert!(!text.contains('\r') && text.ends_with('\n'), "LF line endings: {text:?}");
-    assert!(line_count(&text) > line_count(&before), "changed options and a warning add lines: {text}");
+    let words = app.host.words().set::<PdfExportWords>();
+    let added = lines_not_in(&text, &before);
+    for part in [&words.thumbnails, &words.printing_allowed, &words.warn_permissions_password] {
+        let lines = added.iter().filter(|line| line.contains(part.as_str())).count();
+        assert_eq!(lines, 1, "each changed option and its warning has a line, {:?}: {text}", part.as_str());
+    }
     assert!(is_open(&app), "the dialog stays open");
     assert_eq!(app.session.active().unwrap().revision, revision, "the document does not change");
     assert!(app.ui.status.contains(path), "{}", app.ui.status);
@@ -60,7 +75,7 @@ fn save_summary_writes_the_preset_editors_summary() {
     let untouched = save_summary_to(&mut app, &written, "/tmp/preset summary.txt");
     set_field(&app, "thumbnails", json!(true));
     let changed = save_summary_to(&mut app, &written, "/tmp/preset summary.txt");
-    assert!(line_count(&changed) > line_count(&untouched), "{changed}");
+    assert_thumbnails_line(&app, &lines_not_in(&changed, &untouched), true);
     set_field(&app, "thumbnails", json!(false));
     assert_eq!(save_summary_to(&mut app, &written, "/tmp/preset summary.txt"), untouched);
     assert!(is_open(&app) && fields(&app).get("name").is_some(), "the editor stays open");
@@ -112,7 +127,7 @@ fn save_summary_compares_against_a_replaced_preset() {
     app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
     pump(&mut app);
     let matches = save_summary_to(&mut app, &written, "/tmp/b.txt");
-    assert!(line_count(&differs) > line_count(&matches), "{differs}\n{matches}");
+    assert_thumbnails_line(&app, &lines_not_in(&differs, &matches), false);
     cancel(&mut app);
     app.run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
     assert_eq!(matches, save_summary_to(&mut app, &written, "/tmp/c.txt"), "compared against the replaced preset");
@@ -129,7 +144,7 @@ fn save_summary_compares_against_a_preset_replaced_since_the_last_frame() {
     let differs = save_summary_to(&mut app, &written, "/tmp/a.txt");
     app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
     let matches = save_summary_to(&mut app, &written, "/tmp/b.txt");
-    assert!(line_count(&differs) > line_count(&matches), "{differs}\n{matches}");
+    assert_thumbnails_line(&app, &lines_not_in(&differs, &matches), false);
     cancel(&mut app);
     app.run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
     assert_eq!(matches, save_summary_to(&mut app, &written, "/tmp/c.txt"), "compared against the replaced preset");
@@ -603,6 +618,44 @@ fn a_pending_save_summary_survives_a_preset_saved_unchanged() {
     }
 }
 
+/// A new preset that is refused keeps a pending press: the dialog has the preset and the options from before. The press
+/// then ends with the error of its own check.
+#[test]
+fn a_pending_save_summary_survives_a_refused_preset() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::a_pending_save_summary_survives_a_refused_preset") {
+        return;
+    }
+    let (mut app, written) = app();
+    let jobs = holding_jobs(&mut app);
+    save_panel(&mut app, |_| Some("/tmp/refused-preset-summary.txt".into()));
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1100.0, 1000.0));
+    panel.app().run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&panel.app(), "section", json!("summary"));
+    panel.frame();
+    assert_eq!(jobs.count(), 1);
+
+    // The press waits until the check of the earlier options has ended. The offset is out of range: the check of the press
+    // fails, and `pdf.preset.save` refuses the new preset.
+    set_field(&panel.app(), "marks.offset", json!(100));
+    panel.click("Save Summary…");
+    let before = fields(&panel.app());
+    type_preset_name(&mut panel, false, "Proofs");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    let refusal = panel.app().ui.status.clone();
+    assert!(refusal.contains("marks.offset"), "{refusal}");
+    assert!(panel.app().session.prefs.pdf_presets.is_empty());
+    assert_eq!(fields(&panel.app()), before);
+
+    panel.app().ui.status.clear();
+    jobs.run_all();
+    panel.frame();
+    let outcome = panel.app().ui.status.clone();
+    assert!(outcome.contains("marks.offset"), "the press ends after the refusal: {outcome}");
+    assert!(written.borrow().is_empty());
+}
+
 /// A profile refresh keeps a pending Save Summary… press waiting for the current check.
 #[test]
 fn a_pending_save_summary_survives_a_profile_refresh() {
@@ -829,6 +882,228 @@ fn presets_reset_the_settings_and_fields_fall_back_to_defaults() {
     cancel(&mut app);
     assert!(app.run("ui.savePdfDialog", json!({"compatibility": "1.0"})).is_err(), "bad options are refused");
     assert!(!is_open(&app));
+}
+
+/// The fields and the Summary of the dialog that `command` opens with `params`. The dialog is closed again.
+fn opened_with(app: &mut VectorcraftApp, command: &str, params: Value) -> (Value, String) {
+    app.run(command, params).unwrap();
+    let shown = (fields(app), summary(app));
+    cancel(app);
+    assert!(!is_open(app), "{command} closes");
+    shown
+}
+
+/// A preset named in another case, with spaces around it, or as `default` opens Save PDF and the preset editor as its
+/// listed name does: it is the chosen preset, and the Summary compares with it. A name that no preset has opens no dialog.
+#[test]
+fn a_preset_named_in_another_case_is_the_chosen_one() {
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": true})).unwrap();
+    let default = vectorcraft_pdf::default_preset_name(APP);
+    let cases = [("Mine", ["mine", "  MINE "]), ("Press Quality", ["press quality", "Press QUALITY "]), (default.as_str(), ["default", " Default"])];
+    for command in ["ui.savePdfDialog", "ui.pdfPresetDialog"] {
+        for (listed, others) in cases {
+            let expected = opened_with(&mut app, command, json!({"preset": listed}));
+            assert_eq!(expected.0["preset"], listed, "{command}");
+            for other in others {
+                assert_eq!(opened_with(&mut app, command, json!({"preset": other})), expected, "{command} {other:?}");
+            }
+        }
+        assert_eq!(opened_with(&mut app, command, json!({})).0["preset"], default, "{command} without a preset");
+        for unknown in ["Mine 2", "mi ne", ""] {
+            let e = app.run(command, json!({"preset": unknown})).unwrap_err();
+            assert!(e.contains(&format!("unknown PDF preset `{unknown}`")), "{command} {unknown:?}: {e}");
+            assert!(!is_open(&app), "{command} {unknown:?} opens no dialog");
+        }
+    }
+}
+
+/// `ui.dialogReset` names the chosen preset when it was deleted or renamed while the dialog is open, before the dialog's
+/// next frame and after it. Every field and the password stay as they are.
+#[test]
+fn reset_names_a_chosen_preset_that_is_gone() {
+    let gone = [("pdf.preset.delete", json!({"name": "Mine"})), ("pdf.preset.save", json!({"name": "Mine", "newName": "Yours"}))];
+    for open in ["ui.savePdfDialog", "ui.pdfPresetDialog"] {
+        for (command, params) in &gone {
+            for frame in [false, true] {
+                let case = format!("{open}, {command}, a frame between: {frame}");
+                let (mut app, _) = app();
+                app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": true})).unwrap();
+                app.run(open, json!({"preset": "mine"})).unwrap();
+                set_field(&app, "thumbnails", json!(false));
+                set_field(&app, "security.openPassword", json!("open"));
+                app.run(command, params.clone()).unwrap();
+                if frame {
+                    pump(&mut app);
+                }
+                let before = fields(&app);
+                let error = app.run("ui.dialogReset", json!({})).unwrap_err();
+                assert_eq!(error, "no saved PDF preset named `Mine`", "{case}");
+                assert_eq!(fields(&app), before, "{case}");
+                assert_eq!(with_pdf(&app, |d| d.settings().security.open_password.clone()), "open", "{case}");
+            }
+        }
+    }
+}
+
+/// `ui.dialogReset` resets the Custom… dialog over Save PDF, also after the preset that Save PDF has chosen was deleted.
+#[test]
+fn reset_over_save_pdf_works_without_its_preset() {
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "Mine", "compatibility": "1.3"})).unwrap();
+    open_advanced(&mut app, json!({"preset": "Mine"}));
+    let custom = open_custom(&mut app);
+    let opened = fields_of(&app, custom);
+    app.run("pdf.preset.delete", json!({"name": "Mine"})).unwrap();
+    set_at(&app, custom, "balance", json!(10)).unwrap();
+    assert_ne!(fields_of(&app, custom), opened, "the option changes");
+    let shown = app.run("ui.dialogReset", json!({})).unwrap();
+    assert_eq!(shown["id"], custom.value().to_string());
+    assert_eq!(fields_of(&app, custom), opened, "Reset puts the option back");
+}
+
+/// Save PDF on the saved preset `Mine`, which `pdf.preset.save` makes with the params `mine`.
+fn panel_on_mine(mine: Value) -> Panel {
+    let (app, _) = app();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1100.0, 1000.0));
+    panel.app().run("pdf.preset.save", mine).unwrap();
+    panel.app().run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
+    panel.frame();
+    panel
+}
+
+/// Opens the name prompt of New…, or of Rename… in the menu of the Preset field, and types `name` in it.
+fn type_preset_name(panel: &mut Panel, rename: bool, name: &str) {
+    if rename {
+        panel.prompt_preset_name("Preset");
+    } else {
+        panel.click("New…");
+    }
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(name);
+}
+
+/// The menu of the Preset field renames and deletes the chosen saved preset. A renamed preset keeps its description and
+/// options and stays the chosen one. After the preset is deleted, `ui.dialogReset` has no preset to go back to.
+#[test]
+fn the_preset_field_renames_and_deletes_a_saved_preset() {
+    for rename in [true, false] {
+        let mut panel = panel_on_mine(json!({"name": "Mine", "description": "For the site", "thumbnails": true}));
+        if rename {
+            type_preset_name(&mut panel, true, "Proofs");
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        } else {
+            panel.secondary_click_role("Preset", craft::ui::contract::Role::COMBO_BOX);
+            panel.click_menu_item("Delete");
+        }
+        panel.frame();
+        let mut app = panel.app();
+        let saved = app.session.prefs.pdf_presets.iter();
+        let saved: Vec<_> = saved.map(|p| (p.name.clone(), p.description.clone(), p.settings.thumbnails)).collect();
+        if rename {
+            assert_eq!(saved, [("Proofs".to_owned(), "For the site".to_owned(), true)]);
+            assert_eq!(fget(&app, "preset"), "Proofs", "the renamed preset stays the chosen one");
+            continue;
+        }
+        assert!(saved.is_empty(), "{saved:?}");
+        assert_eq!(fget(&app, "preset"), Value::Null, "no preset is chosen");
+        let before = fields(&app);
+        assert_eq!(app.run("ui.dialogReset", json!({})).unwrap_err(), "no PDF preset is chosen");
+        assert_eq!(fields(&app), before);
+    }
+}
+
+/// `pdf.preset.save` refuses to rename a preset when another one got the new name after the prompt opened, and to save a
+/// new preset with an option out of range. The dialog then has the preset, the changed options and the password from
+/// before, also an option that is off.
+#[test]
+fn a_refused_preset_name_keeps_the_chosen_preset() {
+    for rename in [true, false] {
+        let mut panel = panel_on_mine(json!({"name": "Mine", "marks": {"trim": true}}));
+        type_preset_name(&mut panel, rename, "Proofs");
+        set_field(&panel.app(), "thumbnails", json!(true));
+        set_field(&panel.app(), "compatibility", json!("1.3"));
+        set_field(&panel.app(), "flattenerPreset", json!("Low Resolution"));
+        set_field(&panel.app(), "compatibility", json!("1.4"));
+        set_field(&panel.app(), "security.openPassword", json!("open"));
+        if !rename {
+            set_field(&panel.app(), "marks.offset", json!(100));
+        }
+        panel.frame();
+        let before = fields(&panel.app());
+        assert_eq!(before["flattenerPreset"], "Low Resolution", "off from PDF 1.4 on");
+        if rename {
+            // The dialog gets the new list of presets with the next frame, after the prompt took the name.
+            panel.app().run("pdf.preset.save", json!({"name": "Proofs"})).unwrap();
+        }
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        let app = panel.app();
+        let (refusal, kept) = if rename { ("a preset named `Proofs` exists", "Mine, Proofs") } else { ("marks.offset", "Mine") };
+        assert!(app.ui.status.contains(refusal), "rename: {rename}: {}", app.ui.status);
+        let saved: Vec<_> = app.session.prefs.pdf_presets.iter().map(|preset| preset.name.as_str()).collect();
+        assert_eq!(saved.join(", "), kept, "rename: {rename}");
+        assert_eq!(fields(&app), before, "rename: {rename}");
+        assert_eq!(with_pdf(&app, |d| d.settings().security.open_password.clone()), "open", "rename: {rename}");
+    }
+}
+
+/// A preset that was deleted after its name prompt opened gets no new name, before the dialog has the list without it and
+/// after that. Enter in the open prompt is refused. The dialog then has the deleted preset as its chosen one, and
+/// `ui.dialogReset` names it.
+#[test]
+fn a_refused_rename_of_a_deleted_preset_keeps_its_name() {
+    const GONE: &str = "no saved PDF preset named `Mine`";
+    for listed in [true, false] {
+        let mut panel = panel_on_mine(json!({"name": "Mine", "thumbnails": true}));
+        let before = fields(&panel.app());
+        type_preset_name(&mut panel, true, "Proofs");
+        panel.app().run("pdf.preset.delete", json!({"name": "Mine"})).unwrap();
+        if !listed {
+            // The dialog gets the new list at the end of the first frame and draws it in the second one.
+            panel.frame();
+            panel.frame();
+        }
+        // The prompt may close by itself once the list has no such preset.
+        let prompted = panel.shows("Name");
+        assert!(prompted || !listed, "the prompt is open while the dialog lists the preset");
+        if prompted {
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            panel.frame();
+        }
+        let mut app = panel.app();
+        assert_eq!(app.ui.status.contains(GONE), prompted, "listed: {listed}: {}", app.ui.status);
+        assert!(app.session.prefs.pdf_presets.is_empty(), "listed: {listed}");
+        assert_eq!(app.run("ui.dialogReset", json!({})).unwrap_err(), GONE, "listed: {listed}");
+        assert_eq!(fields(&app), before, "listed: {listed}");
+    }
+}
+
+/// Delete in the menu of the Preset field is refused for a preset that was deleted after the menu opened. No preset is
+/// chosen then, and the options stay.
+#[test]
+fn a_refused_delete_of_a_deleted_preset_chooses_none() {
+    let mut panel = panel_on_mine(json!({"name": "Mine", "thumbnails": true}));
+    let mut expected = fields(&panel.app());
+    expected["preset"] = Value::Null;
+    panel.secondary_click_role("Preset", craft::ui::contract::Role::COMBO_BOX);
+    let item = craft::ui::contract::Role::MENU_ITEM;
+    for _ in ["Rename…", "Delete"] {
+        if !panel.focused_role("Delete", item) {
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        }
+    }
+    assert!(panel.focused_role("Delete", item), "the arrow keys reach Delete");
+    panel.app().run("pdf.preset.delete", json!({"name": "Mine"})).unwrap();
+    // The dialog gets the list without the preset at the end of the frame with the key, so the menu still has it. A
+    // click takes two frames, and the menu has no such preset in the second one.
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    let mut app = panel.app();
+    assert!(app.ui.status.contains("no saved PDF preset named `Mine`"), "{}", app.ui.status);
+    assert_eq!(fields(&app), expected);
+    assert_eq!(app.run("ui.dialogReset", json!({})).unwrap_err(), "no PDF preset is chosen");
 }
 
 /// The four bleed sides the dialog shows: top, bottom, left, right.

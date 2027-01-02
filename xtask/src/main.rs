@@ -61,7 +61,8 @@ commands:
                   command needs and a test leaves out, on an id that a test runs and no command has,
                   and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
-                  UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
+                  UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs), and on a message
+                  that a test expects of a crate and no string there gives (xtask/src/test_lint/listed_messages.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
                   buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
                   drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
@@ -74,7 +75,9 @@ commands:
   layers         enforce the crate dependency layering (plan/architecture.md §3), and that the engine's and the
                   interface's test crates build their dependencies with the features the two crates' own tests do
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
-                  a lint warning in a workspace crate fails it
+                  a lint warning in a workspace crate fails it. Before that it checks that the web app, the worker
+                  and the web panels select the browser's random source, and that the engine without its default
+                  features does not
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
   ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
@@ -458,8 +461,9 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// does, and also lints the code that only the wasm build has. Cargo's `build.warnings` setting
 /// makes a lint warning in a workspace crate fail the step, as `-D warnings` does in the `clippy` step.
 /// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
-/// apply.
+/// apply. Before it, [`wasm_randomness`] checks the random sources.
 fn cmd_wasm() -> Result<(), String> {
+    wasm_randomness()?;
     let set = wasm_set()?;
     let c = wasm_command(&set);
     let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
@@ -477,8 +481,57 @@ fn wasm_command(set: &[(String, String)]) -> Command {
     c
 }
 
+/// The target of the web build.
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
 /// The arguments of [`wasm_command`], before its `-p` list.
-const WASM_CLIPPY: [&str; 6] = ["clippy", "--target", "wasm32-unknown-unknown", "--keep-going", "--config", "build.warnings=\"deny\""];
+const WASM_CLIPPY: [&str; 6] = ["clippy", "--target", WASM_TARGET, "--keep-going", "--config", "build.warnings=\"deny\""];
+
+/// The packages of [`wasm_randomness`], and whether each one selects the browser's random source.
+/// The engine leaves the choice to the program that embeds it.
+const WASM_RANDOM_SOURCES: [(&str, bool); 4] =
+    [("vectorcraft-engine", false), ("vectorcraft-ui-egui", true), ("vectorcraft-web", true), ("vectorcraft-plugin-worker", true)];
+
+/// Checks the random source of each of [`WASM_RANDOM_SOURCES`] in a `cargo tree` of its own. In one
+/// tree for all of them, Cargo would join their features, and a package without a source would show
+/// that of another. The error names every package that fails.
+fn wasm_randomness() -> Result<(), String> {
+    let check = |(package, browser): (&str, bool)| -> Result<(), String> {
+        let tree = shards::tree(&random_source_selection(package, browser), "normal")?;
+        check_random_source(package, browser, &tree)
+    };
+    let errors: Vec<String> = WASM_RANDOM_SOURCES.into_iter().filter_map(|source| check(source).err()).collect();
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    println!(
+        "OK: the web panels, the web app and its plug-in worker select the browser's random source, and the engine without its default features does not."
+    );
+    Ok(())
+}
+
+/// The `cargo tree` arguments that select `package` for the web build. One that selects no random
+/// source is built without its default features, as a program that embeds it can build it.
+fn random_source_selection(package: &str, browser: bool) -> Vec<String> {
+    let defaults: &[&str] = if browser { &[] } else { &["--no-default-features"] };
+    ["--locked", "-p", package, "--target", WASM_TARGET].iter().chain(defaults).map(|a| (*a).to_owned()).collect()
+}
+
+/// Fails unless `tree`, the [`shards::tree`] of `package`, holds getrandom 0.4 and each copy of it has the
+/// feature `wasm_js` exactly when `browser` is set.
+fn check_random_source(package: &str, browser: bool, tree: &str) -> Result<(), String> {
+    let sources: Vec<_> = shards::tree_packages(tree).filter(|(name, _)| name.starts_with("getrandom v0.4.")).collect();
+    if sources.is_empty() {
+        return Err(format!(
+            "{package} has no getrandom 0.4 on {WASM_TARGET} (update `check_random_source` in xtask/src/main.rs for another version)"
+        ));
+    }
+    let wrong = sources.iter().find(|(_, features)| features.split(',').any(|f| f == "wasm_js") != browser);
+    wrong.map_or(Ok(()), |(name, features)| {
+        let expected = if browser { "with" } else { "without" };
+        Err(format!("{package} builds {name} with the features [{features}] on {WASM_TARGET}, expected {expected} `wasm_js`"))
+    })
+}
 
 /// Whether `cargo nextest` is installed.
 fn has_nextest() -> bool {
@@ -1402,42 +1455,43 @@ mod tests {
         assert!(lists_binary("invalid JSON", ui).is_err());
     }
 
-    /// Check the panels and each browser binary separately so Cargo feature unification
-    /// cannot hide a missing random source in one of them.
+    /// Each package has a selection of its own, so that Cargo joins the features of no two of them.
     #[test]
     fn wasm_randomness_is_selected_per_target() {
-        for (package, browser) in
-            [("vectorcraft-engine", false), ("vectorcraft-ui-egui", true), ("vectorcraft-web", true), ("vectorcraft-plugin-worker", true)]
-        {
-            let mut cmd = cargo();
-            cmd.args([
-                "tree",
-                "--color",
-                "never",
-                "--locked",
-                "-p",
-                package,
-                "--target",
-                "wasm32-unknown-unknown",
-                "-e",
-                "normal",
-                "--prefix",
-                "none",
-                "--format",
-                "{p}|{f}",
-            ]);
-            if !browser {
-                cmd.arg("--no-default-features");
-            }
-            let output = cmd.output().unwrap();
-            assert!(output.status.success(), "{package}: {}", String::from_utf8_lossy(&output.stderr));
-            let tree = String::from_utf8(output.stdout).unwrap();
-            let mut sources = tree.lines().filter(|line| line.starts_with("getrandom v0.4.")).peekable();
-            assert!(sources.peek().is_some(), "{package}: expected a random source");
-            for line in sources {
-                let (_, features) = line.split_once('|').unwrap();
-                assert_eq!(features.trim_end_matches(" (*)").split(',').any(|f| f == "wasm_js"), browser, "{package}: {line}");
-            }
+        let selections = WASM_RANDOM_SOURCES.map(|(package, browser)| random_source_selection(package, browser).join(" "));
+        assert_eq!(
+            selections,
+            [
+                "--locked -p vectorcraft-engine --target wasm32-unknown-unknown --no-default-features",
+                "--locked -p vectorcraft-ui-egui --target wasm32-unknown-unknown",
+                "--locked -p vectorcraft-web --target wasm32-unknown-unknown",
+                "--locked -p vectorcraft-plugin-worker --target wasm32-unknown-unknown",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_package_with_a_wrong_or_missing_random_source_is_reported() {
+        let none = "app has no getrandom 0.4 on wasm32-unknown-unknown (update `check_random_source` in xtask/src/main.rs for another version)";
+        let without = "app builds getrandom v0.4.3 with the features [std] on wasm32-unknown-unknown, expected with `wasm_js`";
+        let with = "app builds getrandom v0.4.3 with the features [std,wasm_js] on wasm32-unknown-unknown, expected without `wasm_js`";
+        let other_feature = "app builds getrandom v0.4.3 with the features [wasm_js_shim] on wasm32-unknown-unknown, expected with `wasm_js`";
+        let cases = [
+            (true, "app v0.1.0 (/w/app)|\ngetrandom v0.4.3|wasm_js,std\ngetrandom v0.4.3|wasm_js,std (*)\n", Ok(())),
+            (false, "app v0.1.0 (/w/app)|\ngetrandom v0.4.3|std\ngetrandom v0.4.3| (*)\n", Ok(())),
+            // Another version has features of its own.
+            (true, "getrandom v0.3.4|std\ngetrandom v0.4.3|wasm_js\n", Ok(())),
+            (true, "getrandom v0.3.4|wasm_js\nmy-getrandom v0.4.3|wasm_js\n", Err(none)),
+            (false, "app v0.1.0 (/w/app)|\n", Err(none)),
+            (true, "", Err(none)),
+            (true, "getrandom v0.4.3|std (*)\n", Err(without)),
+            // One right copy does not hide a wrong one.
+            (true, "getrandom v0.4.4|wasm_js\ngetrandom v0.4.3|std\n", Err(without)),
+            (false, "getrandom v0.4.4|std\ngetrandom v0.4.3|wasm_js,std (*)\n", Err(with)),
+            (true, "getrandom v0.4.3|wasm_js_shim\n", Err(other_feature)),
+        ];
+        for (browser, tree, expected) in cases {
+            assert_eq!(check_random_source("app", browser, tree), expected.map_err(str::to_owned), "{browser}: {tree}");
         }
     }
 
@@ -1592,7 +1646,7 @@ mod tests {
 
     /// A workspace of the crates `packages` (a name and the rest of its manifest) with the source
     /// `files`, and its `cargo metadata`.
-    fn workspace(packages: &[(&str, &str)], files: &[(&str, &str)]) -> (tempfile::TempDir, serde_json::Value) {
+    pub(super) fn workspace(packages: &[(&str, &str)], files: &[(&str, &str)]) -> (tempfile::TempDir, serde_json::Value) {
         let dir = tempfile::Builder::new().prefix("xtask-ci-workspace-").tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let file = dir.path().join(path);

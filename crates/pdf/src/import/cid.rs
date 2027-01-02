@@ -1,5 +1,5 @@
 use super::{
-    Affine, Arc, BezPath, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, Image, Page, PathDrawMode, PathEl, Rect, Shape, SoftMask,
+    Affine, Arc, BezPath, ClipPath, Context, Device, Glyph, GlyphDrawMode, HashMap, HashSet, Image, Page, PathDrawMode, PathEl, Rect, Shape, SoftMask,
 };
 
 /// How many paths the interpreter draws on `page` (each fill and each stroke), leaving out those
@@ -156,9 +156,22 @@ pub(super) fn nearer_face<T>(best: Option<(f64, T)>, next: (f64, T)) -> Option<(
 /// face nearest to any of them.
 pub(super) const MAX_UNSURE_GLYPHS: usize = 8;
 
-/// What the glyphs of a font that tell no style have told so far: how many they are, and the face nearest to
-/// one of them with [how far](glyph_deviation) it is from it.
-pub(super) type Undecided = (usize, Option<(f64, Arc<vectorcraft_text::FontFace>)>);
+/// What the glyphs of an embedded font have told so far of the installed face it is, until one of them tells it.
+#[derive(Default)]
+pub(super) struct Undecided {
+    /// How many glyphs that [tell no style](FaceMatch::Unsure) were compared.
+    pub(super) unsure: usize,
+    /// The face nearest to one of those glyphs, with [how far](glyph_deviation) it is from it.
+    pub(super) nearest: Option<(f64, Arc<vectorcraft_text::FontFace>)>,
+    /// The installed versions of one style that draw the glyphs so far, without those that none of them draws.
+    /// The type takes the first one. Empty until a glyph is drawn by one.
+    pub(super) versions: Vec<Arc<vectorcraft_text::FontFace>>,
+    /// The glyphs that were compared with the versions.
+    pub(super) compared: HashSet<u32>,
+    /// Whether a character [told](matching_face) that the font is in the style of those versions. Ligatures and
+    /// the forms of vertical type leave open whether it is in another style of the family.
+    pub(super) style_told: bool,
+}
 
 /// What a glyph tells of the face its font is ([`matching_face`]).
 pub(super) enum FaceMatch {
@@ -173,26 +186,41 @@ pub(super) enum FaceMatch {
     Unlike,
 }
 
+/// The other installed versions of the family and style of `face` (a font library keeps old ones).
+pub(super) fn other_versions(face: &Arc<vectorcraft_text::FontFace>) -> impl Iterator<Item = Arc<vectorcraft_text::FontFace>> {
+    let db = vectorcraft_text::FontDb::global();
+    // Listing the versions loads every file of the family.
+    let versions = if db.may_have_versions(face) { db.versions(face) } else { vec![] };
+    versions.into_iter().skip(1).take(16).filter(move |version| !db.is_document_face(version.id()))
+}
+
 /// The face of `face`'s family that draws the PDF glyph for `c`: `face` itself (or another version
 /// of it), or the style [`closest_face`] prefers (a variable font's named instances, or a family
 /// whose PostScript names don't tell its styles apart, draw a character differently in each style).
-pub(super) fn matching_face(face: &Arc<vectorcraft_text::FontFace>, c: char, embedded: &BezPath) -> FaceMatch {
+/// A glyph that a face gives for `c` with its OpenType features (an old style figure, a small
+/// capital), which `in_form` tells, is that face's too.
+pub(super) fn matching_face(
+    face: &Arc<vectorcraft_text::FontFace>,
+    c: char,
+    embedded: &BezPath,
+    in_form: impl Fn(&Arc<vectorcraft_text::FontFace>) -> bool,
+) -> FaceMatch {
     let matched = |face| if embedded.elements().is_empty() { FaceMatch::Blank } else { FaceMatch::Face(face) };
     let own = glyph_deviation(face, c, embedded);
-    if own == Some(0.0) {
+    if own == Some(0.0) || in_form(face) {
         return matched(face.clone());
     }
     let db = vectorcraft_text::FontDb::global();
-    // Other installed versions of its family and style (a font library keeps old ones), then the
-    // family's other styles.
-    let versions = db.versions(face).into_iter().skip(1).take(16);
+    // Other installed versions of its family and style, then the family's other styles.
+    let versions = other_versions(face);
     let styles =
         db.styles(&face.family).into_iter().filter(|s| !s.eq_ignore_ascii_case(&face.style)).take(64).filter_map(|s| db.face(&face.family, &s));
     let measured = |f: Arc<vectorcraft_text::FontFace>| {
         if db.is_document_face(f.id()) {
             return None;
         }
-        glyph_deviation(&f, c, embedded).map(|d| (d, f))
+        let off = if in_form(&f) { Some(0.0) } else { glyph_deviation(&f, c, embedded) };
+        off.map(|d| (d, f))
     };
     let told = |(off, face)| (off, (off, face));
     let own = own.map(|off| told((off, face.clone())));
@@ -231,7 +259,7 @@ pub(crate) fn identify_glyph(face: &vectorcraft_text::FontFace, embedded: &BezPa
 
 /// Do outlines `a` and `b` draw the same segments, every point within `reach` (closing commands
 /// aside)?
-pub(super) fn same_shape(a: &BezPath, b: &BezPath, reach: f64) -> bool {
+pub(crate) fn same_shape(a: &BezPath, b: &BezPath, reach: f64) -> bool {
     let drawn = |p: &BezPath| p.elements().iter().filter(|e| !matches!(e, PathEl::ClosePath)).copied().collect::<Vec<_>>();
     let (a, b) = (drawn(a), drawn(b));
     let near = |p: kurbo::Point, q: kurbo::Point| (p - q).hypot() <= reach;

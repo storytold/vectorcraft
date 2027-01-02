@@ -1660,6 +1660,51 @@ pub(crate) mod tests {
         }
     }
 
+    /// Underline Labels That Open a Panel, turned off, takes the lines from the labels of a replayed panel at once and
+    /// moves nothing in it. A label then has its line only while the pointer is over it or it has the keyboard focus.
+    /// Turned on, the lines are back.
+    #[test]
+    fn panel_labels_are_underlined_only_under_the_pointer_with_the_setting_off() {
+        let fonts = vectorcraft_text::FontDb::global();
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
+        let mut panel = panel("appearance");
+        finish_requested_frames(&mut panel, "appearance");
+        let texts = panel.texts();
+        let lines = |panel: &mut Panel| {
+            let shapes = panel.clipped_shapes();
+            ["Stroke:", "Fill:", "Opacity:"].map(|label| crate::testing::labels::underlined(&shapes, label))
+        };
+        let all = |lined: bool| [(); 3].map(|()| vec![lined]);
+        assert_eq!(lines(&mut panel), all(true), "the labels are underlined by default");
+
+        let set = |panel: &mut Panel, value: bool| {
+            finish_requested_frames(panel, "appearance");
+            assert_eq!(runs_in(panel, 3), 0, "idle frames replay the panel");
+            panel.app().run("prefs.set", json!({"key": "underlinePanelLabels", "value": value})).unwrap();
+            let before = runs();
+            let painted = lines(panel);
+            assert!(runs() > before, "the setting runs the replayed panel in the next frame");
+            assert_eq!(painted, all(value), "the next frame shows the setting at {value}");
+            assert_eq!(panel.texts(), texts, "the setting moves nothing");
+        };
+        set(&mut panel, false);
+        let stroke = panel.painted("Stroke:")[0].center();
+        panel.frame_with(vec![egui::Event::PointerMoved(stroke)]);
+        assert_eq!(lines(&mut panel), [vec![true], vec![false], vec![false]], "the label under the pointer has its line");
+        assert_eq!(panel.texts(), texts, "the line moves nothing");
+        panel.frame_with(vec![egui::Event::PointerGone]);
+        assert_eq!(lines(&mut panel), all(false), "the line goes with the pointer");
+        set(&mut panel, true);
+
+        // The keyboard focus comes last: a focused label shows its tip, which adds a text to the panel.
+        set(&mut panel, false);
+        for (at, label) in ["Stroke:", "Fill:", "Opacity:"].into_iter().enumerate() {
+            panel.focus_role(label, craft::ui::contract::Role::LINK);
+            let focused: [Vec<bool>; 3] = std::array::from_fn(|k| vec![k == at]);
+            assert_eq!(lines(&mut panel), focused, "only {label}, with the keyboard focus, has its line");
+        }
+    }
+
     /// The texts of the body shown in the last frame, in the order they are drawn.
     fn shown(panel: &Panel) -> Vec<String> {
         panel.texts().into_iter().map(|(text, _)| text).collect()

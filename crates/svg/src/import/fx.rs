@@ -20,9 +20,14 @@ use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::lab::linear_to_srgb;
 use vectorcraft_doc::{Document, Effect, SvgFilter};
-use vectorcraft_effects::svg_filter::{ClearPrimitives, FilterForm};
+use vectorcraft_effects::svg_filter::{ClearPrimitives, FilterForm, PRIMITIVES, Units};
 
 use super::filter_budget::{Held, Past};
+
+mod index;
+
+pub(crate) use index::Sources;
+use index::TooMany;
 
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal. The mode
 /// comes back on import. A shadow or an Outer Glow lies under the art, and its filter composites normally.
@@ -62,11 +67,21 @@ pub(crate) const WIDE_FEATHER_STEPS: [(f64, f64, f64); 2] = {
 };
 
 /// Editor metadata recorded on an exported filter for reopening it as a live effect.
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct FilterMetadata {
     blend: Option<String>,
     glow_gain: Option<f64>,
     from_outline: bool,
+}
+
+impl FilterMetadata {
+    /// What `filter`, a `<filter>` element, records.
+    fn of(filter: roxmltree::Node) -> Option<Self> {
+        let blend = filter.attribute(BLEND).map(str::to_owned);
+        let glow_gain = filter.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok());
+        let from_outline = filter.attribute(FROM_OUTLINE) == Some("true");
+        (blend.is_some() || glow_gain.is_some() || from_outline).then_some(Self { blend, glow_gain, from_outline })
+    }
 }
 
 /// What our export recorded on the filters of a document ([`filter_metadata`]).
@@ -75,70 +90,50 @@ pub(super) struct RecordedFilters {
     by_id: HashMap<String, FilterMetadata>,
     /// The filters without an `<feImage>`, those without a record included. Empty when nothing is
     /// recorded.
-    sources: HashMap<String, Source>,
-    /// The ids of the filters in `sources` by the looks of their primitives. Made when first asked for.
-    by_looks: std::sync::OnceLock<HashMap<Vec<String>, Vec<String>>>,
+    sources: Sources,
 }
 
 impl RecordedFilters {
     /// What is recorded on the `<filter>` element that `filter`, on an object with the box `object`
     /// ([`object_box`]), was read from. usvg gives each further element that uses a filter in box units a
     /// copy with an id of its own: that one is found by its primitives. A CSS function has no element, so
-    /// nothing is recorded for it.
-    fn of(&self, filter: &Filter, object: Rect) -> Option<&FilterMetadata> {
+    /// nothing is recorded for it. Returns an error when too many elements are close to a copy or a function
+    /// and the lookup among recorded filters cannot rule out a close match.
+    fn of(&self, filter: &Filter, object: Rect) -> Result<Option<&FilterMetadata>, TooMany> {
         if self.by_id.is_empty() {
-            return None;
+            return Ok(None);
         }
         let id = filter.id();
-        if self.by_id.contains_key(id) || self.sources.contains_key(id) {
-            return self.by_id.get(id);
-        }
-        if is_function(filter, &self.sources, object) {
-            return None;
+        if self.by_id.contains_key(id) || self.sources.get(id).is_some() {
+            return Ok(self.by_id.get(id));
         }
         let drawn = FilterForm::of(filter);
-        let ids = self.by_looks.get_or_init(|| self.ids_by_looks()).get(&looks(&drawn))?;
-        let found = read_alike(ids.iter().filter_map(|id| Some((id, self.sources.get(id)?))), &drawn, object);
+        let found = self.of_copy(filter, &drawn, object);
+        if found.is_err() && self.sources.recorded(&drawn)?.near(object)?.is_empty() { Ok(None) } else { found }
+    }
+
+    /// The record of a copy or function as determined by the lookup among all sources.
+    fn of_copy(&self, filter: &Filter, drawn: &FilterForm, object: Rect) -> Result<Option<&FilterMetadata>, TooMany> {
+        if is_function(filter, &self.sources, object)? {
+            return Ok(None);
+        }
+        let alike = self.sources.candidates(drawn)?.alike(object)?;
         // Filters that read alike can record different values.
-        let mut records = found.iter().map(|(id, _)| self.by_id.get(*id));
-        let first = records.next()??;
-        records.all(|r| r == Some(first)).then_some(first)
+        let mut records = alike.into_iter().map(|a| a.source.record.as_ref());
+        let first = records.next().flatten();
+        Ok(first.filter(|_| records.all(|r| r == first)))
     }
 
     /// Whether export recorded [`FROM_OUTLINE`] on one of the filters of `g`.
     pub(super) fn start_at_outline(&self, g: &usvg::Group) -> bool {
-        g.filters().iter().any(|f| self.of(f, object_box(g)).is_some_and(|m| m.from_outline))
+        g.filters().iter().any(|f| matches!(self.of(f, object_box(g)), Ok(Some(m)) if m.from_outline))
     }
-
-    fn ids_by_looks(&self) -> HashMap<Vec<String>, Vec<String>> {
-        let mut ids: HashMap<Vec<String>, Vec<String>> = HashMap::new();
-        for (id, source) in &self.sources {
-            if let Some(form) = source.form() {
-                ids.entry(looks(form)).or_default().push(id.clone());
-            }
-        }
-        ids
-    }
-}
-
-/// The looks of the primitives of a filter ([`vectorcraft_effects::svg_filter::PrimitiveForm`]).
-fn looks(form: &FilterForm) -> Vec<String> {
-    form.primitives.iter().map(|p| p.look.clone()).collect()
 }
 
 /// The bounding box of the art in `g` in its user space, which the filters of `g` in box units measure.
 pub(super) fn object_box(g: &usvg::Group) -> Rect {
     let b = g.bounding_box();
     Rect::new(b.left().into(), b.top().into(), b.right().into(), b.bottom().into())
-}
-
-/// Those of `sources`, each with a key, whose primitives read as those of `drawn`, a filter on an object
-/// with the box `object`. When the regions, subregions and color spaces of some can be those of `drawn`, only
-/// these.
-fn read_alike<'a, K: Copy>(sources: impl Iterator<Item = (K, &'a Source)>, drawn: &FilterForm, object: Rect) -> Vec<(K, &'a Source)> {
-    let alike: Vec<_> = sources.filter(|(_, s)| s.reads_as(drawn, object)).collect();
-    let near: Vec<_> = alike.iter().copied().filter(|(_, s)| s.may_cover(drawn, object)).collect();
-    if near.is_empty() { alike } else { near }
 }
 
 /// The blend modes, silhouette gains and [`FROM_OUTLINE`] that our export recorded on the filters of
@@ -150,21 +145,15 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
     let by_id: HashMap<_, _> = xml
         .descendants()
         .filter(|n| n.tag_name().name() == "filter")
-        .filter_map(|n| {
-            let id = n.attribute("id")?;
-            let blend = n.attribute(BLEND).map(str::to_owned);
-            let glow_gain = n.attribute(GLOW_GAIN).and_then(|v| v.parse::<f64>().ok());
-            let from_outline = n.attribute(FROM_OUTLINE) == Some("true");
-            (blend.is_some() || glow_gain.is_some() || from_outline).then(|| (id.to_owned(), FilterMetadata { blend, glow_gain, from_outline }))
-        })
+        .filter_map(|n| Some((n.attribute("id")?.to_owned(), FilterMetadata::of(n)?)))
         .collect();
     if by_id.is_empty() {
         return RecordedFilters::default();
     }
-    let mut sources = sources(xml, markers, |_| None);
+    let mut sources = sources_matching(xml, markers, |_| None, |_, _| true);
     // No live effect has an image, and the text of one can be long.
     sources.retain(|_, s| s.primitives.iter().all(|p| p != "feImage"));
-    RecordedFilters { by_id, sources, ..Default::default() }
+    RecordedFilters { by_id, sources: Sources::new(sources) }
 }
 
 /// A `<filter>` element as written ([`sources`]): its XML, its primitives' element names and its
@@ -175,7 +164,7 @@ pub(super) fn filter_metadata(xml: &roxmltree::Document, markers: &str) -> Recor
 pub(crate) struct Source {
     xml: String,
     primitives: Vec<String>,
-    /// Whether a primitive has an explicit `result="result"` attribute.
+    /// Whether a primitive has an explicit `result="result"` attribute, as usvg reads it ([`super::budget::value`]).
     names_result: bool,
     /// Whether its primitives measure lengths in the object's box (`primitiveUnits="objectBoundingBox"`).
     box_units: bool,
@@ -196,6 +185,8 @@ pub(crate) struct Source {
     held: usize,
     /// The names of those files.
     files: Vec<Arc<str>>,
+    /// What our export recorded on it.
+    record: Option<FilterMetadata>,
     name: std::sync::OnceLock<Option<String>>,
     form: std::sync::OnceLock<Option<FilterForm>>,
     clear: std::sync::OnceLock<Option<ClearPrimitives>>,
@@ -209,7 +200,12 @@ impl Source {
 
     /// The filter as usvg reads it ([`vectorcraft_effects::svg_filter::filter_form`]).
     fn form(&self) -> Option<&FilterForm> {
-        self.form.get_or_init(|| vectorcraft_effects::svg_filter::filter_form(&self.xml)).as_ref()
+        let read = || {
+            #[cfg(test)]
+            READ.set(READ.get() + 1);
+            vectorcraft_effects::svg_filter::filter_form(&self.xml)
+        };
+        self.form.get_or_init(read).as_ref()
     }
 
     /// When its primitives read as clear floods ([`ClearPrimitives`]).
@@ -217,8 +213,25 @@ impl Source {
         self.clear.get_or_init(|| ClearPrimitives::of(&self.xml)).as_ref()
     }
 
+    /// What its numbers are in, without those that only the viewport can tell.
+    fn units(&self) -> Units {
+        Units {
+            box_lengths: Some(self.box_units),
+            box_region: (!self.viewport_region).then_some(self.box_region),
+            subregions: self.has_subregions && self.tells_subregions(),
+        }
+    }
+
+    /// Can the subregions of its primitives be told from the filter element and the object? They then are in the
+    /// units of its region.
+    fn tells_subregions(&self) -> bool {
+        self.box_units == self.box_region && !self.viewport_region && self.viewport_subregions == 0
+    }
+
     /// Are its primitives those of `drawn`, a filter on an object with the box `object`?
     fn reads_as(&self, drawn: &FilterForm, object: Rect) -> bool {
+        #[cfg(test)]
+        COMPARED.set(COMPARED.get() + 1);
         let size = self.box_units.then_some((object.width() as f32, object.height() as f32));
         self.form().is_some_and(|form| drawn.has_primitives_of(form, size))
     }
@@ -239,8 +252,7 @@ impl Source {
         if !self.has_subregions {
             return Some(drawn.fills_region());
         }
-        let told = self.box_units == self.box_region && !self.viewport_region && self.viewport_subregions == 0;
-        told.then(|| drawn.has_subregions_of(form, self.box_region.then_some(object)))
+        self.tells_subregions().then(|| drawn.has_subregions_of(form, self.box_region.then_some(object)))
     }
 
     /// Can its region, subregions and color spaces be those of `drawn` ([`Self::covers`])?
@@ -249,32 +261,25 @@ impl Source {
     }
 }
 
-/// Each `<filter>` element with an id, as written, by id, with the document's style sheets read
-/// once for all of them. A source is checked and read by usvg only when art uses it, once.
+/// Each `<filter>` element with an id, as written, with the document's style sheets read once for all of
+/// them. A source is checked and read by usvg once, when art first uses it or a copy that it can be the source of.
 /// `markers` is the text with its data URLs left out ([`super::depth::prescan`]). `href` gives the
 /// href of each key the prepass wrote in place of an `<feImage>` href, as written or as the data URL
 /// of the file it links to, with that file's name ([`super::files::Files::data_href`]): the source
 /// holds that href.
-pub(super) fn sources(
-    xml: &roxmltree::Document,
-    markers: &str,
-    href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>,
-) -> HashMap<String, Source> {
-    sources_matching(xml, markers, href, |_, _| true)
+pub(super) fn sources(xml: &roxmltree::Document, markers: &str, href: impl Fn(&str) -> Option<(Arc<str>, Option<Arc<str>>)>) -> Sources {
+    Sources::new(sources_matching(xml, markers, href, |_, _| true))
 }
 
 /// The filters `ids` of an SVG image, which its outlined effects need ([`super::outlined`]): without them
 /// the silhouettes would paint. The image's other filters are not kept.
-pub(super) fn outlined_sources(xml: &roxmltree::Document, ids: &HashSet<&str>) -> HashMap<String, Source> {
+pub(super) fn outlined_sources(xml: &roxmltree::Document, ids: &HashSet<&str>) -> Sources {
     if ids.is_empty() {
-        return HashMap::new();
+        return Sources::default();
     }
     let keep = |n: roxmltree::Node, id: &str| ids.contains(id) && !n.children().any(|p| p.tag_name().name() == "feImage");
-    let mut sources = sources_matching(xml, xml.input_text(), |_| None, keep);
-    // Without its primitives a source is found by its id alone ([`source_of`]): a filter that is not kept
-    // can have the same ones.
-    sources.values_mut().for_each(|s| s.primitives.clear());
-    sources
+    // A filter that is not kept can have the primitives of one that is, so their primitives don't find these.
+    Sources::by_id_only(sources_matching(xml, xml.input_text(), |_| None, keep))
 }
 
 /// Builds sources only for filters selected by `keep`.
@@ -299,9 +304,9 @@ fn sources_matching(
             let mut in_units = 0;
             let primitives = n
                 .children()
-                .filter(|p| p.tag_name().namespace() == Some(super::SVG_NS) && p.tag_name().name().starts_with("fe"))
+                .filter(|p| p.tag_name().namespace() == Some(super::SVG_NS) && PRIMITIVES.contains(&p.tag_name().name()))
                 .map(|p| {
-                    names_result |= p.attribute("result") == Some("result");
+                    names_result |= super::budget::value(p, "result") == Some("result");
                     has_subregions |= REGION_SIDES.iter().any(|&side| p.has_attribute(side));
                     in_units += usize::from(vectorcraft_effects::svg_filter::measured_sides(p).next().is_some());
                     p.tag_name().name().to_string()
@@ -338,6 +343,7 @@ fn sources_matching(
                 held,
                 styled,
                 files,
+                record: FilterMetadata::of(n),
                 ..Default::default()
             };
             Some((id, source))
@@ -388,66 +394,51 @@ fn hrefs_as_written(
     (xml, held, files)
 }
 
-/// The element name of a primitive from its look ([`vectorcraft_effects::svg_filter::PrimitiveForm`]).
-fn element_name(look: &str) -> String {
-    format!("fe{}", look.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
-}
-
 /// The source of `filter`, which is on `group`: the one with its id, or the one that reads as it on that object.
 /// Of several that draw the same there, it is the first in document order. The canvas measures the box with the
 /// strokes, so for a stroked object one with its lengths in user units comes before one with lengths in units of
-/// the box. `None` when several can differ.
-fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>, group: &usvg::Group) -> Option<&'a Source> {
-    use vectorcraft_effects::svg_filter::with_id;
+/// the box. `None` when several can differ, and when too many are close to it ([`TooMany`]).
+fn source_of<'a>(filter: &Filter, sources: &'a Sources, group: &usvg::Group) -> Option<&'a Source> {
     let object = object_box(group);
     let stroked = group.stroke_bounding_box() != group.bounding_box();
     if let Some(s) = sources.get(filter.id()) {
         return Some(s);
     }
     let drawn = FilterForm::of(filter);
-    let names: Vec<String> = drawn.primitives.iter().map(|p| element_name(&p.look)).collect();
-    let fits = |s: &Source| s.primitives.len() == names.len() && s.primitives.iter().zip(&names).all(|(own, read)| own == read || read == "feFlood");
-    let same: Vec<&Source> = sources.values().filter(|s| fits(s)).collect();
-    if let [one] = same.as_slice() {
+    let candidates = sources.candidates(&drawn).ok()?;
+    if let Some(one) = candidates.single() {
         return Some(one);
     }
-    let alike = read_alike(same.iter().map(|s| ((), *s)), &drawn, object);
-    let Some(first) = alike.iter().map(|(_, s)| *s).min_by_key(|s| (stroked && s.box_units, stroked && s.box_region, s.order)) else {
+    let alike = candidates.alike(object).ok()?;
+    let place = |s: &Source| (stroked && s.box_units, stroked && s.box_region, s.order);
+    let Some(first) = alike.iter().copied().min_by_key(|a| place(&a.source)) else {
         // An `<feImage>` is placed on the object, and the document's styles can change a filter: neither reads
         // as its source does by itself.
-        let mut named = same.into_iter().filter(|s| match s.form() {
-            Some(form) => form.primitives.iter().map(|p| element_name(&p.look)).eq(names.iter().map(String::as_str)),
-            None => s.primitives == names,
-        });
-        return named.next().filter(|_| named.next().is_none());
+        return candidates.only_named();
     };
-    let unnamed = with_id(&first.xml, "");
+    let same_text = first.text.is_some() && alike.iter().all(|a| a.text == first.text);
     let draws_the_same = |s: &Source| s.covers(&drawn, object) == Some(true);
-    (alike.iter().all(|(_, s)| with_id(&s.xml, "") == unnamed) || alike.iter().all(|(_, s)| draws_the_same(s))).then_some(first)
+    (same_text || alike.iter().all(|a| draws_the_same(&a.source))).then_some(&*first.source)
 }
 
-/// The element of the one primitive that usvg reads a CSS filter function as, when `filter` can be one.
-fn function_element(filter: &Filter) -> Option<&'static str> {
-    let [p] = filter.primitives() else { return None };
-    let element = match p.kind() {
-        Kind::GaussianBlur(_) => "feGaussianBlur",
-        Kind::DropShadow(_) => "feDropShadow",
-        _ => return None,
-    };
-    (p.result() == "result" && p.rect() == filter.rect()).then_some(element)
+/// Can `filter` be a CSS function as usvg reads one? It then has one primitive, whose result is `result` and whose
+/// subregion is the filter's region.
+fn can_be_function(filter: &Filter) -> bool {
+    let [p] = filter.primitives() else { return false };
+    let of_function = matches!(p.kind(), Kind::GaussianBlur(_) | Kind::DropShadow(_) | Kind::ColorMatrix(_) | Kind::ComponentTransfer(_));
+    of_function && p.result() == "result" && p.rect() == filter.rect()
 }
 
 /// Is `filter`, on an object with the box `object` ([`object_box`]), a CSS function? One has no filter region
 /// of its own. A `<filter>` element that reads as `filter` on that object is taken for its source, as is one
-/// with the same region and primitive that the document's styles can change.
-pub(super) fn is_function(filter: &Filter, sources: &HashMap<String, Source>, object: Rect) -> bool {
-    let Some(element) = function_element(filter) else { return false };
-    if sources.contains_key(filter.id()) {
-        return false;
+/// with the same region and primitive that the document's styles can change. An error when too many elements are
+/// close to `filter` to tell.
+pub(super) fn is_function(filter: &Filter, sources: &Sources, object: Rect) -> Result<bool, TooMany> {
+    if !can_be_function(filter) || sources.get(filter.id()).is_some() {
+        return Ok(false);
     }
     let drawn = FilterForm::of(filter);
-    let reads_as = |s: &Source| (s.styled || s.reads_as(&drawn, object)) && s.may_cover(&drawn, object);
-    !sources.values().any(|s| s.names_result && s.primitives.as_slice() == [element] && reads_as(s))
+    Ok(!sources.candidates(&drawn)?.can_be_one(object)?)
 }
 
 /// How a filter of a list is imported when the list isn't all live effects ([`steps_kept`]).
@@ -540,19 +531,18 @@ fn kept(filters: Vec<KeptStep>, ts: Affine) -> Option<Steps> {
 thread_local! {
     /// How many times [`kept`] copied a filter's XML on this thread.
     pub(super) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times [`Source::reads_as`] compared a filter on this thread.
+    static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many filters [`Source::form`] had usvg read on this thread.
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `filter` as [`kept`] takes it: its source in `sources` with its name, or the live effect that draws a CSS
-/// function on `art`. A filter styled by the document is left out rather than drawn differently.
-fn step_kept<'a>(
-    filter: &Arc<Filter>,
-    ts: Affine,
-    metadata: &RecordedFilters,
-    sources: &'a HashMap<String, Source>,
-    art: Art,
-) -> Option<KeptStep<'a>> {
+/// function on `art`. A filter styled by the document is left out rather than drawn differently, and so is one that
+/// too many elements are close to.
+fn step_kept<'a>(filter: &Arc<Filter>, ts: Affine, metadata: &RecordedFilters, sources: &'a Sources, art: Art) -> Option<KeptStep<'a>> {
     let object = object_box(art.group);
-    if is_function(filter, sources, object) {
+    if is_function(filter, sources, object).ok()? {
         // `blur()` and `drop-shadow()` follow the alpha of what they run on, whatever the earlier filters
         // of the list paint, so the function is read by itself.
         return exact_effects(std::slice::from_ref(filter), ts, metadata, art)?.pop().map(KeptStep::Function);
@@ -571,7 +561,7 @@ fn steps_kept<'a>(
     filters: &[Arc<Filter>],
     ts: Affine,
     metadata: &RecordedFilters,
-    sources: &'a HashMap<String, Source>,
+    sources: &'a Sources,
     art: Art,
     alpha_mask: bool,
 ) -> Option<Vec<KeptStep<'a>>> {
@@ -591,7 +581,7 @@ fn steps_kept<'a>(
 
 /// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its
 /// symbols, patterns and masks included.
-pub(super) fn files_in<'a>(doc: &Document, sources: &'a HashMap<String, Source>) -> BTreeSet<&'a str> {
+pub(super) fn files_in<'a>(doc: &Document, sources: &'a Sources) -> BTreeSet<&'a str> {
     let mut names = BTreeSet::new();
     let mut holding: HashMap<&str, &'a Source> = sources.values().filter(|s| !s.files.is_empty()).map(|s| (s.xml.as_str(), s)).collect();
     if holding.is_empty() {
@@ -916,14 +906,16 @@ fn sd(x: f32, y: f32, even: bool, blurs: Blurs) -> Option<f64> {
 /// blur or an offset past their limits, a primitive that cuts its result ([`cuts`]), a color matrix that
 /// multiplies fractional alpha by more than 1, a moved solid silhouette of translucent art ([`glows`]), and an
 /// Inner Glow or raw Feather whose silhouette differs from the canvas's
-/// ([`Painted::draws`], [`Painted::draws_feather`]).
+/// ([`Painted::draws`], [`Painted::draws_feather`]). It reads a filter whose record can't be told
+/// ([`RecordedFilters::of`]) in the same two ways.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Blurs {
     /// Not as an effect: the filter is left for an SVG Filters effect ([`kept`]), which draws it.
     Exact,
     /// Each as the nearest an effect has: the even blur of the mean standard deviation, the limit, an effect
-    /// (other than a Feather) without the cut, full opacity, a shadow of the art's own alpha, and an Inner
-    /// Glow or a Feather of the silhouette the canvas uses. The import warns about it.
+    /// (other than a Feather) without the cut, full opacity, a shadow of the art's own alpha, an Inner
+    /// Glow or a Feather of the silhouette the canvas uses, and a filter without a record. The import warns
+    /// about it.
     Nearest,
 }
 
@@ -955,7 +947,7 @@ pub(super) fn fallback_effects(
     filters: &[Arc<Filter>],
     ts: Affine,
     metadata: &RecordedFilters,
-    sources: &HashMap<String, Source>,
+    sources: &Sources,
     art: Art,
     alpha_mask: bool,
     take: impl FnOnce(Held) -> Result<(), Past>,
@@ -972,14 +964,7 @@ pub(super) fn fallback_effects(
 
 /// Does the import make live effects of all `filters` ([`exact_effects`], [`fallback_effects`])? No filter's
 /// XML is copied to find out.
-pub(super) fn live(
-    filters: &[Arc<Filter>],
-    ts: Affine,
-    metadata: &RecordedFilters,
-    sources: &HashMap<String, Source>,
-    art: Art,
-    alpha_mask: bool,
-) -> bool {
+pub(super) fn live(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, sources: &Sources, art: Art, alpha_mask: bool) -> bool {
     let draws = |blurs| effects(filters, ts, metadata, art, blurs).is_some();
     draws(Blurs::Exact)
         || alpha_mask && nearest_in_alpha_mask(filters, ts, metadata, art).is_some()
@@ -1217,7 +1202,11 @@ fn effects(filters: &[Arc<Filter>], ts: Affine, metadata: &RecordedFilters, art:
         if cut && blurs == Blurs::Exact {
             return None;
         }
-        let recorded = metadata.of(f, object);
+        let recorded = match metadata.of(f, object) {
+            Ok(recorded) => recorded,
+            Err(TooMany) if blurs == Blurs::Exact => return None,
+            Err(TooMany) => None,
+        };
         let mode = recorded.and_then(|m| m.blend.as_deref()).unwrap_or("normal");
         let paint = |c: Color, o: f32| (c.to_hex(), num(o as f64 * 100.0));
         let glow_gain = recorded.and_then(|m| m.glow_gain);

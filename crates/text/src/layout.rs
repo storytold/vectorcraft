@@ -19,8 +19,8 @@ use crate::hyphen::{Language, has_polytonic_letter, points_for};
 use crate::justify::{Flex, LineFit, apply_desired, fit_line, is_word_space};
 use crate::kashida;
 use crate::shape::{
-    Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_word_ends, no_line_end, no_line_start, punct, run_face, shape_range, shape_runs,
-    soft_line_start, style_metrics, upright_spacing_scale,
+    Punct, SGlyph, Tcy, cap_x_heights, find_hyphen, is_cjk, mark_joined_ends, mark_word_ends, no_line_end, no_line_start, punct, run_face,
+    shape_range, shape_runs, soft_line_start, style_metrics, upright_spacing_scale,
 };
 use crate::{
     BendEdges, FirstBaseline, GlyphBend, InlineGlyph, LayoutOptions, LineInfo, ListMarker, OtFeatures, PositionedGlyph, TextLayout, VerticalAlign,
@@ -375,7 +375,8 @@ impl Ctx<'_> {
         let standard = !self.opts.composer.unwrap_or(para.composer).shapes_complex_scripts();
         let separate = self.opts.features.separate || self.source_spacing.is_some_and(|s| s.separate);
         let feats = OtFeatures { unshaped_complex: standard, separate, warichu_in_line: self.on_path, ..self.opts.features };
-        shape_runs(self.db, self.text, r, &self.runs, &self.inlines, &self.faces, &feats, self.source_spacing, levels, &mut v);
+        shape_runs(self.db, self.text, r.clone(), &self.runs, &self.inlines, &self.faces, &feats, self.source_spacing, levels, &mut v);
+        mark_joined_ends(self.text.get(r.clone()).unwrap_or_default(), r.start, &mut v);
         self.finish_shaping(&mut v, |g| self.style_at(g.byte));
         v
     }
@@ -944,6 +945,7 @@ mod emit_kashida_mark_last {
             word_end: false,
             keeps_word: false,
             keeps_next: false,
+            joins_next: false,
             lead: 0.0,
             proportional: false,
             vpal: None,
@@ -1022,6 +1024,7 @@ mod emit_kashida_mark_last {
             word_end: false,
             keeps_word: false,
             keeps_next: false,
+            joins_next: false,
             lead: 0.0,
             proportional: false,
             vpal: None,

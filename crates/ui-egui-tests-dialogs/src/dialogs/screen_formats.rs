@@ -501,6 +501,26 @@ mod tests {
         }
     }
 
+    /// The PDF Preset list shows a preset given in another case, with spaces around it, or as `default` by its listed name.
+    /// The settings keep the name they were given, also one that no preset has.
+    #[test]
+    fn the_pdf_preset_list_shows_a_preset_named_in_another_case() {
+        let mut panel = export_panel();
+        panel.app().run("pdf.preset.save", json!({"name": "Mine"})).unwrap();
+        panel.frame();
+        let default = vectorcraft_pdf::default_preset_name(vectorcraft_pdf::APP);
+        let listed = [("Mine", "Mine"), ("mine", "Mine"), (" press QUALITY ", "Press Quality"), ("default", default.as_str())];
+        for (given, shown) in listed {
+            show_settings(&mut panel, "pdf", &[("preset", given)]);
+            assert_eq!(panel.value_role("PDF Preset:", Role::COMBO_BOX).as_deref(), Some(shown), "{given:?}");
+            assert_eq!(fields(&panel)["settings"]["pdf"]["preset"], given);
+        }
+        show_settings(&mut panel, "pdf", &[("preset", "No Such")]);
+        let shown = panel.value_role("PDF Preset:", Role::COMBO_BOX).unwrap_or_default();
+        assert!(!fileio::pdf::presets(&panel.app().session).contains(&shown), "{shown:?} is no preset's name");
+        assert_eq!(fields(&panel)["settings"]["pdf"]["preset"], "No Such");
+    }
+
     #[test]
     fn a_new_preset_name_can_be_saved_by_a_direct_click_without_tab() {
         let mut panel = export_panel();
