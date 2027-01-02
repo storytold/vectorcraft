@@ -27,8 +27,7 @@ use serde_json::Value;
 use super::catalog_rows::{CATALOGS, Rows, code, rows_of};
 use super::removed_message::kept_to_tests_in;
 use super::{
-    File, command_params, command_specs, find_base, in_regions, is_scanned, is_test_file, loops, parallel, read_all, read_small, skip_ws,
-    test_regions, tests_in, texts_at, unescape,
+    File, command_params, command_specs, find_base, is_scanned, is_test_file, loops, parallel, read_all, read_small, skip_ws, texts_at, unescape,
 };
 use crate::pdf_deps::REPO;
 use crate::ui_commands::MIRROR;
@@ -375,8 +374,7 @@ fn strings_of(path: &str, src: &str) -> Vec<Literal> {
 fn parameter_labels(sources: &[(String, String)], files: &[(String, Vec<Literal>)]) -> HashSet<String> {
     let (codes, specs) = command_specs::specs(sources);
     let shipped: HashSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-    let tests: Vec<_> = codes.iter().map(|code| test_regions(&code.path, &code.m, &tests_in(&code.m))).collect();
-    let ships = |spec: &&command_specs::Spec| shipped.contains(codes[spec.code].path.as_str()) && !in_regions(&tests[spec.code], spec.at);
+    let ships = |spec: &&command_specs::Spec| shipped.contains(codes[spec.code].path.as_str()) && !codes[spec.code].is_test(spec.at);
     let keys = specs.iter().filter(ships).filter_map(|spec| command_params::listed_keys(&spec.text)).flatten();
     let mut labels: HashSet<String> = keys.map(|name| label_of(&name)).collect();
     for (path, strings) in files {
@@ -623,6 +621,44 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         ];
         let found = found_in(&sources, &[("de", &rows(&["File Name", "Old Name", "Row Gap"]))], &[], "", None);
         assert_eq!(texts(&found), ["File Name", "Old Name"]);
+    }
+
+    #[test]
+    fn a_command_of_a_macro_gives_a_label_where_code_that_ships_uses_the_macro() {
+        // The second macro has the parameters in its own text.
+        let text = r#"
+const fn spec(id: &'static str, label: &'static str, params: &'static str, run: Run) -> CommandSpec {
+    CommandSpec { id, label, params, run }
+}
+macro_rules! area {
+    ($id:literal, $params:literal) => {
+        vec![spec($id, "Area", $params, run)]
+    };
+}
+macro_rules! fixed {
+    ($run:expr) => {
+        vec![spec("text.fixed", "Fixed", "{fixedName?}", $run)]
+    };
+}
+fn specs() -> Vec<CommandSpec> {
+    area!("text.area", "{lineGap?}")
+}
+#[cfg(test)]
+mod checks {
+    fn specs() -> Vec<CommandSpec> {
+        let mut v = area!("text.old", "{oldName?}");
+        v.extend(fixed!(run));
+        v
+    }
+}
+"#;
+        let lost = |text: &str| -> Vec<String> {
+            let sources = [("crates/engine/src/lib.rs", "mod text;\n"), ("crates/engine/src/text.rs", text)];
+            let found = found_in(&sources, &[("de", &rows(&["Fixed Name", "Line Gap", "Old Name"]))], &[], "", None);
+            texts(&found).into_iter().map(str::to_owned).collect()
+        };
+        assert_eq!(lost(text), ["Fixed Name", "Old Name"]);
+        assert_eq!(lost(&text.replace("#[cfg(test)]\n", "")), [""; 0], "the module ships");
     }
 
     #[test]

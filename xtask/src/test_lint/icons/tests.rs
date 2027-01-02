@@ -273,6 +273,30 @@ fn a_command_without_an_icon_is_found_where_it_is_declared() {
 }
 
 #[test]
+fn a_command_that_a_macro_declares_needs_an_icon_only_in_code_that_ships() {
+    let of_engine = "fn specs() -> Vec<CommandSpec> {\n    vec![";
+    let checks = r#"const fn spec(id: &'static str, label: &'static str, params: &'static str, run: Run) -> CommandSpec {
+    CommandSpec { id, label, params, run }
+}
+macro_rules! note {
+    ($id:literal) => {
+        vec![spec($id, "Note", "{}", run)]
+    };
+}
+#[cfg(test)]
+mod checks {
+    fn specs() -> Vec<CommandSpec> {
+        note!("doc.note")
+    }
+}
+"#;
+    let in_tests = format!("{checks}{of_engine}");
+    assert_eq!(hits(ENGINE, of_engine, &in_tests), Vec::<String>::new());
+    let shipped = [format!("{ENGINE}:12: `doc.note` has no icon, so a custom toolbar shows its label")];
+    assert_eq!(hits(ENGINE, of_engine, &in_tests.replace("#[cfg(test)]\n", "")), shipped);
+}
+
+#[test]
 fn an_icon_that_nothing_draws_is_found() {
     let expected = format!("{ICONS_RS}:3: no icon is called `serch`: neither the app nor the framework draws it");
     assert_eq!(hits(ICONS_RS, "\"search\"", "\"serch\""), [expected]);

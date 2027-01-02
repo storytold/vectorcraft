@@ -23,10 +23,12 @@
 //! (`Box::new(app())`, or a struct that keeps it in an `Rc`), a table that takes its apps only from methods, fields, an
 //! `if`, a `match` or a pattern, and a table that `map` or `from_fn` makes.
 //!
-//! A table counts in a change when the base has no table with as many such rows on that line, or on the line that its code
-//! had before it moved. It does not count when its file had as many tables with the same text at the base, as after a move
-//! to another function. A table that the change does not touch counts too when one of its functions starts to give an app.
+//! A table counts in a change when no table of the base stands for it. That is one with as many such rows on that line, or
+//! on the line that the code had before it moved, or one with the same text in the same file, as after a move to another
+//! function. A table of the base stands for one table only, so a copy counts, also when the table itself moved to another
+//! file. A table that the change does not touch counts too when one of its functions starts to give an app.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -82,10 +84,47 @@ struct Table {
 }
 
 impl Table {
-    /// How many of `tables` are in the same file, have the same text and have room for an app in at least as many rows.
-    fn alike(&self, tables: &[Table]) -> usize {
-        tables.iter().filter(|other| other.hit.path == self.hit.path && other.text == self.text && other.rows >= self.rows).count()
+    /// Which of `tables`, the ones of the base, can be this table: first the ones on the lines `origin` of a file, then the
+    /// ones in its own file with its text. Each of them has room for an app in at least as many rows.
+    fn at_base(&self, tables: &[Table], origin: Option<(&str, Span)>) -> (Vec<usize>, Vec<usize>) {
+        let on_lines = |old: &Table| {
+            origin.is_some_and(|(path, (first, last))| old.hit.path == path && (first..=last).contains(&old.hit.line)) && old.rows >= self.rows
+        };
+        let is_alike = |old: &Table| old.hit.path == self.hit.path && old.text == self.text && old.rows >= self.rows;
+        let found = |is: &dyn Fn(&Table) -> bool| (0..tables.len()).filter(|&at| is(&tables[at])).collect();
+        (found(&on_lines), found(&is_alike))
     }
+}
+
+/// The table of the base that stands for each table of the work tree, by index. `can_be` has the ones that can stand for
+/// each, of the `count` at the base, and each of these stands for one table. `order` lists the tables of the work tree. One
+/// that got a table of the base keeps it, or gets another one, when a later table asks.
+fn paired(order: impl IntoIterator<Item = usize>, can_be: &[Vec<usize>], count: usize) -> Vec<Option<usize>> {
+    let (mut old_of, mut new_of) = (vec![None; can_be.len()], vec![None; count]);
+    for new in order {
+        // The tables of the base that were asked for, each with the table that gets it when it is free.
+        let mut asked: HashMap<usize, usize> = HashMap::new();
+        let mut open = vec![new];
+        let mut free: Option<usize> = None;
+        while let (None, Some(asks)) = (free, open.pop()) {
+            for &old in &can_be[asks] {
+                if let Entry::Vacant(place) = asked.entry(old) {
+                    place.insert(asks);
+                    match new_of[old] {
+                        Some(holder) => open.push(holder),
+                        None => free = Some(old),
+                    }
+                }
+            }
+        }
+        while let Some(old) = free {
+            let gets = asked[&old];
+            new_of[old] = Some(gets);
+            // The one that it had goes to the table that asked for it.
+            free = old_of[gets].replace(old);
+        }
+    }
+    old_of
 }
 
 /// The tables of [`all`].
@@ -127,17 +166,19 @@ pub(super) fn since(root: &Path, base: &str, files: &[String]) -> Result<Vec<Hit
     let moves = Moves::find(&changed, &hunks, &read_base, &|path| read_small(root, path));
     sources.extend(texts);
     let before = counted(&sources);
-    let was_there = |table: &Table| {
+    let (mut can_be, mut order) = (vec![], vec![]);
+    for (new, table) in hits.iter().enumerate() {
         let hit = &table.hit;
+        let moved = moves.origin(&hit.path, hit.line);
         let line = hunks.get(&hit.path).map_or(Some(hit.line), |hunks| hunks.base_line(hit.line));
-        let origin = moves.origin(&hit.path, hit.line).or_else(|| line.map(|line| (hit.path.as_str(), (line, line))));
-        let is_old = |(path, (first, last)): (&str, Span)| {
-            before.iter().any(|old| old.hit.path == path && (first..=last).contains(&old.hit.line) && old.rows >= table.rows)
-        };
-        // A table that moved into another function is on a new line. A copy makes one more table with its text.
-        origin.is_some_and(is_old) || table.alike(&hits) <= table.alike(&before)
-    };
-    Ok(hits.iter().filter(|&table| !was_there(table)).map(|table| table.hit.clone()).collect())
+        let (on_lines, alike) = table.at_base(&before, moved.or_else(|| line.map(|line| (hit.path.as_str(), (line, line)))));
+        // A table whose whole function moved comes first, then one on its old line, then one that is only alike.
+        order.push((on_lines.is_empty(), moved.is_none(), new));
+        can_be.push([on_lines, alike].concat());
+    }
+    order.sort_unstable();
+    let old_of = paired(order.into_iter().map(|(.., new)| new), &can_be, before.len());
+    Ok(hits.into_iter().zip(old_of).filter(|(_, old)| old.is_none()).map(|(table, _)| table.hit).collect())
 }
 
 fn can_make_apps(path: &str) -> bool {
@@ -908,6 +949,10 @@ impl Panel {
         let of_pair = |first: &str, second: &str| format!("fn app() -> VectorcraftApp {{\n    make()\n}}\n{first}{second}");
         let list = "    check([app(), app(), app()]);\n";
         write(pair, &of_pair(&one(list), &other("")));
+        // Two functions whose tables have three and four rows.
+        let both = "crates/ui-egui/src/both/tests.rs";
+        let long = |count: usize| format!("    check([\n{}    ]);\n", "        app(),\n".repeat(count));
+        write(both, &of_pair(&one(&long(3)), &other(&long(4))));
         git(root, &["init", "--quiet"]).unwrap();
         git(root, &["add", "-A"]).unwrap();
         let base = git(root, &["write-tree"]).unwrap();
@@ -934,7 +979,24 @@ impl Panel {
             write(pair, &src);
             assert_eq!(places(&found()), lines.into_iter().map(|line| (pair, line)).collect::<Vec<_>>(), "{case}");
         }
+        // The first function is in another file now.
+        let moved = "crates/ui-egui/src/moved/tests.rs";
+        write(moved, &of_pair(&one(list), ""));
+        for (case, src, lines) in [
+            ("the function moved to another file", of_pair("", &other("")), vec![]),
+            ("it moved, and the function that stayed has a copy", of_pair("", &other(list)), vec![6]),
+            ("it moved, and a function on its old lines has a copy", of_pair(&one(list).replace("fn a()", "fn c()"), &other("")), vec![6]),
+        ] {
+            write(pair, &src);
+            assert_eq!(places(&found()), lines.into_iter().map(|line| (pair, line)).collect::<Vec<_>>(), "{case}");
+        }
+        std::fs::remove_file(root.join(moved)).unwrap();
         write(pair, &of_pair(&one(list), &other("")));
+        write(both, &of_pair(&one(&long(4)), &other(&long(3))));
+        assert_eq!(places(&found()), [], "two tables changed places");
+        write(both, &of_pair(&one(&long(4)), &other(&long(4))));
+        assert_eq!(places(&found()), [(both, 6)], "one of them has one more row");
+        write(both, &of_pair(&one(&long(3)), &other(&long(4))));
 
         write(level, &gives("VectorcraftApp"));
         let hits = found();
