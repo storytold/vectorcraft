@@ -817,6 +817,32 @@ fn the_eyedropper_samples_into_a_point_added_to_each_gradient_of_a_group() {
     assert_eq!(ramps(&s), sampled, "the sampled color goes to the added point of each gradient");
 }
 
+/// A color that the Eyedropper samples for the selected freeform point leaves a solid color that is selected with the
+/// gradient as it is.
+#[test]
+fn the_eyedropper_samples_into_a_point_selected_beside_a_solid_color() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let (mut s, square) = freeform_rect();
+    let [source, solid] = [(500.0, "#00ff00"), (600.0, "#204060")].map(|(x, color)| {
+        let id = shape(&mut s, "shape.rectangle", x, 100.0, 50.0, 50.0);
+        run(&mut s, "paint.setFill", json!({"color": color}));
+        id
+    });
+    run(&mut s, "select.set", json!({"ids": [square.0, solid.0]}));
+    run(&mut s, "paint.freeform.selectPoint", json!({"index": 1}));
+    let [sampled, kept] = [source, solid].map(|id| node(&s, id).appearance.fill_paint());
+    let mut want = points(&s, square);
+    want.points[1].color = sampled.color().unwrap();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("eyedropper", v).unwrap();
+    s.set_tool_option("freeformPoint", &json!("gradient"));
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 525.0, 125.0), v).unwrap();
+    }
+    assert_eq!(points(&s, square), want);
+    assert_eq!(node(&s, solid).appearance.fill_paint(), kept);
+}
+
 /// A point picked to take a sampled color takes it also when type was laid out again in other fonts meanwhile.
 #[test]
 fn a_point_picked_for_the_eyedropper_stays_picked_while_type_is_laid_out_again() {

@@ -2271,50 +2271,54 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         // Characters selected with the Type tool are measured alone, each run in its own paint and swatch link.
         let ranges = if targets_layer_row { vec![] } else { super::gradient::character_ranges(s) };
         let characters = !ranges.is_empty();
-        let subjects = if characters { ranges.iter().map(|(id, ..)| *id).collect() } else { st.selection.subjects().to_vec() };
-        for n in subjects.iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            let sources = if characters { vec![(n, None)] } else { shown_sources(st, n, active, stroke) };
-            for (n, item) in sources.into_iter().filter(|(c, _)| shown(c.id)) {
-                let d = drawn_settings(s, n, item, stroke)?;
-                // Picked mesh points and type's runs have their own colors instead of an appearance row's paint. Runs of
-                // one color can differ in their swatch links, which the live adjustments read.
-                let colors: Vec<_> = if points.iter().any(|(id, _)| *id == n.id) {
-                    vec![proxy.clone()]
-                } else if let Some((_, start, end)) = ranges.iter().find(|(id, ..)| *id == n.id)
-                    && let NodeKind::Text(text) = &n.kind
-                {
-                    super::paint::character_styles(&text.runs, *start, *end)
-                        .map(|(_, style)| {
-                            let paint = if stroke { &style.stroke } else { &style.fill };
-                            let freeform = fitted_freeform(paint, || super::freeform::character_freeform(text, style, stroke));
-                            linked_paint_color(s, paint, freeform)
-                        })
-                        .collect()
-                } else {
-                    shown_paint_colors(s, n, item, stroke)
-                };
-                if measured.is_none() {
-                    measured = colors.iter().flatten().next().cloned();
-                }
-                let picked = picked_opacities(n, &points);
-                if first.is_none() {
-                    first = Some(picked.first().map_or_else(|| d.clone(), |o| at(&d, *o)));
-                }
-                let opacities: Vec<f32> = if picked.is_empty() { colors.iter().flatten().map(|(_, opacity)| *opacity).collect() } else { picked };
-                adjusted.extend(colors.into_iter().map(|source| {
-                    source.map(|((mut c, link), _)| {
-                        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
-                        for map in &d.adjust {
-                            map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
-                        }
-                        c
+        let sources: Vec<_> = if characters {
+            ranges.iter().filter_map(|(id, ..)| st.doc.node(*id)).filter(|n| shown(n.id)).map(|n| (n, None)).collect()
+        } else if s.proxy_source(stroke).is_none() {
+            // The proxy shows the paint for new art, as beside a selected object without paint. No object draws it.
+            vec![]
+        } else {
+            shown_sources(s, st, active, stroke, shown)
+        };
+        for (n, item) in sources {
+            let d = drawn_settings(s, n, item, stroke)?;
+            // Picked mesh points and type's runs have their own colors instead of an appearance row's paint. Runs of
+            // one color can differ in their swatch links, which the live adjustments read.
+            let colors: Vec<_> = if points.iter().any(|(id, _)| *id == n.id) {
+                vec![proxy.clone()]
+            } else if let Some((_, start, end)) = ranges.iter().find(|(id, ..)| *id == n.id)
+                && let NodeKind::Text(text) = &n.kind
+            {
+                super::paint::character_styles(&text.runs, *start, *end)
+                    .map(|(_, style)| {
+                        let paint = if stroke { &style.stroke } else { &style.fill };
+                        let freeform = fitted_freeform(paint, || super::freeform::character_freeform(text, style, stroke));
+                        linked_paint_color(s, paint, freeform)
                     })
-                }));
-                if opacities.is_empty() {
-                    drawn.push(d);
-                } else {
-                    drawn.extend(opacities.into_iter().map(|o| at(&d, o)));
-                }
+                    .collect()
+            } else {
+                shown_paint_colors(s, n, item, stroke)
+            };
+            if measured.is_none() {
+                measured = colors.iter().flatten().next().cloned();
+            }
+            let picked = picked_opacities(n, &points);
+            if first.is_none() {
+                first = Some(picked.first().map_or_else(|| d.clone(), |o| at(&d, *o)));
+            }
+            let opacities: Vec<f32> = if picked.is_empty() { colors.iter().flatten().map(|(_, opacity)| *opacity).collect() } else { picked };
+            adjusted.extend(colors.into_iter().map(|source| {
+                source.map(|((mut c, link), _)| {
+                    let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n), t));
+                    for map in &d.adjust {
+                        map.apply_link(&mut c, &mut name, &mut tint, &|n| spots.get(n).copied());
+                    }
+                    c
+                })
+            }));
+            if opacities.is_empty() {
+                drawn.push(d);
+            } else {
+                drawn.extend(opacities.into_iter().map(|o| at(&d, o)));
             }
         }
         drawing = match first {
@@ -2417,26 +2421,44 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
     }
 }
 
-/// The objects whose fill or stroke the proxy shows for selected object `n`, with the appearance
-/// item each shows. With an `active` row (the first object's stack and the row's index in it), the
-/// object that draws `n` shows its equal row, else its topmost one of the kind. Without an active row,
-/// or when that object has no row of the kind, every painted object inside `n` counts, or the compound
-/// a selected member is in ([`Session::proxy_source`] shows the first).
-fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appearance, usize)>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
-    if let Some((first, index)) = active
-        && let Some(source) = super::paint::active_paint_source(super::appearance::selected_appearance_owner(st, n), first, index, stroke)
-    {
-        return vec![source];
+/// The `shown` objects whose fill or stroke the proxy shows for the selected objects, with the appearance
+/// item each shows. With an `active` row (the first object's stack and the row's index in it), the object
+/// that draws a selected one shows its equal row, else its topmost one of the kind. Without an active row,
+/// or when that object has no row of the kind, every painted object inside the selected one counts, or the
+/// compound a selected member is in ([`Session::proxy_source`] shows the first). The art of graph designs
+/// counts only when nothing else is selected ([`super::paint::counted_in_proxies`]), and not where the proxy
+/// shows the default for new art: beside an object without paint, and in the Gradient tool.
+fn shown_sources<'a>(
+    s: &Session,
+    st: &'a crate::DocState,
+    active: Option<(&Appearance, usize)>,
+    stroke: bool,
+    shown: impl Fn(NodeId) -> bool,
+) -> Vec<(&'a Node, Option<usize>)> {
+    let mut sources = vec![];
+    for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)) {
+        if let Some((first, index)) = active
+            && let Some((source, item)) = super::paint::active_paint_source(super::appearance::selected_appearance_owner(st, n), first, index, stroke)
+        {
+            sources.push((n.id, source, item));
+            continue;
+        }
+        let mut nodes = vec![];
+        super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
+        sources.extend(nodes.into_iter().map(|c| (n.id, c, None)));
     }
-    let mut nodes = vec![];
-    super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
-    nodes.into_iter().map(|c| (c, None)).collect()
+    super::paint::counted_in_proxies(&st.doc, sources, s.proxy_source(stroke).is_none(), |(_, source, _)| source.id)
+        .into_iter()
+        .filter(|(selected, source, _)| shown(*selected) && shown(source.id))
+        .map(|(_, source, item)| (source, item))
+        .collect()
 }
 
-/// The active Appearance row when it is a stroke (`stroke`) or a fill: the stack the panel lists and the row's index in it.
+/// The active Appearance row that the proxies show ([`Session::proxy_item`]) when it is a stroke (`stroke`)
+/// or a fill: the stack the panel lists and the row's index in it.
 fn active_paint_row(s: &Session, stroke: bool) -> Option<(&Appearance, usize)> {
     let first = s.first_appearance_subject()?;
-    let index = first.appearance.item_of_kind(s.appearance_item(), !stroke)?;
+    let index = first.appearance.item_of_kind(s.proxy_item(), !stroke)?;
     Some((&first.appearance, index))
 }
 
@@ -2643,9 +2665,7 @@ fn color_below(
     let painted = match picked {
         Some(_) => vec![],
         None => {
-            let nodes = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id));
-            let mut painted: Vec<_> =
-                nodes.flat_map(|n| shown_sources(st, n, active, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
+            let mut painted: Vec<_> = shown_sources(s, st, active, stroke, shown).into_iter().map(|(c, item)| (c.id, item)).collect();
             // Two selected paths of one compound show the compound's one row: listed once, its rows are hidden once.
             let mut seen = HashSet::new();
             painted.retain(|p| seen.insert(*p));

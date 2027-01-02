@@ -22,6 +22,8 @@ mod spot;
 pub use spot::SpotMix;
 mod spread;
 pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded, RunColors};
+mod stop_tags;
+pub use stop_tags::{StopMatcher, StopTag, same_tags};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GradientKind {
@@ -459,6 +461,9 @@ pub struct GradientStop {
     /// ([`Self::tint_source`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tints: Option<TintSource>,
+    /// Session-only marks of the stops of other gradients that go with this one.
+    #[serde(skip)]
+    pub selection_tag: StopTag,
 }
 
 /// The RGB color of a spot ink that a CMYK document shows in other CMYK values at 100%, as `.ai` files
@@ -475,7 +480,7 @@ pub struct TintSource {
 impl GradientStop {
     /// An opaque, unlinked stop of `color` at `offset` with a centred midpoint.
     pub fn new(offset: f32, color: Color) -> Self {
-        Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None, tints: None }
+        Self { offset, color, opacity: 1.0, midpoint: 0.5, swatch: None, tint: 1.0, plates: None, tints: None, selection_tag: StopTag::default() }
     }
     /// The color at 100% that the tints of the linked spot ink are mixed from, for a linked stop that
     /// still has the color it was given one with ([`TintSource`]). A change of [`Self::swatch`] alone
@@ -1182,17 +1187,32 @@ fn place_stop(stops: &mut Vec<GradientStop>, s: GradientStop) -> usize {
     i
 }
 
-/// Insert a stop into `g` at `offset`, sampling color and opacity from `shown` when supplied
+/// Add `stop` to `stops`, after the stops at its offset, and center the midpoint of the segment that it splits. Returns
+/// the stops and the added stop's index.
+pub fn add_stop(stops: &[GradientStop], stop: GradientStop) -> (Vec<GradientStop>, usize) {
+    let mut v = stops.to_vec();
+    let i = place_stop(&mut v, stop);
+    if let Some(before) = i.checked_sub(1) {
+        v[before].midpoint = 0.5;
+    }
+    (v, i)
+}
+
+/// A stop for `g` at `offset`, sampling color and opacity from `shown` when supplied
 /// or from `g` otherwise. The `cmyk` flag selects ink mixing for a shown gradient in a CMYK document.
-/// Returns the new stops and the new stop's index.
-pub fn insert_stop(g: &Gradient, offset: f32, shown: Option<&Gradient>, cmyk: bool) -> (Vec<GradientStop>, usize) {
+pub fn sampled_stop(g: &Gradient, offset: f32, shown: Option<&Gradient>, cmyk: bool) -> GradientStop {
     let offset = offset.clamp(0.0, 1.0);
     let (color, opacity) = match shown {
         Some(shown) if cmyk => shown.sample_keep_model(offset),
         _ => shown.unwrap_or(g).sample(offset),
     };
+    GradientStop { opacity, ..GradientStop::new(offset, color) }
+}
+
+/// Insert a [`sampled_stop`] into `g`. Returns the new stops and the new stop's index.
+pub fn insert_stop(g: &Gradient, offset: f32, shown: Option<&Gradient>, cmyk: bool) -> (Vec<GradientStop>, usize) {
     let mut stops = g.stops.clone();
-    let i = place_stop(&mut stops, GradientStop { opacity, ..GradientStop::new(offset, color) });
+    let i = place_stop(&mut stops, sampled_stop(g, offset, shown, cmyk));
     (stops, i)
 }
 
@@ -1230,12 +1250,31 @@ pub fn move_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<Gradient
     (v, ni)
 }
 
-/// Add a copy of stop `i` at `offset` (Alt-drag). Returns the stops and the copy's index.
+/// Add a copy of stop `i` at `offset` (Alt-drag), as [`add_stop`] adds a stop. Returns the stops and the copy's index.
 pub fn duplicate_stop(stops: &[GradientStop], i: usize, offset: f32) -> (Vec<GradientStop>, usize) {
+    match stops.get(i).cloned() {
+        Some(s) => add_stop(stops, GradientStop { offset: offset.clamp(0.0, 1.0), ..s }),
+        None => (stops.to_vec(), i),
+    }
+}
+
+/// Exchange the colors of stops `i` and `j`, with their swatch links, tints and process plates. The stops keep their
+/// offsets, opacities and midpoints. `None` without two such stops.
+pub fn swap_stop_colors(stops: &[GradientStop], i: usize, j: usize) -> Option<Vec<GradientStop>> {
+    let (a, b) = (stops.get(i)?, stops.get(j)?);
+    if i == j {
+        return None;
+    }
+    let colored = |stop: &GradientStop, from: &GradientStop| GradientStop {
+        offset: stop.offset,
+        opacity: stop.opacity,
+        midpoint: stop.midpoint,
+        selection_tag: stop.selection_tag.clone(),
+        ..from.clone()
+    };
     let mut v = stops.to_vec();
-    let Some(s) = v.get(i).cloned() else { return (v, i) };
-    let ni = place_stop(&mut v, GradientStop { offset: offset.clamp(0.0, 1.0), ..s });
-    (v, ni)
+    (v[i], v[j]) = (colored(a, b), colored(b, a));
+    Some(v)
 }
 
 /// The range a midpoint edit keeps a stop's [`GradientStop::midpoint`] in, as a fraction of the span to the next stop:

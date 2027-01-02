@@ -1737,9 +1737,7 @@ fn swatch_make_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         let solid = super::paint::swatch_solid(d, n, None).map_err(|_| bad(C, format!("`{n}` isn't a solid colour")))?;
         let offset = (i as f32 / last).clamp(0.0, 1.0);
         let stop = match solid {
-            Paint::Solid { color, swatch, tint } => {
-                GradientStop { offset, color, opacity: 1.0, midpoint: 0.5, swatch, tint, plates: None, tints: None }
-            }
+            Paint::Solid { color, swatch, tint } => GradientStop { swatch, tint, ..GradientStop::new(offset, color) },
             _ => return Err(bad(C, format!("`{n}` isn't a solid colour"))),
         };
         stops.push(stop);

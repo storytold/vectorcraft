@@ -1208,7 +1208,7 @@ fn a_gradient_default_picker_leaves_art_selected_later_unchanged() {
 }
 
 #[test]
-fn gradient_picker_leaves_other_selected_gradients_unchanged() {
+fn gradient_picker_keeps_the_other_stops_of_each_selected_gradient() {
     let (mut app, ctx) = app();
     let id_a = app.session.doc().unwrap().selection.objects[0];
     app.run(
@@ -1242,7 +1242,7 @@ fn gradient_picker_leaves_other_selected_gradients_unchanged() {
         g.gradient.stops.iter().map(|s| s.color.to_hex()).collect()
     };
     assert_eq!(stop_hexes(id_a), vec!["#ffffff", "#ff0000"]);
-    assert_eq!(stop_hexes(id_b), vec!["#0000ff", "#00ff00"]);
+    assert_eq!(stop_hexes(id_b), vec!["#0000ff", "#ff0000"]);
 }
 
 #[test]

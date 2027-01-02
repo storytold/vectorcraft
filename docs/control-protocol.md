@@ -326,7 +326,7 @@ color group selected alone in the Swatches panel; its `ui.dialog.confirm` runs `
 the dialog open; when another document is active, or the color group at the group's place in the list no longer has the
 name and swatches it opened with, the confirm closes the dialog and renames nothing.
 
-`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "color", value: "#00FF00"}`, `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. The other picker fields are `mode`, `webColors`, `swatches`, and `library`; `ui.inspect` reports their current values. `hex`, `channel`, and `webOnly` are not picker field names. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art.
+`engine.execute {command: "ui.colorPicker", params: {stroke?, color?}}` opens the Color Picker for the fill (or stroke) proxy. After `ui.dialog.set {field: "color", value: "#00FF00"}`, `ui.dialog.confirm` applies the color through `paint.setFill` / `paint.setStroke`. The other picker fields are `mode`, `webColors`, `swatches`, and `library`; `ui.inspect` reports their current values. `hex`, `channel`, and `webOnly` are not picker field names. When the proxy shows a gradient, `ui.dialog.confirm` changes the active stop of each selected gradient (`paint.editGradient {stop}`), or the active point of each selected freeform gradient that has it (`paint.freeform.setPoint` with `skipMissing`), updating only the default when the proxy shows the default for new art.
 
 Sample Color from Screen: `ui.sampleScreenColor {stroke?, picker?}` shows the system's color sampler (macOS; Linux through the XDG desktop portal's [PickColor](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Screenshot.html); Windows; browsers with an EyeDropper) and returns `null` at once. When the person at the computer clicks a color anywhere on the screen, it runs `paint.setFill` (or `paint.setStroke`) with that color as one undo step, or with `picker: true` sets the open Color Picker's `color`; a cancel (Escape on macOS, Windows and in browsers) leaves the colors as they were. The sampled display sRGB color is converted into the working RGB space. `ui.inspect` reports `screenSampler: true` until the sampler answers. On Windows, the sampler copies every monitor when it is shown and covers them with that still copy under a crosshair: a left click picks the copied pixel, read as sRGB (the colors of HDR and wide-gamut displays are not converted), and Escape, a click of another mouse button or switching to another window cancels. A screen that can't be copied puts a message in the status bar and ends the wait. On Linux, a session without a portal that has PickColor, a portal that does not return from the call within 25 seconds (VectorCraft's own limit) or leaves the bus before it answers, and a portal that ends the request in another way each put a message in the status bar and end the wait, so the sampler can be shown again. A portal that returns from the call and then neither answers nor leaves the bus keeps the sampler open. Without a sampler (FreeBSD, DragonFly BSD, NetBSD, OpenBSD, other browsers) the call returns an error. To read a color from VectorCraft's own window without a person, call `ui.screenshot`.
 
@@ -349,18 +349,22 @@ Gradient panel: double-clicking a stop on the panel's slider opens the same `gra
 with the fields `tab`, `color`, `opacity` and `location`. The panel's stop eyedropper
 selects the Eyedropper tool with the tool option `stop` (the tool to return to;
 `tool.setOption {key: "stop", value: "gradient"}`): its next click on art
-samples the colour there into the selected stop (`paint.sampleColor {color, stop}`) and switches back. Dragging a
+samples the colour there into the selected stop of each selected gradient (`paint.sampleColor {color, stop}`) and
+switches back. Dragging a
 swatch, a Fill/Stroke proxy or the panel's gradient thumbnail onto art runs `paint.setFill` / `paint.setStroke` (the
-active proxy) with the paint's params and the object's `ids`; a colour dropped on the panel's ramp adds or recolours
-a stop. Alt-clicking a color swatch in the Swatches panel recolors the selected stop as a drop on it does
-(`paint.editGradient {stops}`), or the selected point of a freeform gradient (`paint.freeform.setPoint`); with no stop
-or point selected, it paints the inactive Fill or Stroke.
+active proxy) with the paint's params and the object's `ids`; a colour dropped on the panel's ramp adds a stop to each
+selected gradient, or recolors the stop under it. Alt-clicking a color swatch in the Swatches panel recolors the
+selected stop as a drop on it does (`paint.editGradient {stop}`), or the selected point of a freeform gradient
+(`paint.freeform.setPoint`); with no stop or point selected, it paints the inactive Fill or Stroke. The edits of a stop
+send `matching` (`docs/mcp.md`, "Linked gradient stops"), so each selected gradient changes its own matching stop and
+keeps the others.
 
 Freeform gradients: double-clicking a point with the Gradient tool opens the same `gradientStop` popover on the selected
 point (`paint.freeform.selectPoint`); its fields are `color` (hex), `opacity` and `spread` (percentages), applied by
 `ui.dialog.confirm` through `paint.freeform.setPoint`. Its eyedropper chooses the Eyedropper tool and sets the
 `freeformPoint` option to the tool to return to. The next click on art samples its color into the same point if it
-is still current. Escape cancels a pick and switches back. When drawing a line, `ui.key` Escape ends that line.
+is still current. These edits send `skipMissing`, so selected art without the point stays as it is. Escape cancels a
+pick and switches back. When drawing a line, `ui.key` Escape ends that line.
 
 Tool options: double-clicking a tool button runs `tool.options {tool}`. For `gradient` it opens the Gradient panel;
 for `eyedropper` it opens Eyedropper Options, an `eyedropperOptions` dialog (fields `sampleSize` 1/3/5, `pickUp` and
@@ -544,7 +548,7 @@ My Themes tab lists the saved themes; every action runs a command (`colorTheme.s
 
 Color Wheel panel (`window.panel {panel: "colorWheel"}`): a hue ring around a saturation and brightness square. A
 pick runs the commands the Color panel's sliders run: `paint.setFill` or `paint.setStroke` with `keepModel`,
-`paint.editGradient` for a gradient's selected stop, and `paint.freeform.setPoint` for a freeform gradient's selected
+`paint.editGradient {stop}` for the selected stop of each selected gradient, and `paint.freeform.setPoint` for a freeform gradient's selected
 point (the first stop or point when none is selected). A hue picked on the ring or the box's hue strip for
 black, white, a gray or None is at full saturation and brightness. A tint too faint for an 8-bit color counts as gray.
 `ui.colorWheel {view?, channel?, sliders?, gamut?, harmony?, harmonyRule?, opacity?, hexField?, vision?}` shows the
