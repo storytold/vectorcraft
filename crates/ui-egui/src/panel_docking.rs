@@ -82,6 +82,8 @@ pub(crate) struct Runtime {
     space: Option<FloatSpace<String>>,
     /// A panel a command showed: its floating window comes forward in the first pass that shows it ([`take_raise`]).
     raise: Option<String>,
+    /// The panel last taken from `raise`, with the number of the pass that took it ([`take_raise`]).
+    raising: Option<(u64, String)>,
     /// A click whose press and release came in one pass opened a flyout: the next pass takes the focus off its icon.
     release_keys: bool,
     /// A closed panel that a command run inside the dock pass opens: it comes into view once the pass has ended and its
@@ -171,6 +173,7 @@ pub(crate) fn ask_float_room(app: &mut VectorcraftApp, ui: &egui::Ui, panel: &st
 pub(crate) fn end_float_requests(app: &mut VectorcraftApp) {
     app.dock_rt.float_growth = None;
     app.dock_rt.raise = None;
+    app.dock_rt.raising = None;
 }
 
 /// Makes the window of a [`MEASURED_FLOATS`] panel that was just floated as much taller as its content asked for, inside
@@ -2621,11 +2624,14 @@ pub(crate) fn continue_move(app: &mut VectorcraftApp, panel: &str, grab: egui::V
 
 /// Takes the panel whose floating window a command asked to bring forward ([`reveal_now`]), in the first pass that shows
 /// the window. The request waits while a full screen mode hides the window, and while a bar that is drawn before the dock
-/// has asked for the hidden panels, which the next pass shows.
-fn take_raise(app: &mut VectorcraftApp, shell: Option<&ShellCx>) -> Option<String> {
-    let panel = app.dock_rt.raise.as_deref()?;
-    let shown = app.ui.screen_mode < 3 && shell.is_none_or(|shell| place_shown(layout_of(&app.ui), shell, panel));
-    app.dock_rt.raise.take_if(|_| shown)
+/// has asked for the hidden panels, which the next pass shows. The shell can draw the dock several times in one pass, as
+/// when the bars come back, and only the last drawing counts, so each drawing of the pass numbered `pass` gets the panel.
+fn take_raise(app: &mut VectorcraftApp, shell: Option<&ShellCx>, pass: u64) -> Option<String> {
+    let in_view = |panel: &String| app.ui.screen_mode < 3 && shell.is_none_or(|shell| place_shown(layout_of(&app.ui), shell, panel));
+    if app.dock_rt.raise.as_ref().is_some_and(in_view) {
+        app.dock_rt.raising = app.dock_rt.raise.take().map(|panel| (pass, panel));
+    }
+    app.dock_rt.raising.as_ref().filter(|(taken, _)| *taken == pass).map(|(_, panel)| panel.clone())
 }
 
 /// Draw the canvas, the tool rails and the panels below the bars, and apply what the user did to
@@ -2639,7 +2645,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, shell: Option<&S
     if std::mem::take(&mut app.dock_rt.release_keys) {
         focus::release_keyboard(&ctx);
     }
-    let raise = take_raise(app, shell);
+    let raise = take_raise(app, shell, ctx.cumulative_pass_nr());
     // A tab let go outside the window floats in the pass after its session ended.
     let drag_now = dock_drag(&ctx);
     let dragging = std::mem::replace(&mut app.dock_rt.dragged, drag_now) || drag_now;
