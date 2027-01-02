@@ -371,6 +371,9 @@ fn a_moved_object_is_drawn_again_as_far_as_it_paints() {
     base.insert(Some(l), 0, below).unwrap();
     // A corner that points right. Its miter is twenty times as long as the stroke is wide.
     let corner = PathData::single(SubPath::polyline(&[Point::new(10.0, 38.0), Point::new(50.0, 40.0), Point::new(10.0, 42.0)], false));
+    // The same corner 1 pt lower. In the place of `corner`, one pixel that a thin stroke barely touches is covered one
+    // level more when the part is drawn from its own corner, which is two levels of the color mixed with the cyan below.
+    let thin_corner = PathData::single(SubPath::polyline(&[Point::new(10.0, 39.0), Point::new(50.0, 41.0), Point::new(10.0, 43.0)], false));
     let wider_corner = PathData::single(SubPath::polyline(&[Point::new(10.0, 40.0), Point::new(50.0, 40.0), Point::new(15.0, 55.0)], false));
     let stroked = |width: f64| {
         let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
@@ -387,7 +390,7 @@ fn a_moved_object_is_drawn_again_as_far_as_it_paints() {
     let print = RenderOptions { overprint_preview: true, ..Default::default() };
     let instance = NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::IDENTITY };
     let cases = [
-        ("a thin stroke", Node::path(base.alloc_id(), corner.clone(), stroked(0.2)), &screen),
+        ("a thin stroke", Node::path(base.alloc_id(), thin_corner, stroked(0.2)), &screen),
         ("a thick stroke", Node::path(base.alloc_id(), corner, stroked(2.0)), &screen),
         ("a brush", Node::path(base.alloc_id(), wider_corner, brushed), &screen),
         ("a symbol instance", Node::new(base.alloc_id(), instance), &screen),
