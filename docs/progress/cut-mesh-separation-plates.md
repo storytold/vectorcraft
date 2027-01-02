@@ -6,6 +6,8 @@ When a raster effect such as Gaussian Blur makes an image of the pieces, the ima
 
 These pieces are separated by the color they show: pieces that an effect recolors, such as the shading of a 3D effect, and the pieces of a mesh in in-RIP separations and in EPS export, which warn about the inks they leave out.
 
+The current rules for images of effects, flattened art and symbols are in [plates of a cut gradient mesh in effect images, flattened art and symbols](cut-mesh-plates-in-effect-images.md).
+
 Two spot inks of the same color need more pieces than the composite page does. Offset Path with a negative offset insets each piece, so it leaves gaps between them on the plates.
 
 Tests: `crates/pdf/src/tests/mesh_plates.rs`, `crates/doc/src/live.rs` and `crates/engine-tests-files/src/tests/rastersettings.rs`.
