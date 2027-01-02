@@ -4,7 +4,7 @@ use crate::swatch_state::Delivery;
 pub(super) use vectorcraft_flatten::placed::pasted_frame_ids;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
@@ -1647,6 +1647,16 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 fn cut_direct_selection(s: &mut Session, roots: &[NodeId]) -> Result<Value> {
     let st = s.doc()?;
     let sel = st.selection.clone();
+    // The label of a smart connector that is cut goes with it, as it was copied with it. The pieces a cut path is
+    // left in are new objects, so the labels are not left for the edit to tell what replaced their connector.
+    let mut labeled = super::connector::with_labels(&st.doc, roots);
+    let mut labels = HashSet::new();
+    let mut at = 0;
+    labeled.retain(|id| {
+        at += 1;
+        at <= roots.len() || labels.insert(*id)
+    });
+    let roots = &labeled[..];
     s.edit("Cut", |d, selection| {
         // The selected ruler guides were copied too (#3226): they go in the same undo step.
         let gone = selection.guides.clone();

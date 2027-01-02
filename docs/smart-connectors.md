@@ -17,9 +17,9 @@ Where an end attaches depends on where the pointer is:
 
 | Pointer | The end attaches to | It then |
 |---|---|---|
-| On a path's outline | That place on the outline, marked with a plus sign. Smaller plus signs mark the quarters of the segment, which the pointer sticks to | Keeps its place along the path as the object moves, scales, turns or is reshaped |
+| On a path's outline | That place on the outline, marked with a plus sign. Smaller plus signs mark the quarters of the segment, which the pointer sticks to, unless a clipping mask hides them | Keeps its place along the path as the object moves, scales, turns or is reshaped |
 | Near a port | The center port, and on symbols and compound paths the top, right, bottom and left ports | Stays on that port |
-| Inside a shape, away from its outline and ports | The whole shape (with **Attach to Whole Shapes** on, the default) | Uses the side that faces the other end, and changes side as the objects move |
+| Inside a shape, away from its outline and ports | The whole shape (with **Attach to Whole Shapes** on, the default) | Uses the side that faces the other end, and changes side as the objects move. On a path such as a triangle or a star, the end is where the line from the middle of that side of its box toward its center meets the outline |
 | On empty canvas | Nothing: the end is a free point | Stays where it is |
 
 ## Routes
@@ -41,6 +41,8 @@ routes and the arrowhead are in its options.
 With **Route Around Shapes** on (it starts off), a new elbow or rounded elbow that would cross a shape is drawn
 around the two shapes it joins and the visible shapes in its way, and the preview shows that way while you drag.
 Of a shape inside a clipping mask, only the part within the bounds of the mask is in the way.
+A rounded elbow that follows a connector with a large corner radius takes a smaller one where a corner that wide
+would cut through a shape it goes around.
 The 32 shapes nearest its ends are looked at, so a route through a crowded drawing can still cross one further off,
 and where no way around is found the plain route is drawn, which can cross a shape.
 The way around is found once, when the connector is drawn. After that its corners are the connector's own: they
@@ -129,7 +131,9 @@ connector has one label; double-clicking a connector that has one selects it.
   place on the route nearest to where you put it. A change of its type size or its lines leaves it centered there.
 - It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
   Symbol, Redefine Symbol and Duplicate Linked, and Hide hides it with its connector. Make Clipping Mask and Make
-  Opacity Mask clip and mask it with its connector, and a Repeat or an Envelope made of the connector has it too.
+  Opacity Mask clip and mask it with its connector, and a Repeat, a Repeater or an Envelope made of the connector
+  has it too. So do the copies Step and Repeat makes, and the copy of a connector's row that Duplicate makes in the
+  Layers panel. A Cut with the Direct Selection tool removes it with its connector.
 - It stays directly above its connector when the connector is arranged (Bring to Front, Bring Forward, Send
   Backward, Send to Back, Send to Current Layer), and Collect in New Layer moves it with its connector.
 - A command that puts other art in the place of the connector, such as Outline Stroke or Expand, leaves the label
@@ -145,7 +149,8 @@ connector has one label; double-clicking a connector that has one selects it.
 - Deleting an object leaves the connector's end where it was, as a free point.
 - A duplicated or pasted connector is still a connector. It is attached to the copies of the objects it joined
   that were copied with it, and free at an end whose object was not. An elbow copied without one of its objects
-  keeps the line it was drawn with until it is edited, and its handles are on that line.
+  keeps the line it was drawn with until an end or a leg of it is moved, and its handles are on that line. A change
+  of its corner radius or between elbow and rounded elbow keeps that line too.
 - Waypoints stay where they are when one attached object moves, and go along when both move alike.
 - With **Large Arrowhead** on in the tool's options (off by default), a new connector's arrowheads are drawn at 200%
   with their tips on its ends, so they touch the shapes. Without it they are as the Stroke panel draws them.

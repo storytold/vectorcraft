@@ -232,7 +232,15 @@ impl PortFrame {
         }
         let sides: Vec<_> =
             Port::SIDES.into_iter().filter_map(|port| self.attachment(node, port)).filter(|side| side.direction != Vec2::ZERO).collect();
-        if sides.is_empty() { self.attachment(node, Port::Center).into_iter().collect() } else { sides }
+        if sides.is_empty() {
+            return self.attachment(node, Port::Center).into_iter().collect();
+        }
+        // The middle of a side of the box is off the outline of a triangle or a star: the end goes on from there
+        // toward the center until it meets the outline, and leaves in the direction of that side.
+        let outline = node.path_data().filter(|_| self.projection.is_none()).map(PathData::to_bezpath);
+        let center = self.resolve(Port::Center).map(|(center, _)| center);
+        let (Some(outline), Some(center)) = (outline, center) else { return sides };
+        sides.into_iter().map(|side| Attachment { at: first_on_outline(&outline, side.at, center).unwrap_or(side.at), ..side }).collect()
     }
 
     fn attachment(self, node: &Node, port: Port) -> Option<Attachment> {
@@ -303,6 +311,15 @@ impl PortFrame {
         let len = direction.hypot();
         position.is_finite().then_some((position, if len.is_finite() && len > 0.0 { direction / len } else { Vec2::ZERO }))
     }
+}
+
+/// Where the line from `from` to `to` first meets `outline`.
+fn first_on_outline(outline: &BezPath, from: Point, to: Point) -> Option<Point> {
+    let line = craft_geom::Line::new(from, to);
+    let meets = outline.segments().flat_map(|piece| piece.intersect_line(line)).map(|hit| hit.line_t).filter(|t| t.is_finite());
+    let first = meets.min_by(f64::total_cmp)?;
+    let at = line.eval(first.clamp(0.0, 1.0));
+    at.is_finite().then_some(at)
 }
 
 fn path_port_frame(node: &Node, symbols: &SymbolBoxes) -> Option<(PortGeometry, Affine)> {
@@ -766,6 +783,44 @@ pub fn waypoints_around(
     }
     let (own, others) = in_the_way(doc, symbols, [from, to], ends);
     around_these(from, to, own, &others)
+}
+
+/// The corner radius for a new rounded route from `from` to `to` that goes around shapes through `waypoints`
+/// ([`waypoints_around`]), each of `ends` with the object it is attached to: `radius`, or the largest of its halves with which no corner cuts through a shape that
+/// the legs keep clear of. A wide corner leaves its legs early and passes inside the place where they would
+/// meet, which is as near to a shape as the way around it allows. `radius` as it is for a route without
+/// waypoints or with sharp corners.
+pub fn radius_around(
+    doc: &Document,
+    symbols: &SymbolBoxes,
+    route: Route,
+    ends: [(Attachment, Option<NodeId>); 2],
+    waypoints: &[Point],
+    radius: Option<f64>,
+) -> Option<f64> {
+    if route != Route::Rounded || waypoints.is_empty() {
+        return radius;
+    }
+    let [(from, _), (to, _)] = ends;
+    let (own, others) = in_the_way(doc, symbols, [from, to], ends.map(|(_, object)| object));
+    let legs = elbow_through(from, to, waypoints);
+    let clear: Vec<Rect> = own.into_iter().flatten().chain(others).filter(|r| !around::crosses(&legs, r)).collect();
+    let cuts = |radius: Option<f64>| {
+        let mut line = Vec::new();
+        craft_geom::flatten(route.path_through(from, to, waypoints, radius).to_bezpath(), 0.25, |el| line.extend(el.end_point()));
+        clear.iter().any(|r| around::crosses(&line, r))
+    };
+    if !cuts(radius) {
+        return radius;
+    }
+    let mut fits = route.corner_radius(radius);
+    for _ in 0..8 {
+        fits /= 2.0;
+        if !cuts(Some(fits)) {
+            return Some(fits);
+        }
+    }
+    Some(0.0)
 }
 
 /// The extents a route between `at` keeps clear of: of the objects `ends` names, which it is attached to, and of
@@ -1393,6 +1448,66 @@ mod tests {
         assert!(around(&doc).is_empty(), "the mask is away from the route and hides the shape between the ends");
         doc.node_mut(group).unwrap().set_clips(false);
         assert!(!around(&doc).is_empty(), "released, the shape is in the way again");
+    }
+
+    /// A rounded route around a shape takes a smaller radius than the one asked for when a corner that wide would
+    /// cut through the shape.
+    #[test]
+    fn a_rounded_route_around_a_shape_takes_a_radius_that_stays_clear_of_it() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let square = |x: f64, y: f64, side: f64| LiveShape::Rectangle {
+            w: side,
+            h: side,
+            xf: Affine::translate((x, y)),
+            radii: [0.0; 4],
+            kinds: Default::default(),
+            radii_relative: false,
+        };
+        // Two boxes level with the middle of a 200 pt square, each 24 pt from it.
+        let a = insert_live(&mut doc, square(316.0, 480.0, 60.0));
+        let b = insert_live(&mut doc, square(624.0, 480.0, 60.0));
+        let blocker = Rect::new(400.0, 410.0, 600.0, 610.0);
+        insert_live(&mut doc, square(blocker.x0, blocker.y0, 200.0));
+        let symbols = doc.symbol_boxes();
+        let auto = |object| Some(Binding { object, port: Port::Auto });
+        let [from, to] = attach(&doc, &symbols, [(auto(a), Point::ZERO), (auto(b), Point::ZERO)], true).map(Option::unwrap);
+        let waypoints = waypoints_around(&doc, &symbols, Route::Rounded, from, to, [Some(a), Some(b)]);
+        assert!(!waypoints.is_empty(), "the square is in the way");
+        let cuts = |radius: Option<f64>| {
+            let mut inside = false;
+            craft_geom::flatten(Route::Rounded.path_through(from, to, &waypoints, radius).to_bezpath(), 0.1, |el| {
+                inside |= el.end_point().is_some_and(|p| blocker.inset(-0.01).contains(p));
+            });
+            inside
+        };
+        assert!(cuts(Some(60.0)), "a corner with a radius of 60 passes through the square");
+        let ends = [(from, Some(a)), (to, Some(b))];
+        let fits = radius_around(&doc, &symbols, Route::Rounded, ends, &waypoints, Some(60.0));
+        assert!(fits.is_some_and(|radius| radius > 0.0 && radius < 60.0), "{fits:?}");
+        assert!(!cuts(fits), "the radius it takes stays clear of the square");
+        assert_eq!(radius_around(&doc, &symbols, Route::Rounded, ends, &waypoints, Some(4.0)), Some(4.0), "a small radius is kept");
+        assert_eq!(radius_around(&doc, &symbols, Route::Elbow, ends, &waypoints, Some(60.0)), Some(60.0), "sharp corners cut nothing");
+    }
+
+    /// An end attached to a whole triangle is on its outline, where the line from the middle of the facing side of
+    /// its box toward its center meets it, and leaves in the direction of that side.
+    #[test]
+    fn an_automatic_end_on_a_triangle_is_on_its_outline() {
+        let mut doc = Document::new(1000.0, 1000.0);
+        let outline = craft_geom::PathData::from_bezpath(&BezPath::from_svg("M 500 300 L 600 500 L 400 500 Z").unwrap());
+        let node = Node::path(doc.alloc_id(), outline.clone(), Appearance::default_art());
+        let triangle = doc.insert(Some(doc.layers[0].id), usize::MAX, node).unwrap();
+        let symbols = doc.symbol_boxes();
+        let auto = Some(Binding { object: triangle, port: Port::Auto });
+        for (other, out) in [(Point::new(100.0, 400.0), Vec2::new(-1.0, 0.0)), (Point::new(900.0, 400.0), Vec2::new(1.0, 0.0))] {
+            let [end, _] = attach(&doc, &symbols, [(auto, Point::ZERO), (None, other)], true);
+            let end = end.unwrap();
+            assert!((end.direction - out).hypot() < 1e-9, "it leaves toward the other end: {end:?}");
+            let gap = outline.to_bezpath().segments().map(|piece| piece.nearest(end.at, 1e-6).distance_sq).fold(f64::INFINITY, f64::min);
+            assert!(gap < 1e-9, "on the outline: {end:?}");
+            assert!((end.at.x - 500.0).abs() < 99.0, "inside the side of the box, which is 100 from the middle: {end:?}");
+            assert!((end.at.y - 400.0).abs() < 1e-6, "level with the middle of the side: {end:?}");
+        }
     }
 
     #[test]

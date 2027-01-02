@@ -4,7 +4,7 @@ use craft_geom::kurbo::{ParamCurveArclen, ParamCurveNearest};
 use craft_geom::{ParamCurve, PathSeg, Point, Rect, Shape, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::connector::{
-    Attachment, Binding, Port, Route, attach_each, elbow_through, target_bounds, waypoints_around, waypoints_reattached,
+    Attachment, Binding, Port, Route, attach_each, elbow_through, radius_around, target_bounds, waypoints_around, waypoints_reattached,
 };
 use vectorcraft_doc::hit::{HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
@@ -302,16 +302,14 @@ impl Snap {
         }
         let (_, object, segment, piece, near) = best?;
         let sticky = cx.tol(6.0);
+        // A quarter that a mask hides is no place to stick to: the nearest place, which shows, is taken then.
+        let shown = masks_around(cx.doc, object, hit);
         let quarter = QUARTERS
             .into_iter()
-            .filter(|&q| piece.eval(q).distance(at) <= sticky)
+            .filter(|&q| piece.eval(q).distance(at) <= sticky && shown.contains_inclusive(piece.eval(q)))
             .min_by(|&a, &b| piece.eval(a).distance(at).total_cmp(&piece.eval(b).distance(at)));
         let t = quarter.unwrap_or(near);
         let place = piece.eval(t);
-        let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
-        if !masks_around(cx.doc, object, hit).contains_inclusive(place) {
-            return None;
-        }
         let binding = Binding { object, port: Port::Outline { segment: u32::try_from(segment).ok()?, t } };
         Some((End { at: place, binding: Some(binding) }, piece))
     }
@@ -597,8 +595,12 @@ impl Tool for ConnectorTool {
                     None => {
                         let waypoints =
                             if self.direct { Vec::new() } else { waypoints_around(cx.doc, &cx.doc.symbol_boxes(), route, from, to, ends) };
-                        // The radius of the followed connector, when the release follows it (see the release).
-                        (waypoints, self.like.filter(|_| self.stroke_kept(cx)).and_then(|id| cx.doc.node(id)?.extras().connector?.radius))
+                        // The radius of the followed connector, when the release follows it (see the release), less
+                        // where a corner that wide would cut through a shape the route goes around.
+                        let radius = self.like.filter(|_| self.stroke_kept(cx)).and_then(|id| cx.doc.node(id)?.extras().connector?.radius);
+                        let with = [(from, ends[0]), (to, ends[1])];
+                        let radius = radius_around(cx.doc, &cx.doc.symbol_boxes(), route, with, &waypoints, radius);
+                        (waypoints, radius)
                     }
                 };
                 overlays.push(Overlay::Path {
@@ -1137,6 +1139,24 @@ mod tests {
         *doc.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 540.0, 500.0));
         let ctx = ToolContext { revision: (2, 2), ..cx(&doc, &selection, &paint) };
         assert!(tool.snap.at(&ctx, Point::new(540.0, 450.0)).binding.is_none());
+    }
+
+    /// An end released on a visible edge next to a quarter mark that a mask hides takes the nearest place that
+    /// shows, with Attach to Whole Shapes off too.
+    #[test]
+    fn an_outline_place_beside_a_hidden_quarter_mark_is_taken_where_the_edge_shows() {
+        let (mut doc, _, clip, art) = doc_with_masked_square();
+        // The top edge runs from 350 to 550, with a quarter mark at 450. The mask ends at 448.
+        *doc.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(350.0, 420.0, 550.0, 480.0));
+        *doc.node_mut(clip).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 448.0, 500.0));
+        let selection = Selection::default();
+        let paint = paint();
+        let mut tool = ConnectorTool::default();
+        tool.set_option("float", &json!(false));
+        let end = tool.snap.at(&cx(&doc, &selection, &paint), Point::new(446.0, 420.0));
+        let binding = end.binding.expect("the edge shows under the pointer");
+        assert!(binding.object == art && matches!(binding.port, Port::Outline { .. }), "{binding:?}");
+        assert!(end.at.x <= 448.0 && (end.at.y - 420.0).abs() < 1e-6, "on the part of the edge that shows: {:?}", end.at);
     }
 
     #[test]

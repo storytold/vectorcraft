@@ -504,6 +504,8 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));
     }
+    // A smart connector's label is repeated with it.
+    let roots = super::connector::with_labels_once(&s.doc()?.doc, &roots);
     let state = s.doc()?;
     let bridges = bridge_params(p)?;
     if bridges.is_some() && state.global_edit.is_some() {

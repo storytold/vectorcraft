@@ -714,12 +714,19 @@ fn duplicate_rows(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("layer.duplicate", "no such rows"));
     }
     let copies = s.edit("Duplicate Selection", |d, _| {
+        // A smart connector's label is copied with it. The copies of the rows asked for are the ones highlighted and
+        // returned.
+        let all = super::connector::with_labels(d, &ids);
         // A copied layer's ruler guides are copied with it.
-        super::edit::copy_above(d, &ids, |_, n, c| {
+        let mut copies = super::edit::copy_above(d, &all, |_, n, c| {
             if n.is_layer() {
                 c.name = Some(format!("{} copy", n.display_name()));
             }
-        })
+        })?;
+        if all.len() > ids.len() && copies.len() == all.len() {
+            copies.truncate(ids.len());
+        }
+        Ok(copies)
     })?;
     s.doc_mut()?.layer_rows = copies.clone();
     Ok(json!({ "ids": copies.iter().map(|i| i.0).collect::<Vec<_>>() }))

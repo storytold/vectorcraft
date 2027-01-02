@@ -165,6 +165,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Vec::new()
     };
+    // A corner as wide as the followed connector's can cut through the shape the way around it just clears.
+    let ends = [(from, start.map(|b| b.object)), (to, end.map(|b| b.object))];
+    let radius = vectorcraft_doc::connector::radius_around(&st.doc, &st.doc.symbol_boxes(), route, ends, &waypoints, radius);
     if let Some(stroke) = look.appearance.stroke_mut() {
         if switch_or(p, "largeArrow", false, CREATE)? {
             // An arrowhead's tip is on the connector's end, so that it touches the shape the end is attached to.
@@ -282,10 +285,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                     elbow_through(from, to, &node.extras().connector_waypoints)
                 });
                 let given = waypoints.is_some() || nudge.is_some();
-                // It keeps those legs when only its corners change. A copy that keeps its path with an end attached
-                // is routed from its ends again by any change.
-                let free = connector.start.is_none() && connector.end.is_none();
-                let turned = drawn_turned.filter(|_| free && !given && moved == [None, None]);
+                // It keeps those legs when only its corners change, and so does a copy that keeps its path with an end
+                // attached: its corner radius and its kind of elbow change on the line it is drawn with.
+                let copied = connector.keep_copied_route;
+                let turned = drawn_turned.filter(|_| !given && moved == [None, None]);
                 connector.route = route.unwrap_or(connector.route);
                 connector.radius = radius.unwrap_or(connector.radius);
                 let mut waypoints = waypoints.clone().unwrap_or_else(|| node.extras().connector_waypoints.clone());
@@ -317,6 +320,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
                     };
                 }
                 let turned = turned.filter(|_| matches!(connector.route, Route::Elbow | Route::Rounded));
+                // The copy goes on keeping the line its corners were changed on.
+                connector.keep_copied_route = copied && turned.is_some();
                 let extras = node.extras();
                 let same = extras.connector == Some(connector) && extras.connector_waypoints == waypoints;
                 // A turned elbow that is set to what it has keeps the path it has: the corners drawn again would be
@@ -2340,6 +2345,99 @@ mod tests {
         let holder = doc.parent_of(wire).and_then(|id| doc.node(id)).unwrap();
         assert!(holder.extras().mask.is_some(), "the layer's art is masked");
         assert_eq!(doc.parent_of(label), Some(holder.id), "with the label");
+    }
+
+    /// Duplicating a connector's row, Step and Repeat and Make Repeater take its label along though only the
+    /// connector is named, and a closed shape is still the boundary of the Repeater when the label lies above it.
+    #[test]
+    fn a_label_is_copied_with_a_row_and_repeated_in_a_grid_and_a_repeater() {
+        let labels = |doc: &Document| {
+            let mut linked = Vec::new();
+            doc.walk(|node| linked.extend(node.extras().connector_label.map(|label| label.connector)));
+            linked
+        };
+        for command in ["layer.duplicate", "object.stepAndRepeat", "object.repeater.make"] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let boundary =
+                session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 400, "height": 300})).unwrap()["id"].as_u64().unwrap();
+            let (wire, label) = labeled_connector(&mut session);
+            let params = match command {
+                "layer.duplicate" => json!({"ids": [wire.0]}),
+                "object.stepAndRepeat" => json!({"rows": 1, "columns": 2}),
+                _ => json!({"ids": [wire.0, boundary]}),
+            };
+            let made = session.execute(command, &params).unwrap();
+            let doc = &session.active().unwrap().doc;
+            if command == "object.repeater.make" {
+                let mut held = Vec::new();
+                doc.node(NodeId(made["id"].as_u64().unwrap())).unwrap().walk(&mut |inner| held.push(inner.id));
+                assert!(held.contains(&wire) && held.contains(&label), "the Repeater holds the connector and its label: {held:?}");
+                assert_eq!(held.last(), Some(&NodeId(boundary)), "the rectangle is the boundary, the last of its sources: {held:?}");
+                continue;
+            }
+            let linked = labels(doc);
+            assert_eq!(linked.len(), 2, "{command}: each connector has its label: {linked:?}");
+            assert!(
+                linked[0] != linked[1] && linked.iter().all(|id| doc.node(*id).is_some_and(|node| node.extras().connector.is_some())),
+                "{command}"
+            );
+            if command == "layer.duplicate" {
+                assert_eq!(made["ids"].as_array().map(Vec::len), Some(1), "only the copy of the row asked for is returned");
+                assert_eq!(session.active().unwrap().highlighted_rows().len(), 1, "and highlighted");
+            }
+        }
+    }
+
+    /// A Cut with Direct Selection that also splits another path removes the label with its connector, though the
+    /// second piece of that path is a new object.
+    #[test]
+    fn a_cut_that_splits_another_path_takes_the_label_with_its_connector() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let other = session.execute("path.create", &json!({"d": "M 20 200 L 100 200 L 180 200 L 260 200"})).unwrap()["id"].as_u64().unwrap();
+        let before = session.active().unwrap().doc.clone();
+        session.execute("select.set", &json!({"ids": [wire.0]})).unwrap();
+        session.execute("select.segments", &json!({"id": other, "segments": [[0, 1]], "mode": "add"})).unwrap();
+        session.execute("edit.cut", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let mut new = 0;
+        doc.walk(|node| new += usize::from(before.node(node.id).is_none()));
+        assert!(new > 0, "the other path is in two pieces, one of them new");
+        assert!(doc.node(wire).is_none(), "the connector is cut");
+        assert!(doc.node(label).is_none(), "and its label with it");
+    }
+
+    /// A rounded elbow copied without one of its shapes keeps the corners it is drawn with when only its radius or
+    /// its kind of elbow changes.
+    #[test]
+    fn a_copied_elbow_keeps_its_corners_when_its_radius_changes() {
+        use vectorcraft_doc::connector::drawn_corners;
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let upper = session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let lower = session.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let ends = json!({"start": {"object": upper, "port": "bottom"}, "end": {"object": lower, "port": "top"}, "route": "rounded"});
+        let wire = session.execute("connector.create", &ends).unwrap()["id"].clone();
+        session.execute("select.set", &json!({"ids": [wire, upper]})).unwrap();
+        session.execute("edit.duplicate", &json!({})).unwrap();
+        let state = session.active().unwrap();
+        let copy = *state.selection.objects.iter().find(|id| state.doc.node(**id).is_some_and(|node| node.extras().connector.is_some())).unwrap();
+        let corners = |session: &Session| {
+            let node = session.active().unwrap().doc.node(copy).unwrap();
+            (drawn_corners(&node.path_data().unwrap().to_bezpath()).unwrap(), node.extras().connector.unwrap())
+        };
+        let (drawn, copied) = corners(&session);
+        assert!(copied.keep_copied_route && copied.start.is_some() && copied.end.is_none(), "{copied:?}");
+        for change in [json!({"id": copy.0, "radius": 20}), json!({"id": copy.0, "route": "elbow"})] {
+            session.execute("connector.set", &change).unwrap();
+            let (now, connector) = corners(&session);
+            assert_eq!(now.len(), drawn.len(), "{change}: as many corners as before: {now:?}");
+            assert!(now.iter().zip(&drawn).all(|(p, q)| p.distance(*q) < 1e-6), "{change}: where they were: {now:?}");
+            assert!(connector.keep_copied_route, "{change}: and the copy still keeps its line");
+        }
+        assert_eq!(corners(&session).1.route, Route::Elbow);
     }
 
     /// A repeat and an envelope take the label of a connector with it, and the topmost selected object is still the
