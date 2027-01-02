@@ -1519,7 +1519,13 @@ pub(crate) fn page_or_editing_data(
         }
         Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
         Err(e) if is_placeholder(&e) => {
-            let whole = LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, text_as: opts.text_as, ..Default::default() };
+            let whole = LoadOptions {
+                password: opts.password.clone(),
+                legacy_names: opts.legacy_names,
+                text_as: opts.text_as,
+                placement: opts.placement,
+                ..Default::default()
+            };
             let l = load_source_with(name, file.into(), &whole)?;
             // Opening restores a VectorCraft document with its type; art taken from it follows `textAs`.
             let (doc, notes) = if l.restored { restored_for_place(l.doc, l.warnings, opts) } else { (l.doc, l.warnings) };
@@ -2172,7 +2178,7 @@ fn load_through(
         && !loaded.restored
         && !is_native(loaded.format.id)
     {
-        loaded.warnings.extend(loaded.doc.bring_within_a_canvas());
+        loaded.warnings.extend(opts.bring_within_a_canvas(&mut loaded.doc));
     }
     loaded
 }

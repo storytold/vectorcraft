@@ -2280,7 +2280,10 @@ is wider or taller than 16,383 pt. An infinite canvas keeps its artboards, whose
 on both canvases. A file of another format, such as SVG or PDF, opens on an infinite canvas when something in it
 lies past 4,000,000 pt. A DXF or DWG drawing that is too large for a standard canvas at its scale is refused with an
 error; `dxf: {"fit": true}` opens it scaled to the artboard. Objects, artboards and guides past 1,000,000,000 pt are removed from an opened, placed or pasted file,
-with a warning that gives their number. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
+with a warning that gives their number. For embedded art, `file.place` keeps finite coordinates when the art and its frame
+fit the destination canvas after centering and any scaling from `rect`. It reads linked files with all finite coordinates
+and refuses a placement whose resulting frame lies outside the canvas. `clipboard.importSvg` or `clipboard.importPdf` of a file
+with all its objects past 1,000,000,000 pt is an error that gives their number. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
 change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin
 or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
 in the same call count: type they take past the limit refuses the change too. Saving writes an infinite canvas only in files of version 6 and later, and a

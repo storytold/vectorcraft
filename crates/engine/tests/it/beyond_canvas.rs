@@ -157,6 +157,69 @@ fn placed_and_pasted_files_tell_what_they_lose_beyond_the_canvas() {
     }
 }
 
+/// Placing moves the art, and with `rect` scales it, so that it can lie on the canvas however far from the
+/// origin the file draws it.
+#[test]
+fn a_placed_file_keeps_far_art_that_fits_where_it_goes() {
+    let far = r#"<rect x="3000000000" y="3000000000" width="1024" height="1024"/>"#;
+    let svg = |art: &str| json!({"name": "far.svg", "dataBase64": vectorcraft_format::base64_encode(drawing(100.0, art).as_bytes())});
+    let page = crate::lossy_overwrite::pdf_pages("3000000000 10 1024 1024 re f", 1, 3_100_000_000);
+    let pdf = json!({"name": "far.pdf", "crop": "bounding", "dataBase64": vectorcraft_format::base64_encode(page.as_bytes())});
+    let dir = vectorcraft_testkit::TempDir::new("placed-far");
+    let path = dir.join("far.pdf");
+    std::fs::write(&path, page.as_bytes()).unwrap();
+    let linked_pdf = json!({"path": path, "crop": "bounding", "link": true});
+    let wide = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="3100000000" height="3100000000">"#,
+        r#"<rect width="3100000000" height="3100000000"/></svg>"#,
+    );
+    let cropped_svg = json!({"name": "wide.svg", "crop": "crop", "dataBase64": vectorcraft_format::base64_encode(wide.as_bytes())});
+    let rect = json!([0, 10, 100, 100]);
+    let rows: [(&str, Value, (&str, Value)); _] = [
+        ("SVG", svg(far), ("at", json!([50, 60]))),
+        ("PDF", pdf, ("at", json!([50, 60]))),
+        ("linked PDF", linked_pdf, ("at", json!([50, 60]))),
+        ("cropped SVG, scaled", cropped_svg, ("rect", rect.clone())),
+        ("near and far, scaled", svg(&format!("{far}{NEAR}")), ("rect", rect)),
+    ];
+    for (what, mut params, (place, value)) in rows {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        params[place] = value;
+        let reply = s.execute("file.place", &params).unwrap();
+        assert_eq!((objects(&s), canvas_notes(&reply)), (1, vec![]), "{what}");
+        assert_eq!(reply["linked"], json!(what == "linked PDF"), "{what}");
+        let bounds = s.doc().unwrap().doc.art_bounds().unwrap();
+        assert!((bounds.center() - craft_geom::Point::new(50.0, 60.0)).hypot() < 1.0, "{what}: {bounds:?}");
+        assert!(bounds.width() > 50.0, "{what}: {bounds:?}");
+    }
+}
+
+#[test]
+fn a_file_with_all_its_art_beyond_the_canvas_tells_why_nothing_is_pasted() {
+    let svg = drawing(100.0, r#"<rect x="3000000000" width="1024" height="10"/>"#);
+    let pdf = vectorcraft_format::base64_encode(crate::lossy_overwrite::pdf_drawing("3000000000 10 1024 20 re f").as_bytes());
+    for (command, params) in [("clipboard.importSvg", json!({"svg": svg})), ("clipboard.importPdf", json!({"dataBase64": pdf}))] {
+        let error = Session::new().execute(command, &params).unwrap_err().to_string();
+        assert!(removed(1).iter().any(|note| error.contains(note)), "{command}: {error}");
+    }
+}
+
+/// A page and a ruler guide of an SVG file that a standard canvas cannot hold.
+#[test]
+fn an_svg_with_a_far_page_or_guide_opens_on_an_infinite_canvas() {
+    let page = r#"<i:page xmlns:i="http://www.inkscape.org/namespaces/inkscape" x="9000000" width="100" height="100"/>"#;
+    let guide =
+        r#"<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="9000000"/></vc:settings></metadata>"#;
+    for (art, far_pages, guides) in [(page, 1, 0), (guide, 0, 1)] {
+        let (s, notes) = opened_drawing(100.0, &format!("{art}{NEAR}"));
+        let doc = &s.doc().unwrap().doc;
+        let pages = doc.artboards.iter().filter(|a| !CanvasKind::Standard.contains_rect(a.rect)).count();
+        assert_eq!((pages, doc.ruler_guides().len(), doc.canvas), (far_pages, guides, CanvasKind::Infinite), "{art}");
+        assert_eq!(notes, removed(0), "{art}");
+    }
+}
+
 /// The second of two linked pages lies beyond the standard canvas, where the row of pages puts it.
 #[test]
 fn linked_pages_open_on_the_canvas_that_holds_their_row() {

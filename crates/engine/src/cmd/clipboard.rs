@@ -1374,8 +1374,18 @@ fn export_svg(s: &mut Session, _: &Value) -> Result<Value> {
     })
 }
 
+/// Whether an import has nothing to paste: no objects, or only clip groups without art after objects beyond the
+/// canvas were removed.
+fn empty_import(clip: &Clipboard, warnings: &[String]) -> bool {
+    clip.is_empty()
+        || (warnings.iter().any(|note| {
+            vectorcraft_doc::BeyondCanvas::is_removal(note)
+                && note.split_ascii_whitespace().nth(1).is_some_and(|kind| matches!(kind, "object" | "objects"))
+        }) && clip.nodes.iter().all(|node| node.adds_no_selection_bounds(false)))
+}
+
 /// Returns the error for command `cmd` when an import has no objects and `warnings` report omitted
-/// template sublayers or art that was nested or drawn too deep.
+/// template sublayers, art that was nested or drawn too deep, or what lay beyond the canvas.
 fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
     use vectorcraft_doc::depth::{merged_note, symbols_note};
 
@@ -1383,11 +1393,13 @@ fn nothing_left(cmd: &str, warnings: &[String]) -> Option<crate::EngineError> {
 
     let template_omitted = warnings.iter().any(|warning| warning == OMITTED_TEMPLATE_SUBLAYERS_WARNING);
     let template_error = "nothing is left to paste without the template sublayers of layers with a look of their own";
-    let depth_notes: Vec<_> = [symbols_note(), merged_note()].into_iter().filter(|note| warnings.contains(note)).collect();
-    match (template_omitted, depth_notes.is_empty()) {
-        (true, false) => Some(bad(cmd, format!("{template_error}; {}", depth_notes.join("; ")))),
+    let depth_notes = [symbols_note(), merged_note()].into_iter().filter(|note| warnings.contains(note));
+    let far = warnings.iter().filter(|warning| vectorcraft_doc::BeyondCanvas::is_removal(warning)).cloned();
+    let notes: Vec<String> = depth_notes.chain(far).collect();
+    match (template_omitted, notes.is_empty()) {
+        (true, false) => Some(bad(cmd, format!("{template_error}; {}", notes.join("; ")))),
         (true, true) => Some(bad(cmd, template_error)),
-        (false, false) => Some(bad(cmd, format!("nothing is left to paste: {}", depth_notes.join("; ")))),
+        (false, false) => Some(bad(cmd, format!("nothing is left to paste: {}", notes.join("; ")))),
         (false, true) => None,
     }
 }
@@ -1417,7 +1429,7 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     }
     flavours::hide_objects_of_hidden_layers(&mut src);
     let mut clip = Clipboard::from_document(&src);
-    if clip.is_empty() {
+    if empty_import(&clip, &warnings) {
         if let Some(error) = nothing_left(C, &warnings) {
             return Err(error);
         }

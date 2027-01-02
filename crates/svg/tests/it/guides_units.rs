@@ -4,7 +4,7 @@
 
 use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Artboard, Document, Guide, Node, Unit};
+use vectorcraft_doc::{Appearance, Artboard, BeyondCanvas, Document, Guide, Node, Unit};
 use vectorcraft_svg::{ExportOptions, export, export_full, import};
 
 /// Two artboards, the first away from the origin, in millimeters, with a canvas guide on the
@@ -131,11 +131,11 @@ fn angled_settings_guides_follow_the_root_transform() {
     let [g] = &d.ruler_guides()[..] else { panic!("{:?}, {warnings:?}", d.ruler_guides()) };
     assert!((g.angle + 45.0).abs() < 1e-6 && g.offset(Point::ZERO).abs() < 1e-6, "{g:?}");
     assert!(warnings.is_empty(), "{warnings:?}");
-    for pos in [-vectorcraft_doc::MAX_COORD, vectorcraft_doc::MAX_COORD] {
+    for pos in [vectorcraft_doc::MAX_COORD, vectorcraft_doc::MAX_COORD_INFINITE].into_iter().flat_map(|limit| [-limit, limit]) {
         let at_limit = format!(r#"<vc:guide orientation="angled" position="{pos}" angle="10"/>"#);
         let (d, warnings) = vectorcraft_svg::import_with_report(&svg("", &at_limit)).unwrap();
         let [g] = &d.ruler_guides()[..] else { panic!("{pos}: {:?}, {warnings:?}", d.ruler_guides()) };
-        assert!((g.angle - 10.0).abs() < 1e-6 && (g.pos - pos).abs() < 1e-6 && g.pos.abs() <= vectorcraft_doc::MAX_COORD, "{g:?}");
+        assert!((g.angle - 10.0).abs() < 1e-6 && (g.pos - pos).abs() < 1e-14 * pos.abs() && g.pos.abs() <= pos.abs(), "{g:?}");
         assert!(warnings.is_empty(), "{warnings:?}");
     }
     // A transform that lays a 45° guide nearly flat puts it where its line crosses x 0: at y 100√2 for position 100.
@@ -159,14 +159,21 @@ fn angled_settings_guides_follow_the_root_transform() {
         assert!(d.ruler_guides().is_empty(), "{transform}: {:?}", d.ruler_guides());
         assert!(warnings.iter().any(|w| w.contains("root transform")), "{transform}: {warnings:?}");
     }
-    for damaged in [
-        r#"<vc:guide orientation="angled" position="0"/>"#,
-        r#"<vc:guide orientation="angled" position="0" angle="NaN"/>"#,
-        r#"<vc:guide orientation="angled" position="4000000.000001" angle="10"/>"#,
-    ] {
+    for damaged in [r#"<vc:guide orientation="angled" position="0"/>"#, r#"<vc:guide orientation="angled" position="0" angle="NaN"/>"#] {
         let (d, warnings) = vectorcraft_svg::import_with_report(&svg("", damaged)).unwrap();
         assert!(d.ruler_guides().is_empty() && warnings.is_empty(), "{damaged}: {:?}, {warnings:?}", d.ruler_guides());
     }
+    let far = r#"<vc:guide orientation="angled" position="4000000.000001" angle="10"/>"#;
+    let (d, warnings) = vectorcraft_svg::import_with_report(&svg("", far)).unwrap();
+    let [g] = &d.ruler_guides()[..] else { panic!("{:?}, {warnings:?}", d.ruler_guides()) };
+    assert!((g.pos - 4_000_000.000_001).abs() < 1e-8 && (g.angle - 10.0).abs() < 1e-6, "{g:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let too_far = r#"<vc:guide orientation="angled" position="1000000001" angle="10"/>"#;
+    let (d, warnings) = vectorcraft_svg::import_with_report(&svg("", too_far)).unwrap();
+    assert!(d.ruler_guides().is_empty(), "{:?}", d.ruler_guides());
+    let [warning] = &warnings[..] else { panic!("{warnings:?}") };
+    assert!(BeyondCanvas::is_removal(warning) && warning.starts_with("1 guide "), "{warning}");
 }
 
 /// Written at the bounds of all art (no artboard), the file keeps every guide where it was
@@ -958,37 +965,48 @@ fn root_probe_escapes_font_names() {
     }
 }
 
-/// Collapsed page rectangles must leave the default usable viewport intact.
+/// The warnings that `gone` beyond an infinite canvas was removed.
+fn removed(gone: BeyondCanvas) -> Vec<String> {
+    BeyondCanvas { canvas: vectorcraft_doc::CanvasKind::Infinite, ..gone }.notes()
+}
+
+/// Collapsed page rectangles must leave the default usable viewport intact, and so must pages that no
+/// canvas holds, which give a warning.
 #[test]
 fn collapsed_pages_keep_the_default_artboard() {
-    let outside = 2.0 * vectorcraft_doc::MAX_COORD;
+    let outside = 2.0 * vectorcraft_doc::MAX_COORD_INFINITE;
     let outside_x = format!("translate({outside} 0)");
     let outside_y = format!("translate(0 -{outside})");
-    for (transform, valid) in [
-        ("scale(0 1)", false),
-        ("scale(1 0)", false),
-        ("scale(0)", false),
-        (outside_x.as_str(), false),
-        (outside_y.as_str(), false),
-        ("translate(1e20 0)", false),
-        ("translate(0 -1e20)", false),
-        ("scale(2 3)", true),
+    let past_standard = format!("translate({} 0)", 2.0 * vectorcraft_doc::MAX_COORD);
+    for (transform, valid, far) in [
+        ("scale(0 1)", false, 0),
+        ("scale(1 0)", false, 0),
+        ("scale(0)", false, 0),
+        (outside_x.as_str(), false, 1),
+        (outside_y.as_str(), false, 1),
+        ("translate(1e20 0)", false, 1),
+        ("translate(0 -1e20)", false, 1),
+        (past_standard.as_str(), true, 0),
+        ("scale(2 3)", true, 0),
     ] {
         let svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:i="http://www.inkscape.org/namespaces/inkscape" width="100" height="100" transform="{transform}"><i:page width="10" height="10"/></svg>"#
         );
-        let doc = import(&svg).unwrap();
+        let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
         assert_eq!(doc.artboards.len(), 1);
         let rect = doc.artboards[0].rect;
         assert!(rect.width() > 0.0 && rect.height() > 0.0, "{transform}: {rect:?}");
         assert_eq!(rect.width() < 100.0, valid, "{transform}: {rect:?}");
+        let notes: Vec<String> = warnings.into_iter().filter(|warning| BeyondCanvas::is_removal(warning)).collect();
+        assert_eq!(notes, removed(BeyondCanvas { artboards: far, ..BeyondCanvas::default() }), "{transform}");
     }
 }
 
-/// Validate in document coordinates, after both root transforms and physical sizing.
+/// Validate in document coordinates, after both root transforms and physical sizing. A guide past the limit of an
+/// infinite canvas gives a warning.
 #[test]
 fn saved_guides_stay_in_the_editable_canvas() {
-    let limit = vectorcraft_doc::MAX_COORD;
+    let limit = vectorcraft_doc::MAX_COORD_INFINITE;
     let twice = 2.0 * limit;
     for (transform, expected) in [("", 3), ("translate(100 100)", 2), ("scale(2)", 1), ("scale(0.5)", 4)] {
         let svg = format!(
@@ -1002,9 +1020,11 @@ fn saved_guides_stay_in_the_editable_canvas() {
 <vc:guide orientation="vertical" position="NaN"/>
 </vc:settings></metadata></svg>"#
         );
-        let doc = import(&svg).unwrap();
+        let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
         let guides = doc.ruler_guides();
         assert_eq!(guides.len(), expected, "{transform}: {guides:?}");
+        // Six of the guides have a number as their position.
+        assert_eq!(warnings, removed(BeyondCanvas { guides: 6 - expected, ..BeyondCanvas::default() }), "{transform}");
         assert!(guides.iter().all(|g| g.pos.is_finite() && g.pos.abs() <= limit), "{guides:?}");
     }
 }

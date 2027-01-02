@@ -65,7 +65,9 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_doc::source::Source as FileSource;
 use vectorcraft_doc::source_icc::InkSource;
-use vectorcraft_doc::{Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{
+    ArtPlacement, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, SliceOptions, SymbolBoxes,
+};
 pub(crate) use vectorcraft_engine_art::placed;
 pub(crate) use vectorcraft_flatten::placed::{adopt, symbols};
 use vectorcraft_flatten::placed::{clip_paints, clip_path, limit_placed};
@@ -694,14 +696,14 @@ fn load_into(
 fn read_placed_vector(
     p: &Value,
     of: &VectorFile<'_>,
-    dxf: vectorcraft_cad::ImportOptions,
+    opts: LoadOptions,
     board: Option<Rect>,
     (placed, limit, xrefs): PlacedAt<'_>,
     cmd: &str,
 ) -> Result<VectorRead> {
     if of.format.id != "hpgl" {
-        let anchored = fileio::importer::is_drawing(of.format.id) && (dxf.fit || !dxf.center);
-        return read_vector(of, dxf, anchored, xrefs, cmd);
+        let anchored = fileio::importer::is_drawing(of.format.id) && (opts.dxf.fit || !opts.dxf.center);
+        return read_vector(of, opts, anchored, xrefs, cmd);
     }
     // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
     // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
@@ -867,13 +869,17 @@ fn load_file(
         return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
     let page = page_param(p, cmd)?;
-    let opts = place_options(p, cmd, board)?;
+    let mut opts = place_options(p, cmd, board)?;
     // PostScript .ai files are read like EPS.
     let pdf = matches!(format.id, "pdf" | "ai" | "ait") && !vectorcraft_pdf::is_postscript(file.head());
     if !pdf {
         check_crop(opts.crop, cmd)?;
     }
     let crop = opts.crop != CropTo::Bounding;
+    // Without `crop`, an SVG file is framed by its art.
+    let framed = crop && (p.get("crop").is_some() || !matches!(format.id, "svg" | "svgz"));
+    let into = rect_param(p)?.map(|rect| rect.size());
+    opts.placement = Some(ArtPlacement { framed, into, limit: layout.1 });
     // A DCS file stays linked to its file, which its plates print from; its parameters are checked
     // as an EPS file's are.
     if dcs::file_is_dcs(file)? {
@@ -890,7 +896,7 @@ fn load_file(
         _ if pdf => pdf_page(name, format, src, page, opts, cmd),
         _ => {
             let of = VectorFile { name: src.name, path: src.path, file, format };
-            let read = read_placed_vector(p, &of, opts.dxf, board, layout, cmd)?;
+            let read = read_placed_vector(p, &of, opts, board, layout, cmd)?;
             place_vector(p, cmd, name, read, page, crop)
         }
     }
@@ -1033,14 +1039,15 @@ struct VectorRead {
     left: BTreeSet<String>,
 }
 
-/// Reads the vector art of `of` for command `cmd`. Of the open options, only those of a DXF or DWG drawing
-/// (`dxf`) apply: the color mode stays the file's. `anchored`: a drawing that lands where the artboard it is
-/// laid out on does, whose external references `xrefs` keeps.
-fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchored: bool, xrefs: Option<&KeptXrefs>, cmd: &str) -> Result<VectorRead> {
+/// Reads the vector art of `of` for command `cmd`. Of the open options `opts`, only those of a DXF or DWG
+/// drawing (`dxf`) and the `placement` apply: the color mode stays the file's. `anchored`: a drawing that
+/// lands where the artboard it is laid out on does, whose external references `xrefs` keeps.
+fn read_vector(of: &VectorFile<'_>, opts: LoadOptions, anchored: bool, xrefs: Option<&KeptXrefs>, cmd: &str) -> Result<VectorRead> {
     let &VectorFile { name, path, file, format } = of;
     // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
     let xrefs = xrefs.filter(|_| anchored);
-    let o = fileio::LoadOptions { dxf, path: path.map(str::to_string), xrefs: xrefs.cloned(), ..Default::default() };
+    let LoadOptions { dxf, placement, .. } = opts;
+    let o = LoadOptions { dxf, placement, path: path.map(str::to_string), xrefs: xrefs.cloned(), ..Default::default() };
     let mut l = fileio::load_source_with(name, file, &o)?;
     if xrefs.is_some_and(KeptXrefs::take_used) {
         l.warnings.push(KEPT_FILES.to_owned());
@@ -1437,7 +1444,8 @@ fn pdf_art(
 ) -> Result<document::DocumentArt> {
     let name = fileio::file_name(src);
     let index = page.checked_sub(1).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))?;
-    let mut o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, ..opts };
+    let placement = opts.placement.unwrap_or_else(document::placement_of_link);
+    let mut o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, placement: Some(placement), ..opts };
     let bytes = file.bytes();
     // Reuse the parsed PDF for the page, the editing attachment check, and text size recovery.
     vectorcraft_doc::cancel::check()?;

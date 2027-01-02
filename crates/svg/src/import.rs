@@ -506,7 +506,7 @@ fn import_after(
         base *= aff(g.transform());
         top = g;
     }
-    if let Some(boards) = inkscape_pages(&xml, user) {
+    if let Some(boards) = inkscape_pages(&xml, user, &mut im.warnings) {
         im.doc.artboards = boards;
         im.doc.recenter_canvas();
     }

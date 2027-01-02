@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
+use vectorcraft_doc::{ArtPlacement, Artboard, ColorMode, Document, LayerColor, LinkInfo, Node, NodeKind};
 use vectorcraft_pdf::{Choice, CropTo, ImportOptions, PdfError, TextAs};
 
 use super::super::colormgmt::Grays;
@@ -97,6 +97,8 @@ pub struct LoadOptions {
     /// Keeps the external references that a DXF or DWG drawing's read finds, for a later read with the
     /// same value.
     pub xrefs: Option<super::dxfimport::KeptXrefs>,
+    /// Where the art goes, for a file that is read to be placed.
+    pub placement: Option<ArtPlacement>,
 }
 
 impl Default for LoadOptions {
@@ -127,6 +129,7 @@ impl Default for LoadOptions {
             load_document_fonts: false,
             path: None,
             xrefs: None,
+            placement: None,
         }
     }
 }
@@ -248,7 +251,17 @@ impl LoadOptions {
             load_document_fonts,
             path: None,
             xrefs: None,
+            placement: None,
         })
+    }
+
+    /// Brings `doc`, read with these options from a file that is not native, within a canvas: for a file to
+    /// be placed, one that can hold its art where it goes. → the warnings for what was removed or reset.
+    pub(super) fn bring_within_a_canvas(&self, doc: &mut Document) -> Vec<String> {
+        match self.placement {
+            Some(placement) => doc.bring_within_a_canvas_to_place(placement),
+            None => doc.bring_within_a_canvas(),
+        }
     }
 
     /// What the text of a file of format `format` (a [`super::Format`] id) becomes: `textAs`, or,
@@ -360,13 +373,13 @@ fn import_error(e: PdfError) -> EngineError {
 /// layer of what it shows, with the same text choice as Open, and the import notes.
 pub fn page_document(bytes: &[u8], page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
-    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(on_a_canvas).map_err(import_error)
+    vectorcraft_pdf::import_with_report(bytes, &page_options(page, o)).map(|read| on_a_canvas(read, o)).map_err(import_error)
 }
 
-/// The document of an imported page, within a canvas, and its notes.
-fn on_a_canvas(read: vectorcraft_pdf::ImportReport) -> (Document, Vec<String>) {
+/// The document of a page imported with the options `o`, within a canvas, and its notes.
+fn on_a_canvas(read: vectorcraft_pdf::ImportReport, o: &LoadOptions) -> (Document, Vec<String>) {
     let (mut document, mut warnings) = (read.document, read.warnings);
-    warnings.extend(document.bring_within_a_canvas());
+    warnings.extend(o.bring_within_a_canvas(&mut document));
     (document, warnings)
 }
 
@@ -382,7 +395,7 @@ pub fn shared_page_document(bytes: &Arc<Vec<u8>>, page: usize, o: &LoadOptions) 
 /// [`page_document`] of `opened`, the PDF `bytes` already read.
 pub(crate) fn opened_page_document(bytes: &[u8], opened: &vectorcraft_pdf::Opened, page: usize, o: &LoadOptions) -> Result<(Document, Vec<String>)> {
     let _fonts = super::load::own_fonts_only();
-    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(on_a_canvas).map_err(import_error)
+    vectorcraft_pdf::import_opened(bytes, opened, &page_options(page, o)).map(|read| on_a_canvas(read, o)).map_err(import_error)
 }
 
 /// The import options of [`page_document`].

@@ -4,6 +4,7 @@ use super::{Affine, Arc, FromStr, HashSet, Importer, LayerColor, Node, NodeId, N
 use crate::ImportSizing;
 use craft_svg::tree::usvg;
 use std::collections::HashMap;
+use vectorcraft_doc::{BeyondCanvas, CanvasKind, MAX_COORD, MAX_COORD_INFINITE};
 
 /// What marks a `<g>` as a layer or sublayer rather than a group: our export writes it on the layers
 /// it writes inside layers, and on top-level layers without an id or with compositing effects.
@@ -497,8 +498,10 @@ pub(super) fn filter_names(filters: &[Arc<usvg::filter::Filter>]) -> String {
 }
 
 /// Inkscape's pages (`<inkscape:page>` in its `<sodipodi:namedview>`, in user units) as artboards
-/// through `user` (user units → document points), named by their labels; `None` without any.
-pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<Vec<vectorcraft_doc::Artboard>> {
+/// through `user` (user units → document points), named by their labels; `None` without any. Pages that
+/// even an infinite canvas can't hold are left out, with a warning in `warnings`.
+pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<Vec<vectorcraft_doc::Artboard>> {
+    let mut far = 0;
     let num = |n: roxmltree::Node, a: &str| n.attribute(a).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let pages: Vec<vectorcraft_doc::Artboard> = xml
         .descendants()
@@ -508,13 +511,12 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
             let (x, y) = (num(p, "x").unwrap_or(0.0), num(p, "y").unwrap_or(0.0));
             // Reject collapsed or out-of-range mapped boxes before they can replace the viewport.
             let r = user.transform_rect_bbox(Rect::new(x, y, x + w, y + h));
-            (w > 0.0
-                && h > 0.0
-                && r.is_finite()
-                && r.width() > 0.0
-                && r.height() > 0.0
-                && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= vectorcraft_doc::MAX_COORD))
-            .then_some((p, r))
+            if !(w > 0.0 && h > 0.0 && r.is_finite()) {
+                return None;
+            }
+            let held = CanvasKind::Infinite.contains_rect(r);
+            far += usize::from(!held);
+            (held && r.width() > 0.0 && r.height() > 0.0).then_some((p, r))
         })
         .take(1000)
         .enumerate()
@@ -531,6 +533,7 @@ pub(super) fn inkscape_pages(xml: &roxmltree::Document, user: Affine) -> Option<
             guide_label: None,
         })
         .collect();
+    warnings.extend(BeyondCanvas { artboards: far, canvas: CanvasKind::Infinite, ..BeyondCanvas::default() }.notes());
     (!pages.is_empty()).then_some(pages)
 }
 
@@ -553,16 +556,16 @@ pub(super) struct SavedGuide {
 }
 
 /// An angled guide of the settings (`orientation="angled"`, with `position` and `angle`), its line taken through `user`:
-/// vertical, horizontal or angled as `user` turns it. None when `position` or `angle` is missing or not a finite number, or
-/// the mapped position is out of range; an error when `user` collapses the line.
+/// vertical, horizontal or angled as `user` turns it. None when `position` or `angle` is missing or not a finite number;
+/// an error when `user` collapses the line. A position that rounding takes just past the limit of a canvas is at the limit.
 fn angled_guide<'a, 'input>(g: XNode<'a, 'input>, user: Affine) -> Option<Result<(XNode<'a, 'input>, bool, f64, f64), ()>> {
-    use vectorcraft_doc::MAX_COORD;
-
     let number = |name| g.attribute(name)?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
     let line = vectorcraft_doc::Guide { angle: number("angle")?, ..vectorcraft_doc::Guide::new(false, number("position")?) };
     let Some(mapped) = line.mapped(user) else { return Some(Err(())) };
-    let tolerance = 8.0 * (MAX_COORD.next_up() - MAX_COORD);
-    (mapped.pos.abs() <= MAX_COORD + tolerance).then(|| Ok((g, mapped.vertical, mapped.pos.clamp(-MAX_COORD, MAX_COORD), mapped.angle)))
+    let rounded_past = |limit: f64| mapped.pos.abs() > limit && mapped.pos.abs() <= limit + 8.0 * (limit.next_up() - limit);
+    let limit = [MAX_COORD, MAX_COORD_INFINITE].into_iter().find(|limit| rounded_past(*limit));
+    let pos = limit.map_or(mapped.pos, |limit| limit.copysign(mapped.pos));
+    Some(Ok((g, mapped.vertical, pos, mapped.angle)))
 }
 
 /// Settings must be in SVG or namespace-less metadata, matching usvg's accepted namespaces.
@@ -577,10 +580,10 @@ pub(super) fn settings_element<'a, 'input>(xml: &'a roxmltree::Document<'input>)
 /// The document units and ruler guides that Preserve Editing (`ExportOptions::preserve_editing`)
 /// kept in a `<vectorcraft:settings>` element of `<metadata>`, the guides' positions taken through
 /// `user` (user units → document points). `None` when the file has no such element. Unknown units
-/// read as none, and guides with an unknown orientation or a non-finite or out-of-range mapped
-/// position are skipped. Root transforms can swap guide axes; diagonal or collapsed guides are skipped
-/// with a warning. An angled guide ([`angled_guide`]) keeps its line through any root transform that
-/// does not collapse it. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
+/// read as none, and guides with an unknown orientation or a position that is not finite are skipped.
+/// Guides that even an infinite canvas can't hold are skipped with a warning. Root transforms can swap
+/// guide axes; diagonal or collapsed guides are skipped with a warning. An angled guide
+/// ([`angled_guide`]) keeps its line through any root transform that does not collapse it. Only the first [`MAX_GUIDES`] valid guides are kept, and a warning in `warnings`
 /// says so when more were left out.
 pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: &mut Vec<String>) -> Option<(Option<Unit>, Vec<SavedGuide>)> {
     let el = settings_element(xml)?;
@@ -609,13 +612,14 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
         let p = user * if vertical { craft_geom::Point::new(at, 0.0) } else { craft_geom::Point::new(0.0, at) };
         let vertical = mapped_vertical;
         let pos = if vertical { p.x } else { p.y };
-        (pos.is_finite() && pos.abs() <= vectorcraft_doc::MAX_COORD).then_some(Ok((g, vertical, pos, 0.0)))
+        pos.is_finite().then_some(Ok((g, vertical, pos, 0.0)))
     });
     let (mut guides, most) = (Vec::new(), crate::chunks::count(MAX_GUIDES));
-    let (mut truncated, mut skipped_direction) = (false, false);
+    let (mut truncated, mut skipped_direction, mut far) = (false, false, 0);
     for entry in valid {
         match entry {
             Err(()) => skipped_direction = true,
+            Ok((_, _, pos, _)) if pos.abs() > MAX_COORD_INFINITE => far += 1,
             Ok((g, vertical, pos, angle)) => {
                 if guides.len() == most {
                     truncated = true;
@@ -634,10 +638,8 @@ pub(super) fn saved_settings(xml: &roxmltree::Document, user: Affine, warnings: 
                 }
             }
         }
-        if truncated && skipped_direction {
-            break;
-        }
     }
+    warnings.extend(BeyondCanvas { guides: far, canvas: CanvasKind::Infinite, ..BeyondCanvas::default() }.notes());
     if truncated {
         warnings.push(format!("Only the first {most} valid ruler guides in the SVG settings were imported; additional guides were left out."));
     }
