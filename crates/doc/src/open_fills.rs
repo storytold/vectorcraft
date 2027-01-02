@@ -1861,6 +1861,53 @@ mod tests {
         }
     }
 
+    /// Effects can move the region of a clipping path in a live object past the box of that object, and the
+    /// letters of type can lie past theirs. An image under such a path counts as shown in a clip beside the box,
+    /// and not in two clips that do not meet. Under a path without visible effects it does not show there.
+    #[test]
+    fn an_image_under_a_clipping_path_with_effects_shows_past_the_box_of_a_live_object() {
+        let plain = Node::path(NodeId(41), PathData::new(vec![triangle(0.0, true)]), filled());
+        let mut transform = effect("distort.transform");
+        transform.params = serde_json::json!({"moveH": 200.0});
+        let mut moved = plain.clone();
+        moved.appearance.effects.push(transform.clone());
+        let mut moved_fill = plain.clone();
+        moved_fill.appearance.items[0].effects_mut().push(transform.clone());
+        let mut hidden_effect = plain.clone();
+        hidden_effect.appearance.effects.push(Effect { visible: false, ..transform });
+        let type_path = NodeKind::Text(Box::new(crate::TextObject::point(Point::ZERO, "Hi", crate::CharStyle::default())));
+        let in_group = Node::new(NodeId(39), NodeKind::Group { children: vec![Arc::new(moved.clone())], clip: false });
+        let d = Document::new(300.0, 300.0);
+        for (what, path, shows) in [
+            ("a path", plain, false),
+            ("a path with a hidden effect", hidden_effect, false),
+            ("a path with an effect", moved, true),
+            ("a path with an effect on its fill", moved_fill, true),
+            ("a group of a path with an effect", in_group, true),
+            ("type", Node::new(NodeId(41), type_path), true),
+        ] {
+            let member = Arc::new(Node::new(NodeId(43), NodeKind::Group { children: vec![Arc::new(path), Arc::new(picture(40))], clip: true }));
+            let mut bent = envelope();
+            let NodeKind::Envelope { content, .. } = &mut bent else { panic!("expected an envelope") };
+            *content = vec![member.clone()];
+            let mut repeat = crate::RepeatSpec::grid(vec![member.clone()], 20.0, 20.0);
+            let crate::RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("expected a grid") };
+            (*rows, *cols) = (1, 2);
+            for (object, kind) in [
+                ("a Repeat", NodeKind::Repeat(repeat)),
+                ("a blend", NodeKind::Blend { children: vec![member.clone(), member], spec: Default::default() }),
+                ("an envelope", bent),
+            ] {
+                let object_node = Node::new(NodeId(42), kind);
+                let bounds = object_node.geometric_bounds();
+                assert!(bounds.is_some_and(|b| b.x1 < 200.0), "{object} with {what}: {bounds:?}");
+                let beside = clipped(50, 200.0, object_node);
+                assert_eq!(beside.shows_image_in(Some(&d)).shows, shows, "{object} with {what}");
+                assert!(!clipped(60, 100.0, beside).shows_image_in(Some(&d)).shows, "{object} with {what} in two clips that do not meet");
+            }
+        }
+    }
+
     /// A Grid Repeat that is flipped lays its copies out to the right again, past the flipped box of the
     /// Grid. An image in such a copy shows, and none shows past those copies or past a Grid that only moves.
     #[test]

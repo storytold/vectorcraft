@@ -187,6 +187,22 @@ fn is_empty(clip: Rect) -> bool {
     clip.area() <= 0.0
 }
 
+/// Can the region that `n` clips to, as a clipping path or as a part of one, differ from its own box? That of
+/// type, of a symbol instance and of an object with visible effects, its own or of a fill or stroke, can.
+fn has_unmeasured_region(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
+        || has_visible_effects(n)
+        || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
+}
+
+/// Does `n` or an object in it clip to a path that [`has_unmeasured_region`] is true of, or that holds such an
+/// object? The box of `n` can then leave out art that it draws.
+fn clips_to_unmeasured_region(n: &Node) -> bool {
+    use std::ops::ControlFlow::{Break, Continue};
+    let unmeasured = |path: &Node| path.try_walk(&mut |c| if has_unmeasured_region(c) { Break(()) } else { Continue(()) }).is_break();
+    n.try_walk(&mut |c| if c.clipping_path().is_some_and(|p| unmeasured(p)) { Break(()) } else { Continue(()) }).is_break()
+}
+
 /// The box that the clipping path of `n` shows at `place`. `None` without a clipping path, for one of type,
 /// with a symbol instance or with effects, whose region is not its own box, and once `objects` passes
 /// [`MAX_OBJECTS`]. The box of a path with a blend takes in where its steps can lie, and that of a path with a
@@ -195,16 +211,11 @@ fn is_empty(clip: Rect) -> bool {
 fn clip_box(n: &Node, place: Option<Place<'_>>, objects: &mut usize) -> Option<Rect> {
     use std::ops::ControlFlow::{Break, Continue};
     let path = n.clipping_path()?;
-    let unknown = |n: &Node| {
-        matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })
-            || has_visible_effects(n)
-            || n.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible))
-    };
     let mut blends = false;
     let mut look = |n: &Node| {
         *objects += 2;
         blends |= matches!(n.kind, NodeKind::Blend { .. });
-        if *objects > MAX_OBJECTS || unknown(n) { Break(()) } else { Continue(()) }
+        if *objects > MAX_OBJECTS || has_unmeasured_region(n) { Break(()) } else { Continue(()) }
     };
     if path.try_walk(&mut look).is_break() {
         return None;
@@ -231,14 +242,16 @@ impl Search {
         let shown = shown.filter(|clip| !has_visible_effects(n) && (is_empty(*clip) || n.projection().is_none()));
         let xf = place.map_or(Affine::IDENTITY, |place| place.xf);
         // A live object draws its art elsewhere than the art is stored. Where all that it draws lies past
-        // the clip, none of its images show. The place of symbol instances in it is not measured here.
+        // the clip, none of its images show. The place of symbol instances in it is not measured here, and
+        // neither is the region of a clipping path of type or with effects.
         let shown = match (shown, &n.kind) {
             (Some(clip), _) if is_empty(clip) => shown,
             (Some(clip), NodeKind::Repeat(_) | NodeKind::Blend { .. } | NodeKind::Envelope { .. }) => {
                 let past = |b: Rect| xf.transform_rect_bbox(b).intersect(clip).area() <= 0.0;
                 // The steps of a blend can lie past its keys and its spine.
                 let drawn = || if matches!(n.kind, NodeKind::Blend { .. }) { n.reach_bounds() } else { n.geometric_bounds() };
-                (!crate::inline::holds_instances(n) && drawn().is_some_and(past) && !lays_out_copies_into(n, place, clip)).then_some(Rect::ZERO)
+                let measured = || !crate::inline::holds_instances(n) && !clips_to_unmeasured_region(n);
+                (measured() && drawn().is_some_and(past) && !lays_out_copies_into(n, place, clip)).then_some(Rect::ZERO)
             }
             (shown, _) => shown,
         };
