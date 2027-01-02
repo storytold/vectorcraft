@@ -2561,6 +2561,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             if !item.chars.is_empty() {
                 new["charAttrs"] = Value::Object(item.chars);
             }
+            super::variablecmds::settle_typing(s)?;
             in_one_step(s, |s| {
                 if let Some(added) = added {
                     add_patterns(s, added)?;
@@ -2611,6 +2612,10 @@ fn use_spot(s: &mut Session, p: &Value, set: &str, ink: &str, data: &Value, only
     let tint = data.get("tint").and_then(Value::as_f64).filter(|t| t.is_finite()).map_or(1.0, |t| t.clamp(0.0, 1.0));
     let doc = &s.doc()?.doc;
     let have = doc.swatch(ink).is_some_and(|w| w.spot && w.paint.color() == Some(c));
+    // The defaults alone take no edit.
+    if !(have && only) {
+        super::variablecmds::settle_typing(s)?;
+    }
     in_one_step(s, |s| {
         let swatch = if have {
             ink.to_string()
@@ -2729,6 +2734,10 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         |d: &vectorcraft_doc::Document| d.swatches_iter().any(|w| matches!(&w.paint, Paint::Pattern { pattern, .. } if *pattern == target));
     let added = imported.added > 0 || !has_swatch(&probe);
     drop(probe);
+    // The defaults alone take no edit.
+    if added || !only {
+        super::variablecmds::settle_typing(s)?;
+    }
     let warnings = in_one_step(s, |s| {
         let warnings = if added {
             s.edit("Add to Swatches", |d, _| {
@@ -2756,7 +2765,19 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
 /// step go until the scope has ended, so a failure at the step limit or the memory budget leaves the
 /// oldest steps in place.
 pub(crate) fn in_one_step<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-    let scope = s.begin_undo_scope();
+    in_labelled_step(s, None, f)
+}
+
+/// [`in_one_step`] with the step named `label`, unless an undo group is open already. Typing in
+/// progress ends first: as an undo step of its own, or as a part of the open group's step.
+pub(crate) fn in_one_named_step<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    super::variablecmds::settle_typing(s)?;
+    in_labelled_step(s, Some(label.to_string()), f)
+}
+
+/// [`in_one_step`] with the step named `label`, else after its first edit.
+fn in_labelled_step<T>(s: &mut Session, label: Option<String>, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let scope = s.begin_named_undo_scope(label);
     let mark = scope.as_ref().and_then(|scope| s.document_mut(scope.uid)).map(|st| (st.uid, st.history.mark()));
     // A panic ends the scope too, so that later edits do not join its step.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s)));
@@ -2956,6 +2977,7 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     let same = super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| super::textstyles::same_style(false, &a, &attrs));
     let style = if same { name } else { free_style_name(doc, false, &name) };
     if !same || added.is_some() {
+        super::variablecmds::settle_typing(s)?;
         in_one_step(s, |s| {
             // The document's own style of that name gets back a pattern the document no longer holds.
             if let Some(added) = added {
