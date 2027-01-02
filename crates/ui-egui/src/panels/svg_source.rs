@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Politeness, Props as _, Scroll, Show as _, ShowContainer as _, Sizing, announce};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::Stack;
 use craft::ui::style::TypeRole;
@@ -30,9 +30,22 @@ struct Draft {
     error: Option<String>,
     /// What `source` does not keep of the drawing, in English.
     warnings: Vec<String>,
+    /// Those of `warnings` that screen readers have been told.
+    announced: Vec<String>,
 }
 
 impl Draft {
+    /// Tells screen readers the warnings that were not in the notes before.
+    fn announce_warnings(&mut self, ui: &egui::Ui) {
+        if self.error.is_some() || self.announced == self.warnings || ui.is_sizing_pass() {
+            return;
+        }
+        for warning in self.warnings.iter().filter(|w| !self.announced.contains(w)) {
+            announce(ui.ctx(), crate::i18n::msg(warning), Politeness::Polite);
+        }
+        self.announced.clone_from(&self.warnings);
+    }
+
     fn dirty(&self) -> bool {
         (self.try_at.is_some() || self.error.is_some()) && self.draft != self.source
     }
@@ -209,6 +222,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(try_at - now));
         }
     }
+    editor.announce_warnings(ui);
     if let Some(error) = &editor.error {
         Text::new(error.clone()).show(ui);
     } else if !editor.warnings.is_empty() {
@@ -261,7 +275,8 @@ mod tests {
     }
 
     /// The notes under the source belong to the source shown: they go with the art they are about, while
-    /// another document is in front, and while an error takes their place. The field keeps four lines of room.
+    /// another document is in front, and while an error takes their place. A note that appears is announced
+    /// once. The field keeps four lines of room.
     #[test]
     fn the_notes_under_the_source_follow_the_document() {
         const SOURCE: &str = "SVG Source";
@@ -321,10 +336,17 @@ mod tests {
         panel.frame();
         panel.frame();
         assert!(!noted(&panel), "the note goes with the symbol");
+        panel.advance(0.4);
+        panel.frame();
+        let told = |panel: &Panel| panel.statuses().iter().filter(|status| status.contains(NOTE)).count();
+        assert_eq!(told(&panel), 0, "the note is gone");
         panel.app().run("edit.undo", json!({})).unwrap();
         panel.frame();
+        assert_eq!(told(&panel), 1, "the returning note is announced");
+        panel.advance(0.4);
+        panel.click("Refresh");
         panel.frame();
-        assert!(noted(&panel), "the note is back with the symbol");
+        assert_eq!((noted(&panel), told(&panel)), (true, 0), "the same note is not announced again");
     }
 
     #[test]

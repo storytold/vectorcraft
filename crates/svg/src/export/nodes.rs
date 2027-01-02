@@ -2482,8 +2482,8 @@ impl Writer<'_> {
     /// Warns about the fills and strokes of path, compound path or type `n` whose blend mode, or that of
     /// their brush art ([`Self::filtered_brush_blends`]), stays inside the filter group of their own effects
     /// ([`Self::filter_takes_blend`]). The lowest one, with nothing of `n` below it, loses nothing when `n`
-    /// has nothing below it, and [`Self::warn_lost_blends`] tells what it loses when SVG isolates `n`. It still
-    /// loses the blend with its own shadow ([`Self::item_blends_with_own_shadow`]).
+    /// has nothing below it, and [`Self::warn_lost_blends`] tells what it loses when SVG isolates `n`. Each of
+    /// them loses the blend with its own shadow ([`Self::item_blends_with_own_shadow`]).
     fn warn_lost_item_blends(&mut self, n: &Node, isolated: bool) {
         if self.hidden || self.tiny() || !is_leaf_that_blends(n) || shapeless(n) || is_empty_type(n) {
             return;
@@ -2496,9 +2496,8 @@ impl Writer<'_> {
             (i.blend() != BlendMode::Normal && !self.filter_takes_blend(i) && filtered(i)) || self.filtered_brush_blends(n, i).any
         };
         let mut shown = n.appearance.items.iter().filter(|i| item_shows(i));
-        let first = shown.next();
-        let lowest = first.is_some_and(lost);
-        let over_own_shadow = first.is_some_and(|i| self.item_blends_with_own_shadow(n, i));
+        let over_own_shadow = shown.clone().any(|i| self.item_blends_with_own_shadow(n, i));
+        let lowest = shown.next().is_some_and(lost);
         if over_own_shadow || shown.any(lost) || (lowest && type_shows_below_items(n)) {
             self.warn_blends_of(EFFECT_BLENDS, false);
         } else if lowest && !(isolated || n.isolate || svg_isolates(n) || self.over_nothing()) {

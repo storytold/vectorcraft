@@ -2153,12 +2153,12 @@ fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
         (vec![clear("stylize.feather")], false, true, true),
     ] {
         let case = format!("{:?}, isolated: {isolated}", effects.iter().map(|e| (&e.id, &e.params, e.visible)).collect::<Vec<_>>());
-        let drawn = |blend: BlendMode| {
+        let drawn = |blend: BlendMode, fill: Paint| {
             let mut d = Document::new(20.0, 20.0);
             let (yellow, mut art) = (rect(&mut d, r, YELLOW), rect(&mut d, r, [0, 255, 255]));
             art.blend = blend;
             store(&mut d, &[Brush { name: "Brush".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
-            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            let mut look = Appearance::basic(fill, Paint::solid(Color::BLACK), 1.0);
             let stroke = look.stroke_mut().unwrap();
             stroke.brush = Some("Brush".into());
             stroke.effects.clone_from(&effects);
@@ -2168,11 +2168,15 @@ fn brush_art_that_blends_beside_a_shadow_or_glow_of_its_stroke_is_reported() {
             add(&mut d, line);
             (lost_blends(&d), render_artboard(&d))
         };
-        let ((plain, svg), without) = drawn(BlendMode::Normal);
+        let ((plain, svg), without) = drawn(BlendMode::Normal, Paint::None);
         assert_eq!((plain, svg.contains("data-vc-blend-through")), (vec![], false), "{case}, art without a blend mode: {svg}");
-        let ((warnings, svg), with) = drawn(BlendMode::Multiply);
+        let ((warnings, svg), with) = drawn(BlendMode::Multiply, Paint::None);
         let want: &[&str] = if lost { &[warning] } else { &[] };
         assert_eq!(warnings, want, "{case}: {svg}");
+        if lost {
+            let ((warnings, svg), _) = drawn(BlendMode::Multiply, Paint::solid(Color::BLACK));
+            assert_eq!(warnings, want, "{case}, with a fill below the stroke: {svg}");
+        }
         let differs = (0..20).any(|x| !within(with.over_white(x, 10), without.over_white(x, 10), 8));
         assert_eq!(differs, blends, "{case}: the canvas");
         // A picture of the brush art blends with nothing below its group.
