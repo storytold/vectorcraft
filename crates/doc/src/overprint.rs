@@ -2,6 +2,8 @@
 //! over the inks below instead of knocking them out ([`crate::FillLayer::overprint`]).
 //! Edit → Edit Colors → Overprint Black sets it on black fills and strokes ([`OverprintBlack`]).
 
+mod judged;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -10,6 +12,9 @@ use std::sync::Arc;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientStop, Paint};
 
 use crate::{AppearanceItem, Document, ImageBlob, Node, NodeId, NodeKind, StrokeLayer};
+
+pub(crate) use judged::judge_again;
+pub use judged::{InklessOverprints, OverprintJudge, PaintJudge, overprinting_symbols};
 
 /// `Document.unknown` key of files from before per-fill/stroke overprint: the ids of objects
 /// marked Overprint Black ([`Document::migrate_overprint_black`]).

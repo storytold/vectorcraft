@@ -19,6 +19,7 @@ use crate::node_checks::{
     holds_measured_three_d, holds_named_art, holds_type_path_three_d, holds_white_image, measures_symbol_art, measures_three_d,
 };
 use crate::placed_document::{InMode, LayerMode, enter_layer};
+use crate::proof::Around;
 use crate::text_geom::snapped_outline;
 use crate::{AppearanceItem, FlatLayerBounds, MemberBox, WideLayerBoxes};
 
@@ -1267,7 +1268,7 @@ impl Renderer {
             // The parts of a clipping path in its own colors: those without a 3D effect of their own
             // separate here.
             for part in [&mut background, &mut fill, &mut stroke].into_iter().flatten() {
-                if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), true).0.pop() {
+                if let Some(made) = self.separated_arts(f, f.doc, std::slice::from_ref(part), (true, Around::made_from(clip))).0.pop() {
                     *part = made;
                 }
             }
@@ -2030,7 +2031,7 @@ impl Renderer {
                 if !repainted {
                     return (art, kept);
                 }
-                let (mut made, all) = self.separated_arts(f, f.doc, std::slice::from_ref(&art), kept);
+                let (mut made, all) = self.separated_arts(f, f.doc, std::slice::from_ref(&art), (kept, Around::made_from(n)));
                 (made.pop().unwrap_or(art), all)
             });
             if let Some((art, kept)) = placed {
@@ -2051,14 +2052,20 @@ impl Renderer {
     }
 
     /// Whether frame `f` of Separations Preview draws art of the symbol named `symbol` that the paints of
-    /// its instance `n` change before it is separated: 3D art, whose effects shade those paints, or art
-    /// that the instance mixes its paints with. The instance keeps its own colors then
-    /// ([`Self::separates_art`]), and the placed art is separated.
+    /// its instance `n` change before it is separated: 3D art, whose effects shade those paints, art
+    /// that the instance mixes its paints with, or art that overprints, which each paint then does or
+    /// does not. The instance keeps its own colors then ([`Self::separates_art`]), and the placed art is
+    /// separated.
     fn repaints_three_d(&mut self, f: &Frame, n: &Node, symbol: &str) -> bool {
+        let by_symbol = |r: &mut Self| {
+            let inputs = r.doc_inputs(f.doc);
+            let found = inputs.three_d(f.doc);
+            found.symbol(symbol) || found.overprints(symbol)
+        };
         !f.opts.outline
             && f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some())
             && crate::node_checks::repaints_symbol(n)
-            && (vectorcraft_doc::symbol_overrides::mixes_paints(n) || self.doc_inputs(f.doc).three_d(f.doc).symbol(symbol))
+            && (vectorcraft_doc::symbol_overrides::mixes_paints(n) || by_symbol(self))
     }
 
     fn flat_layer_boxes(&self, f: &Frame, n: &Node) -> Option<Arc<[(Rect, f64)]>> {

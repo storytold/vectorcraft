@@ -421,6 +421,13 @@ pub struct NodeExtras {
     /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
     /// print plate. Brush evaluation separates it for the sampled brush strokes.
     pub plate_repeater_color: Option<Box<vectorcraft_color::Paint>>,
+    /// As the root of a symbol's art that overprints, in a document prepared for Overprint Preview,
+    /// Separations Preview or output with simulated overprints: how its overprints were prepared, for the
+    /// instances that repaint it. Documents do not save it.
+    pub overprint_judge: Option<crate::overprint::OverprintJudge>,
+    /// In a document prepared for Separations Preview, what happens to the overprinting paints without ink in the
+    /// art made from this object, where its surroundings decide. Documents do not save it.
+    pub inkless_overprints: Option<crate::overprint::InklessOverprints>,
     /// Source and rebased stroke geometry for brush seeds in mounted output.
     pub mounted_stroke_path: Option<std::sync::Arc<(craft_geom::BezPath, craft_geom::BezPath)>>,
     /// Original transform of text and symbol instances in mounted output.
@@ -631,6 +638,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     plate_override_fills: None,
     plate_stain: None,
     plate_repeater_color: None,
+    overprint_judge: None,
+    inkless_overprints: None,
     mounted_stroke_path: None,
     mounted_source_xf: None,
     mounted_live_source: None,

@@ -1425,6 +1425,16 @@ impl BrushLookup {
         self.resolved_stroke(doc, stroke).is_some_and(|(brush, stroke)| brush.marks_overprint(doc, n, &stroke, discards_white))
     }
 
+    /// Whether the marks of the brush that `stroke` of `n` draws with can decide how it overprints
+    /// ([`Self::marks_overprint`]), also when the stroke is drawn in another size. Art that holds a blend with
+    /// Specified Distance, whose steps depend on that size, counts.
+    pub fn marks_can_overprint(&self, doc: &Document, n: &Node, stroke: &StrokeLayer, discards_white: &mut dyn FnMut(&Paint) -> bool) -> bool {
+        self.resolved_stroke(doc, stroke).is_some_and(|(brush, stroke)| {
+            let mut spaced = ink::SpacedBlends::of(doc);
+            brush.art().into_iter().any(|tile| spaced.are_in(tile)) || brush.marks_overprint(doc, n, &stroke, discards_white)
+        })
+    }
+
     /// [`Brush::art_along`] for the stroke's brush; `None` without one.
     pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
