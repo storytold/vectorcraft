@@ -1092,6 +1092,21 @@ fn a_members_offset_path_applies_before_its_painted_groups_copies() {
     assert_eq!(diff, 0, "{diff} pixels differ");
 }
 
+/// Pixels (of 200×200) whose color in `after` is not between those that they and the pixels around them have in
+/// `before`, give or take 64 levels. Images that are drawn between whole pixels change the smoothed edges of a shadow
+/// by less. A shadow offset by half as much leaves a strip of such pixels along the letters.
+fn strays(before: &vectorcraft_render::Rendered, after: &vectorcraft_render::Rendered) -> usize {
+    let stray = |x: u32, y: u32| {
+        let around: Vec<_> = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).map(|(u, v)| before.pixel(u, v)).collect();
+        after.pixel(x, y).iter().enumerate().any(|(i, q)| {
+            let least = around.iter().map(|p| p[i]).min().unwrap();
+            let most = around.iter().map(|p| p[i]).max().unwrap();
+            *q < least.saturating_sub(64) || *q > most.saturating_add(64)
+        })
+    };
+    (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| stray(x, y)).count()
+}
+
 /// Each copy of type's Transform effect draws the drop shadow listed before the effect under
 /// itself, scaled with it, and Expand Appearance keeps those shadows: the type's copy, scaled 200 %
 /// and moved 80 pt down, has its shadow 40 pt to the right of its letters rather than the type's
@@ -1118,9 +1133,8 @@ fn each_copys_shadow_on_type_expands_as_the_canvas_draws_it() {
     let (x, y) = red.expect("the copy");
     assert_eq!(before.pixel(x + 38, y), [0, 255, 0, 255], "the copy's shadow, 40 pt to the right of ({x}, {y})");
     run(&mut s, "effect.expandAppearance", json!({}));
-    let after = render(&s);
-    let diff = differing(&before, &after, 64);
-    assert_eq!(diff, 0, "{diff} pixels differ");
+    let diff = strays(&before, &render(&s));
+    assert_eq!(diff, 0, "{diff} pixels have a color that was not beside them");
 }
 
 /// The drop shadow of a stroke of type's own falls on the characters when the stroke is above them
@@ -1286,19 +1300,7 @@ fn a_types_shadow_beside_that_of_its_fill_expands_scaled_by_a_later_transform() 
     let mut live = 0;
     selected(&s).walk(&mut |n| live += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>());
     assert_eq!(live, 0, "the shadows became images");
-    let after = render(&s);
-    // The images are drawn between whole pixels, which changes the smoothed edges of the shadows. Each pixel
-    // keeps a color between those that it and the pixels around it had. A shadow offset by half as much
-    // would break that in a strip along the letters.
-    let strays = |x: u32, y: u32| {
-        let around: Vec<_> = (y - 1..=y + 1).flat_map(|v| (x - 1..=x + 1).map(move |u| (u, v))).map(|(u, v)| before.pixel(u, v)).collect();
-        after.pixel(x, y).iter().enumerate().any(|(i, q)| {
-            let least = around.iter().map(|p| p[i]).min().unwrap();
-            let most = around.iter().map(|p| p[i]).max().unwrap();
-            *q < least.saturating_sub(64) || *q > most.saturating_add(64)
-        })
-    };
-    let diff = (1..199).flat_map(|y| (1..199).map(move |x| (x, y))).filter(|&(x, y)| strays(x, y)).count();
+    let diff = strays(&before, &render(&s));
     assert_eq!(diff, 0, "{diff} pixels have a color that was not beside them");
 }
 
