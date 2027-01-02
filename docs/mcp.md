@@ -19157,11 +19157,11 @@ Every switch is on by default, and the tool draws as it did before the options e
 The Curvature tool edits any selected path, whatever drew it, keeping its shape except where edited (#798). Each edit
 is one undo step and leaves the anchor it edited direct-selected (the tool's current point):
 `path.curvatureEdit {id, subpath?, op, …}` answers `{anchor}`. `op: "move"` with `anchor`, `x`, `y` moves a point and
-curves its adjacent segments. The Curvature tool also passes `reflow: true` when dragging an existing path point. This turns
-the handles of the neighboring smooth points, so the curve adapts past them while their positions stay fixed.
-The default command and edits to live shapes keep the neighboring handle directions and the segments beyond them.
-`op: "insert"` with `segment`, `t` adds a smooth point there without changing the shape (with `x`, `y` it is then
-moved there: the tool's click-and-drag on a segment). `op: "extend"` with `x`, `y` goes on from the `end` (default)
+curves its adjacent segments; `op: "insert"` with `segment`, `t` adds a smooth point there without changing the shape (with
+`x`, `y` it is then moved there: the tool's click-and-drag on a segment). With `reflow: true`, move and insert re-solve each
+run of the Curvature tool's smooth points with a cubic spline, blending from the old handles by drag distance so a small drag
+stays continuous and far segments relax too. Move and insert default to local edits that keep the neighboring handle
+directions and the segments beyond them. Live shapes always edit locally: insert and move keep the other anchors' handles. `op: "extend"` with `x`, `y` goes on from the `end` (default)
 or the `start` of an open subpath (the new end curves into the path unless `corner` is true), and `op: "close"` closes it from that end; `from` says how the old end bends into
 the new segment: `"keep"` (default) keeps its curve, `"smooth"` curves it through its neighbours (a point the tool
 placed), `"corner"` leaves it without handles. Double-click, or Alt-click on any point but an end of an open subpath,

@@ -60,7 +60,9 @@ enum CurvatureOp {
 }
 
 pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
-    use vectorcraft_tools::draw2::{EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow};
+    use vectorcraft_tools::draw2::{
+        EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_insert_move, curvature_move, curvature_move_reflow,
+    };
     const C: &str = "path.curvatureEdit";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
@@ -105,11 +107,20 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
             CurvatureOp::Move(ai, q) => curvature_move(sp, ai, q).then_some(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?,
             CurvatureOp::Insert(seg, t, q) => {
-                let ai = curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?;
-                if let Some(q) = q {
-                    curvature_move(sp, ai, q);
+                if reflow && !live_shape {
+                    match q {
+                        Some(q) => curvature_insert_move(sp, seg, t, q).ok_or_else(|| EngineError::Other("no such segment".into()))?,
+                        None => curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?,
+                    }
+                } else {
+                    let ai = curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?;
+                    if let Some(q) = q
+                        && !curvature_move(sp, ai, q)
+                    {
+                        return Err(EngineError::Other("no such anchor".into()));
+                    }
+                    ai
                 }
-                ai
             }
             CurvatureOp::Extend(q) => {
                 curvature_extend(sp, start, q, how, corner);

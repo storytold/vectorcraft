@@ -1993,6 +1993,27 @@ fn dragging_an_existing_curvature_point_reflows_the_bend_in_one_undo_step() {
     assert_eq!(path(&s, id).subpaths[0], after);
 }
 
+/// Dragging a newly inserted point on a Curvature path reflows the existing curvature points of
+/// the run too, far from the insertion, in one undo step.
+#[test]
+fn dragging_a_new_curvature_point_reflows_existing_points_far_away() {
+    let mut s = session();
+    let points = [(100, 300), (170, 180), (260, 260), (350, 150), (460, 260), (560, 180)];
+    let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x": x, "y": y})).collect();
+    let id = NodeId(s.execute("path.curvature", &json!({"points": points})).unwrap()["id"].as_u64().unwrap());
+    let before = path(&s, id).subpaths[0].clone();
+    s.select_tool("curvature", view()).unwrap();
+    let on = kurbo::ParamCurve::eval(&before.segment(2), 0.5);
+    assert_eq!(gesture(&mut s, &[(on.x, on.y), (on.x + 25.0, on.y + 60.0), (on.x + 40.0, on.y + 90.0)], Mods::default()), 1);
+    let after = path(&s, id).subpaths[0].clone();
+    assert_eq!(after.anchors.len(), before.anchors.len() + 1);
+    assert!(near(after.anchors[3].p, Point::new(on.x + 40.0, on.y + 90.0)));
+    assert_ne!(after.anchors[1].h_in, before.anchors[1].h_in, "an existing point far before the insertion relaxes");
+    assert_ne!(after.anchors[5].h_in, before.anchors[4].h_in, "an existing point far after the insertion relaxes");
+    assert_ne!(after.segment(0), before.segment(0), "a far segment before the insertion changes");
+    assert_ne!(after.segment(5), before.segment(4), "a far segment after the insertion changes");
+}
+
 #[test]
 fn add_and_delete_anchor_tools() {
     let mut s = session();
@@ -5771,6 +5792,57 @@ fn curvature_edit_refuses_a_subpath_that_is_not_a_whole_number() {
     let p = json!({"id": id.0, "op": "move", "anchor": 1, "x": 200, "y": 150});
     refuses_an_index_that_is_not_whole(&mut s, "path.curvatureEdit", &p, "subpath");
     edits_the_subpath_given(&mut s, "path.curvatureEdit", &p, id);
+}
+
+/// `path.curvatureEdit` refuses an out-of-range segment without an arithmetic overflow, including
+/// 18446744073709551615, and leaves the document and history unchanged.
+#[test]
+fn curvature_edit_refuses_an_out_of_range_segment() {
+    let mut s = session();
+    let id = curve(&mut s);
+    for segment in [99_u64, 18446744073709551615] {
+        let p = json!({"id": id.0, "op": "insert", "segment": segment, "t": 0.5, "x": 150, "y": 160});
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_steps(&s);
+        let r = s.execute("path.curvatureEdit", &p);
+        assert!(matches!(&r, Err(EngineError::Other(msg)) if msg == "no such segment"), "{p}: {r:?}");
+        assert!(s.doc().unwrap().doc == before, "{p} changed the document");
+        assert_eq!(undo_steps(&s), undo, "{p} left an undo step");
+    }
+}
+
+/// `path.curvatureEdit` inserts and moves locally by default, keeping far handles, and reflows the
+/// run only when `reflow` is true.
+#[test]
+fn curvature_insert_reflows_only_when_asked() {
+    let mut s = session();
+    let points: Vec<_> =
+        [(100, 300), (170, 180), (260, 260), (350, 150), (460, 260), (560, 180)].iter().map(|&(x, y)| json!({"x": x, "y": y})).collect();
+    let make = |s: &mut Session| NodeId(s.execute("path.curvature", &json!({"points": points})).unwrap()["id"].as_u64().unwrap());
+    let id = make(&mut s);
+    let before = path(&s, id).subpaths[0].clone();
+    let on = kurbo::ParamCurve::eval(&before.segment(2), 0.5);
+    let q = Point::new(on.x + 30.0, on.y + 70.0);
+    let insert = |reflow: Option<bool>| {
+        let mut p = json!({"id": id.0, "op": "insert", "segment": 2, "t": 0.5, "x": q.x, "y": q.y});
+        if let Some(reflow) = reflow {
+            p["reflow"] = json!(reflow);
+        }
+        p
+    };
+    s.execute("path.curvatureEdit", &insert(None)).unwrap();
+    let local = path(&s, id).subpaths[0].clone();
+    assert_eq!(local.anchors.len(), before.anchors.len() + 1);
+    assert_eq!(local.anchors[1].h_in, before.anchors[1].h_in, "a far anchor keeps its handle");
+    assert_eq!(local.anchors[1].h_out, before.anchors[1].h_out);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("path.curvatureEdit", &insert(Some(false))).unwrap();
+    assert_eq!(path(&s, id).subpaths[0], local, "false is local too");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("path.curvatureEdit", &insert(Some(true))).unwrap();
+    let reflowed = path(&s, id).subpaths[0].clone();
+    assert_ne!(reflowed.anchors[1].h_in, before.anchors[1].h_in, "a far anchor relaxes with reflow");
+    assert_ne!(reflowed.segment(0), before.segment(0));
 }
 
 #[test]

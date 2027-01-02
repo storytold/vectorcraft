@@ -3152,6 +3152,52 @@ fn canceling_a_drawing_group_keeps_a_batch_preference_change_before_switching_do
     assert_eq!(replay.prefs.select_newly_drawn_objects, s.prefs.select_newly_drawn_objects);
 }
 
+/// Switching from the Pen to the Curvature tool clears the Pen's automatic endpoint pick while
+/// keeping the drawn path selected: a click on a segment inserts a point and a drag on that point
+/// edits it instead of extending the path from the last Pen anchor.
+#[test]
+fn switching_from_the_pen_to_curvature_edits_the_path_instead_of_extending_it() {
+    let mut s = new_doc();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 300.0), (200.0, 200.0), (300.0, 300.0)]);
+    let path = newest(&s);
+    assert_eq!(selected(&s), [path]);
+    assert_eq!(s.doc().unwrap().selection.pen_endpoint.0, Some((path, (0, 2))));
+
+    s.select_tool("curvature", view()).unwrap();
+    let selection = &s.doc().unwrap().selection;
+    assert_eq!(selection.objects, [path]);
+    assert_eq!(selection.pen_endpoint.0, Some((path, (0, 2))), "the Pen endpoint pick stays");
+
+    // A click on a segment adds a point; the path does not extend.
+    gesture(&mut s, NONE, &[(PointerKind::Down, 150.0, 250.0), (PointerKind::Up, 150.0, 250.0)]);
+    let anchors = |s: &Session| s.doc().unwrap().doc.node(path).and_then(|n| n.path_data()).map(|p| p.subpaths[0].anchors.clone()).unwrap();
+    assert_eq!(anchors(&s).len(), 4, "the click inserts a point");
+    assert!(anchors(&s)[1].p.distance(Point::new(150.0, 250.0)) < 1e-6);
+
+    // Dragging the new point edits it, and the path still has four anchors.
+    gesture(&mut s, NONE, &[(PointerKind::Down, 150.0, 250.0), (PointerKind::Drag, 150.0, 320.0), (PointerKind::Up, 150.0, 320.0)]);
+    assert_eq!(anchors(&s).len(), 4);
+    assert!(anchors(&s)[1].p.distance(Point::new(150.0, 320.0)) < 1e-6);
+    assert_eq!(selected(&s), [path]);
+}
+
+/// Pen Escape leaves the automatic endpoint pick on the last anchor; Delete then removes only that
+/// anchor, not the whole path.
+#[test]
+fn pen_escape_then_delete_removes_only_the_last_anchor() {
+    let mut s = new_doc();
+    s.select_tool("pen", view()).unwrap();
+    pen_clicks(&mut s, &[(100.0, 300.0), (200.0, 200.0), (300.0, 300.0)]);
+    let path = newest(&s);
+    s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+    // The app's Delete shortcut clears the selected anchor when the Pen does not claim the key.
+    s.execute("edit.clear", &json!({})).unwrap();
+    let sp = &s.doc().unwrap().doc.node(path).and_then(|n| n.path_data()).unwrap().subpaths[0];
+    assert_eq!(sp.anchors.len(), 2, "only the last anchor is removed");
+    assert!(sp.anchors.iter().all(|a| a.p.distance(Point::new(300.0, 300.0)) > 1.0));
+}
+
 /// The Curvature tool: Enter, or a click on the first point that closes the path, ends the path;
 /// with the preference off the selection from before it comes back.
 #[test]
