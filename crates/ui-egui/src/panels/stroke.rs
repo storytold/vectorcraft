@@ -220,10 +220,23 @@ const ARROW_ALIGN: [(ArrowAlign, &str, &str, &str); 2] = [
     (ArrowAlign::Tip, "tip", "dc-arrow-tip", tl_later!("Tip on the end point")),
 ];
 
+/// Whether any edited stroke has an arrowhead at an end.
+fn any_arrowhead(mixed: &StrokeMixed) -> bool {
+    mixed.has_arrowhead.0 || mixed.has_arrowhead.1
+}
+
 /// Whether the first selected object has no stroke and another selected one has a stroke with an arrowhead. The
 /// alignment and the scales of that arrowhead then show no value.
 fn head_without_shown_stroke(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> bool {
-    st.is_none() && mixed.any_arrowhead
+    st.is_none() && any_arrowhead(mixed)
+}
+
+/// The start and end arrowhead that the selects show, each mixed while the edited strokes differ in it or only an
+/// object after the first, which has no stroke, has one there.
+fn shown_arrowheads(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> [Mixed<Option<Arrowhead>>; 2] {
+    let start = (mixed.start_arrow, mixed.has_arrowhead.0, st.and_then(|s| s.start_arrow.clone()));
+    let end = (mixed.end_arrow, mixed.has_arrowhead.1, st.and_then(|s| s.end_arrow.clone()));
+    [start, end].map(|(differs, any, head)| if differs || (any && st.is_none()) { Mixed::Mixed } else { Mixed::Same(head) })
 }
 
 /// Which Align button is on (none while the edited strokes differ in it or [`head_without_shown_stroke`] holds), and
@@ -235,7 +248,7 @@ fn arrow_align_state(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> (Mixed<Ar
     } else {
         Mixed::Same(st.map(|s| s.arrow_align).unwrap_or_default())
     };
-    let has_head = mixed.any_arrowhead || st.is_some_and(|s| s.start_arrow.is_some() || s.end_arrow.is_some());
+    let has_head = any_arrowhead(mixed) || st.is_some_and(|s| s.start_arrow.is_some() || s.end_arrow.is_some());
     (align, has_head)
 }
 
@@ -1073,7 +1086,8 @@ fn typed_scales(ends: [Mixed<Option<f64>>; 2]) -> Option<[Option<f64>; 2]> {
 
 /// The arrowhead rows for the shown stroke `st`: the start and end heads with Swap, the two scales with their link, and
 /// the alignment. A head and the alignment show mixed, and a scale shows blank, while `mixed` says that the edited
-/// strokes differ in it. `target` is the current edit target used to track scale gestures.
+/// strokes differ in it, or that one has a head while `st` is `None`. `target` is the current edit target used to track
+/// scale gestures.
 fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, mixed: &StrokeMixed, target: EditTarget) {
     let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
     let scale_target = gesture_target(&mut gesture, target.clone());
@@ -1086,11 +1100,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, m
             Entry::new(a, name)
         })
         .collect();
-    let head_of = |differs: bool, head: Option<Arrowhead>| if differs { Mixed::Mixed } else { Mixed::Same(head) };
-    let heads = [
-        (head_of(mixed.start_arrow, st.and_then(|s| s.start_arrow.clone())), true, tl!("Start arrowhead"), "startArrow"),
-        (head_of(mixed.end_arrow, st.and_then(|s| s.end_arrow.clone())), false, tl!("End arrowhead"), "endArrow"),
-    ];
+    let [start_head, end_head] = shown_arrowheads(st, mixed);
+    let heads = [(start_head, true, tl!("Start arrowhead"), "startArrow"), (end_head, false, tl!("End arrowhead"), "endArrow")];
     Field::new(tl!("Arrowheads")).show(ui, |ui, _| {
         // The two heads share the width the Swap button leaves, on one line.
         Grid::new(&ARROWHEAD_COLUMNS).sizing(Sizing::FillWidth).show(ui, |ui, _| {
@@ -1124,7 +1135,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, m
                 apply_control(app, key, &out.events, |app, a| set(app, json!({ key: a })));
                 updated |= out.events.iter().next().is_some();
             }
-            let can_swap = st.is_some() || mixed.any_arrowhead;
+            let can_swap = st.is_some() || any_arrowhead(mixed);
             let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(can_swap).show(ui);
             if swap.clicked() {
                 super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));
