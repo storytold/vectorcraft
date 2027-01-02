@@ -3918,6 +3918,8 @@ its own, so a closed path stays closed and a shape smaller than one step keeps i
 file and saving it again does not bring back the dropped digits. The embedded preview and the PDF that `pdfCompatible: true` adds show the rounded paths. Without `precision` a save writes the coordinates exactly, and Save does not remember it. A `.ai` file ignores
 `precision`. A save first writes and flushes a temporary file, then renames it over the destination or copies the complete
 content into the destination. The copy path keeps a flushed copy of any existing content before overwriting it.
+In a folder that takes no new file, and on Windows in one where a new file can't be deleted again, the temporary file is
+in the system's temporary folder and its content is copied into the destination, so the save leaves no other file in the folder.
 When a process that ended in a save left files at the names of these files, the save takes the next free name, and the files stay.
 After 100 taken names the save writes its temporary file in the system's temporary folder and copies the content to the destination.
 It fails when that folder has no free name either.
@@ -23126,9 +23128,9 @@ whose shown art lies on it; a hidden object on it is still placed and stays hidd
 they can't be read, as with a PNG cut short by a download or a sync still running, it fails with "the image's pixels
 can't be read" and places nothing; `clipboard.importImage` fails the same way. A JPEG cut short is placed when its
 pixels still decode. Both keep the decoded pixels (except a CMYK JPEG's) in the image store the renderers share, so the first render
-that draws the image does not decode the file again. `document.open` can open a PNG, JPEG or GIF file that ends early,
+that draws the image does not decode the file again. `document.open` can open a PNG, JPEG, GIF or WebP file that ends early,
 or a PSD file that ends in its merged image, when it can read the header and the samples it needs. A warning says that
-part of the picture may be missing. A GIF cut after its first frame opens without this warning. So does a PSD file
+part of the picture may be missing. A GIF or an animated WebP file cut after its first frame opens without this warning. So does a PSD file
 opened as its layers whose ZIP-compressed merged image ends after the part that is checked: the check unpacks no more of
 it than the decode allowance (see `note` of `links.list`).
 Opaque CMYK PSD/PSB merged images retain their 8-bit or 16-bit ink samples, CMYK ICC profile, resolution, and
@@ -25566,8 +25568,12 @@ sub-folders) replaces the rows, and `settings: {png: {…}, jpg: {…}, svg: {�
 format its options. On every platform, `/`, `\`, `:`, `<`, `>`, `"`, `|`, `?`, `*` and control characters from a
 prefix, a suffix, a name pattern or an item's name become `-` in file and folder names, a folder name ends without
 periods or spaces, and a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `COM¹` to `COM³`, `LPT1` to `LPT9`, `LPT¹` to `LPT³`) that
-is the whole name or comes before its first period gets a `-` after it (`CON-.png`). When a row's file would take a
-name another row's file already has, compared without case (two PNG rows with different backgrounds and no suffix, or
+is the whole name or comes before its first period gets a `-` after it (`CON-.png`). In the name of an artboard or
+another item, other characters that are no letter, digit, `-`, `_` or `.` become `-` too. A combining mark (an accent,
+a vowel sign or a virama) after a letter or a digit stays, and so does a zero-width joiner or non-joiner between two
+letters, so `हिन्दी` gives `हिन्दी.png`. The files of an export per artboard, of web slices, of libraries and of
+packaged fonts keep these marks and joiners in the same way. When a row's file would take a
+name another row's file already has, compared without case and with a composed and a decomposed accent as the same (two PNG rows with different backgrounds and no suffix, or
 with sizes that round to one suffix, such as `1.2341x` and `1.2344x`),
 the later file is written as `-2`, `-3`… (`Artboard-1-2.png`) and listed under that name in `files`. Two rows write
 one file when they have the same format, suffix, options, and size and use the same file name and folder. A scale from
@@ -36646,6 +36652,10 @@ An automation-root denial, an encoding failure, an error retaining recovery copi
 file that another program holds open (on Windows) do not use this code. Choose a writable destination and explicitly save there; automation never
 opens the fallback Save As panel. Failed saves keep the original document path and modified
 state; multi-file saves and exports may already have written other output files.
+
+A save, a copy or an export to a path that ends in a slash, `.` or `..`, or that is a folder, is refused with
+`<path>: this is a folder: give the path of a file` and writes nothing. A name without a slash at its end is still completed
+where the command adds an extension or an artboard's name to it.
 
 A save or an export over the document's own file (`save_file`, `export` and the commands behind them) returns
 `CHANGED_ON_DISK: <reason>` when another program changed that file since VectorCraft read or wrote it. The path can also
