@@ -4141,7 +4141,8 @@ fn the_control_bar_shows_settings_for_an_envelope_anywhere_in_the_selection() {
         [("Envelope Options", Role::BUTTON), ("Bend", Role::SPIN_BUTTON), ("Rows", Role::SPIN_BUTTON), ("Reset", Role::BUTTON)]
             .map(|(name, role)| bar.shows_role(name, role))
     };
-    assert_eq!(shown(&bar), [false; 4], "no envelope");
+    // A live rectangle has a Reset button of its own, for its corners and its arc.
+    assert_eq!(shown(&bar), [false, false, false, true], "no envelope");
     for (ids, want) in [
         (vec![mesh], [true, false, true, true]),
         (vec![outline], [true, false, false, false]),

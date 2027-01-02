@@ -1264,7 +1264,8 @@ fn an_arrowhead_menu_of_different_strokes_is_mixed_and_sets_its_end_of_each() {
 }
 
 /// The arrowhead Scale fields and the Align buttons are on while any selected stroke has an arrowhead. No Align button
-/// is lit while the strokes differ in the alignment, and a click on either one aligns every stroke in one undo step.
+/// is lit while the strokes differ in the alignment, and a click on either one aligns every stroke in one undo step. The
+/// same controls and Swap are on when the line selected first has no stroke at all.
 #[test]
 fn arrowhead_scale_and_align_count_every_selected_stroke() {
     let (mut app, a, b) = two_lines();
@@ -1296,6 +1297,26 @@ fn arrowhead_scale_and_align_count_every_selected_stroke() {
     p.app().run("select.set", json!({"ids": [a.0]})).unwrap();
     p.frame();
     assert_eq!(enabled(&p), ([false; 2], [false; 2]), "the first line has no head");
+
+    // Without a stroke, the first line gives the buttons no alignment and the fields no scale.
+    let index = p.app().session.active().unwrap().doc.node(a).unwrap().appearance.items.iter().position(|item| !item.is_fill()).unwrap();
+    p.app().run("appearance.removeItem", json!({"index": index, "ids": [a.0]})).unwrap();
+    let stroke = |p: &Panel| p.app().session.active().unwrap().doc.node(a).unwrap().appearance.stroke().map(|st| st.arrow_align);
+    let swap = |p: &Panel| p.enabled("Swap start and end arrowheads");
+    for (ids, on) in [([b.0, a.0], [false, true]), ([a.0, b.0], [false; 2])] {
+        p.app().run("select.set", json!({ "ids": ids })).unwrap();
+        p.frame();
+        assert_eq!(stroke(&p), None);
+        assert_eq!((enabled(&p), swap(&p), lit(&p)), (([true; 2], [true; 2]), true, on), "{ids:?}");
+    }
+    let count = undo_steps(&p.app());
+    p.click_role(extend, Role::RADIO_BUTTON);
+    assert_eq!((state(&p), lit(&p)), (([ArrowAlign::Extend; 2], count + 1), [true, false]), "a click aligns both lines");
+    p.app().run("edit.undo", json!({})).unwrap();
+    p.app().run("stroke.set", json!({"ids": [b.0], "startArrow": null})).unwrap();
+    p.frame();
+    assert_eq!(stroke(&p), None);
+    assert_eq!((enabled(&p), swap(&p)), (([false; 2], [false; 2]), false), "no line has a head");
 }
 
 /// The ids of the width profiles of `lines`, and how many undo steps there are.

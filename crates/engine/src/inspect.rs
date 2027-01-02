@@ -591,10 +591,12 @@ pub struct StrokeMixed {
     pub miter_limit: bool,
     pub align: bool,
     pub dash: bool,
-    /// The arrowhead at the start. Where it differs, at least one stroke has one.
+    /// The arrowhead at the start.
     pub start_arrow: bool,
-    /// The arrowhead at the end. Where it differs, at least one stroke has one.
+    /// The arrowhead at the end.
     pub end_arrow: bool,
+    /// Whether any of the strokes has an arrowhead at an end, also when it is the only stroke.
+    pub any_arrowhead: bool,
     /// The arrowhead scale at the start and at the end.
     pub arrow_scale: (bool, bool),
     /// Where the arrowheads sit on the ends of the path.
