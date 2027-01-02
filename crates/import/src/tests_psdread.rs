@@ -267,27 +267,29 @@ fn the_kept_png_holds_the_clipping_path_within_bounds() {
 }
 
 /// The merged image of an RGB file, PSD and PSB, 8 and 16 bits, with and without transparency, and
-/// of an Indexed one keeps the file's color numbers and carries the profile the file embeds.
+/// of an Indexed one keeps the file's color numbers and carries the profile the file embeds, one
+/// with a perceptual table alone included.
 #[test]
 fn rgb_merged_images_carry_the_embedded_profile() {
-    let icc = swapped_rgb_profile();
-    let r = icc_resource(&icc);
     let flat: [&[u8]; 3] = [&[200], &[40], &[90]];
     let wide: [&[u8]; 3] = [&[200, 200], &[40, 40], &[90, 90]];
     let clear: [&[u8]; 4] = [&[200], &[40], &[90], &[255]];
     let mut palette = vec![0; 768];
     (palette[1], palette[257], palette[513]) = (200, 40, 90);
-    let files = [
-        ("PSD", psd(1, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
-        ("PSB", psd(2, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
-        ("16 bits", psd(1, 3, (1, 1), 16, 3, &[], &r, &[], &raw(&wide))),
-        ("transparency", psd(1, 4, (1, 1), 8, 3, &[], &r, &layer_count(-1, false), &raw(&clear))),
-        ("Indexed", psd(1, 1, (1, 1), 8, 2, &palette, &r, &[], &raw(&[&[1]]))),
-    ];
-    for (what, f) in files {
-        let (stored, px) = tagged_png(&raster_image(&f).unwrap().blob);
-        assert!(stored.as_ref() == Some(&icc), "{what}: carries the profile");
-        assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "{what}: keeps the numbers");
+    for (profile, icc) in [("curves", swapped_rgb_profile()), ("a perceptual table", perceptual_only(one_way_rgb_profile()))] {
+        let r = icc_resource(&icc);
+        let files = [
+            ("PSD", psd(1, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
+            ("PSB", psd(2, 3, (1, 1), 8, 3, &[], &r, &[], &raw(&flat))),
+            ("16 bits", psd(1, 3, (1, 1), 16, 3, &[], &r, &[], &raw(&wide))),
+            ("transparency", psd(1, 4, (1, 1), 8, 3, &[], &r, &layer_count(-1, false), &raw(&clear))),
+            ("Indexed", psd(1, 1, (1, 1), 8, 2, &palette, &r, &[], &raw(&[&[1]]))),
+        ];
+        for (what, f) in files {
+            let (stored, px) = tagged_png(&raster_image(&f).unwrap().blob);
+            assert!(stored.as_ref() == Some(&icc), "{what}, {profile}: carries the profile");
+            assert_eq!(px.get_pixel(0, 0).0, [200, 40, 90, 255], "{what}, {profile}: keeps the numbers");
+        }
     }
 }
 
@@ -373,7 +375,8 @@ fn thirty_two_bit_colors_keep_the_primaries_of_the_profile() {
     let len = icc.len() as u32;
     icc[..4].copy_from_slice(&len.to_be_bytes());
     let original = IccProfile::from_bytes(None, &icc).unwrap();
-    assert!(original.to_srgb(&[1.0; 3], Intent::RelativeColorimetric).is_none(), "the perceptual table cannot serve the relative intent");
+    let [red, green, blue] = original.to_srgb(&[0.5; 3], Intent::RelativeColorimetric).unwrap();
+    assert!(red.max(green).max(blue) < 0.1, "the perceptual table shows a gray as black: {red}, {green}, {blue}");
     let (rebuilt, px) = read(&rgb(&icc_resource(&icc)));
     assert_eq!(px, plain, "the encoded samples");
     let got = shown(&rebuilt.expect("a profile rebuilt from the colorants"), px);
@@ -508,11 +511,11 @@ fn the_embedded_cmyk_profile_is_read_once() {
     assert_eq!(std::sync::Arc::strong_count(&profile), held - 1);
 }
 
-/// A CMYK profile that nothing converts into can't show the inks of a merged image that comes in as
-/// RGB, and the image says so. A readable profile with trailing padding also gives a note on
-/// conversion. An image that keeps its inks carries either profile with no note. Even under Convert
-/// to Working Space, the reader keeps a well-formed profile that exceeds the color engine's size
-/// limit and warns about it.
+/// A CMYK profile without a table from inks to colors can't show the inks of a merged image that comes
+/// in as RGB, and the image says so. One that nothing converts into shows them. A readable profile with
+/// trailing padding also gives a note on conversion. An image that keeps its inks carries each of these
+/// profiles with no note. Even under Convert to Working Space, the reader keeps a well-formed profile
+/// that exceeds the color engine's size limit and warns about it.
 /// A damaged profile is left out with a note, also one whose only fault is a tag listed twice.
 #[test]
 fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
@@ -520,11 +523,24 @@ fn a_cmyk_profile_that_cannot_convert_the_inks_is_noted() {
 
     let planes: [&[u8]; 5] = [&[0], &[255], &[255], &[255], &[128]];
     let make = |icc: &[u8]| psd(1, 5, (1, 1), 8, 4, &[], &icc_resource(icc), &layer_count(-1, false), &raw(&planes));
-    assert_eq!(raster_image(&make(&one_way_ink_profile())).unwrap().note.as_deref(), Some(psdread::UNUSABLE_INK_PROFILE));
-    assert_eq!(raster_image(&make(&black_ink_only_profile())).unwrap().note, None);
+    let img = raster_image(&make(&colorless_ink_profile())).unwrap();
+    assert_eq!(
+        img.note.as_deref(),
+        Some("the CMYK profile the file embeds can't convert its inks to sRGB, so the inks read as RGB were converted through the color settings")
+    );
+    let cyan = tagged_png(&img.blob).1.get_pixel(0, 0).0;
+    assert!(cyan[0] < 128, "cyan in the active settings: {cyan:?}");
+    for icc in [one_way_ink_profile(), black_ink_only_profile()] {
+        let img = raster_image(&make(&icc)).unwrap();
+        assert_eq!(img.note, None);
+        let cyan = tagged_png(&img.blob).1.get_pixel(0, 0).0;
+        assert!(near(cyan, [255, 255, 255, 128], 1), "the profile's cyan prints nothing: {cyan:?}");
+    }
     let opaque = |icc: &[u8]| psd(1, 4, (1, 1), 8, 4, &[], &icc_resource(icc), &[], &raw(&planes[..4]));
-    let img = raster_image(&opaque(&one_way_ink_profile())).unwrap();
-    assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some(), img.note), (true, true, None));
+    for icc in [colorless_ink_profile(), one_way_ink_profile()] {
+        let img = raster_image(&opaque(&icc)).unwrap();
+        assert_eq!((img.blob.is_cmyk(), img.blob.icc_of_cmyk_image().is_some(), img.note), (true, true, None));
+    }
     let mut padded = black_ink_only_profile();
     padded.extend_from_slice(&[0; 4]);
     let img = raster_image(&opaque(&padded)).unwrap();

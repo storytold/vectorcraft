@@ -20,7 +20,7 @@ use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
 use kurbo::{Affine, BezPath};
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::cmyk::valid_icc;
-use vectorcraft_doc::source_icc::{cmyk_source, source_profile};
+use vectorcraft_doc::source_icc::{cmyk_source_of, source_profile};
 use vectorcraft_doc::{ColorMode, Document};
 
 use crate::import_color::{direct, is_icc_cmyk, items, paints_icc_cmyk, values};
@@ -374,7 +374,7 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
 }
 
 /// The color settings in force with the profile that [`adopt_cmyk`] tags a document with as their CMYK
-/// space, noted as settings that inks went through ([`cmyk_source`]). `None` when the `ICCBased` CMYK
+/// space, noted as settings that inks went through ([`cmyk_source_of`]). `None` when the `ICCBased` CMYK
 /// spaces of `pdf` hold no profile, different ones or one that can't be used, and when the 0-based
 /// `pages` that are imported (`None`: all of them) paint no color in them, on layers that are off too with
 /// `all_layers`. `painted`: they are known to.
@@ -383,7 +383,9 @@ pub(crate) fn cmyk_settings(pdf: &Pdf, pages: Option<&[usize]>, all_layers: bool
     if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf, pages, all_layers)) {
         return None;
     }
-    let through = cmyk_source(Some(&bytes));
+    let own = Some(&bytes[..]).filter(|icc| valid_icc(icc, *b"CMYK")).and_then(|icc| cms::IccProfile::from_bytes(None, icc).ok());
+    // `tag_icc` refuses a profile that colors don't convert into.
+    let through = cmyk_source_of(own.filter(cms::IccProfile::usable).map(Arc::new));
     (!Arc::ptr_eq(&through, &cms::active())).then_some(through)
 }
 

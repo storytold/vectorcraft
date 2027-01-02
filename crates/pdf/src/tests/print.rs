@@ -3098,6 +3098,67 @@ fn composite_print_converts_with_the_retained_printer_profile() {
     });
 }
 
+/// A print job uses a CMYK output profile without tables for the colorimetric intents, and names it
+/// and what it lacks once: where colors are read in it, separated into it or converted to it. The
+/// printer profile isn't used by composite PostScript, and the document's isn't by plates of RGB colors
+/// that are made in another printer profile. A job of spot plates alone uses none.
+#[test]
+fn a_print_job_names_a_cmyk_output_profile_without_colorimetric_tables() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::ColorMode::{Cmyk, Rgb};
+
+    const PRESS: &str = "Print Test Press Without Colorimetric Tables";
+    const SPOT_PRESS: &str = "Spot-Only Test Printer Without A2B1";
+    const WARNING: &str = "the CMYK profile “Print Test Press Without Colorimetric Tables” has no A2B1 or B2A1 table, which an output profile needs for the colorimetric intents";
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let icc = vectorcraft_testkit::icc::without_tables(&full, &[b"A2B1", b"B2A1"]);
+    cms::register_icc(&icc, Some(PRESS.into())).unwrap();
+    let spot_press = vectorcraft_testkit::icc::without_tables(&full, &[b"A2B1"]);
+    cms::register_icc(&spot_press, Some(SPOT_PRESS.into())).unwrap();
+    let (red, inks) = (rgb(1.0, 0.0, 0.0), Paint::solid(Color::cmyk(1.0, 0.0, 0.5, 0.0)));
+    for (what, mode, paint, own, printer, output, postscript, warns) in [
+        ("a CMYK document in the profile", Cmyk, &inks, true, "", "composite", false, true),
+        ("the same in PostScript", Cmyk, &inks, true, "", "composite", true, true),
+        ("the document's and the printer's", Cmyk, &inks, true, PRESS, "separations", false, true),
+        ("only a spot plate", Cmyk, &inks, true, SPOT_PRESS, "separations", false, false),
+        ("only a PostScript spot plate", Cmyk, &inks, true, SPOT_PRESS, "separations", true, false),
+        ("an RGB document of RGB colors", Rgb, &red, true, "", "composite", false, false),
+        ("an RGB document of CMYK colors", Rgb, &inks, true, "", "composite", false, true),
+        ("RGB colors separated into the document's", Rgb, &red, true, "", "separations", false, true),
+        ("RGB colors separated into another", Rgb, &red, true, cms::FOGRA51_CMYK, "separations", false, false),
+        ("the printer's of a composite PDF", Rgb, &red, false, PRESS, "composite", false, true),
+        ("the document's selected as the printer's for a composite PDF", Rgb, &red, true, PRESS, "composite", false, true),
+        ("the printer's of composite PostScript", Rgb, &red, false, PRESS, "composite", true, false),
+        ("the printer's of PostScript plates", Rgb, &red, false, PRESS, "separations", true, true),
+        ("the printer's of plates of the output device", Rgb, &red, false, PRESS, "inRipSeparations", true, true),
+    ] {
+        let mut d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), paint.clone())]);
+        d.color_mode = mode;
+        d.color_profiles.cmyk = own.then(|| PRESS.into());
+        let mut set = json!({"color": {"profile": printer}, "output": {"mode": output}});
+        if printer == SPOT_PRESS {
+            d.swatches.push(Swatch { name: "Varnish".into(), paint: inks.clone(), global: true, spot: true });
+            let varnish = Paint::Solid { color: Color::WHITE, swatch: Some("Varnish".into()), tint: 1.0 };
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::basic(varnish, Paint::None, 0.0));
+            d.insert(Some(d.layers[0].id), 1, art).unwrap();
+            set["output"]["inks"] = json!(cms::PROCESS_PLATES.map(|name| json!({"name": name, "print": false})));
+        }
+        let options = PrintOptions { settings: settings(set), postscript, ..Default::default() };
+        let pv = preview_for_output(&d, &options.settings, postscript).unwrap();
+        if printer == SPOT_PRESS {
+            let plates: Vec<_> = pv.sheets.iter().filter_map(|sheet| sheet.ink.as_deref()).collect();
+            assert_eq!(plates, ["Varnish"], "{what}");
+        }
+        let expected: Vec<&str> = if warns { vec![WARNING] } else { vec![] };
+        let named = |warnings: Vec<String>| warnings.into_iter().filter(|w| w.contains(PRESS) || w.contains(SPOT_PRESS)).collect::<Vec<_>>();
+        assert_eq!(named(pv.warnings), expected, "preview of {what}");
+        let warnings = if postscript { plan(&d, &options).unwrap().warnings } else { print(&d, &options).unwrap().warnings };
+        assert_eq!(named(warnings), expected, "{what}");
+    }
+    assert!(cms::unregister_icc(PRESS));
+    assert!(cms::unregister_icc(SPOT_PRESS));
+}
+
 /// PDF print embeds font subsets (where the font's license allows it) whatever Fonts says: None
 /// and Complete get a note in the print
 /// and its preview, Subset none. PostScript output, which follows Fonts, gets none.

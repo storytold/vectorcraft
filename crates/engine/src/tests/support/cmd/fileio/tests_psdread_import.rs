@@ -98,11 +98,25 @@ pub(super) fn one_way_ink_profile() -> Vec<u8> {
     table_profile(b"prtrCMYKLab ", &[([b"A2B0", b"A2B1"], to_lab)])
 }
 
+/// [`black_ink_only_profile`] without its table to Lab, so its inks have no colors.
+pub(super) fn colorless_ink_profile() -> Vec<u8> {
+    let to_inks = lookup_table(3, 4, [[0, 0, 0, 255].repeat(4), vec![0; 16]].concat());
+    table_profile(b"prtrCMYKLab ", &[([b"B2A0", b"B2A1"], to_inks)])
+}
+
 /// A scanner's RGB profile whose lightness is 100 × red, neutral, whatever green and blue are. It
 /// has no table from Lab, so nothing converts into it.
 pub(crate) fn one_way_rgb_profile() -> Vec<u8> {
     let to_lab = lookup_table(3, 3, [[0, 128, 128].repeat(4), [255, 128, 128].repeat(4)].concat());
     table_profile(b"scnrRGB Lab ", &[([b"A2B0", b"A2B1"], to_lab)])
+}
+
+/// `icc` with the tag of its colorimetric table renamed, which leaves it the perceptual one.
+pub(crate) fn perceptual_only(mut icc: Vec<u8>) -> Vec<u8> {
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    let tag = (0..tags).map(|i| 132 + i * 12).find(|at| icc[*at..].starts_with(b"A2B1")).unwrap();
+    icc[tag..tag + 4].copy_from_slice(b"none");
+    icc
 }
 
 /// A gray profile whose light for a gray number is `curve`: the gamma in 256ths when it holds one

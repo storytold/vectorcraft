@@ -1620,6 +1620,79 @@ fn gray_and_indexed_conversions_without_the_memory_for_the_inks_are_errors() {
     }
 }
 
+/// Six 8-bit samples a pixel: the four inks and two extra samples.
+struct Cmyk6x8;
+
+impl tiff::encoder::colortype::ColorType for Cmyk6x8 {
+    type Inner = u8;
+    const TIFF_VALUE: tiff::tags::PhotometricInterpretation = tiff::tags::PhotometricInterpretation::CMYK;
+    const BITS_PER_SAMPLE: &'static [u16] = &[8; 6];
+    const SAMPLE_FORMAT: &'static [tiff::tags::SampleFormat] = &[tiff::tags::SampleFormat::Uint; 6];
+    fn horizontal_predict(row: &[u8], result: &mut Vec<u8>) {
+        result.extend_from_slice(row);
+    }
+}
+
+/// The commands that change an image's colors refuse a CMYK image whose inks and alpha take more
+/// memory than one image may, also when its inks alone would fit.
+#[test]
+fn a_cmyk_image_without_room_for_its_alpha_is_an_error() {
+    use vectorcraft_doc::cmyk::TooLarge;
+    use vectorcraft_doc::with_max_raster_alloc;
+
+    // Two magenta pixels, with an unnamed extra sample of 9 and an alpha of 128.
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+    let mut image = encoder.new_image::<Cmyk6x8>(2, 1).unwrap();
+    image.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[0u16, 2][..]).unwrap();
+    image.write_data(&[0, 200, 0, 0, 9, 128].repeat(2)).unwrap();
+    let blob = vectorcraft_doc::ImageBlob::new("image/tiff", file.into_inner());
+    // The six samples, the four inks and the alpha of each pixel.
+    let needed = 2 * (6 + 4 + 1);
+    let with_alpha = |room| with_max_raster_alloc(room, || vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).is_ok());
+    assert_eq!([with_alpha(needed), with_alpha(needed - 1)], [true, false]);
+    let inks = with_max_raster_alloc(needed - 1, || blob.cmyk());
+    assert_eq!(inks.map(|inks| inks.data), Some([0, 200, 0, 0].repeat(2)), "the inks alone");
+
+    for (command, params) in
+        [("edit.colors.toGrayscale", json!({})), ("edit.colors.toIndexed", json!({})), ("edit.colors.saturate", json!({"intensity": -50}))]
+    {
+        let mut s = session();
+        let id = place_blob(&mut s, blob.clone());
+        let r = with_max_raster_alloc(needed - 1, || s.execute(command, &params));
+        assert_eq!(r.unwrap_err().to_string(), TooLarge::MESSAGE, "{command}");
+        assert_eq!(image_key(&s, id), "pic", "{command}: the image stays");
+        let r = s.execute(command, &params).unwrap();
+        assert_eq!(r["changed"], 1, "{command}: {r}");
+    }
+}
+
+/// Convert to Indexed Color takes a CMYK image of 32-bit or 64-bit samples by the colors it shows. The
+/// new image declares the resolution its file declares.
+#[test]
+fn convert_to_indexed_color_takes_a_cmyk_image_of_deep_samples() {
+    use tiff::encoder::colortype::{CMYK32, CMYK64};
+    use vectorcraft_color::cms;
+
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    // Magenta, then no ink.
+    let files = [(32, tagged::<CMYK32>(&[0, u32::MAX, 0, 0, 0, 0, 0, 0], &icc)), (64, tagged::<CMYK64>(&[0, u64::MAX, 0, 0, 0, 0, 0, 0], &icc))];
+    for (bits, file) in files {
+        let mut s = session();
+        let id = place_blob(&mut s, file.clone());
+        let shown = cms::with_active(crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc), || vectorcraft_render::cmyk_rgba(&file, false));
+        let (_, _, shown) = shown.unwrap().expect("a CMYK image");
+        let r = s.execute("edit.colors.toIndexed", &json!({"reduction": "adaptive", "dither": "none"})).unwrap();
+        assert_eq!(r["changed"], 1, "{bits} bits: {r}");
+        let new = &s.doc().unwrap().doc.images[&image_key(&s, id)];
+        assert!(new.indexed_png(), "{bits} bits");
+        assert_eq!(vectorcraft_doc::ppi::resolution(&new.bytes), Some((300.0, 150.0)), "{bits} bits: the resolution");
+        let got = pixels(&s, id).concat();
+        assert_eq!(got.len(), 8, "{bits} bits");
+        assert!(got.iter().zip(&shown).all(|(got, shown)| got.abs_diff(*shown) <= 1), "{bits} bits: {got:?}, not {shown:?}");
+    }
+}
+
 /// Convert to CMY takes the black out of a CMYK image of 16-bit or 32-bit samples, also black too
 /// faint for 8-bit inks. The image keeps its ICC profile and the resolution its file declares, and
 /// one without black stays as it is.

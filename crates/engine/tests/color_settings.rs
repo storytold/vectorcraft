@@ -9,11 +9,12 @@ use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_color::{Color, cms};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::colormgmt::{PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
+use vectorcraft_engine::cmd::colormgmt::{CMYK_BPC_WARNING, PROFILES_KEY, ProfileChoice, ProfileIssue, doc_profiles};
 use vectorcraft_engine::cmd::fileio::{KEPT_LINKS, OLD_INK_COLORS};
 use vectorcraft_engine::store::MAX_PRESET_FILE;
 use vectorcraft_render::{RenderOptions, Renderer};
 use vectorcraft_testkit::fixtures::{exec, id_of, rect, select, session};
+use vectorcraft_testkit::icc::without_tables;
 
 /// Part of the warning about an embedded CMYK profile that can't be used.
 // test-lint: allow copied-message an integration test sees only the public API, and the crate keeps this text private
@@ -3721,30 +3722,36 @@ fn b64(bytes: &[u8]) -> String {
 
 /// Color Settings' RGB policy decides what an embedded image with another profile than the
 /// document's becomes: Preserve Embedded Profiles keeps the file, Off keeps the numbers without the
-/// profile, and Convert to Working Space keeps the look with the document's numbers.
+/// profile, and Convert to Working Space keeps the look with the document's numbers. A profile with a
+/// perceptual table alone converts with it.
 #[test]
 fn placing_an_rgb_image_embedded_follows_the_rgb_policy() {
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
-    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
-    let png = green_png(&icc);
-    let (numbers, own) = (GREEN.map(i32::from), green_through(&icc, &cms::working()));
-    assert!((numbers[0] - own[0]).abs() > 10, "the profiles differ: {own:?}");
-    for (policy, stored, shown) in [("preserveEmbedded", numbers, own), ("off", numbers, numbers), ("convert", own, own)] {
-        let mut s = session();
-        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
-        let r = exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&png), "rect": [0, 0, 16, 16]}));
-        assert_eq!(r["warnings"], json!([]), "{policy}");
-        let (blob, pixels, kept) = only_image(&s);
-        assert_eq!(blob.bytes.as_slice() == png.as_slice(), policy == "preserveEmbedded", "{policy}: the file's bytes");
-        assert_eq!(kept.is_some(), policy == "preserveEmbedded", "{policy}: the profile");
-        for px in end_pixels(&pixels) {
-            for (a, b) in px.iter().zip(stored) {
-                assert!((a - b).abs() <= 1, "{policy}: {px:?}, not {stored:?}");
+    let wide = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap();
+    // Linear light in sRGB's primaries: 100 and 160 of 255 are 168 and 208 in sRGB.
+    let perceptual = vectorcraft_testkit::icc::linear_rgb(b"A2B0");
+    let numbers = GREEN.map(i32::from);
+    for (profile, icc, own) in [("curves", &wide[..], green_through(&wide, &cms::working())), ("perceptual", &perceptual, [168, 208, 168])] {
+        let png = green_png(icc);
+        assert!((numbers[0] - own[0]).abs() > 10, "the profiles differ: {own:?}");
+        for (policy, stored, shown) in [("preserveEmbedded", numbers, own), ("off", numbers, numbers), ("convert", own, own)] {
+            let case = format!("{profile}, {policy}");
+            let mut s = session();
+            exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": policy}));
+            let r = exec(&mut s, "file.place", json!({"name": "green.png", "dataBase64": b64(&png), "rect": [0, 0, 16, 16]}));
+            assert_eq!(r["warnings"], json!([]), "{case}");
+            let (blob, pixels, kept) = only_image(&s);
+            assert_eq!(blob.bytes.as_slice() == png.as_slice(), policy == "preserveEmbedded", "{case}: the file's bytes");
+            assert_eq!(kept.is_some(), policy == "preserveEmbedded", "{case}: the profile");
+            for px in end_pixels(&pixels) {
+                for (a, b) in px.iter().zip(stored) {
+                    assert!((a - b).abs() <= 1, "{case}: {px:?}, not {stored:?}");
+                }
             }
+            let got = middle_color(&mut Renderer::new(), &s.doc().unwrap().doc);
+            assert!(near_rgb(got, shown), "{case}: shown as {got:?}, not {shown:?}");
         }
-        let got = middle_color(&mut Renderer::new(), &s.doc().unwrap().doc);
-        assert!(near_rgb(got, shown), "{policy}: shown as {got:?}, not {shown:?}");
     }
 }
 
@@ -6607,13 +6614,11 @@ fn the_question_about_an_image_file_is_about_its_image() {
     // A header that reads as one of a known version, still without a transform.
     let mut empty = broken_cmyk_icc();
     empty[8] = 4;
-    // A press profile without its tables from Lab to inks, so an image's inks can't show through it.
-    let mut one_way = press.to_vec();
-    let tags = u32::from_be_bytes(one_way[128..132].try_into().unwrap()) as usize;
-    for tag in one_way[132..132 + tags * 12].as_chunks_mut::<12>().0.iter_mut().filter(|tag| tag.starts_with(b"B2A")) {
-        tag[0] = b'x';
-    }
-    assert!(one_way != *press && !cms::IccProfile::from_bytes(None, &one_way).unwrap().usable());
+    // An image's inks show through a press profile without its tables from Lab to inks, and not through
+    // one without its tables from inks to Lab.
+    let one_way = without_tables(&press, &[b"B2A0", b"B2A1", b"B2A2"]);
+    let colorless = without_tables(&press, &[b"A2B0", b"A2B1", b"A2B2"]);
+    assert_eq!([&one_way, &colorless].map(|icc| cms::IccProfile::from_bytes(None, icc).unwrap().usable()), [false; 2]);
     let [_, (_, one_way_jpeg), _] = magenta_cmyk_files(&one_way);
     let name_of = |icc: &[u8]| Some(cms::IccProfile::from_bytes(None, icc).unwrap().name);
     let (mismatch, missing) = (ProfileIssue::Mismatch, ProfileIssue::Missing);
@@ -6651,8 +6656,9 @@ fn the_question_about_an_image_file_is_about_its_image() {
         ("plain.tif", magenta_cmyk_tiff(None), Some((missing, Cmyk, None, "leave"))),
         ("broken.tif", magenta_cmyk_tiff(Some(&broken_cmyk_icc())), Some((missing, Cmyk, None, "leave"))),
         ("empty.tif", magenta_cmyk_tiff(Some(&empty)), Some((missing, Cmyk, None, "leave"))),
-        ("one-way.tif", magenta_cmyk_tiff(Some(&one_way)), Some((missing, Cmyk, None, "leave"))),
-        ("one-way.jpg", one_way_jpeg, Some((missing, Cmyk, None, "leave"))),
+        ("one-way.tif", magenta_cmyk_tiff(Some(&one_way)), Some((mismatch, Cmyk, name_of(&one_way), "discard"))),
+        ("one-way.jpg", one_way_jpeg, Some((mismatch, Cmyk, name_of(&one_way), "discard"))),
+        ("colorless.tif", magenta_cmyk_tiff(Some(&colorless)), Some((missing, Cmyk, None, "leave"))),
         ("see-through.tif", see_through, None),
         ("thumbnail.tif", after_a_thumbnail(untagged_tiff), Some((missing, Rgb, None, "assignWorking"))),
         ("wide-thumbnail.tif", after_a_thumbnail(green_tiff(&wide)), Some((mismatch, Rgb, name_of(&wide), "convert"))),
@@ -6910,8 +6916,9 @@ fn an_image_file_is_asked_about_when_color_settings_ask_since_it_was_read() {
 }
 
 /// A CMYK TIFF read while the CMYK policy is Preserve Embedded Profiles, and opened after Color
-/// Settings change, shows its inks through its own profile only while that policy stays. Its reply
-/// has only what the settings in force say of its profile, also of one that can't convert.
+/// Settings change, shows its inks through its own profile only while that policy stays, also through
+/// one that no color converts into. Its reply has only what the settings in force say of its profile,
+/// also of one that can't convert.
 #[test]
 fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile() {
     use vectorcraft_engine::cmd::fileio::{open_read, read_for_open_asking};
@@ -6919,8 +6926,10 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
     let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let one_way = without_tables(&icc, &[b"B2A0", b"B2A1", b"B2A2"]);
     let broken = broken_cmyk_icc();
-    for (name, tiff, usable) in [("tagged.tif", magenta_cmyk_tiff(Some(&icc)), true), ("unusable.tif", magenta_cmyk_tiff(Some(&broken)), false)] {
+    for (name, icc, usable) in [("tagged.tif", &icc[..], true), ("one-way.tif", &one_way, true), ("unusable.tif", &broken, false)] {
+        let tiff = magenta_cmyk_tiff(Some(icc));
         for (new, preserved) in [
             (json!({"cmykPolicy": "off"}), false),
             (json!({"cmykPolicy": "preserveNumbers"}), false),
@@ -6937,8 +6946,13 @@ fn a_cmyk_tiff_read_before_the_policy_changes_stops_showing_through_its_profile(
             assert_eq!(nodes.len(), 1, "{name}, {new}");
             assert_eq!(nodes[0].extras().embedded_profile, preserved && usable, "{name}, {new}: shown through its own profile");
             let warnings = r["warnings"].as_array().unwrap();
-            assert_eq!(warnings.len(), usize::from(!(preserved && usable)), "{name}, {new}: {warnings:?}");
-            for warning in warnings {
+            // The black that a conversion starts from is measured with the inks that black converts to, and no color
+            // converts to the inks of `one-way.tif`.
+            let unmeasured = usize::from(name == "one-way.tif" && new["cmykPolicy"] == "convert");
+            let (black, others): (Vec<_>, Vec<_>) = warnings.iter().partition(|warning| warning.as_str() == Some(CMYK_BPC_WARNING));
+            assert_eq!(black.len(), unmeasured, "{name}, {new}: {warnings:?}");
+            assert_eq!(others.len(), usize::from(!(preserved && usable)), "{name}, {new}: {warnings:?}");
+            for warning in others {
                 assert_eq!(warning.as_str().unwrap().contains(SHOWN), preserved, "{name}, {new}: {warning}");
             }
         }
@@ -7933,6 +7947,43 @@ fn linked_pages_open_with_previews_in_the_color_settings_in_force() {
         let mut s = Session::new();
         open_read(&mut s, read).unwrap();
         assert!(placed_previews(&s) == want, "{model}: previews in the changed settings");
+    }
+}
+
+/// Each save stores a linked CMYK image without a profile with a preview in the colors its inks have
+/// in the document's present CMYK profile, so the document shows them while the file is missing.
+#[test]
+fn a_save_stores_the_preview_of_a_linked_image_in_the_assigned_profile() {
+    let _g = settings();
+    let _reset = ColorSettingsReset { profile: None, paths: vec![] };
+    let dir = fresh_dir("linked-assigned-profile");
+    let path = dir.join("magenta.tif");
+    let shown = |profile: &str| {
+        let color = cms::for_document(None, Some(profile)).cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false);
+        color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32)
+    };
+    let profiles = [("coated", cms::FOGRA51_CMYK), ("device", cms::DEVICE_CMYK)];
+    assert!(!near_rgb(shown(profiles[0].1), shown(profiles[1].1)), "the profiles show the ink in different colors");
+    for mode in ["rgb", "cmyk"] {
+        std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], None)).unwrap();
+        let mut s = session();
+        exec(&mut s, "file.documentColorMode", json!({"mode": mode}));
+        exec(&mut s, "file.place", json!({"path": path, "link": true}));
+        let saved = profiles.map(|(name, profile)| {
+            exec(&mut s, "edit.assignProfile", json!({"cmyk": profile}));
+            let document = dir.join(format!("{mode}-{name}.vectorcraft"));
+            exec(&mut s, "file.saveAs", json!({"path": document}));
+            (profile, document)
+        });
+        std::fs::remove_file(&path).unwrap();
+        for (profile, document) in saved {
+            let mut missing = session();
+            exec(&mut missing, "document.open", json!({"path": document}));
+            let (blob, preview, _) = only_image(&missing);
+            assert!(blob.is_proxy(), "{mode}, {profile}: the file is missing");
+            let got = preview.to_rgb8().get_pixel(128, 128).0.map(i32::from);
+            assert!(near_rgb(got, shown(profile)), "{mode}, {profile}: {got:?}, not {:?}", shown(profile));
+        }
     }
 }
 

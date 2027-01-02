@@ -638,10 +638,11 @@ fn registration_prints_on_more_spot_plates_than_one_image_holds() {
         let image = ImageObject { key, width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
         Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
     };
-    let images = group(&mut d, Process::Inks(pixels), plates, true, &place).unwrap();
+    let images = group(&mut d, Process::Inks(pixels), plates, 300.0, true, &place).unwrap();
     let mut printed = BTreeSet::new();
     images.walk(&mut |n| {
         let NodeKind::Image(im) = &n.kind else { return };
+        assert_eq!(vectorcraft_doc::ppi::resolution(&d.images[&im.key].bytes), Some((300.0, 300.0)), "each image declares what it is drawn at");
         for (name, _) in d.images[&im.key].spot_plates() {
             assert!(printed.insert(name), "one image holds each plate");
         }
@@ -1303,6 +1304,38 @@ fn the_process_art_of_a_separated_image_keeps_its_cmyk_profile() {
         assert_eq!(shown.len(), 4);
         assert_eq!(printed.len(), 4);
         assert!(shown.iter().zip(&printed).all(|(a, b)| a.abs_diff(*b) <= 1), "{shown:?} for {printed:?}");
+    }
+}
+
+/// The swatch of a spot plate that prints in process inks separates with relative colorimetric into an
+/// image profile that takes colors only with that intent, and the process art keeps the profile.
+#[test]
+fn the_process_art_of_a_separated_image_keeps_a_profile_without_a_table_for_the_intent() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, Intent};
+
+    let icc = vectorcraft_testkit::icc::without_tables(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap(), &[b"B2A0", b"B2A2"]);
+    let mut d = document();
+    let color = Color::cmyk(0.0, 0.0, 0.6, 0.0);
+    d.swatches.push(Swatch { name: "Unknown".into(), paint: Paint::solid(color), global: true, spot: true });
+    let blob = ImageBlob::psd_separated_tiff(&plates(128).separated().unwrap(), None, None, Some(&icc)).unwrap();
+    let art = separated_image(&mut d, blob);
+    let inks = BTreeSet::from(["Ink".to_owned()]);
+    for intent in [Intent::RelativeColorimetric, Intent::Perceptual, Intent::Saturation] {
+        let settings = Arc::new(Cms::new(&ColorSettings { intent, ..ColorSettings::default() }).unwrap());
+        let swatch = settings.inks_in(&settings.with_cmyk_icc(&icc).unwrap(), &color, Intent::RelativeColorimetric);
+        let (shown, profile) = cms::with_active(settings, || {
+            let found = Spots::for_plates(&d, &art, Some(&inks)).unwrap();
+            let (process, art) = found.process(&d, &art);
+            let NodeKind::Image(im) = &art.kind else { panic!("an image") };
+            let blob = process.image_blob(im).unwrap();
+            (blob.cmyk().unwrap().data, blob.cmyk_icc_profile())
+        });
+        assert!(profile.as_deref() == Some(icc.as_slice()), "{intent:?}");
+        // The image has 20 percent of cyan and 40 percent of the ink.
+        for ((shown, cyan), ink) in shown.into_iter().zip([0.2, 0.0, 0.0, 0.0]).zip(swatch) {
+            let printed = ((1.0 - (1.0 - cyan) * (1.0 - 0.4 * ink)) * 255.0).round() as u8;
+            assert!(shown.abs_diff(printed) <= 1, "{intent:?}: {shown}, not {printed}");
+        }
     }
 }
 

@@ -48,11 +48,14 @@ use vectorcraft_doc::overprint::{DiscardWhite, OverprintBlack, clear_appearance_
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 pub use layout::{MAX_COPIES_PER_SHEET, MAX_TILES, TileGrid};
-pub use plates::{InklessImages, MaskCopies, document_inks, in_separation_spaces, print_inks, separate_flattened_images, with_own_mask_art};
+pub use plates::{
+    InklessImages, MaskCopies, bitmap_profile_warnings, document_inks, in_separation_spaces, print_inks, separate_flattened_images, with_own_mask_art,
+};
 pub use settings::*;
 pub use tiling::{TilingPage, tiling};
 
 pub(crate) use mesh_losses::MESH_INKS_LOST;
+pub(crate) use plates::reads_cmyk_profile;
 
 use crate::export::{Exporter, Sheet, Writer, grouping_masked_pages, leaving_out_undecodable};
 use crate::marks::PageBoxes;
@@ -1003,6 +1006,10 @@ impl<'a> Job<'a> {
         }
         if separations && doc.color_mode == ColorMode::Rgb {
             warnings.push("the document is RGB: separations convert its colours to CMYK with the colour settings".into());
+        }
+        // Spot plates hold no ink that a CMYK profile gives.
+        if set.output.mode != OutputMode::Separations || plates.iter().any(|&plate| !inks[plate].spot) {
+            warnings.extend(plates::profile_warnings(&doc, set, postscript));
         }
         if !postscript && in_rip {
             setting_notes.push(

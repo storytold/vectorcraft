@@ -711,7 +711,11 @@ impl Spots {
         // Without a profile that can be used, the amounts are in the working space.
         let in_source_space = icc.as_ref().and_then(|icc| {
             let working_space = cms.has_cmyk_icc(icc);
-            let embedded = std::cell::LazyCell::new(|| cms.with_cmyk_icc(icc).ok());
+            let embedded = std::cell::LazyCell::new(|| {
+                let own = cms.with_cmyk_icc(icc).ok()?;
+                let intent = own.separating_intent(cms.settings().intent)?;
+                Some((own, intent))
+            });
             image
                 .spots()
                 .filter(|p| !own(&p.name) && p.data.iter().any(|&v| v != 0))
@@ -724,7 +728,8 @@ impl Spots {
                         None => {
                             let [c, m, y, k] = p.cmyk;
                             let color = swatch.unwrap_or(Color::cmyk(c, m, y, k));
-                            cms.inks_in(embedded.as_ref()?, &color, cms.settings().intent)
+                            let (own, intent) = embedded.as_ref()?;
+                            cms.inks_in(own, &color, *intent)
                         }
                     };
                     Some((p.name.as_str(), amounts))
@@ -1282,8 +1287,9 @@ struct FixedPlates {
 impl FixedPlates {
     /// The images that print these amounts over the process colors `px` of the same art, which it
     /// leaves only the rest of each process ink in: one, and more for the spot plates that the first has
-    /// no room for ([`other_plates`]). `None` when an image can't be made.
-    fn over(self, px: &mut InkPixels) -> Option<Vec<ImageBlob>> {
+    /// no room for ([`other_plates`]). Each declares `ppi` pixels per inch. `None` when an image can't
+    /// be made.
+    fn over(self, px: &mut InkPixels, ppi: f64) -> Option<Vec<ImageBlob>> {
         let (width, height) = px.size();
         let samples = px.alpha().len();
         let within = |mut cover: Vec<u8>, alpha: &[u8]| {
@@ -1299,7 +1305,7 @@ impl FixedPlates {
             let process = cms::PROCESS_PLATES.into_iter().map(str::to_owned).zip(process);
             let others = others.iter().map(|name| (name.clone(), every_plate.clone()));
             let plates = process.chain(others).map(|(name, data)| InkPlate { name, cmyk: [0.0; 4], data }).collect();
-            ImageBlob::separated_tiff(&Separated::new(width, height, plates)?, None, &[])
+            ImageBlob::separated_tiff(&Separated::new(width, height, plates)?, Some((ppi, ppi)), &[])
         };
         let mut others = self.others.chunks(other_plates(samples as u64));
         let mut images = vec![image(process, others.next().unwrap_or_default())?];
@@ -1321,13 +1327,15 @@ impl FixedPlates {
 /// Registration and the swatches named like a process ink print. Art in one solid ink
 /// only needs that ink's image. Where the art is see-through, the images are opaque and an opacity
 /// mask holds the art's alpha: multiplied over the process colors alone, an ink leaves what is below
-/// the art as it is. `place` makes the image node of the pixels it is given. Where no plate holds any
+/// the art as it is. `place` makes the image node of the pixels it is given, which declare the `ppi`
+/// pixels per inch they are drawn at. Where no plate holds any
 /// ink, the process colors alone when `keeps_process`, for art that looks different when drawn at
 /// once ([`Spots::keeps_process`]), else `None`. `None` too when an image can't be made.
 pub fn group(
     d: &mut Document,
     mut process: Process,
     plates: Plates,
+    ppi: f64,
     keeps_process: bool,
     place: &dyn Fn(&mut Document, ImageBlob) -> Node,
 ) -> Option<Node> {
@@ -1336,7 +1344,7 @@ pub fn group(
     let fixed = match fixed.filter(|fixed| !fixed.is_blank()) {
         Some(fixed) => {
             let Process::Inks(px) = &mut process else { return None };
-            fixed.over(px)?
+            fixed.over(px, ppi)?
         }
         None => vec![],
     };
@@ -1344,7 +1352,8 @@ pub fn group(
     let alpha = process.alpha();
     let image = |layout: ChannelLayout, data: Vec<u8>| -> Option<ImageBlob> {
         let img = craft_image_codecs::Image::from_raw(width, height, layout, SampleType::U8, data).ok()?;
-        craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok().map(ImageBlob::png)
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
+        Some(ImageBlob::png_at(png, (ppi, ppi)))
     };
     let alone = match &plates[..] {
         _ if !fixed.is_empty() => false,
@@ -1363,7 +1372,7 @@ pub fn group(
                 let opaque = px.as_chunks::<4>().0.iter().flat_map(|p| if p[3] == 0 { [255; 3] } else { [p[0], p[1], p[2]] }).collect();
                 image(ChannelLayout::Rgb, opaque)?
             }
-            Process::Inks(px) => px.image()?,
+            Process::Inks(px) => px.image(ppi)?,
         };
         children.push(Arc::new(place(d, blob)));
     }

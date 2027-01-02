@@ -12,6 +12,7 @@ use vectorcraft_color::cms::{self, DEVICE_CMYK, GENERIC_CMYK, SRGB};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_testkit::icc::without_tables;
 
 use crate::*;
 
@@ -1636,8 +1637,8 @@ fn a_cmyk_destination_converts_a_cmyk_image_from_the_profile_it_shows_through() 
     assert_eq!(inks(&d), ink, "in the destination's profile already");
     assert_ne!(inks(&plain(d)), ink, "read in the document's profile");
 
-    // A profile without a table for the intent converts from the colors it shows.
-    let relative_only = without_saturation(&icc(cms::FOGRA52_CMYK));
+    // A profile with a table for the colorimetric intents alone converts from the colors it shows.
+    let relative_only = without_tables(&icc(cms::FOGRA52_CMYK), &[b"A2B0", b"A2B2"]);
     let intent = cms::Intent::Saturation;
     let settings = cms::ColorSettings { intent, ..cms::ColorSettings::default() };
     let dest = cms::Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..settings.clone() }).unwrap();
@@ -1790,22 +1791,15 @@ fn untagged_padded_cmyk_jpeg_keeps_its_original_dct_data() {
     assert!(out.warnings.is_empty(), "{:?}", out.warnings);
 }
 
-fn without_saturation(full: &[u8]) -> Vec<u8> {
-    let mut relative_only = full.to_vec();
-    let entries = u32::from_be_bytes(relative_only[128..132].try_into().unwrap()) as usize;
-    let (tags, _) = relative_only[132..132 + 12 * entries].as_chunks_mut::<12>();
-    let saturation = tags.iter_mut().find(|entry| &entry[..4] == b"A2B2").unwrap();
-    saturation[..4].copy_from_slice(b"tesT");
-    relative_only
-}
-
-/// A profile that works for Relative Colorimetric can still lack a Saturation transform. Both
-/// image paths keep the source numbers and warn in that case.
+/// A profile that works for Relative Colorimetric can still lack a Saturation transform: it has
+/// neither a table for that intent nor a perceptual one. Both image paths keep the source numbers and
+/// warn in that case, and convert them with the perceptual table alone.
 #[test]
 fn preserve_numbers_keeps_cmyk_inks_when_the_selected_intent_is_unavailable() {
     let ink = [0, 102, 255, 0];
     let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
-    let relative_only = without_saturation(&full);
+    let relative_only = without_tables(&full, &[b"A2B0", b"A2B2"]);
+    let no_saturation = without_tables(&full, &[b"A2B2"]);
     // PDF 1.5 supports embedding the fixture's ICC version as an image profile.
     let options = opts(json!({
         "compatibility": "1.5",
@@ -1815,6 +1809,7 @@ fn preserve_numbers_keeps_cmyk_inks_when_the_selected_intent_is_unavailable() {
     for (profile, intent, converts) in [
         (&*relative_only, cms::Intent::Saturation, false),
         (&*relative_only, cms::Intent::RelativeColorimetric, true),
+        (&*no_saturation, cms::Intent::Saturation, true),
         (&*full, cms::Intent::Saturation, true),
     ] {
         for masked in [false, true] {
@@ -1852,7 +1847,7 @@ fn preserve_numbers_keeps_cmyk_inks_when_the_selected_intent_is_unavailable() {
 #[test]
 fn preserve_numbers_warns_when_pdf_version_cannot_embed_the_failed_source_profile() {
     let ink = [0, 102, 255, 0];
-    let profile = without_saturation(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap());
+    let profile = without_tables(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap(), &[b"A2B0", b"A2B2"]);
     assert_eq!(profile[8], 4);
     let options = opts(json!({
         "compatibility": "1.4",
@@ -1885,7 +1880,7 @@ fn preserve_numbers_warns_when_pdf_version_cannot_embed_the_failed_source_profil
 
 #[test]
 fn preserve_numbers_omits_cmyk_jpeg_when_its_profile_cannot_be_removed() {
-    let profile = without_saturation(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap());
+    let profile = without_tables(&cms::icc_bytes(cms::FOGRA52_CMYK).unwrap(), &[b"A2B0", b"A2B2"]);
     let mut frame = cmyk_jpeg(&flat([0, 102, 255, 0], 4), 2, 2);
     // Above the CMYK decoder's pixel limit and below the PDF writer's passthrough limit.
     let sof = frame.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
@@ -1927,6 +1922,389 @@ fn preserve_numbers_omits_cmyk_jpeg_when_its_profile_cannot_be_removed() {
     assert_eq!(images.len(), 1);
     assert!(images[0].data == jpeg);
     assert!(images[0].icc.as_deref() == Some(&*cms::icc_bytes(cms::FOGRA51_CMYK).unwrap()));
+}
+
+/// The warnings that name the profile `name`, of those in `warnings`.
+fn naming(name: &str, warnings: Vec<String>) -> Vec<String> {
+    warnings.into_iter().filter(|w| w.contains(name)).collect()
+}
+
+/// The warning that the CMYK output profile `name` lacks the tables `tables`.
+fn incomplete(name: &str, tables: &str) -> String {
+    format!("the CMYK profile “{name}” has no {tables} table, which an output profile needs for the colorimetric intents")
+}
+
+/// `doc` with another CMYK image, which embeds `icc` too.
+fn with_second_image(mut doc: Document, icc: &[u8]) -> Document {
+    doc.images.insert("second".into(), cmyk_tiff_with([9, 0, 0, 90], 4, 4, icc));
+    let mut second = Node::clone(&doc.layers[0].children().unwrap()[0]);
+    second.id = doc.alloc_id();
+    let NodeKind::Image(im) = &mut second.kind else { panic!("an image") };
+    im.key = "second".into();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 1, second).unwrap();
+    doc
+}
+
+/// An image of a PSD with process plates and the spot plate "Press Violet", which embeds `icc`. The
+/// plate's swatch is a spot color with `spot`, else a process color, in whose inks the plate is written.
+fn spot_psd_doc(icc: Option<&[u8]>, spot: bool) -> Document {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let plate = |name: &str, cmyk, sample| InkPlate { name: name.into(), cmyk, data: vec![sample; 16] };
+    let violet = [0.5, 0.6, 0.0, 0.0];
+    let mut plates: Vec<_> = cms::PROCESS_PLATES.into_iter().zip([0, 102, 255, 0]).map(|(name, sample)| plate(name, [0.0; 4], sample)).collect();
+    plates.push(plate("Press Violet", violet, 180));
+    let separated = Separated::new(4, 4, plates).unwrap().with_psd_equivalents(vec![("Press Violet".into(), violet)]);
+    let mut d = image_doc(ImageBlob::psd_separated_tiff(&separated, None, None, icc).unwrap(), 4, 4);
+    let [c, m, y, k] = violet;
+    d.swatches.push(Swatch { name: "Press Violet".into(), paint: Paint::solid(Color::cmyk(c, m, y, k)), spot, global: true });
+    d
+}
+
+/// [`spot_psd_doc`] with a gradient in the swatch of its spot plate. That is no color, so the plate is
+/// written in the process inks that the image holds for it.
+fn gradient_psd_doc(icc: &[u8]) -> Document {
+    let mut d = spot_psd_doc(Some(icc), false);
+    d.swatches.last_mut().unwrap().paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, cyan_to_black()))));
+    d
+}
+
+/// A PSD whose solid and gradient swatches both print in process inks. A profile that cannot take
+/// the solid swatch's color leaves the image and both spot equivalents in the document's CMYK space.
+#[test]
+fn a_psd_with_a_rejected_profile_mixes_both_spot_plates_in_document_inks() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let one_way = without_tables(&full, &[b"B2A0", b"B2A1", b"B2A2"]);
+    let mut doc = gradient_psd_doc(&one_way);
+    doc.color_profiles.cmyk = Some(GENERIC_CMYK.into());
+    let mut plates = doc.images["img"].separated().unwrap().plates.clone();
+    plates.last_mut().unwrap().cmyk = [0.15, 0.0, 0.0, 0.7];
+    let solid_inks = [0.0, 0.5, 0.0, 0.0];
+    let [c, m, y, k] = solid_inks;
+    plates.push(InkPlate { name: "Rose".into(), cmyk: solid_inks, data: vec![185; 16] });
+    doc.swatches.push(Swatch { name: "Rose".into(), paint: Paint::solid(Color::cmyk(c, m, y, k)), spot: false, global: true });
+    let separated = Separated::new(4, 4, plates).unwrap();
+    let embedded_space = separated.clone().with_psd_equivalents(vec![("Press Violet".into(), [0.9, 0.0, 0.0, 0.0]), ("Rose".into(), solid_inks)]);
+    let mut untagged = doc.clone();
+    untagged.images.insert("img".into(), ImageBlob::psd_separated_tiff(&separated, None, None, None).unwrap());
+    doc.images.insert("img".into(), ImageBlob::psd_separated_tiff(&embedded_space, None, None, Some(&one_way)).unwrap());
+
+    let export = |doc: &Document| {
+        let out = export_with_report(doc, &opts(json!({"output": {"profiles": "all"}}))).unwrap();
+        let imported = import(&out.bytes).unwrap();
+        let inks = all_images(&imported).into_iter().find_map(|blob| blob.cmyk()).unwrap().data;
+        (inks, out.warnings.iter().any(|w| w == crate::output::PSD_PROFILE_UNUSED))
+    };
+    assert_eq!(export(&doc), (export(&untagged).0, true));
+
+    let process = |doc: &Document, preserve: bool| {
+        let settings = serde_json::from_value(json!({"output": {"mode": "separations"}, "color": {"preserveNumbers": preserve}})).unwrap();
+        let job = plan(doc, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let samples: Vec<_> = job.plates.iter().map(|plate| plate.images["img"].coverage().unwrap().2).collect();
+        assert_eq!(samples.len(), 4);
+        (samples, job.warnings.iter().any(|w| w == crate::output::PSD_PROFILE_UNUSED))
+    };
+    for preserve in [false, true] {
+        assert_eq!(process(&doc, preserve), (process(&untagged, preserve).0, true), "preserve numbers: {preserve}");
+    }
+}
+
+/// [`spot_psd_doc`] whose image holds no process inks for its spot plate in its profile, which its
+/// plates don't use then.
+fn bare_psd_doc(icc: &[u8]) -> Document {
+    use vectorcraft_doc::separated::Separated;
+
+    let mut d = spot_psd_doc(Some(icc), true);
+    let plates = d.images["img"].separated().unwrap().plates.clone();
+    let bare = Separated::new(4, 4, plates).unwrap();
+    d.images.insert("img".into(), ImageBlob::psd_separated_tiff(&bare, None, None, Some(icc)).unwrap());
+    d
+}
+
+/// An export uses the CMYK output profile that an image embeds without the table which reads its inks
+/// for the colorimetric intents, and names the profile and the tables it lacks once. An image that
+/// isn't written, one that doesn't use its profile and one whose profile has that table give no such
+/// warning. Neither does an input profile, which needs its perceptual table only. A PSD image whose spot
+/// plate is written in the process inks of its swatch needs the table that gives those inks too.
+#[test]
+fn an_export_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_table() {
+    let ink = [0u8, 102, 255, 0];
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let name = cms::IccProfile::from_bytes(None, &full).unwrap().name;
+    let both = without_tables(&full, &[b"A2B1", b"B2A1"]);
+    let mut input = both.clone();
+    input[12..16].copy_from_slice(b"scnr");
+    let cmyk = |icc: &[u8]| image_doc(cmyk_tiff_with(ink, 4, 4, icc), 4, 4);
+    let own = own_profile_doc(cmyk_tiff_with(ink, 4, 4, &both));
+    let mut documents = own.clone();
+    let id = documents.layers[0].children().unwrap()[0].id;
+    documents.node_mut(id).unwrap().extras_mut().embedded_profile = false;
+    let mut hidden = cmyk(&both);
+    Arc::make_mut(&mut hidden.layers[0]).visible = false;
+    let mut masked = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+    masked.images.insert("img".into(), cmyk_tiff_with(ink, 2, 2, &both));
+    let two = with_second_image(cmyk(&both), &both);
+    const PRESS: &str = "Export Test PSD in the Document Profile";
+    cms::register_icc(&both, Some(PRESS.into())).unwrap();
+    let psd = spot_psd_doc(Some(&both), true);
+    let mut psd_in_document_profile = own_profile_doc(psd.images["img"].clone());
+    psd_in_document_profile.swatches = psd.swatches;
+    psd_in_document_profile.color_profiles.cmyk = Some(PRESS.into());
+
+    let kept = json!({"compatibility": "1.5", "output": {"profiles": "all"}});
+    let untagged = json!({"output": {"profiles": "none"}});
+    let to = |conversion: &str| json!({"output": {"conversion": conversion, "destination": cms::FOGRA51_CMYK}});
+    let (preserved, converted) = (to("preserveNumbers"), to("destination"));
+    let tables = Some("A2B1 or B2A1");
+    let no_inks = without_tables(&full, &[b"B2A1"]);
+    for (what, doc, settings, want) in [
+        ("tagged with its profile", cmyk(&both), &kept, tables),
+        ("two images with one profile", two, &kept, tables),
+        ("converted from its profile", cmyk(&both), &preserved, tables),
+        ("with an opacity mask", masked, &preserved, tables),
+        ("of an RGB document, shown through its profile", own, &converted, tables),
+        ("of an RGB document, shown through the document's", documents, &converted, None),
+        ("without profiles", cmyk(&both), &untagged, None),
+        ("on a hidden layer", hidden, &kept, None),
+        ("without the A2B1 table alone", cmyk(&without_tables(&full, &[b"A2B1"])), &kept, Some("A2B1")),
+        ("without the B2A1 table alone", cmyk(&no_inks), &kept, None),
+        ("with both tables", cmyk(&full), &kept, None),
+        ("with an input profile", cmyk(&input), &kept, None),
+        ("of a PSD with a spot ink, tagged with its profile", spot_psd_doc(Some(&both), true), &kept, tables),
+        ("of a PSD with a spot ink, converted from its profile", spot_psd_doc(Some(&both), true), &converted, tables),
+        ("of a PSD shown in its own profile matching the document's, tagged", psd_in_document_profile.clone(), &kept, tables),
+        ("of a PSD shown in its own profile matching the document's, converted", psd_in_document_profile, &converted, tables),
+        ("of a PSD with a spot ink, without profiles", spot_psd_doc(Some(&both), true), &untagged, None),
+        ("of a PSD with a spot ink, without the B2A1 table alone", spot_psd_doc(Some(&no_inks), true), &kept, None),
+        ("of a PSD in process inks, without the B2A1 table alone", spot_psd_doc(Some(&no_inks), false), &untagged, Some("B2A1")),
+        ("of a PSD whose swatch is a gradient, without the B2A1 table alone", gradient_psd_doc(&no_inks), &kept, None),
+    ] {
+        let out = export_with_report(&doc, &opts(settings.clone())).unwrap();
+        assert_eq!(naming(&name, out.warnings), Vec::from_iter(want.map(|tables| incomplete(&name, tables))), "{what}");
+    }
+    assert!(cms::unregister_icc(PRESS));
+}
+
+/// A CMYK image whose numbers stay the same uses its ICC profile only when the PDF can tag it.
+#[test]
+fn an_export_names_an_incomplete_image_profile_only_when_its_tag_is_written() {
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let mut icc = without_tables(&full, &[b"A2B1"]);
+    icc[8] = 4;
+    icc[9] = 0x20;
+    let name = cms::IccProfile::from_bytes(None, &icc).unwrap().name;
+    let plain = image_doc(cmyk_tiff_with([0, 102, 255, 0], 4, 4, &icc), 4, 4);
+    let psd = spot_psd_doc(Some(&icc), true);
+    for (version, tagged) in [("1.4", false), ("1.7", true)] {
+        let settings = opts(json!({"compatibility": version, "output": {"profiles": "all"}}));
+        for doc in [&plain, &psd] {
+            let out = export_with_report(doc, &settings).unwrap();
+            assert_eq!(written(&out.bytes).iter().any(|image| image.icc.as_deref() == Some(icc.as_slice())), tagged, "{version}");
+            let want = tagged.then(|| incomplete(&name, "A2B1"));
+            assert_eq!(naming(&name, out.warnings), Vec::from_iter(want), "{version}");
+        }
+    }
+}
+
+/// An export writes the process plates of a PSD image with the profile that the image embeds, though no
+/// color separates into it, when the spot plate is written as a spot ink. The swatch of a plate in
+/// process inks separates into the profile with relative colorimetric when it has no other table, and
+/// with a profile that takes no colors the inks are the document's, with a warning.
+#[test]
+fn an_export_keeps_the_profile_of_a_psd_that_takes_the_color_of_its_spot_ink() {
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let relative_only = without_tables(&full, &[b"B2A0", b"B2A2"]);
+    let one_way = without_tables(&full, &[b"B2A0", b"B2A1", b"B2A2"]);
+    let options = opts(json!({"compatibility": "1.5", "output": {"profiles": "all"}}));
+    let settings = cms::ColorSettings { intent: cms::Intent::Saturation, ..cms::ColorSettings::default() };
+    let context = Arc::new(cms::Cms::new(&settings).unwrap());
+    for (what, icc, spot, kept) in [
+        ("a spot ink, and a profile that takes no colors", &one_way, true, true),
+        ("process inks, and a profile that takes colors with one intent", &relative_only, false, true),
+        ("process inks, and a profile that takes no colors", &one_way, false, false),
+    ] {
+        let doc = spot_psd_doc(Some(icc), spot);
+        let out = cms::with_active(context.clone(), || export_with_report(&doc, &options)).unwrap();
+        let tagged = written(&out.bytes).iter().any(|image| image.icc.as_deref() == Some(icc.as_slice()));
+        let unused = out.warnings.iter().filter(|w| *w == crate::output::PSD_PROFILE_UNUSED).count();
+        assert_eq!((tagged, unused), (kept, usize::from(!kept)), "{what}");
+    }
+}
+
+/// Plates, PostScript and a composite PDF of an image whose inks they read through the CMYK output
+/// profile it embeds name that profile once when it lacks the table for it. Composite PostScript reads
+/// an image of an RGB document through the profile that the document shows it through. The preview of
+/// plates and PostScript names the same profiles.
+#[test]
+fn a_print_job_names_the_cmyk_output_profile_of_an_image_without_a_colorimetric_table() {
+    let ink = [0u8, 102, 255, 0];
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let name = cms::IccProfile::from_bytes(None, &full).unwrap().name;
+    let both = without_tables(&full, &[b"A2B1", b"B2A1"]);
+    let cmyk = |icc: &[u8]| image_doc(cmyk_tiff_with(ink, 4, 4, icc), 4, 4);
+    let own = own_profile_doc(cmyk_tiff_with(ink, 4, 4, &both));
+    let mut documents = own.clone();
+    let id = documents.layers[0].children().unwrap()[0].id;
+    documents.node_mut(id).unwrap().extras_mut().embedded_profile = false;
+    let mut hidden = cmyk(&both);
+    Arc::make_mut(&mut hidden.layers[0]).visible = false;
+    let two = with_second_image(cmyk(&both), &both);
+    // The PDF of a print job takes image profiles up to version 4.2, and the others here have a later version.
+    let mut taggable = both.clone();
+    (taggable[8], taggable[9]) = (4, 0x20);
+    let no_inks = without_tables(&full, &[b"B2A1"]);
+    let saturation_only = without_tables(&full, &[b"B2A0", b"B2A1"]);
+    let tables = Some("A2B1 or B2A1");
+    let [plates, in_rip, composite] = ["separations", "inRipSeparations", "composite"].map(|mode| json!({"output": {"mode": mode}}));
+    let [level_two, level_three] = ["2", "3"].map(|level| json!({"output": {"mode": "composite"}, "graphics": {"postscript": level}}));
+    let separated_again = json!({"output": {"mode": "separations"}, "color": {"preserveNumbers": false}});
+    let mut spot_only = separated_again.clone();
+    spot_only["output"]["inks"] = json!(cms::PROCESS_PLATES.map(|name| json!({"name": name, "print": false})));
+    let saturation = json!({"output": {"mode": "separations"}, "color": {"intent": "saturation"}});
+    for (what, doc, settings, postscript, want) in [
+        ("plates", &cmyk(&both), &plates, false, tables),
+        ("plates of two images with one profile", &two, &plates, false, tables),
+        ("PostScript plates", &cmyk(&both), &plates, true, tables),
+        ("plates of the output device", &cmyk(&both), &in_rip, true, tables),
+        ("native PSD plates of the output device", &spot_psd_doc(Some(&both), true), &in_rip, true, None),
+        ("native PSD spot plates in composite PostScript level 3", &spot_psd_doc(Some(&both), true), &level_three, true, None),
+        ("a PSD with a spot ink in composite PostScript level 2", &spot_psd_doc(Some(&both), true), &level_two, true, tables),
+        ("a PSD in process inks in composite PostScript", &spot_psd_doc(Some(&both), false), &level_three, true, tables),
+        ("a composite PDF", &cmyk(&taggable), &composite, false, tables),
+        ("a composite PDF that can't name the profile as the image's own", &cmyk(&both), &composite, false, None),
+        ("composite PostScript", &cmyk(&both), &composite, true, tables),
+        ("composite PostScript of an RGB document", &own, &composite, true, tables),
+        ("the same with the document's profile", &documents, &composite, true, None),
+        ("plates of that document", &documents, &plates, true, tables),
+        ("plates without the layer of the image", &hidden, &plates, false, None),
+        ("plates of an image whose profile has the table", &cmyk(&no_inks), &plates, false, None),
+        ("plates of a PSD with a spot ink", &spot_psd_doc(Some(&both), true), &separated_again, false, tables),
+        ("only the spot plate of that PSD", &spot_psd_doc(Some(&both), true), &spot_only, false, None),
+        ("the same without the B2A1 table alone", &spot_psd_doc(Some(&no_inks), true), &separated_again, false, None),
+        ("the amounts of a PSD with a spot ink", &spot_psd_doc(Some(&both), true), &plates, false, None),
+        ("the amounts of a PSD in process inks", &spot_psd_doc(Some(&no_inks), false), &plates, false, Some("B2A1")),
+        ("a PSD swatch separated with its saturation table alone", &spot_psd_doc(Some(&saturation_only), false), &saturation, false, Some("B2A1")),
+        ("the amounts of a PSD whose swatch is a gradient", &gradient_psd_doc(&no_inks), &plates, false, None),
+        ("plates of a PSD without process inks for its spot ink", &bare_psd_doc(&both), &separated_again, false, None),
+    ] {
+        let settings: PrintSettings = serde_json::from_value(settings.clone()).unwrap();
+        let want = Vec::from_iter(want.map(|tables| incomplete(&name, tables)));
+        // The writer of a composite PDF gives the warnings for its images, so its preview has none.
+        if postscript || settings.output.mode.separates() {
+            let preview = preview_for_output(doc, &settings, postscript).unwrap();
+            assert_eq!(naming(&name, preview.warnings), want, "the preview of {what}");
+        }
+        let options = PrintOptions { settings, postscript, ..Default::default() };
+        let warnings = if postscript { plan(doc, &options).unwrap().warnings } else { print(doc, &options).unwrap().warnings };
+        assert_eq!(naming(&name, warnings), want, "{what}");
+    }
+}
+
+/// A black square in an RGB document, whose opacity mask is CMYK image `blob`, shown through the profile
+/// it embeds.
+fn image_as_mask_doc(blob: ImageBlob) -> Document {
+    let mut d = own_profile_doc(blob);
+    let mut mask = Node::clone(&d.layers[0].children().unwrap()[0]);
+    let id = mask.id;
+    mask.id = d.alloc_id();
+    let look = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 0.0)), Paint::None, 0.0);
+    let square = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look);
+    *d.node_mut(id).unwrap() = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true))));
+    d
+}
+
+/// A print job and its preview name the incomplete profile of an image in an opacity mask when the
+/// output reads the inks through it. PostScript does where the document shows the image in that profile,
+/// also for a PSD whose plates print as they are outside a mask. The composite PDF page for an output
+/// device that separates converts each such image. The plates of a PDF hold the amounts as they are.
+#[test]
+fn a_print_job_names_the_incomplete_profile_of_an_image_in_an_opacity_mask() {
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let name = cms::IccProfile::from_bytes(None, &full).unwrap().name;
+    let icc = without_tables(&full, &[b"A2B1", b"B2A1"]);
+    let masked = image_as_mask_doc(cmyk_tiff_with([0, 102, 255, 0], 4, 4, &icc));
+    let complete = image_as_mask_doc(cmyk_tiff_with([0, 102, 255, 0], 4, 4, &full));
+    let psd = image_as_mask_doc(spot_psd_doc(Some(&icc), true).images["img"].clone());
+    let change = |edit: &dyn Fn(&mut vectorcraft_doc::OpacityMask)| {
+        let mut d = masked.clone();
+        let id = d.layers[0].children().unwrap()[0].id;
+        edit(d.node_mut(id).unwrap().extras_mut().mask.as_deref_mut().unwrap());
+        d
+    };
+    let disabled = change(&|mask| mask.disabled = true);
+    let in_document_profile = change(&|mask| Arc::make_mut(&mut mask.art).extras_mut().embedded_profile = false);
+    for (what, doc, mode, postscript, named) in [
+        ("PostScript plates", &masked, "separations", true, true),
+        ("PostScript for an output device that separates", &masked, "inRipSeparations", true, true),
+        ("a PSD in such a page", &psd, "inRipSeparations", true, true),
+        ("a PDF page for an output device that separates", &masked, "inRipSeparations", false, true),
+        ("plates in a PDF", &masked, "separations", false, false),
+        ("a disabled mask", &disabled, "inRipSeparations", false, false),
+        ("PostScript plates of a disabled mask", &disabled, "separations", true, false),
+        ("PostScript plates of an image in the document's profile", &in_document_profile, "separations", true, false),
+        ("a PDF page with an image in the document's profile", &in_document_profile, "inRipSeparations", false, true),
+        ("PostScript plates with a complete profile", &complete, "separations", true, false),
+    ] {
+        let settings: PrintSettings = serde_json::from_value(json!({"output": {"mode": mode}})).unwrap();
+        let want = Vec::from_iter(named.then(|| incomplete(&name, "A2B1 or B2A1")));
+        assert_eq!(naming(&name, preview_for_output(doc, &settings, postscript).unwrap().warnings), want, "the preview of {what}");
+        let options = PrintOptions { settings, postscript, ..Default::default() };
+        let warnings = if postscript { plan(doc, &options).unwrap().warnings } else { print(doc, &options).unwrap().warnings };
+        assert_eq!(naming(&name, warnings), want, "{what}");
+    }
+}
+
+/// Plates of a PSD image whose spot plate prints in the process inks of its swatch separate that color
+/// into the profile of the image with the job's intent, or with relative colorimetric when the profile
+/// takes colors only with that one. With a profile that takes none they are those of the image without
+/// a profile, and the job says so once.
+#[test]
+fn plates_of_a_psd_mix_its_spot_ink_into_a_profile_that_takes_colors() {
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let plates = |d: &Document, intent: &str, printer: &str, preserve: bool| {
+        let color = json!({"profile": printer, "intent": intent, "preserveNumbers": preserve});
+        let settings = serde_json::from_value(json!({"output": {"mode": "separations"}, "color": color})).unwrap();
+        let plan = plan(d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let named = plan.sheets.iter().map(|sheet| {
+            let samples = plan.plates[sheet.plate.unwrap()].images["img"].coverage().unwrap().2;
+            (sheet.ink.as_ref().unwrap().name.clone(), samples)
+        });
+        let samples: std::collections::BTreeMap<String, Vec<u8>> = named.collect();
+        (samples, plan.warnings.iter().filter(|w| *w == crate::output::PSD_PROFILE_UNUSED).count())
+    };
+    let untagged = spot_psd_doc(None, false);
+
+    // The image keeps its amounts with Preserve CMYK Numbers, so only the color of the swatch separates.
+    let relative_only = spot_psd_doc(Some(&without_tables(&full, &[b"B2A0", b"B2A2"])), false);
+    let (own, warnings) = plates(&relative_only, "relativeColorimetric", "", true);
+    assert_eq!((own.len(), warnings), (4, 0));
+    assert_ne!(own, plates(&untagged, "relativeColorimetric", "", true).0);
+    for intent in ["perceptual", "saturation"] {
+        assert_eq!(plates(&relative_only, intent, "", true), (own.clone(), 0), "{intent}");
+    }
+
+    let icc = without_tables(&full, &[b"B2A0", b"B2A1", b"B2A2"]);
+    let one_way = spot_psd_doc(Some(&icc), false);
+    for (printer, preserve) in [("", false), ("", true), (cms::FOGRA51_CMYK, false), (cms::FOGRA51_CMYK, true)] {
+        let (documents, warnings) = plates(&untagged, "saturation", printer, preserve);
+        assert_eq!(warnings, 0, "{printer}, {preserve}");
+        assert_eq!(plates(&one_way, "saturation", printer, preserve), (documents, 1), "{printer}, {preserve}");
+    }
+
+    // A spot ink with a plate of its own takes no process inks, so that profile reads the other plates.
+    let (own, warnings) = plates(&spot_psd_doc(Some(&icc), true), "saturation", "", false);
+    assert_eq!((own.len(), warnings), (5, 0));
+    assert_eq!(own["Press Violet"], [180; 16]);
+    assert_ne!(own, plates(&spot_psd_doc(None, true), "saturation", "", false).0);
+    let source = cms::active().with_cmyk_icc(&icc).unwrap();
+    let want = source.inks_in(&cms::active(), &Color::cmyk(0.0, 0.4, 1.0, 0.0), cms::Intent::Saturation);
+    for (ink, want) in cms::PROCESS_PLATES.into_iter().zip(want) {
+        let (sample, want) = (own[ink][0], (want * 255.0).round() as u8);
+        assert!(sample.abs_diff(want) <= 10, "{ink}: {sample}, not {want}");
+    }
 }
 
 /// When CMYK colors are DeviceCMYK in the output intent's profile, a CMYK image that carries that

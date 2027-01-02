@@ -8,6 +8,7 @@
 //! - [`invariants`]: structural checks for documents, and round-trip checks (`.vectorcraft`, SVG).
 //! - [`raster`]: rendering helpers and image comparison with a perceptual tolerance.
 //! - [`geom`]: geometry assertions (approximate equality, curve sampling, Hausdorff distance).
+//! - [`icc`]: ICC profiles that lack some lookup tables, for color conversion tests.
 //! - [`pdf`]: hand-written PDF files (page boxes, colour spaces, encryption) for import tests.
 //! - [`ai`]: hand-written Illustrator editing data, and the EPS and `.ai` files that carry it.
 //! - [`ase`]: hand-written swatch exchange (`.ase`) files for swatch library tests.
@@ -30,6 +31,7 @@ pub mod ase;
 pub mod fixtures;
 pub mod fonts;
 pub mod geom;
+pub mod icc;
 pub mod invariants;
 pub mod pdf;
 pub mod postscript;

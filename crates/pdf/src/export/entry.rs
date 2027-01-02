@@ -185,6 +185,7 @@ fn export_with_report_inner(
     ex.split_resources = split;
     ex.non_printing = set.include_non_printing || set.create_layers;
     ex.out = w.out.clone();
+    ex.warnings.extend(w.out.incomplete_profiles(doc, layers));
     ex.left_out = left_out.clone();
     // A knockout page group draws the layers' objects one by one, not layer by layer.
     ex.layers = set.writes_layers() && !doc.page_knockout;

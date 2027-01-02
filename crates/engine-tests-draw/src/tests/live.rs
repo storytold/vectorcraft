@@ -4592,6 +4592,12 @@ fn mesh_create_uses_an_rgb_images_profile_when_separating_its_colors() {
     let gray = cms::icc_bytes(cms::GRAY).unwrap();
     assert_eq!(make_mesh(&mut s, &values, Some(&gray), true), from_srgb, "the mismatched profile must preserve green and blue");
     assert_eq!(make_mesh(&mut s, &values, Some(b"invalid ICC"), true), from_srgb, "an unreadable profile uses the original RGB");
+    // A profile with a perceptual table alone, whose numbers are linear light in sRGB's primaries:
+    // 60, 180 and 110 of 255 are 133, 219 and 175 in sRGB. It separates without going through sRGB too.
+    let linear = vectorcraft_testkit::icc::linear_rgb(b"A2B0");
+    let inks = |color: Color| if let Color::Cmyk { c, m, y, k, .. } = color { [c, m, y, k] } else { panic!("{color:?}") };
+    let (linear, shown) = (inks(make_mesh(&mut s, &values, Some(&linear), false)), inks(make_mesh(&mut s, &[133, 219, 175], None, false)));
+    assert!(linear.iter().zip(shown).all(|(a, b)| (a - b).abs() < 0.02), "{linear:?}, not {shown:?}");
     let from_gray = make_mesh(&mut s, &[120], None, false);
     assert_eq!(make_mesh(&mut s, &[120], Some(&profile), true), from_gray, "an RGB profile cannot describe grayscale pixels");
 }

@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, TextObject};
+use vectorcraft_effects::WrittenLayers;
 
 use super::DefinitionRoot;
 
@@ -312,7 +313,7 @@ impl PlacementDepth {
         slots: &mut HashMap<String, usize>,
         overridden: &mut OverriddenArt,
     ) {
-        for (node, at) in drawn_nodes(doc, root, (level, force), true) {
+        for (node, at) in drawn_nodes(doc, root, (level, force), PRINTED) {
             self.node_depth(doc, node, at.min(TOO_DEEP), visit, slots, overridden);
         }
     }
@@ -630,7 +631,7 @@ impl PlacementDepth {
             && !affected(&self.art[replaced])
             && replacing_children
             && replacements.iter().all(|(_, child)| {
-                !drawn_nodes(&staged, child, (level, false), true)
+                !drawn_nodes(&staged, child, (level, false), PRINTED)
                     .any(|(node, _)| matches!(&node.kind, NodeKind::Text(text) if text.runs.iter().any(|r| r.inline.is_some())))
             })
         {
@@ -931,19 +932,27 @@ pub(super) fn drawn_inline_symbols<'a>(doc: &Document, text: &'a TextObject) -> 
     runs.into_iter().filter_map(|run| text.runs.get(run)?.inline.as_ref().map(|art| art.symbol.as_str()))
 }
 
+/// What a print job writes of a document without the layers that it leaves out.
+pub(super) const PRINTED: WrittenLayers = WrittenLayers { hidden: false, non_printing: true, hidden_objects: false, masks: true, tiles: true };
+
 /// Art that can contribute to drawing depth. The PDF writer forces the root of placed symbols,
 /// pattern tiles and enabled soft masks. Blend steps can show hidden keys and their interpolated members.
-/// The art of soft masks is left out without `masks`.
+/// The art of soft masks, hidden layers and layers that do not print is left out unless `written`
+/// includes it.
 pub(super) fn drawn_nodes<'a>(
     doc: &'a Document,
     root: &'a Node,
     (level, force): (usize, bool),
-    masks: bool,
+    written: WrittenLayers,
 ) -> impl Iterator<Item = (&'a Node, usize)> {
     let mut pending = vec![(root, level, force, false)];
     std::iter::from_fn(move || {
         while let Some((node, at, force, blend_step)) = pending.pop() {
-            if !super::shown_for_placement(node, force || blend_step) {
+            let (hidden_layer, left_out) = match node.kind {
+                NodeKind::Layer { printable, .. } => (written.hidden, !(printable || written.non_printing)),
+                _ => (false, false),
+            };
+            if left_out || !super::shown_for_placement(node, force || blend_step || hidden_layer) {
                 continue;
             }
             let show_members = matches!(node.kind, NodeKind::Blend { .. }) || (blend_step && matches!(node.kind, NodeKind::Group { .. }));
@@ -961,7 +970,7 @@ pub(super) fn drawn_nodes<'a>(
                 let raised = intertwine && child.visible && vectorcraft_doc::intertwine::tier_areas(child).next().is_some();
                 (&**child, child_at + usize::from(raised), false, show_members)
             }));
-            if let Some(mask) = node.extras().mask.as_deref().filter(|mask| masks && !mask.disabled) {
+            if let Some(mask) = node.extras().mask.as_deref().filter(|mask| written.masks && !mask.disabled) {
                 pending.push((&mask.art, at + 1, true, false));
             }
             return Some((node, at));

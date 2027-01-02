@@ -1082,10 +1082,10 @@ const NOT_GRAY: &str = "it is damaged or isn't a profile of gray colors";
 /// Why a profile of more than [`MAX_ICC`] bytes can't be used.
 const LARGE_PROFILE: &str = "it is larger than 16 MiB";
 
-/// The warning for inks read as RGB in a file whose CMYK profile can be read but isn't
-/// [`IccProfile::usable`].
+/// The warning for inks read as RGB in a file whose CMYK profile can be read but doesn't convert
+/// them ([`IccProfile::converts_to_srgb`]).
 pub const UNUSABLE_INK_PROFILE: &str =
-    "the CMYK profile the file embeds can't convert to and from sRGB, so the inks read as RGB were converted through the color settings";
+    "the CMYK profile the file embeds can't convert its inks to sRGB, so the inks read as RGB were converted through the color settings";
 
 /// The warning for inks read as RGB when the embedded CMYK profile is readable but malformed.
 pub(super) const DAMAGED_INK_PROFILE: &str =
@@ -1160,7 +1160,7 @@ fn read_ink_profile(bytes: &[u8]) -> Result<InkRead, String> {
         Ok(profile) => {
             let conversion_note = if !well_formed {
                 Some(DAMAGED_INK_PROFILE.into())
-            } else if !profile.usable() {
+            } else if !profile.converts_to_srgb() {
                 Some(UNUSABLE_INK_PROFILE.into())
             } else {
                 None
@@ -1534,7 +1534,9 @@ pub(super) fn decode_spots<'a>(file: &'a PsdSource<'_>, max_alloc: u64, cms: &cm
     let mut planes = raw.chunks_exact(pixels as usize);
     let intent = cms::Intent::RelativeColorimetric;
     let same_profile = icc.is_some_and(|profile| cms.has_cmyk_icc(profile));
+    // The equivalents of the spot inks are separated into the profile, so it has to convert both ways.
     let embedded = own.filter(|_| !same_profile).and_then(|own| cms.with_cmyk_profile(own.read.profile?).ok());
+    let embedded = embedded.filter(|own| own.can_separate(intent));
     let usable = same_profile || embedded.is_some();
     // With an unusable source profile, interpret both the unchanged base ink numbers and the
     // spot equivalents in the document's CMYK space, as for an untagged file.

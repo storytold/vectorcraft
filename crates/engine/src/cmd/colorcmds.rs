@@ -284,11 +284,14 @@ type Remake<'a> = dyn Fn(&ImageBlob, bool) -> std::result::Result<Option<ImageBl
 /// The width, the height and the pixels, straight RGBA in sRGB, that the image of `blob` shows on the
 /// canvas: a CMYK image's inks through the profile it embeds with `use_embedded_profile`, else through
 /// the document's. One whose inks can't be read has the colors its file decodes to. `None` when the
-/// image can't be decoded, [`TooLarge`] when there isn't enough memory for its inks.
+/// image can't be decoded, [`TooLarge`] when there isn't enough memory for its inks and its alpha.
 pub(crate) fn shown_rgba(blob: &ImageBlob, use_embedded_profile: bool) -> std::result::Result<Option<(u32, u32, Vec<u8>)>, TooLarge> {
     if blob.is_cmyk() {
         if let Some(shown) = vectorcraft_render::cmyk_rgba(blob, use_embedded_profile)? {
             return Ok(Some(shown));
+        }
+        if blob.alpha_inks_past_limit() {
+            return Err(TooLarge);
         }
         blob.try_cmyk()?;
     }

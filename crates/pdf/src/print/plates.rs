@@ -7,6 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use sha2::{Digest, Sha256};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_brush::serde_json::{Value, to_value};
 use vectorcraft_color::cms::{self, Cms, CmykLut, Model, PROCESS_PLATES, ProfileKind};
@@ -28,13 +29,14 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeKind, PatternDef,
     PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
+use vectorcraft_effects::WrittenLayers;
 
 pub(super) use vectorcraft_doc::swatches::override_paints;
 
-use super::depth::{drawn_inline_symbols, drawn_nodes};
-use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
+use super::depth::{PRINTED, drawn_inline_symbols, drawn_nodes};
+use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PostScriptLevel, PrintInk, PrintSettings, overprint_black_spots};
 use crate::PdfError;
-use crate::output::{CmykImages, separated_again};
+use crate::output::{CmykImages, PSD_PROFILE_UNUSED, incomplete_cmyk_space, incomplete_image_profile, separated_again};
 
 /// Whether plate `plate` is a spot ink's. A spot ink named like a process plate prints on that plate.
 fn spot_plate(plate: &str) -> bool {
@@ -154,6 +156,138 @@ fn separation_cms(own: Arc<Cms>, set: &PrintSettings) -> Arc<Cms> {
             Cms::new(&settings).map_or(own, Arc::new)
         }
         _ => own,
+    }
+}
+
+/// Returns one warning per CMYK profile that the job uses and that lacks a required colorimetric
+/// table. The job uses the document profile when it reads colors through it. Separations use the
+/// selected CMYK printer profile or the document profile, and composite PDF output uses a selected
+/// CMYK printer profile. Image profile warnings follow.
+pub(super) fn profile_warnings(doc: &Document, set: &PrintSettings, postscript: bool) -> Vec<String> {
+    let own = crate::output::document_cms(doc).0;
+    let press = separation_cms(own.clone(), set);
+    let separates = set.output.mode.separates();
+    let printer = cms::profile(set.color.profile.trim()).is_some_and(|p| p.kind == ProfileKind::Cmyk);
+    let document = incomplete_cmyk_space(&own).filter(|_| reads_cmyk_profile(doc, PRINTED));
+    let press = incomplete_cmyk_space(&press).filter(|_| separates || (printer && !postscript));
+    let images = if separates || postscript {
+        image_profile_warnings(doc, separates || doc.color_mode == ColorMode::Cmyk, Some((set, postscript)))
+    } else {
+        // The writer of a composite PDF warns about its images itself.
+        vec![]
+    };
+    each_once(document.into_iter().chain(press).chain(images))
+}
+
+/// The warnings for the CMYK profiles that the art of `doc`, a document made ready to print, shows
+/// through when Print as Bitmap draws it, each once: the document's and, in an RGB document, those of
+/// the images shown in their own profiles.
+pub fn bitmap_profile_warnings(doc: &Document) -> Vec<String> {
+    let own = crate::output::document_cms(doc).0;
+    let document = incomplete_cmyk_space(&own).filter(|_| reads_cmyk_profile(doc, PRINTED));
+    let images = if doc.color_mode == ColorMode::Cmyk { vec![] } else { image_profile_warnings(doc, false, None) };
+    each_once(document.into_iter().chain(images))
+}
+
+/// `warnings` in their order, without repeated ones.
+fn each_once(warnings: impl Iterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    warnings.filter(|warning| seen.insert(warning.clone())).collect()
+}
+
+/// Returns warnings for embedded CMYK profiles that lack a required colorimetric table or that host
+/// separations cannot use to mix PSD spot inks into process inks. Without `all_images`, the scan
+/// includes images shown through their embedded profiles, including those in enabled opacity masks.
+/// With it, the scan includes every drawn image, and those of the masks that the job reads through
+/// their profiles ([`mask_images_in_own_profiles`]). `job` supplies the print settings and whether the
+/// output is PostScript. Print as Bitmap passes `None` when scanning the art it draws.
+fn image_profile_warnings(doc: &Document, all_images: bool, job: Option<(&PrintSettings, bool)>) -> Vec<String> {
+    if !doc.images.values().any(crate::images::declares_icc) {
+        return vec![];
+    }
+    let (mut drawn, mut masks) = (HashSet::new(), vec![]);
+    if all_images {
+        let found = DrawnArt::visit(doc, doc, WrittenLayers { masks: false, ..PRINTED }, |part| {
+            if let ArtPart::Object(n) = part
+                && let Some(mask) = n.extras().mask.as_deref().filter(|mask| !mask.disabled)
+            {
+                masks.push((mask.art.clone(), true));
+            }
+        });
+        drawn = found.images;
+    } else {
+        DrawnArt::visit(doc, doc, PRINTED, |part| drawn.extend(shown_in_own_profile(doc, part)));
+    }
+    let masked = mask_images_in_own_profiles(doc, masks, job);
+    let separator = job.filter(|(set, _)| set.output.mode == OutputMode::Separations).map(|(set, postscript)| Separator::new(doc, set, postscript));
+    let mut profiles = HashMap::new();
+    // The warning for an image that is read through its profile. With `psd`, the image is a PSD whose
+    // plates are separated, and with `mixes` its spot inks are mixed into the process plates.
+    let mut warning_for = |blob: &ImageBlob, psd: Option<&Separator<'_>>, mixes: bool| -> Option<String> {
+        let icc = blob.cmyk_icc_profile()?;
+        let digest: [u8; 32] = Sha256::digest(&icc).into();
+        let warning = profiles.entry((digest, psd.is_some(), mixes)).or_insert_with(|| {
+            let unused = psd.is_some_and(|sep| !sep.document_cms.has_cmyk_icc(&icc) && sep.image_space(&icc, mixes).is_none());
+            if unused { Some(PSD_PROFILE_UNUSED.to_owned()) } else { incomplete_image_profile(&icc, mixes) }
+        });
+        warning.clone()
+    };
+    let mut warnings = vec![];
+    for (key, blob) in &doc.images {
+        if drawn.contains(key) {
+            let psd = separator.as_ref().filter(|_| blob.is_psd_separated());
+            let mixes = psd.is_some_and(|sep| sep.mixes_swatches(blob));
+            // The process plates of such an image keep their amounts with Preserve CMYK Numbers, and without
+            // equivalents of its spot inks in the profile.
+            let keeps_amounts = psd.is_some_and(|sep| !blob.stores_psd_equivalents() || (sep.colors.preserve_numbers && !mixes));
+            let warning = if keeps_amounts { None } else { warning_for(blob, psd, mixes) };
+            // Checked last, as it can read the plates.
+            let keeps_plates = || job.is_some_and(|(set, postscript)| postscript && postscript_preserves_image_plates(doc, set, blob));
+            warnings.extend(warning.filter(|_| !keeps_plates()));
+        }
+        if masked.contains(key) {
+            warnings.extend(warning_for(blob, None, false));
+        }
+    }
+    warnings
+}
+
+/// The key of the image that `part`, art of `doc`, shows through the CMYK profile it embeds.
+fn shown_in_own_profile(doc: &Document, part: ArtPart<'_>) -> Option<String> {
+    let ArtPart::Object(n) = part else { return None };
+    let NodeKind::Image(im) = &n.kind else { return None };
+    n.extras().embedded_profile.then(|| doc.shown_image(n, im).key.clone())
+}
+
+/// The keys of the images that `masks`, the art of opacity masks of `doc`, draws at any depth and that
+/// separations of `job` read through the CMYK profiles they embed. The PDF page of
+/// [`OutputMode::InRip`] converts every image with a profile. Art with a mask is flattened for
+/// PostScript as the canvas shows it, where an image of an RGB document shows through its own profile
+/// when its object says so. The plates of a PDF file hold the amounts of these images as they are.
+fn mask_images_in_own_profiles(doc: &Document, masks: Vec<(Arc<Node>, bool)>, job: Option<(&PrintSettings, bool)>) -> HashSet<String> {
+    let Some((set, postscript)) = job.filter(|_| !masks.is_empty()) else { return HashSet::new() };
+    let reads = if postscript { doc.color_mode != ColorMode::Cmyk } else { set.output.mode == OutputMode::InRip };
+    if !reads {
+        return HashSet::new();
+    }
+    let mut own = HashSet::new();
+    let found = DrawnArt::visit_from(masks, (doc, doc), PRINTED, |part| own.extend(shown_in_own_profile(doc, part)));
+    if postscript { own } else { found.images }
+}
+
+/// Whether PostScript writes the plates of the image instead of reading its inks through the profile it
+/// embeds. A composite page does when the spot plates can have inks of their own
+/// ([`Separated::device_n_spots`]), and the plates can be read.
+fn postscript_preserves_image_plates(doc: &Document, set: &PrintSettings, blob: &ImageBlob) -> bool {
+    match set.output.mode {
+        OutputMode::InRip => blob.is_separated(),
+        OutputMode::Composite => {
+            doc.color_mode == ColorMode::Cmyk
+                && set.graphics.postscript == PostScriptLevel::Three
+                && blob.spot_plates().iter().any(|(name, _)| spot_color(doc, name).is_some())
+                && blob.separated_cancellable().is_ok_and(|plates| plates.is_some_and(|plates| plates.device_n_spots(doc).is_some()))
+        }
+        OutputMode::Separations => false,
     }
 }
 
@@ -1389,8 +1523,15 @@ impl<'a> Separator<'a> {
         marked && n.visible
     }
 
+    /// Whether a spot plate of PSD image `blob` prints in the process inks of its swatch's color.
+    fn mixes_swatches(&self, blob: &ImageBlob) -> bool {
+        let color = |name: &str| self.doc.swatch(name).and_then(|w| w.paint.color());
+        blob.spot_plates().iter().any(|(name, _)| !self.spots.contains(name) && color(name).is_some())
+    }
+
     /// Process components of PSDs for a CMYK print destination, mixed and converted once
-    /// per image. The named ink planes are still extracted directly when their plates are drawn.
+    /// per image. An image whose profile can't be used has its inks in the document's CMYK space.
+    /// The named ink planes are still extracted directly when their plates are drawn.
     pub fn psd_process_images<'ink>(&self, print_inks: impl IntoIterator<Item = &'ink str>) -> Result<ProcessImages<'_>, cancel::Cancelled> {
         let mut requested = [false; 4];
         for name in print_inks {
@@ -1426,19 +1567,22 @@ impl<'a> Separator<'a> {
             if icc.is_some() && !separated.has_psd_equivalents() {
                 continue;
             }
-            let profile = profiles.entry(icc.clone()).or_insert_with(|| {
-                let embedded = match icc.as_deref() {
-                    Some(bytes) if !self.document_cms.has_cmyk_icc(bytes) => Some(self.document_cms.with_cmyk_icc(bytes).ok()?),
-                    _ => None,
-                };
+            let mixes = self.mixes_swatches(blob);
+            let digest = icc.as_ref().map(|icc| <[u8; 32]>::from(Sha256::digest(icc)));
+            let (embedded, unused, transform) = profiles.entry((digest, mixes)).or_insert_with(|| {
+                let own = icc.as_deref().filter(|bytes| !self.document_cms.has_cmyk_icc(bytes));
+                let embedded = own.and_then(|bytes| self.image_space(bytes, mixes));
+                let unused = own.is_some() && embedded.is_none();
                 let source = embedded.as_ref().unwrap_or(&self.document_cms);
                 let dest = &self.colors.cms;
-                let same = icc.as_deref().map_or_else(|| Arc::ptr_eq(dest, &self.document_cms), |bytes| dest.has_cmyk_icc(bytes));
+                let same = match icc.as_deref().filter(|_| !unused) {
+                    Some(bytes) => dest.has_cmyk_icc(bytes),
+                    None => Arc::ptr_eq(dest, &self.document_cms),
+                };
                 let transform = (!same).then(|| CmykLut::build(|[c, m, y, k]| source.inks_in(dest, &Color::cmyk(c, m, y, k), intent)));
-                Some((embedded, transform))
+                (embedded, unused, transform)
             });
-            let Some((embedded, transform)) = profile else { continue };
-            let equivalent = |p: &InkPlate| self.psd_equivalent(&separated, p, embedded.as_ref());
+            let equivalent = |p: &InkPlate| self.psd_equivalent(&separated, p, embedded.as_ref(), *unused);
             let mut samples = separated.process_inks(&own, &equivalent).data;
             if let Some(transform) = transform {
                 for pixel in samples.as_chunks_mut::<4>().0 {
@@ -1459,11 +1603,22 @@ impl<'a> Separator<'a> {
         Ok(result)
     }
 
-    fn psd_equivalent(&self, plates: &Separated, p: &InkPlate, embedded: Option<&Cms>) -> [f32; 4] {
+    /// The CMYK space `icc` that a PSD image with spot plates embeds. `None` when its inks can't be read
+    /// in it or, with `mixes` ([`Self::mixes_swatches`]), no color separates into it.
+    fn image_space(&self, icc: &[u8], mixes: bool) -> Option<Cms> {
+        let own = self.document_cms.with_cmyk_icc(icc).ok()?;
+        (!mixes || own.separating_intent(self.colors.intent).is_some()).then_some(own)
+    }
+
+    fn psd_equivalent(&self, plates: &Separated, p: &InkPlate, embedded: Option<&Cms>, unused: bool) -> [f32; 4] {
         let swatch = self.doc.swatch(&p.name).and_then(|w| Some(self.doc.linked_color(w.paint.color()?, w.spot)));
         match (embedded, swatch) {
-            (Some(space), Some(color)) => self.document_cms.inks_in(space, &color, self.colors.intent),
+            (Some(space), Some(color)) => {
+                let intent = space.separating_intent(self.colors.intent).unwrap_or(self.colors.intent);
+                self.document_cms.inks_in(space, &color, intent)
+            }
             (None, Some(color)) => self.document_cms.to_cmyk(&color, self.colors.intent),
+            (_, None) if unused => p.cmyk,
             (_, None) => plates.psd_equivalent(&p.name).unwrap_or(p.cmyk),
         }
     }
@@ -1510,14 +1665,15 @@ impl<'a> Separator<'a> {
     fn own_plate(&self, plate: &str, blob: &ImageBlob, s: &Separated) -> Option<ImageBlob> {
         let own = |name: &str| self.spots.contains(name);
         let document_space_psd = blob.is_psd_separated() && blob.cmyk_icc_profile().is_none();
-        let embedded = Some(s)
+        let own_profile = Some(s)
             .filter(|s| PROCESS_PLATES.contains(&plate) && s.has_psd_equivalents())
             .and_then(|_| blob.cmyk_icc_profile())
-            .filter(|icc| !self.document_cms.has_cmyk_icc(icc))
-            .and_then(|icc| self.document_cms.with_cmyk_icc(&icc).ok());
+            .filter(|icc| !self.document_cms.has_cmyk_icc(icc));
+        let embedded = own_profile.as_deref().and_then(|icc| self.image_space(icc, self.mixes_swatches(blob)));
+        let unused = own_profile.is_some() && embedded.is_none();
         let equivalent = |p: &InkPlate| {
             if s.has_psd_equivalents() || document_space_psd {
-                return self.psd_equivalent(s, p, embedded.as_ref());
+                return self.psd_equivalent(s, p, embedded.as_ref(), unused);
             }
             let swatch = self.doc.swatch(&p.name).and_then(|w| Some(self.doc.linked_color(w.paint.color()?, w.spot)));
             swatch.map_or_else(
@@ -1684,6 +1840,50 @@ impl<'a> Separator<'a> {
     }
 }
 
+/// Whether colors of `doc` are read in its CMYK profile: those of a CMYK document, and in an RGB one the
+/// CMYK colors and images of the art that an output of the layers `written` holds. An image that shows
+/// through the CMYK profile it embeds counts only when that profile can't be used.
+pub(crate) fn reads_cmyk_profile(doc: &Document, written: WrittenLayers) -> bool {
+    let mut reads = doc.color_mode == ColorMode::Cmyk;
+    if !reads {
+        let mut image_profiles = HashMap::new();
+        DrawnArt::visit(doc, doc, written, |part| reads = reads || in_document_inks(doc, part, &mut image_profiles));
+    }
+    reads
+}
+
+/// Whether `part`, which is art of `doc`, has a CMYK color or shows inks in the CMYK profile of `doc`.
+fn in_document_inks(doc: &Document, part: ArtPart<'_>, image_profiles: &mut HashMap<*const Vec<u8>, bool>) -> bool {
+    let ink = |color: &Color| matches!(color, Color::Cmyk { .. });
+    let usable = |icc: Vec<u8>| cms::IccProfile::from_bytes(None, &icc).is_ok_and(|own| own.converts_to_srgb());
+    match part {
+        ArtPart::Paint(Paint::Solid { color, .. }) => ink(color),
+        ArtPart::Paint(Paint::Gradient(g)) => {
+            g.gradient.stops.iter().any(|s| ink(&s.color)) || g.freeform.iter().flat_map(|f| &f.points).any(|p| ink(&p.color))
+        }
+        ArtPart::Paint(_) => false,
+        ArtPart::Object(n) => match &n.kind {
+            NodeKind::Mesh(mesh) => mesh.points.iter().any(|p| ink(&p.color)),
+            NodeKind::Image(im) => doc.image_blob(&doc.shown_image(n, im)).is_some_and(|blob| {
+                blob.is_cmyk()
+                    && !(n.extras().embedded_profile
+                        && *image_profiles.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| blob.cmyk_icc_profile().is_some_and(usable)))
+            }),
+            // Without its art, the file shows the preview stored as its key.
+            NodeKind::PlacedDocument(p) => doc.placed_art_of(&p.key).is_none() && doc.images.get(&p.key).is_some_and(ImageBlob::is_cmyk),
+            _ => false,
+        },
+    }
+}
+
+/// What [`DrawnArt::visit`] comes across.
+enum ArtPart<'a> {
+    /// An object that draws.
+    Object(&'a Node),
+    /// A paint that such an object shows.
+    Paint(&'a Paint),
+}
+
 /// The images, symbols and patterns that printed art draws, on a plate in the gray of its ink. Opacity
 /// masks and colorized images draw from the source pixels ([`MaskArt`]), so theirs are left out.
 #[derive(Default)]
@@ -1706,16 +1906,32 @@ impl DrawnArt {
     /// Hidden objects count only where the writer shows them ([`drawn_nodes`]). `source` is
     /// the document that `doc` is a plate of, with its images, or `doc` itself.
     pub(super) fn of(doc: &Document, source: &Document) -> Self {
+        Self::visit(doc, source, WrittenLayers { masks: false, ..PRINTED }, |_| {})
+    }
+
+    /// [`Self::of`] in an output of the layers `written`. `seen` gets each object that draws and each
+    /// paint that it shows.
+    fn visit(doc: &Document, source: &Document, written: WrittenLayers, seen: impl FnMut(ArtPart<'_>)) -> Self {
+        Self::visit_from(doc.layers.iter().map(|n| (n.clone(), false)).collect(), (doc, source), written, seen)
+    }
+
+    /// [`Self::visit`] of the art `pending` in place of the layers, each with whether it draws when it is
+    /// hidden itself, as the art of a definition and of an opacity mask does.
+    fn visit_from(
+        mut pending: Vec<(Arc<Node>, bool)>,
+        (doc, source): (&Document, &Document),
+        written: WrittenLayers,
+        mut seen: impl FnMut(ArtPart<'_>),
+    ) -> Self {
         let mut found = Self::default();
         let brushes = BrushLookup::default();
         // An image object can show the preview of a placed file, so the files visited are kept apart.
         let (mut stamps, mut files) = (HashSet::new(), HashSet::new());
         // The first symbol of a name counts, as in [`Document::symbol`].
         let definitions: HashMap<&str, &Symbol> = doc.symbols.iter().rev().map(|s| (s.name.as_str(), s)).collect();
-        // The art to visit, and whether it draws when it is hidden itself, as that of a definition does.
-        let mut pending: Vec<(Arc<Node>, bool)> = doc.layers.iter().map(|n| (n.clone(), false)).collect();
         while let Some((root, force)) = pending.pop() {
-            for (n, _) in drawn_nodes(doc, &root, (1, force), false) {
+            for (n, _) in drawn_nodes(doc, &root, (1, force), written).filter(|(n, _)| !matches!(n.kind, NodeKind::Path { guide: true, .. })) {
+                seen(ArtPart::Object(n));
                 let (mut instances, mut type_path) = (vec![], &[][..]);
                 match &n.kind {
                     NodeKind::Image(_) if is_colorized_image(n) && !refuses_colorize(n, &source.images) => {}
@@ -1771,6 +1987,7 @@ impl DrawnArt {
                     .chain(n.extras().repeater_color.as_deref())
                     .chain(override_paints(n));
                 for paint in paints {
+                    seen(ArtPart::Paint(paint));
                     if let Paint::Pattern { pattern, .. } = paint
                         && found.patterns.insert(pattern.clone())
                         && let Some(tile) = doc.pattern(pattern)

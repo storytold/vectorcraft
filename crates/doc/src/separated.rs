@@ -9,9 +9,14 @@ use std::sync::Arc;
 
 use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::swatch::REGISTRATION;
 
-use crate::ImageBlob;
 use crate::cmyk::{Inks, TooLarge};
+use crate::inks::spot_color;
+use crate::{Document, ImageBlob};
+
+/// The most colorants a DeviceN color space may have (PostScript's limit).
+pub const MAX_DEVICE_N: usize = 32;
 
 /// Most plates a separated image holds.
 pub const MAX_PLATES: usize = 64;
@@ -86,6 +91,11 @@ impl InkPlate {
     pub fn spot(&self) -> bool {
         !PROCESS_PLATES.contains(&self.name.as_str())
     }
+
+    /// Whether the plate has ink, of a spot swatch of `doc`.
+    pub fn prints_swatch_of(&self, doc: &Document) -> bool {
+        spot_color(doc, &self.name).is_some() && self.data.iter().any(|v| *v > 0)
+    }
 }
 
 /// The plates of a separated image, all of one size.
@@ -139,6 +149,19 @@ impl Separated {
     /// The plates of spot inks.
     pub fn spots(&self) -> impl Iterator<Item = &InkPlate> {
         self.plates.iter().filter(|p| p.spot())
+    }
+
+    /// The spot plates that Level 3 PostScript in CMYK prints on spot inks of `doc`, in one DeviceN
+    /// space with the four process inks: those with ink of a spot swatch. `None` without such a plate,
+    /// with one of a swatch that has Registration's name, whose colorant `All` no such space may name,
+    /// with more inks than [`MAX_DEVICE_N`], and when the inks hold more samples than an image of
+    /// plates may ([`Self::fits`]). The image then prints in process colors.
+    pub fn device_n_spots(&self, doc: &Document) -> Option<Vec<&InkPlate>> {
+        let spots: Vec<&InkPlate> = self.spots().filter(|p| p.prints_swatch_of(doc)).collect();
+        let inks = PROCESS_PLATES.len() + spots.len();
+        let shared =
+            !spots.is_empty() && inks <= MAX_DEVICE_N && spots.iter().all(|p| p.name != REGISTRATION) && Self::fits(self.width, self.height, inks);
+        shared.then_some(spots)
     }
 
     /// Keep the PSD's profile-specific fallback equivalents alongside the display swatches.
@@ -444,6 +467,13 @@ impl ImageBlob {
         self.mime == "image/tiff" && is_psd_separated_tiff(&self.bytes)
     }
 
+    /// Whether the image stores process equivalents of its spot inks in the embedded PSD profile
+    /// ([`Separated::has_psd_equivalents`]). Reads only the TIFF's first directory.
+    pub fn stores_psd_equivalents(&self) -> bool {
+        let Some((_, mut d)) = crate::cmyk::tiff(&self.bytes) else { return false };
+        composite_description(&mut d).is_some_and(|text| psd_equivalents(&text).next().is_some())
+    }
+
     /// Does the image hold plates ([`ImageBlob::separated_tiff`]), at most [`MAX_PLATES`] of them?
     /// One with more, or with more directories than its composite and [`MAX_PLATES`] plates, is the
     /// CMYK image of its composite only, as [`Self::separated`] refuses it. Reads only the TIFF's
@@ -586,14 +616,18 @@ fn is_psd_separated_tiff(bytes: &[u8]) -> bool {
     header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
 }
 
+/// The spot inks whose process equivalents in the embedded PSD profile the composite's `description` holds.
+fn psd_equivalents(description: &str) -> impl Iterator<Item = (String, [f32; 4])> {
+    description.lines().filter_map(|line| parse_ink(line.strip_prefix(PSD_INK_MARK)?.strip_prefix(' ')?))
+}
+
 /// The plates of TIFF `bytes`, each the size of its first image. An error when there isn't enough
 /// memory for one.
 fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Result<Separated, TooLarge>> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let description = composite_description(&mut d).unwrap_or_default();
-    let equivalents =
-        description.lines().filter_map(|line| parse_ink(line.strip_prefix(PSD_INK_MARK)?.strip_prefix(' ')?)).take(MAX_PLATES).collect();
+    let equivalents = psd_equivalents(&description).take(MAX_PLATES).collect();
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
     let mut plates = vec![];
     // Every plate is read: a file with more than [`MAX_PLATES`] is refused ([`Separated::fits`]),
@@ -699,6 +733,16 @@ mod tests {
             }
         });
         assert_eq!(*seen.borrow(), [1, 2, 3, 4]);
+    }
+
+    /// The equivalents that a PSD recorded for its spot inks are found without reading the plates.
+    #[test]
+    fn a_stored_psd_tells_whether_it_holds_equivalents_of_its_spot_inks() {
+        let recorded = two().with_psd_equivalents(vec![("Spot Orange".into(), [0.1, 0.5, 0.9, 0.0])]);
+        for (plates, holds) in [(two(), false), (recorded, true)] {
+            let blob = ImageBlob::psd_separated_tiff(&plates, None, None, None).unwrap();
+            assert_eq!([blob.stores_psd_equivalents(), blob.separated().unwrap().has_psd_equivalents()], [holds; 2]);
+        }
     }
 
     #[test]

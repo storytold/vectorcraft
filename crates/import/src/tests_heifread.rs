@@ -118,34 +118,102 @@ fn embedded_icc(file: &[u8]) -> &[u8] {
     &file[at + 8..at - 4 + size]
 }
 
+/// Where the first box `name` of `file` starts.
+#[cfg(feature = "heif")]
+fn box_start(file: &[u8], name: &[u8; 4]) -> usize {
+    file.windows(4).position(|w| w == name).unwrap() - 4
+}
+
+/// The 4-byte number at `at` in `file`.
+#[cfg(feature = "heif")]
+fn number_at(file: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(file[at..at + 4].try_into().unwrap())
+}
+
+/// `file` with `new` in place of its `old` bytes at `at`. The boxes `around` them grow by as much, and
+/// the offsets of the items whose data is not in an `idat` box move with them.
+#[cfg(feature = "heif")]
+fn spliced(file: &[u8], at: usize, old: u32, new: &[u8], around: [&[u8; 4]; 3]) -> Vec<u8> {
+    let mut out = file.to_vec();
+    out.splice(at..at + old as usize, new.iter().copied());
+    let grow = |out: &mut [u8], at: usize| {
+        let grown = number_at(out, at) + u32::try_from(new.len()).unwrap() - old;
+        out[at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    };
+    for name in around {
+        let at = box_start(&out, name);
+        grow(&mut out, at);
+    }
+    let iloc = box_start(&out, b"iloc") + 8;
+    let version = out[iloc];
+    assert!(version <= 1, "iloc version {version}");
+    assert_eq!(&out[iloc + 1..iloc + 6], &[0, 0, 0, 0x44, 0x40], "iloc with 4-byte fields");
+    let short = |out: &[u8], at: usize| u16::from_be_bytes([out[at], out[at + 1]]);
+    let items = short(&out, iloc + 6);
+    let mut at = iloc + 8;
+    for _ in 0..items {
+        // The item's number, and in version 1 how its data is found: 0 is an offset in the file.
+        at += 2;
+        let in_file = version == 0 || short(&out, at) == 0;
+        at += if version == 0 { 2 } else { 4 };
+        if in_file {
+            grow(&mut out, at);
+        }
+        at += 4;
+        at += 2 + 8 * usize::from(short(&out, at));
+    }
+    out
+}
+
+/// `file` with the color box `colr` in place of its first one.
+#[cfg(feature = "heif")]
+fn with_color_box(file: &[u8], colr: &[u8]) -> Vec<u8> {
+    let at = box_start(file, b"colr");
+    spliced(file, at, number_at(file, at), colr, [b"ipco", b"iprp", b"meta"])
+}
+
+/// A color box that holds ICC profile `icc`.
+#[cfg(feature = "heif")]
+fn icc_box(icc: &[u8]) -> Vec<u8> {
+    let size = 12 + u32::try_from(icc.len()).unwrap();
+    [&size.to_be_bytes()[..], b"colrprof", icc].concat()
+}
+
+/// The color box of [`TONES_P3_NCLX`]: an `nclx` one that names Display P3 with the sRGB curve.
+#[cfg(feature = "heif")]
+fn p3_box() -> &'static [u8] {
+    let at = box_start(TONES_P3_NCLX, b"colr");
+    let nclx = &TONES_P3_NCLX[at..at + 19];
+    assert_eq!(&nclx[..16], b"\0\0\0\x13colrnclx\0\x0c\0\x0d");
+    nclx
+}
+
+/// An RGB profile that converts nothing: its one table is for the saturation intent.
+#[cfg(feature = "heif")]
+fn saturation_only() -> Vec<u8> {
+    use super::tests_psdread::{one_way_rgb_profile, perceptual_only};
+    let mut icc = perceptual_only(one_way_rgb_profile());
+    assert_eq!(&icc[132..136], b"A2B0");
+    icc[132..136].copy_from_slice(b"A2B2");
+    icc
+}
+
 /// `file` with ICC profile `icc` in place of what its first color box says.
 #[cfg(feature = "heif")]
 fn with_icc(file: &[u8], icc: &[u8]) -> Vec<u8> {
-    let mut out = file.to_vec();
-    let start = |bytes: &[u8], name: &[u8; 4]| bytes.windows(4).position(|w| w == name).unwrap() - 4;
-    let size = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
-    let at = start(&out, b"colr");
-    let old = size(&out, at);
-    let new = 12 + u32::try_from(icc.len()).unwrap();
-    let data = [&new.to_be_bytes()[..], b"colrprof", icc].concat();
-    out.splice(at..at + old as usize, data);
-    // The boxes around it grow by as much, and the items' offsets move with them.
-    for name in [b"ipco", b"iprp", b"meta"] {
-        let at = start(&out, name);
-        let grown = size(&out, at) + new - old;
-        out[at..at + 4].copy_from_slice(&grown.to_be_bytes());
-    }
-    let iloc = start(&out, b"iloc") + 8;
-    assert_eq!(&out[iloc..iloc + 6], &[0, 0, 0, 0, 0x44, 0x40], "iloc version 0 with 4-byte fields");
-    let items = u16::from_be_bytes([out[iloc + 6], out[iloc + 7]]);
-    let mut at = iloc + 8;
-    for _ in 0..items {
-        at += 4;
-        let offset = size(&out, at) + new - old;
-        out[at..at + 4].copy_from_slice(&offset.to_be_bytes());
-        at += 4;
-        at += 2 + 8 * usize::from(u16::from_be_bytes([out[at], out[at + 1]]));
-    }
+    with_color_box(file, &icc_box(icc))
+}
+
+/// `file`, whose one item has five properties, with the color box `colr` as its sixth.
+#[cfg(feature = "heif")]
+fn with_another_color_box(file: &[u8], colr: &[u8]) -> Vec<u8> {
+    let ipma = box_start(file, b"ipma");
+    assert_eq!(&file[ipma + 12..ipma + 24], &[0, 0, 0, 1, 0, 1, 5, 0x81, 2, 3, 5, 0x84], "item 1 with five associations");
+    // The properties (ipco) end where the associations (ipma) start.
+    let with_box = spliced(file, ipma, 0, colr, [b"ipco", b"iprp", b"meta"]);
+    let ipma = ipma + colr.len();
+    let mut out = spliced(&with_box, ipma + 24, 0, &[6], [b"ipma", b"iprp", b"meta"]);
+    out[ipma + 18] = 6;
     out
 }
 
@@ -175,6 +243,90 @@ fn an_embedded_rgb_profile_is_stored_with_the_files_numbers() {
     // The alpha image is beside the profile: the left half opaque, the right half transparent.
     let alpha = decoded(&with_icc(ALPHA, &wide));
     assert!(alpha.get_pixel(8, 8).0[3] >= 247 && alpha.get_pixel(24, 8).0[3] <= 8, "{:?} {:?}", alpha.get_pixel(8, 8), alpha.get_pixel(24, 8));
+}
+
+/// A profile with a perceptual table alone is stored with the file's numbers, which show through that
+/// table.
+#[cfg(feature = "heif")]
+#[test]
+fn a_profile_with_a_perceptual_table_alone_is_stored_and_shown() {
+    use super::tests_psdread::{one_way_rgb_profile, perceptual_only};
+    use vectorcraft_color::cms::{IccProfile, Intent};
+    let icc = perceptual_only(one_way_rgb_profile());
+    let profile = IccProfile::from_bytes(None, &icc).unwrap();
+    assert!(!icc.windows(4).any(|tag| tag == b"A2B1"));
+    let file = with_icc(TONES, &icc);
+    assert_eq!(stored(&file).icc.as_deref(), Some(&icc[..]));
+    let (numbers, shown) = (decoded(&file), shown(&file));
+    for (x, y) in centers(32) {
+        let [r, g, b, a] = numbers.get_pixel(x, y).0;
+        let rgb = profile.to_srgb(&[r, g, b].map(|v| f32::from(v) / 255.0), Intent::Perceptual).unwrap();
+        let [r, g, b] = rgb.map(|v| (v * 255.0).round() as u8);
+        let got = shown.get_pixel(x, y).0;
+        assert!(close(got, [r, g, b, a], 1), "({x}, {y}): {got:?} != {:?}", [r, g, b, a]);
+    }
+    assert!(!close(shown.get_pixel(8, 8).0, numbers.get_pixel(8, 8).0, 8), "the orange quadrant shows as a gray");
+}
+
+/// A profile that no image can be tagged with, as it is longer than its header says, converts the
+/// file's numbers to sRGB and is left out.
+#[cfg(feature = "heif")]
+#[test]
+fn a_profile_that_cannot_be_stored_converts_the_files_numbers() {
+    use super::tests_psdread::{one_way_rgb_profile, perceptual_only};
+    let icc = perceptual_only(one_way_rgb_profile());
+    let (tagged, longer) = (with_icc(TONES, &icc), with_icc(TONES, &[&icc[..], &[0; 4]].concat()));
+    assert_eq!(stored(&longer).icc, None);
+    let (converted, want, numbers) = (decoded(&longer), shown(&tagged), decoded(&tagged));
+    for (x, y) in centers(32) {
+        let (got, want) = (converted.get_pixel(x, y).0, want.get_pixel(x, y).0);
+        assert!(close(got, want, 1), "({x}, {y}): {got:?} != {want:?}");
+    }
+    assert!(!close(converted.get_pixel(8, 8).0, numbers.get_pixel(8, 8).0, 8), "the orange quadrant is stored as a gray");
+}
+
+/// Where the ICC profile of a file converts nothing, the color description beside it counts, here one
+/// that names Display P3 with the sRGB curve: that of an `nclx` box, or without one that of the HEVC
+/// stream.
+#[cfg(feature = "heif")]
+#[test]
+fn a_profile_that_converts_nothing_leaves_the_color_description() {
+    let (saturation, nclx) = (saturation_only(), p3_box());
+    let gray = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GRAY).unwrap();
+    let want = decoded(TONES_P3_NCLX);
+    // The stream of the other file names sRGB's primaries.
+    for plain in [TONES, &with_icc(TONES, &saturation)] {
+        assert!(!close(want.get_pixel(8, 8).0, decoded(plain).get_pixel(8, 8).0, 4), "the description is applied");
+    }
+    for (what, icc) in [("a saturation table", &saturation[..]), ("gray", &gray), ("damaged", &[7; 200])] {
+        for (place, file) in [("stream", with_icc(TONES_P3_NCLX, icc)), ("box", with_another_color_box(&with_icc(TONES, icc), nclx))] {
+            assert_eq!(stored(&file).icc, None, "{what}, {place}");
+            let got = decoded(&file);
+            for (x, y) in centers(32) {
+                let (got, want) = (got.get_pixel(x, y).0, want.get_pixel(x, y).0);
+                assert!(close(got, want, 2), "{what}, {place} at ({x}, {y}): {got:?} != {want:?}");
+            }
+        }
+    }
+}
+
+/// Where the ICC profile of a grid converts nothing, the `nclx` box of its tiles counts.
+#[cfg(feature = "heif")]
+#[test]
+fn a_grid_with_an_unusable_icc_uses_its_tiles_color_description() {
+    // The grid and its tiles share one color box, property 3 of five.
+    let shared = with_color_box(GRID, p3_box());
+    let want = decoded(&shared);
+    assert!(want != decoded(GRID), "its numbers are not the same colors in Display P3");
+
+    // The grid gets a box of its own instead, property 6.
+    let icc = icc_box(&saturation_only());
+    let ipma = box_start(&shared, b"ipma");
+    let mut own = spliced(&shared, ipma, 0, &icc, [b"ipco", b"iprp", b"meta"]);
+    let grid = ipma + icc.len() + 16;
+    assert_eq!(&own[grid..grid + 6], &[0, 1, 3, 1, 0x85, 3], "item 1 with three associations, the last colr");
+    own[grid + 5] = 6;
+    assert!(decoded(&own) == want, "the colors its tiles describe");
 }
 
 /// A profile of another color space, or one past the color engine's 10 MiB, is left out, and the

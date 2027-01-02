@@ -5,6 +5,7 @@ use super::paint::process_ink;
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Standard, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
+use std::borrow::Cow;
 use vectorcraft_doc::{ImageBlob, ImageObject, NodeExtras, OpacityMask};
 
 use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
@@ -490,7 +491,7 @@ impl Exporter<'_> {
         let out = &self.out;
         let doc = self.doc;
         let intent = self.intent;
-        let mut invalid_profile = false;
+        let (mut invalid_profile, mut incomplete_profile) = (false, None);
         let base = self
             .images
             .entry(key)
@@ -498,15 +499,22 @@ impl Exporter<'_> {
                 let own = |ink: &str| colors.iter().any(|(plate, _)| plate.name == ink);
                 let icc = blob.cmyk_icc_profile();
                 let differs = icc.as_deref().filter(|icc| !out.source().has_cmyk_icc(icc));
-                let embedded = differs.and_then(|icc| out.source().with_cmyk_icc(icc).ok());
+                let swatch_color = |p: &vectorcraft_doc::separated::InkPlate| doc.swatch(&p.name).and_then(|w| w.paint.color());
+                // The swatches of the spot plates that are written in process inks are separated into the profile.
+                let mixes = separated.has_psd_equivalents() && separated.spots().any(|p| !own(&p.name) && swatch_color(p).is_some());
+                let embedded =
+                    differs.and_then(|icc| out.source().with_cmyk_icc(icc).ok()).filter(|space| !mixes || space.separating_intent(intent).is_some());
                 invalid_profile = differs.is_some() && embedded.is_none();
                 let equivalent = |p: &vectorcraft_doc::separated::InkPlate| {
-                    let swatch = doc.swatch(&p.name).and_then(|w| w.paint.color());
-                    if let Some(space) = embedded.as_ref().filter(|_| separated.has_psd_equivalents()) {
-                        swatch
-                            .map_or_else(|| separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source().inks_in(space, &color, intent))
-                    } else {
-                        swatch.map_or(separated.psd_equivalent(&p.name).unwrap_or(p.cmyk), |color| out.source_cmyk(&color, intent))
+                    let swatch = swatch_color(p);
+                    match (embedded.as_ref().filter(|_| separated.has_psd_equivalents()), swatch) {
+                        (Some(space), Some(color)) => {
+                            let intent = space.separating_intent(intent).unwrap_or(intent);
+                            out.source().inks_in(space, &color, intent)
+                        }
+                        (None, Some(color)) => out.source_cmyk(&color, intent),
+                        (_, None) if invalid_profile => p.cmyk,
+                        (_, None) => separated.psd_equivalent(&p.name).unwrap_or(p.cmyk),
                     }
                 };
                 let inks = separated.process_inks(&own, &equivalent);
@@ -522,11 +530,16 @@ impl Exporter<'_> {
                     None => (samples, ImageColorspace::Cmyk),
                 };
                 let tag = if transform.is_none() && !invalid_profile { out.psd_cmyk_tag(icc.as_deref()) } else { None };
+                let used = (mixes && !invalid_profile) || convert.is_some() || tag.is_some_and(|icc| out.supports_image_icc(icc));
+                incomplete_profile = icc.as_deref().filter(|_| used).and_then(|icc| crate::output::incomplete_image_profile(icc, mixes));
                 crate::images::lossless(samples, None, space, width, height, interpolate, tag)
             })
             .clone();
         if invalid_profile {
-            self.warn("the PSD's embedded CMYK profile could not be used: its inks are interpreted in the document's CMYK space");
+            self.warn(crate::output::PSD_PROFILE_UNUSED);
+        }
+        if let Some(warning) = incomplete_profile {
+            self.warn(warning);
         }
         let Some(base) = base else {
             return self.psd_composite(im, extras, PSD_PLATES_UNWRITTEN);
@@ -701,7 +714,8 @@ impl Exporter<'_> {
                 set.insert(key.to_string());
             }
             // An image left out gets the warning below instead.
-            for w in [plates_lost, r.warning, r.note, embed_warning].into_iter().flatten().filter(|_| img.is_some()) {
+            let warnings = [plates_lost.map(Cow::Borrowed), r.warning.map(Cow::Borrowed), r.note, embed_warning.map(Cow::Borrowed)];
+            for w in warnings.into_iter().flatten().filter(|_| img.is_some()) {
                 self.warn(w);
             }
             img
@@ -800,7 +814,7 @@ impl Exporter<'_> {
             // loaded again by itself, which reports the memory it lacks.
             shown_instead = shows && hidden.is_some() && (r.no_memory || r.warning == Some(CMYK_KEPT_NO_MEMORY));
             if r.image.is_some() {
-                for w in [plates_lost, r.warning, r.note].into_iter().flatten() {
+                for w in [plates_lost.map(Cow::Borrowed), r.warning.map(Cow::Borrowed), r.note].into_iter().flatten() {
                     self.warn(w);
                 }
             }

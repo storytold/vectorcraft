@@ -168,6 +168,50 @@ fn print_as_bitmap_prints_an_image_of_each_artboard() {
     assert!(crate::cmd::printadvanced::prepare("file.print", doc(&s), &set, &saved, false).unwrap().is_none());
 }
 
+/// Print as Bitmap names an incomplete CMYK profile once for images drawn through it, including
+/// images in enabled opacity masks.
+#[test]
+fn print_as_bitmap_warns_once_for_an_embedded_profile_used_to_draw() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, OpacityMask, cmyk::Inks};
+
+    let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let name = cms::IccProfile::from_bytes(None, &full).unwrap().name;
+    let icc = vectorcraft_testkit::icc::without_tables(&full, &[b"A2B1"]);
+    let blob = ImageBlob::cmyk_tiff_with_icc(&Inks::new(2, 2, [0, 255, 0, 0].repeat(4)).unwrap(), Some(&icc)).unwrap();
+    let expected = format!("the CMYK profile “{name}” has no A2B1 table, which an output profile needs for the colorimetric intents");
+    for (case, positions, mask_disabled) in
+        [("two images", &[2.0, 8.0][..], None), ("enabled mask", &[2.0][..], Some(false)), ("disabled mask", &[2.0][..], Some(true))]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "colorMode": "rgb"})).unwrap();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        assert_eq!(doc.color_mode, ColorMode::Rgb);
+        let layer = doc.default_layer().unwrap();
+        for (i, &x) in positions.iter().enumerate() {
+            let key = format!("image-{i}");
+            doc.images.insert(key.clone(), blob.clone());
+            let image =
+                ImageObject { key, width: 2, height: 2, xf: Affine::translate((x, 2.0)), link: None, placement: Default::default(), pixels: None };
+            let mut node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+            node.extras_mut().embedded_profile = true;
+            if let Some(disabled) = mask_disabled {
+                let mut mask = OpacityMask::new(node, true);
+                mask.disabled = disabled;
+                let fill = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+                node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(1.0, 1.0, 6.0, 6.0)), Appearance::basic(fill, Paint::None, 0.0));
+                node.extras_mut().mask = Some(Box::new(mask));
+            }
+            doc.insert(Some(layer), i, node).unwrap();
+        }
+        let result = s.execute("file.print", &json!({"settings": {"advanced": {"printAsBitmap": true}}})).unwrap();
+        let warnings = result["warnings"].as_array().unwrap();
+        let named: Vec<&str> = warnings.iter().filter_map(Value::as_str).filter(|warning| warning.contains(&name)).collect();
+        let want: Vec<_> = (mask_disabled != Some(true)).then_some(expected.as_str()).into_iter().collect();
+        assert_eq!(named, want, "{case}");
+    }
+}
+
 /// Print as Bitmap of an artboard longer than the renderer draws at the raster effects resolution
 /// (32,768 pixels a side) prints an image of all of it, at a lower resolution.
 #[test]

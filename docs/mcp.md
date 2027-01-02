@@ -5391,9 +5391,13 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   as the file has them, the document is not assigned the profile, and the choice is saved with the image.
   `document.open`, `file.newFromTemplate`, `file.place`, `clipboard.importImage`, `links.replaceEmbedded`,
   `links.relink`, `links.embed` and a data set's image make the choice, linked images included; `links.update` keeps
-  the one the image has. The preview kept of a linked image, which shows while its file is missing, has the colors of the
-  choice its file was last read with. An embedded CMYK profile that can't convert leaves the document's CMYK profile in
-  use, with a warning. `links.embed`, `links.update`, and `document.open` and `file.recovery.restore` with automatic
+  the one the image has. The preview kept of a linked image shows while its file is missing. A save, a package and a
+  Data Recovery copy store the preview of a linked CMYK image in the colors that the document shows its inks in, also
+  after `edit.assignProfile` or `edit.colorSettings` has changed them. A save with `includeLinked` stores the image
+  itself in place of its preview. An image whose file is missing or whose inks can't be read, and a linked DCS file, keep
+  the preview they have. An image that objects show both through the document's profile and through the one its file
+  embeds is stored with a preview for each, or whole when one of the two can't be made. An embedded CMYK profile that
+  can't convert leaves the document's CMYK profile in use, with a warning. `links.embed`, `links.update`, and `document.open` and `file.recovery.restore` with automatic
   link updates name each linked file they warn about. Under `preserveEmbedded`, a profile whose header doesn't say that it is one of CMYK colors, such
   as an RGB profile in a CMYK TIFF, leaves the document's in use too, without a warning. So do `off` and
   `preserveNumbers`, whatever the image embeds. `convert` converts the inks into the document's profile (below), and warns of a profile that
@@ -5517,13 +5521,19 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   or HEIC file keeps the RGB ICC profile it embeds with its own color numbers, and the policies act on it as on any RGB
   image. When the profile can be read but an image can't be tagged with it (for example, its length is not the size its header declares), the colors
   are converted to sRGB through it and the image is stored without a profile. A gray or CMYK JPEG 2000 file is converted
-  to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file whose ICC profile can't be read, is not of RGB
-  colors or can't convert its pixels is read as sRGB. One without an ICC profile is converted when its `nclx` color
-  description names the Display P3 primaries with the sRGB curve, and its numbers are read as sRGB with any other description. A JPEG 2000 file whose ICC profile
-  can't be read or can't convert its pixels is refused with an error. In one without an ICC profile, RGB and gray
-  numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is converted to sRGB when it
-  is read, through its RGB ICC profile or else its `nclx` color description, and stored without a profile.
-  A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
+  to sRGB through its own ICC profile when it is read, and stored without a profile. A HEIC file without an ICC profile,
+  or with one that can't be read, is not of RGB colors or can't convert its pixels, is converted when its `nclx` color
+  description, or else that of its video stream, names the Display P3 primaries with the sRGB curve, and its numbers are
+  read as sRGB with any other description. Colors and images that convert out of an ICC profile or into one that has
+  lookup tables for that direction, but none for the intent in use, use its perceptual table, or without one its colorants
+  and curves. Where the perceptual table takes the place of another one, black point compensation leaves out that
+  profile. Where the colorants and curves do, the compensation uses their black. Colors that convert into an RGB profile through its lookup tables get no black point compensation. A CMYK
+  profile with lookup tables from inks to colors alone shows the inks of an image that embeds it, but it can't be a
+  working space or the profile of a document. A JPEG 2000
+  file whose ICC profile can't be read or can't convert its pixels is refused with an error. In one without an ICC
+  profile, RGB and gray numbers are read as sRGB, and inks are converted through the color settings. An AVIF file is
+  converted to sRGB when it is read, through its RGB ICC profile or else its `nclx` color description, and stored
+  without a profile. A PQ or HLG AVIF file is converted through its color description, also when it has an ICC profile, and clipped to
   the SDR range. The policies leave the images that these readers store without a profile as they are, and also the images inside a
   vector file or a Word document that is opened or placed. A bitmap `clipboard.importImage` loaded follows them for the document it
   is pasted into. The policies in force also decide the colors of an image that `file.place`, `links.relink` or a data
@@ -5988,11 +5998,19 @@ the pixels as the image's file stores them, gray or color at 8 or 16 bits a samp
 resolution and an ICC profile whose color space matches the output samples. A pixel-grid crop without rotation or
 skew resampled to a `ppi` keeps a compatible profile and gray at 8 bits a sample. Crops that require drawing (CMYK
 images, a `rect` between pixels, or a turn or skew that prevents a straight cut), with or without `ppi`, produce
-8-bit RGBA without the source profile. Trimming a CMYK image leaves it unchanged.
+8-bit RGBA without the source profile. A crop that is drawn or resampled declares the resolution it is made at, so
+`file.place` with `replace: true` sizes the new art by that resolution. One below 1 or above 100,000 pixels per inch on
+either axis counts as no resolution, as in any image. With `ppi`, the resolution is that of the crop's whole pixels
+across and down the crop box (`rect`, or the artboard without one, cut to the box around the image): a `ppi` of 30 over
+4 × 8 pt makes 2 × 3 pixels, which are 36 × 27 pixels per inch. Without `ppi`, a drawn crop has square pixels at the
+density that the image's pixels have over the box around it, along its denser side. It starts at the top left corner of the crop box, and its width and
+height are rounded to whole pixels, at least one each: 4.4 pt at 72 pixels per inch make 4 pixels, which are 4 pt.
+Trimming a CMYK image leaves it unchanged.
 
 `object.cropImage {ppi}` sets the cropped image's resolution in pixels per inch: the cut pixels are resampled to it,
 and the image keeps the size of the crop box. A `rect` over the whole image with a new `ppi` only resamples the image.
-An image scaled differently across and down is resampled on both sides, so its pixels come out square at `ppi`.
+An image scaled differently across and down is resampled on both sides, making its pixels as close to square at `ppi`
+as whole pixels over the crop box allow.
 When a turned or skewed image requires drawing, it is drawn at the `ppi` given, even its own, and over the whole box
 around it as well; without `ppi` it is drawn at the density of that box. The Crop Image tool's Apply sends such an
 image's own resolution when no other is set and the image can be cropped to it, and crops it over the whole box only
@@ -14242,6 +14260,7 @@ of a type path are converted with its type. These rules are VectorCraft's own:
 
 `edit.colors.toIndexed` (Edit › Edit Colors › Convert to Indexed Color…) stores each embedded image in the selection (or
 `ids`), in groups too, as an indexed-color PNG: a palette of at most 256 RGB colors, with each pixel the index of one.
+A CMYK image converts at any sample depth that the app reads.
 `reduction` chooses the palette: `selective` (the default), `perceptual`, `adaptive`, `web`, `gray` and `blackWhite`
 choose it as a PNG-8 export does; `uniform` takes evenly spaced levels of red, green and blue (2 to 6 levels, the most
 whose cube fits in `colors` with one entry left for transparency); `document` takes the colors of the document's
@@ -19482,6 +19501,15 @@ In a CMYK destination, a CMYK image that carries a CMYK profile other than the d
 profile to the destination with the same intent and written without it, while an untagged CMYK image and one in the
 destination's profile keep their numbers. A malformed profile or one that cannot be used with the selected rendering
 intent leaves the values unchanged and produces a warning.
+A CMYK output profile needs lookup tables for the colorimetric intents: `A2B1` from inks to colors and `B2A1` from
+colors to inks. A profile without one of them is used with its perceptual table, if it has one, and a warning names the
+profile and the tables that it lacks. The export gives this warning for the document's CMYK profile when colors or
+images are read in it, for a CMYK destination and for a CMYK output intent. It gives it also for the profile that a CMYK
+image embeds, when that profile has no `A2B1` table and the inks are converted from it or written with it. A PSD image
+with spot plates that are written in the process inks of their swatches needs the `B2A1` table too. Those swatches
+convert into the profile of the image with the intent in use, or with relative colorimetric when the profile takes
+no colors with that intent. If the profile takes colors with neither intent, the inks of the image are read in the
+document's CMYK space, with a warning.
 Where all CMYK images are converted (to an RGB destination, or with `destination` to another CMYK profile), their inks are
 read through the document's CMYK profile. An image that an RGB document shows through the profile it embeds is converted
 from that profile, so it has the colors the canvas shows.
@@ -23866,6 +23894,11 @@ effects of its members, and the PDF or SVG export gives a warning about them, wh
 - it is a blend in a symbol or pattern with Smooth Color or Specified Distance spacing;
 - a member has an opacity mask with both raster effects and effects that make copies.
 
+The images that `object.rasterize`, Expand Appearance and Flatten Transparency draw declare the resolution they are
+drawn at (a PNG rounds it to whole pixels per meter), and so do their opacity masks. `file.place` with `replace: true`
+on such an image sizes the new art by that resolution. One below 1 pixel per inch counts as no resolution, as in any
+image.
+
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
 without it, and their results carry the `warning` that Flatten Transparency gives. In both,
 `warningDetails` lists the same warnings as separate strings whenever `warning` is present. `object.rasterize` takes
@@ -25868,7 +25901,15 @@ over them (`null` keeps a value). `list_commands` with filter `print.setup` docu
   every plate; emulsion down mirrors the page and a negative inverts it. A CMYK image without transparency prints its
   own ink amounts in `separations` and `inRipSeparations`. One that carries another CMYK profile is converted from it,
   and without `color.preserveNumbers` the others, but not a placed DCS file, are separated again as CMYK colors are. An
-  image whose profile can't be used keeps its amounts, with a warning.
+  image whose profile can't be used keeps its amounts, with a warning. In `separations`, the spot plates of a PSD image
+  that print in process inks convert as in PDF export. If the profile of the image doesn't take their colors, its inks
+  are read in the document's CMYK space, with a warning. In every mode, a warning also names a CMYK output profile
+  without a table for the colorimetric intents (`A2B1` or `B2A1`), as in PDF export: the document's, the printer's or an
+  image's. The profile of an image in an opacity mask counts on the PDF page of `inRipSeparations`, and in PostScript
+  when an RGB document shows the image in that profile. A PSD image whose plates PostScript prints as they are gives no
+  such warning. A job that prints only spot plates in `separations` gives none of these warnings. `print.preview` gives
+  the same ones, except those for the images of a composite PDF, which come with the job. It also names the profiles of
+  images that a PostScript job flattens with transparent art or an opacity mask, which the job itself does not.
 - `output.mode: "inRipSeparations"` leaves the plates to the output device, as Mode's In-RIP Separations does in
   [Print color separations](https://helpx.adobe.com/illustrator/desktop/save-and-export/export-files-to-different-formats/print-color-separations.html),
   and needs a PostScript device or file. Each sheet is one composite page in CMYK and the spot inks that print as spot

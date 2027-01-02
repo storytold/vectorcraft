@@ -822,6 +822,9 @@ pub struct Cms {
     /// The working settings, when a document's assigned profiles take the place of their spaces
     /// ([`use_document_profiles`]): a [`ProofTarget::WorkingCmyk`] proof simulates their CMYK space.
     working: Option<Arc<Cms>>,
+    /// The settings that colors separate with when this CMYK space only shows inks
+    /// ([`Self::for_recoloring_inks`]).
+    separation: Option<Arc<Cms>>,
     generation: u64,
     proof_space: Option<ProofSpace>,
 }
@@ -839,6 +842,7 @@ impl Default for Cms {
             rgb: RgbSpace::Srgb,
             cmyk: CmykSpace::Generic(generic()),
             working: None,
+            separation: None,
             generation: profiles_generation(),
             proof_space: None,
         }
@@ -937,16 +941,29 @@ impl Cms {
                 continue;
             }
             let (rgb, cmyk) = spaces?;
-            return Ok(Self { rgb, cmyk, settings, working: None, generation, proof_space: None });
+            return Ok(Self { rgb, cmyk, settings, working: None, separation: None, generation, proof_space: None });
         }
     }
     /// These settings with the ICC profile `bytes` as the CMYK space, for CMYK colors that carry a
     /// profile of their own (a CMYK image's embedded profile). The profile is not registered: it
     /// is not listed in [`profiles`] and no setting can name it. An error for a profile that does
-    /// not parse, is not a CMYK profile, or has no usable transform to and from sRGB, as
-    /// [`register_icc`] refuses one.
+    /// not parse, is not a CMYK profile, or has no usable transform to sRGB. A profile that has none
+    /// from sRGB is taken, though [`register_icc`] refuses it: its inks show in their colors, and no
+    /// other color separates into them ([`Self::can_separate`]).
     pub fn with_cmyk_icc(&self, bytes: &[u8]) -> Result<Self, CmsError> {
         self.with_cmyk_profile(Arc::new(IccProfile::from_bytes(None, bytes)?))
+    }
+
+    /// These settings for recoloring inks that carry the CMYK profile `bytes`. The inks show in it, and
+    /// colors separate into it with the intent of [`Self::separating_intent`]. When that gives none,
+    /// colors separate as they do with these settings. An error as [`Self::with_cmyk_icc`] gives.
+    pub fn for_recoloring_inks(self: &Arc<Self>, bytes: &[u8]) -> Result<Arc<Self>, CmsError> {
+        let mut own = self.with_cmyk_icc(bytes)?;
+        match own.separating_intent(self.settings.intent) {
+            Some(intent) => own.settings.intent = intent,
+            None => own.separation = Some(Arc::clone(self)),
+        }
+        Ok(Arc::new(own))
     }
 
     /// [`Self::with_cmyk_icc`] for a profile that has been read, which these settings share.
@@ -954,10 +971,18 @@ impl Cms {
         if p.kind != ProfileKind::Cmyk {
             return Err(CmsError::Unsupported(format!("{} is not a CMYK profile", p.name)));
         }
-        if !p.usable() {
+        if !p.converts_to_srgb() {
             return Err(CmsError::Unsupported(format!("{}: no usable transform to/from sRGB", p.name)));
         }
-        Ok(Self { cmyk: CmykSpace::Icc(p), ..self.clone() })
+        Ok(Self { cmyk: CmykSpace::Icc(p), separation: None, ..self.clone() })
+    }
+
+    /// [`IccProfile::missing_output_tables`] of the CMYK space. Empty for a built-in space.
+    pub fn missing_cmyk_tables(&self) -> Vec<&'static str> {
+        match &self.cmyk {
+            CmykSpace::Icc(profile) => profile.missing_output_tables(),
+            CmykSpace::Generic(_) | CmykSpace::Device => vec![],
+        }
     }
     pub fn settings(&self) -> &ColorSettings {
         &self.settings
@@ -1196,14 +1221,27 @@ impl Cms {
     }
     /// Whether separation can use this destination's selected intent without a numeric fallback.
     pub fn can_separate(&self, intent: Intent) -> bool {
+        if let Some(separation) = &self.separation {
+            return separation.can_separate(intent);
+        }
         match &self.cmyk {
             CmykSpace::Icc(profile) => profile.from_srgb([0.5; 3], intent).is_some(),
             _ => true,
         }
     }
 
+    /// The intent that colors separate into this space with where `intent` is asked for: that one, or
+    /// relative colorimetric when the profile takes no colors with it. `None` when it takes colors with
+    /// neither.
+    pub fn separating_intent(&self, intent: Intent) -> Option<Intent> {
+        [intent, Intent::RelativeColorimetric].into_iter().find(|intent| self.can_separate(*intent))
+    }
+
     /// Display sRGB → working CMYK with `intent`.
     pub fn srgb_to_cmyk(&self, srgb: [f32; 3], intent: Intent) -> [f32; 4] {
+        if let Some(separation) = &self.separation {
+            return separation.srgb_to_cmyk(srgb, intent);
+        }
         Self::srgb_to_cmyk_in(&self.cmyk, srgb, intent, self.settings.bpc)
     }
 
@@ -1216,6 +1254,9 @@ impl Cms {
 
     /// Separate an sRGB sample and indicate whether the ICC conversion skipped requested black-point compensation.
     pub fn assumed_srgb_to_cmyk_with_status(&self, srgb: [f32; 3], intent: Intent) -> ([f32; 4], bool) {
+        if let Some(separation) = &self.separation {
+            return separation.assumed_srgb_to_cmyk_with_status(srgb, intent);
+        }
         if matches!(&self.cmyk, CmykSpace::Icc(_))
             && let Some(source) = builtin_rgb_cache(SRGB)
             && let Some(separated) = self.profile_to_cmyk_with_status(&source, &srgb, intent).filter(|(inks, _)| inks.iter().all(|v| v.is_finite()))
@@ -1233,6 +1274,9 @@ impl Cms {
 
     /// Separate a tagged pixel and indicate whether a required black point could not be measured.
     pub fn profile_to_cmyk_with_status(&self, source: &IccProfile, values: &[f32], intent: Intent) -> Option<([f32; 4], bool)> {
+        if let Some(separation) = &self.separation {
+            return separation.profile_to_cmyk_with_status(source, values, intent);
+        }
         if source.kind == ProfileKind::Cmyk {
             return None;
         }
@@ -1265,6 +1309,9 @@ impl Cms {
     }
     /// Lab → working CMYK with `intent`.
     pub fn lab_to_cmyk(&self, l: Lab, intent: Intent) -> [f32; 4] {
+        if let Some(separation) = &self.separation {
+            return separation.lab_to_cmyk(l, intent);
+        }
         match &self.cmyk {
             CmykSpace::Generic(g) => g.from_lab(l, intent, self.settings.bpc),
             _ => self.srgb_to_cmyk(lab::lab_to_srgb(l), intent),
@@ -2139,7 +2186,7 @@ fn document_context_selecting(rgb: Option<&str>, cmyk: Option<&str>, mut after_s
             let rgb = if settings.rgb == working.settings.rgb { Ok(working.rgb.clone()) } else { rgb_space(&settings.rgb) };
             let cmyk = if settings.cmyk == working.settings.cmyk { Ok(working.cmyk.clone()) } else { cmyk_space(&settings.cmyk) };
             match (rgb, cmyk) {
-                (Ok(rgb), Ok(cmyk)) => Arc::new(Cms { settings, rgb, cmyk, working: Some(working), generation, proof_space: None }),
+                (Ok(rgb), Ok(cmyk)) => Arc::new(Cms { settings, rgb, cmyk, working: Some(working), separation: None, generation, proof_space: None }),
                 _ => working,
             }
         };

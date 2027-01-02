@@ -2134,6 +2134,23 @@ impl ImageBlob {
         deep_inks_past_limit(&self.bytes)
     }
 
+    /// Whether [`extra_samples_tiff_inks`] refuses this CMYK TIFF with alpha however much memory is
+    /// free, because reading its inks and its alpha takes more than [`crate::raster_allowance`], or
+    /// because it has more pixels than [`max_cmyk_pixels`]. [`Self::try_cmyk`] may still read its inks
+    /// alone. Reads only the file's header.
+    pub fn alpha_inks_past_limit(&self) -> bool {
+        let bytes = self.bytes.as_slice();
+        if !has_cmyk_alpha(bytes) {
+            return false;
+        }
+        match extra_tiff(bytes) {
+            Some(ExtraTiff { mut d, n, samples, bits, .. }) => {
+                bytes_held(&mut d, n, samples, bits, INKS_AND_ALPHA).is_some_and(|held| held > crate::raster_allowance(bytes))
+            }
+            None => tiff_decoder(bytes).and_then(|mut d| d.dimensions().ok()).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > max_cmyk_pixels()),
+        }
+    }
+
     /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
     /// bits: a sample too small for the 8-bit inks counts, also in a file of 32-bit samples. `None`
     /// for other images and ones whose inks can't be read.
@@ -3624,7 +3641,17 @@ mod tests {
         assert_eq!([held(12 + 5), held(12 + 5 - 1)], [Some(12 + 5), None]);
         let read = |max| crate::with_max_raster_alloc(max, || super::extra_samples_tiff_inks(&blob([0, 1]).bytes).is_ok());
         assert_eq!([read(12 + 5), read(12 + 5 - 1)], [true, false]);
+        let past = |extra, max| crate::with_max_raster_alloc(max, || blob(extra).alpha_inks_past_limit());
+        // Three bytes hold no pixel of four inks, so the image's size alone is past the limit.
+        assert_eq!([past([0, 1], 12 + 5), past([0, 1], 12 + 5 - 1), past([0, 1], 3)], [false, true, true]);
+        assert!(!past([0, 0], 12 + 5 - 1), "without alpha");
         assert!(blob([0, 0]).inks_memory().is_some());
+
+        // Eight 8-bit samples with two ExtraSamples values: the decoder gives the file no color type.
+        let legacy = ImageBlob::new("image/tiff", extras_tiff::<Cmyk8x8>(&[0, 2], &[0, 255, 0, 0, 11, 128, 17, 23]));
+        assert_eq!(legacy.header_size(), None);
+        let past = |max| crate::with_max_raster_alloc(max, || legacy.alpha_inks_past_limit());
+        assert_eq!([past(8 + 5), past(8 + 5 - 1), past(3)], [false, true, true]);
 
         // One plane for each 16-bit sample: the planes are freed before the inks are made.
         let entries = [
@@ -4007,6 +4034,78 @@ mod tests {
     #[test]
     fn recoloring_alpha_cmyk_tiff_honors_profile_without_a_known_color_type() {
         assert_alpha_cmyk_recolor_uses_enabled_profile::<Cmyk8x8>(&[0, 2], &[0, 255, 0, 0, 11, 128, 17, 23], None);
+    }
+
+    /// Recoloring reads the inks of an image through the profile it embeds. A new color separates into
+    /// that profile with the intent in use, or with relative colorimetric. Into a profile that takes
+    /// colors with neither, it separates as it does without an image, and the image keeps its profile.
+    #[test]
+    fn recoloring_embedded_inks_preserves_the_source_and_uses_an_available_separation() {
+        use cms::Intent::{RelativeColorimetric, Saturation};
+        use vectorcraft_color::{Color, cms};
+
+        let settings = cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), intent: Saturation, ..Default::default() };
+        let working = Arc::new(cms::Cms::new(&settings).unwrap());
+        let full = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        let green = Color::rgb(0.2, 0.5, 0.3);
+        let magenta = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        let samples = Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+        let bytes = |color: Color| color.inks().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let working_green = cms::with_active(working.clone(), || bytes(green.separated()));
+        let device_green = bytes(green.in_model(cms::Model::Cmyk));
+        assert_ne!(working_green, device_green);
+
+        for (tables, intent) in
+            [(&[b"B2A0", b"B2A1", b"B2A2"][..], None), (&[b"B2A0", b"B2A2"], Some(RelativeColorimetric)), (&[b"B2A0", b"B2A1"], Some(Saturation))]
+        {
+            let mut profile = full.to_vec();
+            let count = u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize;
+            let (tags, _) = profile[132..132 + 12 * count].as_chunks_mut::<12>();
+            for tag in tags {
+                if tables.iter().any(|table| tag.starts_with(*table)) {
+                    tag[0] = b'x';
+                }
+            }
+            let image = ImageBlob::cmyk_tiff_with_icc(&samples, Some(&profile)).unwrap();
+            let expected = intent.map_or(working_green, |intent| {
+                let cms = cms::Cms::new(&cms::ColorSettings { intent, ..settings.clone() }).unwrap().with_cmyk_icc(&profile).unwrap();
+                cms::with_active(Arc::new(cms), || bytes(green.separated()))
+            });
+            assert_ne!(expected, device_green, "{intent:?}");
+            if intent.is_some() {
+                assert_ne!(expected, working_green, "{intent:?}");
+            }
+
+            let mut calls = 0;
+            let recolored = cms::with_active(working.clone(), || {
+                image.map_colors(true, |_| {
+                    calls += 1;
+                    green.separated()
+                })
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "{intent:?}");
+            assert_eq!(recolored.cmyk().unwrap().data, expected, "{intent:?}");
+            assert_eq!(recolored.cmyk_icc_profile().as_deref(), Some(profile.as_slice()));
+
+            if intent.is_none() {
+                let own = Arc::new(working.with_cmyk_icc(&profile).unwrap());
+                let inverted_rgb = own.display_rgb(&magenta).map(|v| 1.0 - v);
+                cms::with_active(working.clone(), || {
+                    let expected = bytes(magenta.changed_to(inverted_rgb));
+                    assert_ne!(expected, bytes(magenta.invert_keep_model()));
+                    let inverted = image.map_colors(true, |color| color.invert_keep_model()).unwrap();
+                    assert_eq!(inverted.cmyk().unwrap().data, expected);
+
+                    let recolored = image.map_colors(true, |color| color.complement_keep_model()).unwrap();
+                    assert_eq!(recolored.cmyk().unwrap().data, [255, 0, 255, 0]);
+                    assert!(image.map_colors(true, |color| color).is_none());
+                    let rgb = image.map_colors(true, |color| color.in_model(cms::Model::Rgb)).unwrap();
+                    let shown = cms::with_active(own, || magenta.to_rgba8(1.0));
+                    assert_eq!(image::load_from_memory(&rgb.bytes).unwrap().into_rgba8().into_raw(), shown);
+                });
+            }
+        }
     }
 
     #[test]
@@ -5891,7 +5990,7 @@ mod tests {
         for (what, file) in files {
             let b = ImageBlob::new("image/tiff", file);
             assert!(b.is_cmyk() && b.is_cmyk16(), "{what}");
-            assert_eq!(b.header_size(), Some((1, 1)), "{what}");
+            assert_eq!((b.header_size(), b.pixel_size()), (Some((1, 1)), Some((1, 1))), "{what}");
             assert_eq!(crate::header_size(&b.bytes), Some((1, 1)), "{what}: the size for Open and Place");
             assert_eq!(stored_cmyk_tiff(&b.bytes, None).as_deref(), Some(b.bytes.as_slice()), "{what}: stored as it is");
             assert!(b.cmyk_icc_profile().as_deref() == Some(&*icc), "{what}: the profile");
