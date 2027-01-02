@@ -403,6 +403,80 @@ fn what_paints_nothing_is_not_the_first_art_under_the_functions() {
     }
 }
 
+/// Art is the first art only where all that bounds it has an area in common: its outline, its gradient or mesh, and each
+/// clip. In each pair here, every shape goes through the bounds that all of them share.
+#[test]
+fn art_is_the_first_only_where_the_clips_and_its_shape_meet() {
+    let path = |points: &[&str]| format!("{} moveto {} lineto closepath", points[0], points[1..].join(" lineto "));
+    let clip = |points: &[&str]| format!("{} clip newpath", path(points));
+    // The corner of the page up to the line x + y = 50, and triangles that begin at the line x + y = 70, 50 or 40.
+    let corner = path(&["0 0", "50 0", "0 50"]);
+    let from_70 = clip(&["60 10", "60 60", "10 60"]);
+    let from_50 = clip(&["60 -10", "60 60", "-10 60"]);
+    let from_40 = clip(&["60 -20", "60 60", "-20 60"]);
+    // The path of the corner with more points on its long side, which make `n` elements in all.
+    let pointed = |n: usize| format!("0 0 moveto 50 0 lineto 1 1 {} {{2 mul dup 50 exch sub exch lineto}} for 0 50 lineto", n - 3);
+    // These two share the triangle 0 0, 60 0, 30 30. A third one goes through both of them, from the height `y` up.
+    let halves = format!("{} {}", clip(&["0 0", "60 0", "0 60"]), clip(&["0 0", "60 0", "60 60"]));
+    let roof = |y: u32| path(&[&format!("0 {y}"), &format!("60 {y}"), "30 60"]);
+    let ring = format!("{} {}", path(&["0 0", "60 0", "60 60", "0 60"]), path(&["30 5", "55 30", "30 55", "5 30"]));
+    let in_ring = path(&["30 10", "50 30", "30 50", "10 30"]);
+    let bar = |x: u32, y: u32, w: u32, h: u32| format!("{x} {y} moveto {w} 0 rlineto 0 {h} rlineto -{w} 0 rlineto closepath");
+    let columns = format!("{} {} clip newpath", bar(0, 0, 20, 60), bar(40, 0, 20, 60));
+    let rows = format!("{} {} {} clip newpath", bar(0, 0, 60, 10), bar(0, 20, 60, 10), bar(0, 40, 60, 10));
+    let bands = format!("{columns} {rows}");
+    let disc = |center: u32| format!("{center} {center} 20 0 360 arc");
+    let diamond = "40 0 translate 45 rotate";
+    let mask = format!("{diamond} 40 40 scale 8 1 true [8 0 0 1 0 0] <ff> imagemask");
+    for (art, want) in [
+        (format!("{from_70} {corner} fill"), INVERTED),
+        (format!("{from_50} {corner} fill"), INVERTED),
+        (format!("{from_40} {corner} fill"), SAMPLES),
+        // The clips leave nothing for art that fills their bounds.
+        (format!("{from_70} {corner} clip newpath 0 0 60 60 rectfill"), INVERTED),
+        (format!("{from_40} {corner} clip newpath 0 0 60 60 rectfill"), SAMPLES),
+        // An open path is closed for its fill.
+        (format!("{from_70} 50 0 moveto 0 0 lineto 0 50 lineto fill"), INVERTED),
+        (format!("{from_40} 50 0 moveto 0 0 lineto 0 50 lineto fill"), SAMPLES),
+        // The two clips share six rectangles, which have more than 20 elements. The shadings paint from the height 12 up
+        // to 18, between two rows of them, or up to 22.
+        (format!("{bands} {} shfill", shading("0 12 0 18")), INVERTED),
+        (format!("{bands} {} shfill", shading("0 12 0 22")), SAMPLES),
+        // A path of more than 20 elements isn't compared with the clip.
+        (format!("{from_70} {} fill", pointed(20)), INVERTED),
+        (format!("{from_70} {} fill", pointed(21)), SAMPLES),
+        // Each two of the three shapes meet.
+        (format!("{halves} {} fill", roof(35)), INVERTED),
+        (format!("{halves} {} fill", roof(25)), SAMPLES),
+        // The area that the two have in common lies below a clip that both go through.
+        (format!("10 32 40 20 rectclip {halves} 0 0 60 60 rectfill"), INVERTED),
+        (format!("10 20 40 20 rectclip {halves} 0 0 60 60 rectfill"), SAMPLES),
+        // The hole of the clip is there by the even-odd rule alone.
+        (format!("{ring} eoclip newpath {in_ring} fill"), INVERTED),
+        (format!("{ring} clip newpath {in_ring} fill"), SAMPLES),
+        (format!("{} clip newpath {} fill", disc(52), disc(20)), INVERTED),
+        (format!("{} clip newpath {} fill", disc(46), disc(20)), SAMPLES),
+        (format!("{from_40} 0 30 moveto 30 0 lineto stroke"), INVERTED),
+        (format!("{from_40} 0 50 moveto 50 0 lineto stroke"), SAMPLES),
+        // These shadings paint up to the line x + y = 40 or 60.
+        (format!("{from_50} {} shfill", shading("0 0 20 20")), INVERTED),
+        (format!("{from_50} {} shfill", shading("0 0 30 30")), SAMPLES),
+        (format!("{from_50} {} 0 0 60 60 rectfill", pattern(&shading("0 0 20 20"))), INVERTED),
+        (format!("{from_50} {} 0 0 60 60 rectfill", pattern(&shading("0 0 30 30"))), SAMPLES),
+        (format!("{from_50} {} shfill", triangle(["0 0", "40 0", "0 40"])), INVERTED),
+        (format!("{from_50} {} shfill", triangle(["0 0", "60 0", "0 60"])), SAMPLES),
+        // The lower left side of the turned square lies on the line x + y = 40.
+        (format!("{} {mask}", clip(&["0 0", "35 0", "0 35"])), INVERTED),
+        (format!("{} {mask}", clip(&["0 0", "45 0", "0 45"])), SAMPLES),
+        // An image that the clip hides leaves the functions to the fill after it.
+        (format!("gsave {} {diamond} {} grestore 0 0 5 5 rectfill", clip(&["0 0", "35 0", "0 35"]), gray_image(DATA)), SAMPLES),
+        (format!("gsave {} {diamond} {} grestore 0 0 5 5 rectfill", clip(&["0 0", "45 0", "0 45"]), gray_image(DATA)), INVERTED),
+    ] {
+        let r = read(&format!("{{1 exch sub}} settransfer gsave {art} grestore {}", gray_image(DATA)));
+        assert_eq!(grays(&r), want, "{art}: {:?}", r.warnings);
+    }
+}
+
 /// `kshow` runs its procedure after it painted a letter, in the functions that were in force then. It paints
 /// nothing for a space or a letter outside the paint.
 #[test]
@@ -452,6 +526,26 @@ fn an_image_keeps_its_samples_where_its_function_fails() {
         gray_image(DATA)
     ));
     assert_eq!(fill(&objects(&r.document)[1]), Some(&Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+}
+
+/// Comparing the areas of art and its clips has a budget of its own. Once it is used up, art that goes through the
+/// bounds that they share counts as the first art, and the program goes on.
+#[test]
+fn art_counts_by_its_bounds_when_the_budget_for_common_areas_runs_out() {
+    let hidden = "60 10 moveto 60 60 lineto 10 60 lineto closepath clip newpath 0 0 moveto 50 0 lineto 0 50 lineto closepath fill";
+    let program = format!("{{1 exch sub}} settransfer gsave {hidden} grestore {}", gray_image(DATA));
+    for (budget, want) in [(None, INVERTED), (Some(10), SAMPLES)] {
+        let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+        let mut doc = Document::new(100.0, 100.0);
+        doc.layers.clear();
+        let mut it = Interp::new(program.as_bytes(), GState::default(), Out::new(doc, page, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        if let Some(budget) = budget {
+            it.out.cut_budget = budget;
+        }
+        it.run().unwrap();
+        it.release();
+        assert_eq!(grays(&super::finish(it.out.into())), want, "{budget:?}");
+    }
 }
 
 /// The functions of a document's images have one budget. Images keep their samples once it is used up, with one
