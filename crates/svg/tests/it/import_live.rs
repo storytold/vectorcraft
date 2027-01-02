@@ -1042,7 +1042,19 @@ fn an_inner_glow_after_a_cut_blur_follows_the_blurred_alpha() {
     let (d, warnings) = open(&body);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(effect_ids(&d), ["blur.gaussian", "svg.filter"]);
-    assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 40.0, 0.02);
+    // resvg misplaces the results of a list of filters whose regions start at different points. Separate groups give it
+    // a layer for each filter, with the region of the glow in numbers: the rectangle and a tenth of it on each side.
+    let nested = body
+        .replace(r#"id="f""#, r#"id="f" filterUnits="userSpaceOnUse" x="44" y="24" width="72" height="72""#)
+        .replace("<rect", r#"<g filter="url(#f)"><rect"#)
+        .replace("url(#b) url(#f)", "url(#b)");
+    let (canvas, reference) = (render_artboard(&d), resvg_render(&svg(&format!("{nested}</g>")), 200, 120));
+    assert_similar(&canvas, &reference, 40.0, 0.02);
+    // Nothing left of the blur's region, and the glow in the middle and near the edges of the blurred art.
+    for (x, y) in [(60, 60), (90, 60), (106, 60), (90, 34), (90, 86)] {
+        let (got, want) = (canvas.over_white(x, y), reference.over_white(x, y));
+        assert!(largest_difference(got, want) <= 16, "at ({x}, {y}): {got:?}, want {want:?}");
+    }
     // In an SVG image, whose filters aren't kept, the glow stays live, with a warning.
     let (d, warnings) = open(&as_image(&svg(&body)));
     assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated") && vectorcraft_svg::is_loss(w)), "{warnings:?}");
