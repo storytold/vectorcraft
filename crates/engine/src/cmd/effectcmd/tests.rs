@@ -2123,3 +2123,43 @@ fn transform_apply_without_stack_order_leaves_brushed_strokes_unsplit() {
     assert!(n.appearance.items[stroke_idx].effects()[0].params.get("stackOrder").is_none(), "stroke row effect should omit stackOrder");
     assert!(!effects::has_transform_art(n), "brushed stroke row without stackOrder stays unsplit");
 }
+
+/// Symbols that each hold two instances of the next are looked at once each for an unloaded linked image with a
+/// color adjustment, not once for each of the 2^60 places the last one shows in. The image at the end is found.
+#[test]
+fn shared_nested_symbols_are_looked_at_once_for_unloaded_links() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use craft_geom::Affine;
+    use vectorcraft_doc::{Document, Effect, ImageBlob, ImageObject, LinkInfo, Node, Symbol, links::missing_placeholder};
+
+    use super::unloaded_adjusted_link;
+
+    const DEPTH: u64 = 60;
+    let mut d = Document::new(100.0, 100.0);
+    let png = Arc::new(missing_placeholder().unwrap());
+    d.images.insert("art".into(), ImageBlob { mime: "image/png".into(), bytes: png.clone(), proxy: Some(png), file_font: Default::default() });
+    let group = |id: u64, children: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(id), NodeKind::Group { children, clip: false }));
+    let instance = |id: u64, i: u64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: format!("s{i}"), xf: Affine::IDENTITY }));
+    for i in 0..DEPTH {
+        let art = group(1000 + 3 * i, vec![instance(1001 + 3 * i, i + 1), instance(1002 + 3 * i, i + 1)]);
+        d.symbols.push(Symbol { name: format!("s{i}"), art, dynamic: false });
+    }
+    let mut root = Node::clone(&group(1, vec![instance(2, 0)]));
+    root.appearance.effects.push(Effect { id: "adjust.hueSaturation".into(), params: json!({"hue": 120}), visible: true });
+    d.symbols.push(Symbol { name: format!("s{DEPTH}"), art: group(3, vec![]), dynamic: false });
+    assert_eq!(unloaded_adjusted_link(&d, &root, &mut HashSet::new()), None);
+
+    let image = ImageObject {
+        key: "art".into(),
+        width: 64,
+        height: 64,
+        xf: Affine::IDENTITY,
+        link: Some(LinkInfo::new("/nowhere/art.png")),
+        placement: Default::default(),
+        pixels: None,
+    };
+    d.symbols.last_mut().unwrap().art = Arc::new(Node::new(NodeId(4), NodeKind::Image(Box::new(image))));
+    assert_eq!(unloaded_adjusted_link(&d, &root, &mut HashSet::new()).as_deref(), Some("art.png"));
+}

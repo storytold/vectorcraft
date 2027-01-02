@@ -1124,12 +1124,56 @@ fn is_plain_container(n: &Node) -> bool {
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    let over = raster_art_over_any(&scoped, regions);
+    loses_effect_in(&scoped, &held_art_over(&scoped, regions, held), held)
+}
+
+/// The art of `doc` over `regions`, or all of it without regions, that `held` lets a file hold.
+fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> Document {
+    let over = raster_art_over_any(doc, regions);
     let mut shown = shown_art(&over, &[], held.hidden);
     if let Some(layers) = super::pdf::without_left_out(&shown.layers, held.non_printing) {
         shown.layers = layers;
     }
-    loses_effect_in(&scoped, &shown, held)
+    shown
+}
+
+/// Whether the art of `doc` over `regions` that `held` lets a file hold has an image shown as its preview that
+/// lacks a color adjustment, and whether it has an image that one takes the spot channels of. That art is baked
+/// by itself to tell, with the adjustments of a group on its members, as only some of them can be over `regions`.
+pub(crate) fn adjusted_image_losses(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> (bool, bool) {
+    use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
+    use vectorcraft_render::effects::WrittenLayers;
+
+    let mut scoped = vectorcraft_brush::with_placed_brushes(doc).into_owned();
+    scoped.layers.iter_mut().for_each(adjust_members);
+    let shown = held_art_over(&scoped, regions, held);
+    // As in `loses_effect_in`: `shown` has only the art to check.
+    let all = WrittenLayers { hidden: true, non_printing: held.non_printing, hidden_objects: true, masks: held.masks, tiles: held.tiles };
+    let count = uncut_strokes();
+    let lost = vectorcraft_render::without_rasterize_band_fallbacks(|| vectorcraft_render::effects::adjusted_image_losses(&shown, all));
+    restore_uncut_strokes(count);
+    lost
+}
+
+/// Move the color adjustments of each group and layer in `n`, itself included, that has no other look of its own
+/// to its members, which they recolor one by one.
+fn adjust_members(n: &mut Arc<Node>) {
+    use vectorcraft_render::effects::{holds_adjustment, is_adjustment};
+
+    let plain = matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. });
+    let only_adjusts = n.appearance.items.is_empty() && n.appearance.effects.iter().all(|e| is_adjustment(&e.id));
+    if !(plain && only_adjusts && holds_adjustment(n)) {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    let mut effects = std::mem::take(&mut n.appearance.effects);
+    effects.retain(|e| e.visible);
+    for c in n.children_mut().into_iter().flatten() {
+        if !effects.is_empty() {
+            Arc::make_mut(c).appearance.effects.extend_from_slice(&effects);
+        }
+        adjust_members(c);
+    }
 }
 
 /// [`shows_incomplete_effect`] for the art `shown` of `doc`, whose placed files have their brushes in it.

@@ -614,6 +614,9 @@ pub struct Renderer {
     /// What the image keys colour adjustments give their recoloured images name: the image
     /// recoloured and the adjustment, with its hash (see [`Self::adjusted_image`]).
     adjusts: HashMap<String, (String, u64, Arc<vectorcraft_effects::ColorMap>)>,
+    /// How many names [`Self::adjusts`] may hold when a frame starts
+    /// ([`Self::trim_adjusted_names`]). `None` until the first frame after they were dropped ends.
+    adjusts_limit: Option<usize>,
     /// Layer Options → Dim Images to, of the layer being drawn (screen views only): images show
     /// faded to this opacity over white.
     dim_images: Option<f32>,

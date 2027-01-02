@@ -93,11 +93,11 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer};
 
 pub use adjust::{
-    ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, hide_adjustments, holds_adjustment, is_adjustment,
-    is_channel, normalized_curve_points, with_recolored_images,
+    ADJUSTMENTS, ADJUSTMENTS_LEFT_OUT, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, SPOT_PLATES_RECOLORED, adjust,
+    adjust_evaluated_art, adjust_in_document, adjusted_image_counts, adjustments_left_out, adjusts_evaluated_art, color_map, curve_at, curve_points,
+    evaluate_to_adjust, has_adjustment, hide_adjustments, holds_adjustment, is_adjustment, is_channel, normalized_curve_points,
+    restore_adjusted_image_counts, spot_plates_recolored, with_recolored_images,
 };
-pub use bake::UNMEASURED_REACH;
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
@@ -122,6 +122,7 @@ pub use bake::{
     clip_without_copies, clips_by_copies, drawn_clip, layers_with_open_clips, measured_layers_without_clip_copies, measured_without_clip_copies,
     open_copied_clips, sized_clip_copies_pass_limit,
 };
+pub use bake::{UNMEASURED_REACH, adjusted_image_losses};
 pub use brush_box::{BrushBox, brush_art_box};
 pub use brush_overprint::{darken_overprinting_art, drawn_brush_pieces};
 pub use choices::{ChoiceWords, choice_words};

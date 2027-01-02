@@ -1,6 +1,6 @@
 //! The colour visitor that recolouring shares: Edit Colors, Recolor Artwork and the live colour
 //! adjustment effects walk an object's colours through [`recolor_node`] and decide what each
-//! colour, mesh point and embedded image becomes through a [`ColorVisitor`].
+//! colour, mesh point and image becomes through a [`ColorVisitor`].
 
 use std::sync::Arc;
 
@@ -16,9 +16,20 @@ pub trait ColorVisitor {
     fn paint(&mut self, p: &mut Paint) -> bool;
     /// The colour of one gradient-mesh point that isn't linked to a swatch.
     fn color(&mut self, c: Color) -> Color;
-    /// The key of embedded image `key` recoloured, `None` when it stays as it is. `masked`: a color
+    /// The key of image `key` recoloured, `None` when it stays as it is. `masked`: a color
     /// mask hides pixels of it.
     fn image(&mut self, key: &str, embedded_profile: bool, masked: bool) -> Option<String>;
+    /// A linked image keeps its file unless a pass supplies a new key for it. A pass that
+    /// embeds those pixels clears the link on this placement.
+    fn linked_image(&mut self, _im: &mut crate::ImageObject, _embedded_profile: bool) -> Option<String> {
+        None
+    }
+    /// Recolor `n`, an image with a color mask made from its pixels ([`ColorMask::made_for`]), when the pass
+    /// gives it the masked pixels: whether it changed. By default `None`, and it is recolored as the other
+    /// images are, and its mask by [`Self::color_mask`].
+    fn masked_image(&mut self, _n: &mut Node) -> Option<bool> {
+        None
+    }
     /// Bring `mask`, the color mask of an image whose key [`Self::image`] changed from `own` to
     /// `new`, along with the image's colors. By default it stays as it is, and the engine makes the
     /// masked pixels again from the new ones.
@@ -35,7 +46,7 @@ pub trait ColorVisitor {
 }
 
 /// What a recolouring pass reaches: fills (including colorized image fills and gradient-mesh
-/// points), strokes and the pixels of embedded images without a colorize paint.
+/// points), strokes and the pixels of images without a colorize paint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reach {
     pub fill: bool,
@@ -44,14 +55,14 @@ pub struct Reach {
 }
 
 impl Reach {
-    /// Every colour.
+    /// Every color the visitor changes.
     pub const ALL: Reach = Reach { fill: true, stroke: true, images: true };
 }
 
 /// Recolor `n` and everything inside it through `v`: the paints of its fills and strokes and of
 /// its text runs (its type path too when [`ColorVisitor::type_paths`] says so), its gradient-mesh
-/// points and an embedded image's pixels (linked and colorized images keep their pixels), with its
-/// color mask. This also recolors the separation source paints on appearance rows and text runs,
+/// points and an image's pixels (a linked image's through [`ColorVisitor::linked_image`]; colorized images keep
+/// their pixels), with its color mask. This also recolors the separation source paints on appearance rows and text runs,
 /// and the retained instance stain. Members that change are replaced by copies, and the others
 /// stay shared. Returns the number of paints, meshes and images that changed. A paint on an
 /// appearance row or text run and its kept source count as one if either changes.
@@ -72,6 +83,9 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
     }
     let embedded_profile = n.extras().embedded_profile;
     let masked = matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m)) if m.made_for(im) && m.key != im.key);
+    let has_mask = matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m)) if m.made_for(im));
+    let settled = if has_mask && reach.images && !colorized { v.masked_image(n) } else { None };
+    changed += usize::from(settled == Some(true));
     // The key of an image's pixels before and after they are recoloured.
     let mut recoloured: Option<(String, String)> = None;
     match &mut n.kind {
@@ -97,8 +111,9 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         }
         // An image holding its own pixels is a glyph's (emoji in outlined type): it keeps its
         // colours, as the glyph does in type.
-        NodeKind::Image(im) if reach.images && !colorized && im.link.is_none() && im.pixels.is_none() => {
-            if let Some(k) = v.image(&im.key, embedded_profile, masked) {
+        NodeKind::Image(im) if reach.images && !colorized && im.pixels.is_none() && settled.is_none() => {
+            let key = if im.link.is_some() { v.linked_image(im, embedded_profile) } else { v.image(&im.key, embedded_profile, masked) };
+            if let Some(k) = key {
                 recoloured = Some((std::mem::replace(&mut im.key, k.clone()), k));
                 changed += 1;
             }
