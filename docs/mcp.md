@@ -4546,7 +4546,8 @@ a layer named after the page (`Page 2`). A file whose first PDF page's `PieceInf
 when no box is named, as it does when it opens as art. A PDF with only a VectorCraft native attachment (Preserve Editing) defaults to crop boxes for linked pages.
 `cropTo: "crop"` (or `crop: "crop"`) gives either file its crop boxes. A page on its trim box shows its bleed box round the artboard, and the pages give the document
 their bleed; the artboards are then 36 pt apart plus the bleed on both sides. The document opens in CMYK when most of those pages are painted mostly in
-CMYK, unless `colorMode` names a mode. All the pages' objects share one copy of the file. The Links panel lists each
+CMYK, unless `colorMode` names a mode. Colors in a DeviceN or Separation space of process inks alone count as CMYK there and for
+a PDF opened as art, and the colors inside an alpha soft mask do not count. All the pages' objects share one copy of the file. The Links panel lists each
 page, and `links.embed` makes a page editable art. The command's `linkPages` defaults to false; the dialog checks the
 box when All is picked and clears it when Range is picked, for a file it can link, and `ui.dialog.set` of `allPages`
 does the same. A box checked or cleared by hand keeps that state until the other of All and Range is picked.
@@ -5004,7 +5005,7 @@ bucket paints, also after an object that shows the same pattern is selected. Ano
 `ids`, or a fill edit of a Live Paint group without faces) and leaves the default as it was. Dither and Method apply as they do to a linear gradient. PDF export writes it as a
 function-based shading (type 1) whose calculator function turns the angle into the ramp, and PDF import reads a
 function-based shading whose color turns around the origin of its space back as a conic gradient, with its stops'
-opacity, also when the origin lies outside the painted area; in a PDF/A file, or with more than 97 stops on its
+opacity, also when the origin lies outside the painted area or on its edge; in a PDF/A file, or with more than 97 stops on its
 curve (counting those that show two spot inks overlapping when the file can't keep the inks), it is written as an
 image. SVG has no conic gradient: one of opaque stops is written as 360 solid wedges
 clipped to the shape, others as an image, and on type characters as a linear gradient. CSS (CSS Properties, a swatch

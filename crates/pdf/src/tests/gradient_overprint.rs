@@ -1917,6 +1917,34 @@ fn an_overprinting_gradient_opens_with_its_cmyk_colors() {
     assert_eq!(ends, [[CYAN, YELLOW]]);
 }
 
+/// A CMYK document with an overprinting gradient opens as a CMYK document again, and its gradient keeps its
+/// colors, whether the object blends, is in black alone or is all there is.
+#[test]
+fn a_cmyk_document_with_an_overprinting_gradient_opens_in_cmyk() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for blend in [BlendMode::Normal, BlendMode::Multiply, BlendMode::Darken, BlendMode::Lighten, BlendMode::Screen] {
+        for (from, to) in [(CYAN, YELLOW), (black, NONE)] {
+            for alone in [false, true] {
+                let case = format!("{blend:?}, {from:?}, alone: {alone}");
+                let mut d = if alone { Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk) } else { magenta(ColorMode::Cmyk) };
+                let mut n = square(20.0, 60.0, paint(ramp(from, to)));
+                n.appearance.fill_mut().unwrap().overprint = true;
+                n.blend = blend;
+                add(&mut d, n);
+                let back = import(&export_with_report(&d, &options()).unwrap().bytes).unwrap();
+                assert_eq!(back.color_mode, ColorMode::Cmyk, "{case}");
+                let mut ends = vec![];
+                back.walk(|n| {
+                    if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                        ends.extend(g.gradient.stops.first().zip(g.gradient.stops.last()).map(|(a, b)| [a.color, b.color]));
+                    }
+                });
+                assert_eq!(ends, [[from, to]], "{case}");
+            }
+        }
+    }
+}
+
 /// An overprinting fill or stroke of an object with a blend mode sets only the inks it puts down, and the
 /// object blends the result (ISO 32000-1, 11.7.4.3). One without ink sets no ink in DeviceCMYK, where mode 1
 /// keeps the inks below: a Separation of None would leave them out of the blending.

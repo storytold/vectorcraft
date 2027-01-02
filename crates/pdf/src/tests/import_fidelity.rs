@@ -4520,7 +4520,8 @@ fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
 
 /// The same shading over a domain that leaves the origin out (the conic's center lies off the
 /// painted area) comes in as a conic gradient too, with the colors the domain shows, whether or not
-/// the seam (angle 0) runs through it.
+/// the seam (angle 0) runs through it. So does one over a domain with an edge next to the origin, also
+/// where the function has one angle for every point next to the y axis.
 #[test]
 fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
     use craft_geom::Point;
@@ -4530,15 +4531,31 @@ fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
         let (sx, sy) = ((x - 50.0) / 50.0, (50.0 - y) / 50.0);
         sy.atan2(sx).to_degrees().rem_euclid(360.0) / 360.0
     };
-    for (domain, points) in [
+    let right = [(52.0, 5.0), (52.0, 95.0), (90.0, 40.0), (90.0, 60.0), (75.0, 20.0)];
+    let below = [(5.0, 52.0), (95.0, 53.0), (40.0, 90.0), (60.0, 90.0), (20.0, 75.0)];
+    let below_right = [(52.0, 95.0), (95.0, 53.0), (60.0, 90.0), (90.0, 60.0), (75.0, 75.0)];
+    let plain = "{ exch atan 360 div dup dup }";
+    let guarded = "{ exch dup dup 0.0001 lt exch -0.0001 gt and { pop 0.0001 } if atan 360 div dup dup }";
+    for (domain, program, points) in [
         // Right of the origin, across the seam.
-        ("0.2 1 -0.6 0.6", [(70.0, 30.0), (70.0, 70.0), (90.0, 45.0), (90.0, 55.0), (65.0, 25.0)]),
+        ("0.2 1 -0.6 0.6", plain, [(70.0, 30.0), (70.0, 70.0), (90.0, 45.0), (90.0, 55.0), (65.0, 25.0)]),
         // Above it.
-        ("-1 1 0.2 1", [(50.0, 20.0), (20.0, 30.0), (80.0, 30.0), (5.0, 35.0), (95.0, 5.0)]),
+        ("-1 1 0.2 1", plain, [(50.0, 20.0), (20.0, 30.0), (80.0, 30.0), (5.0, 35.0), (95.0, 5.0)]),
         // The origin on its left edge: the rays it shows run from straight down to straight up.
-        ("0 1 -1 1", [(52.0, 5.0), (52.0, 95.0), (90.0, 40.0), (90.0, 60.0), (75.0, 20.0)]),
+        ("0 1 -1 1", plain, right),
+        // The left edge a little to the left of the origin.
+        ("-0.00000003 1 -1 1", guarded, right),
+        ("-0.0003 1 -1 1", guarded, right),
+        ("-0.004 1 -1 1", guarded, right),
+        // The right edge a little to the right of it.
+        ("-1 0.004 -1 1", guarded, right.map(|(x, y)| (100.0 - x, y))),
+        // The top edge a little above it.
+        ("-1 1 -1 0.00000003", guarded, below),
+        ("-1 1 -1 0.003", guarded, below),
+        // The top left corner a little beside it, across both edges.
+        ("-0.003 1 -1 0.003", guarded, below_right),
     ] {
-        let r = function_shading(domain, "50 0 0 50 50 50", "{ exch atan 360 div dup dup }");
+        let r = function_shading(domain, "50 0 0 50 50 50", program);
         let g = all(&r.document)
             .into_iter()
             .find_map(|n| match n.appearance.fill().map(|f| &f.paint) {

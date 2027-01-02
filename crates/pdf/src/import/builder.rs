@@ -3879,14 +3879,21 @@ impl<'p> Builder<'p> {
         let saved = (std::mem::replace(&mut self.white_images, alpha), std::mem::replace(&mut self.keeps_cells, recolored));
         let mut around = None;
         let scope = (!alpha).then(|| crate::import_scan::ImageScope::Mask(m.id()));
+        let mut counts = None;
         let art = self.nested(page, BlendMode::Normal, scope, |b| {
             // The lines drawn before the mask, finished or kept aside by now, are none of its art.
             let size = b.art_size.unread();
             around = Some(std::mem::replace(&mut b.art_size, size));
+            counts = alpha.then(|| b.colors.counts());
             m.interpret(b);
         });
         let size = self.leave_size(around, Affine::IDENTITY);
         (self.white_images, self.keeps_cells) = saved;
+        if let Some(counts) = counts {
+            // Only the opacity of the art of an alpha mask shows (ISO 32000-1, 11.5.2): its colors do not
+            // choose the document's color mode.
+            self.colors.restore_counts(counts);
+        }
         let spec = match art {
             Some(mut art) => {
                 // A cover the file blends is art, not the Clip option: what is above may blend with it.
@@ -3976,7 +3983,8 @@ impl<'p> Builder<'p> {
     /// Function-based shading `sp` (painting with `inks`) as a paint, read the first time it is
     /// used and within the import's budget of function evaluations; `None` for other shadings.
     fn function_shading(&mut self, sp: &craft::pdf::interpret::pattern::ShadingPattern, inks: Option<&[String]>) -> Option<Paint> {
-        let key = (sp.cache_key(), inks.map(<[String]>::to_vec));
+        // Read apart inside an alpha mask, where its colors are not counted ([`Colors::count`]).
+        let key = (sp.cache_key(), inks.map(<[String]>::to_vec), self.white_images);
         if let Some(paint) = self.function_paints.get(&key) {
             return Some(paint.clone());
         }
