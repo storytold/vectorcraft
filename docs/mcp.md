@@ -17375,8 +17375,10 @@ ones, each with its `options`. `flattener.presets.save {name?, newName?, preset?
 preset (a change starts from the preset's own options; `newName` renames it; built-in presets can't change);
 `flattener.presets.delete {name}` deletes one. `flattener.presets.export {names?, path?}` writes them as a
 `.vcflattener` JSON file (without `path` it returns `data`), and `flattener.presets.import {path? | data? |
-dataBase64?, replace?}` adds a file's presets (names in use get a number unless `replace`). Saved presets live with
-the preferences and work as `preset` in `object.flattenTransparency` (and anywhere else flattener options are taken).
+dataBase64?, replace?}` adds a file's presets (names in use get a number unless `replace`). An option in the
+file that no flattener preset has is left out, and the answer's `warnings` name it with its preset; they name up to 20
+options of each of 20 presets, and count the rest. Saved presets live with the preferences and work as `preset` in
+`object.flattenTransparency` (and anywhere else flattener options are taken).
 
 ```json
 {"name":"run_command","arguments":{"command":"flattener.presets.save","params":{"name":"Press","preset":"high","balance":60}}}

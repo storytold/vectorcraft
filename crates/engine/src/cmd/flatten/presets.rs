@@ -1,15 +1,77 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+use serde::de::IgnoredAny;
 
 use super::{
     Deserialize, FlattenOptions, FlattenerPreset, PRESET_FORMAT, Result, Serialize, Session, Value, bad, json, str_param, switch_or, unique_name_from,
 };
 
-/// What `flattener.presets.export` writes and `flattener.presets.import` reads.
-#[derive(Serialize, Deserialize)]
+/// What `flattener.presets.export` writes.
+#[derive(Serialize)]
 struct PresetFile {
     format: String,
-    #[serde(default)]
     presets: Vec<FlattenerPreset>,
+}
+
+/// What `flattener.presets.import` reads: a [`PresetFile`], with the options that no preset has.
+#[derive(Deserialize)]
+struct ImportedFile {
+    format: String,
+    #[serde(default)]
+    presets: Vec<ImportedPreset>,
+}
+
+#[derive(Deserialize)]
+struct ImportedPreset {
+    name: String,
+    #[serde(default)]
+    options: ImportedOptions,
+}
+
+#[derive(Default, Deserialize)]
+struct ImportedOptions {
+    #[serde(flatten)]
+    options: FlattenOptions,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+/// The most presets whose unknown options an import names, and the most options that it names of one.
+const MAX_NAMED_UNKNOWN: usize = 20;
+
+/// The most characters of a preset's or an option's name from a file that a warning shows.
+const MAX_SHOWN_NAME: usize = 60;
+
+/// `name` in backquotes, cut after [`MAX_SHOWN_NAME`] characters.
+fn shown_name(name: &str) -> String {
+    match name.char_indices().nth(MAX_SHOWN_NAME) {
+        Some((end, _)) => format!("`{}…`", &name[..end]),
+        None => format!("`{name}`"),
+    }
+}
+
+/// The warnings about the options in a presets file that no preset has: one for each of the first
+/// presets with some, in the file's order, and one for the number of the others.
+fn unknown_option_warnings(presets: &[ImportedPreset]) -> Vec<String> {
+    let mut warnings = vec![];
+    let mut others = 0;
+    for preset in presets.iter().filter(|p| !p.options.unknown.is_empty()) {
+        if warnings.len() == MAX_NAMED_UNKNOWN {
+            others += 1;
+            continue;
+        }
+        let unknown = &preset.options.unknown;
+        let names = unknown.keys().take(MAX_NAMED_UNKNOWN).map(|k| shown_name(k)).collect::<Vec<_>>().join(", ");
+        let rest = match unknown.len().saturating_sub(MAX_NAMED_UNKNOWN) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        warnings.push(format!("Flattener preset {} was imported without its unknown options: {names}{rest}", shown_name(&preset.name)));
+    }
+    if others > 0 {
+        warnings.push(format!("More flattener presets with unknown options: {others}"));
+    }
+    warnings
 }
 
 impl Session {
@@ -142,15 +204,16 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?,
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
-    let file: PresetFile = serde_json::from_slice(&bytes).map_err(|e| bad(C, format!("not a flattener presets file: {e}")))?;
+    let file: ImportedFile = serde_json::from_slice(&bytes).map_err(|e| bad(C, format!("not a flattener presets file: {e}")))?;
     if file.format != PRESET_FORMAT {
         return Err(bad(C, format!("not a flattener presets file (format `{}`)", file.format)));
     }
     // Values a hand-edited file may carry are rejected as the commands reject them.
     for q in &file.presets {
-        FlattenOptions::from_params(&json!({ "options": q.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
+        FlattenOptions::from_params(&json!({ "options": q.options.options })).map_err(|m| bad(C, format!("`{}`: {m}", q.name)))?;
     }
     let replace = switch_or(p, "replace", false, C)?;
+    let warnings = unknown_option_warnings(&file.presets);
     // Where each saved preset is, by its name, and the number that the next of a repeated name gets.
     let mut places: HashMap<String, usize> = HashMap::new();
     for (i, q) in s.prefs.flattener_presets.iter().enumerate() {
@@ -160,7 +223,8 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut imported = vec![];
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
     let mut changed = false;
-    for mut preset in file.presets {
+    for ImportedPreset { name, options } in file.presets {
+        let mut preset = FlattenerPreset { name, options: options.options };
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("Flattener Preset").to_string();
         match places.get(&base.to_ascii_lowercase()).copied() {
             Some(i) if replace => {
@@ -182,5 +246,9 @@ pub(super) fn presets_import(s: &mut Session, p: &Value) -> Result<Value> {
     if changed {
         s.export_presets_changed();
     }
-    Ok(json!({ "imported": imported }))
+    let mut answer = json!({ "imported": imported });
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
+    Ok(answer)
 }

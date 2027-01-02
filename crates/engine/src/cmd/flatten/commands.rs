@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Transparency Flattener Presets",
             [],
             None,
-            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else the imported ones get a number)} add the presets of a .vcflattener file (as flattener.presets.export writes) to the saved ones → {imported: [names]}",
+            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else the imported ones get a number)} add the presets of a .vcflattener file (as flattener.presets.export writes) to the saved ones → {imported: [names], warnings?: [text] (each names a preset and the options in the file that no flattener preset has; the preset is imported without them)}",
             always,
             presets_import
         ),

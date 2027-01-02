@@ -114,6 +114,68 @@ fn presets_round_trip_through_export_and_import() {
     assert!(s.execute("flattener.presets.import", &json!({ "data": wild })).is_err(), "out-of-range values are rejected");
 }
 
+/// A preset whose file has options that no preset has is imported with the others, and the answer
+/// names each unknown option once.
+#[test]
+fn an_import_names_the_options_that_no_preset_has() {
+    let file = |presets: Value| json!({ "data": json!({"format": "vcflattener", "presets": presets}).to_string() });
+    let mut s = Session::new();
+    let presets = json!([
+        {"name": "Press", "options": {"balance": 40, "lineArtPPI": 1200, "overprintMode": {"on": [1, 2]}}},
+        {"name": "Web", "options": {"gradientPpi": 144}},
+        // An option of the exports alone, which a preset does not hold.
+        {"name": "Plates", "options": {"inkImages": true}},
+    ]);
+    let r = run(&mut s, "flattener.presets.import", file(presets));
+    assert_eq!(r["imported"], json!(["Press", "Web", "Plates"]));
+    let [press, plates] = r["warnings"].as_array().unwrap().as_slice() else { panic!("two presets with unknown options: {r}") };
+    let (press, plates) = (press.as_str().unwrap(), plates.as_str().unwrap());
+    for name in ["`Press`", "`lineArtPPI`", "`overprintMode`"] {
+        assert_eq!(press.matches(name).count(), 1, "{name}: {press}");
+    }
+    assert!(!press.contains("balance"), "{press}");
+    assert!(plates.contains("`Plates`") && plates.contains("`inkImages`"), "{plates}");
+    let medium = FlattenOptions::default();
+    let options = |name: &str| s.flattener_preset(name).unwrap().options;
+    assert_eq!(options("Press"), FlattenOptions { balance: 40.0, ..medium.clone() });
+    assert_eq!(options("Web"), FlattenOptions { gradient_ppi: 144.0, ..medium.clone() });
+    assert_eq!(options("Plates"), medium);
+
+    // A file with known options alone gives no warnings.
+    let r = run(&mut s, "flattener.presets.import", file(json!([{"name": "Plain", "options": {"balance": 10}}, {"name": "Bare"}])));
+    assert_eq!(r, json!({"imported": ["Plain", "Bare"]}));
+    // A bad value refuses the file, with an unknown option too.
+    let saved = s.prefs.flattener_presets.clone();
+    let bad = file(json!([{"name": "Bad", "options": {"balance": "high", "other": 1}}]));
+    s.execute("flattener.presets.import", &bad).unwrap_err();
+    assert_eq!(s.prefs.flattener_presets, saved);
+}
+
+/// The warnings of a file with a great number of unknown options, and with long names, stay short.
+#[test]
+fn an_import_names_a_bounded_number_of_unknown_options() {
+    let warnings = |presets: usize, options: usize, name: &str| {
+        let unknown: serde_json::Map<String, Value> = (0..options).map(|i| (format!("{name}{i:03}"), json!(i))).collect();
+        let presets: Vec<Value> = (0..presets).map(|i| json!({"name": format!("P{i}"), "options": unknown})).collect();
+        let count = presets.len();
+        let data = json!({"format": "vcflattener", "presets": presets}).to_string();
+        let r = run(&mut Session::new(), "flattener.presets.import", json!({ "data": data }));
+        assert_eq!(r["imported"].as_array().map(Vec::len), Some(count));
+        r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let all = &warnings(1, 20, "x")[0];
+    assert!(all.contains("`x019`") && !all.contains("more"), "{all}");
+    let cut = &warnings(1, 23, "x")[0];
+    let (_, after) = cut.split_once("`x019`").unwrap();
+    assert!(after.contains('3') && !after.contains("`x020`"), "{cut}");
+    assert_eq!(warnings(20, 1, "x").len(), 20);
+    let many = warnings(25, 1, "x");
+    assert_eq!(many.len(), 21);
+    assert!(many[20].contains('5'), "{}", many[20]);
+    let long = &warnings(1, 1, &"é".repeat(5000))[0];
+    assert!(long.chars().count() < 200, "{} characters", long.chars().count());
+}
+
 #[test]
 fn preset_imports_reject_a_non_boolean_replace_without_changing_preferences() {
     for (commands, mut settings) in [
