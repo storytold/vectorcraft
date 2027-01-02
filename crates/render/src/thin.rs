@@ -334,7 +334,7 @@ impl Outline {
     }
 }
 
-/// One subpath: its elements, its signed area, the length of its control polygon (closed) and its box.
+/// One subpath: its elements, its signed area, the length of its control polygon (closed) and the box of its edges.
 struct Ring {
     elements: Range<usize>,
     area: f64,
@@ -361,16 +361,22 @@ fn rings(path: &BezPath) -> Vec<Ring> {
         }
         let Some(ring) = out.last_mut() else { continue };
         ring.elements.end = i + 1;
-        let (measure, points) = match *el {
-            PathEl::MoveTo(p) => ((0.0, 0.0), [p; 3]),
-            PathEl::LineTo(p) => (line(at, p), [p; 3]),
-            PathEl::QuadTo(a, p) => ((QuadBez::new(at, a, p).signed_area(), at.distance(a) + a.distance(p)), [a, a, p]),
-            PathEl::CurveTo(a, b, p) => ((CubicBez::new(at, a, b, p).signed_area(), at.distance(a) + a.distance(b) + b.distance(p)), [a, b, p]),
-            PathEl::ClosePath => (line(at, start), [start; 3]),
+        let (measure, curve, to) = match *el {
+            PathEl::MoveTo(p) => ((0.0, 0.0), None, p),
+            PathEl::LineTo(p) => (line(at, p), None, p),
+            PathEl::QuadTo(a, p) => {
+                let curve = QuadBez::new(at, a, p);
+                ((curve.signed_area(), at.distance(a) + a.distance(p)), Some(PathSeg::Quad(curve)), p)
+            }
+            PathEl::CurveTo(a, b, p) => {
+                let curve = CubicBez::new(at, a, b, p);
+                ((curve.signed_area(), at.distance(a) + a.distance(b) + b.distance(p)), Some(PathSeg::Cubic(curve)), p)
+            }
+            PathEl::ClosePath => (line(at, start), None, start),
         };
         ring.add(measure);
-        ring.bounds = points.into_iter().fold(ring.bounds, |r, p| r.union_pt(p));
-        at = points[2];
+        ring.bounds = curve.map_or(ring.bounds.union_pt(to), |curve| ring.bounds.union(curve.bounding_box()));
+        at = to;
     }
     if let Some(ring) = out.last_mut() {
         ring.add(line(at, start));
@@ -384,9 +390,10 @@ impl Ring {
         self.length += length;
     }
 
-    /// Does the box of this ring hold that of `other`?
+    /// Does the box of this ring hold that of `other`? The two can touch, and the sides of a curve's box are rounded.
     fn holds(&self, other: &Ring) -> bool {
-        self.bounds.union(other.bounds) == self.bounds
+        let bounds = self.bounds.inflate(TOLERANCE, TOLERANCE);
+        bounds.union(other.bounds) == bounds
     }
 
     /// How far each side of this ring's box is from the matching side of `other`'s box.
