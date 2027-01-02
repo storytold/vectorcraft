@@ -626,10 +626,16 @@ fn active_document(app: &VectorcraftApp) -> Option<LinkPaths> {
     app.session.active().map(LinkPaths::of)
 }
 
+/// The id of the command that a request with the params `p` runs: its `command`, or its `id`.
+fn command_id(p: &Value) -> Option<&str> {
+    let text = |key: &str| p.get(key).and_then(Value::as_str);
+    text("command").or_else(|| text("id"))
+}
+
 /// [`active_document`] for a request with the params `sent`, or those of every open document for a batch, whose steps can
 /// go from one document to another.
 fn documents_of(app: &VectorcraftApp, sent: &Value) -> Vec<LinkPaths> {
-    if sent["command"] == "command.batch" {
+    if command_id(sent) == Some("command.batch") {
         app.session.documents().iter().map(LinkPaths::of).collect()
     } else {
         active_document(app).into_iter().collect()
@@ -1709,7 +1715,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
         "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
+            let Some(id) = command_id(p) else { return err("missing `command`") };
             let params = p.get("params").cloned().unwrap_or(json!({}));
             let params = if params.is_null() { json!({}) } else { params };
             // A key the command's description doesn't name is an error, not a default (#1442).

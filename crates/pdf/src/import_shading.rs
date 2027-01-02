@@ -717,16 +717,22 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
     }
     let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
     let to_page = sp.matrix * *matrix;
-    let [a, b, c, d, ..] = to_page.as_coeffs();
-    let det = to_page.determinant().abs();
+    let det = to_page.determinant();
     if det == 0.0 || !det.is_finite() {
         return None;
     }
-    // The perpendicular scale of each edge offset is the area scale divided by the scale along the edge.
-    let cutoff = |edge_scale: f64| (f64::from(SLIVER) * edge_scale / det) as f32;
-    let cutoffs = [cutoff(c.hypot(d)), cutoff(a.hypot(b))];
+    let cutoffs = strip_widths(to_page, SLIVER);
     let without = without_slivers(domain, cutoffs);
     if without == domain { None } else { sweep_over(sp, without, Some(cutoffs), colors, inks, budget) }
+}
+
+/// How wide, along x and along y, the strips beside the y axis and beside the x axis of a shading's space are that
+/// `to_page` makes `width` points wide.
+fn strip_widths(to_page: craft_geom::Affine, width: f32) -> [f32; 2] {
+    let [a, b, c, d, ..] = to_page.as_coeffs();
+    let det = to_page.determinant().abs();
+    // The scale across a strip is the area scale divided by the scale along it.
+    [c.hypot(d), a.hypot(b)].map(|along| (f64::from(width) * along / det) as f32)
 }
 
 /// [`function_sweep`] read over `domain`, the shading's own or one without its slivers. `cutoffs` are the widths along x
@@ -754,11 +760,12 @@ fn sweep_over(
     let ray = |a: f32| ray_in_domain(a, domain).map(|(near, far)| if around { (inner, far) } else { (near, far) });
     // Where the function can have one angle of its own. A domain that ends there has rays that lie in it
     // as a whole, and their colors count.
-    let beside = if domain.iter().all(|v| *v == 0.0 || v.abs() > BESIDE_AXIS) { BESIDE_AXIS } else { 0.0 };
+    let strip = BESIDE_AXIS.min(strip_widths(sp.matrix * *matrix, WIDEST_BESIDE_AXIS)[0]);
+    let beside = if domain.iter().all(|v| *v == 0.0 || v.abs() > strip) { strip } else { 0.0 };
     // Along each test ray (off round angles), the color near where it enters the domain, halfway
-    // through and near where it leaves is the same, but for the points beside the y axis. Around the
-    // origin, the first is on the circle. Outside, it is a little way in, off the origin when the
-    // domain's edge runs through it.
+    // through and near where it leaves is the same. A point beside the y axis is read where the ray
+    // leaves that strip. Around the origin, the first is on the circle. Outside, it is a little way in,
+    // off the origin when the domain's edge runs through it.
     let mut first = None;
     let mut turns = false;
     let mut lost_tints = false;
@@ -768,12 +775,13 @@ fn sweep_over(
         let (dx, dy) = (a.cos(), a.sin());
         let (near, far) = ray(a)?;
         let at = |f: f32| near + (far - near) * f;
-        let apart = |r: &f32, [w, h]: [f32; 2]| (r * dx).abs() > w.max(BESIDE_AXIS) && (r * dy).abs() > h;
+        let apart = |r: &f32, [w, h]: [f32; 2]| (r * dx).abs() > w.max(strip) && (r * dy).abs() > h;
         let close = CLOSE_TO_ORIGIN.map(at).into_iter().filter(|r| cutoffs.is_some_and(|c| apart(r, c)));
         // Around the origin, the stops are read at the last of the first four.
         let along = [at(enter), at(0.5), at(0.9), 0.25 * far].into_iter().take(if around { 4 } else { 3 }).chain(close);
         let mut entered: Option<([f32; 3], Tints)> = None;
-        for r in along.filter(|r| (r * dx).abs() >= beside) {
+        let clear = beside / dx.abs().max(f32::MIN_POSITIVE);
+        for r in along.map(|r| r.max(clear)).filter(|r| *r <= far) {
             let (rgb, tints) = sample(r * dx, r * dy)?;
             let Some((c, entered_tints)) = &entered else {
                 entered = Some((rgb, tints));
@@ -918,8 +926,13 @@ const SWEEP_SEAM: f32 = 1e-4;
 const SLIVER: f32 = 1e-2;
 
 /// How far from the y axis [`function_sweep`] leaves colors out, in units of the shading's space. PDF export writes one
-/// angle for all the points within 0.0001 of that axis, where a division has no result.
+/// angle for all the points within 0.0001 of that axis, where a division has no result. On the page the strip is no wider
+/// than [`WIDEST_BESIDE_AXIS`].
 const BESIDE_AXIS: f32 = 1.05e-4;
+
+/// The widest strip on each side of the y axis whose colors [`function_sweep`] leaves out, in the points that [`SLIVER`]
+/// is in. The colors of a wider one show.
+const WIDEST_BESIDE_AXIS: f32 = 0.1;
 
 /// Where [`function_sweep`] also compares the colors along a ray in a domain without its slivers, as fractions of the way
 /// across the domain: art around the origin can end before the first of the other points, a twentieth of the way out.

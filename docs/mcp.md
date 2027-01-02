@@ -30425,9 +30425,11 @@ An unknown value is an error and changes nothing. A paragraph that joins a list 
 indents gets a left indent of 18 pt and a first-line indent of -18 pt unless the call supplies either indent.
 A paragraph that leaves its list with exactly those two indents gets 0 for both before the call applies any
 supplied `leftIndent` or `firstLineIndent` to its corresponding field. Other indents stay as they are unless the
-call sets them, also when a list changes between bullets and numbers. In a horizontal right-to-left list paragraph the indents are mirrored, unless the paragraph has a Standard composer: the left and first-line
-indents are measured from the right edge, and the right indent from the left edge. Its marker starts the first line at
-the right, and the lines it wraps to start at the right where the first line's text starts after the marker. A
+call sets them, also when a list changes between bullets and numbers. In a horizontal right-to-left list
+paragraph the indents are mirrored: the left and first-line indents are measured from the right edge, and the right
+indent from the left edge. Its marker starts the first line at the right, and the lines it wraps to start at the right
+where the first line's text starts after the marker. With a Standard composer the indents are not mirrored, and the
+marker starts the first line at the left, as in a left-to-right paragraph. A
 right-to-left paragraph without a list keeps its left and first-line indents at the left, and vertical type keeps its
 indents as they are. In threaded type, a list paragraph that continues into the next frame starts that frame where its
 wrapped lines start, without the bullet or number, and the paragraph after it takes the next number.

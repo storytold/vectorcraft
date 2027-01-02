@@ -111,15 +111,15 @@ impl Document {
     }
 
     /// The kinds of settings that VectorCraft 0.27 does not know in the document: in its art, symbols,
-    /// patterns, graph designs, opacity masks and brushes, in its swatches, and in its graphic,
-    /// character and paragraph styles.
+    /// patterns, graph designs, opacity masks and brushes, in its swatches, also those in color groups, and in its
+    /// graphic, character and paragraph styles.
     pub fn late_values(&self) -> LateValues {
         let mut late = LateValues::default();
         let brushes = self.brush_art_with(&LATE);
         for root in self.saved_roots().map(|n| &**n).chain(&brushes) {
             walk_with_masks(root, &mut |n| late.add_object(n));
         }
-        self.swatches.iter().for_each(|s| late.add_paint(&s.paint));
+        self.swatches_iter().for_each(|s| late.add_paint(&s.paint));
         self.graphic_styles.iter().for_each(|s| late.add_appearance(&s.appearance));
         let attrs = self.char_styles.iter().map(|s| &s.attrs).chain(self.para_styles.iter().map(|s| &s.char_attrs));
         for paint in attrs.flat_map(|a| [a.get("fill"), a.get("stroke")]).flatten() {
@@ -142,7 +142,7 @@ mod tests {
     use craft_geom::{Affine, Point, Rect, shapes};
     use serde_json::json;
     use vectorcraft_color::gradient::MidpointCurve;
-    use vectorcraft_color::{Color, Gradient, GradientPaint, Swatch};
+    use vectorcraft_color::{Color, Gradient, GradientPaint, Swatch, SwatchGroup};
 
     use super::*;
     use crate::late_type::tests::{blank, with};
@@ -278,6 +278,7 @@ mod tests {
         let mut shaped = Node::group(NodeId(50), vec![]);
         shaped.extras_mut().shaper = Some(Box::new(ShaperSpec { faces: vec![], edges: vec![edge] }));
         let style: crate::GraphicStyle = serde_json::from_value(json!({"name": "G", "appearance": look})).unwrap();
+        let swatch = || Swatch { name: "G".into(), paint: smooth(), global: false, spot: false };
         for (place, d) in [
             ("a mask", with(path(50).with_mask(Some(Box::new(OpacityMask::new(filled(smooth()), true)))))),
             ("a group", with(Node::group(NodeId(60), vec![art()]))),
@@ -288,7 +289,8 @@ mod tests {
             ("a graphic style", changed(&|d| d.graphic_styles.push(style.clone()))),
             ("a symbol", changed(&|d| d.symbols.push(Symbol { name: "S".into(), art: art(), dynamic: false }))),
             ("a pattern", changed(&|d| d.patterns.push(crate::PatternDef::new("T", vec![art()])))),
-            ("a swatch", changed(&|d| d.swatches.push(Swatch { name: "G".into(), paint: smooth(), global: false, spot: false }))),
+            ("a swatch", changed(&|d| d.swatches.push(swatch()))),
+            ("a swatch in a color group", changed(&|d| d.swatch_groups.push(SwatchGroup { name: "C".into(), swatches: vec![swatch()] }))),
             ("a character style", changed(&|d| d.char_styles.push(TextStyleDef::new("C", attrs())))),
         ] {
             assert_eq!(d.late_values(), SMOOTH, "{place}");

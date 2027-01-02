@@ -668,14 +668,20 @@ fn a_sent_path_of_a_linked_file_is_taken_from_the_documents_folder() {
 
     // The steps of a batch can go to another open document and come back.
     let step = |command: &str, params: Value| json!({"command": command, "params": params});
-    let link = || step("svgInteractivity.addFile", json!({"file": near}));
-    let steps = [step("document.activate", json!({"index": 0})), link(), step("document.activate", json!({"index": 1})), link()];
-    let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        crate::testing::control_reply(&mut app, "engine.execute", step("command.batch", json!({"commands": steps})))
-    });
-    let files = [1, 3].map(|i| reply["result"]["results"][i]["files"].clone());
-    assert_eq!(files, [json!([near]), json!(["menu.js"])], "{reply}");
-    assert_eq!(app.session.active_index(), Some(1));
+    // A request names its command in either key.
+    for (key, sent, linked) in [
+        ("command", near, [json!([near]), json!(["menu.js"])]),
+        ("id", "scripts/tip.js", [json!([near, "scripts/tip.js"]), json!(["menu.js", "tip.js"])]),
+    ] {
+        let link = || step("svgInteractivity.addFile", json!({"file": sent}));
+        let steps = [step("document.activate", json!({"index": 0})), link(), step("document.activate", json!({"index": 1})), link()];
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+            crate::testing::control_reply(&mut app, "engine.execute", json!({key: "command.batch", "params": {"commands": steps}}))
+        });
+        let files = [1, 3].map(|i| reply["result"]["results"][i]["files"].clone());
+        assert_eq!(files, linked, "{key}: {reply}");
+        assert_eq!(app.session.active_index(), Some(1), "{key}");
+    }
 }
 
 /// The hidden relative path of a linked JavaScript file is not taken from the working folder: a readable link to the file

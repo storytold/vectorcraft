@@ -1187,7 +1187,7 @@ impl Interp<'_> {
 
     /// Gives each character of `t` for which its font has another sign in its place the glyph of its own
     /// sign ([`FontFace::symbol_sign`](vectorcraft_text::FontFace::symbol_sign)), in a run of its own. The
-    /// copies of the paint that the new runs have count while they are made. What keeps the runs then counts
+    /// new runs and their copies of the paint count while they are made. What keeps the runs then counts
     /// them ([`Self::keep`]). `typed` is the text of `t`, with the forms of its signs or the codes that tell
     /// them ([`Self::sign_form`]).
     fn choose_signs(&mut self, typed: &Typed, t: &mut TextObject) -> Res {
@@ -1277,7 +1277,7 @@ impl Interp<'_> {
 
     /// Set the characters of `t`, type `typed` laid out as `layout`, without the ligatures that join
     /// characters of different codes, and lay it out again, with the widths of the font ([`Self::lay_out`])
-    /// when `unkerned`. Were there any? The copies of the paint that the new runs have count while they are
+    /// when `unkerned`. Were there any? The new runs and their copies of the paint count while they are
     /// made. What keeps the runs then counts them ([`Self::keep`]).
     fn split_ligatures(&mut self, typed: &Typed, t: &mut TextObject, layout: &mut TextLayout, unkerned: bool) -> Res<bool> {
         let mut held = 0;
@@ -1286,7 +1286,7 @@ impl Interp<'_> {
         split
     }
 
-    /// [`Self::split_ligatures`], with the bytes of paint it still counts in `held`, also when it fails.
+    /// [`Self::split_ligatures`], with the bytes of runs and paint it still counts in `held`, also when it fails.
     fn split_ligatures_holding(&mut self, typed: &Typed, t: &mut TextObject, layout: &mut TextLayout, unkerned: bool, held: &mut usize) -> Res<bool> {
         let mut split = false;
         for feature in ["-liga", "-rlig"] {
@@ -2069,9 +2069,9 @@ fn ligatures_across_codes(typed: &Typed, layout: &TextLayout) -> Vec<Range<usize
 }
 
 /// `runs` with the style of the characters in `ranges`, which are in order and don't overlap, changed by
-/// `change`, which is called once for each of them in a run. The copies of their paint are counted
-/// ([`Interp::keep`]) before each is made, and added to `held`. When `held` counts the paint of `runs`,
-/// each of them stops counting once its copies replace it.
+/// `change`, which is called once for each of them in a run. The room for the new runs and then each copy of
+/// their paint are counted ([`Interp::keep`]) before they are made, and added to `held`. When `held` counts
+/// `runs`, the paint of each of them stops counting once its copies replace it, and their room at the end.
 fn with_style(
     interp: &mut Interp<'_>,
     runs: Vec<vectorcraft_doc::TextRun>,
@@ -2079,10 +2079,16 @@ fn with_style(
     mut change: impl FnMut(&mut CharStyle),
     held: &mut usize,
 ) -> Res<Vec<vectorcraft_doc::TextRun>> {
-    let mut out = Vec::with_capacity(runs.len() + ranges.len() * 2);
+    // What still counts of `runs`.
+    let mut replaced = *held;
+    let counted = replaced > 0;
+    let most = runs.len() + ranges.len() * 2;
+    let room = most * size_of::<vectorcraft_doc::TextRun>();
+    interp.keep(room)?;
+    *held += room;
+    let mut out = Vec::with_capacity(most);
     let mut ranges = ranges.iter().peekable();
     let mut at = 0;
-    let counted = *held > 0;
     for run in runs {
         let paint = paint_bytes(&run.style.fill);
         let copied = size_of::<vectorcraft_doc::TextRun>() + paint;
@@ -2111,8 +2117,11 @@ fn with_style(
         if counted {
             interp.unalloc(paint);
             *held -= paint;
+            replaced -= paint;
         }
     }
+    interp.unalloc(replaced);
+    *held -= replaced;
     Ok(out)
 }
 
@@ -4206,16 +4215,26 @@ mod tests {
     use crate::import::tests_strings::after;
     use crate::import::tests_type1::{helvetica_with, required_ligature_setup};
 
-    /// The runs made to split ligatures count their copies of a gradient before each is made: type that would
-    /// need too much memory ends the program before they are, and what was counted is released, also when a
-    /// second feature replaces the runs.
+    /// The runs made to split ligatures, and those for the signs of a Symbol font, count with their copies of a
+    /// gradient before each is made: type that would need too much memory ends the program before they are, and
+    /// what was counted is released, also when a second feature replaces the runs.
     #[test]
-    fn runs_that_split_ligatures_count_their_paint_while_they_are_made() {
+    fn runs_made_for_ligatures_and_signs_count_with_their_paint_while_they_are_made() {
+        use vectorcraft_text::test_fonts::{SYMBOL_CODES, symbol_map_font};
+
+        let symbol = symbol_map_font("Symbol Counts", "Symbol,Counts", SYMBOL_CODES).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(symbol), 1);
+        let signs = "/Symbol,Counts 20 selectfont".to_string();
         let latin = "/SourceSerif4-Regular 20 selectfont".to_string();
         // Each `fi` and each space after it is a run of its own. The required ligature of lam and alef takes a
         // second feature, whose runs replace the first ones one by one.
         let arabic = "\u{627}\u{644} \u{627}\u{644}".to_string();
-        for (font, text, runs, copies) in [(latin, "fi ".repeat(40), 80, 80), (required_ligature_setup(), arabic, 3, 4)] {
+        // There is room for the runs there are and two more for each ligature or sign. The rooms of the runs of
+        // both features, 5 and 7, count together.
+        for (font, text, runs, copies, room) in
+            [(latin, "fi ".repeat(40), 80, 80, 81), (required_ligature_setup(), arabic, 3, 4, 12), (signs, "×".repeat(40), 40, 40, 81)]
+        {
+            let room = room * size_of::<vectorcraft_doc::TextRun>();
             let program = format!("{GRADIENT} {font}");
             let mut it = after(program.as_bytes());
             let paint = paint_bytes(&it.g.paint);
@@ -4226,9 +4245,9 @@ mod tests {
             it.peak = before;
             let (t, ..) = it.set_placed_text(&typed, Point::ZERO, false).unwrap();
             assert_eq!(t.runs.len(), runs, "{text}");
-            assert_eq!((it.peak - before, it.allocated()), (copies * paint, before), "{text}");
-            // Room for all the copies but one.
-            it.alloc((1 << 30) - before - (copies - 1) * paint).unwrap();
+            assert_eq!((it.peak - before, it.allocated()), (copies * paint + room, before), "{text}");
+            // Memory for all but one byte.
+            it.alloc((1 << 30) - before - copies * paint - room + 1).unwrap();
             let before = it.allocated();
             let end = it.set_placed_text(&typed, Point::ZERO, false).map(drop);
             assert_eq!(end, Err(PsError::Limit("the program uses too much memory")), "{text}");

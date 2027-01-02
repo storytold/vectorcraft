@@ -4612,10 +4612,15 @@ fn a_function_based_shading_with_other_colors_in_a_strip_a_disc_or_a_ring_is_no_
     let plain = "{ exch atan 360 div dup dup }";
     // A disc of 15 pt in a space whose unit is 100,000 pt.
     let small = "{ 2 copy dup mul exch dup mul add 0.0000000225 lt { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
+    // A disc of 40 pt in a space whose unit is 500,000 pt.
+    let tiny = "{ 2 copy dup mul exch dup mul add 0.0000000064 lt { pop pop 1 0 0 } { exch atan 360 div dup dup } ifelse }";
     let units = "50 0 0 50 50 50";
     for (domain, matrix, program, conic) in [
         ("-0.004 1 -1 1", units, strip, false),
         ("-0.00002 1 -1 1", units, disc, false),
+        // The points nearest to the origin are closer to the y axis than the points that have one angle.
+        ("-0.00011 1 -1 1", units, disc, false),
+        ("-0.00011 0.001 -0.001 0.001", "500000 0 0 500000 50 50", tiny, false),
         ("-1 1 -1 0.00002", units, disc, false),
         ("-0.000001 0.001 -0.001 0.001", "100000 0 0 100000 0 50", small, false),
         ("-1 1 -1 1", units, ring, false),
@@ -4625,8 +4630,8 @@ fn a_function_based_shading_with_other_colors_in_a_strip_a_disc_or_a_ring_is_no_
         let found = all(&r.document)
             .into_iter()
             .any(|n| matches!(n.appearance.fill().map(|f| &f.paint), Some(Paint::Gradient(g)) if g.gradient.kind == GradientKind::Conic));
-        assert_eq!(found, conic, "{program}");
-        assert_eq!(r.warnings.iter().any(|w| w.contains("average colour")), !conic, "{program}: {:?}", r.warnings);
+        assert_eq!(found, conic, "{domain}: {program}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("average colour")), !conic, "{domain}: {program}: {:?}", r.warnings);
     }
 }
 
