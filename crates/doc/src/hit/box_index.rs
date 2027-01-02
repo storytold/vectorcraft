@@ -15,19 +15,31 @@ enum Node<T> {
     Branch(Box<BoxIndex<T>>, Box<BoxIndex<T>>),
 }
 
+/// The box round the boxes of `entries`. `None` without any.
+fn around<T>(entries: &[(Rect, T)]) -> Option<Rect> {
+    entries.iter().map(|(b, _)| *b).reduce(|a, b| a.union(b))
+}
+
 impl<T> BoxIndex<T> {
     /// `None` without `entries`.
     pub fn new(mut entries: Vec<(Rect, T)>) -> Option<Self> {
-        let bounds = entries.iter().map(|(b, _)| *b).reduce(|a, b| a.union(b))?;
+        let bounds = around(&entries)?;
         let node = if entries.len() <= 8 {
             Node::Leaves(entries)
         } else {
             let mid = entries.len() / 2;
-            // Split along the axis on which the centers lie farther apart. On the longer side of `bounds`, long strips
-            // above each other would fall into halves of the same height.
-            let centers = entries.iter().map(|(b, _)| Rect::from_points(b.center(), b.center())).reduce(|a, b| a.union(b))?;
-            let level = |b: Rect| if centers.width() >= centers.height() { b.center().x } else { b.center().y };
-            entries.select_nth_unstable_by(mid, |(a, _), (b, _)| level(*a).total_cmp(&level(*b)));
+            let count = entries.len() as f64;
+            let (width, height) = entries.iter().fold((0.0, 0.0), |(w, h), (b, _)| (w + b.width() / count, h + b.height() / count));
+            // Puts the boxes into two halves by `place`. Gives the area where the center of a box of average size is
+            // when it meets a half, for both halves together: the smaller it is, the fewer halves a search visits.
+            let mut halve = |place: fn(Rect) -> f64| -> f64 {
+                entries.select_nth_unstable_by(mid, |(a, _), (b, _)| place(*a).total_cmp(&place(*b)));
+                let (first, second) = entries.split_at(mid);
+                [first, second].into_iter().filter_map(around).map(|half| (half.width() + width) * (half.height() + height)).sum()
+            };
+            if halve(|b| b.center().x) < halve(|b| b.center().y) {
+                halve(|b| b.center().x);
+            }
             let right = entries.split_off(mid);
             Node::Branch(Box::new(Self::new(entries)?), Box::new(Self::new(right)?))
         };

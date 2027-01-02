@@ -75,9 +75,9 @@ const MAX_COMPARED: usize = 1024;
 /// The most times that two curves are divided, counted together, to see whether they cross.
 const MAX_DIVISIONS: u32 = 32;
 
-/// Where a curve is divided. The edges of symmetric art often cross in the middle of a curve, and a crossing at the
-/// point of division would look like a touch of both parts.
-const DIVISION: f64 = 0.48;
+/// The two parts of a curve that is divided. A crossing at the end of a part looks like a touch, so the parts overlap:
+/// each point between the ends of the curve is between the ends of one of them.
+const PARTS: [Range<f64>; 2] = [0.0..0.501, 0.499..1.0];
 
 /// The most anchors of a shape that can be a [`Strip`].
 const MAX_STRIP_ANCHORS: usize = 16;
@@ -716,8 +716,8 @@ fn cross(a: PathSeg, b: PathSeg, divisions: u32, comparisons: &mut usize) -> Opt
         return Some(false);
     }
     let (curve, other) = if bow_a > bow_b { (a, b) } else { (b, a) };
-    for part in [curve.subsegment(0.0..DIVISION), curve.subsegment(DIVISION..1.0)] {
-        if cross(part, other, divisions - 1, comparisons)? {
+    for part in PARTS {
+        if cross(curve.subsegment(part), other, divisions - 1, comparisons)? {
             return Some(true);
         }
     }
@@ -992,15 +992,19 @@ mod tests {
     }
 
     /// The edges near each other are found among many long strips that lie close above each other, each moved
-    /// sideways.
+    /// sideways: a little, or by more than the height of all of them.
     #[test]
     fn long_strips_above_each_other_are_searched_within_the_limit() {
-        let strips = (0..8000u32).map(|i| {
-            let (x, y) = (f64::from(i * 37 % 100), 0.05 * f64::from(i));
-            rect(Rect::new(x, y, x + 500.0, y + 0.02), false)
-        });
-        let edges = edges_of(strips);
-        assert!(crossings_within(&edges, 0, edges.len()), "one comparison for each corner");
+        let layouts: [fn(u32) -> [f64; 3]; 2] =
+            [|i| [f64::from(i * 37 % 100), 0.05 * f64::from(i), 500.0], |i| [2.0 * f64::from(i), 0.05 * f64::from(i * 3163 % 8192), 16000.0]];
+        for (layout, place) in layouts.into_iter().enumerate() {
+            let strips = (0..8192).map(|i| {
+                let [x, y, length] = place(i);
+                rect(Rect::new(x, y, x + length, y + 0.02), false)
+            });
+            let edges = edges_of(strips);
+            assert!(crossings_within(&edges, 0, edges.len()), "layout {layout}: one comparison for each corner");
+        }
     }
 
     /// A circle of four curves that starts at the angle `turn`.
@@ -1036,21 +1040,20 @@ mod tests {
         }
     }
 
-    /// A line can cross a curve at any point of it, also in its middle and at a sixteenth. One that only reaches its
-    /// highest point does not cross it.
+    /// A line can cross a curve at any point of it, also where the curve is divided. One that only reaches its highest
+    /// point does not cross it.
     #[test]
-    fn a_line_through_a_round_part_of_a_curve_crosses_it() {
-        let crosses = |a: PathSeg, b: PathSeg| cross(a, b, MAX_DIVISIONS, &mut 1000);
-        let arch = PathSeg::Quad(QuadBez::new((0.0, 0.0), (5.0, 10.0), (10.0, 0.0)));
-        let dip = PathSeg::Quad(QuadBez::new((0.0, 15.0), (8.0, -113.0), (16.0, 15.0)));
-        for (name, curve, line, expected) in [
-            ("through its middle", arch, Line::new((5.0, 1.0), (5.0, 10.0)), true),
-            ("through a sixteenth of it", dip, Line::new((0.875, 0.0), (1.125, 0.0)), true),
-            ("at its highest point", arch, Line::new((0.0, 5.0), (10.0, 5.0)), false),
-        ] {
+    fn a_line_crosses_a_curve_where_the_curve_is_divided() {
+        let arch = PathSeg::Quad(QuadBez::new((0.0, 0.0), (12.5, 10.0), (25.0, 0.0)));
+        let crosses = |line: Line| {
             let line = PathSeg::Line(line);
-            assert_eq!((crosses(curve, line), crosses(line, curve)), (Some(expected), Some(expected)), "{name}");
+            [(arch, line), (line, arch)].map(|(a, b)| cross(a, b, MAX_DIVISIONS, &mut 1000))
+        };
+        for part in [0.25, 0.48, 0.499, 0.5, 0.501] {
+            let x = 25.0 * part;
+            assert_eq!(crosses(Line::new((x, 1.0), (x, 10.0))), [Some(true); 2], "{part} of the curve");
         }
+        assert_eq!(crosses(Line::new((0.0, 5.0), (25.0, 5.0))), [Some(false); 2], "its highest point");
     }
 
     /// The two sides of a round ring lie closer together than the lines between points on them.
