@@ -1024,6 +1024,45 @@ fn the_square_box_button_shows_and_sets_the_preference() {
     }
 }
 
+/// The Transform Each check box of the Transform and Properties panels shows while a key object is set. It turns the
+/// preference on and off, follows the Control bar's switch, and leaves the art and the undo steps alone.
+#[test]
+fn the_transform_each_check_box_shows_with_a_key_object() {
+    use craft::behavior::Mixed;
+    const BOX: &str = "Transform Each";
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut app = new_app();
+        let ids = [10, 60].map(|x| app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 30, "height": 10})).unwrap()["id"].clone());
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.frame();
+        assert!(!p.shows(BOX), "no key object");
+        p.app().run("select.key", json!({"id": ids[0]})).unwrap();
+        p.frame();
+        let state = |p: &Panel| {
+            let app = p.app();
+            (app.session.active().unwrap().doc.clone(), undo_depth(&app))
+        };
+        let before = state(&p);
+        assert_eq!(p.toggled(BOX), Some(Mixed::Same(false)), "off by default");
+        for on in [true, false] {
+            let start = p.app().session.journal.len();
+            p.click(BOX);
+            p.frame();
+            assert_eq!((p.app().session.prefs.transform_key_object_each, p.toggled(BOX)), (on, Some(Mixed::Same(on))));
+            let step = ("object.transformEachByKey".to_owned(), json!({ "on": on }));
+            assert_eq!(p.app().session.journal_for_action(start), [step], "a recorded action keeps the click");
+        }
+        p.app().run("object.transformEachByKey", json!({"on": true})).unwrap();
+        p.frame();
+        assert_eq!(p.toggled(BOX), Some(Mixed::Same(true)), "it follows the Control bar's switch");
+        assert!(state(&p) == before, "no edit and no undo step");
+        p.app().run("select.key", json!({})).unwrap();
+        p.frame();
+        assert!(!p.shows(BOX), "the key object is let go");
+    }
+}
+
 /// The panel's flip buttons mirror a turned selection along the page's axes about the reference point of
 /// the box square to the page, which X and Y show, with its bounding box still turned and after Reset
 /// Bounding Box. A turned box flips with the selection.
