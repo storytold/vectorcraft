@@ -112,6 +112,23 @@ fn is_made_up(e: &Event, next: Option<&Event>, typed: &VecDeque<Typed>) -> bool 
     matches!(first, Some(Typed::Char(c)) if text.starts_with(*c))
 }
 
+/// Leave to egui each missing character that the text of `events` has more often than `typed` has it
+/// as a character egui reports.
+fn leave_reported(typed: &mut VecDeque<Typed>, events: &[Event]) {
+    for i in 0..typed.len() {
+        let Typed::Missing(c) = typed[i] else { continue };
+        let in_text = |e: &Event| match e {
+            Event::Text(text) => text.chars().filter(|t| *t == c).count(),
+            _ => 0,
+        };
+        let reported: usize = events.iter().map(in_text).sum();
+        let expected = typed.iter().filter(|t| **t == Typed::Char(c)).count();
+        if reported > expected {
+            typed[i] = Typed::Char(c);
+        }
+    }
+}
+
 /// Take the missing characters at the front of `typed`.
 fn leading_missing(typed: &mut VecDeque<Typed>) -> String {
     let mut missing = String::new();
@@ -162,14 +179,7 @@ impl SymbolChars {
     /// each before the text or key press that followed it.
     pub(crate) fn drain(&mut self, events: &mut Vec<Event>) {
         let mut typed = std::mem::take(&mut self.typed);
-        // A character that egui passes on itself is left to it.
-        for t in &mut typed {
-            if let Typed::Missing(c) = *t
-                && events.iter().any(|e| matches!(e, Event::Text(text) if text.contains(c)))
-            {
-                *t = Typed::Char(c);
-            }
-        }
+        leave_reported(&mut typed, events);
         if !typed.iter().any(|t| matches!(t, Typed::Missing(_))) {
             return;
         }
@@ -322,6 +332,27 @@ mod tests {
         sent(&mut c, "\u{1F600}");
         injected(&mut c, 0xF0E3);
         assert_eq!(drained(&mut c, vec![text("\u{1F600}")]), [text("\u{1F600}"), text("\u{F0E3}")]);
+    }
+
+    #[test]
+    fn an_emoji_typed_twice_in_a_frame_is_typed_twice_when_egui_reports_one() {
+        let [high, low] = halves('\u{1F600}');
+        for joined_first in [true, false] {
+            let mut c = SymbolChars::default();
+            if !joined_first {
+                sent(&mut c, "\u{1F600}");
+            }
+            // Both halves come with one key press, as winit joins them.
+            c.message(WM_KEYDOWN, VK_PACKET);
+            c.message(WM_CHAR, high);
+            c.message(WM_CHAR, low);
+            c.message(WM_KEYUP, VK_PACKET);
+            if joined_first {
+                sent(&mut c, "\u{1F600}");
+            }
+            let typed = drained(&mut c, vec![text("\u{1F600}")]);
+            assert_eq!(typed, [text("\u{1F600}"), text("\u{1F600}")], "joined first: {joined_first}");
+        }
     }
 
     #[test]
