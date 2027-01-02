@@ -7,7 +7,7 @@ use super::psdread::SpotError;
 use craft_geom::Affine;
 use craft_image_codecs::Format as ImageFormat;
 use vectorcraft_color::{Color, Paint, Swatch, cms};
-use vectorcraft_doc::png_rows::{LARGE_IMAGE_BYTES, Samples, png_by_rows};
+use vectorcraft_doc::png_rows::{HEADER, LARGE_IMAGE_BYTES, Samples, png_by_rows};
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
 use vectorcraft_render::effects::pixel::LoadedTexture;
@@ -474,35 +474,31 @@ fn png_takes_icc(img: &image::DynamicImage, icc: &[u8]) -> bool {
 /// `img` stored as a PNG that keeps the file's resolution and carries `icc`, the ICC profile its
 /// colors are in. `img` has samples a PNG holds: 8 or 16 bits of gray or RGB, with or without alpha.
 pub fn as_png(img: impl Into<image::DynamicImage>, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    let img: image::DynamicImage = img.into();
-    if let Some(samples) = large_samples(&img) {
-        let size = (img.width(), img.height());
-        let png = png_by_rows(samples, icc).map_err(err)?;
-        // The samples go before the PNG is put together.
-        drop(img);
-        return stored(png.into_file(ppi).map_err(err)?, "image/png", size, ppi);
-    }
-    png_at_once(&img, icc, ppi)
+    png_with(img.into(), icc, ppi, &[])
 }
 
 /// [`as_png`] of sRGB colors `img` without an ICC profile, in a PNG that names sRGB as their space with an `sRGB` chunk
 /// ([`vectorcraft_doc::named_space::named_rgb_space`]).
 pub(crate) fn as_srgb_png(img: impl Into<image::DynamicImage>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
-    /// The signature and the `IHDR` chunk that every PNG starts with take this many bytes.
-    const HEADER_LEN: usize = 33;
     /// The length of the chunk's data, its type, the perceptual rendering intent and the CRC.
-    const SRGB_CHUNK: [u8; 13] = *b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
-
-    let RasterImage { blob, width, height, .. } = as_png(img, None, ppi)?;
-    let mut png = std::sync::Arc::unwrap_or_clone(blob.bytes);
-    // A large PNG fills its memory exactly, and there can be no room for a second one.
-    png.try_reserve_exact(SRGB_CHUNK.len()).map_err(err)?;
-    drop(png.splice(HEADER_LEN..HEADER_LEN, SRGB_CHUNK));
-    stored(png, "image/png", (width, height), ppi)
+    const SRGB_CHUNK: &[u8] = b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
+    png_with(img.into(), None, ppi, SRGB_CHUNK)
 }
 
-/// [`as_png`] with the pixels written in one piece, whatever the size of `img`.
-fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>) -> Result<RasterImage> {
+/// [`as_png`] with `chunks`, whole PNG chunks, right after the header of the file.
+fn png_with(img: image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>, chunks: &[u8]) -> Result<RasterImage> {
+    if let Some(samples) = large_samples(&img) {
+        let size = (img.width(), img.height());
+        let png = png_by_rows(samples, icc).map_err(err)?;
+        // The samples go before the PNG is put together.
+        drop(img);
+        return stored(png.into_file_with(chunks, ppi).map_err(err)?, "image/png", size, ppi);
+    }
+    png_at_once(&img, icc, ppi, chunks)
+}
+
+/// [`png_with`] with the pixels written in one piece, whatever the size of `img`.
+fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64, f64)>, chunks: &[u8]) -> Result<RasterImage> {
     use image::ImageEncoder as _;
     let mut png = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
@@ -510,10 +506,11 @@ fn png_at_once(img: &image::DynamicImage, icc: Option<Vec<u8>>, ppi: Option<(f64
         encoder.set_icc_profile(icc).map_err(err)?;
     }
     img.write_with_encoder(encoder).map_err(err)?;
-    let png = match ppi {
+    let mut png = match ppi {
         Some(r) => super::ppi::with_png_resolution(&png, r),
         None => png,
     };
+    drop(png.splice(HEADER..HEADER, chunks.iter().copied()));
     stored(png, "image/png", (img.width(), img.height()), ppi)
 }
 
@@ -895,7 +892,7 @@ pub fn older_psd_composite_keys<'a>(file: impl Into<PsdSource<'a>>) -> Result<Ve
     let cms = cms::active();
     let allowance = file.raster_allowance().min(MAX_RASTER_ALLOC);
     let (pixels, _) = psdread::decode_rgba(&file, allowance, |inks| cms.cmyk_to_srgb(inks, false)).map_err(err)?;
-    let img = png_at_once(&image::DynamicImage::ImageRgba8(pixels), None, super::ppi::psd_resolution(&file))?;
+    let img = png_at_once(&image::DynamicImage::ImageRgba8(pixels), None, super::ppi::psd_resolution(&file), &[])?;
     let mut keys = vec![img.key.clone()];
     if let Some(path) = psdread::clipping_path(&file) {
         keys.push(png_with_clip(img, Some(path)).key);

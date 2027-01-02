@@ -2352,8 +2352,9 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, LIVE_PATHFINDER_BY_COLOR));
         }
     }
+    // The levels that are left for the paths of each trace, which only the color groups need.
     let st = s.doc()?;
-    let below: Vec<usize> = targets.iter().map(|g| levels_below(st, *g)).collect();
+    let below: Vec<usize> = targets.iter().map(|g| if by_color { levels_below(st, *g) } else { 0 }).collect();
     let wrap_dropped = s.edit_keeping_template_sources("Expand Image Trace", &targets, |d, sel| {
         let mut wrap_dropped = false;
         // A view that shows the source image counts it in the box of the trace.
