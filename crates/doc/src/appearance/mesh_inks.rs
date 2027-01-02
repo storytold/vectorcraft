@@ -272,16 +272,18 @@ fn mesh_ink_notes(doc: Option<&Document>, source: &Node, include_kept: bool) -> 
 struct Place {
     /// It is in a Repeater whose copies take one sampled color in place of their paints.
     sampled: bool,
-    /// It is in a blend, whose steps can show hidden fills and strokes and strokes without weight.
+    /// It is a key of a blend, or a member of a group that is one, at any depth of groups. The steps of the
+    /// blend can show its hidden fills and strokes and its strokes without weight.
     blended: bool,
 }
 
 impl Place {
-    /// The place of the members of `n`, which is in this one.
+    /// The place of the members of `n`, which is in this one. The steps of a blend copy a key such as a
+    /// Repeat or an envelope whole, so what is hidden in it stays hidden.
     fn inside(self, n: &Node) -> Self {
         Self {
             sampled: self.sampled || matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors()),
-            blended: self.blended || matches!(n.kind, NodeKind::Blend { .. }),
+            blended: matches!(n.kind, NodeKind::Blend { .. }) || (self.blended && matches!(n.kind, NodeKind::Group { .. })),
         }
     }
 }
@@ -498,6 +500,20 @@ mod tests {
             let names: Vec<_> = notes.iter().filter_map(|(_, name)| name.as_deref()).collect();
             assert_eq!(names, noted, "with kept inks: {include_kept}");
         }
+
+        let art = Arc::new(art);
+        let boundary = Arc::new(Node::group(NodeId(2), vec![]));
+        let repeat = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![art.clone()], boundary)));
+        for (what, key, noted) in [
+            ("a key", (*art).clone(), vec!["Hidden", "Lost"]),
+            ("a member of a group", Node::group(NodeId(4), vec![art.clone()]), vec!["Hidden", "Lost"]),
+            ("the source of a Repeater", repeat, vec!["Lost"]),
+        ] {
+            let blend = Node::new(NodeId(5), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() });
+            let notes = mesh_ink_notes(None, &blend, false).unwrap();
+            let names: Vec<_> = notes.iter().filter_map(|(_, name)| name.as_deref()).collect();
+            assert_eq!(names, noted, "{what} in a blend");
+        }
     }
 
     /// Only what draws counts: not the pattern of a hidden fill or of a stroke without weight, not the
@@ -543,6 +559,8 @@ mod tests {
             ("a pattern stroke", stroked(1.0), true),
             ("a pattern stroke without weight", stroked(0.0), false),
             ("a pattern stroke without weight, whose blend has steps with more", blend(stroked(0.0)), true),
+            ("a hidden pattern fill in a Repeater that is a key of a blend", blend(repeated(&Arc::new(filled(false)), &plain, false)), false),
+            ("a hidden pattern fill in a blend in a Repeater", repeated(&Arc::new(blend(filled(false))), &plain, false), true),
             ("the source of a Repeater", repeated(&mesh, &plain, false), true),
             ("the boundary of a Repeater", repeated(&plain, &mesh, false), false),
             ("a source whose copies take a sampled color", repeated(&mesh, &plain, true), false),
