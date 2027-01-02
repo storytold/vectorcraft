@@ -9,10 +9,10 @@ use std::time::Duration;
 use rusb::{Direction, GlobalContext, TransferType};
 
 use super::{
-    Connection, Found, READ_TIMEOUT, USB_BUFFER, UsbEndpoint, WRITE_TIMEOUT, bulk_pair, closed, default_usb_cutter, drain, is_usb_cutter,
-    timed_out_is_empty, usb_location, usb_name,
+    Connection, Found, READ_TIMEOUT, USB_BUFFER, UsbEndpoint, bulk_pair, closed, default_usb_cutter, drain, is_usb_cutter, timed_out_is_empty,
+    usb_location, usb_name, usb_serial,
 };
-use crate::send::Port;
+use crate::send::{PORT_WAIT, Port, Receipt};
 
 /// How long each read waits while unread input is dropped. libusb waits without end for a timeout
 /// of 0, so the shortest wait it takes is 1 ms.
@@ -27,10 +27,17 @@ pub fn usb_cutters() -> io::Result<Vec<Found>> {
             continue;
         }
         let location = usb_location(device.bus_number(), device.address());
-        // The product name is read from the device, which a user without access to it cannot open.
-        let reported = device.open().ok().and_then(|h| h.read_product_string_ascii(&d).ok());
+        // The product name and the serial number are read from the device, which a user without access
+        // to it cannot open.
+        let handle = device.open().ok();
+        let reported = handle.as_ref().and_then(|h| h.read_product_string_ascii(&d).ok());
         let product = usb_name(d.vendor_id(), d.product_id(), reported.as_deref());
-        found.push(Found { name: format!("{product} (USB {location})"), connection: Connection::Usb { location: Some(location), machine: None } });
+        let number = handle.as_ref().and_then(|h| h.read_serial_number_string_ascii(&d).ok());
+        found.push(Found {
+            name: format!("{product} (USB {location})"),
+            connection: Connection::Usb { location: Some(location), machine: None },
+            serial: usb_serial(d.vendor_id(), d.product_id(), number.as_deref()),
+        });
     }
     Ok(found)
 }
@@ -94,18 +101,13 @@ impl UsbPort {
 }
 
 impl Port for UsbPort {
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let handle = self.handle()?;
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            let chunk = &rest[..rest.len().min(USB_BUFFER)];
-            let n = handle.write_bulk(self.out, chunk, WRITE_TIMEOUT).map_err(usb_error)?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "the cutter took no data"));
-            }
-            rest = &rest[n..];
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let piece = bytes.get(..USB_BUFFER).unwrap_or(bytes);
+        match self.handle()?.write_bulk(self.out, piece, PORT_WAIT) {
+            // An error means that no byte was written (rusb 0.9.4, `DeviceHandle::write_bulk`).
+            Err(rusb::Error::Timeout | rusb::Error::Interrupted) => Ok(0),
+            other => other.map_err(usb_error),
         }
-        Ok(())
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
@@ -128,11 +130,13 @@ impl Port for UsbPort {
         let mut chunk = [0u8; USB_BUFFER];
         drain(|| timed_out_is_empty(handle.read_bulk(self.inward, &mut chunk, DISCARD_WAIT).map_err(usb_error)))
     }
-    fn close(&mut self) -> io::Result<()> {
-        // Each write has finished its transfer before it returned, so nothing is left to flush.
+    fn finish(&mut self) -> io::Result<Option<Receipt>> {
+        // Each write has ended its transfer before it returned, so nothing is left to flush.
+        Ok(Some(Receipt::Written))
+    }
+    fn close(&mut self) {
         self.handle = None;
         self.pending.clear();
-        Ok(())
     }
 }
 

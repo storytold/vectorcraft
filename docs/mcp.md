@@ -26645,7 +26645,9 @@ CE7000-40 that cuts 375 mm), and its cut is still refused past the cutting width
 (`steps`, mm), the `speed` and `force` ranges a program may set in the machine's own steps (absent: they are set on
 the machine's panel), for a Graphtec machine its tool conditions (`conditions`, the count, numbered from 1), the
 `speeds` it takes in cm/s and its `acceleration` range, its `holders` count, its `tools` for a job in tool holder 1 (the default first), its USB ids where known,
-`notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
+its `network` port where one is documented (`raw`: the maker documents a raw connection to port 9100; `ethernet`: a
+network port whose number is not documented) with `networkNotes` on what to do on the machine before a job is sent over
+it, `notes`, and `verified`, which is false for every machine: the list follows storytold/stencilcraft's machine table
 ([`crates/machine/machines.toml`](https://github.com/storytold/stencilcraft/blob/main/crates/machine/machines.toml)),
 and the GCC Expert II, Jaguar V, Jaguar VI and RX II rows (HP-GL, with the cutting width from GCC's product pages:
 [Expert II](https://www.gccworld.com/product/cutting-plotter-standard/expert-ii),
@@ -26766,15 +26768,22 @@ cut to the last, with the head-up moves, the media's edges, the path count, leng
 of the first 12 paths numbered in cut order, and the warnings or the
 reason the settings are refused, and runs `cut.preview` again whenever a field, the selection or the document
 changes. The preview checks the toolpaths before they are rounded to the language's units, so OK, Dry Run or Send can
-still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings
-and media size last used with it. A `ui.dialog.set` request keeps the tool settings it gives with the machine; send
-the machine and its tool settings in the same `fields` list, since a later request that chooses another machine before
+still refuse a job whose rounded coordinates fall past the media's edge. Choosing a machine loads the tool settings,
+the media size and, in the desktop app, the connection last used with it. A `ui.dialog.set` request keeps the settings it gives with the machine; send
+the machine and its settings in the same `fields` list, since a later request that chooses another machine before
 the dialog is next drawn loads that machine's settings over the ones an earlier request gave. Export Cut File (OK) asks where to save and runs `cut.export`; a refused setting
 keeps the dialog open, and so does a `path` field naming the file the document was read from when reading it left
 things out. When that file is picked in the save panel instead, OK asks before writing over it and, when the answer
 allows, writes the program made when OK was pressed, whichever document or selection is active by then. Dry Run (`ui.cutDryRun`) shows the program as text in the dialog: its
 first 500 lines, then how many more lines the program has. OK, Dry Run and Send remember the settings in the
-preferences, the tool settings and media size under the machine.
+preferences, the tool settings, the media size and the connection under the machine. OK and Dry Run by a control or MCP
+request leave the machine that Cut opens with and the remembered connection as they were, so a request does not change
+where the person's next Send goes after the dialog is opened again. A remembered USB cutter that reports a serial number
+is chosen again wherever it is plugged in, and never another of its model. When it reports the same number as another
+connected cutter, it is chosen again only at its USB location. While it is not connected, `usbDevice` is `missing`, shown
+as Cutter used last (not connected), and Send is refused until Cut is opened with it connected or another cutter is
+chosen. A cutter that reports no number is chosen again only when it is listed by the same name at its USB location.
+Otherwise `usbDevice` is `first`.
 
 Send, in the desktop app only, sends the program `cut.export` would write to a connected cutter. It is experimental:
 it has not been tried on a machine. The Connection rows choose where it goes: `connection` is `usb` (`usbDevice`:
@@ -26785,8 +26794,9 @@ several of the connected cutters have the machine's ids;
 or one of the USB cutters with Graphtec's vendor id 0B4D or the vendor and product ids of a machine in
 `cut.machines` (a device with Roland DG's vendor id 0B75 or the CAMEO 5 Alpha line's 3844 is listed only when its
 product id is in the table) connected when the dialog opened, each named by the
-product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort` and
-`baud`, 9600 by default), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
+product name it reports, else by the machine in `cut.machines` with its USB ids), `serial` (`serialPort`,
+`baud`, 9600 by default, and `flow`, how the plotter holds back data while its buffer is full: `none`, the default,
+`software` for XON/XOFF or `hardware` for RTS/CTS, as it is set on the plotter), `network` (`address`: `host` or `host:port`, port 9100 by default, a raw socket) or `file`
 (`devicePath`: a file, written over, or a device file). `usb` is offered, and is the default, on Linux, Windows,
 macOS and FreeBSD only (on FreeBSD through the system's libusb); on other systems the dialog does not offer it, `serial`
 is the default, and a `usb` send fails with an error. The job goes out in the background while the dialog shows its
@@ -26797,23 +26807,55 @@ has been answered up to the reply's end mark (ETX); a reply cut off by a read th
 that reaches 256 bytes without its ETX fails the send. Input that arrives unasked is dropped before each status
 query: over `usb` or `network`, more than 64 KiB of it still arriving fails the send, and over `serial` the port's
 input buffer is cleared. A `file` cannot answer: a job sent there gets no status check, and a job with registration
-marks is refused. Opening (finding the file's folder included) or writing a `file` that takes more than 30 seconds,
-or a `serial` port's sending of what it holds queued that takes more than 30 seconds past the time those bytes take
-at the port's speed, fails the send, but the system may still finish that open or
+marks is refused. Opening (finding the file's folder included) or writing a `file` that takes more than 30 seconds
+fails the send, but the system may still finish that open or
 write: until it does, another send to the same `file`, by any path that leads to it (a link included), is refused.
+Over `usb`, `serial` and `network` a send has no time limit while the connection is up: a plotter takes data only as
+fast as it cuts, and none while it is paused. When it has taken nothing for about 5 seconds, the dialog says that it
+may be paused or busy with a long cut, and the send goes on once it takes data again. When the system reports that the
+connection is broken, the send ends with the reason. The wait for a Silhouette machine to report ready has a limit, also
+while it looks for registration marks: after 600 reads of its status without that report, the send fails. A `network` send asks the system for a 16 KB send buffer, so the
+progress follows the plotter closely. After the last byte it ends its side of the connection, then reads and drops what
+the plotter sends until the plotter closes its side. This wait has no time limit. Stop Waiting ends it, and so does a
+plotter that sends 1 MB without closing its side. The connection is then closed, and what the plotter has not taken by then can be lost. The result then says that the plotter has not confirmed that it
+took all the bytes, as it does when the plotter closed its side before the end of the job. Write Panel Settings over
+`network` reports in the same way when the cutter has not confirmed the settings.
+`address` takes a name, an IPv4 address of four numbers, or an IPv6 address, which stands in brackets when a port
+follows; `tcp://` before it is left out. Any other address is refused before anything is opened. When a name was given,
+the dialog also shows the address it is connected to. An error names the address, and says what to check when the
+plotter refuses the connection or cannot be reached.
+With `network`, the dialog says what is documented of the machine's network port and how to find its address. It names
+port 9100 only for a machine whose maker documents it.
+In the Flatpak app, Serial Port is turned off with the reason, and a `serial` connection that was saved is refused. A
+`usb` connection cannot be opened there, and the error says to use `network`.
+Opening a serial port ends with an error after 20 seconds, and a cancel ends the wait for it at once. The system is given
+at most what the line sends in one second ahead of the plotter, so a cancel takes effect while the plotter holds back
+data. After the last byte the send waits until the line has sent everything. Stop Waiting drops the bytes that the line
+has not sent, which can include the commands that lift the head. A port that the system does not let go of takes no other
+job until it does.
 A second send to a `network` address that an earlier send, from this dialog or one closed since, still has a
 connection open to is refused until that connection closes.
-Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each 1,000-byte piece, each
-status query and each read of a reply, and stops at the first check after the cancel. A piece being written when the
-cancel comes is finished, so a cancel during the last piece still sends the whole job, and the machine may still
-cut what it received. The dialog reports the bytes sent (for a `file`, the bytes written to it) or why the send
+Send becomes Cancel Send while a job goes out. The send checks for a cancel once the port opens, before each piece of at
+most 1,000 bytes, about ten times a second while the plotter takes nothing, and before each
+status query and each read of a reply, and sends no more of the job after the first check that finds the cancel. When a
+part of the job has gone out, it then tries to send the rest of the command that was begun and the commands that lift
+the head. When they reach the plotter, the blade lifts once the plotter has cut what it received. When the connection
+fails first, or a network plotter does not confirm that it took them, the dialog says that the blade may still be down.
+While the plotter takes this end, or the end of a whole job, the button is Stop Waiting: it closes the connection, and
+the dialog then says that the blade may still be down.
+Write Panel Settings finishes the settings it has begun, and has a Stop Waiting button too. It also ends by itself when
+the plotter takes nothing for about 30 seconds: the dialog then says that the plotter may have received part of the
+settings, or, when none went out, that it takes no data. The dialog shows the address, serial port or chosen USB cutter the job goes to, and reports the bytes sent (for a `file`, the bytes written to it) or why the send
 stopped, with the encoding's warnings, and a file the document was read from with losses is not written over. While a
 job goes out, Export Cut File (OK) is refused and the dialog stays open, and opening Cut again leaves the dialog and
-its send as they are. Closing the dialog asks the send to stop.
-The status line then gives the result when the send has ended, or else the bytes sent when the dialog closed: the
-send may still write the piece it is in, and its result is not shown. Send is a button only, and only the person at the keyboard starts a
+its send as they are. Closing the dialog cancels the send in the same way, and waits for the plotter for 10 minutes at
+most. The status line gives the bytes sent when the dialog closed, and how the send ended once it has. When Cut is
+opened again before that, it names the earlier job and has a Stop Waiting button for it. Quit cancels a send too, once
+the questions about unsaved changes are answered, and waits until it has ended; Quit Without Waiting does not wait. A Quit
+that is canceled at such a question leaves the send as it is. Send is a button only, and only the person at the keyboard starts a
 send: a press of Send by a control or MCP request, or by input they inject, is refused, so automation can preview,
-dry-run and export a cut job but not run a machine.
+dry-run and export a cut job but not run a machine. When a control or MCP request changes the machine or the connection
+in the open dialog, the dialog says so and names the destination until the person changes one of them.
 
 ### Paired print and cut PDFs
 

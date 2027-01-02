@@ -788,6 +788,7 @@ const DIALOGS: &[Dialog] = &[
             "Cutter:",
             "Serial Port:",
             "Speed (bits per second):",
+            "Flow Control:",
             "Address:",
             "File or Device:",
             "Blade Offset:",
@@ -1467,6 +1468,7 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
             "Connection:"
             | "Serial Port:"
             | "Speed (bits per second):"
+            | "Flow Control:"
             | "Address:"
             | "File or Device:"
             | "Blade Offset:"

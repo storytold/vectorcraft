@@ -44,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cutting Machines",
             [],
             None,
-            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, fileExtension?: preferred extension for this machine, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), speeds?: [cm/s] the only speeds a machine with tool conditions takes, force?: [min, max] (as speed), acceleration?: [min, max] (as speed; GP-GL only), conditions?: the tool conditions a GP-GL program selects (numbered from 1), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsAcceleration, setsCondition, setsBladeOffset, setsDepth}]}",
+            "{} the machines a cut job can be set up for (`machine` in cut.preview, cut.dryRun and cut.export); none of them has been checked on the machine itself → {machines: [{id, name, languages: [language ids, the default first; empty: no program is written for the machine yet, and a cut job for it is refused], mediaWidth?: mm (the widest cut across the media), mediaLoad?: mm (the widest media it loads, where that is wider than mediaWidth), mediaLength?: mm, fileExtension?: preferred extension for this machine, steps: {language id: mm per program step}, speed?: [min, max] the machine's own steps (absent: set on its panel), speeds?: [cm/s] the only speeds a machine with tool conditions takes, force?: [min, max] (as speed), acceleration?: [min, max] (as speed; GP-GL only), conditions?: the tool conditions a GP-GL program selects (numbered from 1), holders: the number of tool holders, tools: [tool ids, the default first], usb?: [vendor, product], network?: \"raw\" (its maker documents a raw connection to port 9100) or \"ethernet\" (a network port whose number is not documented; absent: no network port is documented), networkNotes?: what to do on the machine before a job is sent over the network, verified: false, notes}], tools: [{id, name, pen, depth?: [min, max] the blade depths a program may set, in the machine's own steps (absent: the machine does not set the tool's depth)}], languages: [{id, name, extension, setsSpeed, setsForce, setsAcceleration, setsCondition, setsBladeOffset, setsDepth}]}",
             always,
             machines
         ),
@@ -111,6 +111,8 @@ fn machine_json(m: &Machine) -> Value {
         ("acceleration", m.conditions.map(|c| range(&c.acceleration))),
         ("conditions", m.conditions.map(|c| json!(c.count))),
         ("usb", m.usb.map(|(v, p)| json!([v, p]))),
+        ("network", m.network.map(|n| json!(n.id()))),
+        ("networkNotes", (!m.network_notes.is_empty()).then(|| json!(m.network_notes))),
     ] {
         if let Some(value) = value {
             out[key] = value;

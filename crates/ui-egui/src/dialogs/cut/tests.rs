@@ -1,9 +1,11 @@
 //! Tests for File › Cut…: opened from the menu, driven through the dialog host by field key.
 
-use craft::ui::dialog::DialogHost;
+use craft::quit::CloseAnswer;
+use craft::ui::dialog::{DialogHost, HostedUnsavedChangesDialog};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::testing::background::Gate;
 
 include!("../../tests/support/dialogs/cut/tests.rs");
 
@@ -405,23 +407,24 @@ fn a_failed_send_says_at_least_how_much_of_the_job_had_gone_out() {
 #[test]
 fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
     use std::io;
-    use vectorcraft_cut::send::{Control, Port, send};
+    use vectorcraft_cut::send::{Control, Port, Receipt, send};
 
     struct FailedWrite {
         drain: bool,
         delivered: usize,
     }
     impl Port for &mut FailedWrite {
-        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.delivered += if self.drain { bytes.len() } else { 1 };
             Err(io::Error::other(if self.drain { "drain failed" } else { "write failed after one byte" }))
         }
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             Ok(0)
         }
-        fn close(&mut self) -> io::Result<()> {
-            Ok(())
+        fn finish(&mut self) -> io::Result<Option<Receipt>> {
+            Ok(Some(Receipt::Written))
         }
+        fn close(&mut self) {}
     }
 
     for (cancel_during_open, drain) in [(true, false), (false, false), (false, true)] {
@@ -441,13 +444,12 @@ fn a_send_failure_warns_only_after_a_program_write_was_attempted() {
             plan.language,
             &program,
             &control,
-        )
-        .map_err(|e| e.to_string());
+        );
         assert!(result.is_err());
         assert_eq!(port.delivered > 0, !cancel_during_open);
         assert_eq!(control.progress().0, 0);
         let (tell, done) = mpsc::channel();
-        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None };
+        let sending = Sending { control, done, thread: None, warnings: Vec::new(), file: None, to: None };
         let closing = closed_while_sending(&sending);
         assert_eq!(closing.contains("The cutter may still cut what it received."), !cancel_during_open, "{closing}");
         tell.send(result).unwrap();
@@ -773,11 +775,568 @@ fn accept_send(app: &VectorcraftApp, listener: &std::net::TcpListener) -> std::n
 #[test]
 fn cancel_send_is_disabled_only_while_closing_the_connection() {
     let mut fields = DialogFields::new();
-    assert!(send_button(&fields).is_enabled());
-    for stage in ["opening", "waiting", "findingMarks", "sending", CLOSING] {
+    assert!(send_button(&fields).1.is_enabled());
+    for stage in ["opening", "waiting", "findingMarks", "sending", CONFIRMING, STOPPING, CLOSING] {
         fields.set(SENDING, FieldValue::Json(json!({"stage": stage, "sent": 0, "total": 20})));
-        assert_eq!(send_button(&fields).is_enabled(), stage != CLOSING, "{stage}");
+        assert_eq!(send_button(&fields).1.is_enabled(), stage != CLOSING, "{stage}");
     }
+}
+
+#[test]
+fn the_send_footer_keeps_focus_as_its_action_changes() {
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let (app, mut fixture) = clickable();
+    let send = fixture.by_label("Send").unwrap();
+    fixture.access(AccessActionKind::Focus, &send).settle();
+    assert_eq!(fixture.platform_tree().focused_key(), send.node);
+
+    // Keep the send in a write until both keyboard presses have been handled.
+    let release = held_send(&mut app.borrow_mut());
+    fixture.settle();
+    let cancel = fixture.by_label("Cancel Send").unwrap();
+    assert_eq!(fixture.platform_tree().focused_key(), cancel.node);
+    fixture.key(egui::Key::Space, egui::Modifiers::NONE).settle();
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.as_ref().unwrap().control.canceled());
+
+    let stop = fixture.by_label("Stop Waiting").unwrap();
+    assert_eq!(fixture.platform_tree().focused_key(), stop.node);
+    fixture.key(egui::Key::Space, egui::Modifiers::NONE).settle();
+    drop(release);
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    assert_eq!(reply(&app.borrow(), SENT)["end"], "missing", "Stop Waiting abandons the end of the job");
+    let send = fixture.by_label("Send").unwrap();
+    assert_eq!(fixture.platform_tree().focused_key(), send.node);
+}
+
+#[test]
+fn a_press_that_began_on_stop_waiting_does_not_send_the_job_again() {
+    let (app, mut fixture) = clickable();
+    let release = hold_confirmation(&mut app.borrow_mut());
+    fixture.settle();
+    let at = fixture.by_label("Stop Waiting").unwrap().center();
+    let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
+    drop(release);
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    assert!(fixture.by_label("Send").is_some(), "the job ended while the pointer was down");
+    let ctx = fixture.ctx().clone();
+    assert!(pressed_on_other(&ctx, SEND));
+    fixture.frame(vec![button(false)]);
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none());
+    assert_eq!(reply(&app.borrow(), SENT)["ok"], true, "the job's result stays");
+    fixture.settle();
+    assert!(!pressed_on_other(&ctx, SEND), "the next press counts again");
+}
+
+/// A send of the open dialog to 192.168.1.20 that is in the middle of its job. The cutter takes
+/// nothing more until the returned sender is dropped or sent to.
+fn held_send(app: &mut VectorcraftApp) -> mpsc::Sender<()> {
+    use std::io;
+    use vectorcraft_cut::send::{Control, Port, Receipt, send};
+
+    struct Held {
+        writes: u32,
+        began: mpsc::Sender<()>,
+        go_on: mpsc::Receiver<()>,
+    }
+    impl Port for Held {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == 1 {
+                return Ok(10);
+            }
+            if self.writes == 2 {
+                let _ = self.began.send(());
+                let _ = self.go_on.recv();
+                return Ok(0);
+            }
+            Ok(bytes.len())
+        }
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn finish(&mut self) -> io::Result<Option<Receipt>> {
+            Ok(Some(Receipt::Written))
+        }
+        fn close(&mut self) {}
+    }
+
+    let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+    let p = params(&catalog, &fields(app));
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p).unwrap();
+    let control = Arc::new(Control::default());
+    let ((began, has_begun), (release, go_on), (tell, done)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+    let shared = Arc::clone(&control);
+    let worker = std::thread::spawn(move || {
+        let sent = send(|| Ok(Held { writes: 0, began, go_on }), plan.language, &program, &shared);
+        let _ = tell.send(sent);
+    });
+    let to = Some("192.168.1.20".to_string());
+    app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: Some(worker), warnings: Vec::new(), file: None, to });
+    has_begun.recv().unwrap();
+    release
+}
+
+/// How a canceled send of [`held_send`] is told once the cutter has taken the end of the job.
+const HELD_ENDED: &str = "Sending to 192.168.1.20 stopped: sending was canceled. The blade lifts when the plotter reaches the end of what it received. To stop the cut, use the plotter's own panel.";
+
+fn wait_for_left(app: &VectorcraftApp) {
+    vectorcraft_testkit::wait_until("the send to end", || !left_running(app));
+}
+
+#[test]
+fn a_send_still_running_when_cut_closes_tells_how_it_ended() {
+    let mut app = opened();
+    let release = held_send(&mut app);
+    reopen(&mut app);
+    assert!(app.ui.status.starts_with("Closing Cut stopped the send after 10 of "), "{}", app.ui.status);
+    assert!(app.ui.status.ends_with("The cutter may still cut what it received."), "{}", app.ui.status);
+    assert_eq!(fields(&app).text(EARLIER), Some("192.168.1.20"), "Cut names the send that still runs");
+    drop(release);
+    wait_for_left(&app);
+    frame(&mut app);
+    frame(&mut app);
+    assert_eq!(app.ui.status, HELD_ENDED);
+    assert_eq!(fields(&app).text(EARLIER), None);
+}
+
+/// A send of the open dialog to 192.0.2.1 that opens its connection. The opening fails once the
+/// returned sender is dropped.
+fn opening_send(app: &mut VectorcraftApp) -> mpsc::Sender<()> {
+    use std::io;
+    use vectorcraft_cut::send::{Control, Port, send};
+
+    let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &params(&catalog, &fields(app))).unwrap();
+    let control = Arc::new(Control::default());
+    let shared = Arc::clone(&control);
+    let ((opening, is_opening), (release, hold), (tell, done)) = (mpsc::channel(), mpsc::channel::<()>(), mpsc::channel());
+    let worker = std::thread::spawn(move || {
+        let result = send::<Box<dyn Port>>(
+            || {
+                opening.send(()).unwrap();
+                let _ = hold.recv();
+                Err(io::Error::new(io::ErrorKind::TimedOut, "the plotter did not answer"))
+            },
+            plan.language,
+            &program,
+            &shared,
+        );
+        let _ = tell.send(result);
+    });
+    app.cut_dialog.as_mut().unwrap().sending =
+        Some(Sending { control, done, thread: Some(worker), warnings: Vec::new(), file: None, to: Some("192.0.2.1".into()) });
+    is_opening.recv().unwrap();
+    release
+}
+
+#[test]
+fn an_opening_that_fails_after_cut_closes_ends_as_canceled() {
+    let mut app = opened();
+    let release = opening_send(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert!(left_running(&app));
+    let closed = app.ui.status.clone();
+    assert!(closed.starts_with("Closing Cut stopped the send after 0 of "), "{closed}");
+    drop(release);
+    wait_for_left(&app);
+    frame(&mut app);
+    assert_eq!(app.ui.status, closed, "closing Cut canceled the send, so its opening did not fail");
+    assert!(app.left_cut_send.is_none(), "the send is no longer followed");
+    assert_eq!(require_canceled_worker_finished(&mut app), Ok(()), "another send can start");
+}
+
+#[test]
+fn an_opening_that_failed_before_cut_closes_is_reported() {
+    let mut app = opened();
+    drop(opening_send(&mut app));
+    wait_for_send(&mut app);
+    // Cut closes before a frame has shown the failure.
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(&mut app);
+    assert!(!is_open(&app));
+    assert_eq!(app.ui.status, "Sending to 192.0.2.1 stopped: could not open the connection: the plotter did not answer");
+    assert!(app.left_cut_send.is_none());
+}
+
+/// Cut opened over a saved document with a square, and the gate that holds the files written next.
+fn opened_over_saved() -> (VectorcraftApp, Gate) {
+    let (mut app, _) = crate::testing::background::app(Gate::default());
+    app.services.write_shared = Some(Arc::new(|_: &str, _: &[u8]| Ok(())));
+    app.now_override = Some(0.0);
+    frame(&mut app);
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.run("file.save", json!({"path": "/docs/cut.vectorcraft"})).unwrap();
+    crate::background::wait_all(&mut app);
+    frame(&mut app);
+    assert!(!crate::unsaved::any_dirty(&app), "the document is saved: {}", app.ui.status);
+    let held = Gate::default();
+    let gate = held.clone();
+    app.services.write_shared = Some(Arc::new(move |_: &str, _: &[u8]| {
+        gate.wait();
+        Ok(())
+    }));
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    (app, held)
+}
+
+/// Changes the document under the open dialog.
+fn edit(app: &mut VectorcraftApp) {
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 36, "height": 36})).unwrap();
+    frame(app);
+    assert!(crate::unsaved::any_dirty(app));
+}
+
+/// Whether the send of the open dialog was canceled; `None` when Cut has no send of its own.
+fn open_send_canceled(app: &VectorcraftApp) -> Option<bool> {
+    Some(app.cut_dialog.as_ref()?.sending.as_ref()?.control.canceled())
+}
+
+#[test]
+fn a_quit_cancels_the_send_only_once_no_question_is_left() {
+    for choice in [CloseAnswer::Cancel, CloseAnswer::DontSave, CloseAnswer::Save] {
+        let (mut app, held) = opened_over_saved();
+        edit(&mut app);
+        let release = held_send(&mut app);
+        assert_eq!(crate::unsaved::close_all(&mut app, "quit").unwrap(), json!({"pending": crate::unsaved::KIND}));
+        frame(&mut app);
+        assert_eq!(open_send_canceled(&app), Some(false), "{choice:?}: the question is open");
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        with(&app, |h| {
+            h.get_mut::<HostedUnsavedChangesDialog>().expect("the question").set_answer(choice);
+            assert!(h.confirm::<HostedUnsavedChangesDialog>(&ctx));
+        });
+        frame(&mut app);
+        frame(&mut app);
+        if choice == CloseAnswer::Cancel {
+            assert_eq!(open_send_canceled(&app), Some(false));
+            assert!(is_open(&app) && app.closing.is_none() && !app.close_waits.any(), "the app stays as it was");
+            drop(release);
+            wait_for_send(&mut app);
+            frame(&mut app);
+            assert_eq!(reply(&app, SENT)["ok"], true, "the whole job went out");
+            continue;
+        }
+        if choice == CloseAnswer::Save {
+            assert_eq!(open_send_canceled(&app), Some(false), "the file is still being written");
+            held.open();
+            crate::background::wait_all(&mut app);
+            frame(&mut app);
+            frame(&mut app);
+        }
+        assert!(app.cut_dialog.is_none(), "{choice:?}: Cut closes: {}", app.ui.status);
+        assert!(app.left_cut_send.as_ref().expect("the quit waits for the plotter").control.canceled(), "{choice:?}");
+        assert!(!app.quits(), "{choice:?}");
+        drop(release);
+        wait_for_left(&app);
+        frame(&mut app);
+        assert!(app.quits(), "{choice:?}: {}", app.ui.status);
+    }
+}
+
+#[test]
+fn quit_without_waiting_for_a_file_cancels_the_send() {
+    use craft::ui::dialog::PromptChoice;
+    use vectorcraft_engine::cmd::recovery::MemoryStore;
+
+    let (mut app, held) = opened_over_saved();
+    app.session.recovery.set_store(Arc::new(MemoryStore::default()));
+    edit(&mut app);
+    let release = held_send(&mut app);
+    assert_eq!(app.run("file.save", json!({"path": "/docs/again.vectorcraft"})).unwrap()["background"], true);
+    assert_eq!(crate::unsaved::close_all(&mut app, "quit").unwrap(), json!({"pending": "saving"}));
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    frame(&mut app);
+    assert_eq!(open_send_canceled(&app), Some(false), "a question can still follow the save");
+
+    let paragraphs = with(&app, |h| h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt is open").0.shown_paragraphs(&app.host));
+    assert!(paragraphs.iter().any(|text| text.contains("the blade may still be down")), "{paragraphs:?}");
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| {
+        h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt shows over Cut").0.set_choice(PromptChoice::Alternate);
+        assert!(h.confirm::<crate::unsaved::WaitPrompt>(&ctx));
+    });
+    frame(&mut app);
+    assert!(app.close_waits.quit_now(), "{}", app.ui.status);
+    assert!(app.left_cut_send.as_ref().expect("Cut closed").control.canceled());
+    held.open();
+    drop(release);
+    wait_for_left(&app);
+}
+
+#[test]
+fn quitting_after_answering_save_warns_about_the_blade() {
+    let (mut app, held) = opened_over_saved();
+    edit(&mut app);
+    let release = held_send(&mut app);
+    assert_eq!(crate::unsaved::close_all(&mut app, "quit").unwrap(), json!({"pending": crate::unsaved::KIND}));
+    frame(&mut app);
+
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(&app, |h| {
+        h.get_mut::<HostedUnsavedChangesDialog>().expect("the question is open").set_answer(CloseAnswer::Save);
+        assert!(h.confirm::<HostedUnsavedChangesDialog>(&ctx));
+    });
+    frame(&mut app);
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    frame(&mut app);
+    assert_eq!(open_send_canceled(&app), Some(false), "the send continues while the document is being saved");
+    let paragraphs = with(&app, |h| h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt is open").0.shown_paragraphs(&app.host));
+
+    held.open();
+    drop(release);
+    assert!(paragraphs.iter().any(|text| text.contains("files are written")), "{paragraphs:?}");
+    assert!(paragraphs.iter().any(|text| text.contains("the blade may still be down")), "{paragraphs:?}");
+}
+
+#[test]
+fn a_window_that_cannot_ask_closes_after_the_send_while_a_script_runs() {
+    let (mut app, _held) = opened_over_saved();
+    let release = held_send(&mut app);
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "during-cut.js"})).unwrap();
+    app.close_without_questions();
+    let ctx = app.ui_ctx.clone().unwrap();
+    // Only the waiting closes are pumped: a whole frame would also run the script to its end.
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    assert!(app.close_waits.unseen() && !app.close_waits.quit_now(), "the plotter takes the end of the job");
+    drop(release);
+    wait_for_left(&app);
+    assert!(app.session.script_running());
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    assert!(app.close_waits.quit_now(), "the script does not hold the close");
+    assert!(app.session.script_abandon());
+}
+
+#[test]
+fn a_panel_result_that_export_closes_cut_over_reaches_the_status_line() {
+    const RESULT: &str = "192.0.2.7: The settings were sent. The plotter has not confirmed them.";
+    // Media of 1,000 mm gives the export a warning of its own.
+    for (shown_before, media) in [(false, None), (false, Some(1000.0)), (true, None)] {
+        let mut app = opened();
+        let dir = vectorcraft_testkit::TempDir::new("cut-export-panel-result");
+        let file = dir.join("job.plt");
+        if let Some(length) = media {
+            set(&mut app, "mediaLength", json!(length));
+        }
+        set(&mut app, PATH, json!(file.to_string_lossy()));
+        let (tell, done) = mpsc::channel();
+        let target = ("gcc-jaguar-v-61".to_string(), vectorcraft_cut::device::Connection::Network { address: "192.0.2.7".into() });
+        let job = PanelJob { action: PANEL_WRITE, target, control: Arc::default(), done, thread: None };
+        let earlier = EarlierPanel { job, to: "192.0.2.7".into() };
+        set_field(&app, EARLIER_PANEL, Some(earlier.running_state()));
+        app.left_cut_panel = Some(earlier);
+        frame(&mut app);
+        assert_eq!(reply(&app, EARLIER_PANEL)["running"], PANEL_WRITE);
+
+        tell.send(Ok(PanelDone::Wrote(vectorcraft_cut::send::Receipt::Unconfirmed))).unwrap();
+        if shown_before {
+            frame(&mut app);
+            assert_eq!(reply(&app, EARLIER_PANEL)["confirmed"], false);
+        }
+        confirm(&mut app);
+        assert!(!is_open(&app) && file.exists());
+        let status = &app.ui.status;
+        assert_eq!(status.contains(RESULT), !shown_before, "{status}");
+        assert_eq!(status.contains("older HP-GL devices"), media.is_some(), "{status}");
+    }
+}
+
+#[test]
+fn quit_cancels_the_send_and_waits_for_its_end() {
+    let (mut app, _held) = opened_over_saved();
+    let release = held_send(&mut app);
+    assert!(crate::unsaved::quit_waits(&mut app));
+    assert!(app.cut_dialog.is_none(), "Cut closes, so that the quit can go on");
+    assert!(app.left_cut_send.as_ref().unwrap().control.canceled());
+    drop(release);
+    wait_for_left(&app);
+    frame(&mut app);
+    assert!(!app.close_waits.any(), "the quit went on");
+    assert!(app.left_cut_send.is_none());
+}
+
+/// Pauses the cutter in its second finish call. The worker has published Confirming by then.
+fn hold_confirmation(app: &mut VectorcraftApp) -> mpsc::Sender<()> {
+    use std::io;
+    use vectorcraft_cut::send::{Control, Port, Receipt, send};
+
+    struct Silent {
+        polls: u32,
+        waiting: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl Port for Silent {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn finish(&mut self) -> io::Result<Option<Receipt>> {
+            self.polls += 1;
+            match self.polls {
+                1 => Ok(None),
+                2 => {
+                    let _ = self.waiting.send(());
+                    let _ = self.release.recv();
+                    Ok(None)
+                }
+                _ => Ok(Some(Receipt::Confirmed)),
+            }
+        }
+        fn close(&mut self) {}
+    }
+
+    let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &params(&catalog, &fields(app))).unwrap();
+    let control = Arc::new(Control::default());
+    let ((waiting, is_waiting), (let_go, release), (tell, done)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+    let shared = Arc::clone(&control);
+    let worker = std::thread::spawn(move || {
+        let sent = send(|| Ok(Silent { polls: 0, waiting, release }), plan.language, &program, &shared);
+        let _ = tell.send(sent);
+    });
+    app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: Some(worker), warnings: Vec::new(), file: None, to: None });
+    is_waiting.recv().unwrap();
+    let_go
+}
+
+#[test]
+fn stop_waiting_ends_a_send_whose_cutter_does_not_take_the_end() {
+    let mut app = opened();
+    let release = hold_confirmation(&mut app);
+    show_sending(&mut app);
+    assert_eq!(reply(&app, SENDING)["stage"], CONFIRMING);
+    let (action, _) = send_button(&fields(&app));
+    send_pressed(&mut app, action);
+    drop(release);
+    wait_for_send(&mut app);
+    show_sending(&mut app);
+    let sent = reply(&app, SENT);
+    assert_eq!((&sent["ok"], &sent["confirmed"]), (&json!(true), &json!(false)), "{sent}");
+    assert!(sent_text(&sent).ends_with("The blade may still be down. Lift it on the plotter before the next job."), "{sent}");
+}
+
+#[test]
+fn cancel_send_drawn_before_confirmation_lets_the_cutter_take_the_end() {
+    let (app, mut fixture) = clickable();
+    set_field(&app.borrow(), SENDING, Some(FieldValue::Json(json!({"stage": "sending"}))));
+    fixture.settle();
+    let at = fixture.by_label("Cancel Send").unwrap().center();
+    let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
+    // The cutter has the whole job by the frame that reads the click.
+    let release = hold_confirmation(&mut app.borrow_mut());
+    fixture.frame(vec![button(false)]);
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.as_ref().unwrap().control.canceled(), "the click was read");
+    assert_eq!(reply(&app.borrow(), SENDING)["stage"], CONFIRMING);
+    drop(release);
+    wait_for_send(&mut app.borrow_mut());
+    fixture.settle();
+    let sent = reply(&app.borrow(), SENT);
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_ne!(sent["confirmed"], false, "{sent}");
+}
+
+#[test]
+fn a_connection_that_automation_changes_is_named_until_the_person_changes_it() {
+    for key in ["address", "machine"] {
+        let mut app = opened();
+        set_address(&mut app, "10.0.0.1");
+        assert_eq!(fields(&app).text(CHANGED), None, "the person chose it");
+        app.ui.answering_control = true;
+        if key == "address" {
+            put(&mut app, key, json!("10.0.0.9"));
+        } else {
+            put(&mut app, key, json!("generic-gpgl"));
+        }
+        sync(&mut app);
+        app.ui.answering_control = false;
+        frame(&mut app);
+        frame(&mut app);
+        let named = fields(&app).text(CHANGED).map(str::to_string);
+        assert!(named.is_some(), "{key}");
+        if key == "address" {
+            assert_eq!(named.as_deref(), Some("10.0.0.9"));
+        }
+        set_address(&mut app, "10.0.0.2");
+        assert_eq!(fields(&app).text(CHANGED), None, "{key}: the person chose the address");
+    }
+}
+
+#[test]
+fn automation_sets_the_file_and_none_of_what_the_dialog_tells() {
+    let app = opened();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let set = |key: &str, value: Value| with(&app, |h| h.set_json_field(&ctx, dialog_id(KIND), key, value));
+    set(PATH, json!("job.plt")).unwrap();
+    assert_eq!(fields(&app).text(PATH), Some("job.plt"));
+    assert!(set(PATH, json!(3)).is_err());
+    for (key, value) in [(CHANGED, json!("")), (SENDING, json!({"stage": "sending"})), (SENT, json!({"ok": true})), (EARLIER, json!("10.0.0.1"))] {
+        assert!(set(key, value).is_err(), "{key}");
+        assert!(fields(&app).get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
+fn an_automated_destination_change_is_a_live_warning() {
+    let (app, mut fixture) = clickable();
+    put(&mut app.borrow_mut(), "connection", json!("network"));
+    put(&mut app.borrow_mut(), "address", json!("10.0.0.1"));
+    fixture.settle();
+    fixture.key(egui::Key::Tab, egui::Modifiers::NONE).settle();
+    {
+        let mut app = app.borrow_mut();
+        app.ui.answering_control = true;
+        put(&mut app, "address", json!("10.0.0.9"));
+        sync(&mut app);
+        app.ui.answering_control = false;
+    }
+    fixture.settle();
+    let warning = "The connection was changed by automation: 10.0.0.9.";
+    let tree = fixture.platform_tree();
+    assert!(
+        tree.update().nodes.iter().any(|(id, node)| {
+            id.0 != tree.focused_key().raw() && node.label() == Some(warning) && node.live() == Some(egui::accesskit::Live::Polite)
+        }),
+        "{warning} should be announced without moving focus to it"
+    );
+}
+
+#[test]
+fn the_warning_to_lift_the_blade_is_live() {
+    let (app, mut fixture) = clickable();
+    let ended = json!({"ok": false, "message": "sending was canceled", "sent": 512, "total": 2048, "end": "missing"});
+    let warning = partial_text(&ended).unwrap();
+    set_field(&app.borrow(), SENT, Some(FieldValue::Json(ended)));
+    fixture.settle();
+    let tree = fixture.platform_tree();
+    assert!(
+        tree.update().nodes.iter().any(|(_, node)| { node.label() == Some(warning.as_str()) && node.live() == Some(egui::accesskit::Live::Polite) }),
+        "{warning}"
+    );
+}
+
+#[test]
+fn a_send_that_waits_says_for_what_and_a_canceled_one_whether_the_blade_lifts() {
+    let waiting = |stage: &str, to: Value| waiting_text(&json!({"stage": stage, "to": to}));
+    assert!(waiting("sending", Value::Null).ends_with("Cancel Send stops sending; the plotter still cuts what it has received."));
+    assert!(waiting(CONFIRMING, json!("10.0.0.1")).starts_with("All bytes were sent to 10.0.0.1. "));
+    assert!(waiting(CONFIRMING, Value::Null).starts_with("All bytes were sent. "));
+    assert!(waiting(STOPPING, Value::Null).ends_with("the blade may still be down."));
+    let missing = partial_text(&json!({"ok": false, "sent": 512, "total": 2048, "end": "missing"})).unwrap();
+    assert!(missing.starts_with("At least 512 of 2048 bytes") && missing.ends_with("Lift it on the plotter before the next job."), "{missing}");
 }
 
 #[test]
@@ -790,7 +1349,8 @@ fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
     let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
     set("machine", json!("generic-gpgl"));
     set("connection", json!("network"));
-    set("address", json!(listener.local_addr().unwrap().to_string()));
+    let address = listener.local_addr().unwrap().to_string();
+    set("address", json!(address));
     fixture.settle();
     let expected = {
         let mut app = app.borrow_mut();
@@ -802,17 +1362,465 @@ fn send_writes_the_exported_program_to_a_network_cutter_and_reports_it() {
     click(&mut fixture, "Send");
     let mut cutter = accept_send(&app.borrow(), &listener);
     let mut got = Vec::new();
-    // The read ends once the port is closed, which is what runs the job on some machines.
+    // The read ends once the job has ended, which is what runs it on some machines.
     cutter.read_to_end(&mut got).unwrap();
     assert_eq!(got, expected);
+    // The cutter closes its side, which confirms the job.
+    drop(cutter);
     wait_for_send(&mut app.borrow_mut());
     fixture.settle();
     let f = fields(&app.borrow());
     assert!(f.get(SENDING).is_none());
-    assert_eq!(f.get(SENT), Some(&FieldValue::Json(json!({"ok": true, "bytes": expected.len(), "warnings": []}))));
+    let sent = json!({"ok": true, "bytes": expected.len(), "to": address, "warnings": []});
+    assert_eq!(f.get(SENT), Some(&FieldValue::Json(sent)));
     assert!(fixture.by_label("Send").is_some(), "the button is Send again once the job is sent");
-    // The connection is remembered with the other settings.
-    assert_eq!(app.borrow().ui.cut["connection"], "network");
+    // The connection is remembered with the machine's other settings.
+    assert_eq!(app.borrow().ui.cut["presets"]["generic-gpgl"]["connection"], "network");
+}
+
+/// Sets the machine's network address, as the person does.
+fn set_address(app: &mut VectorcraftApp, address: &str) {
+    set(app, "connection", json!("network"));
+    set(app, "address", json!(address));
+}
+
+/// The address the open dialog sends to, or `None` when it sends over another connection.
+fn sends_to(app: &VectorcraftApp) -> Option<String> {
+    let f = fields(app);
+    f.text("connection").filter(|kind| *kind == "network").and_then(|_| f.text("address")).map(str::to_string)
+}
+
+/// Closes Cut and opens it again.
+fn reopen(app: &mut VectorcraftApp) {
+    let ctx = app.ui_ctx.clone().unwrap();
+    with(app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+    frame(app);
+    frame(app);
+    assert!(!is_open(app));
+    crate::menus::invoke(app, "ui.cutDialog", json!({}));
+    frame(app);
+}
+
+#[test]
+fn each_machine_keeps_its_own_connection() {
+    let mut app = opened();
+    assert_eq!(fields(&app).text("machine"), Some("generic-hpgl"));
+    set_address(&mut app, "10.0.0.1");
+    dry_run(&mut app).unwrap();
+    set(&mut app, "machine", json!("generic-gpgl"));
+    assert_eq!(sends_to(&app), None, "the other machine has no connection yet");
+    set_address(&mut app, "10.0.0.2");
+    dry_run(&mut app).unwrap();
+    for reopened in [false, true] {
+        if reopened {
+            reopen(&mut app);
+            assert_eq!(fields(&app).text("machine"), Some("generic-gpgl"));
+        }
+        assert_eq!(sends_to(&app).as_deref(), Some("10.0.0.2"), "{reopened}");
+        set(&mut app, "machine", json!("generic-hpgl"));
+        assert_eq!(sends_to(&app).as_deref(), Some("10.0.0.1"), "{reopened}");
+        set(&mut app, "machine", json!("generic-gpgl"));
+    }
+    // An address given together with the machine is kept.
+    put(&mut app, "machine", json!("generic-hpgl"));
+    put(&mut app, "address", json!("10.0.0.3"));
+    frame(&mut app);
+    assert_eq!(sends_to(&app).as_deref(), Some("10.0.0.3"));
+}
+
+#[test]
+fn a_connection_saved_for_all_machines_goes_to_the_machine_saved_with_it() {
+    let mut app = app();
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 72, "height": 72})).unwrap();
+    app.ui.cut = json!({
+        "machine": "generic-gpgl", "copies": 2, "connection": "network", "address": "10.0.0.1", "baud": 19200,
+        "presets": {"generic-gpgl": {"toolSpeed": 4}, "generic-hpgl": {"passes": 2}},
+    });
+    crate::menus::invoke(&mut app, "ui.cutDialog", json!({}));
+    frame(&mut app);
+    assert_eq!(sends_to(&app).as_deref(), Some("10.0.0.1"));
+    assert_eq!((fields(&app).int("toolSpeed"), fields(&app).int("copies")), (Some(4), Some(2)));
+    set(&mut app, "machine", json!("generic-hpgl"));
+    assert_eq!(sends_to(&app), None, "no other machine takes it over");
+    assert_ne!(fields(&app).text("address"), Some("10.0.0.1"));
+    assert_eq!(fields(&app).int("baud"), Some(DEFAULT_BAUD));
+    // Settings remembered for another machine keep the connection with the first one.
+    dry_run(&mut app).unwrap();
+    for key in CONNECTION_KEYS {
+        assert!(app.ui.cut.get(key).is_none(), "{key}: {}", app.ui.cut);
+    }
+    let kept = &app.ui.cut["presets"]["generic-gpgl"];
+    assert_eq!(*kept, json!({"toolSpeed": 4, "connection": "network", "address": "10.0.0.1", "baud": 19200}));
+    assert_eq!(app.ui.cut["presets"]["generic-hpgl"]["passes"], 2);
+
+    // A machine with a connection of its own keeps it.
+    app.ui.cut = json!({
+        "machine": "generic-gpgl", "connection": "network", "address": "10.0.0.1",
+        "presets": {"generic-gpgl": {"connection": "serial"}},
+    });
+    reopen(&mut app);
+    assert_eq!(fields(&app).text("connection"), Some("serial"));
+    assert_ne!(fields(&app).text("address"), Some("10.0.0.1"));
+}
+
+#[test]
+fn automation_s_dry_run_and_export_keep_the_connection_saved_before() {
+    let dir = vectorcraft_testkit::TempDir::new("cut-automation-connection");
+    for export in [false, true] {
+        for saved in [Some("10.0.0.1"), None] {
+            let mut app = opened();
+            if let Some(address) = saved {
+                set_address(&mut app, address);
+                dry_run(&mut app).unwrap();
+            }
+            let before = app.ui.cut["presets"]["generic-hpgl"].clone();
+            // As while a control or MCP request is answered.
+            app.ui.answering_control = true;
+            set_address(&mut app, "10.0.0.9");
+            set(&mut app, "copies", json!(3));
+            if export {
+                let file = dir.join(format!("job-{}.plt", saved.is_some()));
+                set(&mut app, PATH, json!(file.to_string_lossy()));
+                let (catalog, given) = (Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog), fields(&app));
+                super::confirm(&mut app, &catalog, &given).unwrap();
+            } else {
+                dry_run(&mut app).unwrap();
+            }
+            app.ui.answering_control = false;
+            assert_eq!(app.ui.cut["copies"], 3, "{export} {saved:?}: the other settings are remembered");
+            let after = &app.ui.cut["presets"]["generic-hpgl"];
+            for key in CONNECTION_KEYS {
+                assert_eq!(after.get(key), before.get(key), "{export} {saved:?}: {key}");
+            }
+            reopen(&mut app);
+            assert_eq!(sends_to(&app).as_deref(), saved, "{export}: where the person's next Send goes");
+        }
+    }
+}
+
+#[test]
+fn automation_s_dry_run_for_another_machine_keeps_the_machine_cut_opens_with() {
+    for saved in [true, false] {
+        let mut app = opened();
+        if saved {
+            set_address(&mut app, "10.0.0.1");
+            dry_run(&mut app).unwrap();
+        }
+        app.ui.answering_control = true;
+        set(&mut app, "machine", json!("generic-gpgl"));
+        set(&mut app, "passes", json!(3));
+        dry_run(&mut app).unwrap();
+        app.ui.answering_control = false;
+        assert_eq!(app.ui.cut["presets"]["generic-gpgl"]["passes"], 3, "{saved}");
+        reopen(&mut app);
+        assert_eq!(fields(&app).text("machine"), Some("generic-hpgl"), "{saved}");
+        assert_eq!(sends_to(&app).as_deref(), saved.then_some("10.0.0.1"), "{saved}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_remembered_usb_cutter_is_chosen_only_while_it_is_listed_at_its_location() {
+    let mut app = opened();
+    let listing = |usb: &[(&str, &str)]| {
+        let mut catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+        catalog.usb = usb.iter().map(|(at, name)| UsbCutter { at: at.to_string(), name: name.to_string(), serial: None }).collect();
+        Arc::new(catalog)
+    };
+    let chosen = |app: &VectorcraftApp, usb: &[(&str, &str)]| preset(app, &listing(usb), "generic-hpgl")["usbDevice"].clone();
+    let mut given = fields(&app);
+    given.set("connection", "usb");
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &listing(&[("1-7", "A (USB 1-7)")]), &given);
+    for (usb, expected) in [
+        (&[("1-7", "A (USB 1-7)")][..], "1-7"),
+        (&[("1-7", "B (USB 1-7)")], FIRST_CUTTER),
+        (&[("1-8", "A (USB 1-8)")], FIRST_CUTTER),
+        (&[], FIRST_CUTTER),
+    ] {
+        assert_eq!(chosen(&app, usb), expected, "{usb:?}");
+    }
+    // A location saved without the cutter's name does not tell which cutter it was.
+    app.ui.cut = json!({"machine": "generic-hpgl", "connection": "usb", "usbDevice": "1-7"});
+    assert_eq!(chosen(&app, &[("1-7", "A (USB 1-7)")]), FIRST_CUTTER);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+fn usb_serial_listing(usb: &[(&str, Option<&str>)]) -> Arc<Catalog> {
+    let mut catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+    catalog.usb =
+        usb.iter().map(|(at, serial)| UsbCutter { at: (*at).into(), name: format!("A (USB {at})"), serial: serial.map(str::to_string) }).collect();
+    Arc::new(catalog)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn a_remembered_usb_cutter_is_told_from_another_of_its_model_by_its_serial_number() {
+    let mut app = opened();
+    // Each row is a location and a serial number; all the cutters are of one model.
+    let listing = usb_serial_listing;
+    let chosen = |app: &VectorcraftApp, usb: &[(&str, Option<&str>)]| preset(app, &listing(usb), "generic-hpgl")["usbDevice"].clone();
+    let mut given = fields(&app);
+    given.set("connection", "usb");
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &listing(&[("1-7", Some("S1")), ("1-8", Some("S2"))]), &given);
+    assert_eq!(app.ui.cut["presets"]["generic-hpgl"][USB_SERIAL], "S1");
+    for (usb, expected) in [
+        (&[("1-7", Some("S1")), ("1-8", Some("S2"))][..], "1-7"),
+        // Plugged in the other way around, and into another place.
+        (&[("1-7", Some("S2")), ("1-8", Some("S1"))], "1-8"),
+        (&[("2-3", Some("S1"))], "2-3"),
+        // Another cutter, or one that does not tell, is at the location.
+        (&[("1-7", Some("S2"))], MISSING_CUTTER),
+        (&[("1-7", None)], MISSING_CUTTER),
+        (&[], MISSING_CUTTER),
+        // Two that report the same number are told apart by their location.
+        (&[("1-6", Some("S1")), ("1-7", Some("S1"))], "1-7"),
+        (&[("1-5", Some("S1")), ("1-6", Some("S1"))], MISSING_CUTTER),
+    ] {
+        assert_eq!(chosen(&app, usb), expected, "{usb:?}");
+    }
+    // A job does not go to the other cutter, and the missing one stays remembered.
+    let other = listing(&[("1-7", Some("S2"))]);
+    let mut missing = given.clone();
+    missing.set("usbDevice", MISSING_CUTTER);
+    assert_eq!(connection(&other, &missing), Err(CUTTER_IS_MISSING.to_string()));
+    let before = app.ui.cut["presets"]["generic-hpgl"].clone();
+    remember(&mut app, &other, &missing);
+    let kept = &app.ui.cut["presets"]["generic-hpgl"];
+    for key in ["usbDevice", USB_NAME, USB_SERIAL] {
+        assert_eq!(kept[key], before[key], "{key}");
+    }
+    for (device, offered) in [(FIRST_CUTTER, false), (MISSING_CUTTER, true)] {
+        missing.set("usbDevice", device);
+        let row = connection_row(&other, &missing, "usbDevice").unwrap();
+        let ParamKind::Choice { options, .. } = &row.kind else { panic!("a choice") };
+        assert_eq!(options.iter().any(|(id, _)| id == MISSING_CUTTER), offered, "{device}");
+    }
+    // While automation acts, the cutter remembered for the person stays, with its serial number.
+    given.set("usbDevice", "1-8");
+    app.ui.answering_control = true;
+    remember(&mut app, &listing(&[("1-7", Some("S1")), ("1-8", Some("S2"))]), &given);
+    app.ui.answering_control = false;
+    let kept = &app.ui.cut["presets"]["generic-hpgl"];
+    assert_eq!((&kept["usbDevice"], &kept[USB_SERIAL]), (&json!("1-7"), &json!("S1")));
+    // A cutter saved with no serial number keeps the rule of its name and location.
+    app.ui.cut = json!({"machine": "generic-hpgl", "presets": {"generic-hpgl": {"connection": "usb", "usbDevice": "1-7", "usbName": "A (USB 1-7)"}}});
+    assert_eq!(chosen(&app, &[("1-7", Some("S1"))]), "1-7");
+    // A cutter without one that is chosen next leaves no number behind.
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &listing(&[("1-7", None)]), &given);
+    let kept = &app.ui.cut["presets"]["generic-hpgl"];
+    assert_eq!((&kept["usbDevice"], kept.get(USB_SERIAL)), (&json!("1-7"), None));
+    // A number that another connected cutter reports too tells the cutter only together with its location.
+    remember(&mut app, &listing(&[("1-7", Some("S1")), ("1-8", Some("S1"))]), &given);
+    for (usb, expected) in
+        [(&[("1-7", Some("S1"))][..], "1-7"), (&[("1-8", Some("S1"))], MISSING_CUTTER), (&[("1-7", Some("S3")), ("1-9", Some("S1"))], MISSING_CUTTER)]
+    {
+        assert_eq!(chosen(&app, usb), expected, "{usb:?}");
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "freebsd"))]
+#[test]
+fn saving_a_usb_cutter_again_keeps_its_shared_serial_ambiguous() {
+    let mut app = opened();
+    let mut given = fields(&app);
+    given.set("connection", "usb");
+    given.set("usbDevice", "1-7");
+    remember(&mut app, &usb_serial_listing(&[("1-7", Some("S1")), ("1-8", Some("S1"))]), &given);
+
+    let alone = usb_serial_listing(&[("1-7", Some("S1"))]);
+    let reopened = opening(&app, &alone);
+    assert_eq!(reopened.text("usbDevice"), Some("1-7"));
+    remember(&mut app, &alone, &reopened);
+
+    let other = usb_serial_listing(&[("2-3", Some("S1"))]);
+    assert_eq!(opening(&app, &other).text("usbDevice"), Some(MISSING_CUTTER));
+
+    // A different serial number can still be matched when its cutter moves.
+    remember(&mut app, &usb_serial_listing(&[("1-7", Some("S2"))]), &given);
+    let moved = usb_serial_listing(&[("2-3", Some("S2"))]);
+    assert_eq!(opening(&app, &moved).text("usbDevice"), Some("2-3"));
+}
+
+/// The row `key` of the connection that `fields` choose, when it is shown.
+#[cfg(not(target_arch = "wasm32"))]
+fn connection_row(catalog: &Catalog, fields: &DialogFields, key: &str) -> Option<Param> {
+    connection_rows(catalog, fields).into_iter().find(|row| row.key == key && row.shown)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_network_port_of_the_machine_is_told_only_for_a_network_connection() {
+    let catalog = Catalog::read(&Session::new().execute("cut.machines", &json!({})).unwrap());
+    let note = |machine: &str, kind: &str| {
+        let fields = DialogFields::from_pairs([("machine", machine), ("connection", kind)]);
+        connection_row(&catalog, &fields, "networkNote").map(|row| match row.kind {
+            ParamKind::ReadOnlyText { text, .. } => text.as_str().to_string(),
+            other => panic!("the note is not a text: {other:?}"),
+        })
+    };
+    let raw = note("summa-s2-75", "network").unwrap();
+    assert!(raw.starts_with("This machine takes jobs on port 9100. To see the cutter's address"), "{raw}");
+    for machine in ["graphtec-ce8000-40", "graphtec-fc8600-60", "gcc-jaguar-vi-61"] {
+        let told = note(machine, "network").unwrap();
+        assert!(told.starts_with("This machine has a network port.") && !told.contains("9100"), "{machine}: {told}");
+    }
+    assert_eq!(note("generic-hpgl", "network"), None, "no port is documented");
+    for kind in ["usb", "serial", "file"] {
+        assert_eq!(note("summa-s2-75", kind), None, "{kind}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_flow_control_chosen_is_used_and_remembered_for_the_machine() {
+    use vectorcraft_cut::device::{Connection, Flow};
+
+    let serial = |flow| Ok(Connection::Serial { path: "COM3".into(), baud: 9600, flow });
+    let mut given = DialogFields::from_pairs([("connection", "serial"), ("serialPort", "COM3")]);
+    assert_eq!(connection(&Catalog::default(), &given), serial(Flow::None), "settings saved without it");
+    for (id, flow) in [("none", Flow::None), ("software", Flow::Software), ("hardware", Flow::Hardware)] {
+        given.set("flow", id);
+        assert_eq!(connection(&Catalog::default(), &given), serial(flow), "{id}");
+    }
+    given.set("flow", "dtr");
+    assert_eq!(connection(&Catalog::default(), &given), Err("unknown flow control \"dtr\"".to_string()));
+    // A saved value of another type is no missing value.
+    for key in ["flow", "baud"] {
+        let mut wrong = DialogFields::from_pairs([("connection", "serial"), ("serialPort", "COM3")]);
+        wrong.set(key, FieldValue::Bool(true));
+        assert!(connection(&Catalog::default(), &wrong).is_err(), "{key}");
+    }
+
+    let mut app = opened();
+    assert_eq!(fields(&app).text("flow"), Some("none"));
+    set(&mut app, "connection", json!("serial"));
+    set(&mut app, "flow", json!("software"));
+    dry_run(&mut app).unwrap();
+    set(&mut app, "machine", json!("generic-gpgl"));
+    assert_eq!(fields(&app).text("flow"), Some("none"), "the other machine has its own");
+    // What automation chooses is not kept.
+    set(&mut app, "machine", json!("generic-hpgl"));
+    app.ui.answering_control = true;
+    set(&mut app, "flow", json!("hardware"));
+    dry_run(&mut app).unwrap();
+    app.ui.answering_control = false;
+    reopen(&mut app);
+    assert_eq!((fields(&app).text("connection"), fields(&app).text("flow")), (Some("serial"), Some("software")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_flatpak_app_offers_no_serial_port_and_says_why() {
+    let given = DialogFields::from_pairs([("connection", "serial"), ("serialPort", "/dev/ttyS0")]);
+    for flatpak in [false, true] {
+        let catalog = Catalog { flatpak, ..Catalog::default() };
+        let choice = connection_row(&catalog, &given, "connection").unwrap();
+        assert_eq!(choice.option_enabled("serial"), !flatpak);
+        assert!(choice.option_enabled("network") && choice.option_enabled("file"), "{flatpak}");
+        let port = connection_row(&catalog, &given, "serialPort").unwrap();
+        assert_eq!(port.enabled(&given), !flatpak);
+        for key in ["baud", "flow"] {
+            assert_eq!(connection_row(&catalog, &given, key).is_some(), !flatpak, "{key}");
+        }
+        let sent = connection(&catalog, &given);
+        assert_eq!(sent.as_ref().err().map(String::as_str), flatpak.then_some(SERIAL_IN_FLATPAK), "{sent:?}");
+    }
+}
+
+#[test]
+fn a_send_names_its_destination_and_says_when_the_cutter_takes_nothing() {
+    use std::io;
+    use vectorcraft_cut::send::{Control, Port, Receipt, STALLED_WRITES, send};
+
+    /// Takes nothing. The write after the send is called stalled tells so and waits to be let go.
+    struct Paused {
+        writes: u32,
+        stalled: mpsc::Sender<()>,
+        go_on: mpsc::Receiver<()>,
+    }
+    impl Port for Paused {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes > STALLED_WRITES {
+                let _ = self.stalled.send(());
+                let _ = self.go_on.recv();
+            }
+            Ok(0)
+        }
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn finish(&mut self) -> io::Result<Option<Receipt>> {
+            Ok(Some(Receipt::Written))
+        }
+        fn close(&mut self) {}
+    }
+
+    let mut app = opened();
+    let catalog = Arc::clone(&app.cut_dialog.as_ref().unwrap().catalog);
+    let p = params(&catalog, &fields(&app));
+    let (plan, program) = vectorcraft_engine::cmd::cutjob::program(&app.session, &p).unwrap();
+    let total = program.to_stream().len();
+    let control = Arc::new(Control::default());
+    let ((stalled, is_stalled), (let_go, go_on), (tell, done)) = (mpsc::channel(), mpsc::channel(), mpsc::channel());
+    let shared = Arc::clone(&control);
+    let worker = std::thread::spawn(move || {
+        let sent = send(|| Ok(Paused { writes: 0, stalled, go_on }), plan.language, &program, &shared);
+        let _ = tell.send(sent);
+    });
+    let to = Some("192.168.1.20".to_string());
+    app.cut_dialog.as_mut().unwrap().sending = Some(Sending { control, done, thread: Some(worker), warnings: Vec::new(), file: None, to });
+    is_stalled.recv().unwrap();
+    show_sending(&mut app);
+    assert_eq!(reply(&app, SENDING), json!({"stage": "sending", "sent": 0, "total": total, "stalled": true, "to": "192.168.1.20"}));
+    // Cancel Send: the cutter still takes nothing.
+    send_pressed(&mut app, CANCEL_SEND);
+    drop(let_go);
+    wait_for_send(&mut app);
+    show_sending(&mut app);
+    let canceled = reply(&app, SENT);
+    assert_eq!((&canceled["ok"], &canceled["message"]), (&json!(false), &json!("sending was canceled")));
+    assert_eq!(failed_text(&canceled), "Sending to 192.168.1.20 stopped: sending was canceled");
+}
+
+#[test]
+fn the_progress_and_the_result_of_a_send_name_the_cutter() {
+    assert_eq!(sending_text(Some("10.0.0.1"), 512, 2048), "Sending to 10.0.0.1: 512 of 2048 bytes.");
+    assert_eq!(sending_text(None, 512, 2048), "Sending: 512 of 2048 bytes.");
+    for (sent, text) in [
+        (json!({"bytes": 12, "to": "10.0.0.1"}), "Sent 12 bytes to 10.0.0.1."),
+        (
+            json!({"bytes": 12, "to": "10.0.0.1", "confirmed": false}),
+            "Sent 12 bytes to 10.0.0.1. The plotter has not confirmed that it took all of them.",
+        ),
+        (json!({"bytes": 12, "to": "/dev/ttyUSB0"}), "Sent 12 bytes to /dev/ttyUSB0."),
+    ] {
+        assert_eq!(sent_text(&sent), text);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_destination_is_named_by_its_address_port_or_usb_device() {
+    use vectorcraft_cut::device::{Connection, Flow};
+
+    let cutter = UsbCutter { at: "1-7".into(), name: "Cutter (USB 1-7)".into(), serial: None };
+    let catalog = Catalog { usb: vec![cutter], ..Catalog::default() };
+    let usb = |location: Option<&str>| Connection::Usb { location: location.map(str::to_string), machine: None };
+    for (connection, name) in [
+        (Connection::Network { address: "10.0.0.1:9100".into() }, Some("10.0.0.1:9100")),
+        (Connection::Serial { path: "/dev/ttyUSB0".into(), baud: 9600, flow: Flow::None }, Some("/dev/ttyUSB0")),
+        (usb(Some("1-7")), Some("Cutter (USB 1-7)")),
+        (usb(Some("2-1")), Some("2-1")),
+        (usb(None), None),
+        (Connection::File { path: "job.plt".into() }, None),
+    ] {
+        assert_eq!(destination(&catalog, &connection).as_deref(), name, "{connection:?}");
+    }
 }
 
 #[test]
@@ -910,7 +1918,8 @@ fn send_refuses_a_late_link_to_the_drawing() {
         std::fs::hard_link(&drawing, &target).unwrap();
 
         let connection = Connection::File { path: target };
-        let sent = send(|| open_send_connection(&connection, source, plan.language), plan.language, &program, &Control::default());
+        let control = Control::default();
+        let sent = send(|| open_send_connection(&connection, source, plan.language, &control), plan.language, &program, &control);
         assert!(matches!(sent, Err(SendError::Open(ref e)) if e.to_string().contains(refusal)), "{refusal}: {sent:?}");
         assert_eq!(std::fs::read(&drawing).unwrap(), ORIGINAL, "{refusal}");
     }
@@ -952,12 +1961,12 @@ fn send_pressed_by_automation_starts_nothing_and_the_person_s_press_writes_the_f
     set(&mut app, "devicePath", json!(target.to_string_lossy()));
     // As while a control or MCP request is answered.
     app.ui.answering_control = true;
-    send_pressed(&mut app);
+    send_pressed(&mut app, SEND);
     app.ui.answering_control = false;
     assert!(app.cut_dialog.as_ref().unwrap().sending.is_none(), "nothing was started");
     assert_eq!(reply(&app, SENT)["message"], SEND_BY_PERSON);
     assert!(!target.exists());
-    send_pressed(&mut app);
+    send_pressed(&mut app, SEND);
     wait_for_send(&mut app);
     frame(&mut app);
     let sent = reply(&app, SENT);
@@ -987,7 +1996,7 @@ fn a_send_that_needs_registration_replies_leaves_file_destinations_alone() {
     std::fs::write(&existing, previous).unwrap();
     for path in [&existing, &missing] {
         set(&mut app, "devicePath", json!(path.to_string_lossy()));
-        send_pressed(&mut app);
+        send_pressed(&mut app, SEND);
         wait_for_send(&mut app);
         frame(&mut app);
         let sent = reply(&app, SENT);
@@ -1013,7 +2022,7 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     set(&mut app, "machine", json!("silhouette-cameo-4"));
     set(&mut app, "connection", json!("network"));
     set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
-    send_pressed(&mut app);
+    send_pressed(&mut app, SEND);
     // The handshake: the send has connected and initialized the machine. A send that stops closes
     // the connection, which ends the read.
     let mut cutter = accept_send(&app, &listener);
@@ -1031,7 +2040,7 @@ fn ok_waits_while_a_send_runs_and_closing_cut_reports_how_far_the_send_got() {
     frame(&mut app);
     frame(&mut app);
     assert!(!is_open(&app));
-    assert!(app.ui.status.starts_with("Closing Cut asked the send to stop when 0 of "), "{}", app.ui.status);
+    assert!(app.ui.status.starts_with("Closing Cut stopped the send after 0 of "), "{}", app.ui.status);
     assert!(!app.ui.status.contains("may still cut"), "{}", app.ui.status);
 }
 
@@ -1054,7 +2063,7 @@ fn exporting_a_cut_file_waits_for_a_pending_panel_request() {
     assert!(is_open(&app), "export waits for the cutter panel request");
     assert!(!file.exists());
     assert!(!control.canceled(), "the pending panel request is kept");
-    send.send(Ok(PanelDone::Wrote)).unwrap();
+    send.send(Ok(PanelDone::Wrote(vectorcraft_cut::send::Receipt::Written))).unwrap();
     frame(&mut app);
     assert_eq!(reply(&app, PANEL)["ok"], true);
 
@@ -1073,7 +2082,7 @@ fn opening_cut_again_while_a_send_runs_keeps_the_send() {
     set(&mut app, "machine", json!("silhouette-cameo-4"));
     set(&mut app, "connection", json!("network"));
     set(&mut app, "address", json!(listener.local_addr().unwrap().to_string()));
-    send_pressed(&mut app);
+    send_pressed(&mut app, SEND);
     let mut cutter = accept_send(&app, &listener);
     let mut init = [0u8; 2];
     cutter.read_exact(&mut init).expect("the send initialized the machine");
@@ -1345,7 +2354,7 @@ fn send_waits_while_the_panel_is_being_read() {
     click(&mut fixture, "Read Panel Settings");
     // The handshake: the read has connected and asked its first question.
     assert_eq!(asked.1.recv().unwrap(), b"\x1b.R4:\r\n");
-    send_pressed(&mut app.borrow_mut());
+    send_pressed(&mut app.borrow_mut(), SEND);
     assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "no send was started");
     assert_eq!(reply(&app.borrow(), SENT)["message"], SEND_WHILE_PANEL);
     drop(release.0);
@@ -1379,6 +2388,7 @@ fn changing_the_panel_target_clears_completed_values_before_write() {
         ("connection", json!("serial")),
         ("serialPort", json!("/dev/other")),
         ("baud", json!(19200)),
+        ("flow", json!("software")),
         ("usbDevice", json!("other")),
         ("devicePath", json!("other.plt")),
     ] {
@@ -1390,7 +2400,7 @@ fn changing_the_panel_target_clears_completed_values_before_write() {
         // Unrelated edits and another frame preserve values for the same target.
         set(&mut app, "copies", json!(2));
         assert_eq!(fields(&app).number("panelForce"), Some(120.0));
-        if matches!(key, "serialPort" | "baud" | "usbDevice" | "devicePath") {
+        if matches!(key, "serialPort" | "baud" | "flow" | "usbDevice" | "devicePath") {
             // Seed inactive connection fields directly; their rows reject input while hidden.
             let value = match value.as_str() {
                 Some(text) => FieldValue::Text(text.to_string()),
@@ -1426,9 +2436,12 @@ fn opening_cut_again_while_a_panel_request_runs_keeps_the_request() {
     assert!(is_open(&app));
     assert!(!control.canceled(), "reopening Cut keeps the pending panel request");
     assert_eq!(reply(&app, PANEL)["running"], PANEL_WRITE);
-    send.send(Ok(PanelDone::Wrote)).unwrap();
+    send.send(Ok(PanelDone::Wrote(vectorcraft_cut::send::Receipt::Unconfirmed))).unwrap();
     frame(&mut app);
-    assert_eq!(reply(&app, PANEL), json!({"ok": true, "action": PANEL_WRITE}));
+    let state = reply(&app, PANEL);
+    assert_eq!(state, json!({"ok": true, "action": PANEL_WRITE, "confirmed": false}));
+    assert_eq!(panel_text(&state), "The settings were sent. The plotter has not confirmed them.");
+    assert_eq!(panel_text(&json!({"action": PANEL_WRITE})), "Wrote the panel settings to the cutter.");
 }
 
 #[test]
@@ -1475,6 +2488,56 @@ fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
 }
 
 #[test]
+fn an_earlier_panel_write_keeps_its_destination_stop_control_and_result() {
+    use std::io::Read as _;
+
+    for change in ["address", "machine", "close"] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let destination = listener.local_addr().unwrap().to_string();
+        let (app, mut fixture) = gcc_over_network(&listener);
+        put(&mut app.borrow_mut(), "panelForce", json!(150));
+        fixture.settle();
+        let (sent, received) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut cutter, _) = listener.accept().unwrap();
+            // Receiving EOF shows that the write is finishing. Keep the cutter's side open.
+            let mut settings = Vec::new();
+            cutter.read_to_end(&mut settings).unwrap();
+            let _ = sent.send((cutter, settings));
+        });
+        click(&mut fixture, "Write Panel Settings");
+        let (_cutter, settings) = received.recv().unwrap();
+        assert!(!settings.is_empty());
+
+        match change {
+            "address" => put(&mut app.borrow_mut(), "address", json!("192.0.2.2")),
+            "machine" => put(&mut app.borrow_mut(), "machine", json!("generic-hpgl")),
+            _ => {
+                let ctx = fixture.ctx().clone();
+                with(&app.borrow(), |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+                fixture.settle();
+                assert!(!is_open(&app.borrow()));
+                open(&mut app.borrow_mut()).unwrap();
+            }
+        }
+        fixture.settle();
+        assert!(fields(&app.borrow()).get(PANEL).is_none(), "{change}");
+        assert!(fields(&app.borrow()).number("panelForce").is_none(), "{change}");
+        let state = reply(&app.borrow(), EARLIER_PANEL);
+        assert_eq!(state["running"], PANEL_WRITE, "{change}");
+        assert_eq!(state["to"], destination, "{change}");
+
+        click(&mut fixture, "Stop Waiting");
+        wait_for_left(&app.borrow());
+        fixture.settle();
+        let state = reply(&app.borrow(), EARLIER_PANEL);
+        assert_eq!(state["confirmed"], false, "{change}: {state}");
+        assert_eq!(state["to"], destination, "{change}: {state}");
+        assert!(fixture.by_label("Stop Waiting").is_none(), "{change}");
+    }
+}
+
+#[test]
 fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-reopen-canceled-send");
@@ -1485,7 +2548,7 @@ fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
     // Represent a transport operation that is waiting for the device even after Cancel.
     let worker = std::thread::spawn(move || {
         let _ = hold.recv();
-        let _ = reply.send(Err("canceled".into()));
+        let _ = reply.send(Err(SendError::Canceled));
     });
     app.cut_dialog.as_mut().unwrap().sending = Some(Sending {
         control: Arc::clone(&control),
@@ -1493,6 +2556,7 @@ fn a_closed_cut_waits_for_its_canceled_send_before_using_the_same_file() {
         thread: Some(worker),
         warnings: vec![],
         file: Some(file.to_string_lossy().into_owned()),
+        to: None,
     });
     let ctx = app.ui_ctx.clone().unwrap();
     with(&app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
