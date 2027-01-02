@@ -45,11 +45,11 @@ fn with_effect(mut n: Node, id: &str, params: serde_json::Value) -> Node {
 /// A red image of `side` x `side` pixels, 60 pt wide and high with its top left corner at (60, 20),
 /// in a clip group for each of `clips`, the innermost first, all of it placed by `place`.
 fn clipped_image(side: u32, clips: &[Rect], place: Affine) -> Document {
-    image_in_clips(side, clips.iter().copied().map(rect), place)
+    image_in_clips(side, clips.iter().map(|&clip| (rect(clip), FillRule::NonZero)), place)
 }
 
 /// [`clipped_image`] with clips of any shape.
-fn image_in_clips(side: u32, clips: impl IntoIterator<Item = PathData>, place: Affine) -> Document {
+fn image_in_clips(side: u32, clips: impl IntoIterator<Item = (PathData, FillRule)>, place: Affine) -> Document {
     let mut d = Document::new(180.0, 120.0);
     let png = super::encoded(image::RgbImage::from_pixel(side, side, image::Rgb([255, 0, 0])).into(), image::ImageFormat::Png);
     d.images.insert("red".into(), vectorcraft_doc::ImageBlob::new("image/png", png));
@@ -63,8 +63,8 @@ fn image_in_clips(side: u32, clips: impl IntoIterator<Item = PathData>, place: A
         pixels: None,
     };
     let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
-    for clip in clips {
-        let children = vec![path(&mut d, clip, FillRule::NonZero), Arc::new(art)];
+    for (clip, rule) in clips {
+        let children = vec![path(&mut d, clip, rule), Arc::new(art)];
         art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
     }
     art.transform(place, false);
@@ -137,7 +137,7 @@ fn an_image_ends_at_its_edge_in_a_round_clip_that_reaches_past_it() {
     ];
     for side in [1, 4] {
         for (placed, place) in placements() {
-            let d = image_in_clips(side, [shapes::ellipse(Rect::new(38.0, 10.0, 102.0, 90.0))], place);
+            let d = image_in_clips(side, [(shapes::ellipse(Rect::new(38.0, 10.0, 102.0, 90.0)), FillRule::NonZero)], place);
             for anti_alias in [AntiAlias::Art, AntiAlias::None] {
                 let img = over_white(&d, anti_alias);
                 for ((x, y), color, at) in points {
@@ -170,6 +170,99 @@ fn an_image_in_a_clip_that_holds_it_keeps_its_edge() {
     }
 }
 
+/// The subpaths of `rects` in one path.
+fn rects(rects: &[Rect]) -> PathData {
+    PathData::new(rects.iter().flat_map(|&r| rect(r).subpaths).collect())
+}
+
+/// An image whose clip reaches past it, in another clip that ends at the image's edge, keeps its edge as
+/// it is without a clip: the two clips don't smooth it twice. The other clip can end there on some
+/// sides only.
+#[test]
+fn an_image_keeps_its_edge_where_the_clip_around_its_own_clip_ends() {
+    // GUARDS: the pieces of a warped image in a file have such clips, and its outer edge got lighter.
+    let frame = Rect::new(60.0, 20.0, 120.0, 80.0);
+    let far = Rect::new(45.0, 5.0, 130.0, 95.0);
+    let arounds = [
+        ("ends at the image", rect(frame), FillRule::NonZero),
+        ("goes on to the right", rect(Rect { x1: 130.0, ..frame }), FillRule::NonZero),
+        ("has a hole left of the image", rects(&[far, Rect { x1: 60.0, ..far }]), FillRule::EvenOdd),
+    ];
+    for side in [1, 4] {
+        for (placed, place) in placements() {
+            // The edges lie between the pixels of the output.
+            let place = Affine::translate((0.3, 0.4)) * place;
+            let free = over_white(&clipped_image(side, &[], place), AntiAlias::Art);
+            assert_eq!(free.pixel(90, 50), [255, 0, 0, 255], "{side} px, {placed}: the image is drawn");
+            for (what, around, rule) in &arounds {
+                let clips = [(rect(frame.inflate(2.0, 2.0)), FillRule::NonZero), (around.clone(), *rule)];
+                let mut d = image_in_clips(side, clips, place);
+                // A file's pieces of a warped image are in a knockout group, or in one that isn't.
+                for knockout in [vectorcraft_doc::Knockout::Off, vectorcraft_doc::Knockout::On] {
+                    let outer = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().first_mut().unwrap();
+                    Arc::make_mut(outer).knockout = knockout;
+                    let clipped = over_white(&d, AntiAlias::Art);
+                    let most = free.pixels.iter().zip(&clipped.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(most.is_some_and(|d| d <= 8), "{side} px, {placed}, a clip around that {what}, {knockout:?}: {most:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An image whose clip reaches past it ends at its edge where the clip around that one shows a part of
+/// what lies past the edge, and keeps to the edge under a blur that the clip around cuts.
+#[test]
+fn an_image_is_cut_to_its_edge_where_the_clip_around_its_own_clip_goes_on() {
+    let frame = Rect::new(60.0, 20.0, 120.0, 80.0);
+    let wide = frame.inflate(10.0, 10.0);
+    // The lower half of the image's left side is open, or a narrow part inside it or at its corner.
+    for (y0, y1) in [(50.0, 80.0), (40.0, 44.0), (20.0, 24.0)] {
+        let open = rects(&[frame, Rect::new(45.0, y0, 60.0, y1)]);
+        let img = over_white(&image_in_clips(1, [(rect(wide), FillRule::NonZero), (open, FillRule::NonZero)], Affine::IDENTITY), AntiAlias::Art);
+        let y = (y0 + 2.0) as u32;
+        assert_eq!(img.pixel(55, y), [255, 255, 255, 255], "left of the image, open from {y0} to {y1}");
+        assert_eq!(img.pixel(65, y), [255, 0, 0, 255], "in the image, open from {y0} to {y1}");
+    }
+
+    // A part of the clip around apart from the image, and one beside it that the image's own clip leans into
+    // farther out than where it crosses the image's side.
+    let mut leaning = craft_geom::BezPath::new();
+    leaning.move_to((50.0, -60.0));
+    for p in [(62.0, 60.0), (62.0, 50.0), (80.0, 50.0), (80.0, 70.0), (62.0, 70.0), (62.0, 64.0), (50.0, -56.0)] {
+        leaning.line_to(p);
+    }
+    leaning.close_path();
+    let leaning = PathData::from_bezpath(&leaning);
+    for (own, part, rule, (x, y)) in [
+        (rect(wide), rect(Rect::new(51.0, 40.0, 57.0, 60.0)), FillRule::NonZero, (54, 50)),
+        (rect(wide), rect(Rect::new(51.0, 40.0, 57.0, 60.0)), FillRule::EvenOdd, (54, 50)),
+        (rect(wide), rect(Rect::new(51.0, 11.0, 57.0, 17.0)), FillRule::NonZero, (54, 14)),
+        (rect(wide), rect(Rect::new(80.0, 82.0, 100.0, 88.0)), FillRule::NonZero, (90, 85)),
+        (leaning, rect(Rect::new(45.0, -70.0, 60.0, 40.0)), FillRule::NonZero, (59, 36)),
+    ] {
+        let mut around = rect(frame);
+        around.subpaths.extend(part.subpaths);
+        let img = over_white(&image_in_clips(1, [(own, FillRule::NonZero), (around, rule)], Affine::IDENTITY), AntiAlias::Art);
+        assert_eq!(img.pixel(x, y), [255, 255, 255, 255], "past the image at {x}, {y}, {rule:?}");
+        assert_eq!(img.pixel(70, 55), [255, 0, 0, 255], "in the image, with the part at {x}, {y}, {rule:?}");
+    }
+
+    let blurred = |own: Rect| {
+        let mut d = clipped_image(1, &[own], Affine::IDENTITY);
+        let group = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+        let group = with_effect(Node::clone(&group), "blur.gaussian", serde_json::json!({"radius": 6}));
+        let children = vec![path(&mut d, rect(frame), FillRule::NonZero), Arc::new(group)];
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        over_white(&d, AntiAlias::Art)
+    };
+    let (exact, reaches_past) = (blurred(frame), blurred(wide));
+    assert!(exact.pixel(61, 50)[1] > 60, "the blur fades the image's edge: {:?}", exact.pixel(61, 50));
+    let most = exact.pixels.iter().zip(&reaches_past.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(most.is_some_and(|d| d <= 8), "{most:?}");
+}
+
 /// A clip whose path goes on after a closed part, without a new start, keeps both parts when it is cut
 /// to the image's edge.
 #[test]
@@ -194,7 +287,7 @@ fn a_clip_that_goes_on_after_a_closed_part_is_cut_part_by_part() {
     clip.line_to((0.6, 1.5));
     clip.close_path();
     let region = (clip, FillRule::NonZero);
-    let area = crate::blobs::image_clip_area(&n, &im, &region, Affine::IDENTITY).expect("the image is painted into the clip");
+    let area = crate::blobs::image_clip_area(&n, &im, &region, None, Affine::IDENTITY).expect("the image is painted into the clip");
     for ((x, y), inside, at) in [
         ((0.7, 0.3), true, "in the first triangle"),
         ((0.25, 0.7), true, "in the second triangle"),
