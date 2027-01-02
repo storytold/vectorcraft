@@ -1081,6 +1081,133 @@ fn action_studio_links_a_batch_by_what_an_opened_group_leaves_selected() {
     }
 }
 
+/// A batch follows the anchors and segments that its steps pick: an object left without any is no longer selected, and
+/// one that keeps some is.
+#[test]
+fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selected() {
+    #[derive(Clone, Copy, Debug)]
+    enum Pick {
+        Set(&'static [Of]),
+        Add(Of),
+        /// The command, the mode, and whether it names all the anchors or only the first anchor or segment.
+        Parts(&'static str, &'static str, Of, bool),
+        /// Anchors in mode set, with none named.
+        NoAnchors(Of),
+        /// The first anchor, in the replace mode of `select.anchorsMany`.
+        First(Of),
+        /// Moves the object without a change of the selection.
+        Move(Of),
+        /// Adds an anchor to the path.
+        Insert(Of),
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum Of {
+        Stroke,
+        /// In the stroke's group.
+        Sibling,
+        Group,
+        /// In no group.
+        Seed,
+    }
+    use Of::{Group, Seed, Sibling, Stroke};
+    use Pick::{Add, First, Insert, Move, NoAnchors, Parts, Set};
+    const ANCHORS: &str = "select.anchors";
+    const SEGMENTS: &str = "select.segments";
+    // What is picked before the batch, the steps that pick, whether a move after them links, and whether a merge does.
+    let cases: &[(&[Pick], &[Pick], bool, bool)] = &[
+        // All the anchors of the sibling or of the stroke, which is selected whole in the opened group.
+        (&[], &[Set(&[Group]), Parts(ANCHORS, "toggle", Sibling, true)], true, true),
+        (&[], &[Set(&[Group]), Parts(ANCHORS, "toggle", Stroke, true)], false, false),
+        (&[], &[Set(&[Stroke, Seed]), Parts(ANCHORS, "toggle", Stroke, true)], false, false),
+        // One anchor twice leaves the sibling with all of them.
+        (&[], &[Set(&[Group]), Parts(ANCHORS, "toggle", Sibling, false), Parts(ANCHORS, "toggle", Sibling, false)], true, false),
+        // An object in no group that is selected whole beside others starts from none of its anchors.
+        (&[], &[Set(&[Stroke, Seed]), Parts(ANCHORS, "toggle", Seed, true)], true, false),
+        (&[], &[Set(&[Stroke, Seed]), Parts(ANCHORS, "toggle", Seed, true), Parts(ANCHORS, "toggle", Seed, true)], true, true),
+        // Alone, it starts from all of them.
+        (&[], &[Set(&[Seed]), Parts(ANCHORS, "toggle", Seed, true), Add(Stroke)], true, true),
+        // Anchors picked before the batch.
+        (&[Parts(ANCHORS, "set", Sibling, false)], &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false)], true, true),
+        (&[Parts(ANCHORS, "set", Sibling, true)], &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false)], true, false),
+        (&[Parts(SEGMENTS, "set", Sibling, false)], &[Add(Stroke), Parts(SEGMENTS, "toggle", Sibling, false)], true, true),
+        // The ends of a segment are not selected anchors, so a toggle of one of them selects it alone, and another one
+        // leaves nothing.
+        (&[], &[Set(&[Stroke]), Parts(SEGMENTS, "add", Sibling, false), Parts(ANCHORS, "toggle", Sibling, false)], true, false),
+        (
+            &[Parts(SEGMENTS, "set", Sibling, false)],
+            &[Add(Stroke), Parts(ANCHORS, "toggle", Sibling, false), Parts(ANCHORS, "toggle", Sibling, false)],
+            true,
+            true,
+        ),
+        (&[], &[Set(&[Seed]), Parts(SEGMENTS, "add", Stroke, false), Parts(SEGMENTS, "toggle", Stroke, false)], false, false),
+        (&[], &[Set(&[Seed]), Parts(SEGMENTS, "add", Stroke, false), Parts(SEGMENTS, "add", Stroke, false)], true, false),
+        (&[], &[Set(&[Stroke]), NoAnchors(Stroke), Add(Seed)], false, false),
+        // After an edit of another object, a path selected whole still starts from all its anchors.
+        (&[], &[Move(Seed), Set(&[Stroke]), Parts(ANCHORS, "toggle", Stroke, false), Parts(ANCHORS, "toggle", Stroke, false)], true, true),
+        // The path keeps an anchor that the toggle does not name: all but the first, and the one that a step added.
+        (&[], &[Set(&[Stroke]), First(Stroke), Parts(ANCHORS, "toggle", Stroke, true)], true, true),
+        (&[], &[Insert(Sibling), Set(&[Stroke, Sibling]), Parts(ANCHORS, "toggle", Sibling, true)], true, false),
+        // The picked anchors stay picked after an edit.
+        (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], false, false),
+    ];
+    for &(before, picks, moves, merges) in cases {
+        for (step, linked) in [
+            (json!({"command": "object.move", "params": {"dx": 40, "dy": 60}}), moves),
+            (json!({"command": "path.blob", "params": {"points": [[120, 500], [220, 510]], "size": 10, "mergeOnlySelection": true}}), merges),
+        ] {
+            let (mut s, seed) = seeded(true);
+            s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+            stroke_with(&mut s, "blobBrush", false, 300.0);
+            let sibling = newest(&s);
+            s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+            stroke_with(&mut s, "blobBrush", false, 100.0);
+            let stroke = newest(&s);
+            s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+            let group = s.execute("object.group", &json!({"ids": [stroke.0, sibling.0]})).unwrap()["id"].as_u64().unwrap();
+            let id = |of: Of| match of {
+                Stroke => stroke.0,
+                Sibling => sibling.0,
+                Group => group,
+                Seed => seed.0,
+            };
+            let doc = s.doc().unwrap().doc.clone();
+            let anchors = |of: Of| -> Vec<(usize, usize)> {
+                let path = doc.node(vectorcraft_doc::NodeId(id(of))).and_then(|n| n.path_data()).unwrap();
+                path.anchors().map(|(subpath, anchor, _)| (subpath, anchor)).collect()
+            };
+            let command = |pick: &Pick| match *pick {
+                Set(picked) => ("select.set", json!({"ids": picked.iter().map(|of| id(*of)).collect::<Vec<_>>()})),
+                Add(of) => ("select.add", json!({"ids": [id(of)]})),
+                Parts(command, mode, of, all) => {
+                    let refs = if all { anchors(of) } else { vec![(0, 0)] };
+                    let key = if command == ANCHORS { "anchors" } else { "segments" };
+                    (command, json!({"id": id(of), key: refs, "mode": mode}))
+                }
+                NoAnchors(of) => (ANCHORS, json!({"id": id(of), "anchors": []})),
+                First(of) => ("select.anchorsMany", json!({"items": [{"id": id(of), "anchors": [[0, 0]]}], "mode": "replace"})),
+                Move(of) => ("object.move", json!({"ids": [id(of)], "dx": 0, "dy": 50})),
+                Insert(of) => ("path.insertAnchor", json!({"id": id(of), "subpath": 0, "segment": 0, "t": 0.5})),
+            };
+            for (command, params) in before.iter().map(command) {
+                s.execute(command, &params).unwrap();
+            }
+            s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+            let mut steps: Vec<_> = picks.iter().map(command).map(|(command, params)| json!({"command": command, "params": params})).collect();
+            steps.push(step);
+            s.execute("command.batch", &json!({"commands": steps})).unwrap();
+            let live = &s.doc().unwrap().action_studio;
+            assert_eq!(live.nodes.len(), 2, "{before:?}, {picks:?}");
+            let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+            assert_eq!(link, linked.then(|| live.nodes[0].id()), "{before:?}, {picks:?}, {}", steps[steps.len() - 1]);
+            if steps[steps.len() - 1]["command"] == "object.move" {
+                let selection = &s.doc().unwrap().selection;
+                let alone = selection.objects == [stroke];
+                assert_eq!((selection.contains(stroke), alone), (moves, merges), "{before:?}, {picks:?}: what is selected");
+            }
+        }
+    }
+}
+
 /// `select.remove` does not open a group with selected anchors, so a batch that then takes the group out leaves
 /// nothing of the stroke selected.
 #[test]

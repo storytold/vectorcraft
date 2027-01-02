@@ -1,11 +1,13 @@
 //! The places of effects that a frontend keeps something for, as the 3D and Materials panel keeps the settings
 //! of each object type, and whether a command put another effect there.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use vectorcraft_doc::{Document, Effect, NodeId};
+use vectorcraft_doc::{Document, Effect, Node, NodeId};
 
-use crate::{Session, UndoGroup};
+use crate::{DocState, HistoryEntry, Session, UndoGroup};
 
 /// The place of an effect: the document's [`crate::DocState::uid`], the object's id, the row of its appearance
 /// (`None`: the object's own effects) and the index in that row's list.
@@ -17,11 +19,53 @@ pub struct EffectWatch(u64);
 
 /// The effect at `slot` in `doc`, the slot's document.
 pub fn effect_at<'d>(doc: &'d Document, &(_, id, item, index): &EffectSlot) -> Option<&'d Effect> {
-    let n = doc.node(NodeId(id))?;
+    effect_on(doc.node(NodeId(id))?, item, index)
+}
+
+/// The effect at `index` in the list of row `item` of the appearance of `n`, or in the object's own list.
+fn effect_on(n: &Node, item: Option<usize>, index: usize) -> Option<&Effect> {
     match item {
         None => n.appearance.effects.get(index),
         Some(row) => n.appearance.items.get(row)?.effects().get(index),
     }
+}
+
+/// The effects of `n`, an object of document `uid`, each with its place.
+fn effects_of(uid: u64, n: &Node) -> impl Iterator<Item = (EffectSlot, &Effect)> {
+    let own = std::iter::once((None, &n.appearance.effects));
+    let rows = n.appearance.items.iter().enumerate().map(|(row, item)| (Some(row), item.effects()));
+    own.chain(rows).flat_map(move |(item, effects)| effects.iter().enumerate().map(move |(index, effect)| ((uid, n.id.0, item, index), effect)))
+}
+
+/// The places in document `uid` that held an effect in `before` and hold another one, or none, in `now`. Objects that
+/// the two share are passed over.
+fn changed_effects(uid: u64, before: &Document, now: &Document) -> Vec<EffectSlot> {
+    fn children(n: &Node) -> &[Arc<Node>] {
+        n.children().map_or(&[][..], Vec::as_slice)
+    }
+    let by_id = LazyCell::new(|| {
+        let mut nodes = HashMap::new();
+        now.walk(|n| {
+            nodes.entry(n.id).or_insert(n);
+        });
+        nodes
+    });
+    let mut changed = vec![];
+    let mut left = vec![(&before.layers[..], &now.layers[..])];
+    while let Some((olds, news)) = left.pop() {
+        for (i, old) in olds.iter().enumerate() {
+            // Most objects are still at the same place among the objects beside them.
+            let new = news.get(i).map(|new| &**new).filter(|new| new.id == old.id).or_else(|| by_id.get(&old.id).copied());
+            if new.is_some_and(|new| std::ptr::eq(&**old, new)) {
+                continue;
+            }
+            let replaced =
+                effects_of(uid, old).filter(|((_, _, item, index), effect)| new.and_then(|n| effect_on(n, *item, *index)) != Some(*effect));
+            changed.extend(replaced.map(|(slot, _)| slot));
+            left.push((children(old), new.map_or(&[][..], children)));
+        }
+    }
+    changed
 }
 
 /// Whether `command` can put another effect, or none, in the place of one. An edit of an effect's own settings
@@ -42,14 +86,19 @@ fn replaces_effects(command: &str) -> bool {
             | "appearance.transfer"
             | "graphicStyle.apply"
             | "graphicStyle.redefine"
+            | "file.newProfiles.applyDefaults"
     )
 }
 
-/// The effects in the watched places before a command runs, when it can replace one, and how many places
-/// [`Session::replaced_effects`] held.
+/// What a command that runs found before it.
 pub(crate) struct CommandWatch {
-    effects: Vec<(EffectSlot, Effect)>,
+    /// The active document, by its [`crate::DocState::uid`], when the command can replace an effect.
+    before: Option<(u64, Arc<Document>)>,
+    /// How many places [`Session::replaced_effects`] held.
     replaced: usize,
+    /// The newest undo step of each document ([`crate::HistoryEntry::serial`]), for a command that is no step of
+    /// another one.
+    steps: Vec<(u64, Option<u64>)>,
 }
 
 impl UndoGroup {
@@ -137,43 +186,61 @@ impl Session {
         }
     }
 
-    fn effect_in(&self, slot: &EffectSlot) -> Option<&Effect> {
-        effect_at(&self.docs.iter().find(|st| st.uid == slot.0)?.doc, slot)
-    }
-
     /// Notes that the running command gave objects `ids` of the active document a whole appearance in place of
     /// their own, whose effects can be equal to the ones it replaced.
     pub(crate) fn note_replaced_looks(&mut self, ids: &[NodeId]) {
-        let Some(uid) = self.active().map(|st| st.uid) else { return };
-        let slots = self.watched_effects.keys().filter(|slot| slot.0 == uid && ids.contains(&NodeId(slot.1)));
-        self.replaced_effects.extend(slots.copied());
+        let Some(st) = self.active() else { return };
+        let equal = ids.iter().filter_map(|id| st.doc.node(*id)).flat_map(|n| effects_of(st.uid, n)).map(|(slot, _)| slot);
+        let watched = self.watched_effects.keys().filter(|slot| slot.0 == st.uid && ids.contains(&NodeId(slot.1)));
+        let slots: Vec<EffectSlot> = equal.chain(watched.copied()).collect();
+        self.replaced_effects.extend(slots);
     }
 
     /// What [`Session::note_replaced_effects`] compares with after `command` ran.
     pub(crate) fn watch_command(&self, command: &str) -> CommandWatch {
-        let slots = self.watched_effects.keys().filter(|_| replaces_effects(command));
-        let effects = slots.filter_map(|slot| Some((*slot, self.effect_in(slot)?.clone()))).collect();
-        CommandWatch { effects, replaced: self.replaced_effects.len() }
+        let before = self.active().filter(|_| replaces_effects(command)).map(|st| (st.uid, st.doc.clone()));
+        let newest = |st: &DocState| (st.uid, st.history.undo.last().map(HistoryEntry::serial));
+        let steps = if self.depth == 0 { self.docs.iter().map(newest).collect() } else { vec![] };
+        CommandWatch { before, replaced: self.replaced_effects.len(), steps }
     }
 
-    /// Notes the effects that the command which just ran replaced, and stops watching them when it is not a step
-    /// of another command. In a preview, and for a command that runs beside one, that waits for the commit. A
-    /// command whose edits were not `kept` replaced none, nor did its steps.
+    /// Whether the command that began with the newest undo steps `steps` made one in document `uid`, or ran in an undo
+    /// group that has one.
+    fn made_step(&self, uid: u64, steps: &[(u64, Option<u64>)]) -> bool {
+        let Some(st) = self.docs.iter().find(|st| st.uid == uid) else { return false };
+        let before = steps.iter().find(|(doc, _)| *doc == uid).and_then(|(_, step)| *step);
+        // Each step made gets a higher number, while Undo leaves an older step as the newest one.
+        st.history.undo.last().map(HistoryEntry::serial) > before || st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history))
+    }
+
+    /// Notes the effects that the command which just ran replaced, watched or not, and stops watching them when it
+    /// is not a step of another command. In a preview, and for a command that runs beside one, that waits for the
+    /// commit. A command whose edits were not `kept` replaced none, nor did its steps.
     pub(crate) fn note_replaced_effects(&mut self, watch: CommandWatch, kept: bool) {
         if !kept {
             self.replaced_effects.truncate(watch.replaced);
             return;
         }
-        let replaced = watch.effects.into_iter().filter(|(slot, effect)| self.effect_in(slot) != Some(effect));
-        let replaced: Vec<EffectSlot> = replaced.map(|(slot, _)| slot).collect();
-        self.replaced_effects.extend(replaced);
+        if let Some((uid, before)) = watch.before
+            && let Some(now) = self.docs.iter().find(|st| st.uid == uid).map(|st| st.doc.clone())
+        {
+            if Arc::ptr_eq(&before, &now) {
+                // The command changed nothing, and an effect that is not watched is noted only for an undo step.
+                let noted = self.replaced_effects.split_off(watch.replaced.min(self.replaced_effects.len()));
+                self.replaced_effects.extend(noted.into_iter().filter(|slot| self.watched_effects.contains_key(slot)));
+            } else {
+                self.replaced_effects.extend(changed_effects(uid, &before, &now));
+            }
+        }
         if self.previewing || self.depth > 0 {
             return;
         }
-        let replaced = std::mem::take(&mut self.replaced_effects);
+        let mut replaced = std::mem::take(&mut self.replaced_effects);
         if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.replaced_effects.extend(replaced);
         } else {
+            // A batch whose steps put everything back makes no undo step.
+            replaced.retain(|slot| self.watched_effects.contains_key(slot) || self.made_step(slot.0, &watch.steps));
             self.unwatch_effects(&replaced);
         }
     }

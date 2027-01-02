@@ -3634,7 +3634,8 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 /// unreadable path is an error so the dataset application can skip that binding. `notes` gets the
 /// reader and color policy notes, what the file leaves off ([`LinkColors::loss`]), and notes about
 /// placed documents that do not show as they are. `refused` records why a document file cannot be read or shown,
-/// including when the object can show only image files ([`stays_image`]).
+/// including when the object can show only image files ([`stays_image`]), and names a file outside the read roots by
+/// its file name ([`fileio::naming_in_error`]).
 pub(crate) fn set_image_from_path(
     d: &mut Document,
     id: NodeId,
@@ -3661,7 +3662,8 @@ pub(crate) fn set_image_from_path(
             .or_else(|| msg.strip_prefix(format!("can't open `{name}`: ").as_str()))
             .or_else(|| msg.strip_prefix(format!("{path}: ").as_str()))
             .unwrap_or(msg.as_ref());
-        refused.add(&path, reason.to_owned());
+        let reason = fileio::naming_in_error(EngineError::Other(reason.to_owned()), &path);
+        refused.add(&path, reason.to_string());
     };
     let named_document = super::place::document::names_document(&path);
     #[cfg(not(target_arch = "wasm32"))]

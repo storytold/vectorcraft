@@ -1638,8 +1638,8 @@ pub(super) fn characters_edit_stroke(s: &Session, p: &Value, cmd: &str) -> Resul
 
 /// Run `f` on the fill (or stroke, `stroke`) of the characters selected with the Type tool, in one
 /// undo step that is made only when something changes. The typing session ends first. When the
-/// document holds all that was typed, `f` runs on a copy before that, so that an edit it refuses
-/// leaves the typing in progress. `f` takes the paint, the box (text space) an unplaced gradient on it fits
+/// document holds all that was typed, `f` runs on a copy before that, so that an edit it refuses, or
+/// one that leaves out all the characters, leaves the typing in progress. `f` takes the paint, the box (text space) an unplaced gradient on it fits
 /// and the map from text space to the document. Its last argument is true for the document edit,
 /// when it can record results. It returns false for characters that the edit leaves out, whose paint
 /// it must not change.
@@ -1655,12 +1655,17 @@ pub(super) fn edit_characters(
     // The selected range counts typing that the document does not show yet, so it fits only a document that has it.
     if super::edit::typing_in_progress(s) && s.interaction_preview_for_commit().is_none() {
         let mut copy = (*s.doc()?.doc).clone();
+        let (mut ran, mut took) = (false, false);
         for (id, start, end) in character_ranges(s) {
             if !copy.is_graph_design_art(id)
                 && let Some(NodeKind::Text(t)) = copy.node_mut(id).map(|n| &mut n.kind)
             {
-                restyle_gradient_range(t, start, end, stroke, weigh, |paint, b, xf| f(paint, b, xf, false))?;
+                ran = true;
+                took |= restyle_gradient_range(t, start, end, stroke, weigh, |paint, b, xf| f(paint, b, xf, false))?;
             }
+        }
+        if ran && !took {
+            return Ok((vec![], false));
         }
     }
     super::textedit::editing_range(s)?;

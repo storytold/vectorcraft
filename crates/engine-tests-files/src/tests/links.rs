@@ -2611,6 +2611,39 @@ fn image_data_sets_warn_of_a_document_file_that_is_missing() {
     }
 }
 
+/// For a client whose read roots don't hold a data set's document file, the warning names the file by its file name
+/// and keeps the roots whole.
+#[test]
+fn image_data_sets_name_a_document_file_outside_the_read_roots_by_its_name() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let dir = Folder::new("data-sets-outside-the-roots");
+    let (photo, other) = (dir.file("shown/photo.png"), dir.file("other/photo.png"));
+    write(&photo, &png(40, 30, RED));
+    write(&other, &png(40, 30, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+    let folder = |file: &str| Path::new(file).parent().unwrap().to_path_buf();
+    let (shown, other) = (folder(&photo), folder(&other));
+    let root = |folder: &Path| crate::cmd::findfiles::plain(std::fs::canonicalize(folder).unwrap()).display().to_string();
+    let one = (AutomationRoots::new(&[shown.as_path()], &[]).unwrap(), format!("read root {}", root(&shown)));
+    let two = (AutomationRoots::new(&[shown.as_path(), other.as_path()], &[]).unwrap(), format!("read roots {}, {}", root(&shown), root(&other)));
+    for name in ["art.eps", "art.pdf", "art.ai", "art.vectorcraft"] {
+        let path = dir.file(&format!("kept/{name}"));
+        write(&path, RED_EPS.as_bytes());
+        s.execute("dataset.new", &json!({"name": name, "values": {"Photo": path}})).unwrap();
+        for (roots, named) in [&one, &two] {
+            let before = image(&s, id);
+            let r = confine(roots.as_ref(), || s.execute("dataset.select", &json!({"name": name}))).unwrap();
+            assert_eq!((&r["applied"], &r["skipped"]), (&json!(0), &json!(1)), "{r}");
+            assert_eq!(r["warnings"], json!([format!("{name}: automation path rejected: outside the {named}: {name}")]), "{r}");
+            assert_eq!(image(&s, id), before, "{name}");
+        }
+    }
+}
+
 /// A data set warns once for an EPS file that masked or distorted images can't show, even when the row applies nothing.
 #[test]
 fn image_data_sets_warn_when_masked_or_distorted_images_cannot_show_an_eps() {
