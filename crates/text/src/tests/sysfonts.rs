@@ -197,6 +197,31 @@ fn a_version_looked_up_during_a_rescan_is_found_after_it() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An installed file is another version for a face that was added from bytes, and no other one for the face that was read
+/// from it. [`FontDb::may_have_versions`] tells both without reading a file.
+#[test]
+fn an_installed_file_may_hold_another_version_of_an_added_face_only() {
+    use crate::test_fonts::{TWIN_FAMILY, TWIN_VERSIONS, twin_font};
+    let dir = std::env::temp_dir().join(format!("vc-sysfonts-{}-added-version", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Older.ttf"), twin_font(false).unwrap()).unwrap();
+    for added in [false, true] {
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        assert_eq!(db.load_system_fonts(), 1);
+        if added {
+            assert_eq!(db.add_font(twin_font(true).unwrap()), 1);
+        } else {
+            db.face(TWIN_FAMILY, "Regular").expect("the installed face");
+        }
+        let loaded: Vec<_> = db.loaded_faces().into_iter().filter(|f| f.family == TWIN_FAMILY).collect();
+        let [face] = loaded.as_slice() else { panic!("{} faces of the family are loaded", loaded.len()) };
+        assert_eq!(db.may_have_versions(face), added);
+        let versions: Vec<_> = db.versions(face).iter().map(|f| f.version.clone()).collect();
+        assert_eq!(versions, if added { vec![TWIN_VERSIONS[1], TWIN_VERSIONS[0]] } else { vec![TWIN_VERSIONS[0]] });
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The first scan of a database's installed fonts does not wait for [`test_fonts::steady_fonts`]
 /// held for another database, so a thread holding one can catalog a database that another thread
 /// is scanning.
