@@ -122,8 +122,9 @@ pub fn draws_past_max_depth(doc: &Document) -> bool {
     false
 }
 
-/// Work that needs a deep stack could not get one: no thread with room for it could be started, or
-/// this platform has no threads ([`try_with_deep_stack`]). The work did not run.
+/// Work that needs a deep stack could not get one: no thread with room for it could be started
+/// ([`try_with_deep_stack`]). The work did not run. The web has no threads, so it never gets this: its
+/// work runs on the caller's stack, as it always has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoDeepStack;
 
@@ -143,15 +144,23 @@ impl std::error::Error for NoDeepStack {}
 /// draws past [`MAX_DEPTH`], uses [`try_with_deep_stack`], which refuses it instead.
 pub fn with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> T {
     let f = with_room(f);
-    on_deep_thread(&f).unwrap_or_else(|| f())
+    on_deep_thread(&f).unwrap_or_else(f)
 }
 
 /// [`with_deep_stack`] for work that can't run on the stack of the thread that asks: where no thread with room
-/// for it can be started, the work is refused ([`NoDeepStack`]) and does not run. The web app has no such
-/// thread, so there all such work is refused.
+/// for it can be started, the work is refused ([`NoDeepStack`]) and does not run. The web has no threads, and its
+/// canvas draws the same tree on its own stack as it always has, so there the work runs here and is not refused:
+/// only a native thread that can't be started refuses it.
 pub fn try_with_deep_stack<T: Send>(f: impl Fn() -> T + Sync) -> Result<T, NoDeepStack> {
     let f = with_room(f);
-    on_deep_thread(&f).ok_or(NoDeepStack)
+    #[cfg(target_arch = "wasm32")]
+    {
+        Ok(f())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_deep_thread(&f).ok_or(NoDeepStack)
+    }
 }
 
 /// `f`, with the memory a test leaves for images on this thread left on the thread that runs it too.
@@ -168,9 +177,17 @@ fn with_room<T>(f: impl Fn() -> T + Sync) -> impl Fn() -> T + Sync {
 }
 
 // Tests: the next starts of a deep thread on this thread fail, as they do where the system has no room for one.
-#[cfg(test)]
+#[cfg(any(test, feature = "deep-thread-fails"))]
 thread_local! {
     static DEEP_THREAD_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next starts of a deep thread on this thread fail while `on` is set, as they do where the system has no
+/// room for a thread: [`try_with_deep_stack`] then refuses its work and [`with_deep_stack`] runs it here. For other
+/// crates' tests (dev-dependencies only).
+#[cfg(any(test, feature = "deep-thread-fails"))]
+pub fn fail_deep_threads(on: bool) {
+    DEEP_THREAD_FAILS.set(on);
 }
 
 /// Run `f` on a thread of its own with a 16 MB stack (the main thread has 1 MB on Windows): `None` when
@@ -185,7 +202,7 @@ thread_local! {
 /// by the callers that own it. A panic in `f` goes on to the caller.
 #[cfg(not(target_arch = "wasm32"))]
 fn on_deep_thread<T: Send>(f: &(impl Fn() -> T + Sync)) -> Option<T> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "deep-thread-fails"))]
     if DEEP_THREAD_FAILS.get() {
         return None;
     }
@@ -218,7 +235,7 @@ fn on_deep_thread<T: Send>(f: &(impl Fn() -> T + Sync)) -> Option<T> {
     })
 }
 
-/// The web has no threads, so no deep stack can be had.
+/// The web has no threads, so no deep thread is ever started: [`try_with_deep_stack`] runs its work on the caller's stack.
 #[cfg(target_arch = "wasm32")]
 fn on_deep_thread<T: Send>(_: &(impl Fn() -> T + Sync)) -> Option<T> {
     None

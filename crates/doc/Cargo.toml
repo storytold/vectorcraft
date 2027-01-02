@@ -24,6 +24,8 @@ visual-box-count = []
 image-room = []
 # `vectorcraft_doc::live::with_max_generated` for other crates' tests (dev-dependencies only).
 generated-limit = []
+# `vectorcraft_doc::depth::fail_deep_threads` for other crates' tests (dev-dependencies only).
+deep-thread-fails = []
 
 [dependencies]
 craft-geom = { workspace = true }

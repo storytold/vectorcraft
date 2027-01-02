@@ -303,16 +303,23 @@ pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase
     if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
 }
 
-/// Encode SVG files with prepared raster effects and warnings for the artwork they contain.
+/// Encode SVG files with prepared raster effects and warnings for the artwork they contain. The whole encode runs on
+/// a deep thread where `doc` needs one, and is refused before anything is written where none can be started.
 fn encode_flattening(
     doc: &Document,
     p: &Value,
     compressed: bool,
     base: LinkBase<'_>,
-    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses),
+    flatten: impl Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses) + Sync,
 ) -> Result<Encoded, String> {
-    // Its flattening of a deep document needs a deep thread: refused before anything is written, not on the caller's stack.
-    crate::cmd::rasterfx::refuse_without_deep_stack(doc)?;
+    crate::cmd::rasterfx::on_deep_stack_refusing(doc, || encode_flattening_here(doc, p, compressed, base, &flatten))?
+}
+
+/// [`encode_flattening`] on the thread that runs it.
+fn encode_flattening_here<F>(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>, flatten: &F) -> Result<Encoded, String>
+where
+    F: Fn(&Document, bool) -> (Option<Document>, LostImages, crate::cmd::rasterfx::BlendLosses) + Sync,
+{
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let (mut opts, boards, chosen) = plan(doc, p)?;
     // Preserve editing embeds the native document (once, shared by every file).
@@ -1287,4 +1294,41 @@ fn selected_artboards_report_only_their_raster_outline_fallbacks() {
             assert_eq!(svg.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), included);
         }
     });
+}
+
+/// Where no deep thread can be started, the SVG of a deep document is refused before anything is written; the SVG of
+/// a shallow document is encoded as it always was.
+#[cfg(test)]
+mod deep_refusal {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    use super::{Encoded, LinkBase, encode};
+
+    /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.
+    fn nested_document(levels: usize) -> Document {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut inner = Node::path(doc.alloc_id(), Default::default(), Appearance::default());
+        for _ in 0..levels {
+            inner = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        }
+        if let Some(children) = Arc::make_mut(&mut doc.layers[0]).children_mut() {
+            children.push(Arc::new(inner));
+        }
+        doc
+    }
+
+    #[test]
+    fn a_deep_svg_is_refused_where_no_deep_thread_can_start_and_a_shallow_one_is_not() {
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let shallow = Document::new(100.0, 100.0);
+        let p = serde_json::json!({});
+        vectorcraft_doc::depth::fail_deep_threads(true);
+        let refused: Result<Encoded, String> = encode(&deep, &p, false, LinkBase::default());
+        let plain = encode(&shallow, &p, false, LinkBase::default());
+        vectorcraft_doc::depth::fail_deep_threads(false);
+        assert!(refused.is_err(), "the deep document is refused, so no SVG is written");
+        assert!(plain.is_ok(), "the shallow document is encoded as before");
+    }
 }

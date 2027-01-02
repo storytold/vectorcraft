@@ -1123,6 +1123,19 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
+    // The whole job runs on a deep thread where its document needs one, and is refused before anything is made where none
+    // can be started: the flattening of the job, and of the plates and previews it makes, never falls back to the caller's stack.
+    let source = std::sync::Arc::clone(&request.source);
+    let job = std::sync::Mutex::new(Some(request));
+    let run = || match job.lock().ok().and_then(|mut slot| slot.take()) {
+        Some(request) => compose_here(request),
+        None => Err(EngineError::Other("the print job was already taken".into())),
+    };
+    crate::cmd::rasterfx::on_deep_stack_refusing(&source, run).map_err(EngineError::Other)?
+}
+
+/// [`compose`] on the thread that runs it.
+fn compose_here(request: PrintRequest) -> Result<ComposedPrint> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     let PrintRequest {
@@ -1169,8 +1182,6 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     // The artboards' background colors print behind the art.
     let filled = include_fill.then(|| full.with_artboard_fills(0..full.artboards.len())).flatten();
     let warning_art = filled.as_ref().unwrap_or(&full);
-    // The flattening of a deep document needs a deep thread: refused before the print is made, not on the caller's stack.
-    super::rasterfx::refuse_without_deep_stack(warning_art).map_err(EngineError::Other)?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let left_out = super::rasterfx::LeftOut::so_far();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();

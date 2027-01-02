@@ -219,7 +219,7 @@ vectorcraft-eps = { workspace = true, features = ["work-count"] }
 # How many times the symbol list is read to find symbols by name, how many objects are measured
 # against locked artboards, images read with little memory, the count of searched swatches, and a
 # lower limit on the objects that live art and effects make.
-vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans", "generated-limit"] }
+vectorcraft-doc = { workspace = true, features = ["symbol-read-count", "locked-artboard-count", "image-room", "swatch-scans", "generated-limit", "deep-thread-fails"] }
 wat = { workspace = true }
 # Zstandard streams for the Illustrator editing data fuzz tests.
 ruzstd = { workspace = true }

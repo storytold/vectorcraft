@@ -3875,6 +3875,11 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles. The images of a CMYK document hold its ink
 /// amounts, in the document's color model.
+///
+/// Scope (public API, no refusal): this returns no error, so it runs on a deep thread where one can be started and
+/// otherwise on the caller's stack, as it always has. It is for previews and for callers that make no file. Every
+/// export that writes output runs its flattening through [`on_deep_stack_refusing`] and is refused instead, so a deep
+/// document is never written from a stack that may overflow.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
     flatten_raster_effects_noting(doc, None).0
 }
@@ -3883,6 +3888,9 @@ pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
 /// images of art whose spot inks all print on plates of their own keep those inks whatever the
 /// blending modes in it ([`spots::Spots::for_plates`]), and the pieces of gradient meshes keep the
 /// inks they mix ([`vectorcraft_pdf::keeping_mesh_inks`]).
+///
+/// Scope: the same as [`flatten_raster_effects`] (public, returns no error, runs on the caller's stack where no deep
+/// thread can be started). Print jobs that write output are refused instead.
 pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::PrintSettings) -> Option<Document> {
     flatten_raster_effects_noting(doc, Some(set)).0
 }
@@ -4055,25 +4063,23 @@ fn deep_run<'a, T>(inherited: &'a Carried, work: &'a (impl Fn() -> T + Sync)) ->
     }
 }
 
-/// Refuses an export of `doc` that needs a deep stack when no deep thread can be had, before any of its work runs, so
-/// that its flattening never falls back to the caller's stack, where a deep document could overflow it (and where the
-/// web has no thread at all). Exports that flatten raster effects call it first. An export that goes on to flatten
-/// a deep document on a deep thread it got here still runs its flattening through [`on_deep_stack`].
-pub(super) fn refuse_without_deep_stack(doc: &Document) -> std::result::Result<(), String> {
-    if ON_DEEP_STACK.get() || !vectorcraft_doc::depth::draws_past_max_depth(doc) {
-        return Ok(());
-    }
-    on_deep_stack_or_refuse(true, || ()).map_err(|e| e.to_string())
+/// [`on_deep_stack`] for a job that must not run on the caller's stack when `doc` draws deeper than a small stack is
+/// sized for and no deep thread can be started: the whole job is refused (`Err`, with the reason) and does not run,
+/// so nothing it would write is made, and nothing of it falls back to a stack that may overflow. An export runs
+/// everything it flattens inside one of these, so its flattening is never probed here and then run elsewhere: a job
+/// already on a deep thread, and a shallow document, run as they always have.
+pub(in crate::cmd) fn on_deep_stack_refusing<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> std::result::Result<T, String> {
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
+    on_deep_stack_or_refuse(deep, work).map_err(|e| e.to_string())
 }
 
-/// [`on_deep_stack`] for an export that returns its result: an export that needs a deep stack and can't get one
+/// [`on_deep_stack_refusing`] for an export that returns its result: an export that needs a deep stack and can't get one
 /// is an error for the PDF writer, which makes no output then.
 fn on_deep_stack_for_pdf<T: Send>(
     doc: &Document,
     work: impl Fn() -> std::result::Result<T, vectorcraft_pdf::PdfError> + Sync,
 ) -> std::result::Result<T, vectorcraft_pdf::PdfError> {
-    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
-    on_deep_stack_or_refuse(deep, work).map_err(|e| vectorcraft_pdf::PdfError::Unsupported(e.to_string()))?
+    on_deep_stack_refusing(doc, work).map_err(vectorcraft_pdf::PdfError::Unsupported)?
 }
 
 /// [`flatten`], with the images that failed to decode in the effects it drew and those that lose a
@@ -4480,6 +4486,22 @@ mod tests {
         let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
         let _reads = deep.use_prepared_placed_reads();
         assert!(super::on_deep_stack(&deep, vectorcraft_doc::placed_document::prepared_placed_reads_in_scope));
+    }
+
+    /// Where no deep thread can be started, the PDF of a deep document is refused (no PDF is made) and never flattened
+    /// on the caller's stack; the PDF of a shallow document is exported as it always was.
+    #[test]
+    fn a_deep_pdf_is_refused_where_no_deep_thread_can_start_and_a_shallow_one_is_not() {
+        let opts = vectorcraft_pdf::PdfOptions::default();
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let shallow = vectorcraft_doc::Document::new(100.0, 100.0);
+        vectorcraft_doc::depth::fail_deep_threads(true);
+        let refused = super::export_pdf(&deep, &opts);
+        let plain = super::export_pdf(&shallow, &opts);
+        vectorcraft_doc::depth::fail_deep_threads(false);
+        assert!(refused.is_err(), "the deep document is refused, so no PDF is made");
+        assert!(plain.is_ok(), "the shallow document is exported as before");
+        assert!(super::export_pdf(&deep, &opts).is_ok(), "with a deep thread available the deep document exports");
     }
 
     #[test]
