@@ -198,9 +198,12 @@ impl Runs<'_, '_> {
     /// followed through at most `steps` others to its frame, which need not be the last one that it draws.
     fn to_frame(&mut self, body: Span, span: Span, steps: usize) -> Run {
         let calls = calls_in_order(self.source.m, (body.0, span.1));
-        let mut whole = calls.iter().enumerate().rev().filter(|(_, (call, part))| span.0 <= call.0 && *part == Part::Whole);
-        let given = if steps > 0 { whole.find_map(|(at, (call, _))| Some((at, self.given(call)?))) } else { None };
-        match given {
+        // The last call that gives a frame. One that draws it itself needs no function.
+        let gives = |(_, (call, part)): &(usize, &(Call, Part))| {
+            span.0 <= call.0 && (draws(&call.1, call.2) || *part == Part::Whole && self.given(call).is_some())
+        };
+        let last = calls.iter().enumerate().rev().find(gives).filter(|_| steps > 0);
+        match last.and_then(|(at, (call, _))| Some((at, self.given(call)?))) {
             Some((at, (called, value))) => self.of(&calls[..at]).then(self.to_frame(called, value, steps - 1)),
             None => self.of(&calls),
         }
@@ -514,6 +517,11 @@ mod tests {
             (format!("let first = tick(app);\n{wait}\ntick(app)"), 0),
         ] {
             assert_eq!(hits(&(with_tick(body) + &saved(&lines))).len(), count, "{lines}");
+        }
+        // A frame that the compared block draws itself comes after the one of a function in it.
+        let drawn = "app_frame(&mut app, &ctx).viewport_output[&id].repaint_delay";
+        for (lines, count) in [(format!("tick(&mut app); {wait} {drawn}"), 0), (format!("tick(&mut app); {drawn}"), 1)] {
+            assert_eq!(hits(&with_tick(&format!("    assert_eq!({{ {lines} }}, Duration::MAX);"))).len(), count, "{lines}");
         }
         let through = saved(&format!("let saved = earlier(app);\n{wait}\ntick(app);\nsaved"));
         let earlier = format!("\nfn earlier(app: &mut App) -> Duration {{\nlet saved = tick(app);\n{wait}\ntick(app);\nsaved\n}}\n");

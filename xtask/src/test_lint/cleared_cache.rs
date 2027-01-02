@@ -182,6 +182,8 @@ fn passes_limit(term: &str, positive: bool, length: &str) -> bool {
         }
         // `other.tiles.len()` is the length of another list.
         let whole = !before.bytes().last().is_some_and(|c| is_ident(c) || matches!(c, b'.' | b'!'));
+        // What a function makes of a comparison is not its opposite: `!is_low(c.len() < MAX)`.
+        let whole = whole && (positive || enclosing_open(term.as_bytes(), before.len()).is_none());
         let (over, under) = if positive { ('>', '<') } else { ('<', '>') };
         // Two of one sign are a shift.
         let greater = after.strip_prefix(over).is_some_and(|rest| !rest.starts_with(over));
@@ -371,6 +373,8 @@ mod tests {
             "if c.len() == 0 && ready() {\nc.clear();\n}\nc.push(made);",
             "if ready() && (0usize) == (c.len()) {\nc.clear();\n}\nc.push(made);",
             "if !(c.len() == MAX) {\nc.clear();\n}\nc.push(made);",
+            "if !std::ops::Not::not(c.len() < MAX) {\nc.clear();\n}\nc.push(made);",
+            "if !is_low((c.len()) < MAX) {\nc.clear();\n}\nc.push(made);",
             "if adjust(c.len()) > MAX {\nc.clear();\n}\nc.push(made);",
             "if (c.len() >> SHIFT) != 0 {\nc.clear();\n}\nc.push(made);",
             "if (MASK << c.len()) != 0 {\nc.clear();\n}\nc.push(made);",

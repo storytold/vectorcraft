@@ -26,7 +26,7 @@
 //! passed over, and a condition whose value there the rule cannot work out does not count. A test
 //! whose `in_own_process` names another test does nothing in either process, so each rule says that
 //! of it and counts it for no other test. A second guard that names another test has the same effect,
-//! except in the engine crates, whose helper lets a process that a guard started go on at each guard.
+//! except with a helper that lets a process that a guard started go on at each guard, as that of the engine crates does.
 //!
 //! Two tests that hold the lock of one mutex from before they name the folder, and two that never
 //! build for the same target, may share a folder. The rule follows the modules and the `use`
@@ -46,8 +46,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::thread_spawn::ends_with_word;
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
-    enclosing_open, find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, name_at, norm, norm_words,
-    pattern_binds, skip_ws, split_args, statement_end, unescape, words,
+    contains, enclosing_open, find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, name_at, norm,
+    norm_words, pattern_binds, skip_ws, split_args, statement_end, unescape, words,
 };
 
 type Span = (usize, usize);
@@ -1298,17 +1298,28 @@ pub(super) fn starts_itself(file: &File, t: &TestFn, span: Span) -> Option<bool>
 /// on when it names `t` too, or when the crate's helper takes each started process for its own.
 fn all_start(file: &File, t: &TestFn, mut guards: Vec<usize>) -> bool {
     guards.sort_unstable();
-    if any_process_goes_on(file) {
+    if guards.len() > 1 && any_process_goes_on(file) {
         guards.truncate(1);
     }
     guards.into_iter().all(|guard| guarded_test(file, guard).is_none_or(|path| names_test(file, &path, t)))
 }
 
-/// Whether the `in_own_process` of the file lets each started process go on, whatever test it was started for. That of
-/// the engine only reads whether the variable of a started process is there. Those of the other crates compare its value
-/// with the name of the test.
+/// Whether the `in_own_process` of the file lets each started process go on, whatever test it was started for. One that
+/// the file declares does so when it compares nothing, and only reads whether the variable of a started process is there.
+/// The one that the engine crates share is like that, and those of the other crates compare the variable with the name of
+/// the test.
 fn any_process_goes_on(file: &File) -> bool {
-    file.path.starts_with("crates/engine")
+    let m = &file.m;
+    let declared = GUARDS.iter().flat_map(|name| words(m, name, 0, m.len()).into_iter().map(move |at| (at, at + name.len())));
+    let mut bodies = declared.filter(|&(at, _)| ends_with_word(m[..at].trim_ascii_end(), "fn")).filter_map(|(_, end)| {
+        let close = matching(m, skip_ws(m, end))?;
+        let open = close + m[close..].iter().position(|&c| c == b'{')?;
+        Some((open, matching(m, open)?))
+    });
+    match bodies.next() {
+        Some(first) => std::iter::once(first).chain(bodies).all(|(open, close)| !contains(&m[open..close], b"==")),
+        None => file.path.starts_with("crates/engine"),
+    }
 }
 
 /// What a guard for another test does.
@@ -1812,14 +1823,15 @@ mod tests {
             let src = format!("{}mod tests {{\n{}}}\n", guard(path), guard("tests::tests::one"));
             assert_eq!(folders(&src).len(), count, "{path}");
         }
-        // The shared process returns at the first guard.
-        for (first, second, reported) in [("tests::one", "tests::two", 0), ("tests::two", "tests::one", 1)] {
+        // The shared process returns at the first guard, and the process that it starts can return at the second.
+        for (first, second, in_engine, in_other) in [("tests::one", "tests::two", 0, 1), ("tests::two", "tests::one", 1, 1)] {
             let both = [first, second].map(|path| format!("    if !in_own_process(\"{path}\") {{ return; }}\n")).concat();
             let own = |path: &str| format!("    if !in_own_process(\"{path}\") {{ return; }}\n");
             let src = shared.replacen("    let dir", &format!("{both}    let dir"), 1);
             let (one, two) = src.split_once("#[test]\nfn two").unwrap();
             let src = format!("{one}#[test]\nfn two{}", two.replacen("    let dir", &format!("{}    let dir", own("tests::two")), 1));
-            assert_eq!(folders(&src).len(), reported, "{first} first");
+            let reported = |path: &str| found(path, &src, "shared-folder").len();
+            assert_eq!([reported("crates/engine/src/tests.rs"), reported("crates/x/src/tests.rs")], [in_engine, in_other], "{first} first");
         }
         // Only the guard that the folder is behind names the test that runs.
         let both = "    if !in_own_process(\"tests::one\") { return; }\n    #[cfg(any())]\n    in_own_process(\"tests::two\");\n    let dir";
@@ -2001,8 +2013,8 @@ mod tests {
         }
     }
 
-    /// The engine's helper lets a started process go on at every guard, and those of the other crates only at a guard for
-    /// the test that the process was started for.
+    /// The engine's helper lets a started process go on at every guard, and most others only at a guard for the test that
+    /// the process was started for.
     #[test]
     fn a_later_guard_for_another_test_counts_by_the_helper_of_the_crate() {
         let guard = |name: &str| format!("    if !in_own_process(\"tests::{name}\") {{ return; }}\n");
@@ -2017,6 +2029,16 @@ mod tests {
                 [("crates/engine/src/tests.rs", in_engine), ("crates/ui-egui/src/tests.rs", in_app), ("crates/render/src/tests.rs", in_app)]
             {
                 assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {guards}");
+            }
+        }
+        // A helper in the file itself decides for the file, wherever that is.
+        for (child, count) in [("is_some()", 0), ("is_some_and(|v| v == name)", 1)] {
+            let helper = format!(
+                "fn in_own_process(name: &str) -> bool {{\n    if std::env::var_os(CHILD).{child} {{ return true; }}\n    start(name);\n    false\n}}\n"
+            );
+            let src = format!("{helper}#[test]\nfn one() {{\n{one}{two}    cms::set_active(profile());\n}}\n");
+            for path in ["crates/engine/src/tests.rs", "crates/ui-egui/src/tests.rs"] {
+                assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {child}");
             }
         }
     }
