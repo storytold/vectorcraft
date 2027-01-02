@@ -205,13 +205,20 @@ pub(crate) fn image_clip_area<'a>(
 /// curves, and for one that lies outside the frame.
 fn cut_to_frame(im: &vectorcraft_doc::ImageObject, region: &BezPath) -> Option<BezPath> {
     let mut rings: Vec<Vec<Point>> = vec![];
+    let mut closed = false;
     for el in (im.xf.inverse() * region).elements() {
         match *el {
             PathEl::MoveTo(p) => rings.push(vec![p]),
+            // A line after a closed ring starts a new one at the first point of that ring.
+            PathEl::LineTo(p) if closed => {
+                let start = *rings.last()?.first()?;
+                rings.push(vec![start, p]);
+            }
             PathEl::LineTo(p) => rings.last_mut()?.push(p),
             PathEl::ClosePath => {}
             PathEl::QuadTo(..) | PathEl::CurveTo(..) => return None,
         }
+        closed = matches!(el, PathEl::ClosePath);
     }
     let (w, h) = (f64::from(im.width), f64::from(im.height));
     let mut area = BezPath::new();

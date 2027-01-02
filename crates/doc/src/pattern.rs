@@ -434,13 +434,30 @@ impl PatternDef {
     }
     /// [`Self::offsets_covering`] with every instance whose `painted` box touches `region` too: the
     /// box of all the art paints, in the art's coordinates, where effects can move or add to it. A
-    /// box that is not finite, or that would need more positions than the limit allows, adds none.
+    /// box that is not finite, or that would need more positions than the limit allows or more copies
+    /// of the art than [`Self::copies_fit`] allows, adds none.
     pub fn offsets_reaching(&self, region: Rect, painted: Option<Rect>) -> Vec<Vec2> {
-        let painted = painted.filter(Rect::is_finite);
-        let with_painted = painted.and_then(|b| self.ranges_reaching(region, Some(b)));
-        let Some((boxes, ranges)) = with_painted.or_else(|| self.covering_ranges(region)) else {
-            return vec![];
-        };
+        painted
+            .and_then(|b| self.offsets_with_painted(region, b))
+            .or_else(|| self.covering_ranges(region).map(|(boxes, ranges)| self.offsets_in(region, &boxes, &ranges)))
+            .unwrap_or_default()
+    }
+    /// The offsets of [`Self::offsets_reaching`] where the `painted` box fits its limits.
+    fn offsets_with_painted(&self, region: Rect, painted: Rect) -> Option<Vec<Vec2>> {
+        let (boxes, ranges) = painted.is_finite().then(|| self.ranges_reaching(region, Some(painted))).flatten()?;
+        let offsets = self.offsets_in(region, &boxes, &ranges);
+        self.copies_fit(offsets.len()).then_some(offsets)
+    }
+    /// Whether one [period](Self::period) of the tiling takes the instances that the `painted` box of
+    /// [`Self::offsets_reaching`] adds, as the image that the canvas repeats does. For a smaller region
+    /// of the same tiling, the box can fit the limits where it does not fit them here.
+    pub fn period_takes_painted(&self, painted: Rect) -> bool {
+        let (w, h) = self.period();
+        self.offsets_with_painted(Rect::new(0.0, 0.0, w, h), painted).is_some()
+    }
+    /// The offsets in `ranges` at which one of `boxes` touches `region` ([`Self::ranges_reaching`]),
+    /// in paint order.
+    fn offsets_in(&self, region: Rect, boxes: &[Rect], ranges: &[IndexRange]) -> Vec<Vec2> {
         let hits = |o: Vec2| {
             boxes.iter().any(|&ab| {
                 let r = ab + o;
@@ -8246,6 +8263,28 @@ mod tests {
         assert_eq!(count(500.0, -500.0), far.offsets_covering(region).len());
         // 241,001 with this one.
         assert!(count(-1000.0, 0.0) > far.offsets_covering(region).len());
+    }
+
+    /// A painted box adds no instances where the copies of the art would hold more objects and points
+    /// than a fill places. The same box adds its instances for art with fewer points.
+    #[test]
+    fn a_painted_box_adds_no_more_copies_than_a_fill_places() {
+        let region = Rect::new(1.0, 1.0, 9.0, 9.0);
+        // The box meets the region from about 10,000 instances.
+        let painted = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let small = PatternDef::new("small", vec![sq(0.0, 0.0, 10.0)]);
+        assert!(small.offsets_reaching(region, Some(painted)).len() > 5_000);
+        let on_circle = |i: u32| Point::new(5.0, 5.0) + Vec2::from_angle(f64::from(i) * std::f64::consts::TAU / 4_000.0) * 4.0;
+        let points: Vec<Point> = (0..4_000).map(on_circle).collect();
+        let ring = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let many = PatternDef { tile: small.tile, ..PatternDef::new("many", vec![Arc::new(Node::path(NodeId(1), ring, Appearance::default()))]) };
+        assert_eq!(many.offsets_reaching(region, Some(painted)), [Vec2::ZERO]);
+        // A box that a small region takes can be too much for the whole period, here 24 rows.
+        let wide = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let rows = PatternDef { tile_type: TileType::BrickByRow { offset: 1.0 / 24.0 }, ..many };
+        assert!(rows.offsets_reaching(region, Some(wide)).len() > 1_000);
+        assert!(!rows.period_takes_painted(wide));
+        assert!(rows.period_takes_painted(Rect::new(0.0, 0.0, 200.0, 200.0)) && small.period_takes_painted(painted));
     }
 
     /// The cap bounds the positions the walk visits, both ends of each range included: a region

@@ -679,6 +679,20 @@ fn own_view_can_change<'a>(art: &'a [Arc<Node>], show: &mut dyn FnMut((ArtKind, 
     false
 }
 
+/// The box of what the visible art of `def` paints, with its effects, the art of its symbols and its
+/// placed files. It can lie in another tile than the art's own box. The cached bounds of the objects
+/// leave equal room on every side, also where an effect paints on one side only, so they are used only
+/// where they lie inside the tile.
+fn painted_box(r: &mut Renderer, symbols: &SymbolBoxes, def: &PatternDef) -> Option<Rect> {
+    let union = |a: Rect, b: Rect| a.union(b);
+    let shown = || def.art.iter().filter(|a| a.visible);
+    let cached = shown().filter_map(|a| r.bounds_of(symbols, a)).reduce(union)?;
+    if def.tile.contains_rect(cached) {
+        return Some(cached);
+    }
+    crate::drawn_bounds_with_brush_art_each(symbols, |measure| shown().filter_map(|a| measure(a)).filter(Rect::is_finite).reduce(union))
+}
+
 /// How a tile's images are drawn: (marked when undecoded, smoothed ([`RenderOptions::image_smoothing`]),
 /// image masks kept hard, Low-quality 3D).
 type TileImages = (bool, (bool, bool), bool, bool);
@@ -750,10 +764,7 @@ fn rasterize_as<T>(
     // Tile instances keep their source IDs. Reuse one lookup across all offsets of the tile.
     let source = tile.unseparated.and_then(|symbols| symbols.document().pattern(&def.name)).map(|p| crate::frame::SourceArt::members(&p.art));
     let ((), band_pixels) = r.record_band_pixels(|r| {
-        // What the art paints, with its effects, the art of its symbols and its placed files. It can
-        // lie in another tile than the art's own box.
-        let painted = def.art.iter().filter_map(|a| r.bounds_of(&symbols, a)).filter(Rect::is_finite).reduce(|a, b| a.union(b));
-        for o in def.offsets_reaching(region, painted) {
+        for o in def.offsets_reaching(region, painted_box(r, &symbols, def)) {
             let v = view * def.instance_xf(o);
             let frame = Frame {
                 mt: false,

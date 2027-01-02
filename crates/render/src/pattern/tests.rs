@@ -270,6 +270,45 @@ fn pattern_tiles_share_the_frame_banded_pixel_allowance() {
     assert_eq!(fallbacks, 0, "both tiles fit in a larger allowance");
 }
 
+/// A tile draws its Rasterize image once when the image ends inside the tile, so the image takes its
+/// band pixels from the frame once.
+#[test]
+fn a_rasterize_image_inside_its_tile_takes_its_band_pixels_once() {
+    let d = doc_with_rasterized_pattern();
+    // The image has about 111,000 pixels.
+    let (shown, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 120_000);
+    assert_eq!(fallbacks, 0, "the image completes in bands");
+    assert_eq!(shown.pixel(5, 5), [0; 4], "the tile applies the Bitmap cutoff on its own grid");
+}
+
+/// The box of what a tile's art paints takes in an object that an effect moves out of the tile, and
+/// leaves it out while it is hidden, on its own and in a group.
+#[test]
+fn the_painted_box_of_a_tile_leaves_out_hidden_art() {
+    let d = doc_with_pattern(TileType::Grid);
+    let square = |id: u64| {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)), black)
+    };
+    let measured = |visible: bool, grouped: bool| {
+        let mut moved = square(901);
+        let params = serde_json::json!({"moveH": 90});
+        moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        moved.visible = visible;
+        let art = vec![Arc::new(square(900)), Arc::new(moved)];
+        let mut def = d.patterns[0].clone();
+        def.art = if grouped { vec![Arc::new(Node::group(NodeId(902), art))] } else { art };
+        let painted = painted_box(&mut Renderer::new(), &d.symbol_boxes(), &def).expect("the square in the tile paints");
+        (painted, def.tile)
+    };
+    for grouped in [false, true] {
+        let (painted, _) = measured(true, grouped);
+        assert!(painted.x1 > 104.0, "grouped {grouped}, shown: {painted:?}");
+        let (painted, tile) = measured(false, grouped);
+        assert!(tile.contains_rect(painted), "grouped {grouped}, hidden: {painted:?}");
+    }
+}
+
 /// Adds a pattern whose tile is filled with "Checks".
 fn add_outer_pattern(d: &mut Document) {
     let inner =

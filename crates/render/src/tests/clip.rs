@@ -135,6 +135,41 @@ fn an_image_in_a_clip_that_holds_it_keeps_its_edge() {
     }
 }
 
+/// A clip whose path goes on after a closed part, without a new start, keeps both parts when it is cut
+/// to the image's edge.
+#[test]
+fn a_clip_that_goes_on_after_a_closed_part_is_cut_part_by_part() {
+    let im = vectorcraft_doc::ImageObject {
+        key: "red".into(),
+        width: 1,
+        height: 1,
+        xf: Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Image(Box::new(im.clone())));
+    let mut clip = craft_geom::BezPath::new();
+    clip.move_to((0.2, 0.2));
+    clip.line_to((0.8, 0.2));
+    clip.line_to((0.8, 0.8));
+    clip.close_path();
+    // The second triangle starts at (0.2, 0.2) and goes past the bottom of the image.
+    clip.line_to((0.2, 1.5));
+    clip.line_to((0.6, 1.5));
+    clip.close_path();
+    let region = (clip, FillRule::NonZero);
+    let area = crate::blobs::image_clip_area(&n, &im, &region, Affine::IDENTITY).expect("the image is painted into the clip");
+    for ((x, y), inside, at) in [
+        ((0.7, 0.3), true, "in the first triangle"),
+        ((0.25, 0.7), true, "in the second triangle"),
+        ((0.5, 0.7), false, "between the two"),
+        ((0.25, 1.2), false, "in the second triangle, below the image"),
+    ] {
+        assert_eq!(craft_geom::Shape::contains(&area.0, Point::new(x, y)), inside, "{at}");
+    }
+}
+
 /// A clip group or clipping layer that draws nothing adds no space to an export, at any depth and beside
 /// art in a group with a shadow. An artboard over its frame alone has no art to fit.
 #[test]
