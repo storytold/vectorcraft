@@ -15,7 +15,9 @@ use super::super::super::edit::{copy_above, outermost, refuse_symbol_part};
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
 use super::super::super::oncanvas::drawing_into;
-use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selection};
+use super::super::super::{
+    CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selected_path_itself, has_selection,
+};
 use crate::{EngineError, Result, Session};
 
 /// The undo step's name and the command's label.
@@ -60,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{ids?: [id…] (default: the selection)} make each plain closed path that is a rectangle, an ellipse or a polygon with equal sides and corners (stretched along its own axes at most) a parametric shape of the same outline, as one undo step → {ids (converted)}",
-            has_selection,
+            has_selected_path_itself,
             convert
         ),
         cmd!(
@@ -69,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{ids?: [id…] (default: the selection)} swap the slice start and end (sliceStart, sliceEnd) of each parametric shape that is cut as a slice, so it keeps the part the slice left out, open or closed as it was, as one undo step; other objects are skipped, and with no sliced shape among them it is refused → {ids (reversed)}",
-            has_selection,
+            has_selected_path_itself,
             reverse_slice
         ),
         cmd!(
@@ -78,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{ids?: [id…] (default: the selection)} copy each parametric shape that is cut as a slice directly above itself and swap the copy's slice start and end (as addon.pathtools.shape.reverseSlice does), so the original and its copy make up the whole shape; the copies are selected, as one undo step; other objects are skipped, and with no sliced shape among them it is refused → {ids (the copies)}",
-            has_selection,
+            has_selected_path_itself,
             duplicate_reverse_slice
         ),
     ]

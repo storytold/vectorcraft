@@ -9,7 +9,7 @@ use craft_pathops::addons::pathtools::{self as pt, TangentCircleError};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
 
-use super::super::super::{CommandSpec, bad, checked_ids_or_selection, checked_ids_param, cmd, has_selection, index_opt, number_or};
+use super::super::super::{CommandSpec, bad, checked_ids_or_selection, checked_ids_param, cmd, has_selected_path_or_guide, index_opt, number_or};
 use crate::{Result, Session};
 
 #[cfg(test)]
@@ -29,7 +29,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         ["Object", "Plug-ins", "Path Precision Tools"],
         None,
         "{ids?: [id…] (two or three paths or compound paths; default: the selection), radius?: pt 0.01..1000000 (needed with two shapes; three shapes set the radius themselves and take none), circle?: 0..64 (0: every circle found; n: only the nth, the circles listed by radius, then top to bottom, then left to right)} draw the circles that touch two shapes and have the radius, or that touch three shapes. A circle touches a shape when it meets the shape's outline without crossing it, the whole outline lying outside the circle or inside it: it is tangent to the outline at a smooth point and passes through a corner or an open end; the members of a compound path count as one outline. With three shapes, circles up to 64 times the diagonal of the box around the shapes' anchors and handles are found. Each circle is a new ellipse with the current paint on top of the current layer, or of the isolated group (inside an isolated compound path they join it); the circles are selected; one undo step. Locked and hidden shapes given by `ids` are read and left as they are. No circle is an error, and so are more than 64 (shapes touched along a whole curve, such as two concentric circles), an object named twice, shapes at one point or too small for the radius, and more than 2000 segments in all; the document is then unchanged → {ids, found (how many circles touch the shapes)}",
-        has_selection,
+        has_selected_path_or_guide,
         tangent_circle
     )]
 }

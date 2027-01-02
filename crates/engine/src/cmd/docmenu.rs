@@ -14,8 +14,8 @@ use super::panelcmds::artboard_at;
 use super::pathops::Beside;
 use super::select::{first_selectable, is_selectable, select_whole, selectable_ids, walk_selectable};
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, f64_req, has_doc, has_selection, id_param, number_or, ok, str_param,
-    switch_or, text_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, f64_req, has_doc, has_selected_path_where, has_selection, id_param,
+    number_or, ok, str_param, switch_or, text_param,
 };
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["View", "Guides"],
             Some("Cmd+5"),
             "{} turn the selected paths into guides → {count}",
-            has_selection,
+            has_path_for_guides,
             make_guides
         ),
         cmd!(
@@ -665,6 +665,14 @@ fn set_guide_flag(n: &mut Node, on: bool, count: &mut usize) {
             }
         }
     }
+}
+
+/// The selection holds a path that [`set_guide_flag`] turns into a guide.
+fn has_path_for_guides(s: &Session) -> std::result::Result<(), String> {
+    fn holds_path(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. }) || n.children().is_some_and(|c| c.iter().any(|c| holds_path(c)))
+    }
+    has_selected_path_where(s, holds_path)
 }
 
 fn make_guides(s: &mut Session, _: &Value) -> Result<Value> {

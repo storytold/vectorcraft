@@ -41,7 +41,8 @@ use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, 
 use super::super::draw2::{pieces_in_place, replace_with_pieces, usize_opt};
 use super::super::pathops::{Beside, as_one_key};
 use super::super::{
-    CommandSpec, bad, checked_id, checked_ids_or_selection, cmd, finite_numbers, has_doc, has_selection, number_or, switch_or, text_param,
+    CommandSpec, bad, checked_id, checked_ids_or_selection, cmd, finite_numbers, has_anchors, has_doc, has_selected_path, has_selection, number_or,
+    switch_or, text_param,
 };
 use crate::{EngineError, Result, Session};
 
@@ -97,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{x?, y?: pt (on the page), inLength?, outLength?: pt (0 retracts), inAngle?, outAngle?: degrees counter-clockwise} move the selected anchors (with their handles) and set their handles, as one undo step: direct-selected anchors, or every anchor of a path selected whole; a smooth anchor's other handle turns with the one set; with Keep Shared Points Together on, anchors coincident with one that moves go with it → {anchors}",
-            has_selection,
+            has_selected_path,
             set_anchor
         ),
         cmd!(
@@ -106,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{ratio?: 0.1..0.5 (0.3905: a square's corners make a circle)} make the selected anchors smooth: a lone handle is mirrored; without handles, both stand at right angles to the bisector of the angle at the anchor, ratio × the nearer neighbour's distance long; two handles are put in line; an open end without handles aims at its neighbour's handle. One undo step → {anchors (changed)}",
-            has_selection,
+            has_selected_path,
             smooth
         ),
         cmd!(
@@ -115,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{retract?: bool (true: the handles go; false: they stay where they are and move apart)} make the selected anchors corners, as one undo step → {anchors (changed)}",
-            has_selection,
+            has_selected_path,
             corner
         ),
         cmd!(
@@ -124,7 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{} give each selected anchor's two handles their average length (a missing one is made opposite the other), as one undo step → {anchors (changed)}",
-            has_selection,
+            has_selected_path,
             equalize
         ),
         cmd!(
@@ -133,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{} remove the direct-selected anchors, refitting the handles beside each so the outline keeps its shape as best it can, as one undo step; open ends stay → {removed}",
-            has_selection,
+            has_anchors_to_remove,
             remove_keep_shape
         ),
         cmd!(
@@ -142,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{count?: 1..100 (1)} add count anchors to each selected segment (a segment between two selected anchors, or every segment of a path selected whole), splitting it into pieces of equal length; the shape doesn't change. One undo step → {added}",
-            has_selection,
+            has_selected_path,
             add_points
         ),
         cmd!(
@@ -151,7 +152,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{mode?: \"handles\" (keep the ends' handles)|\"straight\" (a straight closing segment)|\"smooth\" (the ends made smooth), ratio?: 0.1..0.5 (0.3905, for smooth)} close the open subpaths of the selected paths, as one undo step → {closed}",
-            has_selection,
+            has_selected_path,
             close
         ),
         cmd!(
@@ -178,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{dash?: pt 0.01..1000000 (10), gap?: pt 0..1000000 (0: the pieces touch), fit?: bool (false: exact lengths, the last piece of each run what is left; true: fit to corners and ends, every run between corners and ends holding whole dashes, all stretched or squeezed alike so it starts and ends on a dash), removeGaps?: bool (true: the gaps are left empty; false: they stay as pieces too)} cut the selected paths into separate open paths along the curve, each dash long with gap between them and keeping the path's appearance, as one undo step. Only the direct-selected segments (or those between two direct-selected anchors) are divided when there are any, the dash pattern running on across segments that follow one another; the rest of such a path stays, as pieces of its own. A clipping path or a key of a blend stays one path, with the pieces as its subpaths. The pieces are selected; at most 100000 → {ids, dashes}",
-            has_selection,
+            has_selected_path,
             divide_dashes
         ),
         cmd!(
@@ -187,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
             "{ids?: [id…] (default: the selection)} turn the dashed stroke of each path and compound path under the objects into separate open paths, one per dash, laid out as the stroke draws them (its dash pattern, offset and Align Dashes to Corners and Path Ends), each keeping the path's appearance with the dashes off, so the gaps are real gaps: a dash running all the way round a closed path stays closed, and with a round or projecting cap a dash of no length (a dot) becomes a path on its point. The top stroke's dashes are the ones expanded; its arrowheads go, and the path's fills stay on it, below its dashes. A key of a blend stays one object: a path with the dashes as its subpaths, or a group of the fill and the dashes. Paths without a dashed stroke stay as they are. One undo step; the dashes are selected; at most 100000 → {ids, dashes (how many)}",
-            has_selection,
+            has_selected_path,
             expand_dashes
         ),
     ];
@@ -609,11 +610,18 @@ fn set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "anchors": n }))
 }
 
+const PICK_ANCHORS_TO_REMOVE: &str = "direct-select the anchor points to remove";
+
+fn has_anchors_to_remove(s: &Session) -> std::result::Result<(), String> {
+    has_anchors(s)?;
+    if picked_anchors(s, false).map_err(|err| err.to_string())?.is_empty() { Err(PICK_ANCHORS_TO_REMOVE.into()) } else { Ok(()) }
+}
+
 fn remove_keep_shape(s: &mut Session, _: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.removeKeepShape";
     let picked = picked_anchors(s, false)?;
     if picked.is_empty() {
-        return Err(bad(C, "direct-select the anchor points to remove"));
+        return Err(bad(C, PICK_ANCHORS_TO_REMOVE));
     }
     let d = &s.doc()?.doc;
     check_size(picked.iter().filter_map(|(id, _)| d.node(*id)?.path_data()), C)?;

@@ -18,7 +18,7 @@ use super::draw2::{
 };
 use super::edit::selected_roots;
 use super::pathops::{Beside, node_path};
-use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selection, point_param};
+use super::{CommandSpec, Result, Session, bad, cmd, finite_numbers, has_selected_drawn_path, point_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{axis?: \"vertical\"|\"horizontal\"|\"free\" (vertical), from?: [x,y], to?: [x,y] (free: the axis through both; vertical/horizontal: the axis through `from`, default the selection's centre), keep?: \"left\"|\"right\"|\"top\"|\"bottom\" (the side kept; default left, or top for a horizontal-ish axis)} cut the selected paths and compound paths at the axis, reflect the kept half across it and join both halves into one closed shape (open paths are joined where they meet the axis); art wholly on the other side is deleted, as one undo step → {ids, removed}",
-            has_selection,
+            has_selected_drawn_path,
             mirror_cut
         ),
         cmd!(
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{from: [x,y], to: [x,y]} split the selected paths and compound paths along the line through both points, extended across the art: filled shapes become their pieces on each side (holes kept), open paths split where they cross, and a key of a blend or a compound clipping path stays one object with the pieces of this and earlier cuts as its subpaths; a line that splits nothing, such as one that only follows the edge of an earlier cut, changes nothing; as one undo step → {ids, removed: 0}",
-            has_selection,
+            has_selected_drawn_path,
             line_cut
         ),
         cmd!(
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{rect: [x, y, width, height]} or {from: [x,y], to: [x,y]} (opposite corners) crop the selected paths and compound paths to the rectangle as real geometry (not a clipping mask): filled shapes are intersected with it, open paths keep their parts inside, art wholly outside is deleted, and the pieces of an earlier cut in a key of a blend or a compound clipping path stay separate subpaths; as one undo step → {ids, removed}",
-            has_selection,
+            has_selected_drawn_path,
             rect_cut
         ),
     ]

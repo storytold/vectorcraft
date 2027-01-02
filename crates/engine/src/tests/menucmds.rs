@@ -182,3 +182,23 @@ fn crop_image_resampling_is_held_to_the_raster_allowance() {
     assert!(check_resample_size(u32::MAX, u32::MAX, u32::MAX, u32::MAX).is_err());
     assert!(check_resample_size(100, 100, 50, 50).is_ok());
 }
+
+/// Menus ask every frame whether the selection holds a path. Selected guides of one compound path look through it once
+/// together.
+#[test]
+fn selected_guides_of_a_compound_path_look_through_it_once() {
+    thread_local! {
+        static COMPOUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let mut s = session();
+    let guides = ["M10 10 L90 10 L90 90 Z", "M30 30 L60 30 L60 60 Z"].map(|d| id_of(&s.execute("path.create", &json!({ "d": d })).unwrap()));
+    sel(&mut s, &guides);
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    assert_eq!(s.execute("view.guides.make", &json!({})).unwrap()["count"], 2);
+    sel(&mut s, &guides);
+    let found = crate::cmd::has_selected_path_where(&s, |n| {
+        COMPOUNDS.set(COMPOUNDS.get() + usize::from(matches!(n.kind, NodeKind::Compound { .. })));
+        false
+    });
+    assert_eq!((found.unwrap_err().as_str(), COMPOUNDS.get()), ("select a path", 1));
+}

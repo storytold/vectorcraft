@@ -10,7 +10,7 @@ use vectorcraft_render::effects;
 
 use super::super::edit::{copy_above, selected_roots};
 use super::super::pathops::{MITER_LIMITS, length_given, number_given_in};
-use super::super::{CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, has_selection, text_param};
+use super::super::{CommandSpec, EngineError, NodeId, Result, Session, bad, cmd, has_selected_path_or_guide, text_param};
 
 const C: &str = "addon.contour.set";
 /// The live effect that does the offsetting (the one Effect › Path › Offset Path applies).
@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
         [],
         None,
         "{offset: pt (negative insets), corners?: \"sharp\"|\"round\"|\"square\" (default sharp; square cuts each corner off flat), miterLimit?: 1..500 (4; sharp corners only)} make a copy of each selected path or shape directly above it with a live Offset Path effect, or, for a selected object that already has one (a Contour), change that effect: nothing is baked (Expand Appearance bakes it) and the original is kept → {ids, created, updated}",
-        has_selection,
+        has_selected_path_or_guide,
         contour
     )]
 }
