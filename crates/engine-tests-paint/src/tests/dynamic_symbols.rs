@@ -1306,6 +1306,67 @@ fn attributes_of_a_picked_object_are_the_instances_note_url_and_image_map() {
     assert_eq!((&named["showCenter"], &named["symbolPart"]), (&json!(true), &json!(false)));
 }
 
+/// With an object of the art picked, `svgInteractivity.info` without ids shows the instance's events, and the commands
+/// that set, remove and clear events change them on the instance in one undo step. The symbol's art and its other
+/// instance keep their own events, and given ids still name the objects.
+#[test]
+fn svg_events_of_a_picked_object_are_the_instances() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let other = id(&s.execute("symbol.place", &json!({"name": "Pair", "x": 55, "y": 80})).unwrap());
+    for (event, script) in [("onclick", "one()"), ("onload", "init()")] {
+        s.execute("svgInteractivity.setEvent", &json!({"ids": [inst.0], "event": event, "script": script})).unwrap();
+    }
+    let events = |s: &Session, id: NodeId| node(s, id).extras().attrs.as_deref().map(|a| a.events.clone()).unwrap_or_default();
+    let owned = |list: &[(&str, &str)]| list.iter().map(|(e, js)| (e.to_string(), js.to_string())).collect::<Vec<_>>();
+    let start = owned(&[("onclick", "one()"), ("onload", "init()")]);
+    let pick = json!({"id": inst.0, "path": [1]});
+
+    let rows = [
+        (
+            "svgInteractivity.setEvent",
+            json!({"event": "onmouseover", "script": "two()"}),
+            owned(&[("onclick", "one()"), ("onload", "init()"), ("onmouseover", "two()")]),
+        ),
+        ("svgInteractivity.setEvent", json!({"event": "onclick", "script": "new()"}), owned(&[("onclick", "new()"), ("onload", "init()")])),
+        ("svgInteractivity.setEvent", json!({"event": "onclick", "script": ""}), owned(&[("onload", "init()")])),
+        ("svgInteractivity.removeEvent", json!({"event": "onload"}), owned(&[("onclick", "one()")])),
+        ("svgInteractivity.clearEvents", json!({}), vec![]),
+    ];
+    for (command, params, expected) in rows {
+        s.execute("symbol.instance.selectPart", &pick).unwrap();
+        let info = s.execute("svgInteractivity.info", &json!({})).unwrap();
+        let shown = json!([{"event": "onclick", "script": "one()"}, {"event": "onload", "script": "init()"}]);
+        assert_eq!((&info["ids"], &info["events"]), (&json!([inst.0]), &shown), "the instance's events show");
+        let undo = undo_steps(&s);
+        assert_eq!(s.execute(command, &params).unwrap(), json!({"changed": 1}), "{command} {params}");
+        assert_eq!(events(&s, inst), expected, "{command} {params}");
+        assert_eq!(undo_steps(&s), undo + 1, "{command} is one undo step");
+        assert!(s.doc().unwrap().selection.symbol_part.is_some(), "the object stays picked");
+        assert!(events(&s, other).is_empty(), "the other instance has no events");
+        let art = s.doc().unwrap().doc.symbol("Pair").unwrap().art.clone();
+        let in_art: Vec<usize> = art.children().unwrap().iter().map(|n| n.extras().attrs.as_deref().map_or(0, |a| a.events.len())).collect();
+        assert_eq!(in_art, [0, 0], "the symbol's art has no events");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(events(&s, inst), start, "one undo brings the events back");
+    }
+
+    s.execute("symbol.instance.selectPart", &pick).unwrap();
+    let undo = undo_steps(&s);
+    for (command, params) in
+        [("svgInteractivity.setEvent", json!({"event": "onclick", "script": "one()"})), ("svgInteractivity.removeEvent", json!({"event": "onkeyup"}))]
+    {
+        assert_eq!(s.execute(command, &params).unwrap(), json!({"changed": 0}), "{command} {params}");
+    }
+    assert_eq!(undo_steps(&s), undo, "events that stay the same add no step");
+    for bad in [json!({"event": "onclick", "script": "x()", "ids": null}), json!({"event": "onclick", "script": "x()", "id": "first"})] {
+        assert!(s.execute("svgInteractivity.setEvent", &bad).is_err(), "{bad} does not fall back to the instance");
+    }
+    assert_eq!(events(&s, inst), start, "a refused call changes nothing");
+    s.execute("svgInteractivity.setEvent", &json!({"ids": [other.0], "event": "onclick", "script": "other()"})).unwrap();
+    assert_eq!((events(&s, other), events(&s, inst)), (owned(&[("onclick", "other()")]), start), "given ids name the objects");
+}
+
 /// The overprint values of the picked object are its own, not those of the other objects of the art, and a given `item`
 /// reads that fill or stroke of it.
 #[test]

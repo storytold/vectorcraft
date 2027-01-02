@@ -12,7 +12,7 @@ use vectorcraft_doc::{Document, LinkInfo, MAX_SVG_SCRIPTS, NodeId, SVG_EVENTS};
 
 use super::links::{self, LinkBase};
 use super::overprint::edit_counted;
-use super::{CommandSpec, Result, Session, bad, cmd, has_doc, str_param, targets};
+use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, str_param};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "SVG Interactivity",
             [],
             None,
-            "{ids?|id?} → {ids, events: [{event, script}…] in the panel's order | null (the objects' events differ), files: [the linked JavaScript files…; with automation read roots in force, a file outside them by its file name alone, a URL as it is], eventNames: [the events the panel lists…]} the SVG Interactivity panel's values for ids or the selection",
+            "{ids?|id?} → {ids, events: [{event, script}…] in the panel's order | null (the objects' events differ), files: [the linked JavaScript files…; with automation read roots in force, a file outside them by its file name alone, a URL as it is], eventNames: [the events the panel lists…]} the SVG Interactivity panel's values for ids or the selection (the instance while an object of a dynamic symbol instance's art is selected)",
             has_doc,
             info
         ),
@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Event",
             [],
             None,
-            "{event: \"onclick\"|\"onmouseover\"|… (svgInteractivity.info's eventNames), script: string (the JavaScript; \"\" removes the event), ids?|id?} set the JavaScript an event runs on ids or the selection, replacing the event's script where it has one, as one undo step; SVG export writes it as the event attribute → {changed: objects}",
+            "{event: \"onclick\"|\"onmouseover\"|… (svgInteractivity.info's eventNames), script: string (the JavaScript; \"\" removes the event), ids?|id?} set the JavaScript an event runs on ids or the selection (as svgInteractivity.info reads it), replacing the event's script where it has one, as one undo step; SVG export writes it as the event attribute → {changed: objects}",
             has_doc,
             set_event
         ),
@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Selected Entry",
             [],
             None,
-            "{event, ids?|id?} remove an event and its JavaScript from ids or the selection, as one undo step → {changed: objects}",
+            "{event, ids?|id?} remove an event and its JavaScript from ids or the selection (as svgInteractivity.info reads it), as one undo step → {changed: objects}",
             has_doc,
             remove_event
         ),
@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear Events",
             [],
             None,
-            "{ids?|id?} remove every event from ids or the selection, as one undo step → {changed: objects}",
+            "{ids?|id?} remove every event from ids or the selection (as svgInteractivity.info reads it), as one undo step → {changed: objects}",
             has_doc,
             clear_events
         ),
@@ -88,10 +88,20 @@ fn events_of(d: &Document, id: NodeId) -> Vec<(String, String)> {
     d.node(id).and_then(|n| n.extras().attrs.as_deref()).map(|a| a.events.clone()).unwrap_or_default()
 }
 
-/// Change the events of `ids` (or the selection) with `f`, as one undo step named `label`; an
+/// The objects whose events the commands read and change: the ones `p` names ([`named_ids`]), else
+/// the selected objects. While an object of a dynamic symbol instance's art is selected, the
+/// instance is the one selected object.
+fn event_objects(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    match named_ids(p)? {
+        Some(ids) => Ok(ids),
+        None => Ok(s.doc()?.selection.objects.clone()),
+    }
+}
+
+/// Change the events of `p`'s [`event_objects`] with `f`, as one undo step named `label`; an
 /// object whose events `f` leaves as they were isn't changed → `{changed: objects}`.
 fn edit_events(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl Fn(&mut Vec<(String, String)>)) -> Result<Value> {
-    let ids = targets(s, p)?;
+    let ids = event_objects(s, p)?;
     if ids.is_empty() {
         return Err(bad(cmd, "select the objects (or give their ids)"));
     }
@@ -114,7 +124,7 @@ fn edit_events(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl Fn(&m
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
-    let ids = targets(s, p)?;
+    let ids = event_objects(s, p)?;
     let st = s.doc()?;
     let d = &st.doc;
     let lists: Vec<Vec<(String, String)>> = ids.iter().map(|id| events_of(d, *id)).collect();
