@@ -2565,11 +2565,9 @@ fn write_text_file(
     let bytes = export_text_file(format, keymap, name, page, &app.host)?;
     match path {
         Some(path) => {
-            vectorcraft_engine::cmd::fileio::check_data_file(&app.session, &path)?;
-            match app.services.write.as_mut() {
-                Some(w) => w(&path, &bytes).map(|_| json!({"path": path})),
-                None => Err("no file writer".into()),
-            }
+            let write = || app.services.write.as_mut().ok_or("no file writer")?(&path, &bytes);
+            vectorcraft_engine::cmd::fileio::write_data_file_with(&app.session, &path, write)?;
+            Ok(json!({"path": path}))
         }
         None => match app.services.download.as_mut() {
             Some(dl) => dl(&format.file_name(), &bytes).map(|()| Value::Null),

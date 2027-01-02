@@ -170,6 +170,11 @@ impl OwnFile {
         &self.path
     }
 
+    /// This version of the file under the name `path`, another path that leads to it.
+    pub(super) fn named(&self, path: &str) -> Self {
+        Self { path: path.to_string(), ..self.clone() }
+    }
+
     /// Whether `target` names this file, also through `..` or a link.
     pub fn is_at(&self, target: &str) -> bool {
         self.path == target || same_file(&self.path, target)
@@ -192,7 +197,7 @@ impl OwnFile {
     /// [`Self::check`] for a write to `path`, which led to this file before: another program may have put
     /// another file there since, for example in the place of a hard link.
     pub fn check_at(&self, path: &str) -> Result<()> {
-        Self { path: path.to_string(), ..self.clone() }.check()
+        self.named(path).check()
     }
 
     /// Whether another program changed the file since this version. A file that is gone, or that has
@@ -258,6 +263,8 @@ struct Written {
     newest: u64,
     at: u64,
     file: Option<OwnFile>,
+    /// `file` holds something else than the drawing ([`OwnFileCell::set_data_file`]).
+    data: bool,
 }
 
 impl OwnFileCell {
@@ -269,10 +276,26 @@ impl OwnFileCell {
 
     /// Records the version that was written, for the document and for each copy and write that shares it.
     pub fn set(&self, file: OwnFile) {
+        self.note_written(file, false);
+    }
+
+    /// [`Self::set`] for a file that holds something else than the drawing, such as a library or a preset.
+    pub(super) fn set_data_file(&self, file: OwnFile) {
+        self.note_written(file, true);
+    }
+
+    fn note_written(&self, file: OwnFile, data: bool) {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         written.newest += 1;
         written.at = written.newest;
         written.file = Some(file);
+        written.data = data;
+    }
+
+    /// The version it holds, when [`Self::set_data_file`] recorded that one.
+    fn data_file(&self) -> Option<OwnFile> {
+        let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if written.data && written.at > self.read.0 { written.file.clone() } else { None }
     }
 
     /// Records the version that the document's art was read from, for this document alone.
@@ -292,6 +315,16 @@ impl DocState {
     /// [`Self::own_file`] when `target` names that file ([`OwnFile::is_at`]).
     pub fn own_file_at(&self, target: &str) -> Option<OwnFile> {
         self.own_file().filter(|file| file.is_at(target))
+    }
+
+    /// The contents of the document's own file while it holds what the app wrote there last and that is something
+    /// else than the drawing, such as a library or a preset. `None` when the drawing was read or saved since,
+    /// when another program changed the file, and for a file that may not be read or has more than 64 MiB.
+    pub fn data_file_contents(&self) -> Option<Vec<u8>> {
+        let file = self.own_file.data_file().filter(|file| self.path.as_deref() == Some(file.path()))?;
+        let max = usize::try_from(MAX_COMPARED).ok()?;
+        let bytes = super::with_read_limit(max, || super::read_file(file.path())).ok()?;
+        (file.digest == sha256_of(bytes.as_slice())).then_some(bytes)
     }
 
     /// The cell that holds [`Self::own_file`], for a write in the background.

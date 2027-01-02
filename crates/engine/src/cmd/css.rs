@@ -8,8 +8,8 @@ use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
-    Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, check_replaceable, default_name, encode_with_notes_and_base, lossy_source,
-    note_texts, write_export_file,
+    Note, ObjectCrops, OutputCrops, ReadyFiles, check_files_not_lossy_overwrite, check_replaceable, default_name, encode_with_notes_and_base,
+    lossy_source, note_texts, write_export_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -225,12 +225,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 check_files_not_lossy_overwrite(primary, [path], C)?;
                 check_files_not_lossy_overwrite(pictures, written.iter().map(String::as_str), C)?;
             }
-            check_replaceable(std::iter::once(path).chain(written.iter().map(String::as_str)))?;
-            write_export_file(path, css.as_bytes(), None, primary.as_ref().map(|source| (source, C)))?;
-            for (at, (_, bytes)) in written.iter().zip(&images) {
-                // An image's path may have come to lead to that file since.
-                write_export_file(at, bytes, None, pictures.as_ref().map(|source| (source, C)))?;
-            }
+            let images = written.iter().zip(&images).map(|(at, (_, bytes))| (at.as_str(), bytes.as_slice(), pictures.as_ref()));
+            let files = ReadyFiles::new(std::iter::once((path, css.as_bytes(), primary.as_ref())).chain(images));
+            check_replaceable(files.paths())?;
+            // A path may have come to lead to the file that was read since.
+            files.write(&[], |at, bytes, source| write_export_file(at, bytes, None, source.map(|source| (source, C))))?;
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }
         None => {

@@ -5,7 +5,7 @@ use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::fileio::check_data_file;
+use vectorcraft_engine::cmd::fileio::write_data_file_with;
 use vectorcraft_engine::cmd::links::is_url;
 use vectorcraft_engine::file_access::AutomationRoots;
 use vectorcraft_ui_dialogs::control::{file_url_path, path_member};
@@ -16,8 +16,8 @@ use crate::services::WriteFn;
 
 /// Writes a capture's PNG where the app's file authority allows: through the host's writer, inside
 /// the automation roots. An error shows the `path` sent as its file name only when it lies outside
-/// the read root, as every reply does (`hiding`). A link to the file of a document open in `session` is
-/// refused.
+/// the read root, as every reply does (`hiding`). The files of the documents open in `session` are kept
+/// as the engine's commands keep them ([`write_data_file_with`]).
 fn write_automation_file(
     session: &Session,
     roots: Option<&std::sync::Arc<AutomationRoots>>,
@@ -28,7 +28,7 @@ fn write_automation_file(
 ) -> Result<(), String> {
     file_access::confine(roots, || {
         let written = match write {
-            Some(write) => check_data_file(session, path).and_then(|()| write(path, png)),
+            Some(write) => write_data_file_with(session, path, || write(path, png)),
             None => Err("no writer configured".to_owned()),
         };
         written.map_err(|error| hiding.hide_error(&error, &json!({"path": path})))

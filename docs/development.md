@@ -985,7 +985,7 @@ A call that changes the disk, such as `std::fs::write` or `File::create`, needs 
 
 ### Files written over an open drawing
 
-A path from a command's params can be a link to the file of an open document. In a command that writes something else than the drawing, write such a path with `fileio::write_data_file`, or with `fileio::DataFiles` when the session changes while it writes. Both refuse the link. The interface calls `fileio::check_data_file` before it writes.
+A path from a command's params can be a link to the file of an open document. In a command that writes something else than the drawing, write such a path with `fileio::write_data_file`, or with `fileio::DataFiles` when the session changes while it writes. The interface gives its own writer to `fileio::write_data_file_with`. All three refuse the link, and a version of an open document's file that another program wrote. A command with its own check of the link compares that version with `fileio::OwnFiles`.
 
 `cargo xtask test-lint` fails when code that ships in `crates/engine` calls `write_file`, `write_file_leaving`, `write_file_with` or `write_or_return` of `fileio`, unless the call is inside `file_access::unconfined` or its function is in `CHECKED` in `xtask/src/test_lint/drawing_write.rs`, with the number of its calls and what keeps the drawing there. When a call goes, lower its number or take the function off the list. The rule reads all of the engine on every run. It does not find a writer that is passed on as a value or imported under another name.
 

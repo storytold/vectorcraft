@@ -108,11 +108,11 @@ pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineEr
 }
 
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
-/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
-/// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
-/// stays whole, even one inside `path`.
+/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`), after the `, ` of a
+/// list (`... replaced: <path>, <path>`) or after `cannot resolve `, followed by the end, a separator, a `:` or
+/// a space. A root the message names stays whole, even one inside `path`.
 pub(crate) fn naming_in_message(msg: &str, path: &str, name: &str) -> String {
-    const BEFORE: [&str; 2] = [": ", "cannot resolve "];
+    const BEFORE: [&str; 3] = [": ", ", ", "cannot resolve "];
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;
     loop {
@@ -930,6 +930,11 @@ fn write_bytes(
         if let Some(there) = there {
             std::fs::write(path, there).map_err(|e| write_error(path, e))?;
         }
+        match left {
+            Left::Unchanged => {}
+            Left::Written => crate::file_access::note_written(std::path::Path::new(path)),
+            Left::Damaged => CUT_SHORT.set(true),
+        }
         return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
     }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
@@ -1007,7 +1012,21 @@ pub(crate) fn write_export_file(
     #[cfg(not(target_arch = "wasm32"))]
     {
         may_write(path)?;
-        match write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)) {
+        // The document's own file can be missing. The document then knows the file that is put there.
+        let own = super::own_file::may_replace(path).unwrap_or(false);
+        let mut metadata = None;
+        let written = write_new_file_with(path, |f| {
+            std::io::Write::write_all(f, bytes)?;
+            metadata = f.metadata().ok();
+            Ok(())
+        });
+        if own
+            && written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+            && let Some(metadata) = metadata
+        {
+            super::own_file::replaced(path, &metadata_of_written(metadata, path), <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
+        }
+        match written {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 if check(path) {
@@ -1131,10 +1150,29 @@ fn own_unchanged(path: &str, now: &str, own: bool) -> Result<()> {
     if own { super::own_file::unchanged_at(path, now) } else { Ok(()) }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    /// Whether a write on this thread failed after it had begun to overwrite its file
+    /// ([`vectorcraft_format::overwrite_cut_short`]), for [`noting_cut_short`].
+    static CUT_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `write` and tells whether a write in it failed after it had begun to overwrite its file, which may then
+/// hold neither its old content nor the new one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn noting_cut_short<T>(write: impl FnOnce() -> T) -> (T, bool) {
+    let outer = CUT_SHORT.replace(false);
+    let written = write();
+    (written, CUT_SHORT.replace(outer))
+}
+
 /// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
 /// reason.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_error(path: &str, error: std::io::Error) -> EngineError {
+pub(super) fn write_error(path: &str, error: std::io::Error) -> EngineError {
+    if vectorcraft_format::overwrite_cut_short(&error) {
+        CUT_SHORT.set(true);
+    }
     if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
         return EngineError::Cancelled;
     }
@@ -1350,16 +1388,6 @@ pub(super) fn write_save_file_noted(
 pub(crate) fn create_dir(path: &str) -> Result<()> {
     may_write(path)?;
     std::fs::create_dir_all(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))
-}
-
-/// [`create_dir`], and whether this call made the folder itself in an existing one. `false` for a
-/// folder that was there already or whose parent folder was missing too.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
-    may_write(path)?;
-    let made = std::fs::create_dir(path).is_ok();
-    create_dir(path)?;
-    Ok(made)
 }
 
 /// Write `bytes` to a new file at `path`. A file already at `path` is an error and is never
@@ -1735,11 +1763,6 @@ pub fn write_file_with(path: &str, _: &mut dyn FnMut(&mut dyn std::io::Write) ->
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn create_dir(path: &str) -> Result<()> {
-    Err(no_fs(path))
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn create_dir_noted(path: &str) -> Result<bool> {
     Err(no_fs(path))
 }
 

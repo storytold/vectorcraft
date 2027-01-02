@@ -5929,7 +5929,7 @@ warnings that type layers came in as pixels and that CMYK layers came in as RGB,
 `assets.export3D`, `document.exportForWeb` and `css.export` replace them without asking, but for one file: when a file
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. A file that comes to lead to it (as a hard
-link, say) while the export writes is refused when its turn comes, and the files written before it stay. Export for Screens doesn't remember
+link, say) while the export writes is refused when its turn comes, and the export ends as after a failed write (below). Export for Screens doesn't remember
 `acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
 CSS export ask it for a file confirmed by the save panel too. With `acknowledgeLoss: true`, that file is asked about only
 as any other output file is. `file.package` never writes over that file.
@@ -5939,7 +5939,7 @@ The document saves, `document.export`, `document.exportSelection`, `document.exp
 format through another name: when a file they would write is a link to the file the document was opened from or saved to,
 and the written format or the link's name differs from that file's format, it is refused before anything is written. This
 covers the files an export names itself, such as `out-<artboard>.svg`. A file that comes to lead to the document's file
-while the export writes is refused when its turn comes, and the files written before it stay. The images that a DXF or
+while the export writes is refused when its turn comes, and the export ends as after a failed write (below). The images that a DXF or
 DWG file of Export for Screens links to are checked when their turn comes too. `acknowledgeLoss: true` allows
 such a write only when reading the document's file left things out. A link that gets the format of the document's file
 may be written, and so may the file's own path, also in other letter case where the folder takes both spellings for one
@@ -5951,13 +5951,26 @@ The commands that write something else than the drawing refuse a link to the fil
 extension is: libraries, presets, settings, shortcuts, actions, variables, data sets, File Info templates, color tables,
 composite fonts, reports, extracted images, comparison pictures, `ui.render` and `ui.screenshot`. They also refuse a file
 that an open document was read from when reading it left things out, for the last 100 such files of a document, and they
-do not take `acknowledgeLoss`. The own path of a document that was read whole may be written. The font exports refuse the
+do not take `acknowledgeLoss`. The own path of a document that was read whole may be written, unless another program
+changed the file since VectorCraft read or wrote it: the command then fails with `CHANGED_ON_DISK`, and the file stays as
+it is. The font exports refuse the
 file of an open document by any path, also when a link to it appears while the font is made. They take `acknowledgeLoss`
 for another file whose reading left things out.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
 CSS export rejects a stylesheet and companion image that resolve to the same destination.
+
+When an engine command exports several files and one of them can't be written, the new files of the export and the
+folders that it made are removed again. A file that another program has changed meanwhile stays, and so does a folder
+that holds another file. When the export had replaced a file by then, all the files that it wrote stay, and the error ends
+with `These files were already replaced:` and the path of each replaced file. An export replaces no file when one of its
+files is outside the folders that it may write to, when a folder is in the place of a file, or when a folder takes no new
+file. This holds for
+`document.export` and the exports of one format (`document.exportDxf` and so on), `document.exportForScreens`,
+`document.exportForWeb`, `assets.export`, `assets.export3D`, `css.export` and `file.package`. They write the new files
+before the files that replace one. `document.exportForScreens` and `assets.export` write each file when it is drawn
+instead, and when they are canceled, the finished files stay.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of
@@ -7570,8 +7583,8 @@ through `$`:
   file with `rasterFormat` `AutoCADRasterFormat.JPEG`; those files must travel with the DXF. When the script's
   folders refuse one of those files, or one is a folder or an existing read-only file, or a destination-collision
   check fails, none of them is written. Destinations that resolve to the same file are refused, including two names
-  in one folder that differ only in letter case. A write that fails once the
-  first file is in place leaves the files written before it. A listed option that is not mapped is accepted at its help page's default, and any other value throws
+  in one folder that differ only in letter case. When a later write fails, the new files are removed again, unless
+  the export has replaced a file: then the files stay, and the error names each replaced file. A listed option that is not mapped is accepted at its help page's default, and any other value throws
   an error that says it is not available yet, as does `ExportType.FLASH`. A property the help
   pages do not list throws an error that names it (`PDFFileOptions` also accepts its read-only `typename` and
   `parent`), and an `undefined` one is left out. With `pDFPreset` named, a `PDFSaveOptions` option still at a new object's default
@@ -7647,7 +7660,8 @@ through `$`:
   (`matteColor`) is accepted at its default and throws at any other value, a property the pages do not list throws an
   error that names it, an omitted options object takes the defaults a new one holds, and an options object of
   another class throws. `null` in place of the options, `itemToExport` or `fileNamePrefix` throws a TypeError. A bad option value throws an error before anything is written. Each export checks the scale of
-  each of its items before it writes, and an item too large to draw throws after the files before it are written. A
+  each of its items before it writes, and an item too large to draw throws when its turn comes: the new files of that
+  export are removed again, unless it has replaced a file, which the error then names. A
   size gives each region its own scale, so a size that only a later export's items make out of range throws after the
   earlier exports' files are written. The warnings of each export go to the console after `Document.exportForScreens: `.
 - `Document.placedItems` (https://ai-scripting.docsforadobe.dev/jsobjref/PlacedItems/) lists the document's linked
@@ -25367,7 +25381,10 @@ written without that part when its links are relinked, and a cycle of placed doc
 past the nesting limit stops there, each with a line in `warnings` and the report. A `folder/name` where a packaged file
 would replace the document, one of its linked files (the document's own folder, say) or the file the document was read
 from when reading it left things out is an error, and nothing is written; when a packaged file's path comes to lead to
-one of them while the package is written, the error comes at that file, and the files written before it stay. Under automation read roots, the package is refused, and nothing is written, while the document, a linked
+one of them while the package is written, the error comes at that file. A package that can't be finished is removed again
+with the folders that were made for it. When it had replaced a file by then, its files stay, and the error names each
+replaced file. Nothing is written either when a packaged file would replace the file of another open document that
+another program has changed since VectorCraft read or wrote it. Under automation read roots, the package is refused, and nothing is written, while the document, a linked
 native document or the native document a linked PDF, `.ai` or EPS file carries links a JavaScript file outside them
 (see [Confining file access](#confining-file-access)). Every option defaults to true. An option that is not true or false, or a `folder` or `name` that is not a
 string, is an error naming the key, and nothing is written; null is the same as leaving the key out. Without `folder` (the web, or an agent that wants the bytes) the
@@ -26976,8 +26993,8 @@ computer's memory can't be read, the limit is 268 megapixels for each artboard, 
 export stops it between tiles. A raster effect that reaches further than about 400 pixels is drawn at a lower resolution,
 on the same grid in every tile. These limits are VectorCraft's own. A
 larger image is refused with an error that names its size: `document.export` checks every artboard before it draws the
-first, and `document.exportForScreens` checks each file before it draws that file, so the files before it may already be
-written. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB
+first, and `document.exportForScreens` checks each file before it draws that file, so the files before it may already have
+replaced others: the error names those, and when there are none, the new files are removed again. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB
 together that don't fit in the memory that way are refused. `document.exportForScreens` refuses the same without a
 `folder`, and with `zip` it refuses files of more than 268 MB together that don't fit in the memory beside their ZIP.
 Where the computer's memory can't be read, these two memory checks refuse nothing. A ZIP holds at most 65,534 files and
@@ -36658,8 +36675,11 @@ and modified state. Write to another file to keep both versions.
 A save or an export that writes several files compares them before it writes the first one.
 When VectorCraft may not read the file or it was larger than 64 MiB when opened, it counts as changed if its size, its
 modification time or, on macOS and Linux, the file itself differs. The same bytes with another modification time then count as
-changed, and an edit in place that keeps the size and the modification time is not noticed. Export for Screens, font
-exports, `css.export` and `cut.export` do not make this check.
+changed, and an edit in place that keeps the size and the modification time is not noticed.
+The engine's `document.exportForScreens`, `assets.export` and `file.package` and the commands that write something else than
+the drawing, such as a library, presets, settings or `ui.render`, make this check for the file of every open document. The
+files that the window writes for Export for Screens and the Asset Export panel, `assets.export3D`, `css.export` and
+`cut.export` are not compared. Font exports do not replace the file of an open document at all.
 
 `app.save` with `wait: true` returns the write failure in its reply (`save_file` already asks
 for this on the desktop). Without waiting, an accepted background save still replies before

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::EngineError;
 
 use super::fileio::{
-    ReplaceCheck, check_replaceable, create_dir, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
+    OwnFiles, ReadyFiles, ReplaceCheck, check_replaceable, document_path, replaced, replaces_reply, share_file, shown_link, shown_path, write_file,
 };
 use super::links::{LinkBase, LinkPlace, LinkedBytes, LinkedFile, ShownLink, link_place, linked_files};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
@@ -700,7 +700,10 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
             *slot = Some(package);
             Ok(Value::Null)
         }
-        None => package.write(&mut |path, bytes| write_file(path, bytes)),
+        None => {
+            let own = OwnFiles::of(s);
+            package.write_over(&own, &mut |path, bytes| own.replacing(path, || write_file(path, bytes))).map(|(reply, _)| reply)
+        }
     }
 }
 
@@ -861,7 +864,9 @@ impl Package {
 
     /// Collect the linked files and fonts and write the package's files with `write` into
     /// `folder/name`, making its folders first, or into the zip without a folder → the reply of
-    /// `file.package`, with the read roots in force where it was prepared, on any thread.
+    /// `file.package`, with the read roots in force where it was prepared, on any thread. The new files come before
+    /// those that replace a file. When one of them fails, the new files that `write` put in place and the folders
+    /// are removed again, unless a file was replaced before: the error then names each file that was replaced.
     pub fn write(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         self.write_with_destinations(write).map(|(reply, _)| reply)
     }
@@ -869,17 +874,24 @@ impl Package {
     /// Write with metadata for checking source-file protection again after a confirmation.
     /// A caller staging the bytes can retain this metadata without retaining a second payload copy.
     pub fn write_with_destinations(self, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<(Value, Option<PackageDestinations>)> {
+        self.write_over(&OwnFiles::default(), write)
+    }
+
+    /// [`Package::write_with_destinations`], which writes nothing when another program changed one of the files in
+    /// `own` that the package would replace.
+    fn write_over(self, own: &OwnFiles, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<(Value, Option<PackageDestinations>)> {
         self.scope.clone().run(|| {
             let mut destinations = None;
-            let reply = collect_and_write(self, write, &mut destinations)?;
+            let reply = collect_and_write(self, own, write, &mut destinations)?;
             Ok((reply, destinations))
         })
     }
 }
 
-/// [`Package::write`].
+/// [`Package::write_over`].
 fn collect_and_write(
     package: Package,
+    own: &OwnFiles,
     write: &mut dyn FnMut(&str, &[u8]) -> Result<()>,
     destinations: &mut Option<PackageDestinations>,
 ) -> Result<Value> {
@@ -947,10 +959,11 @@ fn collect_and_write(
             // Never replace the open document, a file it was read from when reading it left things
             // out, or a file it links to: the folder may be the document's own.
             let paths: Vec<String> = entries.iter().map(|(rel, _)| package_path(&root, rel).to_string_lossy().into_owned()).collect();
+            let ready = ReadyFiles::new(paths.iter().zip(&entries).map(|(path, (_, bytes))| (path.as_str(), bytes.as_slice(), ())));
             let lossy = lossy_sources.iter().flat_map(|source| source.files()).map(|f| f.file.clone());
             let sources: Vec<String> = std::iter::once(doc_path).chain(lossy).chain(copied_sources).collect();
             let unlisted = lossy_sources.into_iter().filter(|source| !source.lists_every_file()).collect();
-            let guard = PackageDestinations { paths: paths.iter().map(PathBuf::from).collect(), sources, unlisted };
+            let guard = PackageDestinations { paths: ready.paths().map(PathBuf::from).collect(), sources, unlisted };
             guard.check_remaining(0)?;
             check_replaceable(paths.iter().map(String::as_str))?;
             let check = guard.checking();
@@ -959,15 +972,14 @@ fn collect_and_write(
             if !replaced.is_empty() {
                 return Ok(replaces_reply(&replaced));
             }
-            for (rel, bytes) in &entries {
-                let path = package_path(&root, rel);
-                if let Some(dir) = path.parent() {
-                    create_dir(&dir.to_string_lossy())?;
-                }
+            ready.paths().try_for_each(|path| own.check(path))?;
+            let folders: BTreeSet<&str> = paths.iter().filter_map(|path| Path::new(path).parent()?.to_str()).collect();
+            let folders: Vec<&str> = folders.into_iter().collect();
+            ready.write(&folders, |path, bytes, ()| {
                 // Again right before the write: the path may lead to one of those files by now.
-                check(&path)?;
-                write(&path.to_string_lossy(), bytes)?;
-            }
+                check(Path::new(path))?;
+                write(path, bytes).map(|()| true)
+            })?;
             out["folder"] = json!(root.to_string_lossy());
         }
         None => {
@@ -983,6 +995,7 @@ fn collect_and_write(
 
 /// Source and destination names retained independently of collected file bytes.
 pub struct PackageDestinations {
+    /// In the order in which [`Package::write`] gives its files to the writer.
     paths: Vec<PathBuf>,
     sources: Vec<String>,
     /// Those that no longer list every file they protect: any other file that is there may be one.

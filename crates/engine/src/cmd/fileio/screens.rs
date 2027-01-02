@@ -27,9 +27,9 @@ use super::export_names::{check_reply, check_zip};
 use super::naming::{self, NameParts};
 use super::screens_last::first_folders;
 use super::{
-    ARTBOARD_PARAMS, ArtboardPick, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite,
-    check_replaceable, create_dir, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots,
-    writable, write_data_file,
+    ARTBOARD_PARAMS, ArtboardPick, FileSet, Format, LossySource, Note, ReplaceCheck, artboard_file_names_keeping_dots,
+    check_files_not_lossy_overwrite, check_replaceable, distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply,
+    unique_file_names_keeping_dots, writable, write_data_file,
 };
 
 mod covered;
@@ -1163,8 +1163,6 @@ struct Output {
     taken: std::collections::HashMap<String, String>,
     /// Each sub-folder as the first file in it spells it, by its [`fold`]ed name.
     folders: std::collections::HashMap<String, String>,
-    /// Sub-folders already made, by their [`fold`]ed names.
-    made: HashSet<String>,
     /// For each [`fold`]ed name asked for, the number to try next: many files given one name
     /// would otherwise try `-2`, `-3`… from the start each time.
     next: std::collections::HashMap<String, u64>,
@@ -1249,11 +1247,6 @@ impl Output {
     ) -> Result<()> {
         match folder {
             Some(dir) if !keep => {
-                if let Some((sub, _)) = name.rsplit_once('/')
-                    && self.made.insert(fold(sub))
-                {
-                    create_dir(&format!("{dir}/{sub}"))?;
-                }
                 let path = format!("{dir}/{name}");
                 // A cancel that came while the file was encoded writes nothing more.
                 vectorcraft_doc::cancel::check()?;
@@ -2060,9 +2053,12 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         }
         (None, Some(asks)) => Ok(asks),
         (None, None) => {
+            let own = super::OwnFiles::of(s);
+            export.targets().iter().try_for_each(|path| own.check(path))?;
             let mut collision = None;
             let reply = export.write(&mut |path, bytes| {
-                if collision.is_none() && !super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None)? {
+                let write = || super::access::write_export_file(path, bytes, s.replace_check.as_ref(), None);
+                if collision.is_none() && !own.replacing(path, write)? {
                     collision = Some(path.to_string());
                 }
                 Ok(())
@@ -2333,6 +2329,11 @@ impl ScreenExport {
     /// left things out, it makes and writes nothing, unless the params had `acknowledgeLoss` or
     /// the caller asks about that file itself ([`ScreenExport::keep_for_caller`]). A path that comes
     /// to lead to that file while the export is written stops it before `writer` gets that path.
+    ///
+    /// It makes and writes nothing either when a folder takes no new file and another file of the export would be
+    /// replaced. An export that stops with another error removes the new files that `writer` put in place
+    /// and the folders it made, unless a file was replaced before: the error then names each file that was replaced.
+    /// After a cancel the files that are finished stay.
     pub fn write(mut self, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
@@ -2367,8 +2368,21 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    let files = FileSet::default();
+    let writer = &mut |path: &str, bytes: &[u8]| files.write(path, bytes, || writer(path, bytes).map(|()| true)).map(drop);
+    encode_into(&files, export, writer).map_err(|e| {
+        if matches!(e, EngineError::Cancelled) {
+            files.keep_files();
+        }
+        files.give_up(e)
+    })
+}
+
+/// [`encode_and_write`] with the folders noted in `files`, where `writer` notes the files.
+fn encode_into(files: &FileSet, export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
+    let targets = export.targets();
     let ScreenExport {
         o,
         mut rows,
@@ -2386,7 +2400,8 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     let many_colors = share_pens(&mut rows, &items, base)?;
     let folder = o.folder.as_deref().filter(|f| !f.is_empty());
     if let Some(dir) = folder {
-        create_dir(dir)?;
+        files.make_folder(dir)?;
+        files.prepare(&targets)?;
     }
     let mut out = Output::sharing(o.zip);
     // The notes on the options, then the encoders' notes for every file, each once.
@@ -2924,12 +2939,16 @@ mod tests {
         }
     }
 
-    /// A hidden export folder is named by its name where a message is about it, and a root that
-    /// starts with the same text, or a longer path, stays whole.
+    /// A hidden export folder is named by its name where a message is about it, also more than once, and a root
+    /// that starts with the same text, or a longer path, stays whole.
     #[test]
     fn a_hidden_folder_is_named_by_its_name_in_a_message() {
         let f = "/work/out";
         let cases = [
+            (
+                "/work/out/c.png: disk full. Replaced: /work/out/a.png, /work/out/b.png, /work/outer/d.png",
+                "out/c.png: disk full. Replaced: out/a.png, out/b.png, /work/outer/d.png",
+            ),
             (
                 "automation path rejected: outside the write root /work/out/in: /work/out",
                 "automation path rejected: outside the write root /work/out/in: out",

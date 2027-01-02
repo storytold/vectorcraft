@@ -1058,6 +1058,16 @@ pub(crate) fn write_output(
     }
 }
 
+/// Writes `bytes`, an export of document `uid` that is encoded already, to `path`, a failure reported
+/// ([`write_reporting`]). When `path` leads to the document's own file, automation's export keeps a version that
+/// another program wrote, and the document knows the version written.
+pub(crate) fn write_made(app: &mut VectorcraftApp, uid: u64, path: &str, bytes: &[u8]) -> Result<(), String> {
+    let own = for_export(app, Some(uid), path, None)?;
+    let written = own.replacing(path, || write_reporting(app, path, bytes));
+    own.written_after(path, written.is_ok(), || Some(content_digest(bytes)));
+    written
+}
+
 /// File → Save as PDF: `document.exportPdf` with `params` (the Save PDF dialog's options), written
 /// to `path` (else a picked or suggested name) → `{path, bytes, warnings}`. With
 /// `viewAfterSaving`, the written file opens in the system viewer (not on the web, which
