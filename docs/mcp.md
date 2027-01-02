@@ -3799,7 +3799,8 @@ live when the recorded gain matches the filter's slope.
 
 In a kept list, every `url()` filter is kept and the CSS functions `blur()` and `drop-shadow()` become live effects.
 A step comes from the `<filter>` element whose region, color space, primitives and subregions it has on that object. If
-several elements fit that can draw differently, or document styles make the origin ambiguous, the list uses the fallback.
+several elements fit that can draw differently, more than 256 different elements nearly fit, or document styles make the
+origin ambiguous, the list uses the fallback.
 Import writes regions of later `url()` filters in user units when possible so they use the original art's bounds.
 It also resolves the first or only kept filter's region against the viewport when `filterUnits="userSpaceOnUse"` and
 any of `x`, `y`, `width`, or `height` is a percentage, has a unit, or is omitted. When `primitiveUnits` is
@@ -3813,7 +3814,10 @@ The approximation warning appears when the importer falls back to the nearest li
 including when that fallback leaves no effect.
 It can do this when a filter cannot be kept or when an alpha mask has a filter with a nonwhite shadow or glow
 that no live effect draws exactly. The warning also appears when a filter list needs more than four region cuts before
-its last filter. A filter that cannot be imported is left out and listed in `warnings`.
+its last filter. When more than 256 `<filter>` elements nearly fit a CSS function, import may be unable to tell whether
+one of them is its source. In that case it cuts the result to the region that the SVG reader gives the function, and the
+warning appears when this cut changes what the object paints. A filter that cannot be imported is left out and listed in
+`warnings`.
 A glow painted from the alpha of partly transparent art, not made solid, becomes a Drop Shadow with no offset, because
 an Outer Glow follows a solid silhouette.
 In a fallback, a blur that differs by direction gets an even blur, primitive cuts are dropped, a moved solid silhouette

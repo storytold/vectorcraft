@@ -253,6 +253,7 @@ fn write(
         xf: if opts.editor_markers { Affine::IDENTITY } else { Affine::translate((-rect.x0, -rect.y0)) },
         body: String::new(),
         defs: String::new(),
+        held: 0,
         classes: Vec::new(),
         class_text: 0,
         class_ids: HashMap::new(),
@@ -778,6 +779,9 @@ struct Writer<'a> {
     xf: Affine,
     body: String,
     defs: String,
+    /// The bytes of the written text that is in neither `body` nor `defs` yet. [`Writer::limit`]
+    /// counts them too.
+    held: usize,
     /// Unique CSS declaration blocks, in first-use order (used for deterministic output).
     classes: Vec<String>,
     /// The bytes in `classes`.

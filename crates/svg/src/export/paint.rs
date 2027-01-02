@@ -940,7 +940,7 @@ impl<'a> Writer<'a> {
         let id = self.fresh_id("pattern");
         let reach = std::mem::replace(&mut self.pattern_reach, nest + 1);
         let (pw, ph) = def.period();
-        let (saved_body, saved_xf, saved_depth) = (std::mem::take(&mut self.body), self.xf, self.depth);
+        let saved_xf = self.xf;
         // The instances around the painted object leave the tile as it is.
         let saved_instance_xf = std::mem::replace(&mut self.instance_xf, Affine::IDENTITY);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
@@ -965,22 +965,23 @@ impl<'a> Writer<'a> {
         let shared_masks = std::mem::take(&mut self.shared_masks);
         // The tile takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
         // The tile is its own picture: no knockout mask is around its art.
         let saved_levels = std::mem::take(&mut self.knockout_levels);
         let links = std::mem::take(&mut self.links);
-        self.shared_art(&id, true, |w| {
+        let content = self.shared_art(&id, true, |w| {
             let offsets = def.offsets_covering(Rect::new(0.0, 0.0, pw, ph));
             // Another object or copy in the tile can be below the art.
             w.lowest = offsets.len() == 1 && def.art.iter().filter(|a| !paints_nothing(a)).count() == 1;
-            for o in offsets {
-                w.xf = def.instance_xf(o);
-                for a in &def.art {
-                    w.node(a);
+            w.detached(3, |w| {
+                for o in offsets {
+                    w.xf = def.instance_xf(o);
+                    for a in &def.art {
+                        w.node(a);
+                    }
                 }
-            }
+            })
         });
         self.links = links;
         self.knockout_levels = saved_levels;
@@ -996,7 +997,6 @@ impl<'a> Writer<'a> {
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         self.knockout = knockout;
-        let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
         self.instance_xf = saved_instance_xf;
         self.stroke_instance_xf = saved_stroke_xf;
@@ -1005,7 +1005,6 @@ impl<'a> Writer<'a> {
         self.group_xf = saved_group_xf;
         self.outer_xf = saved_outer_xf;
         self.canvas_space.place = place;
-        self.depth = saved_depth;
         let head = format!(
             "<pattern id=\"{id}\" patternUnits=\"userSpaceOnUse\" width=\"{}\" height=\"{}\" patternTransform=\"{}\">",
             self.num(pw),

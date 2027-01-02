@@ -983,6 +983,64 @@ mod tests {
         assert!(written > limit && written < 3 * limit, "{written} of {whole} bytes for a limit of {limit}");
     }
 
+    /// Text that is put together before it goes into the file counts toward the limit: the art around a
+    /// pattern tile, an opacity mask or a symbol being written, and the elements of a knockout group.
+    #[test]
+    fn a_projection_past_the_limit_stops_inside_nested_art() {
+        use craft_geom::{Affine, Rect, shapes::rectangle};
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Knockout, Node, NodeKind, OpacityMask, PatternDef, Symbol, color::Paint, pattern::pattern_paint};
+
+        let row = |doc: &mut NativeDocument| {
+            let squares = (0..100).map(|i| {
+                let x = 10.0 + f64::from(i);
+                Arc::new(Node::path(doc.alloc_id(), rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Appearance::default_art()))
+            });
+            let squares = squares.collect();
+            Node::group(doc.alloc_id(), squares)
+        };
+        for nesting in ["pattern", "mask", "symbol", "knockout"] {
+            let mut doc = NativeDocument::new(1000.0, 1000.0);
+            let mut art = row(&mut doc);
+            // The last object of each row draws the row before it.
+            for level in 0..4 {
+                let (id, name) = (doc.alloc_id(), level.to_string());
+                let square = rectangle(Rect::new(200.0, 200.0, 900.0, 900.0));
+                let last = match nesting {
+                    "pattern" => {
+                        let tile = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+                        doc.patterns.push(PatternDef { tile, ..PatternDef::new(&name, vec![art.into()]) });
+                        Node::path(id, square, Appearance::basic(pattern_paint(&name), Paint::None, 0.0))
+                    }
+                    "mask" => Node::path(id, square, Appearance::default_art()).with_mask(Some(Box::new(OpacityMask::new(art, true)))),
+                    "symbol" => {
+                        doc.symbols.push(Symbol { name: name.clone(), art: art.into(), dynamic: false });
+                        Node::new(id, NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY })
+                    }
+                    _ => {
+                        art.opacity = 0.5;
+                        art
+                    }
+                };
+                art = row(&mut doc);
+                art.children_mut().unwrap().push(last.into());
+                if nesting == "knockout" {
+                    art.knockout = Knockout::On;
+                }
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, art).unwrap();
+
+            let whole = project(&doc).source.len();
+            assert_eq!(project_within(&doc, whole).map(|projection| projection.source.len()).ok(), Some(whole), "{nesting}");
+            assert_eq!(project_within(&doc, whole - 1).err(), Some(whole), "{nesting}");
+            // The limit holds more than one row. The rows put together for it are several times as long.
+            let limit = whole / 3;
+            let written = project_within(&doc, limit).err().unwrap();
+            assert!(written > limit && written < limit * 3 / 2, "{nesting}: {written} of {whole} bytes for a limit of {limit}");
+        }
+    }
+
     #[test]
     fn svg_source_id_limits_apply_only_to_new_ids() {
         let legacy = SOURCE.replace("mark", "café");

@@ -147,6 +147,7 @@ fn check_refuses_what_is_not_one_drawable_filter() {
 fn with_id_renames_only_the_filter() {
     let xml = r#"<filter id="Old" x="0"><feOffset result="Old"/></filter>"#;
     assert_eq!(with_id(xml, "New").as_deref(), Some(r#"<filter id="New" x="0"><feOffset result="Old"/></filter>"#));
+    assert_eq!(around_id(xml), Some((r#"<filter id=""#, r#"" x="0"><feOffset result="Old"/></filter>"#)));
     assert_eq!(with_id("<filter><feOffset/></filter>", "New"), None);
 }
 
@@ -1618,6 +1619,85 @@ fn a_filter_form_has_the_color_spaces_of_its_primitives() {
     let last_in_srgb = form("", srgb);
     let others = [form(linear, srgb), form("", ""), form(srgb, "")];
     assert_eq!(others.map(|written| last_in_srgb.has_color_spaces_of(&written)), [true, false, false]);
+}
+
+/// The sums that a filter on an object allows hold the sum of each filter that it can be there. The sums of filters
+/// with other numbers, and with the same numbers in another order, lie outside.
+#[test]
+fn the_sum_of_a_filter_form_tells_which_filters_one_on_an_object_can_be() {
+    let object = Rect::new(100.0, 50.0, 140.0, 70.0);
+    let form = |on_filter: &str, on_offset: &str| filter_form(&format!(r#"<filter id="a" {on_filter}><feOffset {on_offset}/></filter>"#)).unwrap();
+    // The default region on this object of 40 by 20, and an offset by a quarter of its width and a tenth of its height.
+    let region = r#"filterUnits="userSpaceOnUse" x="96" y="48" width="48" height="24""#;
+    let drawn = form(region, r#"dx="10" dy="2""#);
+    let in_box = |on_filter: &str, on_offset: &str| form(&format!(r#"primitiveUnits="objectBoundingBox" {on_filter}"#), on_offset);
+    let quarter = r#"dx="0.25" dy="0.1""#;
+    let units = Units { box_lengths: Some(true), box_region: Some(true), subregions: false };
+    for (on_filter, on_offset, expected) in [
+        ("", quarter, true),
+        ("", r#"dx="0.26" dy="0.1""#, false),
+        ("", r#"dx="-0.25" dy="0.1""#, false),
+        ("", r#"dx="0.1" dy="0.25""#, false),
+        (r#"x="-0.11""#, quarter, false),
+    ] {
+        let sum = in_box(on_filter, on_offset).sum(units);
+        assert_eq!(drawn.sums_of(units, object).contains(&sum), expected, "{on_filter} {on_offset}");
+    }
+    // The region and the lengths count only when they are among the numbers.
+    let (other_region, other_offset) = (in_box(r#"x="-0.11""#, quarter), in_box("", r#"dx="0.26" dy="0.1""#));
+    for (counted, expected) in [(Units { box_region: None, ..units }, [true, false]), (Units { box_lengths: None, ..units }, [false, true])] {
+        let sums = [&other_region, &other_offset].map(|written| written.sum(counted));
+        assert_eq!(sums.map(|sum| drawn.sums_of(counted, object).contains(&sum)), expected, "{counted:?}");
+    }
+    // So do the subregions. This one is 24 wide, which is 0.6 of the width of the object.
+    let cut = form(region, r#"dx="10" dy="2" x="96" y="48" width="24" height="24""#);
+    let all = Units { subregions: true, ..units };
+    let sums = ["0.6", "0.5"].map(|width| in_box("", &format!(r#"{quarter} width="{width}""#)).sum(all));
+    assert_eq!(sums.map(|sum| cut.sums_of(all, object).contains(&sum)), [true, false]);
+    // In user units the lengths are the same numbers on each object.
+    let user = Units { box_lengths: Some(false), box_region: Some(false), subregions: false };
+    let sums = ["10", "10.001"].map(|dx| form(region, &format!(r#"dx="{dx}" dy="2""#)).sum(user));
+    assert_eq!(sums.map(|sum| drawn.sums_of(user, object).contains(&sum)), [true, false]);
+    // The sides of a subregion are the same numbers there too.
+    let all_user = Units { subregions: true, ..user };
+    let sums = ["24", "24.1"].map(|width| form(region, &format!(r#"dx="10" dy="2" x="96" y="48" width="{width}" height="24""#)).sum(all_user));
+    assert_eq!(sums.map(|sum| cut.sums_of(all_user, object).contains(&sum)), [true, false]);
+    // No length is a fraction of a box without a width, so each filter can be the one on it.
+    let flat = Rect::new(100.0, 50.0, 100.0, 70.0);
+    assert_eq!(drawn.sums_of(units, flat), f64::NEG_INFINITY..=f64::INFINITY);
+    // The same is true of a box without a height when only the lengths count.
+    let lengths = Units { box_region: None, ..units };
+    let flat = Rect::new(0.0, 0.0, 1.5, 0.0);
+    assert_eq!(drawn.sums_of(lengths, flat), f64::NEG_INFINITY..=f64::INFINITY);
+    // The smallest offset of single precision, times 1.5, rounds to twice that offset.
+    let tiny = in_box("", r#"dx="1e-45""#);
+    let drawn = form(r#"primitiveUnits="userSpaceOnUse""#, r#"dx="2.8e-45""#);
+    let object = Rect::new(0.0, 0.0, 1.5, 1.5);
+    assert!(drawn.has_primitives_of(&tiny, Some((1.5, 1.5))));
+    assert!(drawn.sums_of(lengths, object).contains(&tiny.sum(lengths)));
+}
+
+/// Filters are of one kind when their primitives differ only in numbers that are lengths or sides.
+#[test]
+fn filter_forms_of_one_kind_differ_only_in_their_lengths() {
+    let form = |primitive: &str| filter_form(&format!(r#"<filter id="a">{primitive}</filter>"#)).unwrap();
+    let moved = form(r#"<feOffset dx="1" result="moved"/>"#);
+    for (primitive, same) in [
+        (r#"<feOffset dx="2" dy="3" width="5" result="moved"/>"#, true),
+        (r#"<feOffset dx="1" result="other"/>"#, false),
+        (r#"<feOffset dx="1" in="SourceAlpha" result="moved"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="1" result="moved"/>"#, false),
+    ] {
+        assert_eq!(form(primitive).kind() == moved.kind(), same, "{primitive}");
+    }
+    assert_eq!(["moved", "other"].map(|name| moved.has_result(name)), [true, false]);
+}
+
+/// A flood without opacity paints nothing, and usvg reads a primitive without an area as such a flood.
+#[test]
+fn a_filter_form_tells_which_primitives_paint_nothing() {
+    let xml = r#"<filter id="a"><feFlood flood-opacity="0"/><feOffset width="0" dx="1"/><feFlood/><feOffset dx="1"/></filter>"#;
+    assert_eq!(filter_form(xml).unwrap().clear, [true, true, false, false]);
 }
 
 #[test]
