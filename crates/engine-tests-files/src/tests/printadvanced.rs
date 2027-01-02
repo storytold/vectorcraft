@@ -751,8 +751,11 @@ fn a_picture_tells_of_an_incomplete_effect_when_a_scale_moves_the_stroke_into_th
         let object = super::rect(&mut s, 70.0, 20.0, 20.0, 20.0);
         s.edit("Set Up", |d, _| {
             let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0);
+            // The box that the export measures has room for the longest miter of a stroke with miter joins.
+            look.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
             let member = d.node_mut(object).unwrap();
-            member.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0).into();
+            member.appearance = look.into();
             member.appearance.effects = vec![absent];
             let mut members: Vec<Arc<Node>> = [outline, shown, object].iter().map(|id| d.remove(*id).unwrap()).collect();
             let path = Arc::make_mut(&mut members[0]);
