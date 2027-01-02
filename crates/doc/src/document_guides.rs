@@ -269,11 +269,13 @@ impl Document {
     /// point, except at the end of the edge that lies on that artboard's bottom or right edge, such
     /// as the point where both artboards' bottom edges meet; there the first (the last) holds it.
     pub fn artboard_holding(&self, p: Point, topmost: bool) -> Option<usize> {
-        let pick = |on: &dyn Fn(Rect) -> bool| {
-            let on = |i: &usize| self.artboards.get(*i).is_some_and(|a| on(a.rect));
-            let mut all = 0..self.artboards.len();
-            if topmost { all.rfind(on) } else { all.find(on) }
-        };
+        let all = 0..self.artboards.len();
+        if topmost { self.first_holding(all.rev(), p) } else { self.first_holding(all, p) }
+    }
+
+    /// [`Self::artboard_holding`]: the first of `among`, artboard indices, that holds `p`.
+    fn first_holding(&self, among: impl Iterator<Item = usize> + Clone, p: Point) -> Option<usize> {
+        let pick = |on: &dyn Fn(Rect) -> bool| among.clone().find(|i| self.artboards.get(*i).is_some_and(|a| on(a.rect)));
         pick(&|r| r.contains(p)).or_else(|| pick(&|r| artboard_holds(r, p)))
     }
 
@@ -282,14 +284,17 @@ impl Document {
     /// Bounds with no width or no height (a straight horizontal or vertical line) have no area, so
     /// for them the overlap is the length of the line on the artboard.
     pub fn artboard_for_bounds(&self, b: Rect) -> Option<usize> {
-        let c = b.center();
-        if let Some(i) = self.artboard_holding(c, false) {
+        self.owner_among(0..self.artboards.len(), b)
+    }
+
+    /// [`Self::artboard_for_bounds`] among the artboards `among`, in order, which hold every one that `b` meets.
+    pub(super) fn owner_among(&self, among: impl Iterator<Item = usize> + Clone, b: Rect) -> Option<usize> {
+        if let Some(i) = self.first_holding(among.clone(), b.center()) {
             return Some(i);
         }
         let (flat_x, flat_y) = (b.x1 - b.x0 <= 1e-9, b.y1 - b.y0 <= 1e-9);
         let mut best: Option<(usize, f64)> = None;
-        for (i, a) in self.artboards.iter().enumerate() {
-            let r = a.rect;
+        for (i, r) in among.filter_map(|i| Some((i, self.artboards.get(i)?.rect))) {
             let w = b.x1.min(r.x1) - b.x0.max(r.x0);
             let h = b.y1.min(r.y1) - b.y0.max(r.y0);
             if w < 0.0 || h < 0.0 {
@@ -340,36 +345,12 @@ impl Document {
         art
     }
 
-    /// Does artboard `index` take an object with geometric bounds `b` along when it moves, is
-    /// copied, cut or scaled? It does when the object lies wholly inside it (edges included, with
-    /// a millionth of a point for rounding), when it lies within the artboard's bleed and no other
-    /// artboard owns it, and when it overlaps the artboard and the artboard owns it by its center
-    /// or its largest overlap ([`Document::artboard_for_bounds`], #4479). A clip group is measured
-    /// by its clipping path. False for an index with no artboard.
-    pub fn artboard_takes(&self, index: usize, b: Rect) -> bool {
-        let Some(rect) = self.artboards.get(index).map(|a| a.rect) else { return false };
-        // 1. Wholly inside the artboard.
-        if Self::artboard_contains_bounds(rect, b) {
-            return true;
-        }
-        // 2. Within the artboard's bleed rectangle, when the document has a bleed.
-        if self.artboard_bleed_contains_bounds(rect, b) {
-            return self.artboard_for_bounds(b).is_none_or(|owner| owner == index);
-        }
-        // 3. Overlapping the artboard, which owns it.
-        let r = rect.inflate(1e-6, 1e-6);
-        if b.x1.min(r.x1) < b.x0.max(r.x0) || b.y1.min(r.y1) < b.y0.max(r.y0) {
-            return false;
-        }
-        self.artboard_for_bounds(b) == Some(index)
-    }
-
-    fn artboard_contains_bounds(rect: Rect, b: Rect) -> bool {
+    pub(super) fn artboard_contains_bounds(rect: Rect, b: Rect) -> bool {
         let r = rect.inflate(1e-6, 1e-6);
         b.x0 >= r.x0 && b.y0 >= r.y0 && b.x1 <= r.x1 && b.y1 <= r.y1
     }
 
-    fn artboard_bleed_contains_bounds(&self, rect: Rect, b: Rect) -> bool {
+    pub(super) fn artboard_bleed_contains_bounds(&self, rect: Rect, b: Rect) -> bool {
         self.setup.has_bleed() && Self::artboard_contains_bounds(self.setup.bleed_rect(rect), b)
     }
 
@@ -381,150 +362,6 @@ impl Document {
         self.artboard_for_bounds(b).or_else(|| {
             self.artboards.iter().position(|a| Self::artboard_contains_bounds(a.rect, b) || self.artboard_bleed_contains_bounds(a.rect, b))
         })
-    }
-
-    /// The art that goes with artboard `index` when it is duplicated or copied: the top-level
-    /// objects (children of layers and sublayers) it takes ([`Document::artboard_takes`]), with
-    /// symbol instances measured by their art. Locked and hidden objects and layers stay unless
-    /// `locked_and_hidden`.
-    pub fn art_with_artboard(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
-        if index >= self.artboards.len() {
-            return vec![];
-        }
-        let on_copy = |b: Rect| self.artboard_takes(index, b);
-        fn collect(n: &Node, s: &SymbolBoxes, on: &dyn Fn(Rect) -> bool, all: bool, out: &mut Vec<NodeId>) {
-            for c in n.children().into_iter().flatten().filter(|c| c.rides_with_artboard(all)) {
-                if c.is_layer() {
-                    collect(c, s, on, all, out);
-                } else if let Some(b) = c.geometric_bounds_with(s)
-                    && on(b)
-                {
-                    out.push(c.id);
-                }
-            }
-        }
-        let symbols = self.symbol_boxes();
-        let mut art = vec![];
-        for l in self.layers.iter().filter(|l| l.rides_with_artboard(locked_and_hidden)) {
-            collect(l, &symbols, &on_copy, locked_and_hidden, &mut art);
-        }
-        art
-    }
-
-    /// Does any artwork lie on `rect` (an artboard)? Artwork is any object under the layers,
-    /// hidden and locked ones and those on template layers included, whose visual bounds (symbol
-    /// instances measured by their art) meet `rect`; touching its edge counts. A group (not a clip
-    /// group) counts by its members, so one whose members sit on two other artboards leaves the one
-    /// between them empty. A clip group or clipping layer counts by its members inside its clip (and
-    /// by its clipping path where that paints). Guides (paths made into guides too) aren't artwork
-    /// (Delete Empty Artboards).
-    pub fn artboard_has_art(&self, rect: Rect) -> bool {
-        self.artboard_has_art_with(&self.symbol_boxes(), rect, &|_, _, _, _| false)
-    }
-
-    /// As [`Self::artboard_has_art`], with a brush occupancy check taking the node, its clipping
-    /// role, the area to check, and whether the answer must be exact.
-    pub fn artboard_has_art_with(&self, symbols: &SymbolBoxes, rect: Rect, brush: &dyn Fn(&Node, bool, Rect, bool) -> bool) -> bool {
-        self.art_meets(symbols, rect, true, brush)
-    }
-
-    /// Is there a rect in `rects` (artboards) with no artwork on it, by [`Document::artboard_has_art`]?
-    /// The symbols are measured once for all of them. A first pass rules art out by a quick box
-    /// (paths and compound paths: their control points grown by the farthest their strokes reach),
-    /// so a rect away from every path is found without measuring along any; only when every rect
-    /// may hold art is each one measured.
-    pub fn any_artboard_without_art(&self, rects: impl IntoIterator<Item = Rect>) -> bool {
-        self.any_artboard_without_art_with(&self.symbol_boxes(), rects, &|_, _, _, _| false)
-    }
-
-    /// As [`Self::any_artboard_without_art`], including the brush bounds supplied by the caller.
-    pub fn any_artboard_without_art_with(
-        &self,
-        symbols: &SymbolBoxes,
-        rects: impl IntoIterator<Item = Rect>,
-        brush: &dyn Fn(&Node, bool, Rect, bool) -> bool,
-    ) -> bool {
-        let rects: Vec<Rect> = rects.into_iter().collect();
-        rects.iter().any(|r| !self.art_meets(symbols, *r, false, brush)) || rects.iter().any(|r| !self.art_meets(symbols, *r, true, brush))
-    }
-
-    /// [`Document::artboard_has_art`] of `rect` when `exact`. Otherwise whether art may lie on it:
-    /// paths and compound paths count when their quick box meets it, so a false answer is exact and
-    /// a true one may not be.
-    fn art_meets(&self, symbols: &SymbolBoxes, rect: Rect, exact: bool, brush: &dyn Fn(&Node, bool, Rect, bool) -> bool) -> bool {
-        // As in `art_on_artboard`: a millionth of a point covers rounding at the edges.
-        let rect = rect.inflate(1e-6, 1e-6);
-        fn meets(b: Option<Rect>, r: Rect) -> bool {
-            b.is_some_and(|b| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1)
-        }
-        /// A box that holds the visual bounds of a path, or of a compound path of paths, found
-        /// without measuring along its shape: its control points' box grown by the farthest its
-        /// strokes reach ([`crate::Appearance::outset`], as in [`Node::reach_bounds`]), with a
-        /// margin for rounding. None for other objects, and when the reach is not finite.
-        fn quick_box(c: &Node) -> Option<Rect> {
-            let b = match &c.kind {
-                NodeKind::Path { path, .. } => path.control_bounds()?,
-                NodeKind::Compound { children, .. } => children.iter().try_fold(None, |acc, m| {
-                    let NodeKind::Path { path, .. } = &m.kind else { return None };
-                    Some(craft_geom::union_opt(acc, path.control_bounds()))
-                })??,
-                _ => return None,
-            };
-            let o = c.appearance.outset();
-            let o = o * (1.0 + 1e-9) + 1e-6;
-            o.is_finite().then(|| b.inflate(o, o))
-        }
-        /// Does `c`'s visual box meet `rect`? Without `exact`, a quick box that meets it answers yes.
-        fn art_box_meets(c: &Node, s: &SymbolBoxes, rect: Rect, exact: bool) -> bool {
-            match quick_box(c).map(|b| meets(Some(b), rect)) {
-                Some(false) => false,
-                Some(true) if !exact => true,
-                _ => meets(c.visual_bounds_with(s), rect),
-            }
-        }
-        fn has(c: &Node, s: &SymbolBoxes, rect: Rect, exact: bool, brush: &dyn Fn(&Node, bool, Rect, bool) -> bool) -> bool {
-            match &c.kind {
-                NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                    let Some((clip, mut rest)) = crate::split_clipping_path(children) else { return false };
-                    let paint = clip.clip_paint();
-                    if (paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()) && art_box_meets(clip, s, rect, exact) {
-                        return true;
-                    }
-                    if brush(clip, true, rect, exact) {
-                        return true;
-                    }
-                    if brush(c, false, rect, exact) {
-                        return true;
-                    }
-                    if !exact {
-                        // The part of `rect` inside the clip's box lies inside `rect`.
-                        return rest.any(|m| has(m, s, rect, false, brush));
-                    }
-                    // The members show only inside the clip's box.
-                    let Some(b) = clip.clip_box(Some(s)).filter(|b| b.overlaps(rect)) else { return false };
-                    let inside = b.intersect(rect);
-                    rest.any(|m| has(m, s, inside, true, brush))
-                }
-                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-                    brush(c, false, rect, exact) || children.iter().any(|m| has(m, s, rect, exact, brush))
-                }
-                NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
-                _ => art_box_meets(c, s, rect, exact) || brush(c, false, rect, exact),
-            }
-        }
-        self.layers.iter().any(|l| has(l, symbols, rect, exact, brush))
-    }
-
-    /// The art that moves, scales or is cut with artboard `index`: [`Document::art_with_artboard`],
-    /// the art partly on it included, without the objects on another locked artboard, which stay
-    /// unless `locked_and_hidden`, as locked art does.
-    pub fn art_moving_with(&self, index: usize, locked_and_hidden: bool) -> Vec<NodeId> {
-        let mut art = self.art_with_artboard(index, locked_and_hidden);
-        let locks = self.locked_artboards_except(index);
-        if !locked_and_hidden && !locks.is_empty() {
-            art.retain(|id| !self.node(*id).is_some_and(|n| locks.holds(n)));
-        }
-        art
     }
 
     /// Managed screen print marks on the first tagged top-level layer, with their recorded

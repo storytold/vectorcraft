@@ -2034,12 +2034,17 @@ impl LiveBrushes {
         (out, Self { before, after: LIVE_BRUSHES_LEFT.get() })
     }
 
+    /// Did the measure take nothing while some was left? It then made no brush art, and its result
+    /// stands for any count.
+    pub(crate) fn took_nothing(self) -> bool {
+        self.before == self.after && self.before.is_some_and(|left| left > 0)
+    }
+
     /// Does the kept result stand for a measure made now? If so, this takes from the count what that
     /// measure would. The room left for brush art depends on the count, so the count has to be what it
-    /// was before the kept measure. A measure that took nothing while some was left made no brush art,
-    /// and its result stands for any count.
+    /// was before the kept measure, unless that measure [took nothing](Self::took_nothing).
     pub(crate) fn take_again(self) -> bool {
-        if self.before == self.after && self.before.is_some_and(|left| left > 0) {
+        if self.took_nothing() {
             return true;
         }
         let same = LIVE_BRUSHES_LEFT.get() == self.before;

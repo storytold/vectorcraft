@@ -1658,13 +1658,13 @@ fn count_artboard_pass() {
 }
 
 /// The artboards Delete Empty Artboards deletes: those with no artwork
-/// ([`Document::artboard_has_art`]) that aren't locked, but artboard 1 when every artboard is one
+/// ([`Document::artboards_have_art`]) that aren't locked, but artboard 1 when every artboard is one
 /// of them (a document keeps one, as Delete Artboards keeps artboard 1).
 pub(crate) fn empty_artboards(d: &Document) -> Vec<usize> {
     let symbols = d.symbol_boxes();
-    let mut empty: Vec<usize> = vectorcraft_render::with_path_brush_hits(&symbols, |brush| {
-        d.artboards.iter().enumerate().filter(|(_, a)| !a.locked && !d.artboard_has_art_with(&symbols, a.rect, brush)).map(|(i, _)| i).collect()
-    });
+    let (boards, rects): (Vec<usize>, Vec<Rect>) = d.artboards.iter().enumerate().filter(|(_, a)| !a.locked).map(|(i, a)| (i, a.rect)).unzip();
+    let has_art = vectorcraft_render::with_path_brush_hits(&symbols, |brush| d.artboards_have_art(&symbols, &rects, brush));
+    let mut empty: Vec<usize> = boards.into_iter().zip(has_art).filter(|(_, has)| !has).map(|(i, _)| i).collect();
     if empty.len() == d.artboards.len() {
         empty.retain(|&i| i != 0);
     }
@@ -1833,10 +1833,12 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
     // artboard was deleted is ordinary art.
     let boards: HashSet<u32> = movers.iter().filter_map(|i| d.artboards.get(*i).map(|a| a.id)).collect();
     let reserved: HashSet<NodeId> = super::addons::screen_marks_owners(d).into_iter().filter(|(_, o)| boards.contains(o)).map(|(id, _)| id).collect();
+    let scalers: Vec<usize> = edits.iter().filter(|e| e.fit.is_some()).map(|e| e.index).collect();
+    let mut scaled = d.arts_moving_with(&scalers, all).into_iter();
     for (e, own) in edits.iter_mut().zip(moved) {
         let art = match own {
             Some(art) => art,
-            None if e.fit.is_some() => d.art_moving_with(e.index, all).into_iter().filter(|id| !reserved.contains(id)).collect(),
+            None if e.fit.is_some() => scaled.next().unwrap_or_default().into_iter().filter(|id| !reserved.contains(id)).collect(),
             None => vec![],
         };
         e.art = art.into_iter().filter(|id| taken.insert(*id)).collect();
@@ -1948,7 +1950,7 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
         super::panelcmds::refuse_locked(d, &indices)?;
     }
     let mut fits = vec![];
-    // One renderer measures every artboard: each 3D solid is built once.
+    // One renderer measures every artboard: each object is measured and each 3D solid built once.
     let mut renderer = vectorcraft_render::Renderer::new();
     let without_templates = d.without_template_sublayers();
     let shown = without_templates.with_open_fills_hidden();
@@ -1956,9 +1958,10 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let (opened, warning) = super::rasterfx::with_opened_clip_warning(open);
     let done = warning.map_or(Value::Null, |warning| json!({ "warning": warning }));
     let art: &Document = opened.as_ref().unwrap_or(&*shown);
-    for i in unlocked {
-        let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
-        if let Some(b) = renderer.art_bounds_on(art, was) {
+    let boards: Vec<(usize, Rect)> = unlocked.into_iter().filter_map(|i| Some((i, art.artboards.get(i)?.rect))).collect();
+    let rects: Vec<Rect> = boards.iter().map(|(_, was)| *was).collect();
+    for ((i, was), b) in boards.into_iter().zip(renderer.art_bounds_on_each(art, &rects)) {
+        if let Some(b) = b {
             // At least 1 pt a side, as `rect_from` makes Artboard Options' sizes.
             fits.push((i, was, Rect::new(b.x0, b.y0, b.x0 + b.width().max(1.0), b.y0 + b.height().max(1.0))));
         }

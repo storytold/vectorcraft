@@ -483,6 +483,10 @@ pub struct Renderer {
     /// Each is kept with the brush art its measure made. They hold the pieces' brush art, so all go
     /// when placed files are read or let go, or the fonts or the plug-ins change.
     pub(crate) pass_pieces: PtrMap<usize, frame::PiecesEntry>,
+    /// The bounds of the objects in each layer measured for Fit to Artwork Bounds, by the layer, sorted
+    /// so that the ones on an artboard are found without going through the layer: kept for a pass
+    /// over artboards, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_layers: PtrMap<usize, Arc<encode::LayerBoxes>>,
     /// The brush art bounds of the objects measured for Fit to Artwork Bounds, by the object: kept
     /// for a pass over artboards, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_brushes: encode::KeptBrushArt,

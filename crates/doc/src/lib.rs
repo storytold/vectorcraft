@@ -16,8 +16,12 @@ pub use art_bounds::KeptArtBounds;
 #[doc(hidden)]
 pub use art_bounds::visual_boxes_measured;
 pub use art_trees::{ArtTrees, same_art_exactly};
+mod artboard_art;
+pub use artboard_art::BrushOn;
 pub mod assets;
 pub mod blend;
+mod boxes;
+pub use boxes::Boxes;
 pub mod brush_room;
 pub mod cancel;
 pub mod canvas;
