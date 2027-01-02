@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -1159,6 +1159,101 @@ impl HeldArt {
     }
 }
 
+/// `doc` with each placed document as a group of the art that a picture or a file shows for it
+/// ([`Document::placed_as_groups_awaiting_faces`]), for the checks that look at objects one by one. That is the art
+/// of the file, or the preview stored for one that cannot be read. Strokes name the brushes of their own file
+/// ([`vectorcraft_brush::with_placed_brushes`]). Hidden objects in the layers that `hidden` leaves out are taken out first,
+/// so that the files placed in them are not read. Where `hidden` lets a file hold hidden objects, this leaves out those
+/// of the placed files, which no file holds. When the groups would hold more than [`PlacedCounts::MOST`] objects, the
+/// placed documents stay, with their files read, and [`stored_art`] gives the art of each.
+pub(super) fn with_placed_as_groups(doc: &Document, hidden: HiddenArtwork) -> Cow<'_, Document> {
+    let scoped = if hidden != HiddenArtwork::Included && doc.has_placed() {
+        let (mut shown, mut masks) = (doc.clone(), ChangedMasks::default());
+        shown.layers = doc.layers.iter().filter_map(|n| shown_node_with_masks(n, hidden, &mut masks)).collect();
+        Cow::Owned(vectorcraft_brush::with_placed_brushes(&shown).into_owned())
+    } else {
+        vectorcraft_brush::with_placed_brushes(doc)
+    };
+    let read = match scoped.with_placed_art() {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(read) => Some(read),
+    };
+    let Some(mut out) = read else { return scoped };
+    if hidden != HiddenArtwork::Omitted {
+        for (key, art) in out.placed_art() {
+            let shown = shown_node(&art, HiddenArtwork::Omitted).unwrap_or_else(|| Arc::new(Node::group(art.id, vec![])));
+            if !Arc::ptr_eq(&shown, &art) {
+                out.set_placed_art(&key, shown);
+            }
+        }
+    }
+    let mut counts = PlacedCounts { doc: &out, art: vec![], files: HashMap::new(), masks: HashMap::new() };
+    let fits = out.art_roots().try_fold(PlacedCounts::MOST, |left, root| left.checked_sub(counts.added(root))).is_some();
+    if fits {
+        out.placed_as_groups_awaiting_faces();
+        vectorcraft_render::effects::settle_document_pieces(&mut out);
+    }
+    Cow::Owned(out)
+}
+
+/// How many objects groups of their art in place of the placed documents of `doc` would add.
+struct PlacedCounts<'a> {
+    doc: &'a Document,
+    /// The art counted, which keeps the addresses in `masks` in use.
+    art: Vec<Arc<Node>>,
+    /// The objects in the art of each file, by key, with those of the files placed in it. A file that is being counted
+    /// has the largest count, so that one placed in itself does not fit.
+    files: HashMap<String, usize>,
+    /// What the art of each opacity mask adds. Objects can share a mask.
+    masks: HashMap<*const Node, usize>,
+}
+
+impl PlacedCounts<'_> {
+    /// The most objects that the groups of one document may add.
+    const MOST: usize = 200_000;
+
+    fn added(&mut self, n: &Node) -> usize {
+        let mut count = if let NodeKind::PlacedDocument(p) = &n.kind { self.in_file(&p.key) } else { 0 };
+        if let Some(mask) = n.extras().mask.as_deref() {
+            let key = Arc::as_ptr(&mask.art);
+            let in_mask = self.masks.get(&key).copied().unwrap_or_else(|| self.added(&mask.art));
+            self.masks.insert(key, in_mask);
+            count = count.saturating_add(in_mask);
+        }
+        for child in n.children().into_iter().flatten() {
+            count = count.saturating_add(self.added(child));
+        }
+        count
+    }
+
+    fn in_file(&mut self, key: &str) -> usize {
+        if let Some(count) = self.files.get(key) {
+            return *count;
+        }
+        self.files.insert(key.to_owned(), usize::MAX);
+        let mut count = 1;
+        if let Some(art) = self.doc.placed_art_of(key) {
+            count = art.count_with_masks().saturating_add(self.added(&art));
+            self.art.push(art);
+        }
+        self.files.insert(key.to_owned(), count);
+        count
+    }
+}
+
+/// The art that the layers of `doc` draw with from elsewhere in a file that holds `held`, once each: the art of the
+/// brushes of their strokes ([`DrawnResources::brushes`]) and that of the placed files that [`with_placed_as_groups`]
+/// leaves placed.
+fn stored_art(doc: &Document, held: HeldArt) -> Vec<Arc<Node>> {
+    if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && doc.placed_resource_documents().next().is_none() {
+        return vec![];
+    }
+    let DrawnResources { brushes: mut art, files, .. } = resources_in_file(doc, held);
+    let files: BTreeSet<String> = files.into_iter().collect();
+    art.extend(files.iter().filter_map(|key| doc.placed_art_of(key)).filter_map(|n| shown_node(&n, HiddenArtwork::Omitted)));
+    art
+}
+
 /// The objects of `nodes` whose ids are not in `ids`, in their plain groups and layers. A group or layer
 /// with an appearance of its own, or another object, that is in `ids` is left out whole.
 fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
@@ -1226,11 +1321,16 @@ fn has_plain_look(n: &Node) -> bool {
 /// the members together ([`members_map`](vectorcraft_render::effects::preview::members_map)). Template layers,
 /// also those in symbols and pattern tiles, give no reason, and neither do 3D effects that the file does not show
 /// ([`without_unseen_faces`]), symbols, patterns and brushes that the art does not draw with
-/// ([`resources_in_file`]), the fills that Don't Fill Open Paths leaves out and the art of placed files.
+/// ([`resources_in_file`]) and the fills that Don't Fill Open Paths leaves out. The art of a placed file counts as that of
+/// a group does ([`with_placed_as_groups`]), and a placed document that shows its saved preview gives no reason.
 pub(super) fn shaded_faces_warnings(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt) -> Vec<String> {
     let regions = areas.unwrap_or_default();
+    if areas.is_some() && regions.is_empty() {
+        return vec![];
+    }
+    let doc = &*with_placed_as_groups(doc, held.hidden);
     // Finding the art over the regions measures every object, so a document without such an effect skips it.
-    if (areas.is_some() && regions.is_empty()) || !holds_rendered_effects(doc) {
+    if !holds_rendered_effects(doc) {
         return vec![];
     }
     let crop = ArtboardCrop::Shown { masked: held.masks, elsewhere: MembersElsewhere::FacesOut };
@@ -1263,7 +1363,9 @@ fn empty_non_printing_layers(doc: &mut Document, held: HeldArt) -> Option<Docume
         vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || holds_unprinted_art(n));
         found
     };
-    let in_brushes = vectorcraft_brush::library(doc).iter().any(|brush| brush.art().into_iter().any(unprinted_in));
+    let in_brush = |brush: &vectorcraft_brush::Brush| brush.art().into_iter().any(unprinted_in);
+    let in_brushes = vectorcraft_brush::library(doc).iter().any(in_brush)
+        || vectorcraft_brush::mounted_libraries(doc).any(|(_, brushes)| brushes.values().any(in_brush));
     if !in_brushes && !doc.any_node(holds_unprinted_art) {
         return None;
     }
@@ -1378,11 +1480,10 @@ impl PrintedTree<'_> {
     }
 }
 
-/// What the layers of `doc` draw ([`drawn_resources`]) in a file that holds `held`. What objects at 0% opacity and
-/// placed files use does not count.
+/// What the layers of `doc` draw ([`drawn_resources`]) in a file that holds `held`. What objects at 0% opacity use does
+/// not count.
 fn resources_in_file(doc: &Document, held: HeldArt) -> DrawnResources {
     let mut art = doc.clone();
-    art.edit_nodes_where(|n| matches!(n.kind, NodeKind::PlacedDocument(_)), |n| n.kind = NodeKind::Group { children: vec![], clip: false });
     if !held.masks {
         art.edit_nodes_where(|n| n.extras().mask.is_some(), |n| n.extras_mut().mask = None);
     }
@@ -1408,16 +1509,19 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
     doc
 }
 
-/// Can an object of `doc` have a 3D effect in Rendered mode ([`can_render`]), or one in the art of its stored brushes?
+/// Can an object of `doc` have a 3D effect in Rendered mode ([`can_render`]), or one in the art of its stored brushes, of
+/// the placed files that it has read or of their brushes?
 pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
-    let in_brushes = || {
+    let holds = |art: &Node| {
         let mut found = false;
-        for art in vectorcraft_brush::library(doc).iter().flat_map(vectorcraft_brush::Brush::art) {
-            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || can_render(n));
-        }
+        vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || can_render(n));
         found
     };
-    doc.any_node(can_render) || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && in_brushes()
+    let in_brush = |brush: &vectorcraft_brush::Brush| brush.art().into_iter().any(holds);
+    doc.any_node(can_render)
+        || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) && vectorcraft_brush::library(doc).iter().any(in_brush)
+        || doc.placed_art().iter().any(|(_, art)| holds(art))
+        || vectorcraft_brush::mounted_libraries(doc).any(|(_, brushes)| brushes.values().any(in_brush))
 }
 
 /// `doc` with each tree of `art` as a symbol, and with an instance of each symbol in one group in front.
@@ -1445,16 +1549,14 @@ fn shaded_faces_warnings_in(shown: &Document, held: HeldArt) -> Vec<String> {
 
     let faces_in = |art: &Document| without_unseen_faces(&with_rendered_instances(art), held);
     let mut drawn = faces_in(shown);
-    // The art of a brush counts as that of a symbol with an instance outside every group does.
-    if drawn.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
-        let mut brushes = resources_in_file(&drawn, held).brushes;
-        if !held.non_printing {
-            let mut tree = PrintedTree { doc: &drawn, held, roots: HashMap::new(), images: vec![] };
-            brushes = brushes.iter().map(|art| tree.printed_root(art, false)).collect();
-        }
-        if !brushes.is_empty() {
-            drawn = faces_in(&with_art_as_symbols(shown.clone(), brushes));
-        }
+    // This art counts as that of a symbol with an instance outside every group does.
+    let mut stored = stored_art(&drawn, held);
+    if !held.non_printing {
+        let mut tree = PrintedTree { doc: &drawn, held, roots: HashMap::new(), images: vec![] };
+        stored = stored.iter().map(|art| tree.printed_root(art, false)).collect();
+    }
+    if !stored.is_empty() {
+        drawn = faces_in(&with_art_as_symbols(shown.clone(), stored));
     }
     let shown = with_drawn_definitions(drawn, held);
     // Each tree of art with whether it is the layers.
@@ -1523,6 +1625,7 @@ pub(crate) fn note_shaded_faces(doc: &Document, areas: Option<&[craft_geom::Rect
 /// [`note_shaded_faces`] for a file that holds `held` of all the art of `doc`, also of its template layers, as an
 /// editing copy for other apps does ([`HeldArt::editing_copy`]).
 pub(super) fn note_all_shaded_faces(doc: &Document, held: HeldArt, warnings: &mut Vec<String>) {
+    let doc = &*with_placed_as_groups(doc, held.hidden);
     if holds_rendered_effects(doc) {
         add_each(warnings, shaded_faces_warnings_in(&shown_art(&with_rendered_instances(doc), &[], held.hidden), held));
     }
@@ -1562,7 +1665,8 @@ fn held_art_over(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt, el
 /// group outside its clipping path do not count. Neither do the effects of a member that its group draws outside the
 /// area, unless an effect of the group reads the members together ([`MembersElsewhere::EffectsOff`]). Objects at 0%
 /// opacity do not count in a picture that leaves them out ([`leave_out_clear_art`]). The art of a brush counts for the
-/// strokes that draw with it. `None` checks the whole document, and an empty list no art ([`Encoded::areas`]).
+/// strokes that draw with it, and the art of a placed file as that of a group ([`with_placed_as_groups`]). `None` checks
+/// the whole document, and an empty list no art ([`Encoded::areas`]).
 ///
 /// [`leaves_drawn_effect_incomplete`]: vectorcraft_render::effects::leaves_drawn_effect_incomplete
 pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom::Rect]>, held: HeldArt, warnings: &mut Vec<String>) {
@@ -1573,19 +1677,19 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     }
     let shows = || {
         let doc = &*doc.without_template_sublayers();
-        let scoped = vectorcraft_brush::with_placed_brushes(doc);
+        let scoped = with_placed_as_groups(doc, held.hidden);
         let shows_in = |regions: &[craft_geom::Rect]| {
             let mut shown = held_art_over(&scoped, regions, held, MembersElsewhere::EffectsOff);
             if !held.clear {
                 leave_out_clear_art(&mut shown);
             }
-            let brush_art = with_brush_art(&shown, held);
+            let stored = with_stored_art(&shown, held);
             // A bake counts the patterns and symbols of every brush in the library, also of those that no stroke uses.
             let incomplete = |mut doc: Document| {
                 doc.unknown.remove(vectorcraft_brush::DOC_KEY);
                 probing_bake(|| leaves_drawn_effect_incomplete(&doc, held.written_layers()))
             };
-            incomplete(shown) || brush_art.is_some_and(incomplete)
+            incomplete(shown) || stored.is_some_and(incomplete)
         };
         areas.map_or_else(|| shows_in(&[]), |areas| areas.chunks(1).any(shows_in))
     };
@@ -1702,14 +1806,10 @@ fn with_effects_off(n: &Node) -> Node {
     n
 }
 
-/// `doc` with the art of the brushes that its strokes draw with, in a file that holds `held`. `None` when no
-/// stroke draws with such a brush.
-fn with_brush_art(doc: &Document, held: HeldArt) -> Option<Document> {
-    if !doc.unknown.contains_key(vectorcraft_brush::DOC_KEY) {
-        return None;
-    }
-    let brushes = resources_in_file(doc, held).brushes;
-    (!brushes.is_empty()).then(|| with_art_as_symbols(doc.clone(), brushes))
+/// `doc` with the [`stored_art`] that its layers draw with, in a file that holds `held`. `None` when there is none.
+fn with_stored_art(doc: &Document, held: HeldArt) -> Option<Document> {
+    let stored = stored_art(doc, held);
+    (!stored.is_empty()).then(|| with_art_as_symbols(doc.clone(), stored))
 }
 
 /// Whether baking the `written` art of `doc` for a vector file leaves an effect incomplete ([`probing_bake`]).

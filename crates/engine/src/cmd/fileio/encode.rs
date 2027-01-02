@@ -2250,14 +2250,16 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
 /// for from `base`.
 pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
     let doc = &*doc.without_edit_modes();
+    // The encoders of these formats are given the document without the files it links to. The art of those files counts.
+    let prepares = prepares_its_files(format) && !matches!(format, "ai" | "ait") && enc.areas.as_ref().is_none_or(|areas| !areas.is_empty());
+    let full = (prepares && (before.left_incomplete() || places_files(doc))).then(|| crate::cmd::place::document::full_documents(doc, base).0);
+    let _reads = full.as_deref().map(Document::use_prepared_placed_reads);
+    let doc = full.as_deref().unwrap_or(doc);
     let before = if matches!(format, "ai" | "ait") {
         before.incomplete_effects_over(doc, Some(&[]), enc.held)
     } else if before.left_incomplete() {
-        // The encoders of these formats are given the document without the files it links to.
-        let full = prepares_its_files(format).then(|| crate::cmd::place::document::full_documents(doc, base).0);
-        let full = full.as_deref().unwrap_or(doc);
-        let _reads = full.use_prepared_placed_reads();
-        before.incomplete_effects_over(full, enc.areas.as_deref(), enc.held)
+        let _reads = full.is_none().then(|| doc.use_prepared_placed_reads());
+        before.incomplete_effects_over(doc, enc.areas.as_deref(), enc.held)
     } else {
         before
     };
@@ -2280,6 +2282,20 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
             super::export::note_shaded_faces(drawn, *areas, enc.held, &mut enc.warnings);
         }
     }
+}
+
+/// Does the art of `doc`, or that of its stored brushes, hold a placed document?
+fn places_files(doc: &Document) -> bool {
+    let places = |n: &Node| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| {
+            found = found || matches!(c.kind, NodeKind::PlacedDocument(_));
+        });
+        found
+    };
+    doc.any_node(|n| matches!(n.kind, NodeKind::PlacedDocument(_)))
+        || doc.unknown.contains_key(vectorcraft_brush::DOC_KEY)
+            && vectorcraft_brush::library(doc).iter().flat_map(vectorcraft_brush::Brush::art).any(places)
 }
 
 /// A copy of `doc` with `layers` in place of its own.
