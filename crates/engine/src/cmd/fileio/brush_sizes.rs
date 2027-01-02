@@ -2,16 +2,17 @@
 //! Rendered mode draws its shaded faces when its image is too large, which depends on the size and the angle of the
 //! object, so the check for that ([`super::export`]) looks at the copy of each tile that needs the largest image.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath};
+use craft_geom::{Affine, BezPath, Rect};
 use vectorcraft_brush::{Brush, BrushLookup};
-use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_render::effects::rendered::{can_render, estimated_pixels};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, StrokeLayer, Symbol, SymbolBoxes};
+use vectorcraft_render::effects::rendered::{can_render, estimated_pixels, estimated_pixels_of_box};
 use vectorcraft_render::effects::{Carry, GeomContext, apply_geometry_bez_carrying, has_geometry};
 
 use super::super::clipboard::resources::ArtUsers;
@@ -106,11 +107,41 @@ fn tile_of(piece: &Node) -> Option<usize> {
     marked.break_value()
 }
 
+/// What a symbol shows of 3D effects in Rendered mode.
+struct InSymbol<'a> {
+    /// The objects in its art that can draw such an effect.
+    objects: Vec<&'a Node>,
+    /// The symbols that its art shows such an effect through, each with where the instance places it.
+    symbols: Vec<(Affine, &'a Symbol)>,
+    /// How many objects and anchors a copy measures: those of `objects`, and one for each of `symbols`.
+    size: usize,
+    /// The object with the largest image when the symbol is drawn at its own size, also one in another symbol.
+    largest: Cell<Option<Boxed<'a>>>,
+}
+
+/// An object with a 3D effect in Rendered mode that counts as if its art filled its box.
+#[derive(Clone, Copy)]
+struct Boxed<'a> {
+    object: &'a Node,
+    bounds: Rect,
+    /// Where the symbol places the object.
+    at: Affine,
+}
+
+impl Boxed<'_> {
+    /// About how many pixels its image needs where `to` places the symbol ([`estimated_pixels_of_box`]).
+    fn pixels(&self, doc: &Document, to: Affine) -> f64 {
+        estimated_pixels_of_box(doc, self.object, self.bounds, to * self.at)
+    }
+}
+
 /// The largest copy that strokes draw of each tile of the brushes with a 3D effect in Rendered mode: the one for which
 /// such an effect needs the image with the most pixels.
 pub(super) struct BrushSizes<'a> {
     rendered: RenderedBrushes<'a>,
     symbols: SymbolBoxes<'a>,
+    /// Each symbol looked at ([`Self::in_symbol`]).
+    in_symbols: RefCell<HashMap<*const Symbol, Rc<InSymbol<'a>>>>,
     marked: HashMap<*const Brush, Marked>,
     /// The place of each tile in `largest`.
     places: HashMap<Tile, usize>,
@@ -118,7 +149,7 @@ pub(super) struct BrushSizes<'a> {
     largest: Vec<(f64, Arc<Node>)>,
     /// How many objects and anchors the copies made from now on may have.
     left: usize,
-    /// How many objects and anchors of symbols may be looked at from now on for the copies that show them.
+    /// How many objects and anchors in symbols may be measured from now on for the copies that show them.
     left_in_symbols: usize,
 }
 
@@ -132,6 +163,7 @@ impl<'a> BrushSizes<'a> {
         Self {
             rendered: RenderedBrushes::of(doc),
             symbols: doc.symbol_boxes(),
+            in_symbols: RefCell::default(),
             marked: HashMap::new(),
             places: HashMap::new(),
             largest: vec![],
@@ -140,25 +172,76 @@ impl<'a> BrushSizes<'a> {
         }
     }
 
-    /// About how many pixels the largest image needs that a 3D effect in Rendered mode draws in `art` where `to` places it
-    /// ([`estimated_pixels`]), also in the symbols that it shows. `depth` is how many symbols `art` is in. `left` counts down
-    /// the objects and anchors of the symbols looked at, and no other symbol counts once it is 0.
-    fn pixels(&self, art: &Node, to: Affine, depth: usize, left: &mut usize) -> f64 {
-        let (doc, mut most) = (self.rendered.doc, 0.0_f64);
-        walk_drawn(art, (depth > 0, Around::default()), &mut SeenMasks::new(), &mut |n, _| {
-            most = most.max(estimated_pixels(doc, &self.symbols, n, to));
-            if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
-                && depth < vectorcraft_doc::MAX_DEPTH
-                && *left > 0
-                && self.rendered.shown_by_others(n)
-                && let Some(symbol) = self.symbols.symbol(symbol)
-            {
-                *left = left.saturating_sub(vectorcraft_brush::piece_size(&symbol.art));
-                if *left > 0 {
-                    most = most.max(self.pixels(&symbol.art, to * *xf, depth + 1, left));
-                }
+    /// Where `n` places its symbol, and the symbol, when `n` is an instance that shows a 3D effect in Rendered mode.
+    fn shown_symbol(&self, n: &Node) -> Option<(Affine, &'a Symbol)> {
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } if self.rendered.shown_by_others(n) => Some((*xf, self.symbols.symbol(symbol)?)),
+            _ => None,
+        }
+    }
+
+    /// What `symbol` shows. Its art is looked at once for all copies. `depth` is how many symbols its art is in.
+    fn in_symbol(&self, symbol: &'a Symbol, depth: usize) -> Rc<InSymbol<'a>> {
+        let key = std::ptr::from_ref(symbol);
+        if let Some(found) = self.in_symbols.borrow().get(&key) {
+            return found.clone();
+        }
+        let (mut objects, mut symbols) = (vec![], vec![]);
+        walk_drawn(&symbol.art, (true, Around::default()), &mut SeenMasks::new(), &mut |n, _| {
+            if can_render(n) {
+                objects.push(n);
+            }
+            symbols.extend(self.shown_symbol(n));
+        });
+        let size = objects.iter().fold(symbols.len(), |size, n| size.saturating_add(vectorcraft_brush::piece_size(n)));
+        let found = Rc::new(InSymbol { objects, symbols, size, largest: Cell::new(None) });
+        // A symbol that shows itself finds this entry.
+        self.in_symbols.borrow_mut().insert(key, found.clone());
+        let own = found.objects.iter().filter_map(|&object| {
+            let bounds = object.visual_bounds_with(&self.symbols)?;
+            Some(Boxed { object, bounds, at: Affine::IDENTITY })
+        });
+        let inner = found.symbols.iter().filter(|_| depth < vectorcraft_doc::MAX_DEPTH).filter_map(|&(xf, symbol)| {
+            let largest = self.in_symbol(symbol, depth + 1).largest.get()?;
+            Some(Boxed { at: xf * largest.at, ..largest })
+        });
+        let pixels = |boxed: &Boxed<'_>| boxed.pixels(self.rendered.doc, Affine::IDENTITY);
+        found.largest.set(own.chain(inner).max_by(|a, b| pixels(a).total_cmp(&pixels(b))));
+        found
+    }
+
+    /// The most pixels that an image of one of `objects` needs where `to` places them ([`estimated_pixels`]).
+    fn most_pixels(&self, objects: &[&Node], to: Affine) -> f64 {
+        objects.iter().map(|n| estimated_pixels(self.rendered.doc, &self.symbols, n, to)).fold(0.0, f64::max)
+    }
+
+    /// About how many pixels the largest image needs that a 3D effect in Rendered mode draws in `piece`, also in the symbols
+    /// that it shows. `left` counts down the objects and anchors measured in symbols ([`Self::pixels_in_symbol`]).
+    fn pixels(&self, piece: &Node, left: &mut usize) -> f64 {
+        let mut most = 0.0_f64;
+        walk_drawn(piece, (false, Around::default()), &mut SeenMasks::new(), &mut |n, _| {
+            most = most.max(self.most_pixels(&[n], Affine::IDENTITY));
+            if let Some((xf, symbol)) = self.shown_symbol(n) {
+                most = most.max(self.pixels_in_symbol(symbol, xf, 1, left));
             }
         });
+        most
+    }
+
+    /// The same in the art of `symbol` where `to` places it. `depth` is how many symbols that art is in. A symbol with more
+    /// objects and anchors to measure than `left` counts with the box of one object ([`InSymbol::largest`]).
+    fn pixels_in_symbol(&self, symbol: &'a Symbol, to: Affine, depth: usize, left: &mut usize) -> f64 {
+        let found = self.in_symbol(symbol, depth);
+        let Some(rest) = left.checked_sub(found.size) else {
+            return found.largest.get().map_or(0.0, |boxed| boxed.pixels(self.rendered.doc, to));
+        };
+        *left = rest;
+        let mut most = self.most_pixels(&found.objects, to);
+        if depth < vectorcraft_doc::MAX_DEPTH {
+            for &(xf, symbol) in &found.symbols {
+                most = most.max(self.pixels_in_symbol(symbol, to * xf, depth + 1, left));
+            }
+        }
         most
     }
 
@@ -195,7 +278,7 @@ impl<'a> BrushSizes<'a> {
             let Some(tile) = tile_of(&piece) else { continue };
             found.insert(tile);
             let Some(piece) = shown_node(&Arc::new(piece), HiddenArtwork::Omitted) else { continue };
-            let pixels = self.pixels(&piece, Affine::IDENTITY, 0, &mut left);
+            let pixels = self.pixels(&piece, &mut left);
             match self.places.entry((key, tile)) {
                 Entry::Vacant(place) => {
                     place.insert(self.largest.len());
@@ -274,5 +357,47 @@ impl<'a> BrushTiles<'a> {
         let mut art = self.art;
         art.extend(self.sizes.into_iter().flat_map(|sizes| sizes.largest).map(|(_, piece)| piece));
         art
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::shapes;
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_render::effects::{EXTRUDE, new_effect};
+
+    use super::*;
+
+    /// A bar of 40 by 4 pt with a 3D effect seen from the front, in a symbol and in a symbol of that symbol. Each copy has the
+    /// size and the angle at which its instance draws the bar, also when no more objects may be measured. At 144 ppi a point
+    /// has two pixels in each direction.
+    #[test]
+    fn a_copy_of_a_symbol_has_a_size_when_no_more_may_be_measured() {
+        let instance = |symbol: &str, xf| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+        let mut bar = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 4.0)), Appearance::default());
+        let render = json!({"mode": "rendered", "resolution": 144});
+        let from_the_front = json!({"rotationX": 0, "rotationY": 0, "rotationZ": 0, "depth": 5, "render": render});
+        bar.appearance.effects = vec![new_effect(EXTRUDE, &from_the_front).unwrap()];
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, art) in [("Bar", bar), ("Twice as Large", instance("Bar", Affine::scale(2.0)))] {
+            doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let sizes = BrushSizes::of(&doc);
+        // Turned by 30°, the bar is 36.6 pt wide and 23.5 pt high.
+        let turned = Affine::rotate(30_f64.to_radians());
+        for (symbol, xf, columns, rows) in [
+            ("Bar", Affine::IDENTITY, 80.0, 8.0),
+            ("Bar", Affine::scale(3.0), 240.0, 24.0),
+            ("Bar", turned, 74.0, 47.0),
+            ("Twice as Large", Affine::scale(0.5), 80.0, 8.0),
+            ("Twice as Large", turned, 147.0, 94.0),
+        ] {
+            for limit in [BrushSizes::MOST, 0] {
+                let mut left = limit;
+                let pixels = sizes.pixels(&instance(symbol, xf), &mut left);
+                assert_eq!(pixels, columns * rows, "{symbol} at {xf:?}, {limit} objects and anchors may be measured");
+            }
+        }
     }
 }

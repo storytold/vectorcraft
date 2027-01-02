@@ -611,7 +611,7 @@ pub(super) type SeenMasks = HashSet<(*const Node, bool)>;
 /// root of a mask or a symbol, and `around` is what the objects around `n` can change. The art of a mask that objects
 /// share is visited once where it can be resized and once where it can't. `masks` holds those visited, for one walk over
 /// trees that all stay in memory.
-pub(super) fn walk_drawn(n: &Node, (root, around): (bool, Around), masks: &mut SeenMasks, visit: &mut impl FnMut(&Node, Around)) {
+pub(super) fn walk_drawn<'n>(n: &'n Node, (root, around): (bool, Around), masks: &mut SeenMasks, visit: &mut impl FnMut(&'n Node, Around)) {
     if n.is_ruler_guide() || (!root && !around.blend && n.opacity <= 0.0) {
         return;
     }

@@ -588,7 +588,7 @@ fn too_large_in_brush(kind: fn(Node) -> vectorcraft_brush::BrushKind, side: f64,
 }
 
 /// Takes the square `id` out of `d` and gives it a 3D effect whose image has 2400 ppi.
-fn raised(d: &mut Document, id: NodeId) -> Node {
+fn raised_square(d: &mut Document, id: NodeId) -> Node {
     let mut art = Arc::unwrap_or_clone(d.remove(id).unwrap());
     art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     art.appearance.effects = image();
@@ -596,9 +596,9 @@ fn raised(d: &mut Document, id: NodeId) -> Node {
     art
 }
 
-/// Takes the square `id` out of `d` for the art of the brush "Raised" ([`raised`]).
+/// Takes the square `id` out of `d` for the art of the brush "Raised" ([`raised_square`]).
 fn store_raised(d: &mut Document, id: NodeId, kind: fn(Node) -> vectorcraft_brush::BrushKind) {
-    let art = raised(d, id);
+    let art = raised_square(d, id);
     vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Raised".into(), kind: kind(art) }]);
 }
 
@@ -665,7 +665,7 @@ fn an_export_checks_the_copy_of_brush_art_that_needs_the_largest_image() {
                 })
                 .collect();
             s.edit("Set Up", |d, _| {
-                let mut art = raised(d, id);
+                let mut art = raised_square(d, id);
                 for (angle, degrees) in [("rotationX", 0), ("rotationY", 0), ("rotationZ", 45)] {
                     art.appearance.effects[0].params[angle] = json!(degrees);
                 }
@@ -683,6 +683,45 @@ fn an_export_checks_the_copy_of_brush_art_that_needs_the_largest_image() {
             let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
             assert_eq!(told(&reply, TOO_LARGE), want, "{case} brush, strokes of {strokes:?}");
         }
+    }
+}
+
+/// Each copy of a symbol in the art of a brush counts, also after copies of a symbol with a path of 50,000 anchors beside its
+/// 3D object. At 2400 ppi, an image of 20 pt is not too large and one of 200 pt is.
+#[test]
+fn an_export_checks_each_copy_of_a_large_symbol_in_the_art_of_a_brush() {
+    use craft_geom::{PathData, Point, SubPath};
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    // The length and the weight of each line. The first has four copies of 20 pt, 4 pt apart, and the second copies of 200 pt.
+    for (lines, want) in [(vec![(16.0, 1.0)], 0), (vec![(16.0, 1.0), (60.0, 10.0)], 1)] {
+        let (mut s, _) = squares();
+        let id = super::rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+        let drawn: Vec<(NodeId, f64)> = lines
+            .iter()
+            .map(|(across, width)| {
+                let line = s.execute("shape.line", &json!({"x1": 0, "y1": 50, "x2": across, "y2": 50})).unwrap();
+                (NodeId(line["id"].as_u64().unwrap()), *width)
+            })
+            .collect();
+        s.edit("Set Up", |d, _| {
+            let square = raised_square(d, id);
+            let points: Vec<Point> = (0..50_000).map(|i| Point::new(f64::from(i) / 2500.0, f64::from(i % 20))).collect();
+            let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let path = Node::path(d.alloc_id(), PathData::single(SubPath::polyline(&points, true)), black);
+            let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(path), Arc::new(square)]));
+            d.symbols.push(Symbol { name: "Large".into(), art, dynamic: false });
+            let art = Node::new(id, NodeKind::SymbolInstance { symbol: "Large".into(), xf: Affine::IDENTITY });
+            let kind = BrushKind::Scatter(Scatter { art, spacing: (20.0, 20.0), ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Raised".into(), kind }]);
+            for (line, width) in &drawn {
+                d.node_mut(*line).unwrap().appearance = raised_stroke(*width).into();
+            }
+            Ok(())
+        })
+        .unwrap();
+        let reply = s.execute("document.export", &json!({"format": "svg"})).unwrap();
+        assert_eq!(told(&reply, TOO_LARGE), want, "strokes of {lines:?}");
     }
 }
 

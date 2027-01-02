@@ -168,23 +168,34 @@ fn possible_renders(n: &Node, revolves: bool) -> impl Iterator<Item = &Effect> {
 /// turns the outline and the depth of the object, and no solid is built: perspective, bevels and shadows do not count. It
 /// can be more than an image can have, and is 0 when none of these effects can draw in that mode ([`can_render`]).
 pub fn estimated_pixels(doc: &Document, symbols: &SymbolBoxes, n: &Node, to: Affine) -> f64 {
+    estimated_pixels_in(doc, n, |view| n.bounds_in_frame(symbols, view * to, true))
+}
+
+/// [`estimated_pixels`] for art of `n` that fills the box `bounds`, which takes no longer for an object with many anchors.
+/// It is too high for art that leaves the corners of its box empty.
+pub fn estimated_pixels_of_box(doc: &Document, n: &Node, bounds: Rect, to: Affine) -> f64 {
+    estimated_pixels_in(doc, n, |view| Some((view * to).transform_rect_bbox(bounds)))
+}
+
+/// [`estimated_pixels`] with `bounds` for the box of the art as a view turns it.
+fn estimated_pixels_in(doc: &Document, n: &Node, bounds: impl Fn(Affine) -> Option<Rect>) -> f64 {
     let revolves = super::builds_revolve(n);
-    let size = |frame: Affine| n.bounds_in_frame(symbols, frame, true).map_or((0.0, 0.0), |b| (b.width(), b.height()));
+    let size = |view: Affine| bounds(view).map_or((0.0, 0.0), |b| (b.width(), b.height()));
     let pixels = |fx: &Effect| {
         let Some(settings) = crate::render_settings(&fx.id, &fx.params) else { return 0.0 };
         let p = crate::merged_params(&fx.id, &fx.params);
         let (width, height) = if revolves {
             // The turn about an upright axis at the side of the outline draws each of its points as a circle.
             let options = crate::revolve::options_of(&fx.id, &p);
-            let ([x, y, z], (across, down)) = (options.view_axes(), size(to));
+            let ([x, y, z], (across, down)) = (options.view_axes(), size(Affine::IDENTITY));
             let diameter = 2.0 * (across + options.offset.max(0.0));
             (diameter * x.x.hypot(z.x) + down * y.x.abs(), diameter * x.y.hypot(z.y) + down * y.y.abs())
         } else {
             let [x, y, z] = super::view_options(&p).axes();
-            let (width, height) = size(Affine::new([x.x, x.y, y.x, y.y, 0.0, 0.0]) * to);
+            let (width, height) = size(Affine::new([x.x, x.y, y.x, y.y, 0.0, 0.0]));
             let mut depth = num(&p, "depth", 0.0).abs();
             if fx.id == super::INFLATE {
-                let (options, (across, down)) = (super::inflate_options(&p), size(to));
+                let (options, (across, down)) = (super::inflate_options(&p), size(Affine::IDENTITY));
                 depth += options.volume / 100.0 * across.min(down) * if options.both_sides { 2.0 } else { 1.0 };
             }
             (width + depth * z.x.abs(), height + depth * z.y.abs())
