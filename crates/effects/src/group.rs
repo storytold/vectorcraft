@@ -53,9 +53,9 @@ use crate::touching::{TooManyEdges, close_gaps, close_shape_gaps, joining_precis
 mod clipped;
 mod three_d;
 pub(crate) use three_d::{
-    art_members, draw_placed_three_d, drawn_mask_follows, draws_as_member, ends_paths_only, keeping_three_d_members, limiting_dropped_work,
-    mask_shows_faces, measured_bounds, measuring_beside_members, source_member, stays, take_measured_art, taken_from_around,
-    with_three_d_members_drawn,
+    art_members, draw_placed_three_d, drawn_mask_follows, draws_as_member, ends_paths_only, instance_shows_faces, keeping_three_d_members,
+    limiting_dropped_work, mask_shows_faces, measured_bounds, measuring_beside_members, places_faces, source_member, stays, take_measured_art,
+    taken_from_around, with_three_d_members_drawn,
 };
 pub use three_d::{
     counting_three_d_members, draw_three_d_on_page, drawing_three_d_members, draws_member_solids, evaluate_container_unprojected,

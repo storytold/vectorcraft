@@ -790,7 +790,7 @@ pub(super) enum EffectImages {
 impl EffectImages {
     /// Whether an image or a halftone of an export of `d` draws the members of `n`, or its own fills and
     /// strokes.
-    fn sample(self, d: &Document, n: &Node) -> bool {
+    pub(super) fn sample(self, d: &Document, n: &Node) -> bool {
         use super::rasterfx::{bakes_whole, raster_fx, tiny_svg_image, tiny_svg_paint_image};
 
         if vectorcraft_render::effects::addons::halftone::has_halftone(n) {

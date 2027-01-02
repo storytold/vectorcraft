@@ -1286,7 +1286,8 @@ pub(super) fn encode_carrying(
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
-/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// its writer and why its 3D effects draw their shaded faces ([`super::export::note_all_shaded_faces`]).
+/// `embed_profiles`: whether it has the document's assigned profile in it. Colors are
 /// worked out in the document's own spaces, whichever document is in front.
 pub(super) fn editor_data(
     cmd: &str,
@@ -1302,7 +1303,9 @@ pub(super) fn editor_data(
         effect_pixels: true,
     };
     let spaces = crate::cmd::colormgmt::doc_cms(doc);
-    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
+    let (data, mut lost) = cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))?;
+    super::export::note_all_shaded_faces(doc, super::HeldArt::editing_copy(), &mut lost);
+    Ok((data, lost))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
@@ -1473,6 +1476,11 @@ fn encode_carrying_at(
     let left_out = if blend_steps_in_copy { left_out } else { left_out.blend_steps_over(&art, &shown, hidden) };
     let lost = super::super::rasterfx::left_out_warnings(left_out, notes.iter().map(|n| n.text.as_str()));
     notes.extend(lost.into_iter().map(Note::loss));
+    // With stroke trimming on, the pages hold only the objects that meet their exact area, as in write_pages.
+    let paged = super::export::trim_raster_export_source(&art, &regions);
+    for w in super::export::shaded_faces_warnings(&paged, Some(&shown), held_art(&set, hidden)) {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {

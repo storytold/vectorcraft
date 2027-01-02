@@ -96,8 +96,10 @@ pub struct Encoded {
     /// What joins the file's stem and the artboard name when there is a file per artboard
     /// (default `-`; EPS uses `_`, as the reference app names them).
     pub joiner: Option<&'static str>,
-    /// The areas of the document the files show, for the checks of their type's fonts and of the
-    /// linked files they draw from previews; `None`: the whole of it.
+    /// The areas of the document whose objects the files hold, for the checks of their type's fonts, of the
+    /// linked files they draw from previews, of incomplete effects and of shaded 3D faces; `None`: the whole
+    /// of it. The area of an image is that of its whole pixels. The area of an EPS page includes the 1 pt
+    /// around it, unless stroke trimming crops the art to the page.
     pub(super) areas: Option<Vec<Rect>>,
     /// The art the files can hold besides shown objects, for the incomplete-effect check.
     pub(super) held: super::HeldArt,
@@ -2237,10 +2239,14 @@ pub(super) fn encode_native_to(doc: &Document, f: &Format, p: &Value, base: Link
 
 /// Add to the warnings of `enc`, the files of `doc` in the format `format`, those for what baking its art
 /// left out since `before` ([`crate::cmd::rasterfx::left_out_warnings`]). An effect left incomplete
-/// counts in the art that the files hold: a writer bakes the whole document. The encoders of `.ai` files
-/// give that warning themselves, for the pages and the editing copy they write. The document's links are
-/// looked for from `base`.
+/// counts in the art that the files hold: a writer bakes the whole document. 3D effects in that art that
+/// draw their shaded faces and not their image add the reason ([`super::export::note_shaded_faces`]),
+/// but not for a text file, which holds no art. The layer records of a PSD hold its hidden layers too
+/// ([`Encoded::layer_art`]). The encoders of `.ai` files give both warnings
+/// themselves, for the pages and the editing copy they write. The art on the temporary layer of opacity mask
+/// or symbol editing is in none of the files. The document's links are looked for from `base`.
 pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: &str, base: LinkBase<'_>, before: crate::cmd::rasterfx::LeftOut) {
+    let doc = &*doc.without_edit_modes();
     let before = if matches!(format, "ai" | "ait") {
         before.incomplete_effects_over(doc, Some(&[]), enc.held)
     } else if before.left_incomplete() {
@@ -2253,6 +2259,19 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
         before
     };
     crate::cmd::rasterfx::note_left_out(before, &mut enc.warnings);
+    if !matches!(format, "ai" | "ait" | "txt") {
+        // The layer records draw all of the shown art.
+        let records = (!enc.layer_art.is_empty()).then(|| with_layers(doc, enc.layer_art.clone()));
+        super::export::note_shaded_faces(records.as_ref().unwrap_or(doc), enc.areas.as_deref(), enc.held, &mut enc.warnings);
+    }
+}
+
+/// A copy of `doc` with `layers` in place of its own.
+fn with_layers(doc: &Document, layers: Vec<Arc<Node>>) -> Document {
+    let mut copy = doc.clone();
+    copy.layers = layers;
+    copy.drop_lookup_cache();
+    copy
 }
 
 /// What `encode` makes of `doc` in the format `f`, with the warnings about what drawing it left out
@@ -2558,11 +2577,14 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 held = held.saturating_add(u64::from(width) * u64::from(height));
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));
             }
+            // What the pixels of each image show.
+            let mut areas = Vec::with_capacity(images.len());
             for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 vectorcraft_doc::cancel::progress(done as u64, total, &format!("Rendering artboard {} of {total}", done + 1));
                 settings.ppi = ppi;
                 let scale = settings.scale();
+                let area = vectorcraft_render::pixel_area(region, scale);
                 if let Some(limit) = requested_scale.and_then(passed_limit) {
                     let dimension = match size {
                         Some(ScreenSize::Width(requested)) => Some(("width", requested, width, "wide")),
@@ -2596,7 +2618,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 vectorcraft_doc::cancel::check()?;
                 let (bytes, report) = file.map_err(EngineError::Other)?;
                 if let Some(report) = report {
-                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, region, &report.art));
+                    psd_fonts.extend(crate::cmd::fonts::psd_fonts(doc, area, &report.art));
                     lost_blends.extend(report.lost.into_iter().filter(|l| seen_blends.insert(l.id)).map(|l| l.name));
                     enc.layer_art.extend(report.art);
                 }
@@ -2610,6 +2632,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let bytes =
                     if format == RasterFormat::Png && settings.jpeg.embed_icc { vectorcraft_render::encode::png::with_srgb(bytes) } else { bytes };
                 enc.files.push((Some(b), bytes));
+                areas.push(area);
             }
             if enc.files.is_empty() {
                 return Err(bad(C, "the document has no artboard"));
@@ -2621,7 +2644,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             }
             enc.warnings.extend(lost_blends_warning(&lost_blends));
             enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(psd_fonts));
-            enc.areas = Some(regions);
+            enc.areas = Some(areas);
             return Ok(enc);
         }
         _ => return Err(bad(C, format!("no encoder for {} yet", f.label))),

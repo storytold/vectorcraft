@@ -629,13 +629,15 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
             };
             // Colors are worked out in the document's own spaces, whichever document is in front.
             let spaces = crate::cmd::colormgmt::doc_cms(doc);
-            let editing = cms::with_active(spaces, || vectorcraft_eps::eps_editing_data(&filled.without_edit_modes(), &options, region));
+            let held = filled.without_edit_modes();
+            let editing = cms::with_active(spaces, || vectorcraft_eps::eps_editing_data(&held, &options, region));
             let (editing, warnings) = editing.map_err(|e| bad(C, e))?;
             for w in warnings {
                 if !enc.warnings.contains(&w) {
                     enc.warnings.push(w);
                 }
             }
+            super::export::note_all_shaded_faces(&held, super::HeldArt::editing_copy(), &mut enc.warnings);
             carries_editing = true;
             Some(editing)
         } else {
@@ -693,7 +695,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, Some(&shown), super::export::HiddenArtwork::Omitted));
     // Without the native document, the file holds no placed document.
     enc.warnings.extend(not_included.into_iter().filter(|_| carries_native));
-    enc.areas = Some(regions);
+    enc.areas = Some(shown);
     Ok(enc)
 }
 

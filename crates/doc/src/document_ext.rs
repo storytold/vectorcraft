@@ -592,11 +592,12 @@ impl Document {
     /// Does `wants` hold for a node anywhere in the document's art ([`Self::art_roots`]) or its
     /// opacity masks?
     pub fn any_node(&self, wants: impl Fn(&Node) -> bool) -> bool {
-        let mut any = false;
-        for root in self.art_roots() {
-            crate::swatches::walk_with_masks(root, &mut |n| any |= wants(n));
-        }
-        any
+        let mut seen = HashSet::new();
+        self.art_roots().any(|root| {
+            let mut found = false;
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| found = found || wants(n));
+            found
+        })
     }
 
     /// Change with `f` every node for which `wants` holds, anywhere in the document's art (as
