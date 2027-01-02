@@ -495,6 +495,8 @@ pub(crate) fn as_srgb_png(img: impl Into<image::DynamicImage>, ppi: Option<(f64,
 
     let RasterImage { blob, width, height, .. } = as_png(img, None, ppi)?;
     let mut png = std::sync::Arc::unwrap_or_clone(blob.bytes);
+    // A large PNG fills its memory exactly, and there can be no room for a second one.
+    png.try_reserve_exact(SRGB_CHUNK.len()).map_err(err)?;
     drop(png.splice(HEADER_LEN..HEADER_LEN, SRGB_CHUNK));
     stored(png, "image/png", (width, height), ppi)
 }
