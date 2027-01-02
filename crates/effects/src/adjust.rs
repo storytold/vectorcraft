@@ -1046,6 +1046,7 @@ type SharedCopy = (ColorMap, bool, Option<String>);
 /// The encoded bytes of an embedded image and its recent copies in insertion order.
 type SharedCopies = (Arc<Vec<u8>>, VecDeque<SharedCopy>);
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The cache for the outermost [`sharing_recolored_images`] call, keyed by the address of each
     /// image's encoded bytes. Each entry holds those bytes.

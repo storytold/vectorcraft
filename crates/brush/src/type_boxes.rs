@@ -25,6 +25,7 @@ struct Measured {
     bytes: usize,
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static MEASURED: RefCell<VecDeque<Measured>> = const { RefCell::new(VecDeque::new()) };
     #[cfg(test)]

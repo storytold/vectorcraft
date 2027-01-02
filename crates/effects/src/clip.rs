@@ -17,6 +17,7 @@ use crate::warp_pieces::mask_dims;
 /// not combined yet are left out ([`overlap_of`]).
 const MAX_REFUSED_OVERLAPS: usize = 12;
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Whether [`overlap_of`] left out a member since [`clips_partly`] cleared this.
     static PARTIAL_OVERLAP: Cell<bool> = const { Cell::new(false) };

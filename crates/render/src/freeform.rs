@@ -19,6 +19,7 @@ use vello_cpu::{Pixmap, RenderContext};
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// Grids by [`key`], within [`lru::FREEFORM_BUDGET`], least recently used first out.
     static GRIDS: RefCell<FrameCache<u64, Arc<Pixmap>>> = RefCell::new(FrameCache::new(lru::FREEFORM_BUDGET, usize::MAX));

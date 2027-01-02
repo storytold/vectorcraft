@@ -42,6 +42,7 @@ pub struct CopiesMade {
     pub cut: bool,
 }
 
+// Not carried: one call sets it and reads it, on one thread.
 std::thread_local! {
     static ROOM: Cell<Option<Room>> = const { Cell::new(None) };
 }

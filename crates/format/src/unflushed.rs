@@ -32,6 +32,7 @@ impl Unflushed {
 
 thread_local! {
     /// The writes noted for the [`noting_unflushed`] that runs on this thread.
+    // Not carried: the thread that saves writes the files itself, and one call sets and reads this around it.
     static NOTED: RefCell<Option<Vec<Unflushed>>> = const { RefCell::new(None) };
 }
 

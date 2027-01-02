@@ -417,6 +417,7 @@ fn live_objects_hold_images(n: &Node) -> bool {
 /// each group and layer with a fill of its own at the end of a path.
 const PAINT_KEPT: usize = 64;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The shapes [`image_paint`] keeps, the latest first.
     static PAINTED: RefCell<Vec<Evaluated<Painted>>> = const { RefCell::new(Vec::new()) };
@@ -673,6 +674,7 @@ fn holds_placed(doc: &Document, n: &Node) -> bool {
     placed
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The evaluations [`live_art`] keeps, the latest first.
     static EVALUATED: RefCell<Vec<Evaluated<Vec<Node>>>> = const { RefCell::new(Vec::new()) };
@@ -929,6 +931,7 @@ const DRAWN_SOURCES_KEPT: usize = 8 * LIVE_KEPT_SIZE;
 /// id. The art of a symbol has the same ids in every instance.
 type DrawnKey = (u64, NodeId);
 
+// Not carried: a hit test sets them and reads them, on one thread.
 thread_local! {
     /// The placement of the art being tested: 0 in the document itself ([`Placement`]).
     static PLACEMENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1053,6 +1056,7 @@ impl DrawnStore {
     }
 }
 
+// Not carried: a cache, and the switch of the hit test that leaves it out.
 thread_local! {
     /// The boxes and the art that [`drawn`] and [`drawn_art`] keep, by object.
     static DRAWN: RefCell<DrawnStore> = RefCell::default();
@@ -1086,6 +1090,7 @@ impl Drop for DrawnOff {
     }
 }
 
+// Not carried: a hit test sets it and reads it, on one thread.
 thread_local! {
     /// Whether a clipping path is being tested ([`InMask`]).
     static IN_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1109,6 +1114,7 @@ impl Drop for InMask {
     }
 }
 
+// Not carried: a hit test sets it and reads it, on one thread.
 thread_local! {
     /// While an [`InteriorProbe`] lives, whether a leaf tested without
     /// [`HitOptions::unfilled_interiors`] would have been hit inside an unfilled closed path with
@@ -1584,6 +1590,7 @@ fn live_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// repeat and envelope with geometry effects in it that it passes.
 const LIVE_REACH_KEPT: usize = 256;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The boxes [`live_reach`] keeps, the latest first.
     static LIVE_REACH: RefCell<Vec<Evaluated<Option<Rect>>>> = const { RefCell::new(Vec::new()) };
@@ -1858,6 +1865,7 @@ pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: Hi
     hit_leaf(&shown, p, hiding, &symbols).is_some() && ancestor_clips_contain(doc, id, p, opt)
 }
 
+// Not carried: a hit test sets it and reads it, on one thread.
 thread_local! {
     /// The objects whose own opacity, blend mode and mask do not count ([`AroundHidden`]), each with
     /// whether it erases the hidden object instead of holding it.
@@ -2519,6 +2527,7 @@ struct PlacedBlend {
     transforms: Vec<craft_geom::Affine>,
 }
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The blends [`placed_blend`] keeps, the latest first: each as stored, with its placed keys
     /// and transforms and the size the entry counts against [`LIVE_KEPT_SIZE`].
@@ -2849,6 +2858,7 @@ fn edits_contents(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Envelope { editing: true, .. })
 }
 
+// Not carried: a hit test sets them and reads them, on one thread.
 thread_local! {
     /// Whether the art being tested keeps its masks in Outline view ([`MasksKept`]).
     static MASKS_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -3685,6 +3695,7 @@ impl Refused {
 /// those of all the clip groups at each move.
 const CLIPS_KEPT: usize = 128;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The regions [`clip_region`] keeps, the latest first.
     static CLIPS: RefCell<Vec<EvaluatedClip>> = const { RefCell::new(Vec::new()) };
@@ -3821,6 +3832,7 @@ struct ClipBox {
 /// only the latest few as with the regions.
 const CLIP_BOXES_KEPT: usize = 4096;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     /// The boxes [`reshaped_clip_box`] keeps, by clipping path, and the sum of their sizes.
     static CLIP_BOXES: RefCell<(HashMap<NodeId, ClipBox>, usize)> = RefCell::new((HashMap::new(), 0));
@@ -3925,6 +3937,7 @@ const SYMBOL_OUTLINE_KEPT: usize = 256;
 // Classification depends only on the definition's own tree. Any nested
 // instance requires conservative placement, regardless of its current definition.
 // Weak identities invalidate on copy-on-write edits without retaining old art.
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static SYMBOL_OUTLINE_REACH: RefCell<Vec<(std::sync::Weak<Node>, bool)>> = const { RefCell::new(Vec::new()) };
 }
@@ -5515,6 +5528,7 @@ fn inlines_pass_reach(n: &Node, opt: HitOptions, symbols: &SymbolBoxes) -> bool 
     LiveArtOnly::on() && !opt.outline && symbols.shows_turned_repeats_inline(n, Affine::IDENTITY)
 }
 
+// Not carried: a hit test sets it and reads it, on one thread.
 thread_local! {
     /// How many outlined type objects are being tested, one inside another ([`InlineDepth`]).
     static INLINE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -5758,6 +5772,7 @@ fn on_letter_spike(n: &Node, t: &crate::TextObject, p: Point, opt: HitOptions, s
 /// filled paths of the strokes. The latest few are kept on this thread ([`Evaluated`]), as a pointer
 /// near the letters asks for them at each move.
 fn outlined_strokes(n: &Node, t: &crate::TextObject, symbols: &SymbolBoxes) -> Option<Rc<Node>> {
+    // Not carried: a cache, which costs only time where it is empty.
     thread_local! {
         static OUTLINED: RefCell<Vec<Evaluated<Node>>> = const { RefCell::new(Vec::new()) };
     }
@@ -6308,6 +6323,7 @@ fn drawn_instance_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes
     FindPart { art: &art, p, opt, symbols, whole_instance: true, drawn: true }.find(&art.art, &mut vec![], None, false, false)
 }
 
+// Not carried: a hit test sets it and reads it, on one thread.
 thread_local! {
     /// Whether a symbol instance's art is being walked outside the instance's box ([`ArtOnly`]).
     static ART_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -6338,6 +6354,7 @@ impl Drop for ArtOnly {
     }
 }
 
+// Not carried: a hit test sets it and reads it, on one thread.
 thread_local! {
     /// Whether the keys or the art of a blend or an envelope are being tested where they paint
     /// ([`LiveArtOnly`]).
@@ -6374,6 +6391,7 @@ impl Drop for LiveArtOnly {
     }
 }
 
+// Not carried: a hit test sets them and reads them, on one thread.
 thread_local! {
     /// How many more objects the click or marquee may visit under the art walk limit
     /// ([`ArtWalk`]), or `None` outside one.

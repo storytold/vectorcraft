@@ -12,6 +12,7 @@ const BUDGET: usize = 64 << 20;
 
 static REGIONS: KeptResults<BezPath, PathData> = KeptResults::new(BUDGET);
 
+// Not carried: only tests read it.
 thread_local! {
     /// [`regions_made`] of this thread.
     static REGIONS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

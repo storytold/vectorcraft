@@ -2209,6 +2209,7 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
     compound_shape_area_in(doc, n, hook, &SymbolNodes::default()).inspect_err(|_| charges.take_back()).ok()
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Whether the path operations found the members too complex to combine in the last compound shape
     /// whose gathered members gave no area ([`combined_members`]).
@@ -2533,6 +2534,7 @@ pub(crate) struct RefusedShapes {
     shapes: HashMap<RefusedKey, Vec<RefusedShape>>,
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// The shapes past the budget found by the evaluation that is running ([`RefusedScope`]).
     static REFUSED: RefCell<Option<RefusedShapes>> = const { RefCell::new(None) };
@@ -2691,6 +2693,7 @@ thread_local! {
     pub(crate) static SHAPES_PAINTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// Is the art being made what an object takes part in a Pathfinder operation or a compound shape
     /// as ([`OperandArt`])?
@@ -3778,6 +3781,7 @@ fn pathfinder_result(doc: Option<&Document>, group: &Node, hook: Option<OutlineH
     })
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// Is the art evaluated now for a Hard Mix or Soft Mix ([`Mixing`])?
     static MIXING: Cell<bool> = const { Cell::new(false) };
@@ -5615,6 +5619,7 @@ fn charge_paint_rows(n: &Node, keep: fn(&AppearanceItem) -> bool, shapes: &OwnPa
     vectorcraft_doc::live::charge_generated(nodes)
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// How many [`PaintRows`] are held.
     static PAINT_ROWS: Cell<u32> = const { Cell::new(0) };
@@ -7202,6 +7207,7 @@ thread_local! {
     static SYMBOL_LISTS_READ: Cell<usize> = const { Cell::new(0) };
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     /// The places of the symbols of the document that is drawn ([`SymbolNames`]).
     static SYMBOL_PLACES: RefCell<Option<SymbolPlaces>> = const { RefCell::new(None) };

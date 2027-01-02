@@ -2211,6 +2211,7 @@ impl ImageBlob {
     }
 
     fn sample_cmyk_with_alpha(&self, x: f64, y: f64, object: (u32, u32), size: u32, straight: bool) -> Result<Option<[u8; 4]>, TooLarge> {
+        // Not carried: a cache, which costs only time where it is empty.
         thread_local! {
             static LAST: std::cell::RefCell<InkSampleCache> = const { std::cell::RefCell::new(InkSampleCache([None, None])) };
         }

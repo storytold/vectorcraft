@@ -447,6 +447,7 @@ const MAX_KEPT_BARS: usize = 4;
 fn draws_bars(t: &TextObject) -> bool {
     use vectorcraft_text::{FontDb, LayoutStamp};
 
+    // Not carried: a cache, which costs only time where it is empty.
     thread_local! {
         static KEPT: RefCell<VecDeque<(LayoutStamp, TextObject, bool)>> = const { RefCell::new(VecDeque::new()) };
     }

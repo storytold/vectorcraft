@@ -559,6 +559,7 @@ impl State {
     }
 }
 
+// Not carried: only a drawing on the screen has a view, and an export runs every effect.
 thread_local! {
     static VIEW: RefCell<Option<Deferrals>> = const { RefCell::new(None) };
     /// One entry for each [`Deferrals::view`] running on this thread, innermost last.

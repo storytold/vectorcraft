@@ -222,6 +222,7 @@ pub fn pages_read_again(done: u64, total: u64) -> (u64, u64) {
     (done.saturating_sub(pages.saturating_mul(pages.saturating_sub(1))).min(pages), pages)
 }
 
+// Not carried: `import_on_deep_stack` sets it on the other thread itself.
 thread_local! {
     static IMPORTING: Cell<bool> = const { Cell::new(false) };
 }

@@ -564,6 +564,7 @@ pub fn rows_taken(d: &Arc<Document>, ids: &[NodeId]) -> RowsTaken {
 /// Holds the last document version weakly, along with its ordered rows and what takes them.
 type KeptRows = Option<(std::sync::Weak<Document>, Vec<NodeId>, RowsTaken)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static TAKEN: std::cell::RefCell<KeptRows> = const { std::cell::RefCell::new(None) };
 }

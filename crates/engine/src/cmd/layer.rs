@@ -940,6 +940,7 @@ pub fn can_collect_selection(st: &crate::DocState) -> bool {
 /// moves it.
 type KeptCollects = Option<(std::sync::Weak<Document>, Option<NodeId>, Vec<NodeId>, bool)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static COLLECTS: std::cell::RefCell<KeptCollects> = const { std::cell::RefCell::new(None) };
 }

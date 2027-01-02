@@ -174,6 +174,7 @@ fn has_link(corners: &[MeshCorner], linked: impl Fn(&str) -> bool) -> bool {
 /// Whether the swatch of a name has a plate of its own.
 type HasPlate = Rc<dyn Fn(&str) -> bool>;
 
+// Not carried: one call sets them and reads them, on one thread.
 thread_local! {
     static HAS_PLATE: RefCell<Option<HasPlate>> = const { RefCell::new(None) };
     static KEEP_MESH_SOURCES: Cell<bool> = const { Cell::new(false) };

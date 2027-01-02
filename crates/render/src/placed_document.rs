@@ -709,6 +709,7 @@ fn preview_density(object: &PlacedDocument, bytes: &[u8]) -> f64 {
     vectorcraft_doc::placed_document::image_size(bytes).map_or(0.0, |(w, _)| w as f64 / object.width.max(1e-9))
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// How deep inside placed documents this thread is drawing.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -777,6 +778,7 @@ impl Drop for AtDepth {
     }
 }
 
+// Not carried: one drawing sets them and reads them, on one thread.
 thread_local! {
     /// The outermost placed file that this thread is drawing inside, by the key that the document
     /// drawn shows it by.
@@ -1215,6 +1217,7 @@ pub(crate) struct LayerMode {
     pub(crate) images: bool,
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// The mode of the frame being drawn or measured on this thread ([`LayerMode::enter`]).
     static MODE: Cell<Option<LayerMode>> = const { Cell::new(None) };
@@ -1743,6 +1746,7 @@ pub(crate) fn read_for_effect(p: &PlacedDocument, blob: &ImageBlob) {
     read_file(p, blob, true);
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// The number of the draw of a pattern tile on this thread ([`tile_draw`]), and what the tile
     /// shows without having it read.
@@ -2420,6 +2424,7 @@ impl PastBitmap {
     }
 }
 
+// Not carried: one drawing sets them and reads them, on one thread.
 thread_local! {
     /// The files whose art this thread is measuring, from the outermost file to the current one.
     /// The outermost file counts as the first of up to [`MAX_DEPTH`] files, as it does when drawing.

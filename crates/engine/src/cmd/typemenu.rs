@@ -178,6 +178,7 @@ pub(super) struct TextKinds {
 /// edit in place moves it.
 type KeptTextKinds = Option<(std::sync::Weak<Document>, Vec<NodeId>, TextKinds)>;
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static TEXT_KINDS: std::cell::RefCell<KeptTextKinds> = const { std::cell::RefCell::new(None) };
 }

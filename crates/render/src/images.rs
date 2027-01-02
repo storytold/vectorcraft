@@ -630,6 +630,7 @@ struct RasterImages {
     memory_needed: Option<u64>,
 }
 
+// Not carried: one drawing sets it and reads it, on one thread.
 thread_local! {
     /// The rasters being drawn on this thread ([`RasterRoom`]), the outermost first.
     static RASTERS: std::cell::RefCell<Vec<RasterImages>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -175,6 +175,7 @@ impl Counting {
     }
 }
 
+// Not carried: one effect sets them and reads them, on one thread.
 thread_local! {
     static COUNTING: RefCell<Option<Counting>> = const { RefCell::new(None) };
     /// Whether an object is baked as a whole, whose copies are counted with it.
@@ -482,6 +483,7 @@ struct AddedImages {
     keys: HashSet<String>,
 }
 
+// Not carried: one effect sets it and reads it, on one thread.
 thread_local! {
     /// Those of the bakes that run now, the innermost last.
     static ADDED_IMAGES: RefCell<Vec<AddedImages>> = const { RefCell::new(Vec::new()) };

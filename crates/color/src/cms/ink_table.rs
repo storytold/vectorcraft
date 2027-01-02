@@ -35,8 +35,10 @@ enum Of {
 
 thread_local! {
     /// One part for each [`Of`].
+    // Not carried: a cache, which costs only time where it is empty.
     static SEPARATED: RefCell<[Separated; 3]> = RefCell::default();
     /// Whether [`inks`] and [`display_inks`] read the table ([`with_ink_table`]).
+    // Not carried: one call sets it and reads it, on one thread.
     static READ_TABLE: Cell<bool> = const { Cell::new(false) };
 }
 

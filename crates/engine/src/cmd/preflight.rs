@@ -271,6 +271,7 @@ type LinkStatuses = std::collections::BTreeMap<NodeId, (super::links::Status, Op
 /// [`cmyk_document_warning`], and its answer.
 type CmykCheck = ((u64, u64, Vec<usize>, LinkStatuses, u64), Option<String>);
 
+// Not carried: a cache, which costs only time where it is empty.
 thread_local! {
     static CMYK_CHECKED: std::cell::RefCell<Option<CmykCheck>> = const { std::cell::RefCell::new(None) };
 }
