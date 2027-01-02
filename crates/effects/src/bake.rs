@@ -1459,9 +1459,8 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
     Some(baked)
 }
 
-/// Do two keys of a blend have the same members in the same places, whose fills and strokes pair with those of the
-/// same links to `spots` or with none? A blend then mixes no two links. The runs of type pair by how far along they are, so type needs one link. What a live object
-/// holds is not looked into, as it blends as a whole.
+/// Do the fills and strokes of two keys of a blend pair with those of the same links to `spots`, or with none? A
+/// blend then mixes no two links. What a live object holds is not looked into, as it blends as a whole.
 fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
     let link = |swatch: &Option<String>| swatch.clone().filter(|name| spots.contains(name));
     let links = |p: &Paint| match p {
@@ -1479,42 +1478,30 @@ fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
         }
         alike(&a.fill_paint(), &b.fill_paint()) && alike(&a.stroke_paint(), &b.stroke_paint())
     };
-    // What a blend goes by to leave out the first member of a group or to pair the clipping paths first.
-    let first_shown = |n: &Node| n.children().and_then(|c| c.first()).is_some_and(|c| c.visible);
-    let order = |n: &Node| {
-        let e = n.extras();
-        (n.is_compound_shape(), n.clipping_path_index(), e.shaper.is_some(), e.trace.is_some().then(|| first_shown(n)))
+    // The fills of the runs of type pair with fills and the strokes with strokes, by how far along they are.
+    let one_link = |a: &vectorcraft_doc::TextObject, b: &vectorcraft_doc::TextObject, paint: fn(&vectorcraft_doc::CharStyle) -> &Paint| {
+        let mut all = a.runs.iter().chain(&b.runs).map(|r| paint(&r.style)).filter(|p| !p.is_none()).map(links);
+        all.next().is_none_or(|first| all.all(|other| other == first))
     };
-    let one_link = |n: &Node| {
-        let mut links = vec![];
-        vectorcraft_doc::swatches::map_node_solid_paints(&mut n.clone(), &mut |_, swatch, _| {
-            links.push(link(swatch));
-            false
-        });
-        links.windows(2).all(|pair| pair[0] == pair[1])
-    };
-    // A blend pairs the members of groups, and a path with the members of a group. A member without a
-    // counterpart, and the fills and strokes of a group beside a path, stay as they are.
     let group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
+    // A compound shape draws its own fills and strokes alone.
     if (group(a) || group(b)) && !a.is_compound_shape() && !b.is_compound_shape() {
-        let pairs = vectorcraft_doc::blend::member_pairs_of(a, b);
-        return (!(group(a) && group(b)) || rows(&a.appearance, &b.appearance))
-            && pairs.is_some_and(|pairs| pairs.into_iter().all(|(a, b)| a.zip(b).is_none_or(|(a, b)| same_places(a, b, spots))));
-    }
-    // A blend morphs a path and a compound path through their outlines.
-    let path = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let same_kind = std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) || (path(a) && path(b));
-    if !same_kind || !rows(&a.appearance, &b.appearance) || order(a) != order(b) {
-        return false;
-    }
-    match (&a.kind, &b.kind) {
-        (NodeKind::Group { children: from, clip }, NodeKind::Group { children: to, clip: clips }) => {
-            clip == clips && from.len() == to.len() && from.iter().zip(to).all(|(a, b)| same_places(a, b, spots))
+        // A member without a counterpart, and the fills and strokes of a group beside a path, stay as they are.
+        if let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) {
+            return (!(group(a) && group(b)) || rows(&a.appearance, &b.appearance))
+                && pairs.into_iter().all(|(a, b)| a.zip(b).is_none_or(|(a, b)| same_places(a, b, spots)));
         }
-        (NodeKind::Mesh(from), NodeKind::Mesh(to)) => from.points.iter().map(|p| link(&p.swatch)).eq(to.points.iter().map(|p| link(&p.swatch))),
-        (NodeKind::Text(_), NodeKind::Text(_)) => one_link(a) && one_link(b),
-        _ => true,
     }
+    let inside = match (&a.kind, &b.kind) {
+        (NodeKind::Mesh(from), NodeKind::Mesh(to)) if (from.rows, from.cols, from.points.len()) == (to.rows, to.cols, to.points.len()) => {
+            from.points.iter().map(|p| link(&p.swatch)).eq(to.points.iter().map(|p| link(&p.swatch)))
+        }
+        (NodeKind::Text(from), NodeKind::Text(to)) => one_link(from, to, |s| &s.fill) && one_link(from, to, |s| &s.stroke),
+        // Paths pair by their outlines. The steps between any other two objects are copies of the nearer one, whose
+        // own fills and strokes alone blend.
+        _ => true,
+    };
+    inside && rows(&a.appearance, &b.appearance)
 }
 
 /// Is `n` a blend with a spot color and another paint in its keys, unless each paint pairs with one of the

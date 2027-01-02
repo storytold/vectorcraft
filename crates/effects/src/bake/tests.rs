@@ -8294,16 +8294,36 @@ fn blends_of_several_spot_colors_are_kept_live() {
     // So do a path and the path in a group of one, also in another group.
     let mut alone = square(851, look.clone());
     alone.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
+    let one_path = alone.clone();
+    let hole_edge = Node::path(NodeId(881), shapes::rectangle(Rect::new(0.0, 100.0, 15.0, 115.0)), Appearance::default());
     let one = Node::group(NodeId(850), vec![Arc::new(alone)]);
     let two = Node::group(NodeId(860), vec![Arc::new(one.clone())]);
     let mut mixed = square(871, Appearance::basic(Paint::solid(Color::BLACK), look.stroke_paint(), 1.0));
     mixed.appearance.set_stroke(look.fill_paint());
     let mixed = Node::group(NodeId(870), vec![Arc::new(mixed)]);
-    for (what, last, live) in [
-        ("a compound path", last, false),
-        ("a group of one path", one, false),
-        ("a group in a group", two, false),
-        ("the inks the other way round", mixed, true),
+    // The steps beside a clip group and beside type are copies, and the fills and strokes of type pair with their like.
+    let mut clip =
+        Node::group(NodeId(880), vec![Arc::new(Node { id: NodeId(881), ..hole_edge }), Arc::new(Node { id: NodeId(882), ..one_path.clone() })]);
+    if let NodeKind::Group { clip, .. } = &mut clip.kind {
+        *clip = true;
+    }
+    let text = |id: u64, y: f64, fill: Paint, stroke: Paint| {
+        let style = vectorcraft_doc::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::new(0.0, y), "A", style))))
+    };
+    let mut first_text = text(890, 0.0, look.fill_paint(), look.stroke_paint());
+    first_text.appearance.effects.push(fx("distort.roughen", json!({"size": 10})));
+    let last_text = text(895, 100.0, look.fill_paint(), look.stroke_paint());
+    let mixed_text = text(895, 100.0, look.stroke_paint(), look.fill_paint());
+    for (what, first, last, live) in [
+        ("a path and a compound path", &first, &last, false),
+        ("a path and a group of one path", &first, &one, false),
+        ("a path and a group in a group", &first, &two, false),
+        ("a path and the inks the other way round", &first, &mixed, true),
+        ("a path and a clip group", &first, &clip, false),
+        ("type and type", &first_text, &last_text, false),
+        ("type and the inks the other way round", &first_text, &mixed_text, true),
+        ("type and a path", &first_text, &one_path, false),
     ] {
         for turned in [false, true] {
             let mut keys = vec![Arc::new(first.clone()), Arc::new(last.clone())];
@@ -8316,9 +8336,9 @@ fn blends_of_several_spot_colors_are_kept_live() {
             d.insert(Some(layer), 0, n).unwrap();
             d.fix_next_id();
             let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
-            assert_eq!(is_live(&out, 810), live, "a path and {what}");
+            assert_eq!(is_live(&out, 810), live, "{what}");
             if !live {
-                assert_eq!(out.layers, bake_document(&d).unwrap().layers, "a path and {what}: the steps of composite output");
+                assert_eq!(out.layers, bake_document(&d).unwrap().layers, "{what}: the steps of composite output");
             }
         }
     }
@@ -8506,8 +8526,9 @@ fn the_steps_of_a_kept_spot_blend_do_not_take_an_instance_apart() {
     let plain = Node::group(
         NodeId(840),
         vec![
-            Arc::new(square(841, Rect::new(-10.0, 190.0, 10.0, 200.0), Some("Ink A"))),
-            Arc::new(square(842, Rect::new(-10.0, 204.0, 4.0, 210.0), None)),
+            // The inks pair with the other one.
+            Arc::new(square(841, Rect::new(-10.0, 190.0, 10.0, 200.0), None)),
+            Arc::new(square(842, Rect::new(-10.0, 204.0, 4.0, 210.0), Some("Ink A"))),
         ],
     );
     // The inks of two instances of the symbol pair as they are, so the blend becomes its steps.
