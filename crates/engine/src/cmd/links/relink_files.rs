@@ -459,13 +459,15 @@ impl Session {
         Some(RelinkJob { calls, targets, folder_files, policies: fileio::ImagePolicies::of(&st.doc), links })
     }
 
-    /// The objects of `links` that the active document links to other files since, or no longer links.
+    /// The objects of `links` that the active document links to other files since, no longer links, or no
+    /// longer has.
     pub fn relinked_since(&self, links: &RelinkLinks) -> BTreeSet<u64> {
         let Some(st) = self.active() else { return BTreeSet::new() };
         let doc = with_brush_art(&st.doc);
         let same = |id: NodeId, given: &Option<LinkGiven>| match (link_given(&doc, id), given) {
             (Some(now), Some(given)) => same_link(&now, given),
-            (now, given) => now.is_none() && given.is_none(),
+            // An embedded image has no link, and neither has an object that was deleted.
+            (now, given) => now.is_none() && given.is_none() && relinkable(&doc, id),
         };
         links.relinked.iter().chain(&links.watched).filter(|(id, given)| !same(*id, given)).map(|(id, _)| id.0).collect()
     }

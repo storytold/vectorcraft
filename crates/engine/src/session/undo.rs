@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::history::RepeatBaseline;
 use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart, RememberedPaints};
@@ -87,6 +87,7 @@ impl Session {
                 isolation_changes,
                 transform_again,
                 new_type,
+                effect_watches: HashMap::new(),
             });
         }
     }
@@ -126,6 +127,7 @@ impl Session {
                     isolation_changes,
                     transform_again,
                     new_type,
+                    effect_watches: HashMap::new(),
                 });
             }
         }
@@ -233,6 +235,8 @@ impl Session {
             isolation_changes: st.isolation_changes,
             transform_again,
             new_type,
+            // A cancel also takes back what the step replaced before the group opened.
+            effect_watches: newest.replaced_effects.iter().map(|slot| (*slot, None)).collect(),
         });
         true
     }
@@ -287,6 +291,8 @@ impl Session {
             }
             let Some(mut g) = st.undo_group.take() else { continue };
             let group_step = g.has_undo_step(&st.history);
+            let unchanged = g.first.as_ref().is_none_or(|first| Arc::ptr_eq(first, &st.doc));
+            g.put_back_effect_watches(cancel && (group_step || unchanged), &mut self.watched_effects);
             // The journal drops the canceled group's entries.
             let dropped = cancel && (group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo));
             if cancel {
@@ -568,12 +574,12 @@ impl Session {
             .as_ref()
             .and_then(|g| g.first.as_ref())
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)).and_then(|e| e.color_mode_paints.clone()));
-        let swatch_edits = st
+        let (swatch_edits, replaced_effects) = st
             .undo_group
             .as_ref()
             .and_then(|g| g.first.as_ref())
             .and_then(|first| st.history.undo.last().filter(|e| Arc::ptr_eq(&e.doc, first)))
-            .map_or(0, |e| e.swatch_edits.len());
+            .map_or((0, 0), |e| (e.swatch_edits.len(), e.replaced_effects.len()));
         let row_metadata = st
             .undo_group
             .as_ref()
@@ -635,6 +641,7 @@ impl Session {
             paint,
             color_mode_paints,
             swatch_edits,
+            replaced_effects,
             subject,
             transform_again,
             group_transform_again,
@@ -919,6 +926,12 @@ impl Session {
         }
         let swatch_edits =
             st.history.undo.last_mut().map(|e| e.swatch_edits.split_off(scope.swatch_edits.min(e.swatch_edits.len()))).unwrap_or_default();
+        let replaced_effects = st
+            .history
+            .undo
+            .last_mut()
+            .map(|e| e.replaced_effects.split_off(scope.replaced_effects.min(e.replaced_effects.len())))
+            .unwrap_or_default();
         let mut dropped_moves: Vec<HistoryMove> = vec![];
         match &first {
             // The scope's first edit recorded the group's step.
@@ -1027,6 +1040,7 @@ impl Session {
             }
         }
         self.deliver_swatch_changes(scope.uid, &swatch_edits, Delivery::Undo);
+        self.end_effect_watches(&replaced_effects);
         if rows_changed && active == Some(scope.uid) {
             self.restore_appearance_item(scope.appearance_item);
         }

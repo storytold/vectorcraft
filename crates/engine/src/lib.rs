@@ -472,8 +472,10 @@ pub struct Session {
     /// [`Session::preview`] keeps those of a previewed `command.batch` or
     /// [`Session::record_action_studio_after`] records them.
     pub(crate) step_origins: cmd::actionstudio::StepOrigins,
-    /// The effects whose replacement a frontend asks about ([`Session::watches_effect`]).
-    watched_effects: std::collections::HashSet<EffectSlot>,
+    /// The effects whose replacement a frontend asks about ([`Session::effect_watch`]).
+    watched_effects: std::collections::HashMap<EffectSlot, EffectWatch>,
+    /// How many watches [`Session::watch_effect`] has made, which numbers the next one.
+    effect_watches_made: u64,
     /// The watched effects that the running command, its steps or a preview replaced, until
     /// [`Session::note_replaced_effects`] stops watching them or [`Session::preview`] keeps them in its interaction.
     replaced_effects: Vec<EffectSlot>,
@@ -874,7 +876,7 @@ pub use prefs::{
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub use session::closed::{ClosedDocument, ClosingAll, MAX_CLOSED};
-pub use session::effect_watch::{EffectSlot, effect_at};
+pub use session::effect_watch::{EffectSlot, EffectWatch, effect_at};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;
 pub use vectorcraft_engine_base::{CHANGED_ON_DISK, EngineError, READ_ONLY_LOCATION, Result, SCRIPT_BUSY, guard, session_files, shell};
 #[cfg(test)]

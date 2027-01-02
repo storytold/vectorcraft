@@ -2475,6 +2475,58 @@ fn opening_updates_only_the_undistorted_image_of_an_eps_file() {
     assert!(doc.node(distorted).unwrap().is_distorted_image());
 }
 
+/// Images that show their saved preview of an unchanged EPS file become placed documents of it when the
+/// document opens, in the same bounds whatever their Placement Options are. A distorted image stays an
+/// image, and its file is listed as missing. With Use Low Resolution Proxy for Linked EPS, the previews stay.
+#[test]
+fn opening_shows_an_unchanged_eps_file_for_images_of_its_preview() {
+    for low_res in [false, true] {
+        let dir = Folder::new("open-previewed-eps");
+        let (photo, art, doc_path) = (dir.file("photo.png"), dir.file("art.eps"), dir.file("poster.vectorcraft"));
+        write(&photo, &png(600, 300, RED));
+        write(&art, RED_EPS.as_bytes());
+        let mut s = session();
+        let (plain, distorted, eps) = (place(&mut s, &photo), place(&mut s, &photo), place(&mut s, &art));
+        s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+        let NodeKind::PlacedDocument(p) = &s.doc().unwrap().doc.node(eps).unwrap().kind else { panic!("a placed document") };
+        let link = LinkInfo { page: None, ..p.link.clone() };
+        s.edit("Link", |d, _| {
+            for id in [plain, distorted] {
+                let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("an image") };
+                im.link = Some(link.clone());
+                if id == plain {
+                    // Half the file's size, which an update with these options would give it.
+                    im.xf *= craft_geom::Affine::scale(0.5);
+                    im.placement.preserve = vectorcraft_doc::links::Preserve::FileDimensions;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("edit.clear", &json!({"ids": [eps.0]})).unwrap();
+        let before = bounds(&s, plain);
+        save(&mut s, &doc_path);
+
+        let mut s = session();
+        s.execute("prefs.set", &json!({"key": "lowResProxyEps", "value": low_res})).unwrap();
+        let r = open(&mut s, &doc_path);
+        assert_eq!((&r["updatedLinks"], &r["modifiedLinks"]), (&json!([]), &json!([])), "{r}");
+        let missing: Vec<&Value> = r["missingLinks"].as_array().unwrap().iter().map(|row| &row["ids"]).collect();
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(matches!(doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)), !low_res);
+        assert!(doc.node(distorted).unwrap().is_distorted_image());
+        if low_res {
+            assert!(missing.is_empty(), "{r}");
+            assert!(doc.images[&image(&s, plain).key].is_proxy());
+        } else {
+            assert_eq!(missing, [&json!([distorted.0])], "{r}");
+        }
+        let after = bounds(&s, plain);
+        assert!((after.origin() - before.origin()).hypot() < 1e-6, "low resolution {low_res}: {after:?}");
+        assert!((after.size() - before.size()).to_vec2().hypot() < 1e-6, "low resolution {low_res}: {after:?}");
+    }
+}
+
 /// An image variable shows an EPS file, and then an image file again, in the bounds of the object it
 /// binds, and a data set records the file's path. The Variables panel's commands bind the placed
 /// document as they bind a linked image.
@@ -2531,6 +2583,32 @@ fn image_data_sets_swap_between_image_and_eps_files() {
     let shape = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
     let e = s.execute("variable.bind", &json!({"variable": "Photo", "ids": [shape]})).unwrap_err().to_string();
     assert!(e.contains("is not an image or a linked file"), "{e}");
+}
+
+/// A data set tells why it cannot read a file with the name of a placed document, by the file's name. An image
+/// file it cannot read counts as skipped.
+#[test]
+fn image_data_sets_warn_of_a_document_file_that_is_missing() {
+    let dir = Folder::new("missing-document-data-sets");
+    let photo = dir.file("photo.png");
+    write(&photo, &png(40, 30, RED));
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+    for (name, warns) in [("gone.pdf", true), ("gone.eps", true), ("gone.vectorcraft", true), ("gone.png", false)] {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Photo": dir.file(name)}})).unwrap();
+        let before = image(&s, id);
+        let r = s.execute("dataset.select", &json!({"name": name})).unwrap();
+        assert_eq!((r["applied"].as_u64(), r["skipped"].as_u64()), (Some(0), Some(1)), "{name}: {r}");
+        let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert_eq!(warnings.len(), usize::from(warns), "{name}: {r}");
+        for warning in warnings {
+            let reason = warning.strip_prefix(&format!("{name}: ")).unwrap();
+            assert!(!reason.is_empty() && !reason.contains(name), "{name}: {r}");
+        }
+        assert_eq!(image(&s, id), before, "{name}");
+    }
 }
 
 /// A data set warns once for an EPS file that masked or distorted images can't show, even when the row applies nothing.
@@ -4675,6 +4753,23 @@ fn a_relink_read_ahead_goes_to_the_images_that_are_left() {
     // Once `b` is deleted, the selected image is the one that is left of the call without ids.
     s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
     assert_eq!(left(&s), [Some(each(&[a])), Some(calls[1].clone()), Some(each(&[a])), None]);
+}
+
+/// An embedded image has no link before or after a relink was read, and counts as relinked since only when it
+/// is deleted.
+#[test]
+fn a_deleted_embedded_image_counts_as_relinked_since_the_read() {
+    let dir = Folder::new("relink-ahead-embedded");
+    let (first, other) = (dir.file("photo.png"), dir.file("blue.png"));
+    write(&first, &png(40, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let [a, b] = [place(&mut s, &first), place(&mut s, &first)].map(|id| id.0);
+    s.execute("links.embed", &json!({"ids": [a, b]})).unwrap();
+    let job = s.prepare_relink(&[json!({"ids": [a, b], "path": other})]).unwrap();
+    assert!(s.relinked_since(job.links()).is_empty());
+    s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
+    assert_eq!(s.relinked_since(job.links()), std::collections::BTreeSet::from([b]));
 }
 
 /// Relink of All Instances whose files were read keeps to the instances it had: one of them is

@@ -5028,6 +5028,7 @@ fn images_converted_ahead_embed_as_at_once() {
         let job = s.prepare_embed(&json!({})).unwrap();
         let ids = job.ids();
         assert_eq!((job.name(), ids.len()), ("green.png", 1));
+        assert!(job.converts());
         let mut read = job.read().unwrap();
         assign(&mut s);
         let now = || vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
@@ -5118,8 +5119,9 @@ fn a_relink_redecodes_the_original_bytes_after_color_settings_change() {
     }
 }
 
-/// Under policies that change no image, [`Session::prepare_embed`] still reads the file of an image that
-/// shows its saved preview. The image is embedded with the file's bytes, and the file is gone by then.
+/// Under policies that change no image, or only images of another color mode, [`Session::prepare_embed`]
+/// still reads the file of an image that shows its saved preview, and converts nothing. The image is
+/// embedded with the file's bytes, and the file is gone by then.
 #[test]
 fn a_file_is_read_ahead_for_an_embed_that_converts_nothing() {
     let _g = settings();
@@ -5129,26 +5131,28 @@ fn a_file_is_read_ahead_for_an_embed_that_converts_nothing() {
     let (path, document) = (dir.join("green.png"), dir.join("linked.vectorcraft"));
     // Larger than a preview, so that the document saves one.
     let png = tagged_png(&image::RgbImage::from_pixel(300, 20, image::Rgb(GREEN)).into(), &icc);
-    std::fs::write(&path, &png).unwrap();
-    let mut s = session();
-    exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "cmykPolicy": "preserveEmbedded"}));
-    exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
-    exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
-    std::fs::remove_file(&path).unwrap();
+    for cmyk_policy in ["preserveEmbedded", "convert"] {
+        std::fs::write(&path, &png).unwrap();
+        let mut s = session();
+        exec(&mut s, "edit.colorSettings", json!({"rgbPolicy": "preserveEmbedded", "cmykPolicy": cmyk_policy}));
+        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap()}));
+        exec(&mut s, "file.saveAs", json!({"path": document.to_str().unwrap()}));
+        std::fs::remove_file(&path).unwrap();
 
-    let mut s = session();
-    exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
-    assert!(only_image(&s).0.is_proxy(), "the file is missing");
-    let id = image_nodes(&s)[0].id;
-    std::fs::write(&path, &png).unwrap();
-    let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
-    assert!(!job.converts());
-    let read = job.read().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    s.hand_in_embed(Some(read));
-    let r = exec(&mut s, "links.embed", json!({"ids": [id.0]}));
-    assert_eq!((&r["embedded"], &r["missing"]), (&json!([id.0]), &json!([])));
-    assert!(only_image(&s).0.bytes.as_slice() == png.as_slice(), "the file's bytes");
+        let mut s = session();
+        exec(&mut s, "document.open", json!({"path": document.to_str().unwrap()}));
+        assert!(only_image(&s).0.is_proxy(), "{cmyk_policy}: the file is missing");
+        let id = image_nodes(&s)[0].id;
+        std::fs::write(&path, &png).unwrap();
+        let job = s.prepare_embed(&json!({"ids": [id.0]})).unwrap();
+        assert!(!job.converts(), "{cmyk_policy}");
+        let read = job.read().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.hand_in_embed(Some(read));
+        let r = exec(&mut s, "links.embed", json!({"ids": [id.0]}));
+        assert_eq!((&r["embedded"], &r["missing"]), (&json!([id.0]), &json!([])), "{cmyk_policy}");
+        assert!(only_image(&s).0.bytes.as_slice() == png.as_slice(), "{cmyk_policy}: the file's bytes");
+    }
 }
 
 /// An image that shows its saved preview is embedded with what [`Session::prepare_embed`] read of its
