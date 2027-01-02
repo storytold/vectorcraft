@@ -232,6 +232,7 @@ impl Document {
         };
         let areas: Vec<(Rect, usize)> = self.artboards.iter().map(|a| area(a.rect)).zip(0..).collect();
         let asked = Boxes::new(areas.iter().zip(&arts).filter(|(_, art)| art.is_some()).map(|(a, _)| *a).collect());
+        let all = arts.iter().all(Option::is_some);
         // Only an object on an artboard of `indices` is looked for on the other ones, which can own it.
         let boards = OnceCell::new();
         let symbols = self.symbol_boxes();
@@ -239,19 +240,20 @@ impl Document {
             #[cfg(test)]
             OBJECTS_PLACED.set(OBJECTS_PLACED.get() + 1);
             let Some(b) = c.geometric_bounds_with(&symbols) else { return };
+            let on: Vec<usize> = asked.meeting(b).map(|(_, i)| *i).collect();
             let found = OnceCell::new();
             let owner = || {
                 *found.get_or_init(|| {
-                    let boards = boards.get_or_init(|| Boxes::new(areas.clone()));
-                    let mut near: Vec<usize> = boards.meeting(b).map(|(_, i)| *i).collect();
+                    let mut near: Vec<usize> =
+                        if all { on.clone() } else { boards.get_or_init(|| Boxes::new(areas.clone())).meeting(b).map(|(_, i)| *i).collect() };
                     // Of equal overlaps, the first artboard's counts.
                     near.sort_unstable();
                     self.owner_among(near.iter().copied(), b)
                 })
             };
-            for (_, i) in asked.meeting(b) {
-                if let Some(Some(art)) = arts.get_mut(*i)
-                    && self.takes(*i, b, owner)
+            for &i in &on {
+                if let Some(Some(art)) = arts.get_mut(i)
+                    && self.takes(i, b, owner)
                 {
                     art.push(c.id);
                 }
@@ -390,6 +392,13 @@ mod tests {
         assert_eq!(d.art_with_artboard(7, false), [ids[7]]);
         let read = crate::boxes::BOXES_READ.get();
         assert!(read > 0 && read <= ids.len() + 1 + d.artboards.len(), "{read} boxes read");
+
+        // With all of them asked about, each object is compared with each artboard at most once.
+        crate::boxes::BOXES_READ.set(0);
+        let every: Vec<usize> = (0..50).collect();
+        assert_eq!(d.arts_with_artboards(&every, false)[7], [ids[7]]);
+        let read = crate::boxes::BOXES_READ.get();
+        assert!(read > 0 && read <= (ids.len() + 1) * d.artboards.len(), "{read} boxes read");
     }
 
     /// Whether art lies on each of several artboards is what each one answers alone, and every object is measured at

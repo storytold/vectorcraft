@@ -127,16 +127,24 @@ fn expand_counts_the_memory_of_its_undo_step_once() {
 /// Patterns, gradients and a stroke with a gradient expand together in one undo step, whose memory is counted once.
 #[test]
 fn expand_of_mixed_paints_is_one_step_counted_once() {
-    use vectorcraft_color::{GradientKind, Paint};
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 
+    // The fill of the first square is green, that of the second one magenta, and the stroke of the second one red.
+    let gradient = |kind, from: Color, to: Color| {
+        let stops = vec![GradientStop::new(0.0, from), GradientStop::new(1.0, to)];
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, stops))))
+    };
     let (mut s, ids) = gradient_and_solid(GradientKind::Radial);
     let tile = small_square(&mut s, 0.0);
+    run(&mut s, "paint.setFill", json!({"color": "#ff00ff"}));
     s.edit("Paint", |d, _| {
         let tile = d.remove(tile).unwrap();
         d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![tile]));
+        let green = gradient(GradientKind::Radial, Color::rgb8(0, 120, 0), Color::rgb8(0, 255, 0));
+        d.node_mut(ids[0]).unwrap().appearance.fill_mut().unwrap().paint = green;
         let look = &mut d.node_mut(ids[1]).unwrap().appearance;
         look.fill_mut().unwrap().paint = Paint::Pattern { pattern: "Tile".into(), xf: Default::default() };
-        look.stroke_mut().unwrap().paint = gradient_paint(GradientKind::Linear);
+        look.stroke_mut().unwrap().paint = gradient(GradientKind::Linear, Color::rgb8(120, 0, 0), Color::rgb8(255, 0, 0));
         Ok(())
     })
     .unwrap();
@@ -153,7 +161,10 @@ fn expand_of_mixed_paints_is_one_step_counted_once() {
     for root in &st.doc.layers {
         crate::cmd::pathops::leaves(root, &mut leaves);
     }
-    assert!(leaves.len() > 4, "each fill becomes several objects");
+    let count = |is: fn([f32; 3]) -> bool| leaves.iter().filter_map(|l| l.appearance.fill_paint().color()).filter(|c| is(c.to_rgb())).count();
+    let (green, red) = (count(|[r, g, b]| g > 2.0 * r.max(b)), count(|[r, g, b]| r > 2.0 * g.max(b)));
+    assert!(green > 2 && red > 2, "{green} green objects and {red} red ones from the gradients");
+    assert!(count(|[r, g, b]| r.min(b) > 2.0 * g) > 1, "the tiles of the pattern");
     let plain = |p: &Paint| !matches!(p, Paint::Gradient(_) | Paint::Pattern { .. });
     assert!(leaves.iter().all(|l| l.appearance.items.iter().all(|i| plain(i.paint()))));
     run(&mut s, "edit.undo", json!({}));
