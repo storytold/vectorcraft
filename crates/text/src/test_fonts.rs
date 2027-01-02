@@ -2667,7 +2667,7 @@ pub fn mac_font(tables: MacTables) -> Option<Vec<u8>> {
     let encoding = u16::from(tables == MacTables::Japanese);
     let cmap = if tables == MacTables::RomanAndUnicode {
         // The header and the one record of the Windows table's own `cmap` are 12 bytes.
-        let windows = crate::sfnt::cmap(&unicode)?.split_off(12);
+        let windows = crate::sfnt::cmap(&unicode, None)?.split_off(12);
         let after_mac = u16::try_from(20 + mac.len()).ok()?;
         [words(&[0, 2, 1, encoding, 0, 20, 3, 1, 0, after_mac]), mac, windows].concat()
     } else {
@@ -2701,6 +2701,57 @@ pub fn with_tables(font: &[u8], changes: &[(&[u8; 4], Option<Vec<u8>>)]) -> Opti
         }
     }
     Some(builder.build())
+}
+
+/// The font `font` with the variation sequences `sequences` in a format 14 table beside its own character
+/// tables: each a character, the selector after it and the glyph that draws the two, or `None` for the
+/// character's own glyph.
+pub fn with_variation_sequences(font: &[u8], sequences: &[(char, char, Option<u16>)]) -> Option<Vec<u8>> {
+    use std::collections::BTreeMap;
+    use write_fonts::dump_table;
+    use write_fonts::tables::cmap::{Cmap14, DefaultUvs, NonDefaultUvs, UnicodeRange, UvsMapping, VariationSelector};
+    use write_fonts::types::Uint24;
+
+    let u24 = |c: char| Uint24::new(u32::from(c));
+    let sorted: BTreeMap<(char, char), Option<u16>> = sequences.iter().map(|&(c, selector, glyph)| ((selector, c), glyph)).collect();
+    let mut selectors: BTreeMap<char, (Vec<UnicodeRange>, Vec<UvsMapping>)> = BTreeMap::new();
+    for ((selector, c), glyph) in sorted {
+        let (defaults, glyphs) = selectors.entry(selector).or_default();
+        match glyph {
+            Some(glyph) => glyphs.push(UvsMapping::new(u24(c), glyph)),
+            None => defaults.push(UnicodeRange::new(u24(c), 0)),
+        }
+    }
+    let records: Vec<VariationSelector> = selectors
+        .into_iter()
+        .map(|(selector, (defaults, glyphs))| {
+            let defaults = (!defaults.is_empty()).then(|| DefaultUvs::new(defaults.len() as u32, defaults));
+            let glyphs = (!glyphs.is_empty()).then(|| NonDefaultUvs::new(glyphs.len() as u32, glyphs));
+            VariationSelector::new(u24(selector), defaults, glyphs)
+        })
+        .collect();
+    let mut table = Cmap14::new(0, u32::try_from(records.len()).ok()?, records);
+    table.length = u32::try_from(dump_table(&table).ok()?.len()).ok()?;
+
+    let source = skrifa::FontRef::new(font).ok()?;
+    let cmap = source.table_data(skrifa::Tag::new(b"cmap"))?.as_bytes();
+    let count = usize::from(u16::from_be_bytes(cmap.get(2..4)?.try_into().ok()?));
+    let (own, tables) = cmap.get(4..)?.split_at_checked(8 * count)?;
+    // Each record's platform and encoding, and its table's offset after the record added here.
+    let mut encodings: Vec<([u8; 4], u32)> = vec![([0, 0, 0, 5], u32::try_from(cmap.len() + 8).ok()?)];
+    for [a, b, c, d, offset @ ..] in own.as_chunks::<8>().0 {
+        encodings.push(([*a, *b, *c, *d], u32::from_be_bytes(*offset).checked_add(8)?));
+    }
+    encodings.sort_unstable();
+    let mut out = cmap.get(..2)?.to_vec();
+    out.extend(u16::try_from(encodings.len()).ok()?.to_be_bytes());
+    for (encoding, offset) in encodings {
+        out.extend(encoding);
+        out.extend(offset.to_be_bytes());
+    }
+    out.extend(tables);
+    out.extend(dump_table(&table).ok()?);
+    with_tables(font, &[(b"cmap", Some(out))])
 }
 
 /// The bundled Source Sans 3 Regular named `family`, with `cmap` in place of its own (none when

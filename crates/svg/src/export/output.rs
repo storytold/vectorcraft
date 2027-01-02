@@ -9,15 +9,16 @@ pub(super) fn xml_attr_escape(s: &str) -> String {
 /// Escape type for XML content. Characters XML 1.0 does not allow are dropped, except the line
 /// and page breaks (U+000B, U+000C) other apps paste, which become spaces.
 pub(super) fn xml_text(s: &str) -> String {
-    let s: String = s
-        .chars()
-        .filter_map(|c| match c {
-            '\u{b}' | '\u{c}' => Some(' '),
-            c if craft_xml::is_xml_char(c) => Some(c),
-            _ => None,
-        })
-        .collect();
+    let s: String = s.chars().filter_map(xml_text_char).collect();
     xml_escape(&s)
+}
+
+pub(super) fn xml_text_char(c: char) -> Option<char> {
+    match c {
+        '\u{b}' | '\u{c}' => Some(' '),
+        c if craft_xml::is_xml_char(c) => Some(c),
+        _ => None,
+    }
 }
 
 pub(super) fn valid_xml_value(s: &str) -> bool {

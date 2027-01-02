@@ -995,6 +995,17 @@ impl FontFace {
     pub fn glyph_for(&self, c: char) -> u32 {
         self.character_map().and_then(|m| m.map(c)).map(|g| g.to_u32()).unwrap_or(0)
     }
+
+    /// Glyph id for `c` with the variation selector `selector` after it, `None` when the face lists no
+    /// glyph for the two.
+    pub fn glyph_for_sequence(&self, c: char, selector: char) -> Option<u32> {
+        let glyph = match self.metadata()?.charmap().map_variant(c, selector)? {
+            skrifa::charmap::MapVariant::UseDefault => self.glyph_for(c),
+            skrifa::charmap::MapVariant::Variant(glyph) => glyph.to_u32(),
+        };
+        Some(glyph).filter(|g| *g != 0)
+    }
+
     /// The file the face was read from (cataloged system fonts).
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()

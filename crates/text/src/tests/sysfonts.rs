@@ -17,7 +17,7 @@ fn concurrent_fallback_lookups_all_find_the_installed_face() {
     let base = named(&[(3, EN, 1, "Concurrent Sans"), (3, EN, 2, "Regular"), (3, EN, 6, "ConcurrentSans-Regular")]);
     let font = skrifa::FontRef::new(&base).unwrap();
     let mut builder = write_fonts::FontBuilder::new();
-    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)]).unwrap());
+    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)], None).unwrap());
     for r in font.table_directory.table_records() {
         let tag = write_fonts::types::Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {
@@ -425,7 +425,7 @@ fn rescanning_retries_characters_no_font_covered() {
     let base = named(&[(3, EN, 1, "Retry Sans"), (3, EN, 2, "Regular"), (3, EN, 6, "RetrySans-Regular")]);
     let font = skrifa::FontRef::new(&base).unwrap();
     let mut builder = write_fonts::FontBuilder::new();
-    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)]).unwrap());
+    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)], None).unwrap());
     for r in font.table_directory.table_records() {
         let tag = write_fonts::types::Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {
@@ -455,7 +455,7 @@ fn a_family_loading_on_another_thread_is_not_found_in_part() {
         let base = renamed(source);
         let font = skrifa::FontRef::new(&base).unwrap();
         let mut builder = write_fonts::FontBuilder::new();
-        builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)]).unwrap());
+        builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)], None).unwrap());
         for r in font.table_directory.table_records() {
             let tag = write_fonts::types::Tag::new(&r.tag().to_be_bytes());
             if !builder.contains(tag) {
@@ -660,7 +660,7 @@ fn rescanning_reloads_fallback_and_searched_faces_written_again() {
     let base = renamed("SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(&base).unwrap();
     let mut builder = write_fonts::FontBuilder::new();
-    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)]).unwrap());
+    builder.add_raw(write_fonts::types::Tag::new(b"cmap"), crate::embed::cmap(&[(C as u32, 1)], None).unwrap());
     for r in font.table_directory.table_records() {
         let tag = write_fonts::types::Tag::new(&r.tag().to_be_bytes());
         if !builder.contains(tag) {

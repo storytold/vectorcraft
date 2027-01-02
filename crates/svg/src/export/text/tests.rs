@@ -896,6 +896,28 @@ fn embedded_fonts_draw_only_plain_right_to_left_glyphs() {
     assert!(!drawn_alike(&other, &missing), "missing");
 }
 
+/// An embedded subset draws a character with a variation selector with the glyph that the font lists for the
+/// two, also beside right-to-left characters. Tracking is added once after the two.
+#[test]
+fn embedded_fonts_draw_a_variation_sequence_beside_right_to_left_glyphs() {
+    use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
+    const FAMILY: &str = "Bidirectional Variation Test";
+    let db = FontDb::global();
+    let font = limited_font(FAMILY, "BidirectionalVariationTest-Regular", "Hx.").unwrap();
+    assert_eq!(db.add_font(with_variation_sequences(&font, &[('H', '\u{e0100}', source_sans_gid('n'))]).unwrap()), 1);
+    for tracking in [0.0, 100.0] {
+        let st = CharStyle { font_family: FAMILY.into(), tracking, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 20.0), "xH\u{e0100}.", st);
+        t.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        let lay = vectorcraft_text::layout(db, &t);
+        assert!(lay.glyphs.iter().any(|g| g.rtl), "the full stop is drawn right to left");
+        assert!(drawn_alike(&t, &lay), "tracking {tracking}");
+        let mut replaced = lay.clone();
+        replaced.glyphs.iter_mut().find(|g| g.byte == 1).unwrap().gid += 1;
+        assert!(!drawn_alike(&t, &replaced), "another glyph");
+    }
+}
+
 /// An embedded subset doesn't draw left-to-right characters the font kerns, whose other width would
 /// move the right-to-left characters and the other runs of their line. Tracking and manual kerning are
 /// written as `letter-spacing`, and All Caps as capitals, so a subset draws them. Characters without ink

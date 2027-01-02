@@ -3,9 +3,11 @@
 
 use std::borrow::Cow;
 
-use craft_font_cmap::CharacterMap;
+use craft_font_cmap::{CharacterMap, Mapping, is_variation_selector};
+use skrifa::charmap::MapVariant;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::raw::TableProvider;
+use skrifa::raw::tables::cmap::{CmapSubtable, PlatformId};
 use skrifa::raw::tables::head::MacStyle;
 use skrifa::raw::types::Tag;
 use skrifa::{GlyphId, MetadataProvider};
@@ -17,6 +19,7 @@ use write_fonts::tables::post::Post;
 use write_fonts::types::{FWord, Version16Dot16};
 
 use crate::FontFace;
+use crate::coverage::selects_glyph;
 pub(crate) use crate::sfnt::cmap;
 use crate::sfnt::{os2_for, sfnt};
 use crate::table_order;
@@ -100,6 +103,14 @@ const OS2_LEN: usize = 78;
 const POST_LEN: usize = 32;
 /// The version of a `post` table with a list of glyph names.
 const POST_V2: [u8; 4] = [0, 2, 0, 0];
+/// The most variation sequences that are read from a font for a copy with all its glyphs. A damaged
+/// table can list billions.
+const MAX_SEQUENCES: usize = 1 << 20;
+
+/// The variation sequences in `text`: each character that a variation selector follows, and the selector.
+pub fn variation_sequences(text: &str) -> impl Iterator<Item = (char, char)> + '_ {
+    text.chars().zip(text.chars().skip(1)).filter(|&(c, selector)| selects_glyph(selector) && !selects_glyph(c))
+}
 
 /// The embedding permissions (`fsType`) of `font`'s `OS/2` table, also of one that ends before the
 /// last field of version 0, as those of some old Mac fonts do. `None` when it has no such table or
@@ -132,27 +143,28 @@ impl FontFace {
     /// embedding, a kept partial font's licence forbids subsetting ([`Self::embedding`]), or the
     /// font can't be read.
     pub fn embed(&self, chars: &[char]) -> Option<EmbeddedFont> {
-        self.embed_with(chars, self.needs_layout_for(chars))
+        self.embed_with(chars, &[], self.needs_layout_for(chars))
     }
 
     /// [`Self::embed`] for a file that may not hold the whole face, or whose type is set without the
     /// face's layout features: a face that [`Self::needs_layout_for`] `chars` is subset too, without
-    /// those features. The answer is still the whole face ([`EmbeddedFont::subset`] is false) when the
-    /// licence forbids subsetting or the outlines can't be subset.
-    pub fn embed_subset(&self, chars: &[char]) -> Option<EmbeddedFont> {
-        self.embed_with(chars, false)
+    /// those features. A subset also has the glyphs that the face has for `sequences`
+    /// ([`variation_sequences`]). The answer is still the whole face ([`EmbeddedFont::subset`] is false)
+    /// when the licence forbids subsetting or the outlines can't be subset.
+    pub fn embed_subset(&self, chars: &[char], sequences: &[(char, char)]) -> Option<EmbeddedFont> {
+        self.embed_with(chars, sequences, false)
     }
 
     /// [`Self::embed`] for type that needs the face's layout features whatever `chars` are
     /// ([`Self::needs_layout_for_cluster`]): the whole face, or a subset where its licence allows one
-    /// and the whole face can't be written.
-    pub fn embed_with_layout(&self, chars: &[char]) -> Option<EmbeddedFont> {
-        self.embed_with(chars, true)
+    /// and the whole face can't be written, with the glyphs for `sequences` as in [`Self::embed_subset`].
+    pub fn embed_with_layout(&self, chars: &[char], sequences: &[(char, char)]) -> Option<EmbeddedFont> {
+        self.embed_with(chars, sequences, true)
     }
 
     /// Whether the whole face can be embedded with its layout features.
     pub fn can_embed_with_layout(&self) -> bool {
-        self.embed_with_layout(&[]).is_some_and(|font| !font.subset)
+        self.embed_with_layout(&[], &[]).is_some_and(|font| !font.subset)
     }
 
     /// Whether the face has one of the characters in `chars` that fonts set by layout features
@@ -192,7 +204,7 @@ impl FontFace {
 
     /// The face as a font file to embed, whole when its licence asks for that or `layout` is set: a face
     /// then keeps its layout features.
-    fn embed_with(&self, chars: &[char], layout: bool) -> Option<EmbeddedFont> {
+    fn embed_with(&self, chars: &[char], sequences: &[(char, char)], layout: bool) -> Option<EmbeddedFont> {
         let font = self.skrifa()?;
         let cff = [b"CFF ", b"CFF2"].iter().any(|t| font.table_data(Tag::new(t)).is_some());
         let instance = !self.variations().is_empty();
@@ -207,7 +219,7 @@ impl FontFace {
             Embedding::Whole => whole(),
             Embedding::Subset => {
                 let kept = if layout { whole() } else { None };
-                kept.or_else(|| subset(self, &font, chars, false).map(|(data, cff)| EmbeddedFont { data, cff, subset: true }))
+                kept.or_else(|| subset(self, &font, chars, sequences, false).map(|(data, cff)| EmbeddedFont { data, cff, subset: true }))
                     // Outlines the subsetter can't read, so it can't make the static font of a named
                     // instance either: what the licence allows anyway.
                     .or_else(|| if instance { None } else { whole() })
@@ -304,11 +316,95 @@ fn is_mark_of_script(c: char) -> bool {
         )
 }
 
+/// The variation sequences that `font` lists, as [`variation_sequences`] gives those of a text: at most
+/// [`MAX_SEQUENCES`].
+fn sequences_of(font: &skrifa::FontRef<'_>) -> Vec<(char, char)> {
+    // `variant_mappings` of the font's `charmap` ends after as many sequences as the font has glyphs, and
+    // several sequences can share a glyph. Of several tables, its `map_variant` reads the last one with the
+    // encoding for sequences.
+    let table = font.cmap().ok().and_then(|cmap| {
+        let records = cmap.encoding_records().iter().rev();
+        let mut tables = records.filter(|r| (r.platform_id(), r.encoding_id()) == (PlatformId::Unicode, 5));
+        tables.find_map(|r| match r.subtable(cmap.offset_data()) {
+            Ok(CmapSubtable::Format14(table)) => Some(table),
+            _ => None,
+        })
+    });
+    let listed = table.into_iter().flat_map(|table| table.iter()).take(MAX_SEQUENCES);
+    listed.filter_map(|(c, selector, _)| Some((char::from_u32(c)?, char::from_u32(selector)?))).collect()
+}
+
+/// The entries of `sequences` for the `cmap` of a copy of `font` that maps the characters of `map`
+/// (sorted). `glyph` gives the copy's id of a glyph of the font. Sequences that the font doesn't list are
+/// left out, and so are those with a glyph past the font's last, which browsers refuse, and those drawn with
+/// the glyph of a character that the copy doesn't map.
+fn sequence_entries(font: &skrifa::FontRef<'_>, sequences: &[(char, char)], map: &[(u32, u16)], mut glyph: impl FnMut(u16) -> u16) -> Vec<Mapping> {
+    let charmap = font.charmap();
+    let count = font.maxp().map_or(0, |m| m.num_glyphs());
+    let entry = |&(base, selector): &(char, char)| {
+        let listed = charmap.map_variant(base, selector).filter(|_| selects_glyph(selector) && !is_variation_selector(base))?;
+        let glyph = match listed {
+            MapVariant::UseDefault => {
+                mapped(map, base).filter(|g| *g != 0)?;
+                None
+            }
+            MapVariant::Variant(gid) => Some(glyph(u16::try_from(gid.to_u32()).ok().filter(|g| (1..count).contains(g))?)),
+        };
+        Some(Mapping { base, selector, glyph })
+    };
+    let mut entries: Vec<Mapping> = sequences.iter().filter_map(entry).collect();
+    entries.sort_unstable_by_key(|m| (m.selector, m.base));
+    entries.dedup_by_key(|m| (m.selector, m.base));
+    entries
+}
+
+/// The glyph of `c` in `map` (sorted).
+fn mapped(map: &[(u32, u16)], c: char) -> Option<u16> {
+    let at = map.binary_search_by_key(&u32::from(c), |m| m.0).ok()?;
+    map.get(at).map(|m| m.1)
+}
+
+/// A format 14 `cmap` subtable with `sequences` (one for each selector and character) for a font with
+/// `glyph_count` glyphs that maps the characters of `map` (sorted). `None` when there are none, or when one
+/// has no glyph in the font.
+/// <https://learn.microsoft.com/en-us/typography/opentype/spec/cmap#format-14-unicode-variation-sequences>
+pub(crate) fn sequence_subtable(map: &[(u32, u16)], sequences: Vec<Mapping>, glyph_count: u16) -> Option<Vec<u8>> {
+    let selectors = craft_font_cmap::compile(sequences, glyph_count, |c| mapped(map, c)).ok().filter(|s| !s.is_empty())?;
+    let u24 = |c: char| {
+        let [_, bytes @ ..] = u32::from(c).to_be_bytes();
+        bytes
+    };
+    // The header and the selector records, which the tables they point to follow.
+    let start = 10 + 11 * selectors.len();
+    let (mut records, mut tables) = (Vec::with_capacity(start), Vec::new());
+    for selector in &selectors {
+        let defaults = selector.defaults.iter().flat_map(|r| u24(r.start).into_iter().chain([r.additional_count])).collect::<Vec<u8>>();
+        let glyphs = selector.non_defaults.iter().flat_map(|m| u24(m.base).into_iter().chain(m.glyph.to_be_bytes())).collect::<Vec<u8>>();
+        records.extend(u24(selector.selector));
+        for (count, rows) in [(selector.defaults.len(), defaults), (selector.non_defaults.len(), glyphs)] {
+            // An offset of zero says that the selector has no such table.
+            let offset = if rows.is_empty() { 0 } else { u32::try_from(start + tables.len()).ok()? };
+            records.extend(offset.to_be_bytes());
+            if !rows.is_empty() {
+                tables.extend(u32::try_from(count).ok()?.to_be_bytes());
+                tables.extend(rows);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(start + tables.len());
+    out.extend(14u16.to_be_bytes());
+    out.extend(u32::try_from(start + tables.len()).ok()?.to_be_bytes());
+    out.extend(u32::try_from(selectors.len()).ok()?.to_be_bytes());
+    out.extend(records);
+    out.extend(tables);
+    Some(out)
+}
+
 /// `face`, a named instance of the variable font `font`, as a static font with every glyph, keeping
 /// their ids; with `layout`, with the font's layout tables ([`static_layout_table`]) as well.
 fn whole_instance(face: &FontFace, font: &skrifa::FontRef<'_>, layout: bool) -> Option<EmbeddedFont> {
     let all: Vec<char> = CharacterMap::new(font).mappings().filter_map(|(c, _)| char::from_u32(c)).collect();
-    let (data, cff) = subset(face, font, &all, true)?;
+    let (data, cff) = subset(face, font, &all, &sequences_of(font), true)?;
     if !layout {
         return Some(EmbeddedFont { data, cff, subset: false });
     }
@@ -465,17 +561,21 @@ fn whole_tables<'a>(font: &skrifa::FontRef<'a>) -> Vec<([u8; 4], Cow<'a, [u8]>)>
     if !font.charmap().has_map() {
         let count = font.maxp().map_or(0, |m| m.num_glyphs());
         let pairs = CharacterMap::new(font).mappings().filter_map(|(c, g)| Some((c, u16::try_from(g.to_u32()).ok().filter(|g| *g < count)?)));
-        if let (Some(unicode), Some(slot)) = (cmap(&pairs.collect::<Vec<_>>()), out.iter_mut().find(|(tag, _)| *tag == CMAP.to_be_bytes())) {
+        let map: Vec<(u32, u16)> = pairs.collect();
+        let sequences = sequence_entries(font, &sequences_of(font), &map, |g| g);
+        let variations = sequence_subtable(&map, sequences, count);
+        if let (Some(unicode), Some(slot)) = (cmap(&map, variations), out.iter_mut().find(|(tag, _)| *tag == CMAP.to_be_bytes())) {
             slot.1 = Cow::Owned(unicode);
         }
     }
     out
 }
 
-/// `face` reduced to the glyphs of `chars` (every glyph, keeping their ids, when `all`), with a
-/// `cmap` mapping them and the `OS/2` ([`instance_os2_table`]) and `post` ([`add_post`]) tables that browsers
-/// require; a named instance instanced. Returns the font and whether its outlines are CFF ones.
-fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool) -> Option<(Vec<u8>, bool)> {
+/// `face` reduced to the glyphs of `chars` and of the variation sequences `sequences` (every glyph, keeping
+/// their ids, when `all`), with a `cmap` mapping them and the `OS/2` ([`instance_os2_table`]) and `post`
+/// ([`add_post`]) tables that browsers require; a named instance instanced. Returns the font and whether its
+/// outlines are CFF ones.
+fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], sequences: &[(char, char)], all: bool) -> Option<(Vec<u8>, bool)> {
     let charmap = CharacterMap::new(font);
     let mut remapper = subsetter::GlyphRemapper::new();
     if all {
@@ -492,6 +592,8 @@ fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool
         .collect();
     map.sort_unstable();
     map.dedup_by_key(|m| m.0);
+    let sequences = sequence_entries(font, sequences, &map, |g| remapper.remap(g));
+    let variations = sequence_subtable(&map, sequences, remapper.num_gids());
     let (source, index) = face.subset_source()?;
     let data = if face.variations().is_empty() {
         subsetter::subset(&source, index, &remapper).ok()?
@@ -503,7 +605,7 @@ fn subset(face: &FontFace, font: &skrifa::FontRef<'_>, chars: &[char], all: bool
     let cff = [b"CFF ", b"CFF2"].iter().any(|t| sub.table_data(Tag::new(t)).is_some());
     let (cmap_tag, os2_tag) = (CMAP.to_be_bytes(), OS2.to_be_bytes());
     let mut t: Vec<_> = tables(&sub).into_iter().filter(|(tag, _)| *tag != cmap_tag && *tag != os2_tag).collect();
-    t.push((cmap_tag, Cow::Owned(cmap(&map)?)));
+    t.push((cmap_tag, Cow::Owned(cmap(&map, variations)?)));
     if let Some(os2) = instance_os2_table(font, Some(face).filter(|f| !f.variations().is_empty())) {
         t.push((os2_tag, Cow::Owned(os2_for(&os2, &map))));
     }

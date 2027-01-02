@@ -1,9 +1,14 @@
 //! The characters type uses from each font, and the fonts that a file with embedded fonts holds with their
 //! layout features for them.
 
-use super::{Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs};
-use vectorcraft_doc::Document;
-use vectorcraft_text::embed::Embedding;
+use super::{
+    Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs, without_soft_hyphens,
+    xml_text_char,
+};
+use crate::css::{FaceNames, same_family};
+use std::collections::HashSet;
+use vectorcraft_doc::{Document, TextKind};
+use vectorcraft_text::embed::{Embedding, variation_sequences};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 /// The characters type uses from one font.
@@ -13,7 +18,15 @@ pub(super) struct FontChars {
     pub(super) written: BTreeSet<char>,
     /// The characters the font composes those from ([`FontFace::composed_in_cluster`]).
     pub(super) composed: BTreeSet<char>,
-    /// Both, in the type that may use the font's layout features: all but `unshaped`.
+    /// The characters drawn in the form that a variation selector after them picks, and the selector
+    /// ([`vectorcraft_text::embed::variation_sequences`]).
+    pub(super) sequences: BTreeSet<(char, char)>,
+    /// The sequences whose characters are drawn in their usual form: those of complex scripts that a
+    /// Standard composer sets, and those whose selector is shaped apart from its character, as in a
+    /// run with another fill.
+    pub(super) plain_sequences: BTreeSet<(char, char)>,
+    /// The characters of `written` and `composed` in the type that may use the font's layout features: all
+    /// but `unshaped`.
     shaped: BTreeSet<char>,
     /// Those of complex scripts ([`own_paint::is_complex`]) in paragraphs that a Standard composer
     /// sets, without the font's layout features.
@@ -40,11 +53,14 @@ impl FontChars {
     }
 
     /// Adds the characters of `more`, which are from the same font.
-    pub(super) fn append(&mut self, mut more: Self) {
-        self.written.append(&mut more.written);
-        self.composed.append(&mut more.composed);
-        self.shaped.append(&mut more.shaped);
-        self.unshaped.append(&mut more.unshaped);
+    pub(super) fn append(&mut self, more: Self) {
+        // `BTreeSet::append` builds the whole set again, once for each type object of the document.
+        self.written.extend(more.written);
+        self.composed.extend(more.composed);
+        self.sequences.extend(more.sequences);
+        self.plain_sequences.extend(more.plain_sequences);
+        self.shaped.extend(more.shaped);
+        self.unshaped.extend(more.unshaped);
         self.parts_apart |= more.parts_apart;
     }
 
@@ -53,6 +69,13 @@ impl FontChars {
     pub(super) fn need_layout(&self, face: &FontFace) -> bool {
         self.parts_apart || face.needs_layout_for(&self.shaped.iter().copied().collect::<Vec<_>>())
     }
+}
+
+/// The glyph that an embedded copy of `face` has for `shown` when that is one character and a variation
+/// selector after it. `None` for other text and when the font lists no glyph for the two.
+pub(super) fn sequence_glyph(face: &FontFace, shown: &str) -> Option<u32> {
+    let (c, selector) = variation_sequences(shown).next().filter(|_| shown.chars().nth(2).is_none())?;
+    face.glyph_for_sequence(c, selector)
 }
 
 /// A font that draws some of a type object's characters.
@@ -85,8 +108,22 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
     let plain = t.plain_text();
     let standard_paragraphs = standard_paragraphs(t, &plain);
     let first = first_runs(t);
+    // Where each run ends in the text, in bytes.
+    let run_ends: Vec<usize> = t
+        .runs
+        .iter()
+        .scan(0, |end, r| {
+            *end += r.text.len();
+            Some(*end)
+        })
+        .collect();
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
+    let mut names = RunNames { t, names: HashMap::new() };
+    // Read for the first selector outside a cluster.
+    let mut cluster_starts: Option<HashSet<usize>> = None;
+    let on_path = matches!(t.kind, TextKind::OnPath { .. });
+    let written_end = |line: usize| if on_path { Some(plain.len()) } else { lay.lines.get(line).map(|l| l.end) };
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
         let (Some(st), Some(&run)) = (t.runs.get(g.run).map(|r| &r.style), first.get(g.run)) else { continue };
         let place = *places.entry((g.font_id, run)).or_insert_with(|| {
@@ -103,12 +140,63 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         let src = lay
             .marker_text(i)
             .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
-        let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
+        let printable: String = without_soft_hyphens(src).map(|(_, c)| c).filter(|c| !c.is_control()).collect();
         let paragraph = standard_paragraphs.get(standard_paragraphs.partition_point(|p| p.end <= g.byte));
         let standard = paragraph.is_some_and(|p| p.contains(&g.byte));
-        chars.add(face, &vectorcraft_text::cased_text(&src, st.digits, st.all_caps), standard, g.rtl);
+        let shown = vectorcraft_text::cased_text(&printable, st.digits, st.all_caps);
+        chars.add(face, &shown, standard, g.rtl);
+        for (c, selector) in variation_sequences(&shown) {
+            let usual_form = standard && g.gid == face.glyph_for(c);
+            let set = if usual_form { &mut chars.plain_sequences } else { &mut chars.sequences };
+            set.insert((c, selector));
+        }
+        // A selector outside the glyph's cluster picks no form of its character. The file has the selector
+        // where the layout has a glyph for it, and always in type on a path, which is written as typed.
+        // Type in another font is shaped apart in viewers too.
+        if let Some(base) = shown.chars().rev().find_map(xml_text_char).filter(|_| g.len > 0)
+            && let Some(end) = written_end(g.line)
+            && let Some((at, selector)) = first_written(&plain, g.byte + g.len..end).filter(|&(_, c)| vectorcraft_text::is_mark(c))
+            && (on_path || cluster_starts.get_or_insert_with(|| written_starts(&plain, lay)).contains(&at))
+            && first.get(run_ends.partition_point(|&end| end <= at)).is_some_and(|&named| names.alike(run, named))
+        {
+            chars.plain_sequences.extend(variation_sequences(&String::from_iter([base, selector])));
+        }
     }
     used
+}
+
+/// How the file names the fonts of the runs of `t`, looked up once for each run that is asked for.
+struct RunNames<'a> {
+    t: &'a TextObject,
+    names: HashMap<usize, Option<FaceNames>>,
+}
+
+impl RunNames<'_> {
+    /// Whether the file names one font for runs `a` and `b`, as it does for two spellings of a style. It names
+    /// two versions of a font apart.
+    fn alike(&mut self, a: usize, b: usize) -> bool {
+        if a == b {
+            return true;
+        }
+        for run in [a, b] {
+            self.names.entry(run).or_insert_with(|| self.t.runs.get(run).map(|r| FaceNames::of(&r.style)));
+        }
+        let (Some(Some(a)), Some(Some(b))) = (self.names.get(&a), self.names.get(&b)) else { return false };
+        (a.weight, a.italic, a.stretch) == (b.weight, b.italic, b.stretch) && same_family(a.first(), b.first()) && !a.clashes(b, b.first())
+    }
+}
+
+/// The byte of the first character that the file has from each cluster of `lay`, the layout of `plain`.
+fn written_starts(plain: &str, lay: &TextLayout) -> HashSet<usize> {
+    let clusters = lay.glyphs.iter().filter(|g| g.len > 0);
+    clusters.filter_map(|g| Some(first_written(plain, g.byte..g.byte + g.len)?.0)).collect()
+}
+
+/// The first character of `bytes` of `plain` that the file has, and its byte in `plain`. Soft hyphens are
+/// not written.
+fn first_written(plain: &str, bytes: std::ops::Range<usize>) -> Option<(usize, char)> {
+    let start = bytes.start;
+    without_soft_hyphens(plain.get(bytes)?).find_map(|(offset, c)| Some((start + offset, xml_text_char(c)?)))
 }
 
 /// The ids of the fonts whose layout features some type of `doc` needs. That can be more than the file holds

@@ -1,14 +1,15 @@
 //! Embedded fonts: licence flags and subsets a viewer can use.
 
 use skrifa::MetadataProvider;
+use skrifa::charmap::MapVariant;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::raw::types::Tag;
 use skrifa::raw::{FontData, FontRead, TableProvider};
 
 use crate::embed::Embedding;
 use crate::test_fonts::{
-    CONJUNCT_FAMILY, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, conjunct_font, remapped_source_sans, source_sans_gid, thai_mark_font,
-    thai_variable_font, variable_font,
+    CONJUNCT_FAMILY, MacTables, THAI_MARK_FAMILY, THAI_VARIABLE_FAMILY, VARIABLE_FAMILY, conjunct_font, mac_family, mac_font, remapped_source_sans,
+    source_sans_gid, thai_mark_font, thai_variable_font, variable_font, with_fs_type, with_variation_sequences,
 };
 use crate::*;
 
@@ -129,14 +130,200 @@ fn cmaps_map_runs_and_characters_beyond_the_basic_plane() {
     assert!(a != b && b != z && a.to_u32() != 0);
     assert_eq!(cmap.map_codepoint('C'), None);
     // No bundled face maps characters beyond the BMP: the table is checked on its own.
-    let raw = embed::cmap(&[(0x41, 1), (0x42, 2), (0x1f600, 3)]).unwrap();
+    let raw = embed::cmap(&[(0x41, 1), (0x42, 2), (0x1f600, 3)], None).unwrap();
     let cmap = skrifa::raw::tables::cmap::Cmap::read(FontData::new(&raw)).unwrap();
     assert_eq!(cmap.encoding_records().len(), 2, "format 4 and format 12");
     for (c, g) in [('A', 1), ('B', 2), ('\u{1f600}', 3)] {
         assert_eq!(cmap.map_codepoint(c).map(|g| g.to_u32()), Some(g), "{c}");
     }
     assert_eq!(cmap.map_codepoint('C'), None);
-    assert!(embed::cmap(&[]).is_none());
+    assert!(embed::cmap(&[], None).is_none());
+}
+
+/// A `cmap` of `map` with `sequences`, each a selector, a character and a glyph, for a font with `glyphs` glyphs.
+fn cmap_with_sequences(map: &[(u32, u16)], sequences: &[(u32, u32, Option<u16>)], glyphs: u16) -> Vec<u8> {
+    let char = |c: u32| char::from_u32(c).unwrap();
+    let sequences = sequences.iter().map(|&(selector, c, glyph)| craft_font_cmap::Mapping { base: char(c), selector: char(selector), glyph });
+    embed::cmap(map, embed::sequence_subtable(map, sequences.collect(), glyphs)).unwrap()
+}
+
+/// The bytes that the OpenType specification gives for a format 14 subtable, in the first encoding record.
+#[test]
+fn a_cmap_lists_variation_sequences_in_a_format_14_subtable() {
+    let raw = cmap_with_sequences(&[(0x41, 1)], &[(0xfe00, 0x41, None), (0xfe01, 0x41, Some(2))], 3);
+    let expected = [
+        &[0, 14, 0, 0, 0, 49, 0, 0, 0, 2][..],
+        // Each selector, and the offsets of its default and its other sequences.
+        &[0, 0xfe, 0, 0, 0, 0, 32, 0, 0, 0, 0],
+        &[0, 0xfe, 1, 0, 0, 0, 0, 0, 0, 0, 40],
+        // One range: A and no character after it. One sequence: A with glyph 2.
+        &[0, 0, 0, 1, 0, 0, 0x41, 0],
+        &[0, 0, 0, 1, 0, 0, 0x41, 0, 2],
+    ]
+    .concat();
+    // The header and two encoding records.
+    assert_eq!(raw[..12], [0, 0, 0, 2, 0, 0, 0, 5, 0, 0, 0, 20]);
+    assert_eq!(raw[12..16], [0, 3, 0, 1]);
+    assert_eq!(raw[20..69], expected);
+}
+
+/// A range holds at most 256 characters, and a gap or a sequence with a glyph of its own ends one.
+#[test]
+fn a_cmap_lists_every_sequence_of_a_long_run() {
+    let map: Vec<(u32, u16)> = (0..600).map(|i| (0x1ff00 + i, 1 + i as u16)).collect();
+    let mut sequences: Vec<(u32, u32, Option<u16>)> = vec![];
+    for selector in [0xfe00, 0xe0100] {
+        sequences.extend(map.iter().filter(|(c, _)| *c != 0x1ff05).map(|&(c, g)| (selector, c, (c == 0x1ff09).then_some(g + 1))));
+    }
+    let raw = cmap_with_sequences(&map, &sequences, 601);
+    let cmap = skrifa::raw::tables::cmap::Cmap::read(FontData::new(&raw)).unwrap();
+    let skrifa::raw::tables::cmap::CmapSubtable::Format14(table) = cmap.encoding_records()[0].subtable(cmap.offset_data()).unwrap() else {
+        panic!("the first record is not one of variation sequences")
+    };
+    let mut listed: Vec<(u32, u32, Option<u16>)> = table
+        .iter()
+        .map(|(c, selector, glyph)| match glyph {
+            MapVariant::UseDefault => (selector, c, None),
+            MapVariant::Variant(g) => (selector, c, Some(g.to_u32() as u16)),
+        })
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(listed, sequences);
+}
+
+#[test]
+fn the_variation_sequences_of_a_text_are_its_characters_with_a_selector() {
+    for (text, expected) in [
+        ("", &[][..]),
+        ("葛飾", &[]),
+        ("\u{e0100}", &[]),
+        ("葛\u{e0100}飾葛", &[('葛', '\u{e0100}')]),
+        // The shaper reads the first of two selectors with the character.
+        ("葛\u{e0100}\u{e0101}", &[('葛', '\u{e0100}')]),
+        ("x\u{fe00}x\u{fe01}", &[('x', '\u{fe00}'), ('x', '\u{fe01}')]),
+        // The layout features of a font, not its character table, have the Mongolian forms.
+        ("\u{1820}\u{180b}", &[]),
+    ] {
+        assert_eq!(embed::variation_sequences(text).collect::<Vec<_>>(), expected, "{text:?}");
+    }
+}
+
+/// The selectors of the fonts with variation sequences below.
+const FIRST: char = '\u{e0100}';
+const SECOND: char = '\u{e0101}';
+
+/// `font`, made from Source Sans 3, with sequences of `I` and `l`: each has one that `n`'s glyph draws and one
+/// with the letter's own glyph. Two more can't be drawn: one with a glyph past the font's last, and one
+/// with a Mongolian selector.
+fn with_sequences(font: &[u8]) -> Vec<u8> {
+    let n = source_sans_gid('n');
+    let sequences =
+        [('I', FIRST, n), ('I', SECOND, None), ('l', FIRST, None), ('l', SECOND, n), ('l', '\u{e0102}', Some(0xfffe)), ('I', '\u{180b}', n)];
+    with_variation_sequences(font, &sequences).unwrap()
+}
+
+/// A subset has the glyph that the font draws a character with a variation selector with, also in a named
+/// instance of a variable font, and no sequences but those asked for.
+#[test]
+fn a_subset_keeps_the_glyphs_of_variation_sequences() {
+    let db = FontDb::with_font_dirs(vec![]);
+    assert_eq!(db.add_font(with_sequences(&variable_font().unwrap())), 3);
+    // The characters and sequences asked for, the number of glyphs, and the sequences of the copy, each with
+    // the letter whose glyph it has.
+    type Row<'a> = (&'a [char], &'a [(char, char)], u16, &'a [(char, char, char)]);
+    let rows: [Row<'_>; 6] = [
+        (&['I', FIRST], &[('I', FIRST)], 3, &[('I', FIRST, 'n')]),
+        (&['I', 'l'], &[('I', SECOND), ('l', FIRST)], 3, &[('l', FIRST, 'l'), ('I', SECOND, 'I')]),
+        (&['I', 'l'], &[('I', FIRST), ('l', SECOND), ('I', SECOND)], 4, &[('I', FIRST, 'n'), ('I', SECOND, 'I'), ('l', SECOND, 'n')]),
+        (&['I', 'n'], &[('I', FIRST), ('I', FIRST)], 3, &[('I', FIRST, 'n')]),
+        // One that the font doesn't have, one of a character that the copy lacks, and the two without a glyph.
+        (&['I'], &[('I', '\u{e0102}'), ('l', FIRST), ('l', '\u{e0102}'), ('I', '\u{180b}')], 2, &[]),
+        (&['I'], &[], 2, &[]),
+    ];
+    for style in ["Regular", "Bold"] {
+        let face = db.face(VARIABLE_FAMILY, style).unwrap();
+        let width = |letter: char| face.advance(u32::from(source_sans_gid(letter).unwrap())).round();
+        assert!(width('n') > width('I') && width('n') > width('l'), "{style}: the glyphs can be told apart");
+        for (chars, sequences, glyphs, expected) in rows {
+            let copy = face.embed_subset(chars, sequences).unwrap();
+            assert!(copy.subset);
+            let font = skrifa::FontRef::new(&copy.data).unwrap();
+            assert_eq!(font.maxp().unwrap().num_glyphs(), glyphs, "{style}: {sequences:?}");
+            let (map, metrics) = (font.charmap(), font.glyph_metrics(Size::unscaled(), LocationRef::default()));
+            let width_of = |g| f64::from(metrics.advance_width(g).unwrap()).round();
+            let listed: Vec<(u32, u32, bool, f64)> = map
+                .variant_mappings()
+                .map(|(c, selector, glyph)| match glyph {
+                    MapVariant::UseDefault => (c, selector, false, width_of(map.map(c).unwrap())),
+                    MapVariant::Variant(g) => (c, selector, true, width_of(g)),
+                })
+                .collect();
+            let expected: Vec<(u32, u32, bool, f64)> =
+                expected.iter().map(|&(c, selector, letter)| (u32::from(c), u32::from(selector), letter != c, width(letter))).collect();
+            assert_eq!(listed, expected, "{style}: {sequences:?}");
+            assert_eq!(map.has_variant_map(), !expected.is_empty(), "{style}: {sequences:?}");
+            assert_eq!(width_of(map.map('I').unwrap()), width('I'), "{style}: the letter alone keeps its glyph");
+        }
+    }
+}
+
+/// A copy with all glyphs whose character table is written anew, of a named instance or of a font with only
+/// a Mac Roman table, lists the sequences that the font can draw.
+#[test]
+fn a_whole_copy_keeps_the_variation_sequences_of_its_font() {
+    let n = MapVariant::Variant(skrifa::GlyphId::new(u32::from(source_sans_gid('n').unwrap())));
+    let expected = [('l', FIRST, MapVariant::UseDefault), ('I', FIRST, n), ('I', SECOND, MapVariant::UseDefault), ('l', SECOND, n)]
+        .map(|(c, selector, glyph)| (u32::from(c), u32::from(selector), glyph));
+    let mac = MacTables::RomanFormat6;
+    for (font, family, style) in [(variable_font().unwrap(), VARIABLE_FAMILY, "Bold"), (mac_font(mac).unwrap(), mac_family(mac), "Regular")] {
+        let db = FontDb::with_font_dirs(vec![]);
+        // A table of sequences before the one that is read.
+        let font = with_variation_sequences(&font, &[('I', FIRST, None), ('l', '\u{e0103}', None)]).unwrap();
+        assert!(db.add_font(with_fs_type(with_sequences(&font), 0x0100).unwrap()) > 0, "{family}");
+        let copy = db.face(family, style).unwrap().embed(&['I']).unwrap();
+        assert!(!copy.subset, "{family}");
+        let map = skrifa::FontRef::new(&copy.data).unwrap().charmap();
+        assert_eq!(map.variant_mappings().collect::<Vec<_>>(), expected, "{family}");
+        assert_eq!(map.map('I').map(|g| g.to_u32()), source_sans_gid('I').map(u32::from), "{family}");
+    }
+}
+
+/// A font can list a sequence with a glyph of its own for a character that it has no glyph for alone. A subset
+/// with only that sequence has the glyph.
+#[test]
+fn a_subset_keeps_a_sequence_whose_character_has_no_glyph_alone() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = with_variation_sequences(&variable_font().unwrap(), &[('葛', FIRST, source_sans_gid('n'))]).unwrap();
+    assert!(db.add_font(font) > 0);
+    for style in ["Regular", "Bold"] {
+        let face = db.face(VARIABLE_FAMILY, style).unwrap();
+        assert_eq!(face.glyph_for('葛'), 0, "{style}");
+        assert_eq!(face.glyph_for_sequence('葛', FIRST), source_sans_gid('n').map(u32::from), "{style}");
+        let copy = face.embed_subset(&['葛', FIRST], &[('葛', FIRST)]).unwrap();
+        assert!(copy.subset, "{style}");
+        let font = skrifa::FontRef::new(&copy.data).unwrap();
+        assert_eq!(font.maxp().unwrap().num_glyphs(), 2, "{style}");
+        assert_eq!(font.charmap().map('葛'), None, "{style}");
+        assert_eq!(font.charmap().map_variant('葛', FIRST), Some(MapVariant::Variant(skrifa::GlyphId::new(1))), "{style}");
+    }
+}
+
+/// Sequences can share a glyph, so a font can list more of them than it has glyphs. A whole copy has them all.
+#[test]
+fn a_whole_copy_keeps_more_sequences_than_the_font_has_glyphs() {
+    let font = variable_font().unwrap();
+    let glyphs = skrifa::FontRef::new(&font).unwrap().maxp().unwrap().num_glyphs();
+    let n = source_sans_gid('n');
+    let bases: Vec<char> = (0..=u32::from(glyphs)).map(|i| char::from_u32(0x4e00 + i).unwrap()).collect();
+    let sequences: Vec<_> = bases.iter().map(|&c| (c, FIRST, n)).collect();
+    let db = FontDb::with_font_dirs(vec![]);
+    assert!(db.add_font(with_fs_type(with_variation_sequences(&font, &sequences).unwrap(), 0x0100).unwrap()) > 0);
+    let copy = db.face(VARIABLE_FAMILY, "Bold").unwrap().embed(&['I']).unwrap();
+    assert!(!copy.subset);
+    let map = skrifa::FontRef::new(&copy.data).unwrap().charmap();
+    let n = MapVariant::Variant(skrifa::GlyphId::new(u32::from(n.unwrap())));
+    let missing = bases.iter().filter(|c| map.map_variant(**c, FIRST) != Some(n)).count();
+    assert_eq!(missing, 0, "of {}", bases.len());
 }
 
 /// `font` with the tables `changes` ([`crate::test_fonts::with_tables`]).
@@ -387,7 +574,7 @@ fn a_face_embedded_for_thai_goes_whole_with_its_layout_features() {
     let e = face.embed(&['ก', '\u{0e49}']).unwrap();
     assert!(!e.subset, "Thai is embedded whole");
     assert!(has_gpos(&e.data), "mark positioning kept");
-    let refused = face.embed_subset(&['ก', '\u{0e49}']).unwrap();
+    let refused = face.embed_subset(&['ก', '\u{0e49}'], &[]).unwrap();
     assert!(refused.subset && !has_gpos(&refused.data), "a subset where the whole face may not be embedded");
     // Latin letters, a consonant alone, the baht sign, and a mark the font doesn't have.
     for chars in [&['H'][..], &['ก', '฿'], &['H', '\u{0e48}']] {
@@ -497,7 +684,7 @@ fn a_whole_embedded_font_places_an_accent_as_the_source() {
     let source = loaded(licensed_font("Accent Sans 3", 0));
     let face = source.face("Accent Sans 3", "Regular").unwrap();
     let chars: Vec<char> = TEXT.chars().collect();
-    let whole = face.embed_with_layout(&chars).unwrap();
+    let whole = face.embed_with_layout(&chars, &[]).unwrap();
     assert!(!whole.subset);
     assert!((accent(&loaded(whole.data)) - accent(&source)).hypot() < 1e-6);
     let subset = face.embed(&chars).unwrap();
@@ -540,7 +727,7 @@ fn a_whole_embedded_font_forms_the_same_conjunct_as_the_source() {
     let whole_face = whole_db.face(CONJUNCT_FAMILY, "Regular").unwrap();
     assert_eq!(draw(&whole_db, &whole_face), source_ids);
 
-    let subset = source.embed_subset(&chars).unwrap();
+    let subset = source.embed_subset(&chars, &[]).unwrap();
     assert!(subset.subset);
     let subset_db = FontDb::with_font_dirs(vec![]);
     assert_eq!(subset_db.add_font(subset.data), 1);
@@ -607,7 +794,7 @@ fn an_unreadable_glyph_keeps_a_named_instance_from_embedding_whole() {
         let face = broken.face(THAI_VARIABLE_FAMILY, style).unwrap();
         assert!(!face.can_embed_with_layout(), "{style}");
         let chars = ['ก', '\u{0e49}'];
-        let subset = face.embed_with_layout(&chars).unwrap();
+        let subset = face.embed_with_layout(&chars, &[]).unwrap();
         assert!(subset.subset, "{style}");
         let copy = skrifa::FontRef::new(&subset.data).unwrap();
         assert!(chars.into_iter().all(|c| copy.charmap().map(c).is_some()), "{style}");
