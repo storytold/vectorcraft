@@ -23,9 +23,9 @@
 //! convention for symbol fonts. Those are Private Use Area characters, which egui-winit drops as
 //! unprintable (`is_printable_char`), so the Type tool gets nothing (the tool's Backspace presses,
 //! which it sends to rewrite a syllable, still arrive). A symbol font maps exactly these code points
-//! (its Windows cmap is (3,0) at U+F020..=U+F0FF), so they draw as typed; turning them into the bytes' Latin-1 characters instead would make byte 0xAD
-//! (SR-Tamil's ஷ) a soft hyphen, which the text engine never draws, and bytes 0x80..=0x9F control
-//! characters.
+//! (its Windows cmap is (3,0) at U+F020..=U+F0FF), so they draw as typed. As the Latin-1 characters
+//! of the bytes, 0xAD (SR-Tamil's ஷ) would be a soft hyphen, which the text engine never draws, and
+//! 0x80..=0x9F would be control characters.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
