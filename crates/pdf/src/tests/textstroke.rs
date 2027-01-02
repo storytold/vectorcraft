@@ -1804,6 +1804,29 @@ fn type_in_a_type3_font_over_a_see_through_stroke_of_a_span_is_over_it() {
     }
 }
 
+/// See-through type after a line of Type 3 glyphs alone is in a knockout group with it when both are of one
+/// text object, also where the line is replacement text.
+#[test]
+fn see_through_type_after_a_type3_line_of_its_text_object_is_in_a_knockout_group() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let font = type3_font(t3, 'B', 600.0, "0 0 600 700 re f");
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 0.5 >> >>");
+    let after = "/G gs /F1 24 Tf 0 -60 Td (H) Tj ET";
+    for (content, grouped) in [
+        (format!("BT /T3 24 Tf 20 150 Td (B) Tj {after}"), true),
+        (format!("BT /T3 24 Tf 20 150 Td /Span << /ActualText (B) >> BDC (B) Tj EMC {after}"), true),
+        (format!("BT /T3 24 Tf 20 150 Td (B) Tj ET BT 20 150 Td {after}"), false),
+    ] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let bytes = pdf_with(&[page], &font.each_ref().map(String::as_str), None);
+        let d = import_with_report(&bytes, &ImportOptions::default()).unwrap().document;
+        assert_eq!(drawn_types(&d).len(), 2, "{content}: both are type");
+        let want = if grouped { vec![vec!["type", "type"]] } else { vec![] };
+        assert_eq!(knocked_out(&d), want, "{content}");
+    }
+}
+
 /// A ToUnicode map of these one-byte codes to the characters each stands for.
 fn to_unicode_map(codes: &[(u8, &str)]) -> String {
     let rows: String = codes

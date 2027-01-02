@@ -682,20 +682,34 @@ struct NestedClip {
     bounds: Option<Rect>,
     /// How many states are saved, those round the forms that are open included.
     saves: usize,
+    /// How many clips are set, the boxes of those forms included.
+    clips: usize,
+    /// The state may hold dashes or a text clip, whose size isn't followed.
+    unmeasured: bool,
 }
 
 impl NestedClip {
-    /// A form with `matrix` is drawn: its content begins in a saved state.
-    fn enter_form(&mut self, matrix: Affine) {
-        self.ctm *= matrix;
+    /// The state is saved. `false`: the interpreter may skip that.
+    fn save(&mut self) -> bool {
         self.saves += 1;
+        !self.unmeasured && !may_skip_save(self.saves, self.clips)
     }
 
-    /// The clips leave no area: the interpreter skips the forms drawn there. Not told past the states that
-    /// it keeps.
-    fn skips_forms(&self) -> bool {
-        self.saves + 1 < MAX_INTERPRETER_SAVED_STATES && self.bounds.is_some_and(is_without_area)
+    /// A form with `matrix` is drawn: its content begins in a saved state, in the box of the form. `false`: as for
+    /// [`Self::save`].
+    fn enter_form(&mut self, matrix: Affine) -> bool {
+        let kept = self.save();
+        self.ctm *= matrix;
+        self.clips += 1;
+        kept
     }
+}
+
+/// May the interpreter skip a save that makes the number of saved states `saves`, with up to `clips` clips in
+/// each? What is set after such a save then stays set after its `Q`.
+fn may_skip_save(saves: usize, clips: usize) -> bool {
+    let bytes = MOST_STATE_BYTES.saturating_add(clips.saturating_mul(CLIP_BYTES)).saturating_mul(saves);
+    saves >= MAX_INTERPRETER_SAVED_STATES || bytes > MAX_INTERPRETER_SAVED_BYTES
 }
 
 /// The path that a pattern cell, a soft mask or a glyph builds.
@@ -712,7 +726,12 @@ impl NestedPath {
         self.built.follow(op, false);
         match op {
             TypedInstruction::Transform(t) => clip.ctm *= cm_matrix(t),
-            TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => self.clips = true,
+            TypedInstruction::ClipNonZero(_) | TypedInstruction::ClipEvenOdd(_) => {
+                self.clips = true;
+                clip.clips += 1;
+            }
+            TypedInstruction::DashPattern(_) => clip.unmeasured = true,
+            TypedInstruction::TextRenderingMode(mode) => clip.unmeasured |= mode.0.as_f32() >= 4.0,
             _ => {}
         }
         let Some(sides) = path_paint(op, &mut self.built.begun) else { return [false; 2] };
@@ -1826,6 +1845,9 @@ pub(crate) struct Walker<'w, 'p> {
     /// Tracks changes to graphics state parameters after a possible skipped save.
     /// Once set, it stays set for the rest of the page.
     compositing_lost: bool,
+    /// The interpreter may have skipped a save in a pattern cell, a soft mask or a glyph, so the clips there
+    /// aren't known ([`NestedClip`]). Once set, it stays set for the rest of the page.
+    nested_state_lost: bool,
     /// How many clips and forms were opened while it is checked whether hidden layers can be read too.
     clips: usize,
     transfer_seen: bool,
@@ -2694,7 +2716,7 @@ impl<'p> Walker<'_, 'p> {
                 }
                 TypedInstruction::SaveState(_) if saved.len() < MAX_STATES => {
                     saved.push(state.clone());
-                    state.clip.saves += 1;
+                    self.nested_state_lost |= !state.clip.save();
                 }
                 TypedInstruction::SaveState(_) => skipped_saves += 1,
                 TypedInstruction::RestoreState(_) if skipped_saves > 0 => skipped_saves -= 1,
@@ -2723,7 +2745,7 @@ impl<'p> Walker<'_, 'p> {
     /// The XObject `name` that the interpreter draws. Notes when the one the innermost resources with that
     /// name hold has its data in another file, which the interpreter leaves out or draws an outer one of the
     /// same name for. `visible`: whether the content that draws it shows in this pass. `forms`: whether the
-    /// interpreter draws forms there ([`Self::skips_forms`], [`NestedClip::skips_forms`]).
+    /// interpreter draws forms there ([`Self::skips_forms`], [`NestedClip`]).
     fn xobject(&mut self, name: &Name<'_>, res: &Resources<'p>, visible: bool, forms: bool) -> Option<Stream<'p>> {
         if let Some(own) = res.x_objects.get::<Stream<'_>>(&**name) {
             return Some(own);
@@ -2757,7 +2779,9 @@ impl<'p> Walker<'_, 'p> {
         state: &ImageState<'p>,
         visible: (bool, bool),
     ) {
-        let Some(st) = self.xobject(name, res, visible.0, !state.clip.skips_forms()) else { return };
+        // The interpreter skips the forms drawn in clips that leave no area.
+        let forms = self.nested_state_lost || !state.clip.bounds.is_some_and(is_without_area);
+        let Some(st) = self.xobject(name, res, visible.0, forms) else { return };
         let dict = st.dict();
         match dict.get::<Name<'_>>(b"Subtype").as_deref() {
             Some(b"Image") if self.note_xobject_visibility(dict, visible) => self.nested_image(&st, res, images, state),
@@ -2765,7 +2789,7 @@ impl<'p> Walker<'_, 'p> {
                 let resources = dict.contains_key(b"Resources").then(|| dict.get::<Dict<'_>>(b"Resources").unwrap_or_default());
                 let inner = Resources::from_scope(resources, res.clone());
                 let mut state = state.clone();
-                state.clip.enter_form(form_matrix(dict));
+                self.nested_state_lost |= !state.clip.enter_form(form_matrix(dict));
                 self.enter_form_mask(dict, &mut state.mask);
                 self.scan_nested_stream(&st, &inner, depth + 1, images, state);
             }
@@ -2835,6 +2859,7 @@ impl<'p> Walker<'_, 'p> {
         if let Some(font) = state_font(state) {
             selection.font = self.select_type3(Some(font), name, b" gs", res);
         }
+        selection.clip.unmeasured |= state.contains_key(b"D");
     }
 
     fn text_images(&mut self, state: &ImageState<'p>, op: &TypedInstruction<'_, '_>, parent: &Resources<'p>, depth: u32) {
@@ -3293,8 +3318,7 @@ impl<'p> Walker<'_, 'p> {
         if !(state.contains_key(b"ca") || state.contains_key(b"BM") || state.contains_key(b"SMask")) {
             return;
         }
-        let bytes = MOST_STATE_BYTES.saturating_add(self.clips.saturating_mul(CLIP_BYTES)).saturating_mul(saves);
-        self.compositing_lost |= saves >= MAX_INTERPRETER_SAVED_STATES || bytes > MAX_INTERPRETER_SAVED_BYTES;
+        self.compositing_lost |= may_skip_save(saves, self.clips);
     }
 
     /// How a transparency group drawn now is composited.
@@ -4042,6 +4066,7 @@ pub(crate) fn walk_page<'w, 'p>(
         unkept: 0,
         ctm_lost: false,
         compositing_lost: false,
+        nested_state_lost: false,
         clips: 0,
         transfer_seen: false,
         transfer_restore_uncertain: false,

@@ -562,8 +562,11 @@ fn an_external_form_in_clips_without_area_in_a_tiling_cell_does_not_warn() {
         ("/Form Do".to_string(), true),
         (format!("{first} /Moved Do"), false),
         ("/Moved Do".to_string(), true),
-        // The interpreter doesn't keep the state of each of so many.
-        (format!("{} {none} /ExtForm Do", "q ".repeat(4_095)), true),
+        // States that the interpreter may not keep, as there are too many or they may be too large.
+        (format!("{} {none} /ExtForm Do", "q ".repeat(4_095)), false),
+        (format!("{} {none} /ExtForm Do", "q ".repeat(4_096)), true),
+        (format!("[1] 0 d q {none} /ExtForm Do Q"), true),
+        (format!("[1] 0 d {none} /ExtForm Do"), false),
     ] {
         let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
                     /Resources << /XObject << /ExtForm 5 0 R /Ext 6 0 R /Form 7 0 R /Moved 8 0 R >> >>";

@@ -3319,6 +3319,7 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
+        let type3_object = line.type3_object;
         let measured = line.outlines_draw_text();
         let over_fill = line.over_fill;
         let textless = line.textless;
@@ -3361,8 +3362,8 @@ impl<'p> Builder<'p> {
                 self.outline_line(glyphs, note);
             } else {
                 // Told by its glyphs: other operators may have begun since then.
+                facts.knockout_object = one_object(glyphs.iter().map(|g| g.text.object).chain(type3_object));
                 if let (Some(first), Some(last)) = (glyphs.first(), glyphs.last()) {
-                    facts.knockout_object = first.text.object.filter(|&object| glyphs.iter().all(|g| g.text.object == Some(object)));
                     facts.apart = apart_line(&glyphs, !strokes.is_empty());
                     facts.fill_stroke = glyphs.iter().all(|g| g.text.fill_stroke).then_some((first.text.operator, last.text.operator));
                     let mut strokes = glyphs.iter().filter(|g| g.stroke.is_some()).peekable();
@@ -4719,7 +4720,7 @@ impl<'p> Builder<'p> {
             ctm * glyph_transform
         });
         if authored {
-            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, over, see_through: false, objects: 0 };
+            let mut letter = ActualLetter { own: text, key: t3_key, art: vec![], reach: None, over, see_through: false, again: false, objects: 0 };
             if let Some(paint) = drawn_in
                 && !self.read_letter_again(&mut letter, t3, &at, transforms, paint, (&look, opacity))
             {
@@ -4752,7 +4753,7 @@ impl<'p> Builder<'p> {
             self.text = Some(line);
         }
         if let Some(line) = &mut self.text {
-            line.has_type3 = true;
+            line.note_type3(shown.object);
         }
         true
     }
@@ -5022,6 +5023,12 @@ impl<'p> Builder<'p> {
             && self.font_names.get(&key).is_none_or(|info| info.face.is_none())
             && !vectorcraft_text::FontDb::global().overrides_file_font(&look.family, &look.style)
     }
+}
+
+/// The text object that the glyphs of a line are all of, from that of each.
+fn one_object(mut objects: impl Iterator<Item = Option<usize>>) -> Option<usize> {
+    let first = objects.next()?;
+    first.filter(|_| objects.all(|object| object == first))
 }
 
 /// The line of type with these `glyphs` as [`LineFacts::apart`]. `split`: some of its strokes come off it.

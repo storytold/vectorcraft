@@ -514,11 +514,13 @@ impl ActualText {
 
     /// Note a Type 3 glyph by its `key` and placement `at`. Read its art if it repeats at that place,
     /// if invisible glyphs keep its text there ([`Self::hidden_at`]), or if invisible glyphs waiting for
-    /// the replacement may keep the text.
-    pub(super) fn draws_letter_again(&mut self, key: u128, at: &Placement) -> bool {
+    /// the replacement may keep the text. `None`: its art isn't needed. `Some(false)`: only the last of
+    /// these holds, so its art may not be.
+    pub(super) fn draws_letter_again(&mut self, key: u128, at: &Placement) -> Option<bool> {
         let place = (key, None, [at.origin.x.to_bits(), at.origin.y.to_bits()], Some(way(at)));
         let drawn = |letters: &mut HashSet<Place>| letters.contains(&place) || (letters.len() < MAX_SPAN_FILLS && !letters.insert(place));
-        self.active() && (drawn(&mut self.letters) || self.hidden_at(place.2) || (self.gathering && self.waiting_unseen))
+        let again = self.active() && (drawn(&mut self.letters) || self.hidden_at(place.2));
+        (again || (self.active() && self.gathering && self.waiting_unseen)).then_some(again)
     }
 
     /// Where the character at `index` of the replacement ([`Self::draws`]) is in the part placed
@@ -742,7 +744,8 @@ impl Waiting {
     /// it at that place before ([`Again::Over`]). One that is drawn just as the Type 3 glyph before it adds
     /// nothing.
     fn keeps_space_art(&self, g: &SpanGlyph) -> bool {
-        if !g.space() || g.art().is_empty() || g.look.fill.is_none() {
+        let again = g.letter.as_ref().is_some_and(|letter| letter.again);
+        if !again || !g.space() || g.art().is_empty() || g.look.fill.is_none() {
             return false;
         }
         let before = self.glyphs.iter().rev().find(|before| before.letter.is_some() && before.paint().is_some());
@@ -765,6 +768,8 @@ pub(super) struct ActualLetter {
     pub(super) over: Option<Affine>,
     /// Its art may show what is below it.
     pub(super) see_through: bool,
+    /// The span drew it at this place before, or invisible glyphs keep the text there.
+    pub(super) again: bool,
     /// How many of the import's objects the art takes, without the cells of patterns read for it.
     pub(super) objects: usize,
 }
@@ -808,6 +813,7 @@ struct SpanLetter {
     reach: Option<Rect>,
     over: Option<Affine>,
     see_through: bool,
+    again: bool,
     objects: usize,
     /// The text-showing operator that shows it.
     text: GlyphText,
@@ -1468,9 +1474,9 @@ impl Builder<'_> {
     pub(super) fn actual_type3_glyph(&mut self, font: u128, at: Placement, look: Look, opacity: f32, advance: f64, letter: ActualLetter) {
         // Glyphs of a Type 3 font kept as art before the span are below its type.
         self.flush_type3();
-        let ActualLetter { own, key, art, reach, over, see_through, objects } = letter;
+        let ActualLetter { own, key, art, reach, over, see_through, again, objects } = letter;
         let text = GlyphText { spanned: true, ..self.glyph_text() };
-        let letter = Some(Box::new(SpanLetter { key, art, reach, over, see_through, objects, text }));
+        let letter = Some(Box::new(SpanLetter { key, art, reach, over, see_through, again, objects, text }));
         let (glyph, placement, top, outline, look) = (None, None, None, None, Arc::new(look));
         let (stretch, blended, over, of_letter) = (0, false, false, false);
         self.span_glyph(SpanGlyph {
@@ -1504,9 +1510,8 @@ impl Builder<'_> {
         paint: &craft::pdf::interpret::Paint<'a>,
         drawn: (&Look, f32),
     ) -> bool {
-        if !self.actual.draws_letter_again(letter.key, at) {
-            return true;
-        }
+        let Some(again) = self.actual.draws_letter_again(letter.key, at) else { return true };
+        letter.again = again;
         let hides = !self.composites(drawn.1) && matches!(drawn.0.fill, Some(Paint::Solid { .. }));
         // One before a change that can end the line may show another way.
         let waiting = &self.actual.waiting;
@@ -2081,7 +2086,7 @@ impl Builder<'_> {
         let covered = over.is_some_and(|(key, on_page)| self.type3_under_strokes(key, on_page));
         self.push_span_glyph(g, (spaces, false), false, Self::flush_text);
         if let Some(line) = &mut self.text {
-            line.has_type3 = true;
+            line.note_type3(g.letter.as_ref().and_then(|letter| letter.text.object));
             // The strokes of the line's earlier glyphs come in over all of it. Another line has none yet.
             if covered && line.has_strokes_over() {
                 self.warn(SPAN_STROKES_OVER_FILLS);

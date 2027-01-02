@@ -477,6 +477,9 @@ pub(crate) struct TextLine {
     pub runs_on: bool,
     /// Whether this line holds Type 3 font glyphs.
     pub has_type3: bool,
+    /// The text object with text knockout on that its Type 3 glyphs are of ([`Self::note_type3`]). `Some(None)`:
+    /// they aren't all of one such object.
+    pub type3_object: Option<Option<usize>>,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
     /// The font programs of its glyphs with ink, including invisible glyphs and ones the kept font
@@ -1225,6 +1228,7 @@ impl TextLine {
             visible_spaces: 0,
             runs_on: false,
             has_type3: false,
+            type3_object: None,
             file_conflict: false,
             programs: HashSet::new(),
             has_painted_ink: false,
@@ -2730,6 +2734,13 @@ impl TextLine {
         let spaces = t.runs.iter().flat_map(|run| run.text.chars()).take_while(|&c| vectorcraft_text::is_line_space(c)).count();
         let slot = slots.get(spaces).copied().flatten().filter(|_| spaces > 0)?;
         Some((*baseline.get(slot.glyph)? - at.origin).dot(at.dir))
+    }
+
+    /// Note that the line holds a glyph of a Type 3 font. `object`: the text object it is of, with text
+    /// knockout on.
+    pub fn note_type3(&mut self, object: Option<usize>) {
+        self.has_type3 = true;
+        self.type3_object = Some(object.filter(|_| self.type3_object.is_none_or(|before| before == object)));
     }
 
     /// The point type object, its opacity and what else the line tells.

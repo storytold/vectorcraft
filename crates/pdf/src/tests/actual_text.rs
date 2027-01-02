@@ -566,7 +566,7 @@ fn actual_text_stays_on_one_line_after_a_nonempty_repeated_page_clip() {
 /// the inner artboard clip isn't empty. One drawn just as before adds nothing to it.
 #[test]
 fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept() {
-    for (color, want) in [("1 0 0 rg", &["A", "BC"][..]), ("0 g", &["A", "B", "C"])] {
+    for (color, want) in [("1 0 0 rg", &["A", "BC"][..]), ("0 g", &["A", "B", "C"][..])] {
         let content = format!(
             "0 g /Span << /ActualText (ABC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj ET Q \
              q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td ( ) Tj 0 0 Td {color} ( ) Tj ET Q \
@@ -574,6 +574,14 @@ fn a_type3_space_drawn_again_in_a_repeated_page_clip_counts_if_its_art_is_kept()
         );
         assert_eq!(lines(&open_artboard_clip_span(&content)), want, "the second space after {color}");
     }
+    // An invisible glyph elsewhere has the art of the space read, and it isn't kept the first time.
+    let content = format!(
+        "/Span << /ActualText (AxBC) >> BDC q {ROUND_UPPER} BT /F1 20 Tf 10 80 Td (A) Tj 3 Tr (x) Tj 0 Tr ET Q \
+         q {OPEN_PAGE_CLIP} q {OPEN_PAGE_CLIP} BT /T3 20 Tf 10 40 Td ( ) Tj ET Q \
+         BT /F1 20 Tf 15.56 40 Td (B) Tj ET Q BT /F1 20 Tf 28.9 40 Td (C) Tj ET EMC"
+    );
+    let drawn = lines(&open_artboard_clip_span(&content));
+    assert!(drawn.ends_with(&["B".to_string(), "C".to_string()]), "each on a line of its own: {drawn:?}");
 }
 
 /// An open path around the artboard.
