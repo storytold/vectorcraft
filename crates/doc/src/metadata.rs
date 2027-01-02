@@ -1,9 +1,10 @@
 //! File → File Info: the document's descriptive metadata (author, description, keywords, rating,
 //! copyright) and its created and modified dates, which the SVG, PDF and PNG writers carry. The
-//! document title is [`Document::title`], the name it shows in its tab and offers Save As when it
-//! has no file; a title the file it was opened from gave itself is [`DocMetadata::title`], and
-//! [`Document::info_title`] is the title File Info shows and exports write. Every field is
-//! defaulted, so documents saved before File Info existed load unchanged.
+//! JPEG, TIFF, WebP and PSD writers carry all but the dates. The document title is
+//! [`Document::title`], the name it shows in its tab and offers Save As when it has no file; a title
+//! the file it was opened from gave itself is [`DocMetadata::title`], and [`Document::info_title`] is
+//! the title File Info shows and exports write. Every field is defaulted, so documents saved before
+//! File Info existed load unchanged.
 
 use chrono::{Datelike, Timelike};
 use serde::{Deserialize, Serialize};
@@ -95,10 +96,10 @@ impl DocMetadata {
 }
 
 impl Document {
-    /// The title File Info shows and the files an export writes carry (PDF `Title` and XMP
-    /// `dc:title`, SVG `<title>`, PNG `Title`): the title the file this document was opened from
-    /// gave itself ([`DocMetadata::title`]), else [`Document::title`]. The display name (the tab, the
-    /// default file name) is always [`Document::title`].
+    /// The title File Info shows and the files an export writes carry (PDF `Title`, the XMP
+    /// `dc:title` of PDF, JPEG, TIFF, WebP and PSD, SVG `<title>`, PNG `Title`): the title the file
+    /// this document was opened from gave itself ([`DocMetadata::title`]), else [`Document::title`].
+    /// The display name (the tab, the default file name) is always [`Document::title`].
     pub fn info_title(&self) -> &str {
         self.metadata.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&self.title)
     }
@@ -112,12 +113,17 @@ impl Document {
 /// The raw clock stays in [`now_unix`], which is what a heartbeat is judged by and what seeds
 /// encryption: neither may be pinned by the environment.
 pub fn output_time() -> Option<i64> {
-    pinned_or(|n| std::env::var(n).ok(), now_unix)
+    output_time_with_clock(now_unix)
+}
+
+/// The output timestamp using a host clock when the reproducible date is absent.
+pub fn output_time_with_clock(clock: impl FnOnce() -> Option<i64>) -> Option<i64> {
+    pinned_or(|n| std::env::var(n).ok(), clock)
 }
 
 /// [`output_time`] with the environment and the clock supplied, so a test can show that the
 /// variable is preferred and that the clock answers whenever it does not.
-fn pinned_or(get: impl Fn(&str) -> Option<String>, clock: impl Fn() -> Option<i64>) -> Option<i64> {
+fn pinned_or(get: impl Fn(&str) -> Option<String>, clock: impl FnOnce() -> Option<i64>) -> Option<i64> {
     stamp_from_env(get).or_else(clock)
 }
 

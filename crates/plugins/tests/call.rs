@@ -8,20 +8,23 @@ use vectorcraft_plugins::host::{
     CALL_BAD_JSON, CALL_BAD_UTF8, CALL_COMMAND_FAILED, CALL_LIMIT, CALL_NO_CONTEXT, CALL_NO_RESULT, CALL_NOT_ALLOWED, CALL_OUTSIDE_MEMORY,
     CallFailure, MAX_CALL_DATA, MAX_CALLS,
 };
-use vectorcraft_plugins::{Error, Limits, Manifest, Plugin, wat as tpl};
+use vectorcraft_plugins::{Error, INSTRUCTION_BUDGET, Limits, Manifest, Plugin, wat as tpl};
 
 const INPUT: &str = r#"{"objects":[]}"#;
 
 /// The command imports, as `$vc_call` and `$vc_call_result`, and the strings the tests pass: the id
 /// "select.all" at 0x2000, "object.delete" at 0x2010, the arguments `{"a":1}` at 0x2100, the byte
-/// 0xff at 0x2200 and `[1]` at 0x2300. 0x3000 is free for a result.
+/// 0xff at 0x2200, `[1]` at 0x2300, `{"a":1e999}` at 0x2400 and `{"a":NaN}` at 0x2500. 0x3000 is free
+/// for a result.
 const CALLS: &str = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
   (import "env" "vc_call_result" (func $vc_call_result (param i32 i32) (result i32)))
   (data (i32.const 0x2000) "select.all")
   (data (i32.const 0x2010) "object.delete")
   (data (i32.const 0x2100) "{\22a\22:1}")
   (data (i32.const 0x2200) "\ff")
-  (data (i32.const 0x2300) "[1]")"#;
+  (data (i32.const 0x2300) "[1]")
+  (data (i32.const 0x2400) "{\22a\22:1e999}")
+  (data (i32.const 0x2500) "{\22a\22:NaN}")"#;
 
 /// A filter `id` that may call `select.all`.
 fn manifest(id: &str) -> String {
@@ -102,6 +105,9 @@ fn a_call_the_host_refuses_fails_the_run_even_when_the_plugin_goes_on() {
         (call("0x2000", "10", "0x2200", "1"), CALL_BAD_UTF8, "vc_call `select.all`: the id or the arguments are not UTF-8"),
         (call("0x2000", "10", "0x2300", "3"), CALL_BAD_JSON, "vc_call `select.all`: the arguments are not a JSON object"),
         (call("0x2000", "10", "0x2100", "3"), CALL_BAD_JSON, "the arguments are not a JSON object"),
+        // A number too large for a double, and one that JSON does not have.
+        (call("0x2000", "10", "0x2400", "11"), CALL_BAD_JSON, "vc_call `select.all`: the arguments are not a JSON object"),
+        (call("0x2000", "10", "0x2500", "9"), CALL_BAD_JSON, "vc_call `select.all`: the arguments are not a JSON object"),
         (call("0x2000", "10", "-16", "7"), CALL_OUTSIDE_MEMORY, "vc_call `select.all`: the id or the arguments lie outside the module's memory"),
         (call("-4", "10", "0", "0"), CALL_OUTSIDE_MEMORY, "vc_call `?`: the id or the arguments lie outside the module's memory"),
         (call("0x2000", "200", "0", "0"), CALL_NOT_ALLOWED, "doesn't list it"),
@@ -136,6 +142,16 @@ fn a_failed_command_fails_the_run_with_its_reason() {
     let p = calling("test.call.failed.trap", &format!("(drop {}) unreachable", select_all()));
     let (out, _) = run_with(&p, |_| Err(CallFailure { code: CALL_COMMAND_FAILED, why: "nothing is selected".into() }));
     assert_eq!(out, Err(Error::Failed("vc_call `select.all`: nothing is selected".into())));
+}
+
+/// A call that panics in the host fails the run with an error, as a panic in the runtime does, and
+/// the caller's thread goes on.
+#[test]
+fn a_call_that_panics_fails_the_run() {
+    let p = calling("test.call.panics", &format!("(drop {})", select_all()));
+    let (out, seen) = run_with(&p, |_| panic!("the command broke"));
+    assert_eq!(out, Err(Error::Trap("the runtime panicked".into())));
+    assert_eq!(seen.len(), 1);
 }
 
 /// After the run's first failed call, a plug-in that goes on calling gets [`CALL_NO_CONTEXT`] for
@@ -186,7 +202,7 @@ fn calls_cost_instructions() {
     let src = tpl::with_imports(&manifest("test.call.fuel"), CALLS, &many, INPUT);
     let p = Plugin::load(&wat::parse_str(&src).unwrap(), Limits { fuel_base: 200_000, ..Limits::default() }).unwrap();
     let (out, seen) = run_with(&p, |_| Ok(Value::Null));
-    assert_eq!(out, Err(Error::Limit("instruction budget".into())));
+    assert_eq!(out, Err(Error::Limit(INSTRUCTION_BUDGET.into())));
     assert_eq!(seen.len(), 25);
 }
 

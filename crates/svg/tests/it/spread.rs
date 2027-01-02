@@ -3,9 +3,10 @@
 //! draws the file as the canvas draws the gradient; SVG import reads `spreadMethod` as the
 //! gradient's spread; CSS writes repeating gradients.
 
+use craft_geom::{Point, Rect, Vec2, shapes};
+use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect, Vec2, shapes};
 use vectorcraft_svg::{ExportOptions, export_full, import};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 

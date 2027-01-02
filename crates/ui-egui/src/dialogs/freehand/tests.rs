@@ -1,63 +1,8 @@
 use super::*;
+use craft::ui::dialog::DialogId;
 use vectorcraft_engine::Session;
 
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
-#[test]
-fn blob_tip_fields_confirm_and_cancel() {
-    let mut app = app();
-    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
-    let text = painted(&mut app);
-    assert!(text.contains("Angle:") && text.contains("Roundness:"), "{text}");
-    let d = app.ui.dialog.as_mut().unwrap();
-    assert_eq!((d.f64("angle", -1.0), d.f64("roundness", -1.0)), (0.0, 100.0));
-    d.fields.insert("angle".into(), json!(45));
-    d.fields.insert("roundness".into(), json!(0));
-    super::super::confirm(&mut app).unwrap();
-    assert_eq!(
-        (app.session.tool_options_of("blobBrush")["angle"].as_f64(), app.session.tool_options_of("blobBrush")["roundness"].as_f64()),
-        (Some(45.0), Some(0.0))
-    );
-    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("roundness".into(), json!(75));
-    app.ui.dialog = None;
-    assert_eq!(app.session.tool_options_of("blobBrush")["roundness"], json!(0.0));
-}
-
-#[test]
-fn the_tip_preview_is_as_flat_as_the_tip_the_brush_draws() {
-    for roundness in [-5.0, 0.0, 0.05, 0.1, 1.0, 50.0, 100.0, 120.0] {
-        let drawn = vectorcraft_tools::draw2::blob_tip(0.0, roundness).as_coeffs()[3] as f32;
-        assert!((blob_tip_short_ratio(roundness) - drawn).abs() < 1e-6, "roundness {roundness}: drawn {drawn}");
-    }
-}
-
-/// The labels the open dialog paints.
-fn painted(app: &mut VectorcraftApp) -> String {
-    crate::tests_labels::painted_text(app, |app, ui| super::super::show(app, ui.ctx()))
-}
-
-#[test]
-fn the_fidelity_rail_is_logarithmic_and_round_trips_two_decimals() {
-    let rail = (0.01, FIDELITY_MAX);
-    assert_eq!((fidelity_at(0.01, rail), fidelity_at(20.0, rail)), (0.0, 1.0));
-    assert_eq!((fidelity_from(0.0, rail), fidelity_from(1.0, rail)), (0.01, 20.0));
-    // 0.01–1 pt gets more than half of the rail.
-    assert!(fidelity_at(1.0, rail) > 0.5, "{}", fidelity_at(1.0, rail));
-    // The values a user picks come back as they were, and the rail only ever rises.
-    for v in [0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.5, 6.5, 12.0, 20.0] {
-        assert_eq!(fidelity_from(fidelity_at(v, rail), rail), v, "{v}");
-    }
-    let steps: Vec<f64> = (0..=200).map(|i| fidelity_from(i as f32 / 200.0, rail)).collect();
-    assert!(steps.windows(2).all(|w| w[0] <= w[1]), "{steps:?}");
-    // Past the ends and on bad input it stays on the rail.
-    assert_eq!((fidelity_at(0.0, rail), fidelity_at(50.0, rail), fidelity_at(f64::NAN, rail)), (0.0, 1.0, 0.0));
-    assert_eq!((fidelity_from(-1.0, rail), fidelity_from(2.0, rail)), (0.01, 20.0));
-}
+include!("../../tests/support/dialogs/freehand/tests.rs");
 
 #[test]
 fn the_fidelity_keys_step_finely_at_the_low_end() {
@@ -73,378 +18,263 @@ fn the_fidelity_keys_step_finely_at_the_low_end() {
     assert_eq!((fidelity_step(0.035, 1.0), fidelity_step(0.035, -1.0), fidelity_step(1.5, 1.0), fidelity_step(1.5, -1.0)), (0.04, 0.03, 2.0, 1.0));
 }
 
+/// Smooth Tool Options shows Smoothness under Fidelity, at 50% until it is set, and OK sets it from 0% to 100%; a
+/// Smoothness past 100% is refused and sets nothing. The other freehand tools have no Smoothness.
 #[test]
-fn the_fidelity_field_takes_a_hundredth_for_the_pencil() {
+fn smooth_tool_options_set_the_smoothness() {
     let mut app = app();
-    app.run("tool.options", json!({"tool": "pencil"})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("fidelity".into(), json!(0.02));
-    let text = painted(&mut app);
-    assert!(text.contains("0.02"), "{text}");
-    super::super::confirm(&mut app).unwrap();
-    assert_eq!(app.session.tool_options_of("pencil")["fidelity"].as_f64(), Some(0.02));
+    let smooth = app.session.tool_options_of("smooth");
+    assert_eq!(smooth["smoothness"], json!(50.0));
+    let present: Vec<&str> = KEYS.iter().copied().filter(|key| smooth.get(*key).is_some()).collect();
+    let keys: Vec<String> = params("smooth", &present).iter().map(|p| p.key.to_string()).collect();
+    let (fidelity, smoothness) = (keys.iter().position(|k| k == "fidelity"), keys.iter().position(|k| k == "smoothness"));
+    assert!(fidelity.is_some() && fidelity < smoothness, "{keys:?}");
+    for value in [30.0, 0.0, 100.0] {
+        set_through_dialog(&mut app, "smooth", &[("smoothness", json!(value))]);
+        assert_eq!(app.session.tool_options_of("smooth")["smoothness"], json!(value));
+    }
+    let key = app.run("tool.options", json!({"tool": "smooth"})).unwrap()["dialog"].as_str().unwrap().to_owned();
+    let (ctx, id) = (app.ui_ctx.clone().expect("a window"), open_id(&app, &key));
+    let host = app.dialogs().expect("a window");
+    assert!(host.with(|host| host.set_json_field(&ctx, id, "smoothness", json!(120))).is_err(), "120% is refused");
+    host.with(|host| host.cancel_by_id(&ctx, id));
+    assert_eq!(app.session.tool_options_of("smooth")["smoothness"], json!(100.0));
+    for tool in ["pencil", "paintbrush", "blobBrush", "eraser"] {
+        assert!(app.session.tool_options_of(tool).get("smoothness").is_none(), "{tool}");
+    }
 }
 
+/// The Fidelity the open Tool Options dialog holds, `None` once it is closed.
+fn draft_fidelity(panel: &crate::tests::panel_harness::Panel) -> Option<f64> {
+    panel.app().dialogs().and_then(|d| d.with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.fields().number("fidelity"))))
+}
+
+/// The Fidelity slider of every freehand tool steps through the field's values: an arrow key takes the next hundredth
+/// at the Accurate end, Shift with an arrow multiplies by ten, and a wheel notch takes one step back.
 #[test]
-fn each_tool_shows_its_options_and_ok_sets_them() {
+fn the_fidelity_slider_keys_and_wheel_step_finely_at_the_low_end() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+    for tool in ["pencil", "paintbrush", "smooth", "blobBrush"] {
+        let min = vectorcraft_tools::draw2::min_fidelity(tool);
+        let mut app = app();
+        app.run("tool.setOption", json!({"tool": tool, "values": {"fidelity": min}})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1000.0, 1200.0));
+        crate::toolbar::open_options(&mut panel.app(), tool).unwrap();
+        panel.frame();
+        assert_eq!(draft_fidelity(&panel), Some(min), "{tool}");
+        // The field comes after the slider, so Shift+Tab from the field gives the slider the focus.
+        panel.click_role("Fidelity", Role::SPIN_BUTTON);
+        panel.key(Key::Tab, Modifiers::SHIFT);
+        let at = |hundredths: f64| fidelity_round(min + hundredths / 100.0);
+        panel.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(draft_fidelity(&panel), Some(at(1.0)), "{tool}: an arrow takes the next hundredth");
+        panel.key(Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(draft_fidelity(&panel), Some(at(2.0)), "{tool}");
+        panel.key(Key::ArrowRight, Modifiers::SHIFT);
+        assert_eq!(draft_fidelity(&panel), Some(fidelity_round(at(2.0) * 10.0)), "{tool}: Shift multiplies by ten");
+        panel.key(Key::ArrowLeft, Modifiers::NONE);
+        assert_eq!(draft_fidelity(&panel), Some(fidelity_step(fidelity_round(at(2.0) * 10.0), -1.0)), "{tool}");
+        let before = draft_fidelity(&panel).unwrap();
+        let thumb = panel.rect_role("Fidelity", Role::SLIDER).center();
+        panel.frame_with(vec![egui::Event::PointerMoved(thumb)]);
+        panel.frame_with(vec![craft::ui::testing::pointer::wheel_lines(-1.0)]);
+        panel.frame();
+        assert_eq!(draft_fidelity(&panel), Some(fidelity_step(before, -1.0)), "{tool}: a wheel notch takes one step");
+        assert_eq!(panel.app().session.tool_options_of(tool)["fidelity"].as_f64(), Some(min), "{tool}: the tool changes only on OK");
+    }
+}
+
+/// The Smooth tool's Fidelity slider and field: a drag or a typed value that Escape cancels leaves the dialog's Fidelity
+/// and the tool's as they were; a finished drag or a typed value left with Tab sets the dialog's, and OK sets the tool's.
+#[test]
+fn a_canceled_fidelity_drag_or_typed_value_leaves_the_dialog_and_the_tool() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
     let mut app = app();
-    // Pencil: Fidelity, fill, the two tolerances; no Size.
-    app.run("tool.options", json!({"tool": "pencil"})).unwrap();
-    let text = painted(&mut app);
-    for label in [
-        "Pencil Tool Options",
-        "Fidelity:",
-        "Accurate",
-        "Smooth",
-        "Fill new strokes",
-        "Alt key toggles to Smooth Tool",
-        "Close paths when ends are within:",
-        "Edit selected paths within:",
-        "Live preview",
-    ] {
-        assert!(text.contains(label), "{label} in {text}");
+    app.run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 2.5}})).unwrap();
+    let original = app.session.tool_options_of("smooth");
+    let document = app.session.active().unwrap().doc.clone();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1000.0, 1200.0));
+    crate::toolbar::open_options(&mut panel.app(), "smooth").unwrap();
+    panel.frame();
+    assert_eq!(draft_fidelity(&panel), Some(2.5));
+
+    // On the track, above the Accurate and Smooth marks.
+    let track = |panel: &crate::tests::panel_harness::Panel| {
+        let r = panel.rect_role("Fidelity", Role::SLIDER);
+        egui::pos2(r.center().x, r.top() + 5.0)
+    };
+    let from = track(&panel);
+    panel.drag_hold_between(from, from + vec2(60.0, 0.0));
+    assert_ne!(draft_fidelity(&panel), Some(2.5), "the dialog's Fidelity follows the drag");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(draft_fidelity(&panel), Some(2.5), "Escape puts back the Fidelity from before the drag");
+
+    panel.click_role("Fidelity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("smooth"), original, "the canceled typed value leaves the tool");
+    if draft_fidelity(&panel).is_none() {
+        crate::toolbar::open_options(&mut panel.app(), "smooth").unwrap();
+        panel.frame();
     }
-    assert!(!text.contains("Size:"), "{text}");
-    let d = app.ui.dialog.as_mut().unwrap();
-    assert_eq!(
-        (d.f64("fidelity", 0.0), d.bool("fill"), d.bool("altSmooth"), d.f64("closeWithin", 0.0), d.f64("editWithin", 0.0)),
-        (1.5, false, false, 15.0, 12.0)
-    );
-    for (k, v) in [("fidelity", json!(6.5)), ("fill", json!(true)), ("altSmooth", json!(true)), ("closeWithin", json!(0)), ("editWithin", json!(20))]
-    {
-        d.fields.insert(k.into(), v);
-    }
-    super::super::confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    let o = app.session.tool_options_of("pencil");
-    assert_eq!(
-        (o["fidelity"].as_f64(), o["fill"].as_bool(), o["altSmooth"].as_bool(), o["closeWithin"].as_f64(), o["editWithin"].as_f64()),
-        (Some(6.5), Some(true), Some(true), Some(0.0), Some(20.0))
-    );
-    // The Paintbrush keeps its own: the Pencil's change left it alone.
+    assert_eq!(draft_fidelity(&panel), Some(2.5), "the dialog shows the Fidelity from before the typing");
+
+    let from = track(&panel);
+    panel.drag_hold_between(from, from + vec2(60.0, 0.0));
+    panel.release();
+    let dragged = draft_fidelity(&panel).unwrap();
+    assert!(dragged > 2.5, "a finished drag sets the dialog's Fidelity: {dragged}");
+    assert_eq!(dragged, fidelity_round(dragged), "to the slider's step");
+    panel.click_role("Fidelity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(draft_fidelity(&panel), Some(7.0), "a typed value left with Tab sets the dialog's Fidelity");
+    assert_eq!(panel.app().session.tool_options_of("smooth"), original, "the tool keeps its Fidelity until OK");
+    panel.click("OK");
+    panel.frame();
+    assert_eq!(draft_fidelity(&panel), None, "OK closes the dialog");
+    assert_eq!(panel.app().session.tool_options_of("smooth")["fidelity"].as_f64(), Some(7.0));
+    assert_eq!(panel.app().session.active().unwrap().doc, document);
+
+    panel.app().run("tool.setOption", json!({"tool": "smooth", "values": {"fidelity": 50}})).unwrap();
+    crate::toolbar::open_options(&mut panel.app(), "smooth").unwrap();
+    panel.frame();
+    let from = track(&panel);
+    panel.drag_hold_between(from, from - vec2(60.0, 0.0));
+    assert!(draft_fidelity(&panel).is_some_and(|x| x <= FIDELITY_MAX), "the drag runs along the slider");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(draft_fidelity(&panel), Some(50.0), "Escape puts back a Fidelity above the slider's end");
+}
+
+/// Paintbrush Tool Options: toggling Edit selected paths turns editWithin off (0) and restores the
+/// previous distance when re-enabled; the Reset footer button restores the tool's defaults without
+/// closing the dialog.
+#[test]
+fn paintbrush_options_toggle_edit_selected_paths_and_reset_defaults() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+
+    let mut app = app();
+    app.run("tool.setOption", json!({"tool": "paintbrush", "values": {"fidelity": 6.0, "fill": true, "keepSelected": false, "editWithin": 14.0}}))
+        .unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1000.0, 1200.0));
+    crate::toolbar::open_options(&mut panel.app(), "paintbrush").unwrap();
+    panel.frame();
+
+    let draft = |panel: &crate::tests::panel_harness::Panel| {
+        panel.app().dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().map(|d| d.fields().clone()))
+    };
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(14.0));
+
+    // Setting editWithin to 0 by command on a freshly opened dialog remembers 14 px before disabling.
+    crate::dialogs::tests::set(&mut panel.app(), "editWithin", json!(0));
+    panel.frame();
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(0.0));
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(14.0));
+
+    // Unchecking Edit selected paths sets editWithin to 0; checking again restores 14 px.
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(0.0));
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(14.0));
+
+    // Typing 0 disables the option while remembering the prior positive distance (14 px).
+    panel.click_role("Edit selected paths within", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("0");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(0.0));
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(14.0));
+
+    // Canceling a Within slider drag with Escape keeps a typed distance above 20 px intact.
+    panel.click_role("Edit selected paths within", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("60");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(60.0));
+    let r = panel.rect_role("Edit selected paths within", Role::SLIDER);
+    panel.drag_hold_between(egui::pos2(r.right() - 4.0, r.center().y), egui::pos2(r.left() + 4.0, r.center().y));
+    assert!(draft(&panel).unwrap().number("editWithin").is_some_and(|x| x <= WITHIN_SLIDER_MAX));
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(60.0));
+
+    // Sub-1 px accepted distances (0.5 px) are restored verbatim across uncheck/recheck.
+    crate::dialogs::tests::set(&mut panel.app(), "editWithin", json!(0.5));
+    panel.frame();
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(0.0));
+    panel.click_role("Edit selected paths", Role::CHECK_BOX);
+    assert_eq!(draft(&panel).unwrap().number("editWithin"), Some(0.5));
+
+    // Editing Fidelity and clicking Reset restores factory defaults without closing the dialog.
+    panel.click_role("Fidelity", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("9");
+    panel.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(draft(&panel).unwrap().number("fidelity"), Some(9.0));
+
+    panel.click("Reset");
+    panel.frame();
+    let reset = draft(&panel).expect("Reset keeps Paintbrush Options open");
+    assert_eq!(reset.number("fidelity"), Some(1.5));
+    assert_eq!(reset.bool("fill"), Some(false));
+    assert_eq!(reset.bool("keepSelected"), Some(true));
+    assert_eq!(reset.number("editWithin"), Some(12.0));
+    assert_eq!(reset.number("closeWithin"), Some(15.0));
+
+    panel.click("OK");
+    panel.frame();
+    panel.frame();
+    assert!(draft(&panel).is_none(), "OK closes the dialog");
+    let opts = panel.app().session.tool_options_of("paintbrush");
+    assert_eq!(opts["fidelity"], json!(1.5));
+    assert_eq!(opts["fill"], json!(false));
+    assert_eq!(opts["keepSelected"], json!(true));
+    assert_eq!(opts["editWithin"], json!(12.0));
+}
+
+/// Paintbrush Tool Options opens on the `paintbrushClickDrawsDot` preference and OK stores it, not as a tool option;
+/// Cancel leaves it as it was. The other freehand tools have no such row.
+#[test]
+fn paintbrush_tool_options_show_and_store_click_draws_a_dot() {
+    let mut app = app();
+    let field = |app: &VectorcraftApp| app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().unwrap().fields().bool(CLICK_DOT));
+    let key = app.run("tool.options", json!({"tool": "paintbrush"})).unwrap()["dialog"].as_str().unwrap().to_owned();
+    assert_eq!(field(&app), Some(false));
+    let (ctx, id) = (app.ui_ctx.clone().expect("a window"), open_id(&app, &key));
+    app.dialogs().unwrap().with(|host| {
+        host.set_json_field(&ctx, id, CLICK_DOT, json!(true)).unwrap();
+        host.cancel_by_id(&ctx, id);
+    });
+    assert!(!app.session.prefs.paintbrush_click_draws_dot);
+
+    set_through_dialog(&mut app, "paintbrush", &[(CLICK_DOT, json!(true))]);
+    assert!(app.session.prefs.paintbrush_click_draws_dot);
+    assert!(app.session.tool_options_of("paintbrush").get(CLICK_DOT).is_none());
     app.run("tool.options", json!({"tool": "paintbrush"})).unwrap();
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert_eq!((d.f64("fidelity", 0.0), d.bool("fill")), (1.5, false));
-    let pb_text = painted(&mut app);
-    assert!(pb_text.contains("Paintbrush Tool Options"));
-    assert!(!pb_text.contains("Alt key toggles to Smooth Tool") && !pb_text.contains("Live preview"), "{pb_text}");
-    // Smooth has Fidelity only, the Eraser Size only, and the Blob Brush Fidelity, Size, Keep selected and Merge only
-    // with selection.
-    app.run("tool.options", json!({"tool": "smooth"})).unwrap();
-    let text = painted(&mut app);
-    assert!(text.contains("Smooth Tool Options") && text.contains("Fidelity:"), "{text}");
-    assert!(
-        !text.contains("Fill new strokes")
-            && !text.contains("Keep selected")
-            && !text.contains("Alt key toggles to Smooth Tool")
-            && !text.contains("Size:"),
-        "{text}"
-    );
-    for tool in ["blobBrush", "eraser"] {
-        app.run("tool.options", json!({"tool": tool})).unwrap();
-        let text = painted(&mut app);
-        // The Blob Brush also has Fidelity, Keep selected and Merge only with selection.
-        let blob = tool == "blobBrush";
-        assert!(text.contains("Size:"), "{tool}: {text}");
-        assert_eq!(text.contains("Fidelity:"), blob, "{tool}: {text}");
-        assert_eq!((text.contains("Keep selected"), text.contains("Merge only with selection")), (blob, blob), "{tool}: {text}");
-        // Both tools have Angle and Roundness.
-        assert!(text.contains("Angle:") && text.contains("Roundness:"), "{tool}: {text}");
-        app.ui.dialog.as_mut().unwrap().fields.insert("size".into(), json!(24));
-        super::super::confirm(&mut app).unwrap();
-        assert_eq!(app.session.tool_options_of(tool)["size"].as_f64(), Some(24.0), "{tool}");
+    assert_eq!(field(&app), Some(true));
+
+    // Left alone in the dialog, the switch follows a value the preference was given meanwhile, and OK keeps it.
+    app.run("prefs.set", json!({"key": "paintbrushClickDrawsDot", "value": false})).unwrap();
+    crate::dialogs::host::sync(&mut app);
+    let id = open_id(&app, &key);
+    app.dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, "fidelity", json!(3.0))).unwrap();
+    assert_eq!(field(&app), Some(false));
+    assert!(crate::dialogs::tests::confirm(&mut app));
+    assert!(!app.session.prefs.paintbrush_click_draws_dot);
+    for tool in ["pencil", "smooth", "blobBrush", "eraser"] {
+        assert!(params(tool, &KEYS).iter().all(|row| row.key != CLICK_DOT), "{tool}");
     }
-}
-
-/// Live curve fitting (the Pencil's, on by default): on, the path shown while a stroke is
-/// drawn is fitted; off, it joins the stroke's points with straight segments, and the release
-/// fits it as with the option on.
-#[test]
-fn live_curve_fitting_off_shows_the_points_until_the_release_fits_them() {
-    let mut app = app();
-    // The anchors of the newest path while a wave around height `y0` is drawn and after the
-    // release, with nothing selected (a stroke starting at the end of a selected path would
-    // continue it).
-    let draw = |app: &mut VectorcraftApp, y0: f64| {
-        app.run("select.set", json!({"ids": []})).unwrap();
-        app.select_tool("pencil");
-        let view = app.view_info();
-        let pts: Vec<_> = (0..=40).map(|i| (20.0 + i as f64 * 8.0, y0 + 30.0 * (i as f64 * 0.25).sin())).collect();
-        let pointer = |kind, (x, y)| vectorcraft_tools::PointerEvent::new(kind, x, y);
-        let newest = |app: &VectorcraftApp| {
-            let doc = &app.session.doc().unwrap().doc;
-            doc.layers[0].children().unwrap().last().unwrap().path_data().unwrap().subpaths[0].anchors.to_vec()
-        };
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Down, pts[0]), view);
-        for p in &pts[1..] {
-            crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Drag, *p), view);
-        }
-        let drawing = newest(app);
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, pts[40]), view);
-        (drawing, newest(app))
-    };
-    let corners = |anchors: &[vectorcraft_geom::Anchor]| anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p);
-    // On by default: the Pencil's dialog shows it and the Paintbrush's does not.
-    app.run("tool.options", json!({"tool": "pencil"})).unwrap();
-    assert!(painted(&mut app).contains("Live curve fitting"));
-    assert!(app.ui.dialog.as_ref().unwrap().bool("liveFit"));
-    super::super::confirm(&mut app).unwrap();
-    let (drawing, on) = draw(&mut app, 100.0);
-    assert!(!corners(&drawing) && drawing.len() < 20, "fitted while drawn: {} anchors", drawing.len());
-    // Off: the points while the stroke is drawn, fitted at the release.
-    app.run("tool.options", json!({"tool": "pencil"})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("liveFit".into(), json!(false));
-    super::super::confirm(&mut app).unwrap();
-    app.select_tool("selection");
-    assert_eq!(app.session.tool_options_of("pencil")["liveFit"].as_bool(), Some(false), "it lasts while another tool is chosen");
-    let (drawing, off) = draw(&mut app, 200.0);
-    assert!(corners(&drawing) && drawing.len() > 30, "the points while drawn: {} anchors", drawing.len());
-    assert_eq!(off.len(), on.len(), "the release fits the stroke as with the option on");
-    assert!(off.iter().zip(&on).all(|(a, b)| (a.p.x - b.p.x).abs() < 1e-9 && (a.p.y - b.p.y - 100.0).abs() < 1e-9), "{off:?}");
-    app.run("tool.options", json!({"tool": "paintbrush"})).unwrap();
-    assert!(!painted(&mut app).contains("Live curve fitting"));
-}
-
-#[test]
-fn a_new_fidelity_changes_what_the_pencil_draws() {
-    let mut app = app();
-    // The anchors of a wave drawn around height `y0`, with nothing selected (a stroke starting
-    // at the end of a selected path would continue it).
-    let anchors = |app: &mut VectorcraftApp, y0: f64| {
-        app.run("select.set", json!({"ids": []})).unwrap();
-        app.select_tool("pencil");
-        let view = app.view_info();
-        let pts: Vec<_> = (0..=40).map(|i| (20.0 + i as f64 * 8.0, y0 + 30.0 * (i as f64 * 0.25).sin())).collect();
-        let pointer = |kind, (x, y)| vectorcraft_tools::PointerEvent::new(kind, x, y);
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Down, pts[0]), view);
-        for p in &pts[1..] {
-            crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Drag, *p), view);
-        }
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, pts[40]), view);
-        let doc = &app.session.doc().unwrap().doc;
-        doc.layers[0].children().unwrap().last().unwrap().path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>())
-    };
-    let precise = anchors(&mut app, 100.0);
-    app.run("tool.options", json!({"tool": "pencil"})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("fidelity".into(), json!(12));
-    super::super::confirm(&mut app).unwrap();
-    let smooth = anchors(&mut app, 200.0);
-    assert!(smooth < precise, "{smooth} anchors at fidelity 12, {precise} at the default");
-}
-
-/// The Blob Brush's Fidelity, set in its Tool Options, changes the shape its strokes paint: at
-/// 0.01 pt the brush follows a stroke's jitter, and at the default 1.5 pt it smooths it away.
-#[test]
-fn a_new_fidelity_changes_what_the_blob_brush_draws() {
-    let mut app = app();
-    // The anchors of the blob a jittery wave paints around height `y0`.
-    let anchors = |app: &mut VectorcraftApp, y0: f64| {
-        app.select_tool("blobBrush");
-        let view = app.view_info();
-        let jitter = |i: i32| if i % 2 == 0 { 1.0 } else { -1.0 };
-        let pts: Vec<_> = (0..=40).map(|i| (20.0 + f64::from(i) * 8.0, y0 + 30.0 * (f64::from(i) * 0.25).sin() + jitter(i))).collect();
-        let pointer = |kind, (x, y)| vectorcraft_tools::PointerEvent::new(kind, x, y);
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Down, pts[0]), view);
-        for p in &pts[1..] {
-            crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Drag, *p), view);
-        }
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, pts[40]), view);
-        let doc = &app.session.doc().unwrap().doc;
-        doc.layers[0].children().unwrap().last().unwrap().path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>())
-    };
-    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().unwrap().f64("fidelity", 0.0), 1.5);
-    super::super::confirm(&mut app).unwrap();
-    let smooth = anchors(&mut app, 100.0);
-    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("fidelity".into(), json!(0.01));
-    super::super::confirm(&mut app).unwrap();
-    app.select_tool("selection");
-    assert_eq!(app.session.tool_options_of("blobBrush")["fidelity"].as_f64(), Some(0.01), "it lasts while another tool is chosen");
-    let precise = anchors(&mut app, 200.0);
-    assert!(smooth > 0 && smooth < precise, "{smooth} anchors at the default, {precise} at fidelity 0.01");
-}
-
-#[test]
-fn the_new_path_is_selected_only_with_keep_selected_on() {
-    let mut app = app();
-    // A stroke of `tool` along height `y0`; the ids selected afterwards and the new path's id.
-    let stroke = |app: &mut VectorcraftApp, tool: &str, y0: f64| {
-        app.select_tool(tool);
-        let view = app.view_info();
-        let pointer = |kind, x| vectorcraft_tools::PointerEvent::new(kind, x, y0);
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Down, 20.0), view);
-        for x in [60.0, 100.0, 140.0] {
-            crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Drag, x), view);
-        }
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, 180.0), view);
-        let st = app.session.doc().unwrap();
-        (st.selection.objects.clone(), st.doc.layers[0].children().unwrap().last().unwrap().id)
-    };
-    for tool in ["pencil", "paintbrush"] {
-        app.run("select.set", json!({"ids": []})).unwrap();
-        // On by default: the new path is selected.
-        app.run("tool.options", json!({"tool": tool})).unwrap();
-        assert!(painted(&mut app).contains("Keep selected"), "{tool}");
-        let d = app.ui.dialog.as_mut().unwrap();
-        assert!(d.bool("keepSelected"), "{tool}");
-        super::super::confirm(&mut app).unwrap();
-        let (selected, id) = stroke(&mut app, tool, 100.0);
-        assert_eq!(selected, vec![id], "{tool}");
-        // Off: the next stroke leaves nothing selected, the earlier path included (#5752).
-        app.run("tool.options", json!({"tool": tool})).unwrap();
-        app.ui.dialog.as_mut().unwrap().fields.insert("keepSelected".into(), json!(false));
-        super::super::confirm(&mut app).unwrap();
-        // It lasts while another tool is chosen.
-        app.select_tool("selection");
-        assert_eq!(app.session.tool_options_of(tool)["keepSelected"].as_bool(), Some(false), "{tool}");
-        let (selected, new) = stroke(&mut app, tool, 200.0);
-        assert_ne!(new, id, "{tool} drew a new path");
-        assert!(selected.is_empty(), "{tool}: the earlier path is no longer selected either");
-    }
-}
-
-#[test]
-fn the_blob_brush_options_set_what_a_stroke_merges_with_and_selects() {
-    let mut app = app();
-    // A Blob Brush stroke across the canvas at height 100; the ids selected afterwards.
-    let stroke = |app: &mut VectorcraftApp| {
-        app.select_tool("blobBrush");
-        let view = app.view_info();
-        let pointer = |kind, x| vectorcraft_tools::PointerEvent::new(kind, x, 100.0);
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Down, 20.0), view);
-        for x in [80.0, 140.0, 200.0, 260.0] {
-            crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Drag, x), view);
-        }
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, 300.0), view);
-        app.session.doc().unwrap().selection.objects.clone()
-    };
-    let ids = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-    // Two blobs the stroke crosses, drawn with the same color.
-    let blob = |app: &mut VectorcraftApp, x: f64| {
-        let r = app.run("path.blob", json!({"points": [[x, 60], [x, 140]], "size": 20})).unwrap();
-        vectorcraft_doc::NodeId(r["id"].as_u64().unwrap())
-    };
-    let (a, b) = (blob(&mut app, 100.0), blob(&mut app, 240.0));
-    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
-    let d = app.ui.dialog.as_mut().unwrap();
-    // Both are off by default.
-    assert!(!d.bool("keepSelected") && !d.bool("mergeOnlySelection"));
-    d.fields.insert("keepSelected".into(), json!(true));
-    d.fields.insert("mergeOnlySelection".into(), json!(true));
-    super::super::confirm(&mut app).unwrap();
-    let o = app.session.tool_options_of("blobBrush");
-    assert_eq!((o["keepSelected"].as_bool(), o["mergeOnlySelection"].as_bool()), (Some(true), Some(true)));
-    // With `b` selected, the stroke merges into `b` alone, and leaves it selected.
-    app.run("select.set", json!({"ids": [b.0]})).unwrap();
-    assert_eq!(stroke(&mut app), vec![b]);
-    assert_eq!(ids(&app), vec![a, b], "merged into b only");
-}
-
-/// Eraser Tool Options' Angle and Roundness shape the tip the next Eraser drag erases with,
-/// and the tool keeps them while another tool is chosen.
-/// The Blob Brush's and the Eraser's Size is Fixed or Pressure (#4590, #3961), with the Variation
-/// Pressure adds and takes; OK sets both, each tool keeping its own, and the Pencil has neither.
-#[test]
-fn the_blob_brush_and_eraser_size_can_follow_the_pen_pressure() {
-    let mut app = app();
-    for (tool, variation) in [("blobBrush", 6.0), ("eraser", 4.0)] {
-        app.run("tool.options", json!({"tool": tool})).unwrap();
-        let text = painted(&mut app);
-        assert!(text.contains("Fixed") && text.contains("Variation:"), "{tool}: {text}");
-        let d = app.ui.dialog.as_mut().unwrap();
-        assert_eq!((d.str("sizeMode"), d.f64("sizeVariation", -1.0)), ("fixed".to_string(), 0.0), "{tool}: Fixed with no variation by default");
-        d.fields.insert("sizeMode".into(), json!("pressure"));
-        d.fields.insert("sizeVariation".into(), json!(variation));
-        super::super::confirm(&mut app).unwrap();
-        let o = app.session.tool_options_of(tool);
-        assert_eq!((o["sizeMode"].clone(), o["sizeVariation"].as_f64()), (json!("pressure"), Some(variation)), "{tool}");
-        app.run("tool.options", json!({"tool": tool})).unwrap();
-        assert!(painted(&mut app).contains("Pressure"), "{tool}");
-    }
-    app.run("tool.options", json!({"tool": "pencil"})).unwrap();
-    let text = painted(&mut app);
-    assert!(!text.contains("Variation:") && !text.contains("Fixed"), "{text}");
-}
-
-/// Eraser Tool Options gives Angle, Roundness and Size each a variation menu with a Variation
-/// field; OK sets the modes and Variations. The Blob Brush keeps one menu, on Size.
-#[test]
-fn the_eraser_angle_roundness_and_size_each_have_a_variation_menu() {
-    let mut app = app();
-    app.run("tool.options", json!({"tool": "eraser"})).unwrap();
-    let text = painted(&mut app);
-    assert_eq!((text.matches("Variation:").count(), text.matches("Fixed").count()), (3, 3), "{text}");
-    let d = app.ui.dialog.as_mut().unwrap();
-    for (k, v) in [
-        ("angleMode", json!("bearing")),
-        ("angleVariation", json!(30)),
-        ("roundnessMode", json!("random")),
-        ("roundnessVariation", json!(20)),
-        ("sizeMode", json!("rotation")),
-        ("sizeVariation", json!(5)),
-    ] {
-        d.fields.insert(k.into(), v);
-    }
-    let text = painted(&mut app);
-    assert!(text.contains("Bearing") && text.contains("Random") && text.contains("Rotation") && !text.contains("Fixed"), "{text}");
-    super::super::confirm(&mut app).unwrap();
-    let o = app.session.tool_options_of("eraser");
-    assert_eq!(
-        [&o["angleMode"], &o["angleVariation"], &o["roundnessMode"], &o["roundnessVariation"], &o["sizeMode"], &o["sizeVariation"]],
-        [&json!("bearing"), &json!(30.0), &json!("random"), &json!(20.0), &json!("rotation"), &json!(5.0)]
-    );
-    app.run("tool.options", json!({"tool": "blobBrush"})).unwrap();
-    let text = painted(&mut app);
-    assert_eq!(text.matches("Variation:").count(), 1, "{text}");
-}
-
-#[test]
-fn the_eraser_options_set_the_tips_angle_and_roundness() {
-    let mut app = app();
-    // The width of the gap a vertical Eraser drag cuts through the middle of a 100 pt square.
-    let erase = |app: &mut VectorcraftApp| {
-        app.run("select.set", json!({"ids": []})).unwrap();
-        let r = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-        let id = r["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        app.select_tool("eraser");
-        let view = app.view_info();
-        let pointer = |kind, y| vectorcraft_tools::PointerEvent::new(kind, 150.0, y);
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Down, 50.0), view);
-        for y in [100.0, 150.0, 200.0] {
-            crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Drag, y), view);
-        }
-        crate::canvas::dispatch(app, &pointer(vectorcraft_tools::PointerKind::Up, 250.0), view);
-        let st = app.session.doc().unwrap();
-        let bounds: Vec<_> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)?.path_data()?.control_bounds()).collect();
-        let [a, b] = bounds[..] else { panic!("two halves: {bounds:?}") };
-        let (l, r) = if a.x0 < b.x0 { (a, b) } else { (b, a) };
-        r.x0 - l.x1
-    };
-    app.run("tool.options", json!({"tool": "eraser"})).unwrap();
-    let d = app.ui.dialog.as_mut().unwrap();
-    // A round tip by default.
-    assert_eq!((d.f64("angle", -1.0), d.f64("roundness", -1.0)), (0.0, 100.0));
-    d.fields.insert("size".into(), json!(20));
-    super::super::confirm(&mut app).unwrap();
-    let round = erase(&mut app);
-    assert!((round - 20.0).abs() < 0.2, "a 20 pt round tip cuts {round} pt");
-    // Upright and a quarter as wide: the band it erases is 5 pt wide.
-    app.run("tool.options", json!({"tool": "eraser"})).unwrap();
-    let d = app.ui.dialog.as_mut().unwrap();
-    d.fields.insert("angle".into(), json!(90));
-    d.fields.insert("roundness".into(), json!(25));
-    super::super::confirm(&mut app).unwrap();
-    app.select_tool("selection");
-    let o = app.session.tool_options_of("eraser");
-    assert_eq!((o["angle"].as_f64(), o["roundness"].as_f64(), o["size"].as_f64()), (Some(90.0), Some(25.0), Some(20.0)));
-    let narrow = erase(&mut app);
-    assert!((narrow - 5.0).abs() < 0.2, "a 20 by 5 pt upright tip cuts {narrow} pt");
-}
-
-#[test]
-fn the_other_tools_have_no_freehand_options() {
-    let mut app = app();
-    assert!(open(&mut app, "pen").is_err());
-    assert!(app.ui.dialog.is_none());
 }

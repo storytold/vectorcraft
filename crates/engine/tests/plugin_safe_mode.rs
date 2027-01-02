@@ -59,11 +59,13 @@ fn installed(id: &str) -> bool {
     vectorcraft_plugins::registry::get(id).is_some()
 }
 
-/// A new launch: nothing installed, the plug-in folder `dir` attached.
+/// A new launch: nothing installed, the plug-in folder `dir` attached, its grants' key kept in
+/// memory.
 fn launch(dir: &std::path::Path) -> Session {
     for p in vectorcraft_plugins::registry::list() {
         vectorcraft_plugins::registry::remove(p.id());
     }
+    vectorcraft_engine::store::grant_keys::keep_grant_keys_in_memory();
     let mut s = Session::new();
     s.attach_plugin_store(dir.to_path_buf());
     s
@@ -82,7 +84,7 @@ fn a_disabled_plug_in_stays_installed_and_loads_again_once_enabled_at_the_next_l
     assert_eq!(r["disabled"][0]["id"], "test.sm.x");
     assert!(installed("test.sm.x"), "disabling waits for the next launch");
     let again = s.execute("plugin.setEnabled", &json!({"id": "test.sm.x", "enabled": false})).unwrap();
-    assert_eq!(again["changed"], false, "already disabled: nothing changes");
+    assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(true)), "already disabled: nothing changes");
 
     let mut s = launch(&dir);
     assert!(!installed("test.sm.x") && installed("test.sm.y"), "only the disabled one is skipped");
@@ -90,7 +92,7 @@ fn a_disabled_plug_in_stays_installed_and_loads_again_once_enabled_at_the_next_l
     let list = s.execute("plugin.list", &json!({})).unwrap();
     assert_eq!((list["safeMode"].clone(), list["disabled"][0]["id"].clone()), (json!(false), json!("test.sm.x")));
     let state = s.execute("plugin.safeMode", &json!({})).unwrap();
-    assert_eq!(state, json!({"active": false, "source": null, "pendingItem": null, "disabled": state["disabled"].clone()}));
+    assert_eq!(state, json!({"active": false, "source": null, "pendingItem": null, "pendingItems": [], "disabled": state["disabled"].clone()}));
     assert_eq!(state["disabled"].as_array().map(Vec::len), Some(1));
 
     s.execute("plugin.setEnabled", &json!({"id": "test.sm.x", "enabled": true})).unwrap();
@@ -310,6 +312,24 @@ fn enabling_a_stored_plug_in_disabled_by_its_file_by_its_id_turns_it_on() {
 }
 
 #[test]
+fn enabling_by_id_is_not_saved_when_another_window_replaced_the_file_entry_with_the_id() {
+    let _f = fresh();
+    let dir = tmp_dir("enable-replaced-entry");
+    let id = "test.sm.replaced";
+    let mut s = stored_plug_in_disabled_by_file(&dir, id);
+    let path = dir.join(vectorcraft_engine::store::DISABLED_FILE);
+    let file = json!({"format": "vectorcraft-disabled-plugins", "version": 1, "items": [{"id": id}]});
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let r = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": true})).unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["saved"], false);
+    let saved = safe_mode::parse_disabled_file(&std::fs::read(&path).unwrap());
+    assert_eq!(saved[0].id.as_deref(), Some(id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn set_enabled_rejects_bad_parameters() {
     let _f = fresh();
     safe_mode::set_disabled(vec![]);
@@ -345,6 +365,8 @@ fn a_disabled_list_this_version_cannot_read_is_kept() {
         std::fs::write(&file, &kept).unwrap();
         let r = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
         assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)), "{id}");
+        let again = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
+        assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(false)), "{id}: still not saved");
         assert!(std::fs::read(&file).unwrap() == kept, "{id}: the file is kept");
     }
     std::fs::write(&file, b"{\"format\": \"vectorcraft-disab").unwrap();
@@ -355,8 +377,36 @@ fn a_disabled_list_this_version_cannot_read_is_kept() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn repeating_a_disable_saves_it_once_the_later_version_file_is_gone() {
+    let _f = fresh();
+    let dir = tmp_dir("retry-disable");
+    let path = dir.join(vectorcraft_engine::store::DISABLED_FILE);
+    let id = "test.sm.retry";
+    let mut s = launch(&dir);
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&filter(id))})).unwrap();
+    assert!(installed(id));
+    let later = json!({"format": "vectorcraft-disabled-plugins", "version": 2, "items": []});
+    std::fs::write(&path, serde_json::to_vec(&later).unwrap()).unwrap();
+
+    let off = json!({"id": id, "enabled": false});
+    let r = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!(r["changed"], true);
+    assert_eq!(r["saved"], false);
+    std::fs::remove_file(&path).unwrap();
+    let again = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!(again["changed"], false);
+    assert_eq!(again["saved"], true);
+
+    safe_mode::set_disabled(vec![]);
+    launch(&dir);
+    assert!(!installed(id));
+    assert_eq!(safe_mode::disabled()[0].id.as_deref(), Some(id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another window filled the list after this one read it: a plug-in turned off here has no room in
-/// the file, and `saved` says so.
+/// the file, and `saved` says so. A repeated disable of a plug-in already on disk reports it saved.
 #[test]
 fn a_disable_that_finds_the_saved_list_full_is_not_saved() {
     let _f = fresh();
@@ -367,6 +417,28 @@ fn a_disable_that_finds_the_saved_list_full_is_not_saved() {
     std::fs::write(dir.join(vectorcraft_engine::store::DISABLED_FILE), serde_json::to_vec(&file).unwrap()).unwrap();
     let r = s.execute("plugin.setEnabled", &json!({"id": "test.sm.late", "enabled": false})).unwrap();
     assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(false)));
+    let again = s.execute("plugin.setEnabled", &json!({"id": "test.sm.late", "enabled": false})).unwrap();
+    assert_eq!((again["changed"].clone(), again["saved"].clone()), (json!(false), json!(false)), "the full list still has no room");
+    let on_disk = s.execute("plugin.setEnabled", &json!({"id": "test.sm.full0", "enabled": false})).unwrap();
+    assert_eq!(on_disk["changed"], false);
+    assert_eq!(on_disk["saved"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another window turned a plug-in on again that this one had turned off: turning it off here once
+/// more reports that it isn't saved, and the next time saves it.
+#[test]
+fn a_disable_another_window_took_back_is_not_reported_as_saved() {
+    let _f = fresh();
+    let dir = tmp_dir("taken-back");
+    let mut s = launch(&dir);
+    let off = json!({"id": "test.sm.back", "enabled": false});
+    assert_eq!(s.execute("plugin.setEnabled", &off).unwrap()["saved"], true);
+    let empty = json!({"format": "vectorcraft-disabled-plugins", "version": 1, "items": []});
+    std::fs::write(dir.join(vectorcraft_engine::store::DISABLED_FILE), serde_json::to_vec(&empty).unwrap()).unwrap();
+    assert_eq!(s.execute("plugin.setEnabled", &off).unwrap()["saved"], false);
+    let r = s.execute("plugin.setEnabled", &off).unwrap();
+    assert_eq!((r["changed"].clone(), r["saved"].clone()), (json!(true), json!(true)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -461,6 +533,340 @@ fn expand_appearance_keeps_a_plug_in_effect_safe_mode_skips() {
     s.execute("appearance.setItem", &json!({"index": 0, "visible": false})).unwrap();
     safe_mode::set_active(Some(safe_mode::Source::Flag));
     s.execute("effect.expandAppearance", &json!({})).unwrap();
+}
+
+/// In Safe Mode, Flatten Transparency refuses a transparent object whose plug-in effect it would drop,
+/// its own or in the art of the symbol it places, and flattens it as the effect draws it afterwards.
+#[test]
+fn flatten_transparency_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(80.0, 20.0), Point::new(50.0, 70.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.flat", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    for symbol in [false, true] {
+        safe_mode::set_active(None);
+        s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 50, "height": 50})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "plugin.test.sm.flat"})).unwrap();
+        if symbol {
+            s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+        }
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let before = s.execute("document.inspect", &json!({})).unwrap();
+        let err = s.execute("object.flattenTransparency", &json!({})).unwrap_err().to_string();
+        assert_eq!(err, "Flatten Transparency: a geometry effect could not be applied in full", "symbol: {symbol}");
+        assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "symbol: {symbol}, nothing changes");
+
+        safe_mode::set_active(None);
+        let flat = s.execute("object.flattenTransparency", &json!({})).unwrap();
+        assert!(flat["vector"].as_u64().unwrap() > 0, "symbol: {symbol}: {flat}");
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+    }
+}
+
+/// In Safe Mode, Object › Rasterize refuses an object whose plug-in effect its image would lose, and
+/// makes the image with the effect once Safe Mode is off.
+#[test]
+fn rasterize_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(80.0, 20.0), Point::new(50.0, 70.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.raster", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 20, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.raster"})).unwrap();
+
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let before = s.execute("document.inspect", &json!({})).unwrap();
+    let err = s.execute("object.rasterize", &json!({"ppi": 72})).unwrap_err().to_string();
+    assert_eq!(err, "Rasterize: a geometry effect could not be applied in full");
+    assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+
+    safe_mode::set_active(None);
+    s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(vectorcraft_doc::NodeId(art)).is_none(), "the image replaces the object");
+    let page = vectorcraft_render::Renderer::new().render(doc, 200, 200, craft_geom::Affine::IDENTITY, &Default::default());
+    assert!(page.pixel(65, 25)[3] > 128, "the image shows the triangle, which reaches past the rectangle");
+}
+
+/// In Safe Mode, Object › Vector Halftone refuses an object whose plug-in effect its dots would lose,
+/// and makes the dots of what the effect draws once Safe Mode is off.
+#[test]
+fn vector_halftone_keeps_a_plug_in_effect_safe_mode_skips() {
+    use craft_geom::{PathData, Point, SubPath};
+    let _f = fresh();
+    let mut s = Session::new();
+    let triangle = PathData::single(SubPath::polyline(&[Point::new(20.0, 20.0), Point::new(50.0, 20.0), Point::new(20.0, 50.0)], true));
+    let output = json!({"objects": [{"path": triangle}]}).to_string();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.dots", "effect", "{}"), &output)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.dots"})).unwrap();
+
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let before = s.execute("document.inspect", &json!({})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({})).unwrap_err().to_string();
+    assert_eq!(err, "Vector Halftone: a geometry effect could not be applied in full");
+    assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+
+    safe_mode::set_active(None);
+    let out = s.execute("object.vectorHalftone", &json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(vectorcraft_doc::NodeId(art)).is_none(), "the dots replace the object");
+    let dots = doc.node(vectorcraft_doc::NodeId(out["id"].as_u64().unwrap())).unwrap().geometric_bounds().unwrap();
+    assert!(dots.x1 < 60.0 && dots.y1 < 60.0, "the dots are of the triangle, not of the rectangle: {dots:?}");
+}
+
+/// In Safe Mode, Expand Appearance refuses a group whose raster effect makes an image of a plain
+/// instance in it when the instance's symbol art holds a plug-in effect.
+#[test]
+fn expand_appearance_in_safe_mode_checks_symbol_art_a_group_image_draws() {
+    let _f = fresh();
+    let mut s = Session::new();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.sym", "effect", "{}"), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.sym"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+    let plain = s.execute("symbol.place", &json!({"name": "fx", "x": 100, "y": 100})).unwrap()["id"].clone();
+    let refused = |s: &mut Session, group: &Value| {
+        let before = s.execute("document.inspect", &json!({})).unwrap();
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let err = s.execute("effect.expandAppearance", &json!({"ids": [group]})).unwrap_err().to_string();
+        safe_mode::set_active(None);
+        assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+        assert_eq!(s.execute("document.inspect", &json!({})).unwrap(), before, "nothing changes");
+    };
+    // A Gaussian Blur of the group's own.
+    let group = s.execute("object.group", &json!({"ids": [plain]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [group], "params": {"radius": 2}})).unwrap();
+    refused(&mut s, &group);
+    // A Gaussian Blur on a fill of a group around a group that holds another plain instance.
+    let blurred_fill = {
+        let t = s.execute("shape.rectangle", &json!({"x": 150, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [t], "item": 0, "params": {"radius": 2}})).unwrap();
+        s.doc().unwrap().doc.node(vectorcraft_engine::doc::NodeId(t)).unwrap().appearance.items[0].clone()
+    };
+    let plain = s.execute("symbol.place", &json!({"name": "fx", "x": 100, "y": 20})).unwrap()["id"].clone();
+    let inner = s.execute("object.group", &json!({"ids": [plain]})).unwrap()["id"].clone();
+    let outer = s.execute("object.group", &json!({"ids": [inner]})).unwrap()["id"].as_u64().unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc)
+        .node_mut(vectorcraft_engine::doc::NodeId(outer))
+        .unwrap()
+        .appearance
+        .items
+        .push(blurred_fill);
+    refused(&mut s, &json!(outer));
+}
+
+/// In Safe Mode, a hidden plain instance draws nothing in the image a group's raster effect makes,
+/// so its symbol art's plug-in effect doesn't stop Expand Appearance of the group; shown, it does.
+#[test]
+fn expand_appearance_in_safe_mode_skips_symbol_art_of_a_hidden_instance_a_group_image_leaves_out() {
+    let _f = fresh();
+    let mut s = Session::new();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.hid", "effect", "{}"), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.hid"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+    let hide = |s: &mut Session, id: u64| {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(vectorcraft_engine::doc::NodeId(id)).unwrap().visible = false;
+    };
+    let expand = |s: &mut Session, group: u64| {
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let r = s.execute("effect.expandAppearance", &json!({"ids": [group]}));
+        safe_mode::set_active(None);
+        r
+    };
+    // A blurred group of a visible rectangle and an instance, then one of a visible rectangle and a
+    // group around an instance; the instance, or the group around it, is shown and then hidden.
+    for wrap in [false, true] {
+        let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let mut hidden = s.execute("symbol.place", &json!({"name": "fx", "x": 150, "y": 150})).unwrap()["id"].clone();
+        if wrap {
+            hidden = s.execute("object.group", &json!({"ids": [hidden]})).unwrap()["id"].clone();
+        }
+        let group = s.execute("object.group", &json!({"ids": [rect, hidden]})).unwrap()["id"].clone();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [group], "params": {"radius": 2}})).unwrap();
+        let (hidden, group) = (hidden.as_u64().unwrap(), group.as_u64().unwrap());
+        let err = expand(&mut s, group).unwrap_err().to_string();
+        assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+        hide(&mut s, hidden);
+        expand(&mut s, group).unwrap();
+    }
+    // Expansion still makes the image of a hidden blurred group, or of one in a hidden group, so
+    // a shown instance in it still stops it. The selection holds the groups, because a hidden group
+    // named by id is refused.
+    let plain = s.execute("symbol.place", &json!({"name": "fx", "x": 150, "y": 20})).unwrap()["id"].clone();
+    let blurred = s.execute("object.group", &json!({"ids": [plain]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [blurred], "params": {"radius": 2}})).unwrap();
+    let parent = s.execute("object.group", &json!({"ids": [blurred]})).unwrap()["id"].clone();
+    for selected in [parent, blurred] {
+        s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+        let id = vectorcraft_engine::doc::NodeId(selected.as_u64().unwrap());
+        hide(&mut s, id.0);
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let err = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+        safe_mode::set_active(None);
+        assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().visible = true;
+    }
+}
+
+/// In Safe Mode, the image a layer's raster effect makes leaves out a template sublayer, so the symbol
+/// art of a plain instance in it doesn't stop Expand Appearance of the layer; in a plain sublayer, it does.
+#[test]
+fn expand_appearance_in_safe_mode_skips_symbol_art_in_a_template_sublayer_a_layer_image_leaves_out() {
+    let _f = fresh();
+    let mut s = Session::new();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.tpl", "effect", "{}"), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.tpl"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.setCurrent", &json!({"id": layer})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap();
+    let instance = s.execute("symbol.place", &json!({"name": "fx", "x": 150, "y": 150})).unwrap()["id"].as_u64().unwrap();
+    let sub = s.execute("layer.newSublayer", &json!({"parent": layer})).unwrap()["id"].as_u64().unwrap();
+    s.execute("layer.move", &json!({"ids": [instance], "target": sub})).unwrap();
+    s.execute("layer.target", &json!({"id": layer})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [layer], "item": null, "params": {"radius": 2}})).unwrap();
+    let blurred = |s: &Session| s.doc().unwrap().doc.node(vectorcraft_engine::doc::NodeId(layer)).unwrap().appearance.effects.len();
+    assert_eq!(blurred(&s), 1, "the layer has its own Gaussian Blur");
+    let expand = |s: &mut Session| {
+        s.execute("layer.target", &json!({"id": layer})).unwrap();
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let r = s.execute("effect.expandAppearance", &json!({}));
+        safe_mode::set_active(None);
+        r
+    };
+    let err = expand(&mut s).unwrap_err().to_string();
+    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+    s.execute("layer.setProps", &json!({"id": sub, "template": true})).unwrap();
+    expand(&mut s).unwrap();
+}
+
+/// In Safe Mode, a group whose Gaussian Blur makes it one image leaves out a hidden blurred group in
+/// it, which makes no image of its own, so the symbol art of a plain instance there doesn't stop
+/// Expand Appearance. Under a Drop Shadow, whose members expand on their own, the hidden group still
+/// makes its image, so it does.
+#[test]
+fn expand_appearance_in_safe_mode_skips_a_hidden_blurred_group_that_a_blurred_group_image_leaves_out() {
+    let _f = fresh();
+    let mut s = Session::new();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.nest", "effect", "{}"), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.nest"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "fx"})).unwrap();
+    let expand = |s: &mut Session, group: u64| {
+        safe_mode::set_active(Some(safe_mode::Source::Flag));
+        let r = s.execute("effect.expandAppearance", &json!({"ids": [group]}));
+        safe_mode::set_active(None);
+        r
+    };
+    for (outer, allowed) in [("blur.gaussian", true), ("stylize.dropShadow", false)] {
+        let rect = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let plain = s.execute("symbol.place", &json!({"name": "fx", "x": 150, "y": 150})).unwrap()["id"].clone();
+        let inner = s.execute("object.group", &json!({"ids": [plain]})).unwrap()["id"].clone();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [inner], "params": {"radius": 2}})).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [rect, inner]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": outer, "ids": [group]})).unwrap();
+        let inner = vectorcraft_engine::doc::NodeId(inner.as_u64().unwrap());
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(inner).unwrap().visible = false;
+        let r = expand(&mut s, group);
+        if allowed {
+            r.unwrap();
+            // The blurred group became its image: the hidden group in it was not expanded on its own.
+            assert!(s.doc().unwrap().doc.node(inner).is_none(), "the hidden group went into the image");
+        } else {
+            let err = r.unwrap_err().to_string();
+            assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{outer}: {err}");
+        }
+    }
+}
+
+/// In Safe Mode, a plug-in effect in the art of a graph design in a series stops Expand Appearance of the graph only
+/// when an effect of the series group draws that art with the group.
+#[test]
+fn expand_appearance_in_safe_mode_checks_design_art_its_series_group_draws() {
+    let _f = fresh();
+    let mut s = Session::new();
+    let fx = wat::parse_str(tpl::returning(&tpl::manifest("test.sm.graph", "effect", "{}"), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&fx)})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ1,3,2\nQ2,5,4";
+    let graph = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "plugin.test.sm.graph", "ids": [r]})).unwrap();
+    s.execute("select.set", &json!({"ids": [r]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Plug"})).unwrap();
+    s.execute("graph.column", &json!({"id": graph, "seriesIndexes": [0], "design": "Plug"})).unwrap();
+    let series = |s: &Session, index: u32| {
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(vectorcraft_engine::doc::NodeId(graph)).unwrap();
+        n.children().unwrap().iter().find(|c| c.extras().series_index == Some(index)).unwrap().id
+    };
+    let (art_series, other_series) = (series(&s, 0), series(&s, 1));
+    // A mark in the other series has an effect to expand.
+    let mark = s.doc().unwrap().doc.node(other_series).unwrap().children().unwrap()[0].id;
+    s.execute("effect.apply", &json!({"effect": "distort.puckerBloat", "ids": [mark.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [graph]})).unwrap();
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    safe_mode::set_active(None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // With a Transform effect on the art's series group, expanding the group draws the art's plug-in effect.
+    let shift = {
+        let t = s.execute("shape.rectangle", &json!({"x": 700, "y": 20, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [t], "params": {"moveH": 5}})).unwrap();
+        s.doc().unwrap().doc.node(vectorcraft_engine::doc::NodeId(t)).unwrap().appearance.effects[0].clone()
+    };
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(art_series).unwrap().appearance.effects.push(shift);
+    s.execute("select.set", &json!({"ids": [graph]})).unwrap();
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let err = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+    safe_mode::set_active(None);
+    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
+    // With a Gaussian Blur on a fill of the art's series group instead, expanding the group makes an image of it, art included.
+    let blurred_fill = {
+        let t = s.execute("shape.rectangle", &json!({"x": 700, "y": 40, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [t], "item": 0, "params": {"radius": 2}})).unwrap();
+        s.doc().unwrap().doc.node(vectorcraft_engine::doc::NodeId(t)).unwrap().appearance.items[0].clone()
+    };
+    {
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let g = d.node_mut(art_series).unwrap();
+        g.appearance.effects.clear();
+        g.appearance.items.push(blurred_fill);
+    }
+    s.execute("select.set", &json!({"ids": [graph]})).unwrap();
+    safe_mode::set_active(Some(safe_mode::Source::Flag));
+    let err = s.execute("effect.expandAppearance", &json!({})).unwrap_err().to_string();
+    safe_mode::set_active(None);
+    assert!(err.contains("a plug-in effect in the selection can't be expanded in Safe Mode"), "{err}");
 }
 
 /// In Safe Mode, a plug-in effect on a dimension selected with the art it measures does not stop

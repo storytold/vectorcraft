@@ -1,41 +1,76 @@
-//! CAD interchange: a hand-written ASCII DXF writer (versions R12 to 2018) and a reader on
+//! CAD interchange: a DXF writer (versions R12 to 2018) on `craft_dxf::drawing` and a reader on
 //! `craft_dxf::model`, and an HP-GL/2 plot file reader and writer.
 //!
 //! [`export`] writes the visible art of a document into one DXF drawing: each layer becomes a DXF
 //! layer (hidden ones switched off, locked ones locked, non-printing ones not plotted), paths
 //! become polylines (straight segments) or cubic splines (curves), fills their outlines and solid
 //! hatches, type text entities or glyph outlines, and placed images image entities linked to PNG
-//! or JPEG files the caller writes next to the drawing. Coordinates are y-up, in drawing units: `scale` units per
+//! or JPEG files the caller writes next to the drawing; with [`DxfOptions::group_blocks`] groups
+//! become blocks placed by INSERT entities. Coordinates are y-up, in drawing units: `scale` units per
 //! `unit` of the art, with the origin at the bottom-left corner of [`DxfOptions::region`].
+//! [`export_drawings`] writes one such drawing for each of several regions, applying the live
+//! effects once for all of them.
 //!
 //! What DXF can't hold (blending modes, opacity masks, raster effects, gradients, patterns,
 //! clipping) is approximated or left out, and each such loss comes back as a warning.
 //!
 //! [`import()`] reads a DXF drawing (ASCII or binary, any version) into a document: see [`import`].
+//! It reads a DWG drawing too, converted to DXF by [`dwg`].
 //! [`hpgl::import`] reads an HP-GL plotter file, and [`hpgl::export`] writes one: see [`hpgl`].
 //!
 //! - `aci`: the 256-colour index palette and the nearest index of a colour.
-//! - `writer`: group codes, handles and the file's sections, tables and objects.
+//! - The ASCII file around those entities is written by `craft_dxf::drawing`.
+//! - `binary`: that file as a binary DXF ([`DxfOptions::binary`]).
 //! - `scene`: the document walk that turns objects into entities.
 //! - `import`: the reader, entities to art, blocks to symbols.
+//! - `dwg`: DWG drawings converted to DXF by craft-dwg, in a child process on desktop builds.
 //! - `hpgl`: the HP-GL reader, the pen's moves to paths, and the writer, paths to pen moves.
+#![doc(test(attr(deny(unsafe_code))))]
 
 mod aci;
+mod binary;
+pub mod dwg;
+#[cfg(test)]
+mod expansion_test;
 pub mod hpgl;
 pub mod import;
+mod note_kind;
+mod rendition;
 mod scene;
-mod writer;
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
+use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_baked_lobe_fallbacks, with_lobe_fallback};
 
 pub use aci::{aci_rgb, nearest_aci};
-pub use import::{DxfInfo, ImportOptions, Imported, import, info, is_dxf};
+pub use dwg::is_dwg;
+pub use import::{
+    DxfInfo, ImportOptions, Imported, MAX_XREF_BYTES, MAX_XREF_LOOKUPS, MAX_XREF_NAME, Xref, XrefData, XrefFile, Xrefs, import, import_from,
+    import_or_fitted, import_with, info, info_of, is_dxf, xref_lookups,
+};
+pub use note_kind::is_loss;
 
 /// How deep symbols, blocks and brush art may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 8;
-/// Cap height as a fraction of the type size: the height of CAD text is that of its capitals.
+/// Cap height as a fraction of the type size, for a font that gives none and for a family that is
+/// missing ([`cap_height`]).
 const CAP_HEIGHT: f64 = 0.7;
+
+/// The cap height of the font of type of style `st`, as a fraction of its em: the height of CAD
+/// text is that of its capitals. The font is the one a document carries for the run, when the
+/// style is bound to it ([`vectorcraft_text::in_file_fonts`]), else the installed face of its
+/// family and style, or the closest style of that family. [`CAP_HEIGHT`] when that font gives no
+/// cap height or one that a font size can't measure ([`vectorcraft_text::FontFace::font_height`]),
+/// and when the family is missing: the font that stands in for it is not measured, so a size
+/// does not depend on which font that is.
+fn cap_height(st: &vectorcraft_doc::CharStyle) -> f64 {
+    use vectorcraft_text::FontMatch;
+    let db = vectorcraft_text::FontDb::global();
+    let face = db.style_face(st).filter(|f| {
+        st.file_font_id == Some(f.id()) || db.resolve(&st.font_family, &st.font_style).is_some_and(|(_, found)| found != FontMatch::Missing)
+    });
+    face.and_then(|f| f.font_height(vectorcraft_doc::FontHeightReference::CapHeight, false)).unwrap_or(CAP_HEIGHT)
+}
 
 /// The `$INSUNITS` codes of the units documents use (feet and inches write feet).
 const INSUNITS: [(u8, Unit); 7] =
@@ -136,8 +171,24 @@ impl DxfVersion {
         self >= Self::R2004
     }
     /// Text is UTF-8 (earlier versions escape what isn't ASCII as `\U+XXXX`).
-    fn utf8(self) -> bool {
+    pub fn utf8(self) -> bool {
         self >= Self::R2007
+    }
+}
+
+impl From<DxfVersion> for craft_dxf::drawing::Format {
+    fn from(v: DxfVersion) -> Self {
+        match v {
+            DxfVersion::R12 => Self::R12,
+            DxfVersion::R13 => Self::R13,
+            DxfVersion::R14 => Self::R14,
+            DxfVersion::R2000 => Self::R2000,
+            DxfVersion::R2004 => Self::R2004,
+            DxfVersion::R2007 => Self::R2007,
+            DxfVersion::R2010 => Self::R2010,
+            DxfVersion::R2013 => Self::R2013,
+            DxfVersion::R2018 => Self::R2018,
+        }
     }
 }
 
@@ -292,6 +343,12 @@ pub struct DxfOptions {
     pub alter_paths: bool,
     /// Type is written as glyph outlines (always with [`Preserve::Appearance`]).
     pub outline_text: bool,
+    /// Always Export Group as Block Reference: each group is written as a block definition of its
+    /// contents, placed by an INSERT entity on the group's layer (groups inside it are blocks
+    /// placed inside that block). Off: a group's contents are written as plain entities.
+    pub group_blocks: bool,
+    /// The file is a binary DXF (else ASCII).
+    pub binary: bool,
     /// The drawing's origin is this region's bottom-left corner (document space).
     pub region: Rect,
     /// Leave out objects entirely outside `region` (one drawing per artboard).
@@ -312,6 +369,8 @@ impl Default for DxfOptions {
             preserve: Preserve::default(),
             alter_paths: false,
             outline_text: false,
+            group_blocks: false,
+            binary: false,
             region: Rect::ZERO,
             crop: false,
         }
@@ -421,18 +480,67 @@ pub const SCALE_RANGE: std::ops::RangeInclusive<f64> = 1e-6..=1e6;
 /// Write `doc` as a DXF drawing with `opts`. Live geometry effects are applied first; template
 /// layers, guides and hidden objects are left out.
 pub fn export(doc: &Document, opts: &DxfOptions) -> Result<DxfOutput, String> {
+    Ok(export_drawings(doc, opts, &[(opts.region, opts.crop)])?.pop().unwrap_or_default())
+}
+
+/// Write `doc` as one DXF drawing for each `(region, crop)` of `drawings`, in order, each as
+/// [`export`] writes it with `opts` and that region and crop. Live geometry effects are applied
+/// once for all the drawings.
+pub fn export_drawings(doc: &Document, opts: &DxfOptions, drawings: &[(Rect, bool)]) -> Result<Vec<DxfOutput>, String> {
+    export_drawings_with(doc, opts, drawings, bake_for_drawings, write_drawing)
+}
+
+/// `doc` with its live geometry effects applied and its symbols' art placed, or `None` when
+/// nothing changes.
+fn bake_for_drawings(doc: &Document) -> Option<Document> {
+    // Symbols' art is placed without clipping, as the scene places it. The file holds no opacity
+    // masks, and a pattern as one color.
+    let layers = vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true, ..Default::default() };
+    vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), false, layers)
+}
+
+/// Write the drawings with the given shared baking and per-drawing writing steps.
+fn export_drawings_with(
+    doc: &Document,
+    opts: &DxfOptions,
+    drawings: &[(Rect, bool)],
+    bake: impl FnOnce(&Document) -> Option<Document>,
+    write: impl Fn(&Document, &DxfOptions) -> DxfOutput,
+) -> Result<Vec<DxfOutput>, String> {
     if !(opts.scale.is_finite() && SCALE_RANGE.contains(&opts.scale)) {
         return Err(format!("scale must be a number from {} to {}, not {}", SCALE_RANGE.start(), SCALE_RANGE.end(), opts.scale));
     }
-    let r = opts.region;
-    if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) {
+    if drawings.iter().any(|(r, _)| ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite())) {
         return Err("the export region is not finite".into());
     }
-    // Symbols' art is placed without clipping, as the scene places it.
-    let baked =
-        vectorcraft_effects::bake_document_placing_symbols(doc, false, vectorcraft_effects::WrittenLayers { hidden: true, non_printing: true });
-    let doc = baked.as_ref().unwrap_or(doc);
-    Ok(scene::Scene::new(doc, opts).run())
+    if drawings.is_empty() {
+        return Ok(vec![]);
+    }
+    let _profiles = vectorcraft_render::keep_cmyk_profiles();
+    let drawn = doc.with_open_fills_hidden();
+    // Where every stroke is a line, the two strokes a blend step can draw for one would be the same
+    // line twice, which a machine would cut twice.
+    let _single = vectorcraft_doc::blend::SingleStrokes::set(opts.preserve == Preserve::Editability && !opts.alter_paths);
+    let baked = with_baked_lobe_fallbacks(|| bake(&drawn));
+    let doc = baked.as_ref().unwrap_or(&drawn);
+    drawings
+        .iter()
+        .map(|&(region, crop)| {
+            let (mut out, fallback) = with_lobe_fallback(|| write(doc, &DxfOptions { region, crop, ..opts.clone() }));
+            if fallback {
+                out.warnings.push(STROKE_OUTLINE_LOBES.into());
+            }
+            if opts.binary {
+                out.bytes = binary::from_ascii(&out.bytes, opts.version)?;
+            }
+            Ok(out)
+        })
+        .collect()
+}
+
+/// Write one drawing after baking.
+fn write_drawing(doc: &Document, opts: &DxfOptions) -> DxfOutput {
+    scene::Scene::new(doc, opts).run()
 }
 
 #[cfg(test)]

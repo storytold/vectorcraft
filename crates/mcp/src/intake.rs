@@ -20,12 +20,12 @@ use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use vectorcraft_engine::cancel::CancelToken;
 
-use crate::server::{INVALID_REQUEST, MAX_LINE_BYTES, PARSE_ERROR, SERVER_BUSY, error, error_with, read_line_capped};
+use crate::server::{Clock, INVALID_REQUEST, MAX_LINE_BYTES, PARSE_ERROR, SERVER_BUSY, error, error_with, read_line_capped};
 
 /// Most lines waiting for the engine. Past this the reader waits (it still reads nothing else).
 pub(crate) const MAX_QUEUED: usize = 64;
@@ -55,7 +55,8 @@ struct Running {
     method: String,
     token: CancelToken,
     label: String,
-    since: Instant,
+    /// When it started, on [`Shared`]'s clock.
+    since: Duration,
 }
 
 #[derive(Default)]
@@ -66,6 +67,9 @@ struct State {
     eof: bool,
     /// The output failed: nobody reads replies any more.
     closed: bool,
+    /// How often the reader found [`MAX_QUEUED`] lines queued and waited for room.
+    #[cfg(test)]
+    waits_for_room: usize,
 }
 
 /// What the reader and the engine thread share.
@@ -75,6 +79,7 @@ pub(crate) struct Shared {
     /// Whether the client speaks the `2026-07-28` revision, for results answered by the reader.
     pub(crate) modern: Arc<AtomicBool>,
     busy_after: Duration,
+    clock: Clock,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,12 +88,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(crate) fn new(modern: Arc<AtomicBool>, busy_after: Duration) -> Self {
-        Self { state: Mutex::new(State::default()), wake: Condvar::new(), modern, busy_after }
+    pub(crate) fn new(modern: Arc<AtomicBool>, busy_after: Duration, clock: Clock) -> Self {
+        Self { state: Mutex::new(State::default()), wake: Condvar::new(), modern, busy_after, clock }
     }
 
     /// The next job, or `None` once the transport is done and the queue empty (or the output
-    /// failed). The job counts as running until [`Shared::finished`].
+    /// failed). A message counts as running until [`Shared::finished`].
     pub(crate) fn next(&self) -> Option<Job> {
         let mut st = lock(&self.state);
         loop {
@@ -102,7 +107,7 @@ impl Shared {
                         method: m.method.clone(),
                         token: m.token.clone(),
                         label: m.label.clone(),
-                        since: Instant::now(),
+                        since: (self.clock)(),
                     });
                 }
                 // The reader may be waiting for room.
@@ -116,6 +121,7 @@ impl Shared {
         }
     }
 
+    /// The running message is done and the engine is free. Called before its reply is sent.
     pub(crate) fn finished(&self) {
         lock(&self.state).running = None;
         self.wake.notify_all();
@@ -145,7 +151,7 @@ impl Shared {
     /// pipelined neighbour fail).
     fn long_running(&self, st: &State) -> Option<Value> {
         let r = st.running.as_ref()?;
-        let secs = r.since.elapsed();
+        let secs = (self.clock)().saturating_sub(r.since);
         // A long id isn't repeated: every busy reply would carry it twice.
         let key = r.key.as_deref().filter(|k| k.len() <= MAX_ECHOED_ID);
         (secs >= self.busy_after).then(|| json!({"running": r.label, "requestId": key, "seconds": secs.as_secs()}))
@@ -178,10 +184,20 @@ fn label_of(method: &str, params: &Value) -> String {
     }
 }
 
+/// Marks the end of the input when dropped, so the engine thread stops waiting for lines also when the reader panics.
+struct EndOfInput<'a>(&'a Shared);
+
+impl Drop for EndOfInput<'_> {
+    fn drop(&mut self) {
+        self.0.end_of_input();
+    }
+}
+
 /// Read lines from `reader` until the end, acting on each as described in the module docs.
 pub(crate) fn read_loop(shared: &Shared, out: &SyncSender<String>, mut reader: impl BufRead) -> std::io::Result<()> {
+    let _end = EndOfInput(shared);
     let mut buf = Vec::new();
-    let result = loop {
+    loop {
         match read_line_capped(&mut reader, &mut buf, MAX_LINE_BYTES) {
             Ok(true) => {}
             Ok(false) => break Ok(()),
@@ -214,9 +230,7 @@ pub(crate) fn read_loop(shared: &Shared, out: &SyncSender<String>, mut reader: i
             Err(e) => break Err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
         };
         intake(shared, out, line);
-    };
-    shared.end_of_input();
-    result
+    }
 }
 
 /// A reply that is already known: in order behind queued work, or at once when the engine is
@@ -235,6 +249,11 @@ fn submit_canned(shared: &Shared, out: &SyncSender<String>, reply: String) {
         }
         if st.queue.len() < MAX_QUEUED {
             break;
+        }
+        #[cfg(test)]
+        {
+            st.waits_for_room += 1;
+            shared.wake.notify_all();
         }
         // Wake now and then: the call ahead may turn long-running while the queue is full.
         st = shared.wake.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
@@ -289,6 +308,11 @@ fn intake(shared: &Shared, out: &SyncSender<String>, line: &str) {
         if st.queue.len() < MAX_QUEUED {
             break;
         }
+        #[cfg(test)]
+        {
+            st.waits_for_room += 1;
+            shared.wake.notify_all();
+        }
         // Wake now and then: the call that fills the queue may be the one that turns it away.
         st = shared.wake.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
     }
@@ -326,34 +350,153 @@ fn cancel(shared: &Shared, params: &Value) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel, sync_channel};
+
     use super::*;
+    use crate::{Backend, Server};
 
     #[test]
     fn parse_errors_wait_for_room_in_the_queue() {
         // No call has run past the busy limit, so the replies queue rather than go out at once.
-        let shared = Shared::new(Arc::new(AtomicBool::new(false)), Duration::from_secs(60));
+        let shared = Shared::new(Arc::new(AtomicBool::new(false)), Duration::from_secs(60), Arc::new(|| Duration::ZERO));
         let (out, _replies) = std::sync::mpsc::sync_channel(1);
         let lines = 3 * MAX_QUEUED;
         let input = "not json\n".repeat(lines);
         std::thread::scope(|scope| {
             let reader = scope.spawn(|| read_loop(&shared, &out, input.as_bytes()));
-            // Nothing takes jobs off the queue yet, so the reader stops at the limit.
-            let end = Instant::now() + Duration::from_secs(10);
-            while !reader.is_finished() && lock(&shared.state).queue.len() < MAX_QUEUED && Instant::now() < end {
-                std::thread::sleep(Duration::from_millis(5));
+            // Nothing takes jobs off the queue yet, so the reader stops at the limit and waits.
+            let mut st = lock(&shared.state);
+            while st.waits_for_room == 0 && !st.eof {
+                st = shared.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
             }
-            std::thread::sleep(Duration::from_millis(100));
-            let queued = lock(&shared.state).queue.len();
-            assert!(queued <= MAX_QUEUED, "{queued} lines queued, more than {MAX_QUEUED}");
+            let queued = st.queue.len();
+            assert_eq!(queued, MAX_QUEUED, "the reader waited with {queued} lines queued, not {MAX_QUEUED}");
+            drop(st);
             // Once the engine takes jobs, every line is answered with its parse error.
             let mut answered = 0;
             while let Some(job) = shared.next() {
                 assert!(matches!(&job, Job::Canned(r) if r.contains("parse error")));
                 answered += 1;
-                shared.finished();
             }
             assert_eq!(answered, lines);
             reader.join().unwrap().unwrap();
+        });
+    }
+
+    /// How long the tests below wait for a call to finish or a reply. It only ends a test whose
+    /// call never does.
+    const WAIT: Duration = Duration::from_secs(20);
+
+    /// A backend whose calls each take three seconds on the server's clock.
+    struct Long {
+        secs: Arc<AtomicU64>,
+        /// Told when a call has used up its three seconds.
+        started: Sender<()>,
+        /// Holds each call until the test drops its end.
+        go: Receiver<()>,
+    }
+
+    impl Backend for Long {
+        fn call(&mut self, _method: &str, _params: Value) -> Result<Value, String> {
+            self.secs.fetch_add(3, Ordering::SeqCst);
+            self.started.send(()).ok();
+            self.go.recv().ok();
+            Ok(json!({}))
+        }
+
+        fn has_ui(&self) -> bool {
+            false
+        }
+
+        fn describe(&self) -> String {
+            "long".into()
+        }
+    }
+
+    const CANCEL_1: &str = r#"{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}"#;
+
+    fn call(id: u64) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "doc_inspect", "arguments": {}}})
+    }
+
+    /// Waits until the queue is empty and no call counts as running.
+    fn wait_until_free(shared: &Shared) {
+        let working = |st: &mut State| !st.queue.is_empty() || st.running.is_some();
+        let waited = shared.wake.wait_timeout_while(lock(&shared.state), WAIT, working);
+        let (st, timeout) = waited.unwrap_or_else(PoisonError::into_inner);
+        drop(st);
+        assert!(!timeout.timed_out(), "a call still counts as running");
+    }
+
+    /// Takes the engine's next reply and checks that it is the result of call `id`.
+    fn expect_result(replies: &Receiver<String>, id: u64) {
+        let reply: Value = serde_json::from_str(&replies.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+
+    /// The test's ends of the engine thread's channels.
+    struct Engine {
+        started: Receiver<()>,
+        go: Sender<()>,
+        /// The engine thread holds each reply until the test takes it.
+        replies: Receiver<String>,
+    }
+
+    /// Runs `test` next to an engine thread on a [`Long`] backend, with a busy limit of two
+    /// seconds.
+    fn beside_long_calls(test: impl FnOnce(&Shared, Engine)) {
+        let secs = Arc::new(AtomicU64::new(0));
+        let read = secs.clone();
+        let clock: Clock = Arc::new(move || Duration::from_secs(read.load(Ordering::SeqCst)));
+        let shared = &Shared::new(Arc::new(AtomicBool::new(false)), Duration::from_secs(2), clock);
+        let (out, replies) = sync_channel(0);
+        let (started_tx, started) = channel();
+        let (go, go_rx) = channel();
+        std::thread::scope(|scope| {
+            // The end of the input and of `Engine` lets the engine thread end when `test` panics.
+            let _end = EndOfInput(shared);
+            scope.spawn(move || {
+                let backend = Long { secs, started: started_tx, go: go_rx };
+                Server::new(Box::new(backend)).work(shared, &out);
+            });
+            test(shared, Engine { started, go, replies });
+        });
+    }
+
+    #[test]
+    fn a_long_call_is_finished_before_its_reply_goes_out() {
+        beside_long_calls(|shared, engine| {
+            // Every call ends by itself.
+            drop(engine.go);
+            let (out, reader_replies) = sync_channel(1);
+            intake(shared, &out, &call(1).to_string());
+            // The first reply has not been taken yet.
+            wait_until_free(shared);
+            // Too late to stop call 1, and call 2 is queued rather than refused.
+            intake(shared, &out, CANCEL_1);
+            intake(shared, &out, &call(2).to_string());
+            assert_eq!(reader_replies.try_recv(), Err(TryRecvError::Empty));
+            expect_result(&engine.replies, 1);
+            expect_result(&engine.replies, 2);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_long_call_leaves_the_engine_free() {
+        beside_long_calls(|shared, engine| {
+            let (out, reader_replies) = sync_channel(1);
+            intake(shared, &out, &call(1).to_string());
+            engine.started.recv_timeout(WAIT).unwrap();
+            // Call 1 is past the busy limit when it is cancelled, and then ends.
+            intake(shared, &out, CANCEL_1);
+            drop(engine.go);
+            wait_until_free(shared);
+            intake(shared, &out, &call(2).to_string());
+            assert_eq!(reader_replies.try_recv(), Err(TryRecvError::Empty));
+            // Call 1 gets no reply.
+            expect_result(&engine.replies, 2);
         });
     }
 }

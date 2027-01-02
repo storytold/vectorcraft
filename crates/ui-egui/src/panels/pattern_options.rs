@@ -1,29 +1,53 @@
 //! Pattern Options panel: active in pattern editing mode (Object → Pattern → Make / Edit
-//! Pattern). Name, Tile Type, Brick Offset, Width/Height, Size Tile to Art with H/V spacing, Move
-//! Tile with Art, Overlap, Copies, Dim Copies, Show Tile Edge, Show Swatch Bounds; Save a Copy / Done / Cancel. Outside editing
-//! mode it lists the document's patterns with an Edit button.
+//! Pattern). Name, Tile Type, Brick Offset, Width/Height with the W/H link, Size Tile to Art with
+//! H/V spacing, Move Tile with Art, Overlap, Copies, Dim Copies, Show Tile Edge, Show Swatch
+//! Bounds; Save a Copy / Done / Cancel. Outside editing mode it lists the document's patterns with
+//! an Edit button.
 
+use craft::behavior::IconId;
+use craft::keymap::CommandRef;
+use craft::theme::variant::Tone;
+use craft::ui::buttons::Button;
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Bracket, EditResponse, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::menu::PanelRow;
+use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
+use craft::ui::pickers::Select;
+use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft::ui::runtime::focus::{self, FocusTarget};
+use craft::ui::text::{NumberField, TextField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::pattern::{PatternDef, RepeatKind, TileType};
-use vectorcraft_doc::{NodeKind, Unit};
+use vectorcraft_doc::{NodeId, NodeKind};
 
-use super::{pstate, set_pstate};
+use super::attributes::side_name;
+use super::{Live, live_run};
 use crate::VectorcraftApp;
-use crate::widgets::{self, menu_item};
+use crate::canvas::rulers::general_lengths;
+use crate::edits::apply_number;
 
-const TILE_LABELS: [&str; 5] = ["Grid", "Brick by Row", "Brick by Column", "Hex by Column", "Hex by Row"];
+const TILE_LABELS: [&str; 5] =
+    [tl_later!("Grid"), tl_later!("Brick by Row"), tl_later!("Brick by Column"), tl_later!("Hex by Column"), tl_later!("Hex by Row")];
 const BRICK: [(&str, f64); 4] = [("1/2", 0.5), ("1/3", 1.0 / 3.0), ("1/4", 0.25), ("1/5", 0.2)];
 const COPIES: [(&str, u32); 4] = [("3 x 3", 3), ("5 x 5", 5), ("7 x 7", 7), ("9 x 9", 9)];
+/// The engine commands of the footer buttons and the panel menu, in order.
+const COMMANDS: [&str; 3] = ["object.pattern.saveCopy", "object.pattern.done", "object.pattern.cancel"];
 
-fn editing(app: &VectorcraftApp) -> Option<(PatternDef, Unit)> {
-    let st = app.session.active()?;
-    let pe = st.doc.pattern_edit.as_ref()?;
-    Some((st.doc.pattern(&pe.pattern)?.clone(), app.session.general_unit()))
+/// The Pattern Options panel's own state, kept while the app runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PatternOptionsPanel {
+    /// The pattern picked to edit outside pattern editing mode (the first one until one is).
+    pub(crate) chosen: String,
 }
 
-fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
-    widgets::label_row(ui, label, 96.0, add);
+fn editing(app: &VectorcraftApp) -> Option<(&PatternDef, (u64, NodeId))> {
+    let st = app.session.active()?;
+    let pe = st.doc.pattern_edit.as_ref()?;
+    Some((st.doc.pattern(&pe.pattern)?, (st.uid, pe.layer)))
 }
 
 fn set(app: &mut VectorcraftApp, name: &str, mut p: Value) {
@@ -33,276 +57,368 @@ fn set(app: &mut VectorcraftApp, name: &str, mut p: Value) {
     }
 }
 
+/// The `pattern.options` parameters of a number field's value in its phase (`None`: the tiling stays at the last value it
+/// showed). A field drops what is typed when its value changes under it, so a refused value does not put the tiling back.
+type NumberParams = dyn Fn(f64, Live) -> Option<Value>;
+
+/// Applies a number field's edits to pattern `name`: the tiling shows each value of a scrub or a wheel run as it
+/// comes, and the gesture is one undo step.
+fn set_number(app: &mut VectorcraftApp, name: &str, edit: &EditResponse<Option<f64>>, params: &NumberParams) {
+    apply_number(app, edit, |app, v, phase| {
+        if let Some(mut p) = params(v, phase) {
+            p["name"] = json!(name);
+            live_run(app, "Pattern Options", "pattern.options", p, phase);
+        }
+    });
+}
+
+/// Runs an engine command of the panel; its error shows in the status bar.
+fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
+    if let Err(e) = app.run(id, params) {
+        app.status(e);
+    }
+}
+
+/// A row of the panel's form: `label` (a catalog string with its colon) names the row and, as
+/// `body`'s second argument, its control.
+fn row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
+    let name = side_name(label);
+    Field::new(name.clone()).show(ui, |ui, _| body(ui, &name));
+}
+
+/// A select over `labels` named `name`, showing item `current`; the index picked this pass. `salt`
+/// keeps two selects of one name apart.
+fn choose(ui: &mut Ui, name: &str, salt: &'static str, current: usize, labels: &[&'static str], enabled: bool) -> Option<usize> {
+    let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, tl!(*l))).collect();
+    let pick = Select::new(name.to_owned(), Bind::given(current), &entries).id_salt(salt).keeps_name(true).enabled(enabled).show(ui);
+    pick.events.committed().copied()
+}
+
+/// A check box named `label`: the value it was set to this pass.
+fn check(ui: &mut Ui, label: &'static str, on: bool) -> Option<bool> {
+    Checkbox::new(Bind::given(on)).label(label).show(ui).events.committed().copied()
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to edit its patterns."));
+        Notice::new(Tone::Neutral, tl!("Open a document to edit its patterns."))
+            .layout(NoticeLayout::Centred)
+            .title(tl!("No document"))
+            .icon(NoticeIcon::Custom(IconId::new("dc-pattern-panel").into()))
+            .show(ui);
         return;
     }
-    let Some((def, unit)) = editing(app) else {
+    let Some((def, edit_scope)) = editing(app) else {
         idle(app, ui);
         return;
     };
-    let name = def.name.clone();
-    // Name (commit on Enter / focus loss; Shift+Enter commits and keeps the focus).
-    row(ui, tl!("Name:"), |ui| {
-        let id = ui.scope_id().with("po-name");
-        let mut buf: String = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| name.clone());
-        if !ui.memory(|m| m.has_focus(id)) {
-            buf = name.clone();
-        }
-        let kept = widgets::own_field_shift_enter(ui, id, &mut buf, &name);
-        let r = ui.add(egui::TextEdit::singleline(&mut buf).id(id).align(egui::Align2::LEFT_CENTER).desired_width(150.0));
-        ui.data_mut(|d| d.insert_temp(id, buf.clone()));
-        if (r.lost_focus() || kept) && !buf.trim().is_empty() && buf != name {
-            set(app, &name, json!({"newName": buf.trim()}));
-        }
-    });
-    let tt_index = TileType::IDS.iter().position(|i| *i == def.tile_type.id()).unwrap_or(0);
-    row(ui, tl!("Tile Type:"), |ui| {
-        if let Some(i) = widgets::dropdown(ui, "po-tile", TILE_LABELS[tt_index], &TILE_LABELS, 150.0) {
-            set(app, &name, json!({"tileType": TileType::IDS[i]}));
-        }
-    });
+    let mut name = def.name.clone();
+    // A rename, Revert or history restore ends any number edit still in progress.
+    let target = (edit_scope, &def.name, app.session.active().map(|st| (st.reverts, st.history_restores)));
+    let lengths = general_lengths(app);
+    // The patches of this pass, applied in order once the rows are drawn.
+    let mut edits: Vec<Value> = Vec::new();
+    // The number fields' edits of this pass, applied before the patches: a patch run inside a preview would go with it.
+    let mut numbers: Vec<(EditResponse<Option<f64>>, Box<NumberParams>)> = Vec::new();
+    let mut run_command: Option<&'static str> = None;
     let offset = match def.tile_type {
         TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } => Some(offset),
         _ => None,
     };
-    row(ui, tl!("Brick Offset:"), |ui| {
-        ui.add_enabled_ui(offset.is_some(), |ui| {
-            let cur = BRICK.iter().find(|(_, v)| offset.is_some_and(|o| (o - v).abs() < 1e-6)).map(|(l, _)| *l).unwrap_or("1/2");
-            let labels: Vec<&str> = BRICK.iter().map(|(l, _)| *l).collect();
-            if let Some(i) = widgets::dropdown(ui, "po-brick", cur, &labels, 70.0) {
-                set(app, &name, json!({"brickOffset": BRICK[i].1}));
-            }
-        });
-    });
     let sized = def.size_tile_to_art;
-    row(ui, tl!("Width:"), |ui| {
-        ui.add_enabled_ui(!sized, |ui| {
-            if let Some(v) = widgets::num_field(ui, "po-w", Some(def.tile.width()), unit, 90.0) {
-                set(app, &name, json!({"width": v}));
+    // The Constrain Width and Height Proportions link: the preference the Transform panel's link sets.
+    let linked = app.session.prefs.constrain_proportions;
+    let mut link: Option<bool> = None;
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    // The temporary layer identifies this editing session even when the pattern is renamed.
+    FieldGroup::new(tl!("Pattern Options")).id_salt(edit_scope).show(ui, |ui, _| {
+        // Name commits on Enter or focus loss; Shift+Enter commits too and keeps the focus, so the
+        // renamed pattern's name stays selected for the next edit. Enter ends the editing: the keys go
+        // to the document canvas, as with nothing focused.
+        row(ui, tl!("Name:"), |ui, label| {
+            let edit = TextField::new(label.to_owned(), Bind::given(def.name.clone())).submits().select_on_focus().show(ui);
+            if let Some(new) = edit.events.committed().map(|s| s.trim()).filter(|s| !s.is_empty() && *s != def.name) {
+                edits.push(json!({ "newName": new }));
+            }
+            let next = if edit.submit_mods.shift { Some(edit.response.id) } else { canvas };
+            if let Some(id) = next.filter(|_| edit.submitted) {
+                focus::request(ui.ctx(), FocusTarget::Id(id));
+            }
+        });
+        let tile = TileType::IDS.iter().position(|i| *i == def.tile_type.id()).unwrap_or(0);
+        row(ui, tl!("Tile Type:"), |ui, label| {
+            if let Some(id) = choose(ui, label, "po-tile", tile, &TILE_LABELS, true).and_then(|i| TileType::IDS.get(i)) {
+                edits.push(json!({ "tileType": id }));
+            }
+        });
+        let brick = BRICK.iter().position(|(_, v)| offset.is_some_and(|o| (o - v).abs() < 1e-6)).unwrap_or(0);
+        row(ui, tl!("Brick Offset:"), |ui, label| {
+            if let Some((_, v)) = choose(ui, label, "po-brick", brick, &BRICK.map(|(l, _)| l), offset.is_some()).and_then(|i| BRICK.get(i)) {
+                edits.push(json!({ "brickOffset": v }));
+            }
+        });
+        // Width and Height, with the link beside them, halfway between the two, and after them in Tab order. While it
+        // is on, or when Ctrl/Cmd+Enter applies the value, a new width or height changes the other in proportion (#8566).
+        Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                for (key, label, value) in [("width", tl!("Width:"), def.tile.width()), ("height", tl!("Height:"), def.tile.height())] {
+                    row(ui, label, |ui, label| {
+                        let out =
+                            NumberField::length(label.to_owned(), Bind::given(Some(value)), lengths).edit_target(target).enabled(!sized).show(ui);
+                        let keep = linked || out.submit_mods.cmd;
+                        // `pattern.options` refuses 0 and less: the "0" of a "0.5" being typed leaves the tile alone, and
+                        // a 0 entered shows the refusal.
+                        let params = move |v: f64, phase| (v > 0.0 || phase == Live::Released).then(|| json!({ key: v, "proportional": keep }));
+                        numbers.push((out.edit, Box::new(params)));
+                    });
+                }
+            });
+            link = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).enabled(!sized).show(ui).value().copied();
+        });
+        edits.extend(check(ui, tl!("Size Tile to Art"), sized).map(|on| json!({ "sizeTileToArt": on })));
+        edits.extend(check(ui, tl!("Move Tile with Art"), def.move_tile_with_art).map(|on| json!({ "moveTileWithArt": on })));
+        for (key, label, value) in [("hSpacing", tl!("H Spacing:"), def.h_spacing), ("vSpacing", tl!("V Spacing:"), def.v_spacing)] {
+            row(ui, label, |ui, label| {
+                let field = NumberField::length(label.to_owned(), Bind::given(Some(value)), lengths).edit_target(target).enabled(sized).show(ui);
+                numbers.push((field.edit, Box::new(move |v, _| Some(json!({ key: v })))));
+            });
+        }
+        row(ui, tl!("Overlap:"), |ui, label| {
+            let caption = crate::i18n::colon(label);
+            Row::new().show(ui, |ui, _| {
+                let h = choose(
+                    ui,
+                    &format!("{caption} {}", tl!("Horizontal")),
+                    "po-oh",
+                    usize::from(def.overlap.right_in_front),
+                    &[tl_later!("Left in Front"), tl_later!("Right in Front")],
+                    true,
+                );
+                edits.extend(h.map(|i| json!({ "overlap": { "h": if i == 1 { "right" } else { "left" } } })));
+                let v = choose(
+                    ui,
+                    &format!("{caption} {}", tl!("Vertical")),
+                    "po-ov",
+                    usize::from(def.overlap.bottom_in_front),
+                    &[tl_later!("Top in Front"), tl_later!("Bottom in Front")],
+                    true,
+                );
+                edits.extend(v.map(|i| json!({ "overlap": { "v": if i == 1 { "bottom" } else { "top" } } })));
+            });
+        });
+        Divider::horizontal().show(ui);
+        let copies = COPIES.iter().position(|(_, n)| *n == def.copies).unwrap_or(1);
+        row(ui, tl!("Copies:"), |ui, label| {
+            if let Some((_, n)) = choose(ui, label, "po-copies", copies, &COPIES.map(|(l, _)| l), true).and_then(|i| COPIES.get(i)) {
+                edits.push(json!({ "copies": n }));
+            }
+        });
+        row(ui, tl!("Dim Copies to:"), |ui, label| {
+            let edit = NumberField::new(label.to_owned(), Bind::given(Some(def.dim_copies as f64))).edit_target(target).unit("%").show(ui);
+            numbers.push((edit.edit, Box::new(|v, _| Some(json!({ "dimCopies": v.round() })))));
+        });
+        edits.extend(check(ui, tl!("Show Tile Edge"), def.show_tile_edge).map(|on| json!({ "showTileEdge": on })));
+        edits.extend(check(ui, tl!("Show Swatch Bounds"), def.show_swatch_bounds).map(|on| json!({ "showSwatchBounds": on })));
+        Divider::horizontal().show(ui);
+        Row::new().show(ui, |ui, _| {
+            for (label, id) in [tl!("Save a Copy"), tl!("Done"), tl!("Cancel")].into_iter().zip(COMMANDS) {
+                if Button::new(label).show(ui).clicked() {
+                    run_command = Some(id);
+                }
             }
         });
     });
-    row(ui, tl!("Height:"), |ui| {
-        ui.add_enabled_ui(!sized, |ui| {
-            if let Some(v) = widgets::num_field(ui, "po-h", Some(def.tile.height()), unit, 90.0) {
-                set(app, &name, json!({"height": v}));
-            }
-        });
-    });
-    if widgets::check(ui, tl!("Size Tile to Art"), sized, true) {
-        set(app, &name, json!({"sizeTileToArt": !sized}));
+    for (edit, params) in &numbers {
+        set_number(app, &name, edit, params);
     }
-    if widgets::check(ui, tl!("Move Tile with Art"), def.move_tile_with_art, true) {
-        set(app, &name, json!({"moveTileWithArt": !def.move_tile_with_art}));
+    for patch in edits {
+        let renames = patch.get("newName").is_some();
+        set(app, &name, patch);
+        // Later patches of the pass (a blur that commits the name also clicks a box) name the pattern as it is now.
+        if renames && let Some((now, _)) = editing(app) {
+            name = now.name.clone();
+        }
     }
-    row(ui, tl!("H Spacing:"), |ui| {
-        ui.add_enabled_ui(sized, |ui| {
-            if let Some(v) = widgets::num_field(ui, "po-hs", Some(def.h_spacing), unit, 90.0) {
-                set(app, &name, json!({"hSpacing": v}));
-            }
-        });
-    });
-    row(ui, tl!("V Spacing:"), |ui| {
-        ui.add_enabled_ui(sized, |ui| {
-            if let Some(v) = widgets::num_field(ui, "po-vs", Some(def.v_spacing), unit, 90.0) {
-                set(app, &name, json!({"vSpacing": v}));
-            }
-        });
-    });
-    row(ui, tl!("Overlap:"), |ui| {
-        let h = if def.overlap.right_in_front { "Right in Front" } else { "Left in Front" };
-        if let Some(i) = widgets::dropdown(ui, "po-oh", h, &["Left in Front", "Right in Front"], 110.0) {
-            set(app, &name, json!({"overlap": {"h": if i == 1 { "right" } else { "left" }}}));
-        }
-    });
-    row(ui, "", |ui| {
-        let v = if def.overlap.bottom_in_front { "Bottom in Front" } else { "Top in Front" };
-        if let Some(i) = widgets::dropdown(ui, "po-ov", v, &["Top in Front", "Bottom in Front"], 110.0) {
-            set(app, &name, json!({"overlap": {"v": if i == 1 { "bottom" } else { "top" }}}));
-        }
-    });
-    widgets::divider(ui);
-    row(ui, tl!("Copies:"), |ui| {
-        let cur = COPIES.iter().find(|(_, n)| *n == def.copies).map(|(l, _)| *l).unwrap_or("5 x 5");
-        let labels: Vec<&str> = COPIES.iter().map(|(l, _)| *l).collect();
-        if let Some(i) = widgets::dropdown(ui, "po-copies", cur, &labels, 80.0) {
-            set(app, &name, json!({"copies": COPIES[i].1}));
-        }
-    });
-    row(ui, tl!("Dim Copies to:"), |ui| {
-        if let Some(v) = widgets::plain_field(ui, "po-dim", def.dim_copies as f64, "%", 0, 60.0) {
-            set(app, &name, json!({"dimCopies": v}));
-        }
-    });
-    if widgets::check(ui, tl!("Show Tile Edge"), def.show_tile_edge, true) {
-        set(app, &name, json!({"showTileEdge": !def.show_tile_edge}));
+    if let Some(on) = link {
+        super::transform::set_pref(app, "constrainProportions", on);
     }
-    if widgets::check(ui, tl!("Show Swatch Bounds"), def.show_swatch_bounds, true) {
-        set(app, &name, json!({"showSwatchBounds": !def.show_swatch_bounds}));
+    if let Some(id) = run_command {
+        command(app, id, json!({}));
     }
-    widgets::divider(ui);
-    ui.horizontal(|ui| {
-        if widgets::flat_button(ui, tl!("Save a Copy"), 90.0).clicked()
-            && let Err(e) = app.run("object.pattern.saveCopy", json!({}))
-        {
-            app.status(e);
-        }
-        if widgets::flat_button(ui, tl!("Done"), 60.0).clicked() {
-            app.run("object.pattern.done", json!({})).ok();
-        }
-        if widgets::flat_button(ui, tl!("Cancel"), 60.0).clicked() {
-            app.run("object.pattern.cancel", json!({})).ok();
-        }
-    });
 }
 
 /// Not editing: the document's patterns, one to pick and edit.
 fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let names: Vec<String> = app.session.active().map(|st| st.doc.patterns.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-    widgets::dim_label(ui, tl!("Pattern options are available in pattern editing mode."));
-    ui.add_space(4.0);
-    if names.is_empty() {
-        widgets::dim_label(ui, tl!("Select art and choose Object › Pattern › Make."));
+    Text::new(tl!("Pattern options are available in pattern editing mode.")).shade(Shade::Muted).show(ui);
+    let Some(st) = app.session.active().filter(|st| !st.doc.patterns.is_empty()) else {
+        Text::new(tl!("Select art and choose Object › Pattern › Make.")).shade(Shade::Muted).show(ui);
         return;
+    };
+    // A pick that is no longer in the list falls back to the first pattern.
+    let current = st.doc.patterns.iter().position(|p| p.name == app.ui.pattern_options_panel.chosen).unwrap_or(0);
+    thread_local! {
+        static ENTRIES: std::cell::RefCell<super::memo::Memo<vectorcraft_doc::Document, Vec<Entry<usize>>>> =
+            std::cell::RefCell::new(super::memo::Memo::default());
     }
-    let mut chosen: String = pstate(ui.ctx(), "po-chosen");
-    if !names.contains(&chosen) {
-        chosen = names[0].clone();
-    }
-    ui.horizontal(|ui| {
-        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
-        if let Some(i) = widgets::dropdown_names(ui, "po-pick", &chosen, &labels, 150.0) {
-            set_pstate(ui.ctx(), "po-chosen", names[i].clone());
-        }
-        if widgets::flat_button(ui, tl!("Edit Pattern"), 90.0).clicked()
-            && let Err(e) = app.run("object.pattern.edit", json!({"name": chosen}))
-        {
-            app.status(e);
-        }
+    let entries = ENTRIES.with(|memo| {
+        memo.borrow_mut().get(&st.doc, st.revision, || st.doc.patterns.iter().enumerate().map(|(i, p)| Entry::new(i, p.name.clone())).collect())
     });
+    let mut edit = false;
+    let mut picked = None;
+    Row::new().show(ui, |ui, _| {
+        let pick = Select::new(side_name(tl!("Name:")), Bind::given(current), &entries).show(ui);
+        picked = pick.events.committed().and_then(|i| st.doc.patterns.get(*i)).map(|p| p.name.clone());
+        edit = Button::new(tl!("Edit Pattern")).show(ui).clicked();
+    });
+    let edit_params = st.doc.patterns.get(current).filter(|_| edit).map(|p| json!({ "name": p.name }));
+    if let Some(name) = picked {
+        app.ui.pattern_options_panel.chosen = name;
+    }
+    if let Some(params) = edit_params {
+        command(app, "object.pattern.edit", params);
+    }
 }
 
-pub fn menu(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// The panel menu's rows: Save a Copy, Done and Cancel.
+pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
+    COMMANDS.into_iter().map(|id| PanelRow::Command(CommandRef::new(id))).collect()
+}
+
+/// The rows of [`menu_rows`] work only while a pattern is being edited.
+pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let editing = editing(app).is_some();
-    if menu_item(ui, tl!("Save a Copy"), editing, false) {
-        app.run("object.pattern.saveCopy", json!({})).ok();
-    }
-    if menu_item(ui, tl!("Done"), editing, false) {
-        app.run("object.pattern.done", json!({})).ok();
-    }
-    if menu_item(ui, tl!("Cancel"), editing, false) {
-        app.run("object.pattern.cancel", json!({})).ok();
+    for id in COMMANDS {
+        states.set(CommandRef::new(id), CommandState::new().enabled(editing));
     }
 }
 
-/// Current values of the selected repeat as Repeat Options dialog fields.
-pub fn repeat_fields(app: &VectorcraftApp) -> Option<Value> {
-    let st = app.session.active()?;
-    let spec = st.selection.objects.iter().find_map(|id| {
-        st.doc.ancestry(*id)?.into_iter().rev().find_map(|a| match &st.doc.node(a)?.kind {
-            NodeKind::Repeat(r) => Some(r.clone()),
-            _ => None,
-        })
-    })?;
-    Some(match spec.kind {
+/// The panel has no UI commands of its own: its menu rows are engine commands.
+pub(crate) fn run(_app: &mut VectorcraftApp, _id: &str, _params: &Value) -> Option<Result<Value, String>> {
+    None
+}
+
+/// The current selection's Repeat Options targets, with the first target's values for the dialog rows.
+pub(crate) fn repeat_fields(app: &VectorcraftApp) -> Option<(Vec<NodeId>, Value)> {
+    let ids = vectorcraft_engine::cmd::selected_repeats(&app.session);
+    let fields = repeat_fields_for(app, *ids.first()?)?;
+    Some((ids, fields))
+}
+
+/// Current Repeat Options fields for a specific repeat.
+pub(crate) fn repeat_fields_for(app: &VectorcraftApp, id: NodeId) -> Option<Value> {
+    let NodeKind::Repeat(spec) = &app.session.active()?.doc.node(id)?.kind else { return None };
+    Some(match &spec.kind {
         RepeatKind::Radial { instances, radius, reverse_overlap, start_angle, end_angle, .. } => {
             json!({"instances": instances, "radius": radius, "startAngle": start_angle, "endAngle": end_angle, "reverseOverlap": reverse_overlap})
         }
         RepeatKind::Grid { h_spacing, v_spacing, rows, cols, grid_type, flip_rows, flip_cols } => {
+            // The dialog has no brick offset, so the command keeps each selected repeat's own.
             json!({"hSpacing": h_spacing, "vSpacing": v_spacing, "rows": rows, "cols": cols, "gridType": grid_type.id(), "flipRows": flip_rows, "flipCols": flip_cols})
         }
         RepeatKind::Mirror { angle, .. } => json!({"angle": angle}),
+        // The Repeater panel holds a Repeater's options.
+        RepeatKind::Repeater(_) => return None,
     })
 }
 
+// The Repeat Options tests incur the cost of a full hosted app session and dialog lifecycle to exercise Preview, OK, and Cancel.
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
 
-    /// One headless frame of the panel with `events`: where each text was drawn.
-    fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
-        let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| show(app, ui));
-        out.textures_delta.clear();
-        let mut v = vec![];
-        for c in &out.shapes {
-            if let egui::Shape::Text(t) = &c.shape {
-                v.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+    include!("../tests/support/panels/pattern_options/tests.rs");
+
+    fn check_overlap_names_for_accessible_keyboard_edits(code: &str) {
+        use crate::i18n::{Lang, LangExt};
+        use craft::ui::contract::Role;
+        use egui::{Key, Modifiers};
+
+        let previous = crate::i18n::current();
+        {
+            let mut panel = editing_panel();
+            panel.app().session.prefs.interface_language = code.into();
+            crate::i18n::set_current(Lang::from_code(code).unwrap());
+            panel.frame();
+            let caption_stem = side_name(tl!("Overlap:"));
+            let caption = crate::i18n::colon(&caption_stem);
+            let horizontal = format!("{caption} {}", tl!("Horizontal"));
+            let vertical = format!("{caption} {}", tl!("Vertical"));
+            for name in [&horizontal, &vertical] {
+                assert!(panel.shows_role(name, Role::COMBO_BOX), "the overlap axis has its own accessible name: {name}");
+            }
+            // The side label paints its colon in a separate text run.
+            assert_eq!(panel.painted(&caption_stem).len(), 1, "the two controls keep one visible caption");
+            let before = editing(&panel.app()).unwrap().0.overlap;
+            for (name, was_front) in [(&horizontal, before.right_in_front), (&vertical, before.bottom_in_front)] {
+                panel.focus(name);
+                assert!(panel.focused_role(name, Role::COMBO_BOX), "accessible focus reaches {name}");
+                panel.key(Key::Enter, Modifiers::NONE);
+                panel.key(if was_front { Key::Home } else { Key::End }, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                let after = editing(&panel.app()).unwrap().0.overlap;
+                assert_eq!(after.right_in_front, !before.right_in_front, "the horizontal choice changes only on its own edit");
+                assert_eq!(after.bottom_in_front, if name == &horizontal { before.bottom_in_front } else { !before.bottom_in_front });
             }
         }
-        v
+        crate::i18n::set_current(previous);
     }
 
-    /// Shift+Enter in the Name field renames the pattern and keeps the field active, the new name
-    /// selected; Enter then renames it again and ends the editing.
     #[test]
-    fn shift_enter_in_the_name_field_renames_the_pattern_and_keeps_the_focus() {
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_english() {
+        check_overlap_names_for_accessible_keyboard_edits("en");
+    }
+
+    #[test]
+    fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_german() {
+        check_overlap_names_for_accessible_keyboard_edits("de");
+    }
+
+    /// The Tile Type menu shows its choices in the interface language, both the chosen one and those it lists.
+    #[test]
+    fn tile_types_show_in_the_interface_language() {
+        use crate::i18n::{Lang, LangExt, tr};
+        use craft::ui::contract::Role;
+
+        let cs = Lang::from_code("cs").unwrap();
+        let [grid, hex] = ["Grid", "Hex by Row"].map(|name| tr(cs, name));
+        assert!(grid != "Grid" && hex != "Hex by Row", "Czech has rows for the names");
+        let mut panel = editing_panel();
+        panel.app().session.prefs.interface_language = "cs".into();
+        crate::i18n::set_current(cs);
+        panel.frame();
+        let name = side_name(tl!("Tile Type:"));
+        let chosen = panel.value_role(&name, Role::COMBO_BOX);
+        panel.click_role(&name, Role::COMBO_BOX);
+        let listed = panel.shows(hex);
+        crate::i18n::set_current(Lang::EN);
+
+        assert_eq!(chosen.as_deref(), Some(grid));
+        assert!(listed, "the menu lists Hex by Row in Czech");
+    }
+
+    #[test]
+    fn scrolling_a_short_docked_form_reaches_its_last_action() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
         app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let named = |app: &VectorcraftApp, name: &str| app.session.active().unwrap().doc.pattern(name).is_some();
-        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-        let texts = frame(&mut app, &ctx, vec![]);
-        let at = texts.iter().find(|(t, _)| t == "Dots").expect("the Name field").1.center();
-        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), click(true)]);
-        frame(&mut app, &ctx, vec![click(false)]);
-        frame(&mut app, &ctx, vec![key(egui::Key::A, egui::Modifiers::COMMAND), egui::Event::Text("Stripes".into())]);
-        frame(&mut app, &ctx, vec![key(egui::Key::Enter, egui::Modifiers::SHIFT)]);
-        assert!(named(&app, "Stripes"), "Shift+Enter applies the name");
-        let field = ctx.memory(|m| m.focused()).expect("the field keeps the focus");
-        frame(&mut app, &ctx, vec![]);
-        let selected = egui::TextEdit::load_state(&ctx, field).and_then(|st| st.cursor.char_range()).map(|r| r.as_sorted_char_range());
-        assert_eq!(selected.map(|r| (r.start.0, r.end.0)), Some((0, 7)), "the name shown is selected");
-        frame(&mut app, &ctx, vec![egui::Event::Text("Waves".into())]);
-        frame(&mut app, &ctx, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
-        assert!(named(&app, "Waves"), "typing replaced it, and Enter applies that");
-        assert!(ctx.memory(|m| m.focused()).is_none(), "Enter ends the editing");
-    }
-
-    #[test]
-    fn show_swatch_bounds_toggles_the_pattern_option() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-        app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let texts = frame(&mut app, &ctx, vec![]);
-        let at = texts.iter().find(|(t, _)| t == "Show Swatch Bounds").expect("the checkbox").1.center();
-        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), click(true)]);
-        frame(&mut app, &ctx, vec![click(false)]);
-        assert!(app.session.active().unwrap().doc.pattern("Dots").unwrap().show_swatch_bounds);
-    }
-
-    /// The Move Tile with Art checkbox sits under Size Tile to Art and turns the option on and off.
-    #[test]
-    fn move_tile_with_art_toggles_the_pattern_option() {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-        app.run("object.pattern.make", json!({"name": "Dots"})).unwrap();
-        let ctx = egui::Context::default();
-        crate::theme::install_fonts(&ctx);
-        let on = |app: &VectorcraftApp| app.session.active().unwrap().doc.pattern("Dots").unwrap().move_tile_with_art;
-        let texts = frame(&mut app, &ctx, vec![]);
-        let find = |t: &str| texts.iter().find(|(s, _)| s == t).map(|(_, r)| *r);
-        let (sized, at) = (find("Size Tile to Art").expect("Size Tile to Art"), find("Move Tile with Art").expect("the checkbox"));
-        assert!(at.top() > sized.top(), "under Size Tile to Art");
-        let at = at.center();
-        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        assert!(!on(&app));
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), click(true)]);
-        frame(&mut app, &ctx, vec![click(false)]);
-        assert!(on(&app));
-        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), click(true)]);
-        frame(&mut app, &ctx, vec![click(false)]);
-        assert!(!on(&app));
+        let mut panel = Panel::new(app, |app, ui| crate::dock::panel_body(app, ui, "patternOptions"));
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+        panel.room(viewport.size());
+        panel.frame();
+        panel.frame();
+        let before = panel.rect("Done");
+        assert!(before.center().y > viewport.bottom(), "Done starts at {before:?} in {viewport:?}");
+        for _ in 0..20 {
+            panel.scroll_at(egui::pos2(30.0, 30.0), -120.0);
+            panel.advance(0.2);
+            panel.frame();
+        }
+        let after = panel.rect("Done");
+        assert!(viewport.contains(after.center()), "Done moved from {before:?} to {after:?} in {viewport:?}");
+        panel.click("Done");
+        assert!(editing(&panel.app()).is_none());
     }
 }

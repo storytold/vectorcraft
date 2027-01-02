@@ -5,25 +5,29 @@
 //! (<https://helpx.adobe.com/illustrator/using/formatting-type.html>). Release Type on a Path
 //! splits type on a path into point type holding the same text and the plain path it was set on
 //! (#5532). The reference app has no command for it, so it goes beyond parity and changes no
-//! parity score. Its submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
+//! parity score. Create Font Sheet ([`font_sheet`]) sets a line of sample text in every font. Its
+//! submenu (Object › Plug-ins › Type Tools) and dialogs are the UI's.
 
+pub mod font_sheet;
+pub mod numbers;
 #[cfg(test)]
 mod tests;
 
+use craft_geom::{Affine, ArcPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
-use vectorcraft_geom::{Affine, ArcPath, Point};
+use vectorcraft_doc::{NodeId, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_text::edit;
 
 use super::super::menucmds::whole_or;
 use super::super::object::choice;
 use super::super::textedit::{CharChange, text_mut, text_ref, type_ranges};
-use super::super::typecmd::refresh_bounds;
+use super::super::typecmd::{refresh_bounds, refresh_with_given_leading};
 use super::super::typemenu::{bake_dynamic_text, text_ids};
 use super::super::{CommandSpec, bad, cmd, has_selection, number_or, switch_or, targets};
 use crate::{EngineError, Result, Session};
+
+use vectorcraft_addons::typetools::{RELEASE, release_one};
 
 /// An attribute Text Tweaker sets: its `text.setRangeStyle` param, the values it takes and its
 /// default start and end.
@@ -65,11 +69,21 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             release_path
         ),
+        cmd!(
+            "addon.type.numbers",
+            "Make Numbers Sequence…",
+            ["Object", "Plug-ins", "Type Tools"],
+            None,
+            "{start?: number (1), step?: number (1; its sign is set to run toward `end`; 0: every object gets `start`), end?: number (omitted: the numbers run to the last type object; given: they stop past `end`, and the objects after the last number keep their text), order?: \"stacking\" (stacking order, from the back) | \"rows\" (top to bottom, each row left to right) | \"columns\" (left to right, each column top to bottom) (\"stacking\"; rows and columns group objects whose centers are within half the median height or width), replace?: \"all\" (the whole text) | \"numbers\" (every number in the text: digits, with any `.` or `,` between digits and a `-` before them that does not follow a letter or digit) | \"placeholder\" (every {%n}, in any case) (\"all\"; with numbers or placeholder, objects that hold none are skipped, get no number and order leaves them out; the remaining objects are ordered before end limits the sequence, so objects past end still count for rows and columns; at most 10000 numbers or placeholders are replaced in one run (matches that already read their number do not count); more is an error), shuffle?: false (true: the numbers go to the objects in random order, and order is not used), seed?: whole number (0; the same seed gives the same order; checked even with shuffle off), leadingZeros?: true (non-negative numbers are padded with zeros to the whole digits of the widest of start and end, or of the last number), digits?: 1..30 (with leadingZeros, at least this many whole digits), trailingZeros?: false (true: every number gets as many decimal places as the one with the most), removeUnused?: false (true, with end: the objects left without a number are deleted, except a clipping mask), ids?: [id…], id? (instead of ids; neither: the selection)} number the type objects among the objects (inside groups too), as one undo step. Locked or hidden type is left alone. A frame of threaded type among them is an error, unless replace skips it because its story holds no number or placeholder. Values are -1e12..1e12, rounded to the most decimal places among start, step and end (at most 6). Replaced text takes the style of the text it replaces, and a match that already reads its number keeps its style. Objects that already read so are left as they are, and when nothing changes no undo step is made → {count (objects changed), ids (numbered, in order), removed}",
+            has_selection,
+            numbers::make_numbers
+        ),
     ]
+    .into_iter()
+    .chain(font_sheet::specs())
+    .collect()
 }
 
-/// Release Type on a Path's command (the id in [`specs`]).
-pub const RELEASE: &str = "addon.type.releasePath";
 /// What Release Type on a Path keeps: both, the path only, or the text only.
 pub const RELEASE_MODES: [&str; 3] = ["both", "path", "text"];
 
@@ -170,7 +184,11 @@ fn text_tweaker(s: &mut Session, p: &Value) -> Result<Value> {
         for (id, changes) in &plans {
             let t = text_mut(d, *id).ok_or(EngineError::NoNode(*id))?;
             t.runs = tweak(std::mem::take(&mut t.runs), changes);
-            refresh_bounds(t);
+            // With Block on, the first changed character's leading goes to the frame's line gap.
+            match changes.first().filter(|_| key == "leading") {
+                Some(&(at, _)) => refresh_with_given_leading(t, at),
+                None => refresh_bounds(t),
+            }
         }
         Ok(())
     })?;
@@ -256,7 +274,7 @@ fn pen_at(lay: &vectorcraft_text::TextLayout, (byte, kind, nth): GlyphKey) -> Op
 /// object's own text space, so its transform stays). Type on a Path Options are dropped, and
 /// Dynamic Text is turned off at the sizes it draws the text at. None for other type, or when it
 /// can't be placed.
-fn released_text(t: &TextObject) -> Option<TextObject> {
+pub(in crate::cmd) fn released_text(t: &TextObject) -> Option<TextObject> {
     let TextKind::OnPath { path, .. } = &t.kind else { return None };
     let db = vectorcraft_text::FontDb::global();
     // Where the first drawn character sat; characters before an open path's start come before it
@@ -272,11 +290,12 @@ fn released_text(t: &TextObject) -> Option<TextObject> {
     // Point type has no brackets to fit: it keeps the sizes the path drew it at.
     bake_dynamic_text(&mut out);
     out.kind = TextKind::Point;
+    out.fitted = None;
     out.path_effect = Default::default();
     out.path_align = Default::default();
     out.path_spacing = 0.0;
     // Point type is in no thread: its first paragraph starts in it.
-    out.first_para_continues = false;
+    out.set_first_para_continues(false);
     // Where the point type puts that glyph; the origin moves so it lands at `at`, whatever the
     // paragraph's alignment and direction.
     let own_lay = vectorcraft_text::layout(db, &out);
@@ -288,12 +307,6 @@ fn released_text(t: &TextObject) -> Option<TextObject> {
     out.xf *= Affine::translate(shift);
     refresh_bounds(&mut out);
     Some(out)
-}
-
-/// The path `t` is set on, as a plain path object `id` in document space, with no fill and no
-/// stroke: type paths carry no paint of their own. None for other type.
-fn released_path(id: NodeId, t: &TextObject) -> Option<Node> {
-    Some(Node::path(id, t.type_path()?, Appearance::basic(Paint::None, Paint::None, 1.0)))
 }
 
 fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
@@ -309,7 +322,7 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plans: Vec<(NodeId, Option<TextObject>)> = Vec::with_capacity(ids.len());
     {
         let d = &s.doc()?.doc;
-        for id in ids {
+        for &id in &ids {
             let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { continue };
             let text = match mode {
                 "path" => None,
@@ -318,7 +331,7 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
             plans.push((id, text));
         }
     }
-    let (paths, texts) = s.edit("Release Type on a Path", |d, sel| {
+    let (paths, texts) = s.edit_keeping_template_sources("Release Type on a Path", &ids, |d, sel| {
         let (mut paths, mut texts) = (vec![], vec![]);
         for (id, text) in plans {
             let (path, text) = release_one(d, id, text, want_path, keep)?;
@@ -335,44 +348,4 @@ fn release_path(s: &mut Session, p: &Value) -> Result<Value> {
     let nums = |v: &[NodeId]| v.iter().map(|i| i.0).collect::<Vec<_>>();
     let all: Vec<NodeId> = all.into_iter().map(|(_, id)| id).collect();
     Ok(json!({ "ids": nums(&all), "paths": nums(&paths), "texts": nums(&texts) }))
-}
-
-/// Release type on a path `id` in `d`: its path (`want_path`) where the type was, or just above it
-/// when the original stays (`keep`), then the point type `text` (None: no text) above that.
-/// Without `keep` the original goes, and released text takes its place as the same object, so a
-/// frame of threaded text leaves its thread with the text it holds, as Convert To Point Type's
-/// does. The released (path, text).
-fn release_one(d: &mut Document, id: NodeId, text: Option<TextObject>, want_path: bool, keep: bool) -> Result<(Option<NodeId>, Option<NodeId>)> {
-    let (parent, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
-    let original = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
-    let NodeKind::Text(t) = &original.kind else { return Ok((None, None)) };
-    let path =
-        if want_path { Some(released_path(d.alloc_id(), t).ok_or_else(|| bad(RELEASE, format!("object {} has no path", id.0)))?) } else { None };
-    if !keep && text.is_none() {
-        d.remove(id)?;
-    }
-    // Where the next released object goes: above the original when it stays, else in its place.
-    let mut at = if keep { idx + 1 } else { idx };
-    let path = match path {
-        Some(n) => {
-            at += 1;
-            Some(d.insert(parent, at - 1, n)?)
-        }
-        None => None,
-    };
-    let text = match text {
-        None => None,
-        Some(text) if keep => {
-            let mut n = original.clone();
-            n.id = d.alloc_id();
-            n.kind = NodeKind::Text(Box::new(text));
-            Some(d.insert(parent, at, n)?)
-        }
-        Some(text) => {
-            // The original, now just above the path.
-            d.node_mut(id).ok_or(EngineError::NoNode(id))?.kind = NodeKind::Text(Box::new(text));
-            Some(id)
-        }
-    };
-    Ok((path, text))
 }

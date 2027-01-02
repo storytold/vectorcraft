@@ -9,9 +9,9 @@ use crate::*;
 /// it; off, it does not.
 #[test]
 fn highlight_substituted_fonts_follows_the_preference_in_every_document() {
+    use craft_geom::Point;
     use vectorcraft_doc::text::{CharStyle, TextObject};
     use vectorcraft_doc::{Node, NodeKind};
-    use vectorcraft_geom::Point;
 
     let on = RenderOptions { background: Some([255, 255, 255, 255]), highlight_substitutions: true, ..Default::default() };
     assert!(on.highlight_substituted_fonts, "on by default");
@@ -29,6 +29,14 @@ fn highlight_substituted_fonts_follows_the_preference_in_every_document() {
         let without = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &off);
         assert!(pinkish(&with.pixels) > 50, "stored {stored}: the preference on highlights the text");
         assert_eq!(pinkish(&without.pixels), 0, "stored {stored}: the preference off leaves no highlight");
+
+        let proof = proof::ProofSetup { separations: Some(vec!["Cyan".to_owned()]), ..Default::default() };
+        let gray = RenderOptions { proof: Some(proof), ..on.clone() };
+        let colored = RenderOptions { color_single_plate: true, ..gray.clone() };
+        let gray_frame = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &gray);
+        let colored_frame = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &colored);
+        assert!(pinkish(&gray_frame.pixels) > 50);
+        assert!(pinkish(&colored_frame.pixels) > 50, "showing Cyan in color preserves the highlight");
     }
 }
 
@@ -42,9 +50,9 @@ fn is_opentype_alternate_marks_ligatures_and_forms() {
 
 #[test]
 fn highlight_alternate_glyphs_paints_pink_behind_a_ligature() {
+    use craft_geom::Point;
     use vectorcraft_doc::text::{CharStyle, TextObject};
     use vectorcraft_doc::{Node, NodeKind};
-    use vectorcraft_geom::Point;
 
     // Source Serif 4 ships with standard ligatures for "fi".
     let mut d = Document::new(200.0, 100.0);
@@ -97,7 +105,7 @@ fn arabic_style(test: &str) -> Option<vectorcraft_doc::text::CharStyle> {
 }
 
 fn text(s: &str, style: vectorcraft_doc::text::CharStyle) -> vectorcraft_doc::text::TextObject {
-    vectorcraft_doc::text::TextObject::point(vectorcraft_geom::Point::ZERO, s, style)
+    vectorcraft_doc::text::TextObject::point(craft_geom::Point::ZERO, s, style)
 }
 
 /// The glyphs of `t` by cluster, as the layout shapes them.
@@ -280,4 +288,36 @@ fn an_optional_feature_flags_only_the_glyphs_it_changes() {
     });
     let (tag, t, changed) = found.expect("Source Serif 4 has an optional feature that changes some of these glyphs");
     assert_eq!(alternates(&t), changed, "{tag}: the glyphs it changed");
+}
+
+#[test]
+fn solo_plate_cached_substitution_highlights_keep_their_color() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let mut doc = Document::new(200.0, 100.0);
+    let style = CharStyle { size: 30.0, font_family: "No Such Family".into(), ..Default::default() };
+    let text = TextObject::point(kurbo::Point::new(10.0, 60.0), "Hamburg", style);
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    let mut group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(node)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 0.1}), visible: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        proof: Some(proof),
+        color_single_plate: true,
+        highlight_substitutions: true,
+        background: Some([255; 4]),
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let first = renderer.render(&doc, 200, 100, Affine::IDENTITY, &opts);
+    assert!(
+        first.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 180 && p[2] > 150 && p[2] < 230),
+        "the preview retains pink highlights"
+    );
+    assert!(!renderer.pixel_fx.is_empty(), "filtered text populated the raster cache");
+    let again = renderer.render(&doc, 200, 100, Affine::IDENTITY, &opts);
+    assert_eq!(again.pixels, first.pixels, "cached highlights retain their paint");
+    let off = RenderOptions { highlight_substitutions: false, ..opts };
+    let without = renderer.render(&doc, 200, 100, Affine::IDENTITY, &off);
+    assert_ne!(without.pixels, first.pixels, "turning highlights off invalidates the cached result");
 }

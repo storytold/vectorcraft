@@ -1,9 +1,9 @@
 //! A long stroke without a width profile is outlined in and around the view only (`crop_line`,
 //! and for dashes `dash_kept`), and draws the same pixels as when it is outlined whole.
 
+use craft_geom::{PathData, Point, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, LineJoin, Node, StrokeLayer, WidthProfile};
-use vectorcraft_geom::{PathData, Point, Vec2};
 
 use crate::renderer::{CROP_STROKES, crop_line};
 use crate::*;
@@ -199,6 +199,56 @@ fn a_long_dashed_stroke_draws_the_same_pixels_outlined_near_the_view() {
     }
 }
 
+/// 600 half circles of radius 60 in a row along y = 0, from x = 0, each as two quarter circles and
+/// alternately above and below the row.
+fn waves() -> BezPath {
+    let k = 60.0 * 4.0 / 3.0 * (std::f64::consts::FRAC_PI_8).tan();
+    let mut bp = BezPath::new();
+    bp.move_to((0.0, 0.0));
+    for i in 0..600 {
+        let (x, s) = (f64::from(i) * 120.0, if i % 2 == 0 { -1.0 } else { 1.0 });
+        bp.curve_to((x, s * k), (x + 60.0 - k, s * 60.0), (x + 60.0, s * 60.0));
+        bp.curve_to((x + 60.0 + k, s * 60.0), (x + 120.0, s * k), (x + 120.0, 0.0));
+    }
+    bp
+}
+
+/// Whether `outline` has a curve whose control points span 32 pt or more across or down.
+fn has_long_curve(outline: &BezPath) -> bool {
+    outline.segments().any(|s| {
+        let pts = match s {
+            kurbo::PathSeg::Line(_) => return false,
+            kurbo::PathSeg::Quad(q) => vec![q.p0, q.p1, q.p2],
+            kurbo::PathSeg::Cubic(c) => vec![c.p0, c.p1, c.p2, c.p3],
+        };
+        let b = pts.iter().fold(kurbo::Rect::from_points(pts[0], pts[0]), |b, p| b.union_pt(*p));
+        b.width().max(b.height()) >= 32.0
+    })
+}
+
+/// A long wide stroke along curves, solid or dashed, outlined near the view has its long curves
+/// drawn as lines and draws the same pixels as when it is outlined whole. With a width profile,
+/// the outline made near the view keeps its curves.
+#[test]
+fn a_long_wide_curved_stroke_draws_the_same_pixels_outlined_near_the_view() {
+    let at = Point::new(36_030.0, 0.0);
+    let solid = stroke(24.0, LineJoin::Miter, LineCap::Butt);
+    for (what, d) in [("solid", doc(&waves(), solid.clone())), ("dashed", doc(&waves(), dashed(solid.clone(), &[150.0, 40.0], 0.0, false)))] {
+        let mut r = Renderer::new();
+        let near = render(&mut r, &d, at);
+        assert!(r.strokes.values().any(|e| e.crop.is_some()), "{what}: outlined near the view");
+        assert!(r.strokes.values().all(|e| !has_long_curve(&e.outline)), "{what}: its long curves drawn as lines");
+        assert!(near.pixels == whole(&d, at).pixels, "{what}: the same pixels as the whole outline");
+        assert!(near.pixels.chunks(4).any(|p| p[0] < 128), "{what}: the stroke shows");
+    }
+    let mut lens = solid;
+    lens.profile = WidthProfile::preset("lens");
+    let mut r = Renderer::new();
+    render(&mut r, &doc(&waves(), lens), at);
+    assert!(r.strokes.values().any(|e| e.crop.is_some()), "lens profile: outlined near the view");
+    assert!(r.strokes.values().all(|e| has_long_curve(&e.outline)), "lens profile: its curves kept");
+}
+
 #[test]
 fn a_long_dashed_stroke_draws_the_same_pixels_after_its_path_changes() {
     let st = dashed(stroke(5.0, LineJoin::Miter, LineCap::Butt), &[18.0, 7.0], 3.0, false);
@@ -225,12 +275,19 @@ fn short_dashed_strokes_are_outlined_whole() {
     let one = BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(100.0, 100.0))]);
     let mut dot = one.clone();
     dot.line_to((100.0, 100.0));
-    for (what, bp) in
-        [("empty", BezPath::new()), ("one anchor", one), ("one anchor, closed on itself", dot), ("a ring of 40 anchors", ring(40, 80.0))]
-    {
+    // The ring is outlined once; the degenerate paths only have to draw what a whole outline draws.
+    for (what, bp, ring_of_40) in [
+        ("empty", BezPath::new(), false),
+        ("one anchor", one, false),
+        ("one anchor, closed on itself", dot, false),
+        ("a ring of 40 anchors", ring(40, 80.0), true),
+    ] {
         let d = doc(&bp, st.clone());
         let mut r = Renderer::new();
         let img = render(&mut r, &d, Point::new(100.0, 100.0));
+        if ring_of_40 {
+            assert_eq!(r.strokes.len(), 1, "{what}: one outline");
+        }
         assert!(r.strokes.values().all(|e| e.crop.is_none()), "{what}: outlined whole");
         assert!(img.pixels == whole(&d, Point::new(100.0, 100.0)).pixels, "{what}: the same pixels");
     }
@@ -343,6 +400,7 @@ fn a_stroke_a_wide_stroke_crosses_over_stays_whole() {
     let at = Point::new(20_000.0, 2.0);
     let mut r = Renderer::new();
     let img = render(&mut r, &d, at);
+    assert_eq!(r.strokes.len(), 1, "one outline");
     assert!(r.strokes.values().all(|e| e.crop.is_none()));
     assert!(img.pixels == whole(&d, at).pixels);
 }

@@ -2,9 +2,9 @@
 //! the diamond's frame and equal to it there, drawn as the canvas draws the diamond; an image
 //! where the gradient is drawn as pixels or has no extent.
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
 use crate::*;
@@ -112,6 +112,7 @@ fn a_diamond_drawn_as_pixels_or_without_an_extent_is_an_image() {
         let (want, got) = (render_artboard(&d), render_artboard(&back));
         for (x, y) in [(150, 120), (100, 160), (40, 100), (100, 40), (90, 110), (30, 30), (170, 170)] {
             let (a, b) = (want.over_white(x, y), got.over_white(x, y));
+            // test-lint: allow all-unguarded a and b are [u8; 3]
             assert!(a.iter().zip(b).all(|(p, q)| p.abs_diff(q) <= 12), "{case} at ({x}, {y}): {a:?} vs {b:?}");
         }
     }

@@ -6,1729 +6,1099 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 
+use egui::accesskit::Role;
 use egui::{Event, Key, Pos2, Rect, ViewportCommand, ViewportId, pos2, vec2};
 use vectorcraft_engine::Session;
 
 use super::*;
 
-const SCREEN: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1600.0, 1000.0));
-/// Where the main window's content sits on the desktop.
-const ORIGIN: Pos2 = pos2(100.0, 50.0);
+include!("../tests/support/panel_docking/native_tests.rs");
 
-struct Window {
-    /// Desktop rect of its content.
-    rect: Rect,
-    events: Vec<Event>,
-    dropped: Vec<egui::DroppedFileHandle>,
-    frames: usize,
-    /// The texts its last frame drew, with their rects in the window.
-    texts: Vec<(String, Rect)>,
-    accessibility: Vec<egui::accesskit::Node>,
-}
-
-struct Host {
-    windows: HashMap<ViewportId, Window>,
-    child_overlay: Option<(ViewportId, Rect)>,
-    child_transparent_overlay: Option<(ViewportId, Rect)>,
-    child_transition_overlay: Option<(ViewportId, Rect, bool)>,
-    child_empty_overlay: Option<(ViewportId, Rect)>,
-    child_pass_through_overlay: Option<(ViewportId, Rect)>,
-    child_raise_overlay: Option<(ViewportId, Rect, bool)>,
-    child_raise_layer: Option<(ViewportId, egui::LayerId)>,
-    child_layer_order: HashMap<ViewportId, Vec<egui::LayerId>>,
-    /// The window with the keyboard.
-    focus: ViewportId,
-    time: f64,
-    /// Every command sent to a window, in order.
-    commands: Vec<(ViewportId, ViewportCommand)>,
-    /// The monitor size each window reports.
-    monitor_size: Option<egui::Vec2>,
-}
-
-impl Host {
-    fn infos(&self) -> egui::ViewportIdMap<egui::ViewportInfo> {
-        let info = |id: ViewportId, rect: Rect| egui::ViewportInfo {
-            inner_rect: Some(rect),
-            outer_rect: Some(rect),
-            focused: Some(self.focus == id),
-            native_pixels_per_point: Some(1.0),
-            monitor_size: self.monitor_size,
-            ..Default::default()
-        };
-        std::iter::once((ViewportId::ROOT, info(ViewportId::ROOT, SCREEN.translate(ORIGIN.to_vec2()))))
-            .chain(self.windows.iter().map(|(id, w)| (*id, info(*id, w.rect))))
-            .collect()
-    }
-
-    fn apply(&mut self, full: &egui::FullOutput) {
-        for (id, output) in &full.viewport_output {
-            for command in &output.commands {
-                self.commands.push((*id, command.clone()));
-                let Some(window) = self.windows.get_mut(id) else { continue };
-                match command {
-                    ViewportCommand::OuterPosition(pos) => window.rect = Rect::from_min_size(*pos, window.rect.size()),
-                    ViewportCommand::InnerSize(size) => window.rect = Rect::from_min_size(window.rect.min, *size),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// One native window's frame.
-    fn render(host: &RefCell<Self>, ctx: &egui::Context, mut viewport: egui::ImmediateViewport<'_>) {
-        let id = viewport.ids.this;
-        let input = {
-            let mut host = host.borrow_mut();
-            let builder = &viewport.builder;
-            let rect = Rect::from_min_size(builder.position.unwrap_or_default(), builder.inner_size.unwrap_or(vec2(300.0, 200.0)));
-            host.windows.entry(id).or_insert_with(|| Window {
-                rect,
-                events: Vec::new(),
-                dropped: Vec::new(),
-                frames: 0,
-                texts: Vec::new(),
-                accessibility: Vec::new(),
-            });
-            let viewports = host.infos();
-            let (time, focused) = (host.time, host.focus == id);
-            let Some(window) = host.windows.get_mut(&id) else { return };
-            window.frames += 1;
-            egui::RawInput {
-                viewport_id: id,
-                viewports,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window.rect.size())),
-                events: std::mem::take(&mut window.events),
-                dropped_files: std::mem::take(&mut window.dropped),
-                focused,
-                time: Some(time),
-                ..Default::default()
-            }
-        };
-        let child_overlay = host.borrow().child_overlay.filter(|(viewport, _)| *viewport == id).map(|(_, rect)| rect);
-        let child_transparent_overlay = host.borrow().child_transparent_overlay.filter(|(viewport, _)| *viewport == id).map(|(_, rect)| rect);
-        let child_transition_overlay =
-            host.borrow().child_transition_overlay.filter(|(viewport, _, _)| *viewport == id).map(|(_, rect, painted)| (rect, painted));
-        let child_empty_overlay = host.borrow().child_empty_overlay.filter(|(viewport, _)| *viewport == id).map(|(_, rect)| rect);
-        let child_pass_through_overlay = host.borrow().child_pass_through_overlay.filter(|(viewport, _)| *viewport == id).map(|(_, rect)| rect);
-        let child_raise_overlay = host.borrow().child_raise_overlay.filter(|(viewport, _, _)| *viewport == id).map(|(_, rect, raise)| (rect, raise));
-        let child_raise_layer = host.borrow().child_raise_layer.filter(|(viewport, _)| *viewport == id).map(|(_, layer)| layer);
-        let mut layer_order = Vec::new();
-        let mut full = ctx.run_ui(input, |ui| {
-            layer_order = ui.ctx().memory(|memory| memory.layer_ids().collect());
-            if let Some((rect, _)) = child_raise_overlay {
-                egui::Area::new(egui::Id::unique("Child raised overlay")).order(egui::Order::Background).fixed_pos(rect.min).show(ui.ctx(), |ui| {
-                    ui.allocate_space(rect.size());
-                });
-            }
-            (viewport.viewport_ui_cb)(ui);
-            if let Some(layer) = child_raise_layer {
-                ui.ctx().move_to_top(layer);
-            }
-            if child_raise_overlay.is_some_and(|(_, raise)| raise) {
-                ui.ctx().move_to_top(egui::LayerId::new(egui::Order::Background, egui::Id::unique("Child raised overlay")));
-            }
-            if let Some(rect) = child_overlay {
-                egui::Window::new("Child overlay").fixed_pos(rect.min).fixed_size(rect.size()).show(ui.ctx(), |ui| {
-                    ui.label("Child overlay");
-                });
-            }
-            if let Some(rect) = child_transparent_overlay {
-                egui::Area::new(egui::Id::unique("Child transparent overlay")).order(egui::Order::Foreground).fixed_pos(rect.min).show(
-                    ui.ctx(),
-                    |ui| {
-                        ui.allocate_space(rect.size());
-                    },
-                );
-            }
-            if let Some((rect, painted)) = child_transition_overlay {
-                egui::Area::new(egui::Id::unique("Child transition overlay")).order(egui::Order::Foreground).fixed_pos(rect.min).show(
-                    ui.ctx(),
-                    |ui| {
-                        ui.allocate_space(rect.size());
-                        if painted {
-                            ui.label("Child transition overlay");
-                        }
-                    },
-                );
-            }
-            if let Some(rect) = child_empty_overlay {
-                egui::Area::new(egui::Id::unique("Child empty overlay")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ui.ctx(), |ui| {
-                    ui.set_min_size(rect.size());
-                });
-            }
-            if let Some(rect) = child_pass_through_overlay {
-                egui::Area::new(egui::Id::unique("Child pass-through overlay"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(rect.min)
-                    .interactable(false)
-                    .show(ui.ctx(), |ui| {
-                        let (paint, _) = ui.allocate_exact_size(rect.size(), egui::Sense::hover());
-                        ui.painter().rect_filled(paint, 0.0, egui::Color32::TRANSPARENT);
-                    });
-            }
-        });
-        full.textures_delta.clear();
-        fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
-            match s {
-                egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
-                _ => {}
-            }
-        }
-        let mut shown = Vec::new();
-        full.shapes.iter().for_each(|c| texts(&c.shape, &mut shown));
-        let accessibility =
-            full.platform_output.accesskit_update.take().map(|update| update.nodes.into_iter().map(|(_, node)| node).collect()).unwrap_or_default();
-        let mut host = host.borrow_mut();
-        host.child_layer_order.insert(id, layer_order);
-        if let Some(window) = host.windows.get_mut(&id) {
-            window.texts = shown;
-            window.accessibility = accessibility;
-        }
-        host.apply(&full);
-    }
-}
-
-struct Harness {
-    app: VectorcraftApp,
-    ctx: egui::Context,
-    host: Rc<RefCell<Host>>,
-    root_overlay: Option<Rect>,
+/// The texts a frame copied.
+fn copied_texts(full: &egui::FullOutput) -> impl Iterator<Item = String> + '_ {
+    full.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
 }
 
 impl Harness {
-    fn new() -> Self {
-        let host = Rc::new(RefCell::new(Host {
-            windows: HashMap::new(),
-            child_overlay: None,
-            child_transparent_overlay: None,
-            child_transition_overlay: None,
-            child_empty_overlay: None,
-            child_pass_through_overlay: None,
-            child_raise_overlay: None,
-            child_raise_layer: None,
-            child_layer_order: HashMap::new(),
-            focus: ViewportId::ROOT,
-            time: 0.0,
-            commands: Vec::new(),
-            monitor_size: None,
-        }));
-        let shared = host.clone();
-        egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| Host::render(&shared, ctx, viewport));
-        let ctx = egui::Context::default();
-        ctx.set_embed_viewports(false);
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        let mut h = Self { app, ctx, host, root_overlay: None };
-        h.frames(3);
-        h
-    }
-
-    fn frame(&mut self, events: Vec<Event>) {
-        let (viewports, focused, time) = {
-            let mut host = self.host.borrow_mut();
-            host.time += 0.05;
-            (host.infos(), host.focus == ViewportId::ROOT, host.time)
-        };
-        let mut input = egui::RawInput { time: Some(time), events, screen_rect: Some(SCREEN), viewports, focused, ..Default::default() };
-        self.app.raw_input_hook(&self.ctx, &mut input);
-        let app = &mut self.app;
-        let root_overlay = self.root_overlay;
-        let mut full = self.ctx.run_ui(input, |ui| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-            if let Some(rect) = root_overlay {
-                egui::Window::new("Root overlay").fixed_pos(rect.min).fixed_size(rect.size()).show(ui.ctx(), |ui| {
-                    ui.label("Root overlay");
-                });
-            }
-        });
-        full.textures_delta.clear();
-        self.host.borrow_mut().apply(&full);
-    }
-
-    fn frames(&mut self, n: usize) {
-        for _ in 0..n {
-            self.frame(vec![]);
-        }
-    }
-
-    /// The viewport of the floating window holding `panel`.
-    fn viewport(&self, panel: &str) -> ViewportId {
-        let layout = layout_of(&self.app.ui);
-        let window = floating_window(&layout, panel).expect("the panel floats");
-        craft_ui::docking::DockArea::<String>::window_viewport(area_id(), window.id)
-    }
-
-    /// Float `panel` into a native window and give that window the keyboard.
-    fn float(&mut self, panel: &str) -> ViewportId {
-        self.app.run("window.panel.float", json!({"panel": panel, "x": 200, "y": 200})).unwrap();
+    /// Float the current document into a native window and give that window the keyboard.
+    pub(crate) fn float_document(&mut self) -> ViewportId {
+        let before: Vec<ViewportId> = self.host.borrow().windows.keys().copied().collect();
+        self.app.run("window.arrange.floatInWindow", json!({})).unwrap();
         self.frames(3);
-        let viewport = self.viewport(panel);
-        assert!(self.host.borrow().windows.get(&viewport).is_some_and(|w| w.frames > 0), "{panel} opened an OS window");
+        let opened = self.host.borrow().windows.keys().copied().find(|id| !before.contains(id));
+        let viewport = opened.expect("the document opened an OS window");
         self.host.borrow_mut().focus = viewport;
         viewport
     }
 
-    /// Press and release `key` in the window `viewport`, with the text a letter types, then let
-    /// the main window run.
-    fn key_in(&mut self, viewport: ViewportId, key: Key) {
-        let letter = key.name().len() == 1 && key.name().chars().all(|c| c.is_ascii_alphabetic());
-        for pressed in [true, false] {
-            let mut events = vec![Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
-            if pressed && letter {
-                events.push(Event::Text(key.name().to_lowercase()));
+    /// The app's context, outside its frames.
+    pub(crate) fn ctx(&self) -> egui::Context {
+        self.ctx.clone()
+    }
+
+    /// One frame with `events` sent to the window `viewport`: the main window's output.
+    pub(crate) fn events_in(&mut self, viewport: ViewportId, events: Vec<Event>) -> egui::FullOutput {
+        if viewport == ViewportId::ROOT { self.main_frame(events) } else { frame_in(self, viewport, events) }
+    }
+
+    /// Gives the window `viewport` the keyboard, which brings it to the front.
+    pub(crate) fn focus_window(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().focus = viewport;
+    }
+
+    /// Puts the native window `viewport` at `rect`, in its own points, on a display with `scale` pixels per point.
+    pub(crate) fn place(&mut self, viewport: ViewportId, rect: Rect, scale: f32) {
+        let mut host = self.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).expect("the window is open");
+        (window.rect, window.scale) = (rect, scale);
+    }
+
+    /// Minimizes the native window `viewport`.
+    pub(crate) fn minimize(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.get_mut(&viewport).expect("the window is open").minimized = true;
+    }
+
+    /// Takes the closed native window `viewport` off the desktop.
+    pub(crate) fn forget(&mut self, viewport: ViewportId) {
+        self.host.borrow_mut().windows.remove(&viewport).expect("the window was open");
+    }
+
+    /// Where the content of the window `viewport` starts on the desktop, in its own points, and its pixels per point.
+    fn origin(&self, viewport: ViewportId) -> (Pos2, f32) {
+        if viewport == ViewportId::ROOT {
+            return (ORIGIN, 1.0);
+        }
+        let host = self.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.rect.min, window.scale)
+    }
+
+    /// The desktop pixel at the point `at` of the window `viewport`.
+    pub(crate) fn pixel_at(&self, viewport: ViewportId, at: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        (min + at.to_vec2()) * scale
+    }
+
+    /// The desktop pixel `pixel` in the points of the window `viewport`.
+    pub(crate) fn point_in(&self, viewport: ViewportId, pixel: Pos2) -> Pos2 {
+        let (min, scale) = self.origin(viewport);
+        pixel / scale - min.to_vec2()
+    }
+
+    /// One frame with the focus on `control` in the window `viewport`.
+    pub(crate) fn focus_in(&mut self, viewport: ViewportId, control: egui::Id) {
+        if viewport == ViewportId::ROOT {
+            self.ctx.memory_mut(|m| m.request_focus(control));
+        } else {
+            self.host.borrow_mut().focus_control = Some((viewport, control));
+        }
+        self.frame(vec![]);
+    }
+}
+
+/// A capture queued with a window's open command waits for its first draw. Closing it or reaching the
+/// request deadline during that wait answers an error and lets the next request run.
+#[test]
+fn screenshots_wait_for_new_windows_to_draw() {
+    #[derive(Debug)]
+    enum Finish {
+        Draw,
+        Close,
+        Expire,
+    }
+    for panel in ["preferences", "swatches"] {
+        for finish in [Finish::Draw, Finish::Close, Finish::Expire] {
+            let mut h = Harness::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (command, params) =
+                if panel == "preferences" { ("edit.preferences", json!({})) } else { ("window.panel.float", json!({"panel": panel})) };
+            let (open, opened) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            tx.send(open).unwrap();
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": panel}));
+            tx.send(shot).unwrap();
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(next).unwrap();
+            h.app.run_control(&h.ctx);
+            assert_eq!(opened.try_recv().unwrap()["ok"], true, "{panel}");
+            assert!(captured.try_recv().is_err(), "{panel}: wait for the first draw");
+            assert!(continued.try_recv().is_err(), "queue order is preserved");
+            assert!(h.app.deferred_control.is_some(), "{panel}: the capture waits in the queue");
+            match finish {
+                Finish::Draw => {
+                    h.frames(3);
+                    let viewport = crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap().unwrap();
+                    assert_ne!(viewport, ViewportId::ROOT, "{panel}: a window of its own");
+                    assert!(h.host.borrow().windows[&viewport].focus_requests > 0, "{panel}: capture targets the drawn window");
+                }
+                Finish::Close => {
+                    if panel == "preferences" {
+                        crate::prefs_dialog::cancel(&mut h.app);
+                    } else {
+                        h.app.run("window.panel.dock", json!({"panel": panel})).unwrap();
+                    }
+                    h.app.run_control(&h.ctx);
+                    let reply = captured.try_recv().unwrap();
+                    assert_eq!(reply["ok"], false, "{reply}");
+                    assert!(reply["error"].as_str().unwrap().contains("window is open"), "{reply}");
+                }
+                Finish::Expire => {
+                    h.app.deferred_control.as_mut().unwrap().deadline = Some(h.app.instant());
+                    h.app.run_control(&h.ctx);
+                    let reply = captured.try_recv().unwrap();
+                    assert_eq!(reply["ok"], false, "{reply}");
+                    assert_eq!(reply["error"], craft::automation::control::expired_error(), "{reply}");
+                }
             }
-            if let Some(window) = self.host.borrow_mut().windows.get_mut(&viewport) {
-                window.events.extend(events);
+            assert!(h.app.deferred_control.is_none(), "{panel}: {finish:?} ends the wait");
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "the queue continues after {finish:?}");
+        }
+    }
+}
+
+/// A hidden main window must ask the host for a UI pass before a newly opened target can
+/// report its viewport. Repaints alone run only the control logic while hidden.
+#[test]
+fn screenshots_waiting_for_first_draw_paint_while_main_window_is_hidden() {
+    for panel in ["preferences", "swatches"] {
+        for hidden in ["minimized", "occluded"] {
+            let mut h = Harness::new();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (command, params) =
+                if panel == "preferences" { ("edit.preferences", json!({})) } else { ("window.panel.float", json!({"panel": panel})) };
+            let (open, opened) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": panel}));
+            assert!(shot.deadline.is_none());
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(open).unwrap();
+            tx.send(shot).unwrap();
+            tx.send(next).unwrap();
+            let mut input = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
+            let root = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            root.minimized = Some(hidden == "minimized");
+            root.occluded = Some(hidden == "occluded");
+            // The host initially runs only logic. Repeat it to cover a held request as well as
+            // admission; each iteration must be able to wake a hidden window's UI.
+            for _ in 0..2 {
+                let mut full = h.ctx.run_ui(input.clone(), |_| h.app.run_control(&h.ctx));
+                full.textures_delta.clear();
+                assert!(
+                    full.viewport_output[&ViewportId::ROOT].commands.iter().any(|cmd| matches!(cmd, ViewportCommand::RequestPaintWhileHidden)),
+                    "{panel}, {hidden}: first-draw wait must wake the UI"
+                );
+                assert!(h.app.deferred_control.is_some());
+                assert!(captured.try_recv().is_err());
+                assert!(continued.try_recv().is_err(), "queue order is preserved");
             }
-            self.frame(vec![]);
+            assert_eq!(opened.try_recv().unwrap()["ok"], true);
+            // Honor the host request: draw the UI with the main window still hidden.
+            for _ in 0..3 {
+                crate::testing::app_frame(&mut h.app, &h.ctx, input.clone());
+            }
+            let viewport = crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap().unwrap();
+            assert_ne!(viewport, ViewportId::ROOT);
+            assert!(h.host.borrow().windows[&viewport].focus_requests > 0, "capture targets the newly drawn window");
+            assert!(h.app.deferred_control.is_none());
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "the queue continues without a deadline");
         }
-        self.frames(2);
-    }
-
-    fn objects(&self) -> usize {
-        self.app.session.active().map_or(0, |d| d.doc.selectable_art().len())
     }
 }
 
-#[derive(Debug)]
-struct MockDrop(Vec<u8>);
-
-impl egui::DroppedFile for MockDrop {
-    fn path(&self) -> &std::path::Path {
-        std::path::Path::new("")
-    }
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        Ok(self.0.clone())
-    }
-}
-
+/// Hidden floating panels fail immediately, including when hidden during a first-draw wait, so a
+/// later request can restore the panels even when the capture has no deadline.
 #[test]
-fn a_floated_panel_opens_its_own_os_window_where_the_backend_has_viewports() {
-    let mut h = Harness::new();
-    let viewport = h.float("swatches");
-    let rect = h.host.borrow().windows.get(&viewport).map(|w| w.rect).unwrap();
-    assert!(rect.min.x >= ORIGIN.x && rect.min.y >= ORIGIN.y, "opens over its place in the app window: {rect:?}");
-    // The window keeps its id, and with it its OS window.
-    let before = layout_of(&h.app.ui).floating[0].id;
-    h.frames(3);
-    assert_eq!(layout_of(&h.app.ui).floating[0].id, before);
-    assert_eq!(h.host.borrow().windows.len(), 1);
-
-    // Embedded viewports (the web) draw it in the app window.
-    let ctx = egui::Context::default();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("window.panel.float", json!({"panel": "swatches", "x": 200, "y": 200})).unwrap();
-    for _ in 0..3 {
-        let input = egui::RawInput { screen_rect: Some(SCREEN), ..Default::default() };
-        let mut full = ctx.run_ui(input, |ui| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-        });
-        full.textures_delta.clear();
+fn hidden_floating_screenshots_do_not_block_the_control_queue() {
+    for hide in ["tab", "shift-tab", "presentation", "full-screen"] {
+        for waiting in [false, true] {
+            let mut h = Harness::new();
+            h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+            assert!(shot.deadline.is_none());
+            let mut shot = Some(shot);
+            if waiting {
+                tx.send(shot.take().unwrap()).unwrap();
+                h.app.run_control(&h.ctx);
+                assert!(h.app.deferred_control.is_some(), "the visible window awaits its first draw");
+            } else {
+                h.frames(3);
+            }
+            if matches!(hide, "presentation" | "full-screen") {
+                h.app.ui.screen_mode = if hide == "presentation" { 3 } else { 2 };
+            } else {
+                let toggle = if hide == "tab" { ChromeToggle::Panels } else { ChromeToggle::PanelsKeepTools };
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, toggle);
+            }
+            h.frame(vec![]);
+            if let Some(shot) = shot {
+                tx.send(shot).unwrap();
+            }
+            assert_eq!(floating_window_shown(&h.app, "swatches"), Some(false), "{hide}: the shell hides the floating window");
+            assert!(floating_window(layout_of(&h.app.ui), "swatches").is_some(), "the saved layout still contains the panel");
+            let (command, params) = match hide {
+                "presentation" => ("view.presentation", json!({})),
+                "full-screen" => ("view.screenMode", json!({"mode": 0})),
+                _ => ("window.panel", json!({"panel": "swatches"})),
+            };
+            let (show, shown) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            tx.send(show).unwrap();
+            h.app.run_control(&h.ctx);
+            let reply = captured.try_recv().expect("a hidden target must fail without waiting for a deadline");
+            assert_eq!(reply["ok"], false, "{hide}: {reply}");
+            assert!(reply["error"].as_str().unwrap().contains("hidden"), "{reply}");
+            assert_eq!(shown.try_recv().unwrap()["ok"], true, "the command behind the capture runs");
+            assert!(h.app.deferred_control.is_none());
+            h.frames(3);
+            assert!(
+                crate::control::screenshot_viewport(&h.app, &json!({"viewport": "swatches"})).unwrap().is_some(),
+                "the restored window can be captured"
+            );
+        }
     }
-    let tab = craft_ui::docking::DockArea::<String>::hit_rects(&ctx, area_id())
-        .into_iter()
-        .any(|(hit, _)| hit == craft_ui::docking::Hit::Tab("swatches".into()));
-    assert!(tab, "its tab is drawn in the app window");
 }
 
-/// Sets the height of the OS window `viewport`, as a user's resize does.
-fn resize_window(h: &mut Harness, viewport: ViewportId, height: f32) {
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect.set_height(height);
-    h.frames(3);
-}
-
-/// A click on the `side` pt square button with the highest `rank` in the OS window `viewport`, and
-/// the frames its menu takes to settle. Returns where the button is.
-fn open_button_menu(h: &mut Harness, viewport: ViewportId, side: f32, rank: impl Fn(Pos2) -> f32) -> Pos2 {
-    let ctx = h.ctx.clone();
-    let menu = ctx
-        .viewport_for(viewport, |vp| {
-            vp.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter()).map(|w| (w.rect, w.sense.senses_click())).collect::<Vec<_>>()
-        })
-        .into_iter()
-        .filter(|(rect, clicks)| *clicks && rect.size() == vec2(side, side))
-        .map(|(rect, _)| rect.center())
-        .max_by(|a, b| rank(*a).total_cmp(&rank(*b)))
-        .expect("the menu's button");
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(menu), button(menu, true), button(menu, false)]);
-    h.frames(8);
-    menu
-}
-
-/// Click a named button, independent of other controls sharing its size or position.
-fn open_named_button_menu(h: &mut Harness, viewport: ViewportId, name: &str) -> Pos2 {
-    let buttons: Vec<Rect> = h.host.borrow().windows[&viewport]
-        .accessibility
-        .iter()
-        .filter(|node| node.role() == egui::accesskit::Role::Button && node.label() == Some(name))
-        .filter_map(|node| node.bounds())
-        .map(|bounds| Rect::from_min_max(pos2(bounds.x0 as f32, bounds.y0 as f32), pos2(bounds.x1 as f32, bounds.y1 as f32)))
-        .collect();
-    assert_eq!(buttons.len(), 1, "one visible button named {name}");
-    let at = buttons[0].center();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(at), button(at, true), button(at, false)]);
-    h.frames(8);
-    at
-}
-
-/// A click on the ≡ button in the OS window `viewport`, the 16 pt square at the right end of the
-/// panel's tab strip. Returns where the button is.
-fn open_panel_menu(h: &mut Harness, viewport: ViewportId) -> Pos2 {
-    open_button_menu(h, viewport, 16.0, |at| at.x)
-}
-
-/// The rect of the text `wanted` in the last frame of the OS window `viewport`: the last one drawn,
-/// so a menu's item comes before a panel's text of the same name.
-fn text_rect(h: &Harness, viewport: ViewportId, wanted: &str) -> Option<Rect> {
-    h.host.borrow().windows.get(&viewport).unwrap().texts.iter().rfind(|(text, _)| text.trim() == wanted).map(|(_, rect)| *rect)
-}
-
-/// Turns the wheel down by `by` points with the pointer at `over` in the OS window `viewport`, and
-/// lets the scrolling finish.
-fn wheel_down(h: &mut Harness, viewport: ViewportId, over: Pos2, by: f32) {
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(over),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, -by),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frames(40);
-}
-
-/// A floating panel's window of each height keeps its ≡ menu inside it: the list scrolls, and the
-/// wheel brings the last item into the window. The list opens level with the button where the
-/// window has room for it, and does not slide up to fit. 100 pt is the shortest a window can be
-/// resized to, and there the list takes the whole window.
+/// A mode change queued before a capture refreshes the shell before it accepts or rejects the
+/// target. Closing the target or expiring the request during that wait also releases the queue.
 #[test]
-fn a_long_panel_menu_scrolls_inside_a_short_native_window() {
-    for (height, level_with_the_button) in [(240.0, true), (100.0, false)] {
+fn screenshots_refresh_visibility_after_screen_mode_changes() {
+    for (before, after) in [(2, 0), (2, 1), (3, 0), (0, 2), (2, 3)] {
+        for finish in ["draw", "close", "expire"] {
+            let mut h = Harness::new();
+            let viewport = h.float("swatches");
+            h.app.run("view.screenMode", json!({"mode": before})).unwrap();
+            h.frames(3);
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let (change, changed) =
+                craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": "view.screenMode", "params": {"mode": after}}));
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(change).unwrap();
+            tx.send(shot).unwrap();
+            tx.send(next).unwrap();
+            h.app.run_control(&h.ctx);
+            assert_eq!(changed.try_recv().unwrap()["ok"], true);
+            assert!(h.app.deferred_control.is_some(), "{before} to {after}: refresh the shell first");
+            assert!(captured.try_recv().is_err());
+            assert!(continued.try_recv().is_err());
+            let focused = h.host.borrow().windows[&viewport].focus_requests;
+            match finish {
+                "close" => {
+                    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+                }
+                "expire" => h.app.deferred_control.as_mut().unwrap().deadline = Some(h.app.instant()),
+                _ => h.frames(3),
+            }
+            h.app.run_control(&h.ctx);
+            if finish == "draw" && after < 2 {
+                assert!(h.host.borrow().windows[&viewport].focus_requests > focused, "the restored window is captured");
+            } else {
+                let reply = captured.try_recv().expect("an unavailable target must release the queue");
+                assert_eq!(reply["ok"], false, "{reply}");
+                let expected = match finish {
+                    "close" => "window is open".to_owned(),
+                    "expire" => craft::automation::control::expired_error(),
+                    _ => "hidden".to_owned(),
+                };
+                assert!(reply["error"].as_str().unwrap().contains(&expected), "{reply}");
+                assert_eq!(h.host.borrow().windows[&viewport].focus_requests, focused, "a refused capture does not focus");
+            }
+            assert!(h.app.deferred_control.is_none());
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "{before} to {after}, {finish}");
+        }
+    }
+}
+
+/// Tab visibility commands and panel restoration apply in the next shell pass, even when the
+/// screen mode stays the same. A capture waits for that pass and still releases the queue on error.
+#[test]
+fn screenshots_wait_for_queued_panel_visibility_changes() {
+    for (command, restore) in
+        [("window.dock", false), ("window.dock", true), ("window.panels", false), ("window.panels", true), ("window.panel", true)]
+    {
+        for finish in ["draw", "close", "expire"] {
+            let mut h = Harness::new();
+            let viewport = h.float("swatches");
+            if restore {
+                let hide = if command == "window.panel" { "window.dock" } else { command };
+                h.app.run(hide, json!({})).unwrap();
+                h.frames(3);
+                assert_eq!(floating_window_shown(&h.app, "swatches"), Some(false));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            h.app = h.app.with_control(rx);
+            let params = if command == "window.panel" { json!({"panel": "swatches"}) } else { json!({}) };
+            let (change, changed) = craft::automation::ControlRequest::new("ui.menu.invoke", json!({"command": command, "params": params}));
+            let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+            let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+            tx.send(change).unwrap();
+            tx.send(shot).unwrap();
+            tx.send(next).unwrap();
+            h.app.run_control(&h.ctx);
+            assert_eq!(changed.try_recv().unwrap()["ok"], true);
+            assert!(h.app.deferred_control.is_some(), "{command}: wait for the queued shell toggle");
+            assert!(captured.try_recv().is_err());
+            assert!(continued.try_recv().is_err());
+            match finish {
+                "close" => {
+                    h.app.run("window.panel.dock", json!({"panel": "swatches"})).unwrap();
+                }
+                "expire" => h.app.deferred_control.as_mut().unwrap().deadline = Some(h.app.instant()),
+                _ => h.frames(3),
+            }
+            h.app.run_control(&h.ctx);
+            if finish == "draw" && restore {
+                assert_eq!(crate::control::screenshot_viewport(&h.app, &json!({"viewport": "swatches"})).unwrap(), Some(viewport));
+                assert!(h.host.borrow().windows[&viewport].focus_requests > 0);
+            } else {
+                let reply = captured.try_recv().expect("a refused capture releases the queue");
+                assert_eq!(reply["ok"], false, "{reply}");
+                let expected = match finish {
+                    "close" => "window is open".to_owned(),
+                    "expire" => craft::automation::control::expired_error(),
+                    _ => "hidden".to_owned(),
+                };
+                assert!(reply["error"].as_str().unwrap().contains(&expected), "{reply}");
+            }
+            assert!(h.app.deferred_control.is_none());
+            assert_eq!(continued.try_recv().unwrap()["ok"], true, "{command}, {restore}, {finish}");
+        }
+    }
+}
+
+/// A confined caller can capture a loaded library using the panel id returned by `ui.docking`,
+/// both before and after its first draw. A missing id fails without focusing a window.
+#[test]
+fn screenshots_resolve_concealed_library_panel_ids() {
+    for drawn in [false, true] {
         let mut h = Harness::new();
-        let viewport = h.float("layers");
-        resize_window(&mut h, viewport, height);
-        let menu = open_panel_menu(&mut h, viewport);
-        if level_with_the_button {
-            let first = text_rect(&h, viewport, "New Layer…").expect("the menu's first item");
-            assert!(first.top() >= menu.y - 16.0, "the first item at {first:?} is level with the button at {menu:?}");
+        let fixtures = crate::tests_folder::Folder::new("screenshot-library");
+        let path = fixtures.as_path().join("palette.gpl");
+        std::fs::write(&path, "GIMP Palette\nName: Capture\n255 0 0 Red\n").unwrap();
+        let opened = h.app.run("window.swatchLibrary.other", json!({"path": path})).unwrap();
+        let panel = opened["panel"].as_str().unwrap().to_owned();
+        h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+        if drawn {
+            h.frames(3);
         }
-        let last_item = |h: &Harness| text_rect(h, viewport, "Dock Panel");
-        assert!(last_item(&h).is_none_or(|r| r.bottom() > height), "the {height} pt window starts at the top of the list");
-        wheel_down(&mut h, viewport, pos2(menu.x - 60.0, height - 30.0), 5000.0);
-        let item = last_item(&h).unwrap_or_else(|| panic!("the wheel brings the menu's last item into the {height} pt window"));
-        assert!(item.bottom() <= height, "the last item at {item:?} is inside the {height} pt window");
-    }
-}
-
-/// The Layers menu's Save Selection submenu lists every saved selection: in a short window the
-/// wheel brings the last one into view.
-#[test]
-fn a_long_panel_submenu_scrolls_inside_a_short_native_window() {
-    let mut h = Harness::new();
-    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    h.app.run("select.all", json!({})).unwrap();
-    // A document keeps at most 25 saved selections.
-    for n in 0..25 {
-        h.app.run("select.save", json!({"name": format!("Saved {n}")})).unwrap();
-    }
-    assert_submenu_reaches_its_end(&mut h, "layers", 240.0, "Save Selection", "Saved 0", "Saved 24");
-}
-
-/// The Swatches menu's Open Swatch Library lists the libraries between its head and tail items.
-#[test]
-fn the_library_submenu_scrolls_inside_a_short_native_window() {
-    let mut h = Harness::new();
-    assert_submenu_reaches_its_end(&mut h, "swatches", 240.0, "Open Swatch Library", "Default Swatches", "Other Library…");
-}
-
-/// The Layers panel's named Filter button opens its popup: the wheel brings its last row
-/// into a short window.
-#[test]
-fn the_layers_filter_popup_scrolls_inside_a_short_native_window() {
-    let mut h = Harness::new();
-    h.ctx.enable_accesskit();
-    let viewport = h.float("layers");
-    resize_window(&mut h, viewport, 160.0);
-    // The header's collapse control is also 24 pt square and sits above Filter.
-    assert!(text_rect(&h, viewport, "»").is_some(), "keep the competing header control in this regression");
-    open_named_button_menu(&mut h, viewport, "Filter");
-    assert!(floating_window(&layout_of(&h.app.ui), "layers").is_some(), "Filter must not collapse the panel");
-    let over = text_rect(&h, viewport, "By Object").expect("the popup's By Object heading");
-    assert!(text_rect(&h, viewport, "Hidden").is_none_or(|end| end.bottom() > 160.0), "the popup opens at the top of its list");
-    wheel_down(&mut h, viewport, over.center(), 5000.0);
-    let end = text_rect(&h, viewport, "Hidden").expect("the wheel brings the popup's last row into the window");
-    assert!(end.bottom() <= 160.0, "the last row at {end:?} is inside the window");
-}
-
-/// The Color Guide's Limit to Library popup, on the leftmost button of the bottom bar: with the
-/// window made short while the popup is open, the wheel moves the list up past its Document
-/// Swatches row.
-#[test]
-fn the_color_guide_library_popup_scrolls_inside_a_short_native_window() {
-    let mut h = Harness::new();
-    let viewport = h.float("colorGuide");
-    resize_window(&mut h, viewport, 320.0);
-    open_button_menu(&mut h, viewport, 24.0, |at| at.y * 1000.0 - at.x);
-    resize_window(&mut h, viewport, 100.0);
-    let first = text_rect(&h, viewport, "Document Swatches").expect("the popup's Document Swatches row");
-    wheel_down(&mut h, viewport, first.center(), 5000.0);
-    let moved = text_rect(&h, viewport, "Document Swatches").is_none_or(|row| row.top() < first.top());
-    assert!(moved, "the wheel scrolls the list that starts at {first:?}");
-}
-
-/// In an OS window of `panel`, `height` tall, scrolls the ≡ menu until its row `row` shows, clicks
-/// the row to open its submenu, turns the wheel over the submenu's item `first`, and checks that its
-/// item `last` comes into the window.
-fn assert_submenu_reaches_its_end(h: &mut Harness, panel: &str, height: f32, row: &str, first: &str, last: &str) {
-    let viewport = h.float(panel);
-    resize_window(h, viewport, height);
-    let menu = open_panel_menu(h, viewport);
-    let inside = |h: &Harness| text_rect(h, viewport, row).filter(|rect| rect.bottom() < height - 12.0);
-    for _ in 0..40 {
-        if inside(h).is_some() {
-            break;
-        }
-        wheel_down(h, viewport, pos2(menu.x - 60.0, height - 30.0), 40.0);
-    }
-    let at = inside(h).expect("the row that opens the submenu").center();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(at), button(at, true), button(at, false)]);
-    h.frames(8);
-    let over = text_rect(h, viewport, first).expect("the submenu's first item");
-    assert!(text_rect(h, viewport, last).is_none_or(|end| end.bottom() > height), "the submenu opens at the top of its list");
-    for _ in 0..3 {
-        if text_rect(h, viewport, last).is_some() {
-            break;
-        }
-        wheel_down(h, viewport, pos2(over.center().x, height - 30.0), 5000.0);
-    }
-    let end = text_rect(h, viewport, last).expect("the submenu's last item");
-    assert!(end.bottom() <= height, "{last} at {end:?} is inside the {height} pt window");
-}
-
-/// A new launch on a desktop of `monitors`, with `saved` as the panel layout: where the window of
-/// the floating Swatches panel opens.
-fn reopened(saved: &craft_ui::docking::Layout<String>, monitors: &[crate::DockMonitor]) -> Rect {
-    let mut h = Harness::new();
-    h.host.borrow_mut().monitor_size = Some(vec2(1920.0, 1080.0));
-    h.app.services.dock_monitors = monitors.to_vec();
-    h.app.ui.docking = Some(saved.clone());
-    h.frames(3);
-    let viewport = h.viewport("swatches");
-    h.host.borrow().windows[&viewport].rect
-}
-
-/// Two monitors side by side, with the main window on the left one (#5582).
-#[test]
-fn a_floating_panel_reopens_on_the_monitor_where_it_was_left() {
-    let left = crate::DockMonitor { name: Some("left".into()), rect: [0.0, 0.0, 1920.0, 1080.0], scale: 1.0 };
-    let right = crate::DockMonitor { name: Some("right".into()), rect: [1920.0, 0.0, 1920.0, 1080.0], scale: 1.0 };
-    let both = [left.clone(), right.clone()];
-
-    let mut h = Harness::new();
-    h.host.borrow_mut().monitor_size = Some(vec2(1920.0, 1080.0));
-    h.app.services.dock_monitors = both.to_vec();
-    let viewport = h.float("swatches");
-    let size = h.host.borrow().windows[&viewport].rect.size();
-    let placed_at = pos2(2400.0, 300.0);
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect = Rect::from_min_size(placed_at, size);
-    // The layout follows the window after craft-ui's wait for a move to settle, half a second.
-    h.frames(30);
-
-    let layout = layout_of(&h.app.ui);
-    let window = &layout.floating[0];
-    assert_eq!(window.native.map(|[x, y, ..]| pos2(x, y)), Some(placed_at));
-    assert_eq!(window.monitor.as_ref(), Some(&right), "the window stores the monitor it is on");
-    // The preferences keep the layout as JSON.
-    let saved: craft_ui::docking::Layout<String> = serde_json::from_str(&serde_json::to_string(&layout).unwrap()).unwrap();
-
-    assert_eq!(reopened(&saved, &both).min, placed_at, "the monitor is connected: the saved place");
-
-    // The monitor got a new name and the same place.
-    let renamed = [left.clone(), crate::DockMonitor { name: Some("DP-2".into()), ..right.clone() }];
-    assert_eq!(reopened(&saved, &renamed).min, placed_at);
-
-    // A layout saved before the monitors were listed stores none.
-    let mut unstored = saved.clone();
-    unstored.floating[0].monitor = None;
-    assert_eq!(reopened(&unstored, &both).min, placed_at, "a place on a connected monitor is kept");
-
-    // The monitor is gone: the main window's monitor, at the same offset from its origin.
-    assert_eq!(reopened(&saved, std::slice::from_ref(&left)).min, pos2(placed_at.x - 1920.0, placed_at.y));
-
-    // No monitor list (a host that can't list them): onto the main window's monitor by egui's size.
-    let no_list = reopened(&saved, &[]);
-    assert_eq!(no_list.min, pos2(1920.0 - size.x, placed_at.y));
-}
-
-#[test]
-fn keys_typed_in_a_native_window_run_the_main_windows_shortcuts() {
-    let mut h = Harness::new();
-    let viewport = h.float("swatches");
-    h.key_in(viewport, Key::P);
-    assert_eq!(h.app.session.tool_id(), "pen", "a tool key picks the tool");
-    h.key_in(viewport, Key::V);
-    assert_eq!(h.app.session.tool_id(), "selection");
-
-    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    h.app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 50, "height": 40})).unwrap();
-    h.app.run("select.all", json!({})).unwrap();
-    let group = h.app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
-    h.app.run("object.isolate", json!({"id": group})).unwrap();
-    h.frames(2);
-    h.key_in(viewport, Key::Escape);
-    assert!(h.app.session.active().unwrap().isolation.is_none(), "Escape leaves isolation mode");
-
-    h.app.run("select.all", json!({})).unwrap();
-    let before = h.objects();
-    h.key_in(viewport, Key::Delete);
-    assert!(h.objects() < before, "Delete deletes the selection");
-    assert!(h.app.session.active().unwrap().selection.objects.is_empty());
-}
-
-/// Enter that commits a field of a floating panel's window, and Escape that cancels one, are the
-/// field's: with an object selected and the Selection tool, Enter didn't also open the Move dialog
-/// (#4803).
-#[test]
-fn enter_and_escape_in_a_native_windows_field_stay_in_the_field() {
-    let mut h = Harness::new();
-    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    h.app.run("select.all", json!({})).unwrap();
-    let viewport = h.float("transparency");
-    // The window's first text field (Opacity), by the state its text box keeps.
-    let ctx = h.ctx.clone();
-    let field = ctx
-        .viewport_for(viewport, |vp| vp.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter()).map(|w| (w.id, w.rect)).collect::<Vec<_>>())
-        .into_iter()
-        .find(|(id, _)| egui::TextEdit::load_state(&ctx, *id).is_some())
-        .map(|(_, rect)| rect.center())
-        .expect("the panel has a text field");
-    for key in [Key::Enter, Key::Escape] {
-        if let Some(window) = h.host.borrow_mut().windows.get_mut(&viewport) {
-            window.events.extend([button(field, true), button(field, false)]);
-        }
-        h.frames(2);
-        h.key_in(viewport, key);
-        assert!(h.app.ui.dialog.is_none(), "{key:?} in the field opens no dialog");
-        assert_eq!(h.app.session.active().unwrap().selection.objects.len(), 1, "{key:?} in the field keeps the selection");
-    }
-    // Keys typed with no field editing still reach the main window.
-    h.key_in(viewport, Key::Enter);
-    assert!(h.app.ui.dialog.is_some(), "Enter outside a field opens the Move dialog");
-}
-
-#[test]
-fn a_modal_blocks_native_windows_and_takes_the_keyboard_from_them() {
-    let mut h = Harness::new();
-    let viewport = h.float("swatches");
-    h.app.ui.about = true;
-    h.frames(6);
-    let focus_commands =
-        |h: &Harness| h.host.borrow().commands.iter().filter(|(id, c)| *id == ViewportId::ROOT && *c == ViewportCommand::Focus).count();
-    assert_eq!(focus_commands(&h), 1, "the main window gets the keyboard");
-    h.key_in(viewport, Key::P);
-    assert_eq!(h.app.session.tool_id(), "selection", "a key typed in the blocked window does nothing");
-    assert_eq!(focus_commands(&h), 1, "once");
-
-    h.app.ui.about = false;
-    h.frames(3);
-    h.key_in(viewport, Key::P);
-    assert_eq!(h.app.session.tool_id(), "pen", "the window takes keys again once the modal closes");
-}
-
-/// The update prompt and the result window of a check block a floating panel's OS window as any
-/// modal does.
-#[test]
-#[cfg(not(target_arch = "wasm32"))]
-fn the_update_dialogs_block_native_windows_and_take_the_keyboard_from_them() {
-    type Open = fn(&mut Harness);
-    let opens: [(&str, Open); 2] = [
-        ("the prompt", |h| crate::updates_ui::open_prompt_for_test(&mut h.app)),
-        ("the result window", |h| crate::updates_ui::open_result_window_for_test(&mut h.app, &h.ctx)),
-    ];
-    for (name, open) in opens {
-        let mut h = Harness::new();
-        let viewport = h.float("swatches");
-        open(&mut h);
-        h.frames(6);
-        let focus_commands = h.host.borrow().commands.iter().filter(|(id, c)| *id == ViewportId::ROOT && *c == ViewportCommand::Focus).count();
-        assert_eq!(focus_commands, 1, "{name}: the main window gets the keyboard");
-        h.key_in(viewport, Key::P);
-        assert_eq!(h.app.session.tool_id(), "selection", "{name}: a key typed in the blocked window does nothing");
-
-        crate::updates_ui::close_dialogs_for_test(&mut h.app);
+        assert_eq!(
+            crate::control::screenshot_viewport(&h.app, &json!({"viewport": panel})).unwrap(),
+            drawn.then(|| h.viewport(&panel)),
+            "an unconfined caller keeps the full library id"
+        );
+        let root = crate::tests_folder::Folder::new("screenshot-library-roots");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        h.app = h.app.with_automation_roots(roots);
+        let (inspect, _) = craft::automation::ControlRequest::new("ui.docking", json!({}));
+        let docking = h.app.with_control_origin(|app| crate::control::handle(app, &h.ctx, &inspect)).unwrap();
+        let craft::automation::Reply::Done(docking) = docking else { panic!("docking reply") };
+        let shown = "library:swatches:loaded/palette.gpl";
+        assert!(docking.to_string().contains(shown), "{docking}");
+        assert!(!docking.to_string().contains(path.to_str().unwrap()), "the path stays concealed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app = h.app.with_control(rx);
+        let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": shown}));
+        tx.send(shot).unwrap();
+        h.app.run_control(&h.ctx);
+        assert!(captured.try_recv().is_err(), "the named window must be accepted or await its first draw");
+        assert_eq!(h.app.deferred_control.is_some(), !drawn);
         h.frames(3);
-        h.key_in(viewport, Key::P);
-        assert_eq!(h.app.session.tool_id(), "pen", "{name}: the window takes keys again once the dialog closes");
+        let viewport = h.viewport(&panel);
+        let focused = h.host.borrow().windows[&viewport].focus_requests;
+        assert!(focused > 0, "capture focuses the library's window");
+        assert!(h.app.deferred_control.is_none());
+        let (bad, refused) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": format!("{shown}.missing")}));
+        let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+        tx.send(bad).unwrap();
+        tx.send(next).unwrap();
+        h.app.run_control(&h.ctx);
+        let reply = refused.try_recv().unwrap();
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("window is open"), "{reply}");
+        assert_eq!(continued.try_recv().unwrap()["ok"], true);
+        h.frames(2);
+        assert_eq!(h.host.borrow().windows[&viewport].focus_requests, focused);
     }
 }
 
-/// The level and visibility a palette window takes under a dialog or a menu, and otherwise: a
-/// palette stays out of the way of anything drawn in the main window.
+/// Shift+Tab keeps floating tool rails; Tab hides them too.
 #[test]
-fn a_palette_window_keeps_out_of_the_way_of_the_main_windows_dialog_and_menus() {
-    use egui::WindowLevel;
-    assert_eq!(palette_window_state(true, true, true), (WindowLevel::Normal, false), "hidden under a dialog, even in a menu");
-    assert_eq!(palette_window_state(true, false, true), (WindowLevel::Normal, false), "hidden under a dialog");
-    assert_eq!(palette_window_state(false, true, true), (WindowLevel::Normal, false), "hidden under a menu: it is drawn in the main window");
-    assert_eq!(palette_window_state(false, false, true), (WindowLevel::AlwaysOnTop, true), "its palette level while the app is active");
-    let inactive = palette_window_state(false, false, false);
-    assert!(inactive.1, "shown while the app is inactive");
-    assert_ne!(inactive.0, WindowLevel::AlwaysOnTop, "and not above other applications' windows: {:?}", inactive.0);
+fn screenshots_allow_floating_tool_rails_while_panels_are_hidden() {
+    let mut h = Harness::new();
+    h.app.run("window.panel.float", json!({"panel": crate::toolbar::TOOLS})).unwrap();
+    h.frames(3);
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+    h.frames(3);
+    let viewport = h.viewport(crate::toolbar::TOOLS);
+    assert_eq!(crate::control::screenshot_viewport(&h.app, &json!({"viewport": crate::toolbar::TOOLS})).unwrap(), Some(viewport));
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::ShowPanels);
+    h.frames(3);
+    request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Panels);
+    h.frames(3);
+    assert!(crate::control::screenshot_viewport(&h.app, &json!({"viewport": crate::toolbar::TOOLS})).is_err(), "Tab hides the tool rail too");
 }
 
-/// With a menu of the in-window menu bar open, the palettes take the normal level (still shown):
-/// the menu is drawn in the main window, or it would open under them.
+/// A floating panel embedded in the main window will never report a separate viewport.
 #[test]
-fn a_menu_of_the_menu_bar_lowers_the_palette_windows() {
+fn screenshots_of_embedded_floating_panels_do_not_wait_for_a_viewport() {
     let mut h = Harness::new();
-    let viewport = h.float("navigator");
-    h.host.borrow_mut().commands.clear();
-    let layout = layout_of(&h.app.ui);
-    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("menu-bar-open"), true));
-    assert!(crate::menus::menu_open(&h.ctx), "the menu bar's state says a menu is open");
-    palette_window_levels(&h.ctx, &layout, false, crate::menus::menu_open(&h.ctx));
-    h.frames(1);
-    let commands: Vec<(egui::ViewportId, ViewportCommand)> = h.host.borrow().commands.clone();
-    let levels: Vec<egui::WindowLevel> = commands
-        .iter()
-        .filter_map(|(id, command)| match command {
-            ViewportCommand::WindowLevel(level) if *id == viewport => Some(*level),
-            _ => None,
-        })
-        .collect();
-    assert!(levels.contains(&egui::WindowLevel::Normal), "the palette drops its topmost level under the menu: {levels:?}");
+    h.ctx.set_embed_viewports(true);
+    h.app.run("window.panel.float", json!({"panel": "swatches"})).unwrap();
+    h.frames(3);
+    assert!(window_viewport(&h.app, "swatches").is_none());
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app = h.app.with_control(rx);
+    let (shot, captured) = craft::automation::ControlRequest::new("ui.screenshot", json!({"viewport": "swatches"}));
+    let (next, continued) = craft::automation::ControlRequest::new("ui.inspect", json!({}));
+    tx.send(shot).unwrap();
+    tx.send(next).unwrap();
+    h.app.run_control(&h.ctx);
+    let reply = captured.try_recv().expect("an embedded panel cannot acquire a separate viewport");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("no separate window"), "{reply}");
+    assert_eq!(continued.try_recv().unwrap()["ok"], true);
+    assert!(h.app.deferred_control.is_none());
+}
+
+/// Swatches and Color as tabs of one native window, with its OS window drawn.
+fn native_tab_group(h: &mut Harness) -> ViewportId {
+    let viewport = h.float("swatches");
+    h.app.run("window.panel.float", json!({"panel": "color", "onto": "swatches"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.viewport("color"), viewport);
+    viewport
+}
+
+#[test]
+fn a_group_float_of_a_tab_group_resizes_its_native_window() {
+    let mut h = Harness::new();
+    let viewport = native_tab_group(&mut h);
+    let id = floating_window(layout_of(&h.app.ui), "swatches").unwrap().id;
+    let before = h.host.borrow().windows[&viewport].rect;
+    h.app.run("window.panel.float", json!({"panel": "swatches", "group": true, "width": 400})).unwrap();
+    h.frames(3);
+    assert_eq!(floating_window(layout_of(&h.app.ui), "swatches").unwrap().id, id);
+    assert_eq!(h.viewport("color"), viewport);
+    assert_eq!(h.host.borrow().windows[&viewport].rect, Rect::from_min_size(before.min, vec2(400.0, before.height())));
+}
+
+#[test]
+fn home_hides_floating_tools_and_restores_their_placement() {
+    let mut h = Harness::new();
+    let tools = h.float("tools");
+    let swatches = h.float("swatches");
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    let before = h.host.borrow().windows[&tools].rect;
+
+    h.app.run("app.home", json!({})).unwrap();
+    let home = h.main_frame(vec![]);
+    assert!(!home.viewport_output.contains_key(&tools));
+    assert!(home.viewport_output.contains_key(&swatches));
+    assert!(matches!(
+        crate::control::screenshot_viewport(&h.app, &json!({"viewport": "tools"})),
+        Err(message) if message.contains("the `tools` window is hidden")
+    ));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    let saved = toml::to_string(&crate::settings::from_app(&h.app)).unwrap();
+    h.host.borrow_mut().windows.remove(&tools);
+
+    h.app.run("file.new", json!({})).unwrap();
+    let editor = h.main_frame(vec![]);
+    assert!(editor.viewport_output.contains_key(&tools));
+    assert_eq!(h.host.borrow().windows[&tools].rect, before);
+
+    h.app.run("file.close", json!({})).unwrap();
+    h.app.run("file.close", json!({})).unwrap();
+    assert!(h.app.session.documents().is_empty());
+    assert!(!h.main_frame(vec![]).viewport_output.contains_key(&tools));
+    h.app.session.prefs.show_home_screen = false;
+    assert!(h.main_frame(vec![]).viewport_output.contains_key(&tools));
+
+    let settings: crate::settings::AppSettings = toml::from_str(&saved).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui = settings.ui.sanitized();
+    crate::prefs_dialog::restore(&mut app);
+    let mut restarted = Harness::with_app(app);
+    restarted.frame(vec![]);
+    assert!(crate::menus::home_showing(&restarted.app));
+    assert!(window_viewport(&restarted.app, "tools").is_none());
+    assert_eq!(floating_window(layout_of(&restarted.app.ui), "tools").unwrap().rect, placement);
+}
+
+#[test]
+fn home_tools_visibility_and_reveal_keep_the_saved_floating_place() {
+    let mut h = Harness::new();
+    let tools = h.float("tools");
+    let params = json!({});
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(true));
+
+    h.app.run("app.home", json!({})).unwrap();
+    assert!(!h.main_frame(vec![]).viewport_output.contains_key(&tools));
+    assert!(!visible(&h.app, "tools"));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(false));
+
+    let reason = tools_reveal_unavailable(&h.app).unwrap();
+    for (command, args) in [
+        ("window.toolbar", params.clone()),
+        ("window.panel.activate", json!({"panel": "tools"})),
+        ("ui.dock", json!({"operation": "open", "panel": "tools"})),
+        ("window.panel.layout", json!({"action": Action::activate(String::from("tools"))})),
+    ] {
+        assert_eq!(h.app.run(command, args).unwrap_err(), reason, "{command}");
+        assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement, "{command} retains the open placement");
+    }
+
+    h.app.run("window.panel.close", json!({"panel": "tools"})).unwrap();
+    assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
+    assert_eq!(h.app.run("window.toolbar", params.clone()).unwrap_err(), reason);
+    assert_eq!(h.app.run("window.panel.activate", json!({"panel": "tools"})).unwrap_err(), reason);
+    assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
+
+    h.app.run("file.new", json!({})).unwrap();
+    h.app.run("window.panel.activate", json!({"panel": "tools"})).unwrap();
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+
+    h.app.run("window.panel.dock", json!({"panel": "tools", "side": "left"})).unwrap();
+    h.app.run("app.home", json!({})).unwrap();
+    h.main_frame(vec![]);
+    assert!(window_viewport(&h.app, "tools").is_none());
+    assert!(visible(&h.app, "tools"));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(true));
+    assert_eq!(h.app.run("window.toolbar", params.clone()).unwrap(), json!(false));
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(false));
+    assert_eq!(h.app.run("window.toolbar", params.clone()).unwrap(), json!(true));
+    assert!(visible(&h.app, "tools"));
+    assert!(floating_window(layout_of(&h.app.ui), "tools").is_none());
+    assert_eq!(crate::menus::checked(&h.app, "window.toolbar", &params), Some(true));
+}
+
+#[test]
+fn closing_one_document_on_home_shows_floating_tools_on_the_next_frame() {
+    let mut h = Harness::new();
+    let remaining = h.app.session.active().unwrap().uid;
+    let tools = h.float("tools");
+    let swatches = h.float("swatches");
+    let placement = floating_window(layout_of(&h.app.ui), "tools").unwrap().rect;
+    let before = h.host.borrow().windows[&tools].rect;
+
+    h.app.run("file.new", json!({})).unwrap();
+    let home_key = crate::menus::home_key(&h.app);
+    assert_eq!(home_key.1, 2);
+    h.app.run("app.home", json!({})).unwrap();
+    let home = h.main_frame(vec![]);
+    assert!(!home.viewport_output.contains_key(&tools));
+    assert!(home.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    h.host.borrow_mut().windows.remove(&tools);
+
+    h.app.run("file.close", json!({})).unwrap();
+    assert_eq!(crate::menus::home_key(&h.app), (Some(remaining), 1));
+    assert_eq!(h.app.ui.home, Some(home_key));
+    // The canvas clears the stale key after docking. A layout retry could hide a missed first pass.
+    h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let editor = h.main_frame(vec![]);
+    assert!(editor.viewport_output.contains_key(&tools));
+    assert!(editor.viewport_output.contains_key(&swatches));
+    assert_eq!(floating_window(layout_of(&h.app.ui), "tools").unwrap().rect, placement);
+    assert_eq!(h.host.borrow().windows[&tools].rect, before);
+}
+
+#[test]
+fn closing_an_inactive_tiled_document_on_home_restores_document_navigation() {
+    for draw_frame in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        let tiled = h.app.run("window.arrange.tile", json!({})).unwrap();
+        assert_eq!(tiled["panes"], 3);
+        h.app.run("document.activate", json!({"index": 0})).unwrap();
+        h.app.run("app.home", json!({})).unwrap();
+        h.main_frame(vec![]);
+        let home = h.app.ui.home.unwrap();
+
+        h.app.run("file.close", json!({"index": 2})).unwrap();
+        assert_eq!(h.app.session.active_index(), Some(0));
+        assert_eq!(h.app.ui.home, Some(home));
+        assert_eq!(crate::doc_windows::docked_windows(&h.app).len(), 2);
+        if draw_frame {
+            h.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+            h.main_frame(vec![]);
+            assert_eq!(h.app.ui.home, None, "the tiled canvas clears stale Home in one pass");
+            assert!(h.app.ui.tiled);
+        }
+        assert_eq!(h.app.run("window.nextDocument", json!({})).unwrap()["index"], 1);
+    }
+}
+
+/// `window.toolbar.float` with x, y moves the OS window a toolbar made with New Toolbar already has.
+#[test]
+fn floating_a_toolbar_at_a_point_moves_its_native_window() {
+    let mut h = Harness::new();
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+    h.frames(3);
+    let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id);
+    let viewport = h.viewport(&panel);
+    assert_eq!(h.host.borrow().windows[&viewport].rect.min, ORIGIN + vec2(240.0, 160.0));
+    h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 300, "y": 220})).unwrap();
+    h.frames(3);
+    assert_eq!(h.viewport(&panel), viewport);
+    assert_eq!(h.host.borrow().windows[&viewport].rect.min, ORIGIN + vec2(300.0, 220.0));
+}
+
+/// On Windows a floating toolbar's OS window is owned by the main window and stands at the ordinary level, so it stays
+/// shown above the main window when another app takes the focus instead of going behind it (#13176).
+#[test]
+fn a_floating_toolbar_stays_above_the_main_window_on_windows_when_another_app_takes_the_focus() {
+    let mut h = Harness::new();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+    h.frames(3);
+    let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id);
+    let viewport = h.viewport(&panel);
+    let standing = |h: &Harness| {
+        let host = h.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.owner, window.level, window.visible)
+    };
+    let above_main = (Some(ViewportId::ROOT), Some(egui::WindowLevel::Normal), true);
+    assert_eq!(standing(&h), above_main, "the toolbar's window is owned by the main window while the app has the focus");
+    // Another app takes the focus: no window of this app has it.
+    h.host.borrow_mut().focus = ViewportId::from_hash_of("another app");
+    h.frames(12);
+    let drawn = |h: &Harness| h.host.borrow().windows[&viewport].frames;
+    let before = drawn(&h);
+    h.frame(vec![]);
+    assert!(drawn(&h) > before, "the toolbar's window is still open while another app has the focus");
+    assert_eq!(standing(&h), above_main, "the toolbar's window stays above the main window while another app has the focus");
+}
+
+/// A stand-in for the platform menu bar: the key equivalents it reports.
+#[derive(Clone, Default)]
+struct FakeMenu(Rc<RefCell<Vec<craft::menu::Event>>>);
+
+impl craft::menu::Backend for FakeMenu {
+    fn sync(&mut self, _bar: &craft::menu::MenuBar) {}
+    fn drain(&mut self) -> Vec<craft::menu::Event> {
+        std::mem::take(&mut self.0.borrow_mut())
+    }
+    fn attach(&mut self, _dispatch: craft::menu::Dispatch) {}
+}
+
+/// The native menu's Undo and Redo key equivalents, made while a floating panel's or a floating toolbar's OS window
+/// has the keys and none of its text fields is focused, change the document once each.
+#[test]
+fn native_undo_and_redo_from_a_floating_window_change_the_document_once() {
+    for what in ["panel", "toolbar"] {
+        let mut h = Harness::new();
+        h.ctx.set_os(egui::os::OperatingSystem::Mac);
+        let menu = FakeMenu::default();
+        h.app.services.native_menu = Some(craft::menu::NativeMenu::new(Box::new(menu.clone())));
+        let viewport = if what == "panel" {
+            h.float("swatches")
+        } else {
+            h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+            h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+            h.frames(3);
+            let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id);
+            let viewport = h.viewport(&panel);
+            h.host.borrow_mut().focus = viewport;
+            viewport
+        };
+        let [first, second] = [10, 80].map(|x| {
+            let id = h.app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+            vectorcraft_doc::NodeId(id)
+        });
+        h.frames(2);
+        let host = craft::ui::runtime::windows::WindowHost::of(&h.ctx);
+        assert!(host.key_window() == viewport && !host.typing(), "{what}: the floating window has the keys, with no field typing");
+        let present = |h: &Harness| {
+            let doc = &h.app.session.active().unwrap().doc;
+            [first, second].map(|id| doc.node(id).is_some())
+        };
+        for (chord, shift, after) in [("Cmd+Z", false, [true, false]), ("Cmd+Shift+Z", true, [true, true])] {
+            menu.0.borrow_mut().push(craft::menu::Event::Key(craft::menu::Chord::parse(chord).unwrap()));
+            h.frame(vec![]);
+            // The key-up reaches the window that has the keys.
+            let modifiers = craft::keymap::Mods { shift, ..craft::keymap::Mods::CMD }.to_egui(craft::keymap::egui::platform(&h.ctx));
+            frame_in(&mut h, viewport, vec![Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed: false, repeat: false, modifiers }]);
+            h.frames(3);
+            assert_eq!(present(&h), after, "{what}: {chord} changes the document once");
+        }
+    }
+}
+
+#[test]
+fn select_all_returns_to_the_art_after_closing_a_focused_artboards_window() {
+    let mut h = Harness::new();
+    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    h.app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 30, "height": 40})).unwrap();
+    for x in [500, 1000] {
+        h.app.run("artboard.new", json!({"x": x, "y": 0, "width": 400, "height": 300})).unwrap();
+    }
+    h.app.run("select.none", json!({})).unwrap();
+    h.app.select_tool("artboard");
+    let viewport = h.float("artboards");
+    h.frames(3);
+    let row = h.host.borrow().windows[&viewport].texts.iter().find(|(name, _)| name == "Artboard 2").expect("Artboard 2 row").1.center();
+    for events in [vec![Event::PointerMoved(row)], vec![button(row, true)], vec![button(row, false)]] {
+        h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend(events);
+        h.frame(vec![]);
+    }
+    assert_eq!(crate::panels::artboards::picked(&h.app, 3), vec![1], "the panel row was selected");
+    assert!(crate::panels::artboards::selects_all(&h.app, &h.ctx), "the detached list owns Select All before closing");
+
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().close_requested = true;
+    h.frame(vec![]);
+    assert!(!showing(&h.app.ui, "artboards"), "the platform close hides the Artboards panel");
+    {
+        let mut host = h.host.borrow_mut();
+        host.windows.remove(&viewport);
+        host.focus = ViewportId::ROOT;
+    }
+    h.frames(3);
+    h.frame(vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+    assert_eq!(h.app.session.active().unwrap().selection.objects.len(), 2, "Select All returns to the artwork");
+    assert_eq!(crate::panels::artboards::picked(&h.app, 3), vec![1], "the closed panel no longer handles the shortcut");
+}
+
+/// The text of the selected label.
+const LABEL: &str = "234 pt";
+
+/// Image Trace's OS window opens at its default height and grows once, down from the same corner, where the heading of
+/// its Advanced section needs more: in German, with the settings of Color mode. A later pass leaves it there.
+#[test]
+fn a_new_image_trace_window_grows_to_its_advanced_heading() {
+    let mut h = Harness::new();
+    h.app.session.prefs.interface_language = "de".into();
+    place_and_trace(&mut h);
+    h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+    let viewport = h.float("imageTrace");
+    h.frames(3);
+    let shown = h.host.borrow().windows[&viewport].rect;
+    let start = floating_size("imageTrace");
+    assert_eq!((shown.min, shown.width()), (ORIGIN + vec2(200.0, 200.0), start.x));
+    assert!(shown.height() > start.y, "{shown:?} is taller than {start:?}");
+    h.frames(3);
+    assert_eq!(h.host.borrow().windows[&viewport].rect, shown);
+    // The heading as it is painted: the accessibility bounds of a cut off control end at the scroll area, whose clip ends
+    // above the panel's footer.
+    let advanced = crate::i18n::tr(crate::i18n::Lang::from_code("de").unwrap(), "Advanced");
+    let painted = h.host.borrow().windows[&viewport].clipped_texts.iter().find(|(text, ..)| text == advanced).cloned();
+    let (_, heading, clip) = painted.expect("the heading is painted");
+    assert!(clip.expand(0.5).contains_rect(heading), "{heading:?} is cut off at {clip:?}");
+    let window = floating_window(layout_of(&h.app.ui), "imageTrace").unwrap();
+    assert!((window.rect.height() - shown.height()).abs() < 1.0, "the layout records the new height: {:?}", window.rect);
+}
+
+/// A new OS window given a placement by a layout action opens at the placement's size and keeps it, at a height of its
+/// own and at the default height, where the same panel without a placement grows.
+#[test]
+fn a_new_os_float_given_a_placement_does_not_grow() {
+    let panel = "imageTrace";
+    let start = floating_size(panel);
+    for size in [vec2(start.x, 300.0), start] {
+        let mut h = Harness::new();
+        h.app.session.prefs.interface_language = "de".into();
+        place_and_trace(&mut h);
+        h.app.run("imageTrace.make", json!({"preset": "Auto Color"})).unwrap();
+        h.app.run("window.panel.float", json!({"panel": panel})).unwrap();
+        let at = ORIGIN + vec2(200.0, 100.0);
+        let mut placement = Placement::new(size.into(), 1.0);
+        placement.normal.pos = at.into();
+        placement.position_px = Some([at.x as i32, at.y as i32]);
+        h.app.run("window.panel.layout", json!({"action": Action::set_native(panel.to_owned(), Some(placement))})).unwrap();
+        h.frames(5);
+        let viewport = h.viewport(panel);
+        assert_eq!(h.host.borrow().windows[&viewport].rect.size(), size, "the OS window keeps the placement's size");
+        let native = floating_window(layout_of(&h.app.ui), panel).unwrap().native.clone().expect("the placement stays recorded");
+        assert_eq!(egui::Vec2::from(native.normal.size), size);
+    }
+}
+
+/// Drag across a label `text` in a window of its own, selecting its text there: the label stands for one in any
+/// window other than the one a test then presses its keys in.
+fn select_label_text_in_another_window(h: &mut Harness, text: &str) {
+    let window = ViewportId::from_hash_of("window with a selected label");
+    let rect = std::cell::Cell::new(Rect::NOTHING);
+    let pass = |h: &mut Harness, events: Vec<Event>| {
+        let time = {
+            let mut host = h.host.borrow_mut();
+            host.time += 0.05;
+            host.time
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0));
+        let mut input = egui::RawInput { viewport_id: window, events, time: Some(time), screen_rect: Some(screen), ..Default::default() };
+        input.viewports.insert(window, egui::ViewportInfo { parent: Some(ViewportId::ROOT), ..Default::default() });
+        h.ctx.run_ui(input, |ui| rect.set(ui.label(text).rect)).drop_without_applying_deltas();
+    };
+    pass(h, vec![]);
+    let (from, to) = (rect.get().left_center() + vec2(1.0, 0.0), rect.get().right_center() - vec2(1.0, 0.0));
+    pass(h, vec![Event::PointerMoved(from)]);
+    pass(h, vec![button(from, true)]);
+    for k in 1..=4 {
+        pass(h, vec![Event::PointerMoved(from + (to - from) * k as f32 / 4.0)]);
+    }
+    pass(h, vec![button(to, false)]);
+    pass(h, vec![]);
+    h.frames(2);
     assert!(
-        commands.iter().any(|(id, command)| *id == viewport && matches!(command, ViewportCommand::Visible(false))),
-        "and is hidden until the menu closes"
+        h.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection()).unwrap_or(false),
+        "the text of {text:?} is selected"
     );
 }
 
-/// The visibility and level commands the palette window `viewport` was sent, cleared after reading.
-fn take_palette_commands(h: &Harness, viewport: ViewportId) -> (Vec<bool>, Vec<egui::WindowLevel>) {
-    let commands = std::mem::take(&mut h.host.borrow_mut().commands);
-    let shown = commands
-        .iter()
-        .filter_map(|(id, command)| match command {
-            ViewportCommand::Visible(visible) if *id == viewport => Some(*visible),
-            _ => None,
-        })
-        .collect();
-    let levels = commands
-        .iter()
-        .filter_map(|(id, command)| match command {
-            ViewportCommand::WindowLevel(level) if *id == viewport => Some(*level),
-            _ => None,
-        })
-        .collect();
-    (shown, levels)
-}
-
-/// Opens the flyout of the group `tools` on the Tools panel.
-fn open_tool_flyout(h: &mut Harness, tools: &[&str]) {
-    h.app.ui.flyout = Some(0);
-    let tools: Vec<String> = tools.iter().map(|tool| tool.to_string()).collect();
-    h.ctx.data_mut(|d| {
-        d.insert_temp(egui::Id::unique("flyout-tools"), tools);
-        d.insert_temp(crate::toolbar::flyout_toolbar_id(), None::<String>);
-    });
-}
-
-/// A tool group's flyout is drawn in the main window, so a palette window over it hides until it
-/// closes (#5813), and takes its palette level again with the keyboard left where it was.
-#[test]
-fn a_tool_flyout_hides_the_palette_windows_until_it_closes() {
-    let mut h = Harness::new();
-    let viewport = h.float("navigator");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    h.frames(2);
-    take_palette_commands(&h, viewport);
-    open_tool_flyout(&mut h, &["pen", "curvature"]);
-    h.frames(2);
-    let (shown, levels) = take_palette_commands(&h, viewport);
-    assert_eq!(shown, [false], "hidden while the flyout is open");
-    assert_eq!(levels, [egui::WindowLevel::Normal], "and out of the top level");
-    assert_eq!(h.app.ui.flyout, Some(0), "the flyout stays open");
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport), (vec![], vec![]), "the commands go once");
-    h.app.ui.flyout = None;
-    h.frames(2);
-    let focus_commands = h.host.borrow().commands.iter().filter(|(_, command)| matches!(command, ViewportCommand::Focus)).count();
-    assert_eq!(focus_commands, 0, "nothing takes the keyboard");
-    let (shown, levels) = take_palette_commands(&h, viewport);
-    assert_eq!(shown, [true], "shown again when the flyout closes");
-    assert_eq!(levels, [egui::WindowLevel::AlwaysOnTop], "at its palette level");
-}
-
-/// The All Tools drawer is drawn in the main window too, so it hides a palette window the same way.
-#[test]
-fn the_all_tools_drawer_hides_the_palette_windows_until_it_closes() {
-    let mut h = Harness::new();
-    let viewport = h.float("navigator");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    h.frames(2);
-    take_palette_commands(&h, viewport);
-    h.app.run("window.editToolbar", json!({"open": true})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "hidden while the drawer is open");
-    h.app.run("window.editToolbar", json!({"open": false})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [true], "shown again when the drawer closes");
-}
-
-/// A flyout or a drawer left set while its toolbar is hidden does not draw, so the palette windows
-/// stay on screen.
-#[test]
-fn a_flyout_or_drawer_of_a_hidden_toolbar_leaves_the_palette_windows_shown() {
-    let mut h = Harness::new();
-    let viewport = h.float("navigator");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    h.frames(2);
-    take_palette_commands(&h, viewport);
-    h.app.run("window.editToolbar", json!({"open": true})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "hidden under the drawer");
-    h.app.run("window.toolbar", json!({})).unwrap();
-    h.frames(1);
-    assert!(!h.app.ui.toolbar && h.app.ui.tools_drawer, "the drawer is left set with the Tools panel hidden");
-    assert_eq!(take_palette_commands(&h, viewport).0, [true], "shown again: the drawer does not draw");
-    h.app.ui.tools_drawer = false;
-    h.app.run("window.toolbar", json!({})).unwrap();
-    open_tool_flyout(&mut h, &["pen", "curvature"]);
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "hidden under the flyout");
-    // Tab hides the toolbar and the panels, and Shift+Tab shows the panels alone.
-    h.app.run("window.dock", json!({})).unwrap();
-    h.app.run("window.panels", json!({})).unwrap();
-    h.frames(1);
-    assert!(!h.app.ui.toolbar && h.app.ui.flyout.is_some(), "the flyout is left set with the Tools panel hidden");
-    assert_eq!(take_palette_commands(&h, viewport).0, [true], "shown again: the flyout does not draw");
-}
-
-/// A strip torn off a flyout and a toolbar made with New Toolbar stay on screen like panels, so the
-/// palette windows stay shown beside them.
-#[test]
-fn a_torn_off_strip_or_a_new_toolbar_leaves_the_palette_windows_shown() {
-    let mut h = Harness::new();
-    let viewport = h.float("navigator");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    h.frames(2);
-    take_palette_commands(&h, viewport);
-    // The commands go only on a change, so the drawer opening and closing shows the palette windows
-    // were on screen before the strip and the toolbar.
-    h.app.run("window.editToolbar", json!({"open": true})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "hidden under the drawer");
-    h.app.run("window.editToolbar", json!({"open": false})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [true], "shown when the drawer closes");
-    h.app.run("window.floatTools", json!({"tool": "pen"})).unwrap();
-    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
-    h.frames(2);
-    let strips: Vec<&str> = h.app.ui.floating_flyouts.iter().filter_map(|strip| strip.tools.first().map(String::as_str)).collect();
-    assert_eq!(strips, ["pen"], "the Pen strip floats");
-    let toolbars: Vec<(&str, bool)> = h.app.ui.custom_toolbars.iter().map(|toolbar| (toolbar.name.as_str(), toolbar.shown)).collect();
-    assert_eq!(toolbars, [("Mine", true)], "the new toolbar shows");
-    assert_eq!(h.app.ui.flyout, None, "no flyout is open");
-    assert_eq!(take_palette_commands(&h, viewport), (vec![], vec![]), "the palette windows are left as they were");
-    h.app.run("window.editToolbar", json!({"open": true})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "still shown: the drawer hides them again");
-}
-
-/// A panel floated while the palette windows are hidden opens hidden too, and shows with the others
-/// once the drawer or the dialog over them closes.
-#[test]
-fn a_panel_floated_while_the_palette_windows_are_hidden_opens_hidden() {
-    let mut h = Harness::new();
-    let navigator = h.float("navigator");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    h.frames(2);
-    take_palette_commands(&h, navigator);
-    h.app.run("window.editToolbar", json!({"open": true})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, navigator).0, [false], "hidden under the drawer");
-    let layers = h.float("layers");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    assert!(h.app.ui.tools_drawer, "the drawer stays open");
-    let (shown, levels) = take_palette_commands(&h, layers);
-    assert_eq!(shown, [false], "the new palette window is hidden under the drawer");
-    assert_eq!(levels, [egui::WindowLevel::Normal], "and out of the top level");
-    h.app.run("window.editToolbar", json!({"open": false})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, layers).0, [true], "shown when the drawer closes");
-
-    h.app.ui.palette_open = true;
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, layers).0, [false], "hidden under the command palette");
-    let swatches = h.float("swatches");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    assert_eq!(take_palette_commands(&h, swatches).0, [false], "a panel floated under it is hidden too");
-}
-
-/// The frame in which a click elsewhere closes a flyout or the drawer shows the palette windows, as
-/// no later frame need come while the app is idle.
-#[test]
-fn a_click_elsewhere_shows_the_palette_windows_in_the_frame_it_closes_a_flyout() {
-    let mut h = Harness::new();
-    let viewport = h.float("navigator");
-    h.host.borrow_mut().focus = ViewportId::ROOT;
-    h.frames(2);
-    take_palette_commands(&h, viewport);
-    // On the dock: a press on the canvas closes a flyout later in its frame, and the release's frame
-    // shows the palette windows.
-    let at = pos2(1500.0, 700.0);
-    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    let click = |h: &mut Harness| {
-        h.frame(vec![Event::PointerMoved(at), button(true)]);
-        h.frame(vec![button(false)]);
-    };
-    open_tool_flyout(&mut h, &["pen", "curvature"]);
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "hidden under the flyout");
-    click(&mut h);
-    assert_eq!(h.app.ui.flyout, None, "the click closes the flyout");
-    assert_eq!(take_palette_commands(&h, viewport).0, [true], "shown in that frame");
-    h.app.run("window.editToolbar", json!({"open": true})).unwrap();
-    h.frames(2);
-    assert_eq!(take_palette_commands(&h, viewport).0, [false], "hidden under the drawer");
-    click(&mut h);
-    assert!(!h.app.ui.tools_drawer, "the click closes the drawer");
-    assert_eq!(take_palette_commands(&h, viewport).0, [true], "shown in that frame");
-}
-
-/// A modal dialog is drawn in the main window, so the palettes' OS windows leave their topmost
-/// level while it is open and take it back after, or the dialog would be covered by them.
-#[test]
-fn a_modal_lowers_the_native_palette_windows() {
-    let mut h = Harness::new();
-    let viewport = h.float("swatches");
-    let levels = |h: &Harness| -> Vec<egui::WindowLevel> {
-        h.host
-            .borrow()
-            .commands
-            .iter()
-            .filter_map(|(id, command)| match command {
-                ViewportCommand::WindowLevel(level) if *id == viewport => Some(*level),
-                _ => None,
-            })
-            .collect()
-    };
-    let hidden = |h: &Harness| -> Vec<bool> {
-        h.host
-            .borrow()
-            .commands
-            .iter()
-            .filter_map(|(id, command)| match command {
-                ViewportCommand::Visible(visible) if *id == viewport => Some(*visible),
-                _ => None,
-            })
-            .collect()
-    };
-    h.app.ui.about = true;
-    h.frames(4);
-    assert!(levels(&h).contains(&egui::WindowLevel::Normal), "the palette leaves AlwaysOnTop under the modal: {:?}", levels(&h));
-    assert_eq!(hidden(&h), [false], "and is hidden, so a click cannot bring it up over the dialog: {:?}", hidden(&h));
-    h.app.ui.about = false;
-    h.frames(4);
-    assert!(levels(&h).contains(&egui::WindowLevel::AlwaysOnTop), "and takes its palette level back: {:?}", levels(&h));
-    assert_eq!(hidden(&h), [false, true], "shown again with the dialog gone: {:?}", hidden(&h));
-}
-
-#[test]
-fn a_file_dropped_on_a_native_window_opens() {
-    let mut h = Harness::new();
-    let viewport = h.float("layers");
-    let documents = h.app.session.documents().len();
-    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="10" height="10"/></svg>"#;
-    if let Some(window) = h.host.borrow_mut().windows.get_mut(&viewport) {
-        window.dropped.push(Arc::new(MockDrop(svg.to_vec())));
+/// Cmd+C or Cmd+X (`event`) pressed in the window `viewport`, then let go, and the frames after it: the texts they
+/// copied, the native windows' included.
+fn clipboard_chord_in(h: &mut Harness, viewport: ViewportId, event: Event) -> Vec<String> {
+    let frames =
+        [vec![Event::ModifiersChanged(egui::Modifiers::COMMAND), event], vec![Event::ModifiersChanged(egui::Modifiers::NONE)], vec![], vec![]];
+    let mut copied = Vec::new();
+    for events in frames {
+        copied.extend(copied_texts(&frame_in(h, viewport, events)));
     }
-    h.frames(4);
-    assert_eq!(h.app.session.documents().len(), documents + 1, "the SVG opens as a document");
+    copied
 }
 
-fn button(pos: Pos2, pressed: bool) -> Event {
-    Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
-}
-
-/// Art dragged off the canvas onto a panel in an OS window of its own, which lies over the
-/// canvas: that panel takes it, and the art stays where it was.
+/// With a label's text selected in another window, Copy and Cut pressed in the OS window of a floating panel, a
+/// floating toolbar or a floating document, which shows no selected text, copy and cut the selected art.
 #[test]
-fn art_dragged_from_the_canvas_onto_a_native_panel_window_drops_there() {
-    let mut h = Harness::new();
-    let id = h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
-    let id = vectorcraft_doc::NodeId(id);
+fn copy_and_cut_in_a_native_window_act_on_the_art_while_another_windows_label_has_text_selected() {
+    for what in ["panel", "toolbar", "document"] {
+        let mut h = Harness::new();
+        h.app.run("shape.rectangle", json!({"x": 200, "y": 150, "width": 20, "height": 20})).unwrap();
+        h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 37, "height": 40})).unwrap();
+        let viewport = match what {
+            "panel" => h.float("swatches"),
+            "toolbar" => {
+                h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+                h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+                h.frames(3);
+                h.viewport(&crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id))
+            }
+            _ => {
+                let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+                h.app.run("window.arrange.floatInWindow", json!({})).unwrap();
+                h.frames(3);
+                let opened = h.host.borrow().windows.keys().copied().filter(|id| !before.contains(id)).collect::<Vec<_>>();
+                assert_eq!(opened.len(), 1, "the document opened an OS window");
+                opened[0]
+            }
+        };
+        h.host.borrow_mut().focus = viewport;
+        select_label_text_in_another_window(&mut h, LABEL);
+        assert!(h.app.session.clipboard.is_empty(), "{what}: nothing copied yet");
+        let copied = clipboard_chord_in(&mut h, viewport, Event::Copy);
+        assert!(!h.app.session.clipboard.is_empty(), "{what}: Copy in the floating window copied the art");
+        let before = h.objects();
+        let cut = clipboard_chord_in(&mut h, viewport, Event::Cut);
+        assert_eq!(h.objects(), before - 1, "{what}: Cut in the floating window cut the selected object");
+        assert!(![copied, cut].concat().iter().any(|t| t == LABEL), "{what}: the floating window copied no label text");
+    }
+}
+
+/// A floating panel's window over the canvas, with the main window holding the keyboard: the window and the point at
+/// its middle, in the main window's points.
+fn palette_over_canvas(h: &mut Harness) -> (ViewportId, Pos2) {
     let viewport = h.float("graphicStyles");
     h.host.borrow_mut().focus = ViewportId::ROOT;
     h.frames(2);
-    let styles = h.app.session.active().unwrap().doc.graphic_styles.len();
-    let art = |h: &Harness| format!("{:?}", h.app.session.active().unwrap().doc.node(id).map(|n| &n.kind));
-    let before = art(&h);
-    let xf = crate::canvas::Xf::new(h.app.canvas_rect.unwrap(), h.app.view().unwrap());
-    let from = xf.to_screen(vectorcraft_geom::Point::new(35.0, 30.0));
-    let window = h.host.borrow().windows.get(&viewport).map(|w| w.rect).unwrap();
-    let to = window.min + vec2(60.0, 120.0) - ORIGIN.to_vec2();
-    assert!(h.app.canvas_rect.unwrap().contains(to), "the window lies over the canvas");
-    h.frame(vec![Event::PointerMoved(from), button(from, true)]);
-    for k in 1..=8 {
-        h.frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 8.0))]);
-    }
-    h.frame(vec![Event::PointerMoved(to), button(to, false)]);
-    h.frames(4);
-    let st = h.app.session.active().unwrap();
-    assert_eq!(st.doc.graphic_styles.len(), styles + 1, "the art became a graphic style");
-    assert!(st.interaction.is_none(), "no move is left open");
-    assert_eq!(art(&h), before, "the art stays where it was");
+    let middle = h.host.borrow().windows[&viewport].rect.center() - ORIGIN.to_vec2();
+    let view = h.app.canvas_view().expect("the canvas was drawn");
+    assert!(view.rect.contains(middle), "the window lies over the canvas");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the shown window covers the canvas under it");
+    (viewport, middle)
 }
 
-/// A click on a row of the Appearance panel floating in an OS window of its own gives the panel
-/// Delete, as in the main window: the panel removes the highlighted row in its own window, which
-/// forwards only the keys its widgets left over, so Edit › Clear doesn't delete the object.
+/// A minimized palette window leaves the canvas under the place it had uncovered, and covers it again once restored.
 #[test]
-fn delete_after_a_row_click_in_a_native_appearance_window_removes_the_row() {
+fn a_minimized_palette_window_does_not_cover_the_canvas() {
     let mut h = Harness::new();
-    h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    let items = |h: &Harness| {
-        h.app.session.active().and_then(|d| d.selection.objects.first().and_then(|id| d.doc.node(*id))).map(|n| n.appearance.items.len())
-    };
-    assert_eq!(items(&h), Some(2), "a fill and a stroke");
-    let viewport = h.float("appearance");
-    for _ in 0..20 {
-        h.frame(vec![]);
-    }
-    let fill =
-        h.host.borrow().windows.get(&viewport).and_then(|w| w.texts.iter().find(|(t, _)| t == "Fill:").map(|(_, r)| *r)).expect("the Fill row");
-    // The row's empty space right of its swatch (its name is a link that opens the Color panel).
-    let at = pos2(fill.left() + 110.0, fill.center().y);
-    for (events, pressed) in [(vec![Event::PointerMoved(at)], None), (vec![], Some(true)), (vec![], Some(false))] {
-        let mut events = events;
-        if let Some(pressed) = pressed {
-            events.push(button(at, pressed));
-        }
-        if let Some(window) = h.host.borrow_mut().windows.get_mut(&viewport) {
-            window.events.extend(events);
-        }
-        h.frame(vec![]);
-    }
+    let (viewport, middle) = palette_over_canvas(&mut h);
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = true;
     h.frames(2);
-    let before = h.objects();
-    h.key_in(viewport, Key::Delete);
-    assert_eq!(h.objects(), before, "the object stays");
-    assert_eq!(items(&h), Some(1), "the fill row goes");
+    assert!(!os_window_at(&h.app, &h.ctx, middle), "a minimized window covers nothing");
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().minimized = false;
+    h.frames(2);
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the restored window covers the canvas again");
 }
 
+/// A click on a Fill row's swatch, or on the Opacity: link, in a floating Appearance panel's OS window opens its
+/// popover in a popup window, and the popover stays open once that window takes the focus (#11217).
 #[test]
-fn ui_docking_leaves_out_the_controls_of_os_windows() {
-    let mut h = Harness::new();
-    h.float("swatches");
-    let report = inspect(&h.app, &h.ctx);
-    let hits = report["hitRects"].as_array().unwrap();
-    assert!(hits.iter().any(|hit| hit["hit"] == json!({"Tab": "layers"})), "the main window's tabs are there");
-    let swatches = |hit: &Value| hit["hit"].as_object().is_some_and(|o| o.values().any(|v| v == "swatches"));
-    assert!(!hits.iter().any(swatches), "none of the OS window's: {hits:?}");
-    assert!(report["layout"]["floating"][0]["native"].is_array(), "its place is the window's native rect");
-}
-
-#[test]
-fn wheel_over_a_floating_character_font_field_changes_the_font() {
-    let mut h = Harness::new();
-    // The later turns step to whichever families the process has loaded, test fonts without Latin
-    // glyphs included. Missing glyph protection would keep the text in its previous font.
-    h.app.run("prefs.set", json!({"key": "missingGlyphProtection", "value": false})).unwrap();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.root_overlay = Some(field.expand(10.0));
-    h.frames(2);
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frames(2);
-    let fonts = h.app.run("text.fonts", json!({})).unwrap();
-    assert_ne!(fonts[0]["family"], "Source Sans 3", "{fonts}");
-
-    h.host.borrow_mut().child_overlay = Some((viewport, field.expand(10.0)));
-    h.frames(2);
-    let covered = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), covered);
-
-    h.host.borrow_mut().child_overlay = None;
-    h.frame(vec![]);
-    h.host.borrow_mut().time += crate::widgets::WHEEL_STREAM_GAP;
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer + vec2(1.0, 0.0)),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_ne!(h.app.run("text.fonts", json!({})).unwrap(), covered);
-
-    h.host.borrow_mut().child_transparent_overlay = Some((viewport, field.expand(10.0)));
-    h.frames(2);
-    let covered = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), covered);
-
-    h.host.borrow_mut().child_transparent_overlay = None;
-    h.host.borrow_mut().child_pass_through_overlay = Some((viewport, field.expand(10.0)));
-    h.frames(2);
-    h.host.borrow_mut().time += crate::widgets::WHEEL_STREAM_GAP;
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer + vec2(2.0, 0.0)),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_ne!(h.app.run("text.fonts", json!({})).unwrap(), covered);
-}
-
-#[test]
-fn a_modal_blocks_font_wheel_input_in_a_floating_panel() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.app.ui.about = true;
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frames(2);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-    h.app.ui.about = false;
-    h.frames(2);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn wheel_stays_under_an_overlay_that_stops_painting() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.host.borrow_mut().child_transition_overlay = Some((viewport, field.expand(10.0), true));
-    h.frames(2);
-    let covered = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().child_transition_overlay = Some((viewport, field.expand(10.0), false));
-    h.frame(vec![]);
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), covered);
-}
-
-#[test]
-fn wheel_stays_under_an_empty_interactive_overlay() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.host.borrow_mut().child_empty_overlay = Some((viewport, field.expand(10.0)));
-    h.frames(2);
-    let covered = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), covered);
-}
-
-#[test]
-fn a_raised_overlay_blocks_the_next_font_wheel_event() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), false));
-    h.frames(2);
-    let field_layer = crate::font_menu::wheel_field_layer_for_test(&h.ctx, viewport, pointer).expect("the font field layer");
-    h.host.borrow_mut().child_raise_layer = Some((viewport, field_layer));
-    h.frame(vec![]);
-    h.host.borrow_mut().child_raise_layer = None;
-    let overlay_layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("Child raised overlay"));
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), true));
-    h.frame(vec![]);
-    let order = h.host.borrow().child_layer_order.get(&viewport).cloned().expect("child layer order");
-    let field_index = order.iter().position(|layer| *layer == field_layer).expect("font field in layer order");
-    let overlay_index = order.iter().position(|layer| *layer == overlay_layer).unwrap_or_else(|| panic!("overlay absent from {order:?}"));
-    assert!(field_index > overlay_index, "the font field must start above the overlay: {order:?}");
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), false));
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-        Event::PointerGone,
-    ]);
-    h.frame(vec![]);
-    let order = h.host.borrow().child_layer_order.get(&viewport).cloned().expect("child layer order");
-    let field_index = order.iter().position(|layer| *layer == field_layer).expect("font field in layer order");
-    let overlay_index = order.iter().position(|layer| *layer == overlay_layer).unwrap_or_else(|| panic!("overlay absent from {order:?}"));
-    assert!(overlay_index > field_index, "the overlay must finish above the font field: {order:?}");
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert!(
-        h.ctx.input_for(viewport, |input| input.raw.events.iter().any(|event| matches!(event, Event::MouseWheel { .. }))),
-        "the raised overlay must receive the wheel event"
-    );
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-    assert_eq!(h.ctx.input_for(viewport, |input| input.pointer.latest_pos()), None);
-}
-
-#[test]
-fn an_overlay_raised_with_the_wheel_event_does_not_change_the_font() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), false));
-    h.frames(2);
-    let field_layer = crate::font_menu::wheel_field_layer_for_test(&h.ctx, viewport, pointer).expect("the font field layer");
-    h.host.borrow_mut().child_raise_layer = Some((viewport, field_layer));
-    h.frame(vec![]);
-    h.host.borrow_mut().child_raise_layer = None;
-    h.frame(vec![]);
-    let overlay_layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("Child raised overlay"));
-    let order = h.host.borrow().child_layer_order.get(&viewport).cloned().expect("child layer order");
-    let field_index = order.iter().position(|layer| *layer == field_layer).expect("font field in layer order");
-    let overlay_index = order.iter().position(|layer| *layer == overlay_layer).expect("overlay in layer order");
-    assert!(field_index > overlay_index, "the font field must be above the overlay before the wheel event: {order:?}");
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), true));
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert!(
-        h.ctx.input_for(viewport, |input| input.raw.events.iter().any(|event| matches!(event, Event::MouseWheel { .. }))),
-        "the raised overlay must receive the wheel event"
-    );
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn a_closed_overlay_does_not_replay_its_wheel_into_the_panel() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), false));
-    h.frames(2);
-    let field_layer = crate::font_menu::wheel_field_layer_for_test(&h.ctx, viewport, pointer).expect("the font field layer");
-    h.host.borrow_mut().child_raise_layer = Some((viewport, field_layer));
-    h.frame(vec![]);
-    h.host.borrow_mut().child_raise_layer = None;
-    h.frame(vec![]);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), true));
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.host.borrow_mut().child_raise_overlay = None;
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert!(
-        !h.ctx.input_for(viewport, |input| input.raw.events.iter().any(|event| matches!(event, Event::MouseWheel { .. }))),
-        "a closed overlay cannot receive a later wheel event"
-    );
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn a_wheel_before_opening_a_floating_font_menu_changes_the_font() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-        Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
-        Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
-    ]);
-    h.frames(3);
-    assert_ne!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn a_delayed_wheel_does_not_change_a_font_field_that_moved() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(pointer),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    crate::font_menu::offset_wheel_fields_for_test(&h.ctx, viewport, vec2(300.0, 0.0));
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn wheel_events_on_both_sides_of_an_overlay_are_checked_separately() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let covered = pos2(field.min.x + 4.0, field.center().y);
-    let clear = pos2(field.max.x - 4.0, field.center().y);
-    let overlay = Rect::from_min_max(field.min - vec2(2.0, 2.0), pos2(field.center().x, field.max.y + 2.0));
-    assert!(covered.x < overlay.max.x && clear.x > overlay.max.x);
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, overlay, false));
-    h.frames(2);
-    let field_layer = crate::font_menu::wheel_field_layer_for_test(&h.ctx, viewport, clear).expect("the font field layer");
-    h.host.borrow_mut().child_raise_layer = Some((viewport, field_layer));
-    h.frame(vec![]);
-    h.host.borrow_mut().child_raise_layer = None;
-    h.frame(vec![]);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, overlay, true));
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(covered),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-        Event::PointerMoved(clear),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -1.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_ne!(h.app.run("text.fonts", json!({})).unwrap(), before);
-    assert_eq!(h.ctx.input_for(viewport, |input| input.pointer.latest_pos()), Some(clear));
-}
-
-#[test]
-fn a_wheel_stream_that_began_outside_a_floating_font_field_stays_outside() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let on = pos2(field.min.x + 4.0, field.center().y);
-    let off = pos2(field.min.x + 4.0, field.max.y + 60.0);
-    let turn = Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: vec2(0.0, -1.0),
-        phase: egui::TouchPhase::Move,
-        modifiers: Default::default(),
-        source: egui::MouseWheelSource::Unknown,
-    };
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(off), turn.clone(), Event::PointerMoved(on), turn]);
-    h.frames(3);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn a_wheel_stream_leaves_a_floating_font_field_that_an_overlay_covered_before_its_queued_turn() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    let turn = Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: vec2(0.0, -1.0),
-        phase: egui::TouchPhase::Move,
-        modifiers: Default::default(),
-        source: egui::MouseWheelSource::Unknown,
-    };
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), false));
-    h.frames(2);
-    let field_layer = crate::font_menu::wheel_field_layer_for_test(&h.ctx, viewport, pointer).expect("the font field layer");
-    let raise_field = |h: &mut Harness| {
-        h.host.borrow_mut().child_raise_layer = Some((viewport, field_layer));
-        h.frame(vec![]);
-        h.host.borrow_mut().child_raise_layer = None;
-        h.frame(vec![]);
-    };
-    raise_field(&mut h);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), true));
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(pointer), turn.clone()]);
-    h.frames(2);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before, "the overlay covered the field before its queued turn");
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, field.expand(10.0), false));
-    raise_field(&mut h);
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.push(turn);
-    h.frames(2);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before, "the stream left the field when the overlay covered it");
-}
-
-#[test]
-fn leaving_a_floating_font_field_resets_queued_fractional_wheel_input() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let inside = pos2(field.min.x + 4.0, field.center().y);
-    let outside = pos2(field.max.x + 500.0, field.center().y);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(inside),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -0.6),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-        Event::PointerMoved(outside),
-    ]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(inside),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -0.6),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn a_floating_wheel_turn_precedes_a_pointer_leave_in_the_menu_order() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    h.app.ui.recent_fonts = ["Source Sans 3", "Source Serif 4", "Inter"].map(str::to_string).into();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let inside = pos2(field.min.x + 4.0, field.center().y);
-    let outside = pos2(field.max.x + 500.0, field.center().y);
-    let wheel = Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: vec2(0.0, -1.0),
-        phase: egui::TouchPhase::Move,
-        modifiers: Default::default(),
-        source: egui::MouseWheelSource::Unknown,
-    };
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(inside), wheel.clone()]);
-    h.frame(vec![]);
-    h.frames(2);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap()[0]["family"], "Source Serif 4");
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([wheel, Event::PointerMoved(outside)]);
-    h.frame(vec![]);
-    h.frames(2);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap()[0]["family"], "Inter");
-}
-
-#[test]
-fn moving_under_an_overlay_resets_queued_fractional_font_wheel_input() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let covered = pos2(field.min.x + 4.0, field.center().y);
-    let clear = pos2(field.max.x - 4.0, field.center().y);
-    let overlay = Rect::from_min_max(field.min - vec2(2.0, 2.0), pos2(field.center().x, field.max.y + 2.0));
-    h.host.borrow_mut().child_raise_overlay = Some((viewport, overlay, true));
-    h.frames(2);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([
-        Event::PointerMoved(clear),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -0.6),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-        Event::PointerMoved(covered),
-        Event::PointerMoved(clear),
-        Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: vec2(0.0, -0.6),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-            source: egui::MouseWheelSource::Unknown,
-        },
-    ]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_eq!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn wheel_without_a_move_uses_the_floating_viewports_pointer() {
-    let mut h = Harness::new();
-    h.app.run("text.create", json!({"x": 30, "y": 50, "text": "Hi", "font": "Source Sans 3"})).unwrap();
-    let viewport = h.float("character");
-    let field = h
-        .host
-        .borrow()
-        .windows
-        .get(&viewport)
-        .and_then(|w| w.texts.iter().find(|(text, _)| text == "Source Sans 3").map(|(_, rect)| *rect))
-        .expect("the Character panel's font family field");
-    let pointer = pos2(field.min.x + 4.0, field.center().y);
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.push(Event::PointerMoved(pointer));
-    h.frame(vec![Event::PointerMoved(pos2(1200.0, 800.0))]);
-    h.app.run("text.create", json!({"x": 30, "y": 90, "text": "New", "font": "Source Sans 3"})).unwrap();
-    h.frames(2);
-    let before = h.app.run("text.fonts", json!({})).unwrap();
-    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.push(Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Line,
-        delta: vec2(0.0, -1.0),
-        phase: egui::TouchPhase::Move,
-        modifiers: Default::default(),
-        source: egui::MouseWheelSource::Unknown,
-    });
-    h.frame(vec![]);
-    h.frame(vec![]);
-    assert_ne!(h.app.run("text.fonts", json!({})).unwrap(), before);
-}
-
-#[test]
-fn floating_collapse_arrow_in_a_native_window_moves_the_group_to_the_rail() {
-    let mut h = Harness::new();
-    h.app.run("window.panel.float", json!({"panel": "layers", "group": true})).unwrap();
-    h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
-    h.frames(3);
-    let viewport = h.viewport("layers");
-    h.host.borrow_mut().focus = viewport;
-    let arrow = h.host.borrow().windows[&viewport]
-        .texts
-        .iter()
-        .find(|(text, _)| text == "»")
-        .map(|(_, rect)| rect.center())
-        .expect("the native floating header paints a collapse arrow");
-    for pressed in [true, false] {
-        h.host.borrow_mut().windows.get_mut(&viewport).unwrap().events.extend([Event::PointerMoved(arrow), button(arrow, pressed)]);
+fn a_native_appearance_windows_popovers_stay_open_when_their_window_takes_the_focus() {
+    for (role, opener) in [(Role::ColorWell, "Fill swatch"), (Role::Link, "Opacity:")] {
+        let mut h = Harness::new();
+        h.ctx.enable_accesskit();
+        h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+        h.app.run("select.all", json!({})).unwrap();
+        let viewport = h.float("appearance");
+        h.frames(2);
+        let at = h.control(viewport, role, opener).center();
+        let before: Vec<ViewportId> = h.host.borrow().windows.keys().copied().collect();
+        frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(&mut h, viewport, vec![button(at, false)]);
         h.frames(1);
+        let open = |h: &Harness| {
+            let panel = &h.app.ui.appearance_panel;
+            if opener == "Opacity:" { panel.popup_row.is_some() } else { panel.swatches_for.is_some() }
+        };
+        assert!(open(&h), "{opener} opens its popover");
+        let popup = h.host.borrow().windows.iter().find(|(id, w)| !before.contains(id) && w.visible).map(|(id, _)| *id);
+        let popup = popup.unwrap_or_else(|| panic!("{opener}'s popover shows in a popup window"));
+        // The OS gives a popup window that opens the focus.
+        h.host.borrow_mut().focus = popup;
+        for frame in 0..6 {
+            h.frames(1);
+            assert!(open(&h), "{opener}'s popover is still open {frame} frames after its window took the focus");
+        }
     }
+}
+
+/// In a floating Layers panel's OS window, which has no canvas, Down after a click on a selection square nudges the
+/// art, and with the preference on Delete after a click on a name deletes that row and leaves the selected art.
+#[test]
+fn a_native_layers_windows_keys_act_on_what_was_clicked_last() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let [a, b] = [("A", 10), ("B", 80)].map(|(name, x)| {
+        let id = h.app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 50, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        h.app.run("layer.setProps", json!({"ids": [id], "name": name})).unwrap();
+        vectorcraft_doc::NodeId(id)
+    });
+    h.app.run("select.none", json!({})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let click = |h: &mut Harness, role: Role, name: &str| {
+        let at = h.control(viewport, role, name).center();
+        frame_in(h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+        frame_in(h, viewport, vec![button(at, false)]);
+        h.frames(2);
+    };
+    let top = |h: &Harness| h.app.session.active().unwrap().doc.node(a).unwrap().geometric_bounds().unwrap().y0;
+
+    click(&mut h, Role::Button, "Select art of A");
+    let from = top(&h);
+    h.key_in(viewport, Key::ArrowDown);
+    let step = h.app.session.prefs.keyboard_increment;
+    assert!((top(&h) - from - step).abs() < 1e-6, "Down moves A by one increment, from {from} to {}", top(&h));
+
+    click(&mut h, Role::TreeItem, "B");
+    h.key_in(viewport, Key::Delete);
+    let doc = &h.app.session.active().unwrap().doc;
+    assert!(doc.node(b).is_none(), "Delete deletes the row clicked last");
+    assert!(doc.node(a).is_some(), "Delete leaves the selected art");
+
+    // A press in the document's own OS window is a press outside the panel.
+    let document = h.float_document();
+    click(&mut h, Role::TreeItem, "A");
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    let at = SCREEN.min + vec2(200.0, 200.0);
+    frame_in(&mut h, document, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, document, vec![button(at, false)]);
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "Delete is the canvas's again");
+}
+
+/// The window a Layers panel leaves keeps no keys of the last click in it: with the preference on, a panel docked by a
+/// command after a click on a name lets go of Delete.
+#[test]
+fn a_layers_panel_moved_to_another_window_lets_go_of_the_last_clicks_keys() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let id = h.app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap()["id"].clone();
+    h.app.run("layer.setProps", json!({"ids": [id], "name": "A"})).unwrap();
+    let layer = h.app.session.active().unwrap().doc.layers[0].id;
+    h.app.session.active_mut().unwrap().layers_open.set(layer, true);
+    h.app.run("prefs.set", json!({"key": "arrowKeysNudgeAfterLayersClick", "value": true})).unwrap();
+    let viewport = h.float("layers");
+    h.frames(2);
+    let at = h.control(viewport, Role::TreeItem, "A").center();
+    frame_in(&mut h, viewport, vec![Event::PointerMoved(at), button(at, true)]);
+    frame_in(&mut h, viewport, vec![button(at, false)]);
+    h.frames(2);
+    assert_eq!(h.app.ui.layers_ui.handed(), Some(true), "Delete is the rows'");
+    h.app.run("window.panel.dock", json!({"panel": "layers"})).unwrap();
+    h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
     h.frames(3);
-    let layout = layout_of(&h.app.ui);
-    assert!(floating_window(&layout, "layers").is_none());
-    assert_eq!(group_of(&layout, &"layers".into()), ["properties", "layers", "libraries"]);
-    assert!(["properties", "layers", "libraries"].iter().all(|p| in_iconic_column(&layout, p)));
-    let frames = h.host.borrow().windows[&viewport].frames;
+    assert!(panel_body_shown(&h.app, "layers"), "the dock shows the panel");
+    assert_eq!(h.app.ui.layers_ui.handed(), None, "the docked panel has none of the old window's keys");
+}
+
+/// While a dialog shows, the palette windows are hidden and leave the canvas uncovered.
+#[test]
+fn a_hidden_palette_window_does_not_cover_the_canvas() {
+    let mut h = Harness::new();
+    let (_, middle) = palette_over_canvas(&mut h);
+    crate::menus::invoke(&mut h.app, "view.rotate", json!({}));
+    h.frames(2);
+    assert!(h.app.any_dialog_open(), "the Rotate View dialog shows");
+    assert!(!os_window_at(&h.app, &h.ctx, middle), "a palette hidden behind a dialog covers nothing");
+    let ctx = h.app.ui_ctx.clone().expect("a frame ran");
+    let id = h.app.dialogs().expect("a window").with(|host| host.open_dialogs().last().map(|d| d.id)).expect("a dialog is open");
+    assert!(h.app.dialogs().expect("a window").with(|host| host.cancel_by_id(&ctx, id)), "the dialog took the answer");
+    crate::dialogs::host::pump(&mut h.app, &ctx);
+    // The palettes show again in the pass after the one that saw the dialog gone, which that pass asks for.
     h.frames(3);
-    assert_eq!(h.host.borrow().windows[&viewport].frames, frames, "the emptied palette is no longer rendered");
+    assert!(!h.app.any_dialog_open(), "the dialog closed");
+    assert!(os_window_at(&h.app, &h.ctx, middle), "the palette covers the canvas again once the dialog closes");
+}
+
+/// A palette closed by the OS in the pass that the OS also reports it moved keeps the moved
+/// placement as the place it reopens at.
+#[test]
+fn a_palette_closed_as_it_moves_remembers_the_move() {
+    let mut h = Harness::new();
+    let panel = "swatches";
+    let viewport = h.float(panel);
+    h.frames(3);
+    let start = h.host.borrow().windows[&viewport].rect;
+    let before = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(before, Some(start.min.into()), "the open palette's record holds where it is");
+    let moved = start.translate(start.size());
+    {
+        let mut host = h.host.borrow_mut();
+        let window = host.windows.get_mut(&viewport).unwrap();
+        window.rect = moved;
+        window.close_requested = true;
+    }
+    h.frame(vec![]);
+
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "the platform close takes the palette off the desktop");
+    let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(saved, Some(moved.min.into()), "the record holds the place the OS reported in the closing pass");
+}
+
+/// Discover's Escape request saves the native placement reported in the same pass.
+#[test]
+fn a_palette_that_requests_close_as_it_moves_remembers_the_move() {
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    let panel = crate::panels::discover::ID;
+    let viewport = h.float(panel);
+    let search = h.control(viewport, Role::TextInput, "Search").center();
+    for events in [vec![Event::PointerMoved(search)], vec![button(search, true)], vec![button(search, false)]] {
+        frame_in(&mut h, viewport, events);
+    }
+    h.key_in(viewport, Key::P);
+    assert_eq!(h.app.ui.discover.query, "p", "typing in the native search field updates Discover's query");
+    let start = h.host.borrow().windows[&viewport].rect;
+    let before = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(before, Some(start.min.into()), "the open palette's record holds its starting position");
+
+    let moved = start.translate(start.size());
+    h.host.borrow_mut().windows.get_mut(&viewport).unwrap().rect = moved;
+    let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame_in(&mut h, viewport, vec![escape]);
+
+    assert!(floating_window(layout_of(&h.app.ui), panel).is_none(), "Escape in Discover's search field closes the palette in the same frame");
+    let saved = h.app.ui.float_rects.get(panel).and_then(|saved| saved.native.as_ref()?.position());
+    assert_eq!(saved, Some(moved.min.into()), "the record holds the position the OS reported in the closing pass");
 }

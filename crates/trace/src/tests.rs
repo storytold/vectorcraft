@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 const BLACK: [u8; 4] = [0, 0, 0, 255];
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -16,7 +16,7 @@ fn disc(size: u32, cx: f64, cy: f64, r: f64) -> Raster {
 }
 
 /// Net filled area (outer contours positive, holes negative).
-fn net_area(p: &vectorcraft_geom::PathData) -> f64 {
+fn net_area(p: &craft_geom::PathData) -> f64 {
     p.subpaths.iter().map(|s| s.area()).sum()
 }
 
@@ -526,7 +526,7 @@ fn overlapping_charges_nothing_for_an_area_past_its_budget() {
         TraceParams { mode: Mode::Color, palette: Palette::Limited, colors: 4, noise: 0, method: Method::Overlapping, ..TraceParams::default() };
     let (whole, probe) = probed(layers::Probe::default(), || trace(&img, &params));
     assert_draws(&img, &whole, &[]);
-    assert!(probe.areas.iter().all(|a| a.2), "{:?}", probe.areas);
+    assert!(!probe.areas.is_empty() && probe.areas.iter().all(|a| a.2), "{:?}", probe.areas);
     // An area `j` followed in its round by a smaller one `k`: a budget just short of `j` refuses `j`, and leaves `k` room.
     let areas = &probe.areas;
     let pair = (0..areas.len()).find_map(|j| (j + 1..areas.len()).find(|&k| areas[k].0 == areas[j].0 && areas[k].1 < areas[j].1).map(|k| (j, k)));
@@ -716,11 +716,33 @@ fn a_cut_out_edge_in_grayscale_ties_by_its_gray() {
     let t = TRANSPARENT;
     let q = Quantized { labels: vec![0, 2, 1, t, t, t], palette: vec![[50, 50, 50], [150, 150, 150], [90, 90, 90]] };
     let mut gray = q.clone();
-    crate::quantize::settle_cut_edges(&mut gray, &img, true);
+    let marked = crate::quantize::settle_cut_edges(&mut gray, &img, true);
     assert_eq!(gray.palette.get(gray.labels[1] as usize), Some(&[50, 50, 50]));
+    assert_eq!(marked, [false, true, false, false, false, false], "the edge pixel is marked as a blend");
     let mut color = q;
     crate::quantize::settle_cut_edges(&mut color, &img, false);
     assert_eq!(color.palette.get(color.labels[1] as usize), Some(&[150, 150, 150]));
+}
+
+#[test]
+fn a_cut_out_edge_pixel_already_of_the_color_beside_it_is_marked_when_a_blend_of_it() {
+    // A semi-transparent dark red edge pixel between opaque red and blue pixels, already labeled red: it keeps red,
+    // and is marked as a blend for Noise. A purple one labeled red is a blend of neither pixel's color alone and is
+    // not marked.
+    for (edge, blend) in [([128, 0, 0, 192], true), ([128, 0, 128, 192], false)] {
+        let img = Raster::from_fn(3, 2, |x, y| match (x, y) {
+            (0, 0) => [255, 0, 0, 255],
+            (1, 0) => edge,
+            (2, 0) => [0, 0, 255, 255],
+            _ => [0, 0, 0, 0],
+        });
+        let t = TRANSPARENT;
+        let q = Quantized { labels: vec![0, 0, 1, t, t, t], palette: vec![[255, 0, 0], [0, 0, 255]] };
+        let mut settled = q.clone();
+        let marked = crate::quantize::settle_cut_edges(&mut settled, &img, false);
+        assert_eq!(settled, q, "{edge:?}");
+        assert_eq!(marked, [false, blend, false, false, false, false], "{edge:?}");
+    }
 }
 
 #[test]
@@ -761,8 +783,9 @@ fn a_thin_semi_transparent_outline_keeps_its_own_color() {
             let q = quantize(&img, &TraceParams { mode, colors: 3, ..TraceParams::default() });
             assert_ne!(q.labels[9 * 60 + 30], q.labels[30 * 60 + 30], "{mode:?}, alpha {alpha}: the outline has a color of its own");
             let mut settled = q.clone();
-            crate::quantize::settle_cut_edges(&mut settled, &img, mode == Mode::Grayscale);
+            let marked = crate::quantize::settle_cut_edges(&mut settled, &img, mode == Mode::Grayscale);
             assert_eq!(settled, q, "{mode:?}, alpha {alpha}");
+            assert!(!marked.contains(&true), "{mode:?}, alpha {alpha}: the outline is no blend of the square");
         }
     }
 }
@@ -798,9 +821,17 @@ fn a_library_of_many_repeated_swatches_is_read_once_per_color() {
         })
         .collect();
     let params = TraceParams { mode: Mode::Color, palette: Palette::DocumentLibrary, swatches, colors: 2, ..TraceParams::default() };
-    let start = std::time::Instant::now();
+    let distinct = 50_000;
+    let count = params.swatches.len();
+    quantize::LIBRARY_COMPARISONS.with(|n| n.set(0));
+    quantize::SWATCH_LOOKUPS.with(|n| n.set(0));
     let q = quantize(&img, &params);
-    assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    // Each swatch is looked up once to drop the repeats. The two colors of the picture are each
+    // compared with every distinct swatch once, and the image's few bins with the two swatches kept.
+    let lookups = quantize::SWATCH_LOOKUPS.with(|n| n.get());
+    assert!(lookups > 0 && lookups <= count, "{lookups} lookups for {count} swatches");
+    let comparisons = quantize::LIBRARY_COMPARISONS.with(|n| n.get());
+    assert!(comparisons > 0 && comparisons <= 2 * distinct + 1_000, "{comparisons} comparisons for {distinct} distinct swatches");
     assert_eq!(q.labels.len(), 2);
 }
 
@@ -881,11 +912,11 @@ fn snap_curves_to_lines_straightens_near_lines() {
 
 #[test]
 fn presets_resolve() {
-    assert_eq!(presets().len(), 15);
-    for n in PRESET_NAMES {
-        assert!(preset(n).is_some(), "{n}");
-    }
-    assert!(preset("[Default]").is_some());
+    // Every name resolves: `presets` leaves out a name `preset` does not know.
+    assert_eq!(PRESET_NAMES.len(), 15);
+    assert_eq!(presets().len(), PRESET_NAMES.len());
+    assert_eq!(preset("[Default]"), preset("Default"));
+    assert_eq!(preset(" Line Art "), preset("line art"));
     assert_eq!(preset("16 colors").unwrap().colors, 16);
     assert_eq!(preset("Shades of Gray").unwrap().mode, Mode::Grayscale);
     assert_eq!(preset("flat logo").unwrap().mode, Mode::Logo);
@@ -899,10 +930,10 @@ fn presets_have_their_paths_corners_and_noise() {
         ("High Fidelity Photo", 50.0, 50.0, 5),
         ("Low Fidelity Photo", 50.0, 50.0, 10),
         ("3 Colors", 50.0, 50.0, 15),
-        ("6 Colors", 50.0, 50.0, 15),
-        ("16 Colors", 50.0, 50.0, 15),
+        ("6 Colors", 50.0, 50.0, 8),
+        ("16 Colors", 50.0, 50.0, 8),
         ("Shades of Gray", 50.0, 50.0, 15),
-        ("Black and White Logo", 50.0, 75.0, 25),
+        ("Black and White Logo", 50.0, 75.0, 5),
         ("Sketched Art", 50.0, 50.0, 20),
         ("Silhouettes", 50.0, 50.0, 90),
         ("Line Art", 50.0, 75.0, 20),
@@ -922,6 +953,16 @@ fn presets_have_their_paths_corners_and_noise() {
 }
 
 #[test]
+fn high_fidelity_photo_traces_in_full_tone() {
+    // As many colors as the tones need, split until no color spans more than about 21 levels, as
+    // abutting shapes.
+    let p = preset("High Fidelity Photo").unwrap();
+    assert_eq!((p.palette, p.color_detail, p.method), (Palette::FullTone, 85.0, Method::Abutting));
+    // Low Fidelity Photo keeps its 20 colors.
+    assert_eq!(preset("Low Fidelity Photo").unwrap().palette, Palette::Limited);
+}
+
+#[test]
 fn params_json_roundtrip_and_partial() {
     let p = preset("6 Colors").unwrap();
     let v = serde_json::to_value(&p).unwrap();
@@ -932,6 +973,17 @@ fn params_json_roundtrip_and_partial() {
     assert_eq!(partial.threshold, 90);
     assert!(partial.ignore_white);
     assert_eq!(partial.mode, Mode::BlackAndWhite);
+}
+
+/// Saved settings can hold a key that is no setting, such as `enlarge`, which some test builds wrote.
+#[test]
+fn a_key_that_is_no_setting_is_left_out_of_saved_params() {
+    let p = preset("6 Colors").unwrap();
+    let mut saved = serde_json::to_value(&p).unwrap();
+    saved["enlarge"] = true.into();
+    let read: TraceParams = serde_json::from_value(saved).unwrap();
+    assert_eq!(read, p);
+    assert!(serde_json::to_value(&read).unwrap().get("enlarge").is_none());
 }
 
 #[test]
@@ -972,6 +1024,7 @@ fn timing_1000x1000_bw_under_300ms() {
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     eprintln!("1000x1000 B&W: {} paths, {} anchors in {ms:.1} ms", res.paths.len(), res.anchor_count());
     assert!(!res.paths.is_empty());
+    // test-lint: allow wall-clock an ignored timing run by hand with --release; 300 ms is the limit in its name
     assert!(ms < 300.0, "{ms} ms");
 }
 
@@ -1043,6 +1096,52 @@ fn a_watched_trace_counts_its_layers_and_stops_when_told() {
     // Stopped before the layers, and after the first.
     assert!(matches!(trace_watched(&img, &p, usize::MAX, &|_, _| false), Err(TraceError::Cancelled)));
     assert!(matches!(trace_watched(&img, &p, usize::MAX, &|done, _| done == 0), Err(TraceError::Cancelled)));
+}
+
+/// A trace made a part at a time finds its layers in the first part and traces one layer a part
+/// after it (all of them in the second part for Overlapping with Fills, which stacks them), and
+/// gives what one call gives, Auto Grouping, Logo mode and the anchor budget included.
+#[test]
+fn a_trace_made_a_part_at_a_time_matches_one_made_at_once() {
+    fn parts(img: &Raster, p: &TraceParams, max: usize) -> (usize, Result<TraceResult, TraceError>) {
+        let mut s = TraceSteps::new(std::sync::Arc::new(img.clone()), p.clone(), max);
+        let mut n = 0;
+        loop {
+            n += 1;
+            assert!(n < 1000, "the parts never end");
+            match s.step() {
+                Ok(None) => {}
+                Ok(Some(r)) => return (n, Ok(r)),
+                Err(e) => return (n, Err(e)),
+            }
+        }
+    }
+    let img = stripes(120, 8);
+    let overlapping =
+        TraceParams { mode: Mode::Color, colors: 16, noise: 1, method: Method::Overlapping, auto_grouping: true, ..TraceParams::default() };
+    // Overlapping with Fills traces its layers together: one part finds them, the next traces them.
+    for (p, layered) in [
+        (TraceParams { mode: Mode::Color, colors: 16, noise: 1, ..TraceParams::default() }, true),
+        (TraceParams { strokes: true, ..overlapping.clone() }, true),
+        (overlapping, false),
+    ] {
+        let at_once = trace_within(&img, &p, usize::MAX).unwrap();
+        let (n, made) = parts(&img, &p, usize::MAX);
+        assert_eq!(made.unwrap(), at_once, "{p:?}");
+        assert!(at_once.palette.len() > 1, "{} colors", at_once.palette.len());
+        assert!(if layered { n > 2 } else { n == 2 }, "{n} parts for {} colors, {p:?}", at_once.palette.len());
+    }
+    let logo = TraceParams { mode: Mode::Logo, ..TraceParams::default() };
+    let round = disc(64, 32.0, 32.0, 20.0);
+    let (n, made) = parts(&round, &logo, usize::MAX);
+    assert_eq!((n, made.unwrap()), (1, trace_within(&round, &logo, usize::MAX).unwrap()), "Logo mode is one part");
+    let p = TraceParams { mode: Mode::Color, colors: 16, noise: 1, ..TraceParams::default() };
+    let anchors = trace(&img, &p).anchor_count();
+    assert!(matches!(parts(&img, &p, anchors / 2).1, Err(TraceError::TooComplex { max }) if max == anchors / 2));
+    assert_eq!(parts(&img, &p, anchors).1.unwrap(), trace(&img, &p));
+    let mut done = TraceSteps::new(std::sync::Arc::new(Raster::from_fn(0, 0, |_, _| WHITE)), p, usize::MAX);
+    assert_eq!(done.step().unwrap(), Some(TraceResult::default()), "an empty image");
+    assert_eq!(done.step().unwrap(), None, "nothing after the result");
 }
 
 /// Layers traced in parallel come out in the same order every time: bottom (largest) first.
@@ -1123,7 +1222,7 @@ fn scaling_down_weighs_color_by_alpha() {
     // Opaque red and clear black columns, decoded from a PNG and scaled to fit as `decode_to_fit`
     // does: each scaled pixel covers a red and a clear one.
     let half_clear = Raster::from_fn(4, 2, |x, _| if x % 2 == 0 { RED } else { [0; 4] });
-    let decoded = image::load_from_memory(&half_clear.encode_png()).unwrap().into_rgba8();
+    let decoded = Raster::decode(&half_clear.encode_png()).unwrap();
     let fitted = Raster::fitted(&decoded, 2);
     assert_eq!((fitted.width, fitted.height), (2, 1));
     assert_eq!(fitted.rgba, [[200, 30, 30, 128]; 2].concat());
@@ -1190,12 +1289,14 @@ fn full_tone_follows_the_tones_the_image_has() {
 }
 
 #[test]
-fn automatic_traces_flat_art_with_its_colours_and_photos_in_full_tone() {
+fn automatic_traces_flat_art_with_its_colours_and_photos_in_continuous_tone() {
     let flat = palette(&flat_quads(), Palette::Automatic, 2, 50.0);
     assert_eq!(flat.len(), 4, "the four flat colours, whatever `colors` says: {flat:?}");
     assert!(flat.iter().any(|c| c[0] > 200 && c[1] < 60 && c[2] < 60), "red is one of them: {flat:?}");
     let tone = palette(&gradient(), Palette::Automatic, 2, 50.0);
-    assert_eq!(tone.len(), palette(&gradient(), Palette::FullTone, 2, 50.0).len(), "continuous tone: as Full Tone");
+    // Continuous tone: as many colors as the tones need, without Full Tone's least count.
+    let full = palette(&gradient(), Palette::FullTone, 2, 50.0);
+    assert!(tone.len() > 4 && tone.len() <= full.len(), "{} colors, {} in Full Tone", tone.len(), full.len());
 }
 
 #[test]
@@ -1267,7 +1368,7 @@ fn strokes(fills: bool) -> TraceParams {
 }
 
 /// Endpoints (first and last anchor) of each open subpath of the stroked paths.
-fn stroked(res: &TraceResult) -> Vec<(&TracedPath, &vectorcraft_geom::SubPath)> {
+fn stroked(res: &TraceResult) -> Vec<(&TracedPath, &craft_geom::SubPath)> {
     res.paths.iter().filter(|p| p.stroke.is_some()).flat_map(|p| p.path.subpaths.iter().map(move |s| (p, s))).collect()
 }
 
@@ -1363,7 +1464,7 @@ fn thin_features_of_a_wide_shape_are_strokes_and_its_body_a_fill() {
     assert!(b.x1 < 76.0 && b.y0 > 34.0, "the fill stays the disc: {b:?}");
     let lines = stroked(&res);
     assert_eq!(lines.len(), 2, "{:?}", lines.iter().map(|(p, s)| (p.stroke, s.anchors.len())).collect::<Vec<_>>());
-    let ends = |s: &vectorcraft_geom::SubPath| (s.anchors[0].p, s.anchors[s.anchors.len() - 1].p);
+    let ends = |s: &craft_geom::SubPath| (s.anchors[0].p, s.anchors[s.anchors.len() - 1].p);
     let (across, up) = if ends(lines[0].1).0.y.min(ends(lines[0].1).1.y) > 50.0 { (lines[0], lines[1]) } else { (lines[1], lines[0]) };
     // The arm across: its free end where the bar ends (less its cap), its other end at the disc, the
     // cap closing the join.
@@ -1409,7 +1510,199 @@ fn create_settings_parse_with_defaults() {
     let p: TraceParams = serde_json::from_value(serde_json::json!({ "strokes": true, "strokeWidth": 4 })).unwrap();
     assert!(p.fills && p.strokes && p.stroke_width == 4.0);
     let d = TraceParams::default();
-    assert!(d.fills && !d.strokes && d.stroke_width == 10.0);
+    assert!(d.fills && !d.strokes && d.stroke_width == 10.0 && !d.variable_width);
+}
+
+/// In a horizontal bar from x 20 to 180 about `y0`, `from` px wide at its left end and `to` at its right.
+fn bar(x: f64, y: f64, y0: f64, from: f64, to: f64) -> bool {
+    let width = from + (to - from) * (x - 20.0) / 160.0;
+    (20.0..180.0).contains(&x) && (y - y0).abs() <= width / 2.0
+}
+
+fn varying(stroke_width: f64) -> TraceParams {
+    TraceParams { variable_width: true, stroke_width, ..strokes(true) }
+}
+
+/// The width of `p` at each of its profile's positions, with the point of the path there.
+fn widths_along(p: &TracedPath) -> Vec<(Point, f64)> {
+    use craft_geom::ParamCurve;
+    let [sp] = p.path.subpaths.as_slice() else { panic!("one subpath: {:?}", p.path) };
+    let pts: Vec<Point> = (0..sp.segment_count()).flat_map(|i| (0..=200).map(move |k| sp.segment(i).eval(f64::from(k) / 200.0))).collect();
+    let mut along = vec![0.0];
+    for w in pts.windows(2) {
+        along.push(along[along.len() - 1] + w[0].distance(w[1]));
+    }
+    let length = along[along.len() - 1];
+    assert!(p.widths.len() >= 2 && p.widths[0].0 == 0.0 && p.widths[p.widths.len() - 1].0 == 1.0, "{:?}", p.widths);
+    assert!(p.widths.windows(2).all(|w| w[0].0 < w[1].0), "{:?}", p.widths);
+    let at = |t: f64| pts[along.partition_point(|&s| s < t * length).min(pts.len() - 1)];
+    p.widths.iter().map(|&(t, factor)| (at(t), factor * p.stroke.unwrap())).collect()
+}
+
+#[test]
+fn a_tapering_line_keeps_its_widths() {
+    let img = soft(200, 80, |x, y| bar(x, y, 40.0, 10.0, 2.0));
+    let one = trace(&img, &TraceParams { variable_width: false, ..varying(12.0) });
+    assert_eq!(one.paths.len(), 1);
+    assert!(one.paths[0].widths.is_empty() && (5.0..=7.0).contains(&one.paths[0].stroke.unwrap()), "{:?}", one.paths[0]);
+
+    let res = trace(&img, &varying(12.0));
+    assert_eq!(res.paths.len(), 1);
+    let along = widths_along(&res.paths[0]);
+    for &(at, width) in &along {
+        let drawn = 10.0 - 8.0 * (at.x - 20.0) / 160.0;
+        assert!((width - drawn).abs() < 0.8, "{width} px wide at {at:?}, drawn {drawn}");
+    }
+    let (first, last) = (along[0].1, along[along.len() - 1].1);
+    assert!(first.max(last) > 8.8 && first.min(last) < 2.8, "{first} … {last}");
+    assert!(res.paths[0].widths.iter().any(|w| w.1 == 1.0), "the stroke is as wide as the widest point");
+}
+
+#[test]
+fn a_line_of_one_width_traces_the_same_with_variable_width() {
+    let even = soft(200, 80, |x, y| bar(x, y, 40.0, 5.0, 5.0));
+    let ring = soft(120, 120, |x, y| ((x - 60.0).hypot(y - 60.0) - 40.0).abs() <= 3.0);
+    // At a corner, a row or column of pixels runs along the other side.
+    let square = soft(120, 120, |x, y| (35.3..=40.3).contains(&(x - 60.0).abs().max((y - 60.0).abs())));
+    let bend = soft(110, 120, |x, y| (20.0..=80.0).contains(&x) && ((y - 60.0).abs() - (80.0 - x) * 2.0 / 3.0).abs() <= 3.0);
+    // A wide line cut at a slant, whose corners lie far from its middle, and a tight curl with round ends.
+    let wide = soft(300, 220, |x, y| (30.0..=270.0).contains(&x) && (y - 50.0 - (x - 30.0) * 0.5).abs() <= 20.0);
+    let curl = soft(100, 100, |x, y| {
+        let angle = (y - 50.0).atan2(x - 50.0).clamp(-2.4, 2.4);
+        (x - 50.0 - 14.0 * angle.cos()).hypot(y - 50.0 - 14.0 * angle.sin()) <= 2.5
+    });
+    for (what, img, most) in
+        [("even", even, 12.0), ("ring", ring, 12.0), ("square", square, 12.0), ("bend", bend, 12.0), ("wide", wide, 60.0), ("curl", curl, 12.0)]
+    {
+        let res = trace(&img, &varying(most));
+        assert!(res.paths.iter().any(|p| p.stroke.is_some()) && res.paths.iter().all(|p| p.widths.is_empty()), "{what}: {:?}", res.paths);
+        assert_eq!(res, trace(&img, &TraceParams { variable_width: false, ..varying(most) }), "{what}");
+    }
+}
+
+#[test]
+fn a_line_beside_another_colour_has_one_width_with_variable_width() {
+    // A black line 4.5 px wide with white on both sides, then with red below it: level, and going
+    // down so little that the count of its pixels changes every 15 or 20.
+    for slope in [0.0, 1.0 / 30.0, 1.0 / 40.0] {
+        let img = Raster::from_fn(200, 80, |x, y| {
+            let below = f64::from(y) + 0.5 - 30.0 - slope * f64::from(x);
+            match x {
+                20..180 if (0.0..4.5).contains(&below) => BLACK,
+                100..180 if (4.5..30.0).contains(&below) => [220, 30, 30, 255],
+                _ => WHITE,
+            }
+        });
+        let res = trace(&img, &TraceParams { mode: Mode::Color, colors: 3, ..varying(12.0) });
+        let lines: Vec<_> = res.paths.iter().filter(|p| p.stroke.is_some()).collect();
+        assert_eq!(lines.len(), 1, "{:?}", res.paths);
+        assert!(lines[0].widths.is_empty(), "slope {slope}: {:?}", lines[0]);
+    }
+}
+
+#[test]
+fn shading_fading_and_close_lines_do_not_change_a_lines_width() {
+    let gray = |v: f64| [v.round() as u8, v.round() as u8, v.round() as u8, 255];
+    // A line 5 px wide, over shading in its right half that goes from gray to white below it.
+    let shaded = Raster::from_fn(200, 90, |x, y| match (x, y) {
+        (20..180, 40..45) => BLACK,
+        (100..180, 45..57) => gray(f64::from(140 + 10 * (y - 45)).min(255.0)),
+        _ => WHITE,
+    });
+    // A line 6 px wide whose ink fades from black to gray along it.
+    let faded = Raster::from_fn(200, 90, |x, y| if (20..180).contains(&x) && (40..46).contains(&y) { gray(f64::from(x - 20) * 0.6) } else { WHITE });
+    // A line 1.8 px wide with two more like it 1.2 px away along its right half.
+    let hatched = soft(200, 90, |x, y| {
+        (20.0..180.0).contains(&x)
+            && [(40.6, 20.0), (37.6, 100.0), (43.6, 100.0)].iter().any(|&(top, from)| x >= from && (top..top + 1.8).contains(&y))
+    });
+    for (name, img, count) in [("shaded", shaded, 1), ("faded", faded, 1), ("hatched", hatched, 3)] {
+        let res = trace(&img, &varying(12.0));
+        assert_eq!(res.paths.iter().filter(|p| p.stroke.is_some()).count(), count, "{name}: {:?}", res.paths);
+        assert!(res.paths.iter().all(|p| p.widths.is_empty()), "{name}: {:?}", res.paths);
+    }
+}
+
+#[test]
+fn a_blurred_taper_keeps_its_widths() {
+    // From 20 px wide to 12, with edges that fade over 10 px.
+    let img = Raster::from_fn(200, 80, |x, y| {
+        let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+        let inside = 10.0 - 4.0 * (x - 20.0) / 160.0 - (y - 40.0).abs();
+        let ink = if (20.0..180.0).contains(&x) { (0.5 + inside / 10.0).clamp(0.0, 1.0) } else { 0.0 };
+        let v = (255.0 * (1.0 - ink)).round() as u8;
+        [v, v, v, 255]
+    });
+    let res = trace(&img, &varying(30.0));
+    assert_eq!(res.paths.len(), 1);
+    for (at, width) in widths_along(&res.paths[0]) {
+        let drawn = 20.0 - 8.0 * (at.x - 20.0) / 160.0;
+        assert!((width - drawn).abs() < 1.2, "{width} px wide at {at:?}, drawn {drawn}");
+    }
+}
+
+#[test]
+fn a_broad_slanted_drop_keeps_its_wide_end() {
+    // Discs from 25 px in radius to 1, along 110 px at 40 degrees.
+    let (sin, cos) = 40f64.to_radians().sin_cos();
+    let img = soft(180, 160, |x, y| {
+        let (dx, dy) = (x - 45.0, y - 45.0);
+        let (s, off) = (dx * cos + dy * sin, dy * cos - dx * sin);
+        // (The nearest edge lies a little toward the narrow end.)
+        let s = (s + off.abs() * 24.0 / 110.0).clamp(0.0, 110.0);
+        (dx - s * cos).hypot(dy - s * sin) <= 25.0 - 24.0 * s / 110.0
+    });
+    let res = trace(&img, &varying(100.0));
+    assert_eq!(res.paths.len(), 1);
+    let widths = widths_along(&res.paths[0]);
+    let (narrow, wide) = widths.iter().fold((f64::MAX, 0.0f64), |(lo, hi), w| (lo.min(w.1), hi.max(w.1)));
+    assert!((44.0..=56.0).contains(&wide) && narrow < 6.0, "{narrow} to {wide}");
+}
+
+#[test]
+fn a_bridge_between_varying_lines_keeps_its_own_width() {
+    // Two bars that taper from 9 px wide to 3, joined by a bridge 4 px wide and 12 long.
+    let img = soft(200, 90, |x, y| bar(x, y, 30.0, 9.0, 3.0) || bar(x, y, 48.0, 9.0, 3.0) || ((x - 100.0).abs() <= 2.0 && (30.0..48.0).contains(&y)));
+    let res = trace(&img, &varying(12.0));
+    let bridge: Vec<_> = res.paths.iter().filter(|p| p.path.bounds().unwrap().width() < 20.0).collect();
+    assert_eq!((res.paths.len(), bridge.len()), (5, 1), "{:?}", res.paths);
+    assert!(bridge[0].widths.is_empty() && (3.4..=4.6).contains(&bridge[0].stroke.unwrap()), "{:?}", bridge[0]);
+}
+
+#[test]
+fn a_ring_that_swells_keeps_its_widths_around() {
+    // From 5 px wide on the right to 11 on the left.
+    let img = soft(120, 120, |x, y| (x - 60.0).hypot(y - 60.0) <= 40.0 && (x - 63.0).hypot(y - 60.0) >= 32.0);
+    let res = trace(&img, &TraceParams { ignore_white: true, ..varying(14.0) });
+    let lines: Vec<_> = res.paths.iter().filter(|p| p.stroke.is_some()).collect();
+    assert_eq!(lines.len(), 1, "{:?}", res.paths);
+    assert!(lines[0].path.subpaths[0].closed);
+    assert_eq!(lines[0].widths[0].1, lines[0].widths[lines[0].widths.len() - 1].1, "the ends of a closed path meet");
+    for (at, width) in widths_along(lines[0]) {
+        // (The ring's middle runs along a circle about x 61.5.)
+        let drawn = 8.0 - 3.0 * (at.x - 61.5) / 36.0;
+        assert!((width - drawn).abs() < 1.0, "{width} px wide at {at:?}, drawn {drawn}");
+    }
+}
+
+#[test]
+fn lines_that_meet_and_vary_are_a_path_each() {
+    // A tapering bar with an even stem down from its middle.
+    let img = soft(200, 120, |x, y| bar(x, y, 30.0, 9.0, 3.0) || ((x - 100.0).abs() <= 2.0 && (30.0..100.0).contains(&y)));
+    let one = trace(&img, &TraceParams { variable_width: false, ..varying(12.0) });
+    assert_eq!((one.paths.len(), one.paths[0].path.subpaths.len()), (1, 3), "{:?}", one.paths);
+
+    let res = trace(&img, &varying(12.0));
+    assert_eq!(res.paths.len(), 3, "{:?}", res.paths);
+    let stem: Vec<_> = res.paths.iter().filter(|p| p.path.bounds().unwrap().y1 > 80.0).collect();
+    assert_eq!(stem.len(), 1);
+    assert!(stem[0].widths.is_empty() && (3.4..=4.6).contains(&stem[0].stroke.unwrap()), "{:?}", stem[0]);
+    for p in res.paths.iter().filter(|p| p.path.bounds().unwrap().y1 <= 80.0) {
+        for (at, width) in widths_along(p) {
+            let drawn = 9.0 - 6.0 * (at.x - 20.0) / 160.0;
+            assert!((width - drawn).abs() < 1.0, "{width} px wide at {at:?}, drawn {drawn}");
+        }
+    }
 }
 
 #[test]
@@ -1426,9 +1719,14 @@ fn create_strokes_survives_noise_and_tiny_images() {
     for img in [noise, Raster::from_fn(1, 1, |_, _| BLACK), Raster::from_fn(3, 2, |x, _| if x == 1 { BLACK } else { WHITE })] {
         for (fills, width) in [(true, 1.0), (false, 4.0), (true, 100.0)] {
             for noise in [0, 1, 4] {
-                let p = TraceParams { strokes: true, fills, stroke_width: width, noise, ..TraceParams::default() };
-                for t in trace(&img, &p).paths {
-                    assert!(t.stroke.is_none_or(|w| w.is_finite() && w >= 0.25), "{:?}", t.stroke);
+                for variable_width in [false, true] {
+                    let p = TraceParams { strokes: true, fills, stroke_width: width, variable_width, noise, ..TraceParams::default() };
+                    for t in trace(&img, &p).paths {
+                        assert!(t.stroke.is_none_or(|w| w.is_finite() && w >= 0.25), "{:?}", t.stroke);
+                        assert!(t.widths.is_empty() || (variable_width && t.path.subpaths.len() == 1), "{t:?}");
+                        assert!(t.widths.iter().all(|w| w.1 > 0.0 && w.1 <= 1.0), "{:?}", t.widths);
+                        assert!(t.widths.windows(2).all(|w| w[0].0 < w[1].0), "{:?}", t.widths);
+                    }
                 }
             }
         }
@@ -1564,8 +1862,8 @@ fn soft(w: u32, h: u32, inside: impl Fn(f64, f64) -> bool) -> Raster {
 }
 
 /// Points along every curve of `p`.
-fn along(p: &vectorcraft_geom::PathData) -> Vec<Point> {
-    use vectorcraft_geom::ParamCurve;
+fn along(p: &craft_geom::PathData) -> Vec<Point> {
+    use craft_geom::ParamCurve;
     p.subpaths
         .iter()
         .flat_map(|sp| (0..sp.segment_count()).flat_map(move |i| (0..16).map(move |k| sp.segment(i).eval(f64::from(k) / 16.0))))
@@ -1581,7 +1879,7 @@ fn an_anti_aliased_disc_is_traced_to_a_fraction_of_a_pixel() {
     assert!(off < 0.12, "{off} px off the circle");
     // Smooth all the way round, with a handful of anchors.
     assert!(res.paths[0].path.anchor_count() <= 8, "{} anchors", res.paths[0].path.anchor_count());
-    assert!(res.paths[0].path.subpaths[0].anchors.iter().all(|a| a.kind == vectorcraft_geom::AnchorKind::Smooth));
+    assert!(res.paths[0].path.subpaths[0].anchors.iter().all(|a| a.kind == craft_geom::AnchorKind::Smooth));
 }
 
 #[test]
@@ -1688,6 +1986,56 @@ fn jitter(x: u32, y: u32, salt: u32) -> f64 {
     v = v.wrapping_mul(0x2C1B_3C6D);
     v ^= v >> 12;
     f64::from(v & 0xFFFF) / 32768.0 - 1.0
+}
+
+#[test]
+fn full_tone_keeps_more_of_a_noisy_ramps_tones() {
+    // Gray to green with grain: Full Tone's neighboring tones are close in RGB and mixed along
+    // their borders, and still look different.
+    let img = Raster::from_fn(256, 96, |x, y| {
+        let v = |k: u32, base: f64, slope: f64| (base + slope * f64::from(x) + 8.0 * jitter(x, y, k)).round().clamp(0.0, 255.0) as u8;
+        [v(0, 100.0, 0.0), v(1, 40.0, 0.7), v(2, 100.0, 0.0), 255]
+    });
+    let params = TraceParams { mode: Mode::Color, palette: Palette::FullTone, color_detail: 85.0, ..TraceParams::default() };
+    // Median cut gives at least 85 (one per step of Color detail). Merging the ones that look alike
+    // leaves 6 (one per 30 or so levels of the ramp); merging close RGB colors would leave 4.
+    let n = quantize(&img, &params).palette.len();
+    assert!(n >= 6, "{n} tones");
+    // Automatic traces continuous tone without Full Tone's least count and keeps merging close RGB colors.
+    let automatic = quantize(&img, &TraceParams { palette: Palette::Automatic, ..params }).palette.len();
+    assert!(automatic < n, "{automatic} tones with Automatic, {n} with Full Tone");
+}
+
+#[test]
+fn full_tone_traces_a_noisy_dark_ground_like_a_light_one() {
+    // A gray ground with up to 8 levels of grain a channel. The same grain lies farther apart in
+    // Oklab in a dark gray than in a light one; the dark ground still takes about as many colors
+    // and shapes as the light one (32 and 53 against 31 and 52 when measured).
+    let ground = |gray: f64| {
+        let img = Raster::from_fn(192, 128, |x, y| {
+            let c = |k: u32| (gray + 8.0 * jitter(x, y, k)).round().clamp(0.0, 255.0) as u8;
+            [c(0), c(1), c(2), 255]
+        });
+        trace(&img, &preset("High Fidelity Photo").unwrap())
+    };
+    let (dark, light) = (ground(28.0), ground(200.0));
+    assert!(dark.palette.len() <= light.palette.len() + 2, "{} colors dark, {} light", dark.palette.len(), light.palette.len());
+    assert!(dark.paths.len() <= light.paths.len() + 6, "{} shapes dark, {} light", dark.paths.len(), light.paths.len());
+}
+
+#[test]
+fn full_tone_merges_a_flat_colors_compression_blocks() {
+    // Three flat colors stored in 8 × 8 blocks, each block off by up to 8 levels a channel, with a
+    // little grain: the blocks of one color look alike and are mixed in patches, so each flat
+    // color traces as one shape in Full Tone too, not as squares of near colors.
+    let bases = [[200.0, 150.0, 120.0], [70.0, 120.0, 190.0], [40.0, 90.0, 40.0]];
+    let img = Raster::from_fn(192, 128, |x, y| {
+        let base: [f64; 3] = bases[(x / 64) as usize];
+        let c = |k: u32| (base[k as usize] + 8.0 * jitter(x / 8, y / 8, k) + 1.5 * jitter(x, y, k + 7)).round().clamp(0.0, 255.0) as u8;
+        [c(0), c(1), c(2), 255]
+    });
+    let res = trace(&img, &preset("High Fidelity Photo").unwrap());
+    assert_eq!((res.palette.len(), res.paths.len()), (3, 3), "{:?}", res.palette);
 }
 
 /// Three flat colours (a navy field, a yellow disc, a green bar) drawn anti-aliased, with `noise`
@@ -1900,7 +2248,7 @@ fn wavy_bands() -> Raster {
 /// the square, of the point's [`wavy_u`] less the mean of its stretch (the points in a row along
 /// one curve), over stretches that run at least 30 px down the image. Also returns their number.
 fn contour_spread(res: &TraceResult) -> (f64, usize) {
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
     let [l, t, r, b] = WAVY_SQUARE;
     let away = |p: Point| p.x > 6.0 && p.x < 250.0 && p.y > 6.0 && p.y < 122.0 && !(p.x > l - 6.0 && p.x < r + 6.0 && p.y > t - 6.0 && p.y < b + 6.0);
     let mut stretches: Vec<Vec<Point>> = vec![];
@@ -1928,7 +2276,9 @@ fn contour_spread(res: &TraceResult) -> (f64, usize) {
 
 #[test]
 fn the_borders_of_a_gradients_bands_follow_its_contours() {
-    let res = trace(&wavy_bands(), &sixteen_colors());
+    // At the Noise this test was written for: at 16 Colors' Noise 8 the 6 levels of noise leave more
+    // small regions along the borders.
+    let res = trace(&wavy_bands(), &TraceParams { noise: 15, ..sixteen_colors() });
     // The square's sides are edges: it keeps its four corners.
     let [l, t, r, b] = WAVY_SQUARE;
     let square = res.paths.iter().find(|p| p.color.iter().all(|&c| c < 40)).expect("the dark square");
@@ -1936,7 +2286,7 @@ fn the_borders_of_a_gradients_bands_follow_its_contours() {
         square.path.subpaths[0]
             .anchors
             .iter()
-            .filter(|a| a.kind == vectorcraft_geom::AnchorKind::Corner)
+            .filter(|a| a.kind == craft_geom::AnchorKind::Corner)
             .map(|a| a.p.distance(corner))
             .fold(f64::MAX, f64::min)
     });
@@ -1988,7 +2338,7 @@ fn a_nearly_flat_dark_ground_keeps_one_color() {
 
 #[test]
 fn a_noisy_gradient_keeps_its_tones_without_specks() {
-    // Tones 0–255 across with noise larger than High Fidelity Photo's 64 steps are apart.
+    // Tones 0–255 across with up to 5 levels of noise a channel.
     let img = Raster::from_fn(256, 96, |x, y| {
         let c = |k: u32| (f64::from(x) + 5.0 * jitter(x, y, k)).round().clamp(0.0, 255.0) as u8;
         [c(0), c(1), c(2), 255]
@@ -2174,8 +2524,9 @@ fn small_accents_of_other_colors_leave_a_tinted_photo_continuous_tone() {
     }
 }
 
-/// `img` saved as a JPEG of `quality` and read back.
-fn through_jpeg(img: &Raster, quality: u8) -> Raster {
+/// `img` saved as a JPEG of `quality` and read back. The `image` crate's encoder stays the fixture:
+/// `a_jpegs_blocks_are_not_traced_as_steps` measures block artifacts, which differ by encoder.
+pub(crate) fn through_jpeg(img: &Raster, quality: u8) -> Raster {
     let rgb: Vec<u8> = img.rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
     let mut bytes = vec![];
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
@@ -2452,7 +2803,7 @@ fn stacked_layers_go_by_lightness_and_leave_ignored_white_alone() {
 }
 
 /// The cubic pieces of a path: (from, handle, handle, to).
-fn pieces_of(p: &vectorcraft_geom::PathData) -> Vec<[Point; 4]> {
+fn pieces_of(p: &craft_geom::PathData) -> Vec<[Point; 4]> {
     p.subpaths
         .iter()
         .flat_map(|sp| {
@@ -2500,6 +2851,22 @@ fn abutting_regions_share_one_curve_along_their_edge() {
         }
     }
     assert!(shared >= 12, "{shared} shared curves");
+}
+
+/// Threads that the system does not start leave no item out: the ones that start take them all, and the calling thread
+/// does when none starts.
+#[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
+#[test]
+fn items_of_threads_that_do_not_start_are_still_mapped() {
+    use std::thread::{Builder, current};
+    let caller = current().id();
+    let items: Vec<usize> = (0..40).collect();
+    for started in [0, 2] {
+        // (No system has room for a stack this large.)
+        let worker = |k: usize| if k < started { Builder::new() } else { Builder::new().stack_size(1 << 62) };
+        let mapped = crate::layers::map_on_workers(4, worker, &items, |i| (i * i, current().id() == caller));
+        assert_eq!(mapped, items.iter().map(|i| (i * i, started == 0)).collect::<Vec<_>>(), "{started} of 4 threads start");
+    }
 }
 
 #[test]
@@ -3177,6 +3544,7 @@ fn raising_noise_only_merges_whole_regions() {
             let mut labels = original.clone();
             denoise(&mut labels, 7, 7, noise);
             for region in &previous {
+                // test-lint: allow all-unguarded region[0] panics on an empty region
                 assert!(region.iter().all(|&i| labels[i] == labels[region[0]]), "case {case}, noise {noise}: split {region:?}");
             }
             for (before, after) in original.iter().zip(&labels) {
@@ -4020,6 +4388,7 @@ fn noise_keeps_a_kept_rare_colours_regions_but_not_its_specks() {
     denoise(&mut a, w, h, 16);
     quantize::denoise_keeping(&mut b, w, h, 16, &[]);
     assert_eq!(a, b);
+    // test-lint: allow all-unguarded a holds the label of each of the w by h pixels
     assert!(a.iter().all(|&v| v == 0));
 }
 
@@ -4033,4 +4402,75 @@ fn a_gif_frame_larger_than_its_screen_is_refused_before_decoding() {
     gif.extend([2, 1, 0, 0, 0x3B]);
     assert!(matches!(Raster::decode(&gif), Err(TraceError::TooLarge { .. })), "{:?}", Raster::decode(&gif).err());
     assert!(matches!(Raster::decode_to_fit(&gif), Err(TraceError::TooLarge { .. })));
+    assert!(matches!(decode_alpha(&gif), Err(TraceError::TooLarge { .. })));
+}
+
+// Synthetic PNG chunks for transparency/orientation regression fixtures.
+fn png_test_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend(kind);
+    out.extend(data);
+    let mut crc = !0u32;
+    for &b in &out[4..] {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { 0xedb8_8320 ^ (crc >> 1) } else { crc >> 1 };
+        }
+    }
+    out.extend((!crc).to_be_bytes());
+    out
+}
+
+#[test]
+fn alpha_decode_keeps_rgb_and_grayscale_png_transparency_keys() {
+    use craft_image_codecs::{ChannelLayout, Format, Image};
+    for (layout, samples, key) in
+        [(ChannelLayout::Rgb, vec![10, 20, 30, 40, 50, 60], vec![0, 10, 0, 20, 0, 30]), (ChannelLayout::Gray, vec![10, 40], vec![0, 10])]
+    {
+        let image = Image::from_u8(2, 1, layout, samples).unwrap();
+        let mut png = craft_image_codecs::encode(&image, Format::Png, &Default::default()).unwrap();
+        // A transparency key precedes IDAT, immediately after the IHDR chunk.
+        png.splice(33..33, png_test_chunk(b"tRNS", &key));
+        assert_eq!(decode_alpha(&png).unwrap(), Some((2, 1, vec![0, 255])));
+    }
+}
+
+#[test]
+fn trace_and_alpha_keep_stored_pixels_with_exif_orientation() {
+    use craft_image_codecs::{ChannelLayout, Format, Image};
+    // Little-endian TIFF IFD containing Orientation=6 (90 degrees clockwise).
+    let exif = [b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
+    let raster = Raster::from_fn(3, 2, |x, y| [x as u8 * 60, y as u8 * 90, 17, (x + 3 * y) as u8 * 40]);
+    let mut png = raster.encode_png();
+    png.splice(33..33, png_test_chunk(b"eXIf", &exif));
+    for actual in [Raster::decode(&png).unwrap(), Raster::decode_to_fit(&png).unwrap()] {
+        assert_eq!((actual.width, actual.height), (3, 2));
+        assert_eq!(actual.rgba, raster.rgba);
+    }
+    assert_eq!(decode_alpha(&png).unwrap(), Some((3, 2, raster.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect())));
+
+    let image =
+        Image::from_u8(3, 2, ChannelLayout::Rgb, raster.rgba.as_chunks::<4>().0.iter().flat_map(|p| p[..3].iter().copied()).collect()).unwrap();
+    let mut jpeg = craft_image_codecs::encode(&image, Format::Jpeg, &Default::default()).unwrap();
+    let expected = Raster::decode(&jpeg).unwrap();
+    let mut app1 = vec![0xff, 0xe1];
+    app1.extend(((exif.len() + 8) as u16).to_be_bytes());
+    app1.extend(b"Exif\0\0");
+    app1.extend(exif);
+    jpeg.splice(2..2, app1);
+    for actual in [Raster::decode(&jpeg).unwrap(), Raster::decode_to_fit(&jpeg).unwrap()] {
+        assert_eq!((actual.width, actual.height), (3, 2));
+        assert_eq!(actual.rgba, expected.rgba);
+    }
+}
+
+#[test]
+fn alpha_rejects_oversized_png_before_decoding() {
+    assert!(matches!(decode_alpha(&png_header(30_000, 30_000)), Err(TraceError::TooLarge { .. })));
+    assert!(matches!(decode_alpha(&png_header(64, 64)), Err(TraceError::Decode(_))));
+    let mut deep = png_header(7000, 6000);
+    deep[24] = 16;
+    let ihdr = png_test_chunk(b"IHDR", &deep[16..29]);
+    deep.splice(8..33, ihdr);
+    assert!(matches!(decode_alpha(&deep), Err(TraceError::TooLarge { .. })));
 }

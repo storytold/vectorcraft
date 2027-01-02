@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::{
@@ -14,7 +15,6 @@ use vectorcraft_doc::live::{
     GradientMesh, MeshAppearance, PreserveShape, Spine,
 };
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Vec2};
 
 use super::edit::selected_roots;
 use super::expand::gradient_sampler;
@@ -29,8 +29,14 @@ mod commands;
 mod common;
 mod envelope;
 mod mesh;
+#[cfg(test)]
+mod selected_tests;
 
-pub(crate) use blend::expand_blends;
+pub(crate) use blend::{TOO_MANY_BLEND_OBJECTS, expand_blends, with_baked_blends};
 pub use commands::specs;
-pub(super) use common::fix_ids;
-pub(super) use envelope::expand_envelopes_under;
+pub(super) use common::{fix_ids, in_knockout_group};
+pub(super) use envelope::{
+    ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, carry_look, envelopes_under, expand_envelopes, reshaped_envelopes_under,
+};
+pub(crate) use mesh::{ExpandedMeshes, MeshCreate, MeshExpansion, check_mesh_document_budget, expand_mesh, overlap_unwrapped_pieces, set_mesh};
+pub(super) use mesh::{is_top_object, listed_points, move_points, point_items as mesh_point_items, remove_points as remove_mesh_points};

@@ -8,6 +8,8 @@
 //! editing one adds a copy to the document under the default's name, and from then on that copy is
 //! the filter of that name. Deleting the copy lists the default again.
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, SvgFilter};
 use vectorcraft_render::effects::svg_filter::defaults::{DEFAULT_FILTERS, default_filter};
@@ -17,7 +19,7 @@ use super::fileio::{absolute_path, read_file_head};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, text_param};
 
 /// The largest SVG file Import SVG Filter reads.
-const MAX_IMPORT_BYTES: usize = 16 << 20;
+pub const MAX_IMPORT_BYTES: usize = 16 << 20;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -35,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New SVG Filter",
             [],
             None,
-            "{xml: one SVG <filter> element (its id is its name; 1..64 primitives; at most 64 KB), replace?: the name of the filter it replaces and keeps (Edit SVG Filter)} add an SVG filter to the document, after the others, or replace one, as one undo step; every object whose svg.filter effect names it draws with the new definition; a name another filter of the document has is refused and a document holds at most 64 filters; replace with the name of a default filter the document does not hold adds the edited copy to the document under that name, and code equal to the default's adds nothing; a new filter may take a default's name, and then stands in its place → {name, filters}",
+            "{xml: one SVG <filter> element (its id is its name; 1..64 primitives; at most 64 KB without its images, whose data URLs take at most 1 MB together), replace?: the name of the filter it replaces and keeps (Edit SVG Filter)} add an SVG filter to the document, after the others, or replace one, as one undo step; every object whose svg.filter effect names it draws with the new definition; a name another filter of the document has is refused and a document holds at most 64 filters; replace with the name of a default filter the document does not hold adds the edited copy to the document under that name, and code equal to the default's adds nothing; a new filter may take a default's name, and then stands in its place → {name, filters}",
             has_doc,
             define
         ),
@@ -53,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import SVG Filter…",
             [],
             None,
-            "{path?|svg?} add the <filter> elements of an SVG file (at most 16 MB; not SVGZ; its first 256 filters) or of SVG text to the document's SVG filters, as one undo step; a filter whose name the document already has, and one svgFilter.define would refuse, is left out; objects whose effect names an added filter draw with it → {added: [names…], skipped: count, filters}",
+            "{path?|svg?|dataBase64?} add the <filter> elements of an SVG file (at most 16 MB; not SVGZ; its first 256 filters), SVG text or base64-encoded file bytes to the document's SVG filters, as one undo step; file bytes keep their UTF-8, BOM-marked UTF-16 or declared ISO 8859-1 encoding. A filter whose name the document already has, and one svgFilter.define would refuse, is left out; objects whose effect names an added filter draw with it → {added: [names…], skipped: count, filters}",
             has_doc,
             import
         ),
@@ -62,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply SVG Filter",
             [],
             None,
-            "{name, ids?|id?, item?, index?} apply the document's SVG filter `name`, or the default filter of that name when the document holds none (svgFilter.list), to ids or the selection as a live svg.filter effect, as one undo step, like effect.apply → {ids, index, item}; with index, the filter takes the place of the applied svg.filter effect at index of item, like effect.setParams → {ids}; a default is copied into the document in the same undo step, which is refused when the document already holds 64 filters",
+            "{name, ids?|id?, item?, index?, aligned?: bool} apply the document's SVG filter `name`, or the default filter of that name when the document holds none (svgFilter.list), to ids or the selection as a live svg.filter effect, as one undo step, like effect.apply → {ids, index, item}; with index, the filter takes the place of the applied svg.filter effect at index of item, like effect.setParams → {ids}; aligned: index and item are rows of one object's stack, and the filter replaces the effects that effect.setParams with aligned would edit: docs/mcp.md (without index, as in effect.apply); without it, each object's effect at index is replaced; a default is copied into the document in the same undo step, which is refused when the document already holds 64 filters",
             has_doc,
             apply
         ),
@@ -197,13 +199,19 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "filters": filters_json(&s.doc()?.doc) }))
 }
 
-/// The bytes of `p`'s `path` (an SVG file, read up to [`MAX_IMPORT_BYTES`]) or `svg`.
-fn import_bytes(p: &Value, cmd: &str) -> Result<Vec<u8>> {
-    let bytes = match (text_param(p, "path", cmd)?, text_param(p, "svg", cmd)?) {
+/// The bytes of `p`'s `path`, `svg` text or `dataBase64`, up to [`MAX_IMPORT_BYTES`]. Inline SVG borrows its UTF-8 bytes.
+fn import_bytes<'a>(p: &'a Value, cmd: &str) -> Result<Cow<'a, [u8]>> {
+    let bytes = match (text_param(p, "path", cmd)?, text_param(p, "svg", cmd)?, text_param(p, "dataBase64", cmd)?) {
         // One byte past the cap is enough to refuse the file below.
-        (Some(path), _) => read_file_head(&absolute_path(path), MAX_IMPORT_BYTES + 1)?,
-        (None, Some(svg)) => svg.as_bytes().to_vec(),
-        _ => return Err(bad(cmd, "give `path`, an SVG file, or `svg`, SVG text")),
+        (Some(path), _, _) => Cow::Owned(read_file_head(&absolute_path(path), MAX_IMPORT_BYTES + 1)?),
+        (None, Some(svg), _) => Cow::Borrowed(svg.as_bytes()),
+        (None, None, Some(encoded)) => {
+            if vectorcraft_format::base64_decoded_len(encoded) > MAX_IMPORT_BYTES as u64 {
+                return Err(bad(cmd, format!("the SVG file is larger than {MAX_IMPORT_BYTES} bytes")));
+            }
+            Cow::Owned(vectorcraft_format::base64_decode(encoded).ok_or_else(|| bad(cmd, "bad dataBase64"))?)
+        }
+        _ => return Err(bad(cmd, "give `path`, an SVG file, `svg`, SVG text, or `dataBase64`, file bytes")),
     };
     if bytes.len() > MAX_IMPORT_BYTES {
         return Err(bad(cmd, format!("the SVG file is larger than {MAX_IMPORT_BYTES} bytes")));
@@ -241,6 +249,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "svgFilter.apply";
     let name = name_param(p, C)?;
+    super::appearance::aligned(p, C)?;
     let filters = &s.doc()?.doc.svg_filters;
     // The document's filter of that name, or the default of that name, which the document then takes.
     let (f, copied) = match (filters.iter().find(|f| f.name == name), default_filter(&name)) {
@@ -257,7 +266,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         true => json!({ "index": p["index"], "params": { "name": f.name, "xml": f.xml } }),
         false => json!({ "effect": effects::SVG_FILTER, "params": { "name": f.name, "xml": f.xml } }),
     };
-    for key in ["ids", "id", "item"] {
+    for key in ["ids", "id", "item", "aligned"] {
         if let Some(v) = p.get(key) {
             q[key] = v.clone();
         }
@@ -274,7 +283,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let out = apply_as_given(s, p, &q, replaces, Some(f));
     if let Some(st) = s.active_mut() {
         st.history.limit = limit;
-        st.history.trim();
+        st.trim_history();
     }
     out
 }
@@ -299,8 +308,10 @@ fn apply_as_given(s: &mut Session, p: &Value, q: &Value, replaces: bool, copy: O
     if let Some(f) = copy {
         // The copy joins the step that applied it, under that step's name. That step is found by
         // its document, not its place: in an undo group both edits join the group's one step.
-        let h = &s.doc()?.history;
-        let applied = h.undo.last().filter(|_| h.step().0 != newest).map(|step| (step.label.clone(), step.doc.clone()));
+        // When the filter was there already, a new step is the typing's that the command ended.
+        let st = s.doc()?;
+        let recorded = st.history.step().0 != newest && !st.last_edit_unchanged();
+        let applied = st.history.undo.last().filter(|_| recorded).map(|step| (step.label.clone(), step.doc.clone()));
         let label = applied.as_ref().map_or_else(|| "SVG Filter".to_string(), |(l, _)| l.clone());
         s.edit(&label, |d, _| {
             update_users(d, &f.name, &f.xml);

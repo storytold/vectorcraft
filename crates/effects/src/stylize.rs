@@ -1,9 +1,10 @@
 //! Convert to Shape, Round Corners and Scribble.
 
+use craft_geom::kurbo;
+use craft_geom::shapes::{self, KAPPA};
+use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, corners};
 use serde_json::{Value, json};
-use vectorcraft_geom::kurbo;
-use vectorcraft_geom::shapes::{self, KAPPA};
-use vectorcraft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, corners};
+use vectorcraft_three_d::spend_geometry_work;
 
 use crate::util::{catmull_rom, flag, noise, num, seed};
 
@@ -144,6 +145,32 @@ fn crosses_outline(p: Point, q: Point, polys: &[Vec<Point>]) -> bool {
     })
 }
 
+/// The nearest line of `near` (each a distance and the line's index) whose join does not cross the
+/// outline, as `crosses` tells for an index: the lower index of two at the same distance. The lines
+/// are tested from the nearest, so none is tested past the first that fits. Each test counts as
+/// `edges` steps of 3D geometry ([`spend_geometry_work`]); `Err` once they do not fit.
+pub(crate) fn nearest_join(near: &mut [(f64, usize)], edges: usize, crosses: impl Fn(usize) -> bool) -> Result<Option<usize>, ()> {
+    let nearer = |a: &(f64, usize), b: &(f64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    for tried in 0..near.len() {
+        if !spend_geometry_work(edges) {
+            return Err(());
+        }
+        // The nearest line comes first; the others are sorted only when it does not fit.
+        match tried {
+            0 => {
+                near.select_nth_unstable_by(0, nearer);
+            }
+            1 => near[1..].sort_unstable_by(nearer),
+            _ => {}
+        }
+        let line = near[tried].1;
+        if !crosses(line) {
+            return Ok(Some(line));
+        }
+    }
+    Ok(None)
+}
+
 /// One named Settings entry in Effect › Stylize › Scribble (public feature names; parameter sets
 /// are chosen for VectorCraft).
 pub struct ScribbleSetting {
@@ -192,12 +219,16 @@ fn scribble_param_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Scribble (simplified): a zig-zag hatching across the filled area at `angle`, one per region
-/// of the shape, outlined to `strokeWidth` so the fill paints it. `overlapVariation` moves each
+/// Scribble (simplified): a zig-zag hatching across the filled area at `angle` (counterclockwise
+/// from level: the lines rise to the right at 30), one per region of the shape, outlined to
+/// `strokeWidth` so the fill paints it. `overlapVariation` moves each
 /// line's ends along it by up to that many points, `spacingVariation` moves them across it, and
 /// each turn's curviness moves from `curviness` by up to `curvinessVariation` percent.
+/// If removing overlaps exceeds the path-operations budget, retain the raw outline; in that
+/// fallback, overlapping bands still depend on the inherited fill rule.
 pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
-    let angle = num(p, "angle", 30.0).to_radians();
+    // The page is y down, where a positive rotation turns clockwise.
+    let clockwise = 0.0 - num(p, "angle", 30.0);
     let overlap = num(p, "overlap", 0.0);
     let width = num(p, "strokeWidth", 3.0).clamp(0.01, 1000.0);
     let curviness = num(p, "curviness", 5.0).clamp(0.0, 100.0);
@@ -208,7 +239,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let across = num(p, "spacingVariation", 0.5).clamp(0.0, 100.0);
     let seed = seed(p);
     let c = b.center();
-    let to_local = Affine::translate(c.to_vec2()) * Affine::rotate(angle) * Affine::translate(-c.to_vec2());
+    let to_local = Affine::translate(c.to_vec2()) * craft_geom::rotate_deg(clockwise) * Affine::translate(-c.to_vec2());
     let from_local = to_local.inverse();
     let polys: Vec<Vec<Point>> = flatten(path).into_iter().map(|pl| pl.into_iter().map(|q| from_local * q).collect()).collect();
     let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -232,7 +263,12 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         row: u64,
     }
     let mut chains: Vec<Chain> = vec![];
+    // The chains the previous row ended on, the only ones a span can join, and those of this row.
+    let (mut last, mut now): (Vec<usize>, Vec<usize>) = (vec![], vec![]);
+    let mut near: Vec<(f64, usize)> = vec![];
+    let mut xs: Vec<f64> = vec![];
     let mut row = 0u64;
+    let edges: usize = polys.iter().map(Vec::len).sum();
     // Rows are counted, not summed: adding a step that is below the spacing of the numbers at `y`
     // would never move it.
     while row <= 2001 {
@@ -240,7 +276,12 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         if y.partial_cmp(&y1) != Some(std::cmp::Ordering::Less) {
             break;
         }
-        let mut xs: Vec<f64> = vec![];
+        // Every edge is looked at on each row, and again for each chain tested for a join below.
+        // Nothing is drawn once that takes more steps than are left for 3D geometry.
+        if !spend_geometry_work(edges) {
+            return PathData::default();
+        }
+        xs.clear();
         for pl in &polys {
             for w in pl.windows(2) {
                 let (a, bq) = (w[0], w[1]);
@@ -250,8 +291,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             }
         }
         xs.sort_by(f64::total_cmp);
-        let spans: Vec<(f64, f64)> = xs.as_chunks::<2>().0.iter().map(|s| (s[0] - overlap, s[1] + overlap)).collect();
-        let open = chains.len();
+        let spans = xs.as_chunks::<2>().0.iter().map(|s| (s[0] - overlap, s[1] + overlap));
         for (a, bx) in spans {
             let jitter = |k: u64, v: f64| v * noise(seed, row, k, 3);
             let (l, r) = (Point::new(a + jitter(0, along), y + jitter(1, across)), Point::new(bx + jitter(2, along), y + jitter(3, across)));
@@ -263,22 +303,34 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             let (start, end) = if even { (Point::new(a, y), Point::new(bx, y)) } else { (Point::new(bx, y), Point::new(a, y)) };
             // The nearest chain of the previous row that this span can join without leaving
             // the shape.
-            let prev = row.checked_sub(1);
-            let pick = (0..open)
-                .filter(|&k| Some(chains[k].row) == prev && !crosses_outline(chains[k].end, start, &polys))
-                .min_by(|&i, &j| (chains[i].end - start).hypot().total_cmp(&(chains[j].end - start).hypot()));
+            if !spend_geometry_work(last.len()) {
+                return PathData::default();
+            }
+            near.clear();
+            // A chain that an earlier span of this row joined is on this row already.
+            near.extend(last.iter().filter(|&&k| chains[k].row != row).map(|&k| ((chains[k].end - start).hypot(), k)));
+            let Ok(pick) = nearest_join(&mut near, edges, |k| crosses_outline(chains[k].end, start, &polys)) else {
+                return PathData::default();
+            };
             match pick {
                 Some(k) => {
                     let c = &mut chains[k];
                     c.pts.extend(pair);
                     c.bends.extend(bend);
                     (c.end, c.row) = (end, row);
+                    now.push(k);
                 }
-                None => chains.push(Chain { pts: pair.to_vec(), bends: bend.to_vec(), end, row }),
+                None => {
+                    now.push(chains.len());
+                    chains.push(Chain { pts: pair.to_vec(), bends: bend.to_vec(), end, row });
+                }
             }
         }
+        std::mem::swap(&mut last, &mut now);
+        now.clear();
         row += 1;
     }
+    drop((xs, last, now, near));
     let lines: Vec<SubPath> = chains
         .into_iter()
         .filter(|c| c.pts.len() >= 2)
@@ -292,14 +344,22 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             }
         })
         .collect();
-    if lines.is_empty() {
-        return PathData::default();
-    }
     let mut center = PathData::new(lines);
     center.transform(to_local);
+    if center.subpaths.is_empty() || !crate::geometry::spend_outline_work(&center, width, 0) {
+        return PathData::default();
+    }
     let stroke = kurbo::Stroke::new(width).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round);
-    let outline = kurbo::stroke(center.to_bezpath(), &stroke, &kurbo::StrokeOpts::default(), 0.05);
-    PathData::from_bezpath(&outline)
+    let outline = crate::stroke::expand(&center.to_bezpath(), &stroke, 0.05);
+    // Replacement geometry inherits the object's fill rule, so remove overlapping windings.
+    let region = crate::stroke::kept_region(&outline);
+    if region.is_empty() {
+        // Normalization is bounded and can fail on dense, wide strokes. Keep the existing
+        // outline rather than discard the artwork or retry with a larger complexity budget.
+        PathData::from_bezpath(&outline)
+    } else {
+        region
+    }
 }
 
 /// A scribble line through `pts` whose curviness at each point is `curviness` percent plus

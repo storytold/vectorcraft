@@ -6,7 +6,7 @@ use vectorcraft_doc::{GraphSpec, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES};
 
 use super::{
     BTreeMap, BTreeSet, DataSet, DataValue, Document, EngineError, MAX_GRAPH_CSV, MAX_NAME, NodeId, NodeKind, Result, Session, Value, Variable,
-    VariableKind, Variables, absolute_path, bad, json, named, read_file_head, str_param, variables_unlocked, write_file,
+    VariableKind, Variables, absolute_path, bad, json, named, read_file_head, str_param, variables_unlocked, write_data_file,
 };
 
 /// The namespace of a variable library's elements, the default namespace of its data sets' values,
@@ -60,8 +60,8 @@ fn library_bytes(p: &Value, cmd: &str) -> Result<Vec<u8>> {
 /// up to [`MAX_LIBRARY_ENTITIES`] entity declarations, each with a name of at most [`MAX_NAME`]
 /// bytes and a quoted value that holds no `<`, `&` or `%`. Anything else in it is refused, and so is
 /// a text that the replacements make longer than [`MAX_LIBRARY_BYTES`]. The XML parser then refuses
-/// any other document type declaration, so [`nesting`](super::place::docx::nesting) counts the
-/// elements the parser reads.
+/// any other document type declaration, so its depth and node limits count the elements it
+/// reads.
 fn without_doctype(xml: &str, cmd: &str) -> Result<String> {
     let b = xml.as_bytes();
     let past = |from: usize, end: &str| xml.get(from..).and_then(|rest| rest.find(end)).map(|at| from + at + end.len());
@@ -240,22 +240,24 @@ impl Library {
 /// type declaration defines are read as [`without_doctype`] says.
 fn parse_library(xml: &str, cmd: &str, text_only: bool) -> Result<Library> {
     let xml = without_doctype(xml, cmd)?;
-    // roxmltree parses nested elements recursively.
-    if crate::cmd::place::docx::nesting(&xml) > MAX_LIBRARY_NESTING {
-        return Err(bad(cmd, format!("the variable library nests elements more than {MAX_LIBRARY_NESTING} deep")));
+    let opts = craft_xml::Options {
+        names: craft_xml::Names::AsWritten,
+        limits: craft_xml::Limits { max_depth: MAX_LIBRARY_NESTING, max_nodes: MAX_LIBRARY_NODES as usize, ..craft_xml::Limits::DEFAULT },
+        ..craft_xml::Options::default()
     }
-    let opts = roxmltree::ParsingOptions { nodes_limit: MAX_LIBRARY_NODES, ..roxmltree::ParsingOptions::default() };
-    let doc =
-        roxmltree::Document::parse_with_options(&xml, opts).map_err(|e| bad(cmd, format!("the variable library is not well-formed XML: {e}")))?;
-    let is = |n: &roxmltree::Node, name: &str| n.is_element() && n.tag_name().name() == name;
-    let Some(root) = doc.descendants().find(|n| is(n, "variableSets")) else {
+    .strict();
+    let doc = opts.parse(xml.as_bytes()).map_err(|e| match e {
+        craft_xml::Error::TooDeep(_) => bad(cmd, format!("the variable library nests elements more than {MAX_LIBRARY_NESTING} deep")),
+        _ => bad(cmd, format!("the variable library is not well-formed XML: {e}")),
+    })?;
+    let Some(root) = std::iter::once(&doc).chain(doc.descendants()).find(|n| n.is(craft_xml::Local("variableSets"))) else {
         return Err(bad(cmd, "the file holds no `variableSets` element"));
     };
-    let sets: Vec<roxmltree::Node> = root.children().filter(|n| is(n, "variableSet")).collect();
+    let sets: Vec<&craft_xml::El> = root.children(craft_xml::Local("variableSet")).collect();
     let (mut variables, mut kinds, mut refs) = (Vec::new(), BTreeMap::new(), Vec::new());
-    for var in sets.iter().flat_map(|s| s.children()).filter(|n| is(n, "variables")).flat_map(|v| v.children()).filter(|n| is(n, "variable")) {
-        let name = named(var.attribute("varName"), "varName", cmd)?;
-        let trait_name = var.attribute("trait").map(|t| t.chars().take(MAX_NAME).collect::<String>());
+    for var in sets.iter().flat_map(|s| s.children(craft_xml::Local("variables"))).flat_map(|v| v.children(craft_xml::Local("variable"))) {
+        let name = named(var.attr("varName"), "varName", cmd)?;
+        let trait_name = var.attr("trait").map(|t| t.chars().take(MAX_NAME).collect::<String>());
         let kind = trait_kind(trait_name.as_deref());
         if kinds.insert(name.clone(), kind).is_some() {
             return Err(bad(cmd, format!("variable `{name}` is declared twice")));
@@ -265,7 +267,7 @@ fn parse_library(xml: &str, cmd: &str, text_only: bool) -> Result<Library> {
         }
         if kind == VariableKind::Text {
             // `docRef="id('…')"` names the element of the variable's bound object.
-            let element = var.attribute("docRef").and_then(|r| r.trim().strip_prefix("id('")?.strip_suffix("')")).filter(|e| !e.is_empty());
+            let element = var.attr("docRef").and_then(|r| r.trim().strip_prefix("id('")?.strip_suffix("')")).filter(|e| !e.is_empty());
             if let Some(element) = element {
                 refs.push((name.clone(), element.to_string()));
             }
@@ -276,10 +278,8 @@ fn parse_library(xml: &str, cmd: &str, text_only: bool) -> Result<Library> {
         return Err(bad(cmd, "the variable library declares no variables"));
     }
     let (mut datasets, mut seen) = (Vec::new(), BTreeSet::new());
-    for row in
-        sets.iter().flat_map(|s| s.children()).filter(|n| is(n, "sampleDataSets")).flat_map(|d| d.children()).filter(|n| is(n, "sampleDataSet"))
-    {
-        let name = named(row.attribute("dataSetName"), "dataSetName", cmd)?;
+    for row in sets.iter().flat_map(|s| s.children(craft_xml::Local("sampleDataSets"))).flat_map(|d| d.children(craft_xml::Local("sampleDataSet"))) {
+        let name = named(row.attr("dataSetName"), "dataSetName", cmd)?;
         if !seen.insert(name.clone()) {
             return Err(bad(cmd, format!("data set `{name}` is declared twice")));
         }
@@ -287,8 +287,8 @@ fn parse_library(xml: &str, cmd: &str, text_only: bool) -> Result<Library> {
             return Err(bad(cmd, format!("the variable library declares more than {MAX_LIBRARY_DATASETS} data sets")));
         }
         let (mut values, mut held) = (BTreeMap::new(), BTreeSet::new());
-        for el in row.children().filter(roxmltree::Node::is_element) {
-            let var = el.tag_name().name();
+        for el in row.elements() {
+            let var = el.local();
             let Some(kind) = kinds.get(var) else {
                 return Err(bad(cmd, format!("data set `{name}` holds a value for `{var}`, which the library doesn't declare")));
             };
@@ -315,12 +315,12 @@ fn parse_library(xml: &str, cmd: &str, text_only: bool) -> Result<Library> {
 /// white space round them, and an element holding only white space gives none. A variable of
 /// unknown kind takes no value, so what its element holds is passed over. `set` names the data set
 /// in the errors.
-fn library_value(el: roxmltree::Node, kind: VariableKind, set: &str, cmd: &str) -> Result<Option<DataValue>> {
-    let refused = |what: &str| bad(cmd, format!("data set `{set}` holds a value for `{}` that isn't {what}", el.tag_name().name()));
-    let text = || if elements(el).next().is_some() { None } else { Some(deep_text(el)) };
+fn library_value(el: &craft_xml::El, kind: VariableKind, set: &str, cmd: &str) -> Result<Option<DataValue>> {
+    let refused = |what: &str| bad(cmd, format!("data set `{set}` holds a value for `{}` that isn't {what}", el.local()));
+    let text = || if el.elements().next().is_some() { None } else { Some(el.deep_text()) };
     match kind {
         VariableKind::Text => {
-            let paras: Vec<String> = elements(el).filter(|n| n.tag_name().name() == "p").map(deep_text).collect();
+            let paras: Vec<String> = el.children(craft_xml::Local("p")).map(craft_xml::El::deep_text).collect();
             Ok((!paras.is_empty()).then(|| DataValue::Text(paras.join("\n"))))
         }
         VariableKind::Visibility => {
@@ -346,16 +346,6 @@ fn library_value(el: roxmltree::Node, kind: VariableKind, set: &str, cmd: &str) 
     }
 }
 
-/// The elements among `n`'s children.
-fn elements<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> impl Iterator<Item = roxmltree::Node<'a, 'i>> {
-    n.children().filter(roxmltree::Node::is_element)
-}
-
-/// The text of every text node inside `n`, in order.
-fn deep_text(n: roxmltree::Node) -> String {
-    n.descendants().filter(roxmltree::Node::is_text).filter_map(|t| t.text()).collect()
-}
-
 /// The absolute path a library's image value `text` names: a `file:` URL's path (`file:///…`,
 /// `file://localhost/…` or `file:/…`), its `%XX` escapes decoded (a URL with a host names a share,
 /// `//host/…`), or `text` itself. `None` unless that is an absolute path: one starting with `/` or
@@ -368,13 +358,15 @@ fn library_path(text: &str) -> Option<String> {
         (None, Some(rest)) if rest.starts_with('/') => Some(rest),
         _ => None,
     };
+    // Escapes whose bytes aren't UTF-8 stay as they are.
+    let decoded = |s: &str| percent_decoded(s).unwrap_or_else(|| s.to_string());
     let path = match url {
         Some(rest) => {
             if rest.starts_with('/') {
-                let p = percent_decoded(rest.trim_start_matches('/'));
+                let p = decoded(rest.trim_start_matches('/'));
                 if drive(&p) { p } else { format!("/{p}") }
             } else {
-                format!("//{}", percent_decoded(rest))
+                format!("//{}", decoded(rest))
             }
         }
         None => text.to_string(),
@@ -382,8 +374,8 @@ fn library_path(text: &str) -> Option<String> {
     (path.len() > 1 && (path.starts_with('/') || path.starts_with("\\\\") || drive(&path))).then_some(path)
 }
 
-/// `s` with its `%XX` escapes decoded, or as it is when the decoded bytes aren't UTF-8.
-fn percent_decoded(s: &str) -> String {
+/// `s` with its `%XX` escapes decoded. `None` when the decoded bytes aren't UTF-8.
+pub(crate) fn percent_decoded(s: &str) -> Option<String> {
     let hex = |b: u8| char::from(b).to_digit(16);
     let (mut out, mut rest) = (Vec::with_capacity(s.len()), s.as_bytes());
     while let Some((&b, tail)) = rest.split_first() {
@@ -398,7 +390,7 @@ fn percent_decoded(s: &str) -> String {
             }
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    String::from_utf8(out).ok()
 }
 
 /// How a library writes the image value `path`: an absolute path from the root of a Unix file
@@ -428,29 +420,28 @@ fn library_file(path: &str) -> String {
 /// series, or when `el` holds only white space, there is no value. Anything else in `el`, more than
 /// [`MAX_GRAPH_CATEGORIES`] rows or [`MAX_GRAPH_SERIES`] series (what a graph holds), and CSV longer
 /// than graph values hold, are refused.
-fn graph_value(el: roxmltree::Node, set: &str, cmd: &str) -> Result<Option<DataValue>> {
-    let var = el.tag_name().name();
+fn graph_value(el: &craft_xml::El, set: &str, cmd: &str) -> Result<Option<DataValue>> {
+    let var = el.local();
     let refused = || bad(cmd, format!("data set `{set}` holds a value for `{var}` that isn't a graph's `data` element"));
-    let named = |name: &'static str| move |n: &roxmltree::Node| n.tag_name().name() == name;
-    let mut children = elements(el);
+    let named = |name: &'static str| craft_xml::Local(name);
+    let mut children = el.elements();
     let data = match (children.next(), children.next()) {
-        (None, _) if deep_text(el).trim_matches(XML_SPACE).is_empty() => return Ok(None),
-        (Some(data), None) if data.tag_name().name() == "data" => data,
+        (None, _) if el.deep_text().trim_matches(XML_SPACE).is_empty() => return Ok(None),
+        (Some(data), None) if data.local() == "data" => data,
         _ => return Err(refused()),
     };
     // Labels keep their white space; numbers are read without it.
     let series: Vec<String> =
-        elements(data).find(named("propertyRow")).map(|r| elements(r).filter(named("value")).skip(1).map(deep_text).collect()).unwrap_or_default();
-    let rows: Vec<roxmltree::Node> =
-        elements(data).filter(named("values")).flat_map(elements).filter(named("row")).take(MAX_GRAPH_CATEGORIES + 1).collect();
+        data.child(named("propertyRow")).map(|r| r.children(named("value")).skip(1).map(craft_xml::El::deep_text).collect()).unwrap_or_default();
+    let rows: Vec<&craft_xml::El> = data.children(named("values")).flat_map(|v| v.children(named("row"))).take(MAX_GRAPH_CATEGORIES + 1).collect();
     if rows.is_empty() && series.is_empty() {
         return Ok(None);
     }
     let too_many = || bad(cmd, format!("data set `{set}` holds a graph value for `{var}` with {}", graph_limits()));
     // A row's values after its name.
-    let wide = |row: &roxmltree::Node| {
-        let mut values = elements(*row).filter(named("value")).peekable();
-        let _name = values.next_if(|v| v.attribute("key") == Some("name"));
+    let wide = |row: &&craft_xml::El| {
+        let mut values = row.children(named("value")).peekable();
+        let _name = values.next_if(|v| v.attr("key") == Some("name"));
         values.count() > MAX_GRAPH_SERIES
     };
     if rows.len() > MAX_GRAPH_CATEGORIES || series.len() > MAX_GRAPH_SERIES || rows.iter().any(wide) {
@@ -462,38 +453,45 @@ fn graph_value(el: roxmltree::Node, set: &str, cmd: &str) -> Result<Option<DataV
     let read: Vec<(Option<String>, Vec<Option<f64>>)> = rows
         .iter()
         .map(|row| {
-            let mut values = elements(*row).filter(named("value")).peekable();
-            let name = values.next_if(|v| v.attribute("key") == Some("name"));
-            labelled |= name.is_some_and(|v| v.attribute("type") == Some("string") || !deep_text(v).is_empty());
-            let name = name.map(deep_text);
-            let number = |v: roxmltree::Node| deep_text(v).trim_matches(XML_SPACE).parse::<f64>().ok().filter(|n| n.is_finite());
-            let numbers = values.map(|v| if v.attribute("type") == Some("string") { None } else { number(v) });
+            let mut values = row.children(named("value")).peekable();
+            let name = values.next_if(|v| v.attr("key") == Some("name"));
+            labelled |= name.is_some_and(|v| v.attr("type") == Some("string") || !v.deep_text().is_empty());
+            let name = name.map(craft_xml::El::deep_text);
+            let number = |v: &craft_xml::El| v.deep_text().trim_matches(XML_SPACE).parse::<f64>().ok().filter(|n| n.is_finite());
+            let numbers = values.map(|v| if v.attr("type") == Some("string") { None } else { number(v) });
             (name, numbers.collect())
         })
         .collect();
     let categories = if labelled { read.iter().map(|(name, _)| name.clone().unwrap_or_default()).collect() } else { vec![] };
-    let mut spec = GraphSpec { series, categories, ..GraphSpec::default() };
-    spec.set_cells(read.into_iter().map(|(_, numbers)| numbers).collect());
-    // Data set values hold graph data without the line break at its end.
-    let csv = spec.to_csv().trim_end().to_string();
-    if csv.len() > MAX_GRAPH_CSV {
-        return Err(bad(cmd, format!("data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes")));
+    match loaded_graph(series, categories, read.into_iter().map(|(_, numbers)| numbers).collect()) {
+        Some(csv) => Ok(Some(DataValue::Graph(csv))),
+        None => Err(bad(cmd, format!("data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes"))),
     }
-    Ok(Some(DataValue::Graph(csv)))
+}
+
+/// The graph value that a library's `data` element with these labels and numbers loads as, with every row
+/// as long as the longest, or `None` when it is longer than graph values hold. Data set values hold graph
+/// data without the line break at its end.
+fn loaded_graph(series: Vec<String>, categories: Vec<String>, rows: Vec<Vec<Option<f64>>>) -> Option<String> {
+    let mut spec = GraphSpec { series, categories, ..GraphSpec::default() };
+    spec.set_cells(rows);
+    let csv = spec.to_csv().trim_end().to_string();
+    (csv.len() <= MAX_GRAPH_CSV).then_some(csv)
 }
 
 /// The variable library an SVG carries (SVG Options › Include Variable Data), read as
 /// [`parse_library`] reads one, or `None` when the SVG holds no `variableSets` element. The
 /// element is read on its own, from its start tag to the end tag that closes it
 /// ([`variable_sets_range`]), with each reference to an
-/// entity whose name starts with `ns_` replaced by the value the text before the element declares
-/// for it (up to [`MAX_LIBRARY_ENTITIES`] of them, plain text of at most [`MAX_NAME`] bytes), as
+/// entity whose name starts with `ns_` replaced by the value the document type declares
+/// for it (among its first [`MAX_LIBRARY_ENTITIES`] entities, plain text of at most [`MAX_NAME`] bytes), as
 /// files name the library's namespaces with such entities. The `ns_vars`, `ns_custom` and
 /// `ns_flows` entities take the library's namespaces when the file doesn't declare them. An
 /// element larger than [`MAX_LIBRARY_BYTES`], before or after the replacements, is refused.
 pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
     const C: &str = "document.open";
-    let (start, end) = variable_sets_range(svg)?;
+    let mut declared = Vec::new();
+    let (start, end) = variable_sets_range(svg, &mut declared)?;
     let read = || {
         let end = end.ok_or_else(|| bad(C, "the variable library declares no variables"))?;
         let element = svg.get(start..end).unwrap_or_default();
@@ -501,12 +499,7 @@ pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
             return Err(bad(C, format!("the variable library is larger than {MAX_LIBRARY_BYTES} bytes")));
         }
         let mut entities: Vec<(String, String)> = Vec::new();
-        for decl in svg.get(..start).unwrap_or_default().split("<!ENTITY").skip(1).take(MAX_LIBRARY_ENTITIES) {
-            let decl = decl.trim_start();
-            let Some((name, rest)) = decl.split_once(|c: char| c.is_ascii_whitespace()) else { continue };
-            let rest = rest.trim_start();
-            let Some(quote) = rest.chars().next().filter(|q| matches!(q, '"' | '\'')) else { continue };
-            let Some(value) = rest.get(1..).and_then(|v| v.split(quote).next()) else { continue };
+        for (name, value) in declared.iter().take(MAX_LIBRARY_ENTITIES) {
             if name.starts_with("ns_") && name.len() <= MAX_NAME && value.len() <= MAX_NAME && !value.contains(['<', '&', '%', '"']) {
                 entities.push((format!("&{name};"), value.to_string()));
             }
@@ -532,11 +525,27 @@ pub(crate) fn svg_library(svg: &str) -> Option<Result<Library>> {
     Some(read())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`searched`] counted on this thread.
+    static BYTES_SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `bytes`, counted as read by a search.
+fn searched(bytes: usize) -> usize {
+    #[cfg(test)]
+    BYTES_SEARCHED.set(BYTES_SEARCHED.get() + bytes);
+    bytes
+}
+
 /// Where the first `variableSets` element of `svg` that is markup starts, and where the end tag
 /// that closes it ends (`None` when no end tag does), or `None` when there is no such element.
 /// Comments, CDATA sections, processing instructions and the document type declaration are
-/// skipped, so text inside them that looks like the element is not taken for it.
-fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
+/// skipped, so text inside them that looks like the element is not taken for it, and the entities
+/// the document type declares are added to `declared`. No XML reader has accepted `svg` yet, so each
+/// search ends where the scan goes on or before it: the time taken is in proportion to the length of
+/// `svg`, however damaged it is.
+fn variable_sets_range<'s>(svg: &'s str, declared: &mut Vec<(&'s str, &'s str)>) -> Option<(usize, Option<usize>)> {
     const NAME: &str = "variableSets";
     // The element's name ends at white space, `>` or `/`.
     let named = |rest: &str| rest.strip_prefix(NAME).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/')));
@@ -547,24 +556,23 @@ fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
     while let Some(off) = svg.get(at..).and_then(|s| s.find('<')) {
         at += off;
         let rest = svg.get(at..).unwrap_or_default();
-        // The end of a construct that holds text, or of the tag at `at`.
-        let past = |close: &str| rest.find(close).map(|e| at + e + close.len());
+        // The end of a construct that holds text, or of the end tag at `at`, after the `open` it starts with.
+        let past = |open: &str, close: &str| {
+            let end = rest.get(open.len()..).and_then(|text| text.find(close)).map(|e| open.len() + e + close.len());
+            searched(end.unwrap_or(rest.len()));
+            end.map(|e| at + e)
+        };
         let next = if rest.starts_with("<!--") {
-            past("-->")
+            past("<!--", "-->")
         } else if rest.starts_with("<![CDATA[") {
-            past("]]>")
+            past("<![CDATA[", "]]>")
         } else if rest.starts_with("<?") {
-            past("?>")
-        } else if rest.starts_with("<!DOCTYPE") {
-            // An internal subset ends at `]`, then the declaration at `>`.
-            match (rest.find('['), rest.find('>')) {
-                (Some(open), Some(gt)) if open < gt => {
-                    rest.get(open..).and_then(|s| s.find(']')).and_then(|c| rest.get(open + c..)?.find('>').map(|g| at + open + c + g + 1))
-                }
-                (_, gt) => gt.map(|g| at + g + 1),
-            }
+            past("<?", "?>")
+        } else if let Some(doctype) = vectorcraft_svg::document_type(rest) {
+            declared.extend(doctype.entities);
+            Some(at + searched(doctype.len))
         } else if let Some(close) = rest.strip_prefix("</") {
-            let tag_end = past(">");
+            let tag_end = past("</", ">");
             if let Some(s) = start
                 && named(close)
             {
@@ -575,9 +583,9 @@ fn variable_sets_range(svg: &str) -> Option<(usize, Option<usize>)> {
             }
             tag_end
         } else {
-            let tag_end = past(">");
+            let (len, empty) = vectorcraft_svg::tag_len(rest);
+            let tag_end = Some(at + searched(len));
             if named(rest.get(1..).unwrap_or_default()) {
-                let empty = tag_end.and_then(|e| svg.get(..e)).is_some_and(|t| t.ends_with("/>"));
                 if start.is_none() {
                     start = Some(at);
                 }
@@ -629,7 +637,21 @@ pub(crate) fn give_svg_library(doc: &mut Document, lib: Library, found: &HashMap
         }
     }
     doc.variables = vars.into();
-    left_out_warning(other.iter().map(|v| v.trait_name.as_deref().unwrap_or_else(|| v.kind.label())))
+    left_out_warning(other.iter().map(|v| left_out_kind(v.kind, v.trait_name.as_deref())))
+}
+
+/// How the warning about variables that aren't text names the kind of one: Visibility, Linked File
+/// or Graph Data for a `trait` VectorCraft reads, Unknown for a variable without a `trait`, and any
+/// other `trait` as the file writes it, in backticks, each backtick in it doubled, so that a `trait`
+/// such as `Unknown` or `a (1), b` reads as one kind the file names.
+fn left_out_kind(kind: VariableKind, trait_name: Option<&str>) -> String {
+    match (kind, trait_name) {
+        (VariableKind::Visibility, _) => "Visibility".into(),
+        (VariableKind::Image, _) => "Linked File".into(),
+        (VariableKind::Graph, _) => "Graph Data".into(),
+        (_, None) => "Unknown".into(),
+        (_, Some(t)) => format!("`{}`", t.replace('`', "``")),
+    }
 }
 
 /// Load Variable Library: replace the document's variables and data sets with a variable library's
@@ -678,10 +700,11 @@ pub(super) fn load_library(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"variables": declared, "deleted": deleted, "deletedDataSets": deleted_sets, "names": names}))
 }
 
-/// The warning about variables that aren't text and were left out, given the kind of each: every
-/// kind once, in the order it first comes, with how many variables have it. `None` without any.
-fn left_out_warning<'a>(kinds: impl Iterator<Item = &'a str>) -> Option<String> {
-    let mut counted: Vec<(&str, usize)> = Vec::new();
+/// The warning about variables that aren't text and were left out, given the kind of each
+/// ([`left_out_kind`]): every kind once, in the order it first comes, with how many variables have
+/// it. `None` without any.
+fn left_out_warning(kinds: impl Iterator<Item = String>) -> Option<String> {
+    let mut counted: Vec<(String, usize)> = Vec::new();
     for t in kinds {
         match counted.iter_mut().find(|(k, _)| *k == t) {
             Some((_, n)) => *n += 1,
@@ -744,18 +767,21 @@ fn push_escaped(out: &mut String, c: char, attribute: bool) {
 /// Add the graph value `csv` of the variable `var` to `xml` as the `data` element [`graph_value`]
 /// reads: the CSV read as Graph Data reads it, a `propertyRow` with a blank corner cell and the
 /// series names when it names series, and a `row` per category, its name in a first `value` with
-/// `key="name"` (blank without categories) and then a `value` per series, blank where the row has
-/// none. A label that isn't a number is marked `type="string"`, and so is a blank category. CSV
-/// that names series and has no rows is written as the `propertyRow` alone. Refused for CSV with
-/// neither rows nor series, which reads back as no value, for more than [`MAX_GRAPH_CATEGORIES`]
-/// rows or [`MAX_GRAPH_SERIES`] series (what a graph holds), when a label holds a character XML
-/// can't hold, and when `xml` grows past `room` bytes.
+/// `key="name"` (blank without categories) and then a `value` per column of numbers, blank where the
+/// row has none. With more series names than columns of numbers the rows are shorter than the
+/// `propertyRow`, so that loading the value adds no blank series to the graph. A label that isn't a
+/// number is marked `type="string"`, and so is a blank category. CSV that names series and has no
+/// rows is written as the `propertyRow` alone. Refused for CSV with neither rows nor series, which
+/// reads back as no value, for more than [`MAX_GRAPH_CATEGORIES`] rows or [`MAX_GRAPH_SERIES`] series
+/// (what a graph holds), when a label holds a character XML can't hold, when `xml` grows past `room`
+/// bytes, and for data that would load as a longer value than graph values hold ([`loaded_graph`]).
 fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::result::Result<(), GraphRefusal> {
     let (series, categories, rows) = super::super::graph::parse_csv(csv);
     if rows.is_empty() && series.is_empty() {
         return Err(GraphRefusal::Empty);
     }
-    let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(series.len());
+    let numbers = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width = numbers.max(series.len());
     if rows.len() > MAX_GRAPH_CATEGORIES || width > MAX_GRAPH_SERIES {
         return Err(GraphRefusal::TooMany);
     }
@@ -778,7 +804,7 @@ fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::resul
     xml.push_str("\t\t\t\t\t\t<values>\n");
     for (i, row) in rows.iter().enumerate() {
         let name = label(categories.get(i).map(String::as_str).unwrap_or_default(), true);
-        let values: String = (0..width)
+        let values: String = (0..numbers)
             .map(|s| match row.get(s).copied().flatten() {
                 Some(v) => format!("<value>{v}</value>"),
                 None => "<value></value>".to_string(),
@@ -790,7 +816,7 @@ fn push_graph(xml: &mut String, var: &str, csv: &str, room: usize) -> std::resul
         }
     }
     let _ = writeln!(xml, "\t\t\t\t\t\t</values>\n\t\t\t\t\t</data>\n\t\t\t\t</{var}>");
-    Ok(())
+    loaded_graph(series, categories, rows).map(drop).ok_or(GraphRefusal::TooLong)
 }
 
 /// What a graph holds at most, for the errors about graph data past it.
@@ -808,6 +834,8 @@ enum GraphRefusal {
     Empty,
     /// The library grew past the room it has.
     TooLarge,
+    /// With every row as long as the longest, the data is longer than graph values hold.
+    TooLong,
 }
 
 /// Save Variable Library: the document's variables and its data sets as a variable library in the
@@ -956,6 +984,10 @@ pub(super) fn save_library(s: &mut Session, p: &Value) -> Result<Value> {
                         return Err(bad(C, format!("data set `{name}` holds a graph value for `{var}` without rows or series")));
                     }
                     Err(GraphRefusal::TooLarge) => return Err(too_large()),
+                    Err(GraphRefusal::TooLong) => {
+                        let long = format!("longer than {MAX_GRAPH_CSV} bytes with every row as long as the longest");
+                        return Err(bad(C, format!("data set `{name}` holds a graph value for `{var}` {long}")));
+                    }
                 },
             }
             if xml.len() > room {
@@ -972,13 +1004,100 @@ pub(super) fn save_library(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_large());
     }
     let mut out = json!({"variables": all.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), "datasets": vars.datasets.len()});
-    match str_param(p, "path") {
+    match crate::cmd::text_or_null(p, "path", C)? {
         Some(path) => {
             let path = absolute_path(path);
-            write_file(&path, xml.as_bytes())?;
+            write_data_file(s, &path, xml.as_bytes(), C)?;
             out["path"] = json!(path);
         }
         None => out["xml"] = json!(xml),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of the library [`variable_sets_range`] finds in `svg`, and the bytes it searched.
+    fn found(svg: &str) -> (Option<&str>, usize) {
+        BYTES_SEARCHED.set(0);
+        let range = variable_sets_range(svg, &mut vec![]);
+        (range.and_then(|(start, end)| svg.get(start..end?)), BYTES_SEARCHED.get())
+    }
+
+    /// Brackets, `>` and markup in the quoted values, comments and instructions of a document type
+    /// neither end it nor are the library.
+    #[test]
+    fn the_library_is_found_past_marks_in_a_document_type() {
+        const LIBRARY: &str = "<variableSets a=\"[]\"><b/></variableSets>";
+        for doctype in [
+            "<!DOCTYPE svg SYSTEM \"a[b\">",
+            "<!DOCTYPE svg PUBLIC 'a[' \"b>\" [ ]>",
+            "<!DOCTYPE svg [ <!ENTITY a \"]>\"> <!ENTITY f \"a> <variableSets/>\"> ]>",
+            "<!DOCTYPE svg [ <!-- ]> <variableSets/> it's --> ]>",
+            "<!DOCTYPE svg [ <?pi ]> <variableSets/> it's ?> ]>",
+        ] {
+            assert_eq!(found(&format!("{doctype}<svg>{LIBRARY}</svg>")).0, Some(LIBRARY), "{doctype}");
+        }
+    }
+
+    /// The `>` right after a `<!--` is part of the comment.
+    #[test]
+    fn the_library_is_not_read_from_a_comment_that_starts_with_a_mark() {
+        const LIBRARY: &str = "<variableSets><b/></variableSets>";
+        assert_eq!(found(&format!("<svg><!--> <variableSets/> -->{LIBRARY}</svg>")).0, Some(LIBRARY));
+    }
+
+    /// A `/>` or `>` in an attribute's value doesn't end the library's start tag.
+    #[test]
+    fn the_library_is_read_past_marks_in_its_attributes() {
+        for library in [
+            "<variableSets a=\"/>\"><b/></variableSets>",
+            "<variableSets a='>'/>",
+            "<variableSets><variableSets a='/>'></variableSets></variableSets>",
+        ] {
+            assert_eq!(found(&format!("<svg>{library}<b/></svg>")).0, Some(library), "{library}");
+        }
+    }
+
+    /// A namespace entity declared in a comment, an instruction or another entity's value is not
+    /// declared, so the library's references take the real one.
+    #[test]
+    fn a_namespace_entity_in_a_comment_is_not_declared() {
+        let library = "<variableSets xmlns=\"&ns_vars;\"><variableSet><variables>\
+                       <variable varName=\"A\" trait=\"&ns_kind;\"/></variables></variableSet></variableSets>";
+        for hidden in [
+            "<!-- <!ENTITY ns_kind \"visibility\"> -->",
+            "<?pi <!ENTITY ns_kind \"visibility\"> ?>",
+            "<!ENTITY a '<!ENTITY ns_kind \"visibility\">'>",
+        ] {
+            let svg = format!("<!DOCTYPE svg [{hidden}<!ENTITY ns_kind \"textcontent\">]><svg>{library}</svg>");
+            let read = svg_library(&svg).unwrap().unwrap();
+            assert_eq!(read.variables.iter().map(|v| v.kind).collect::<Vec<_>>(), [VariableKind::Text], "{hidden}");
+        }
+    }
+
+    #[test]
+    fn the_library_is_found_past_a_document_type() {
+        const LIBRARY: &str = "<variableSets a=\"[]\"><b/></variableSets>";
+        for doctype in ["<!DOCTYPE svg>", "<!DOCTYPE svg [ <!ENTITY a \"<variableSets/>\"> ] >", "<!DOCTYPE svg []>"] {
+            assert_eq!(found(&format!("{doctype}<svg>{LIBRARY}</svg>")).0, Some(LIBRARY), "{doctype}");
+        }
+        for unclosed in ["<!DOCTYPE svg ", "<!DOCTYPE svg [ > ", "<!DOCTYPE svg [ > ] "] {
+            assert_eq!(variable_sets_range(&format!("{unclosed}<variableSets"), &mut vec![]), None, "{unclosed}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_searched_for_its_library_once() {
+        const LIBRARY: &str = "<variableSets/>";
+        for part in ["<!DOCTYPE svg>", "<!DOCTYPE svg [ ]>", "<!-- -->", "<g>"] {
+            let svg = format!("{}{LIBRARY}", part.repeat(500));
+            let (library, read) = found(&svg);
+            assert_eq!(library, Some(LIBRARY), "{part}");
+            assert!(read >= svg.len(), "{part}: each search is counted: {read}");
+            assert!(read <= 3 * svg.len(), "{part}: {read} bytes read of {}", svg.len());
+        }
+    }
 }

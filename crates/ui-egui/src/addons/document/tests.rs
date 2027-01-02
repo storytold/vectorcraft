@@ -1,209 +1,227 @@
-use std::path::PathBuf;
-
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use super::{EXPORT_ALL, SAVE_COPY};
+use crate::addons::dialogs::tests as host;
+use crate::tests::panel_harness::Panel as Harness;
 use crate::{VectorcraftApp, menus};
 
-/// A new, empty folder of its own for test `name`.
-fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vc-ui-document-tools-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
-/// Click the Document Tools item `label`.
-fn click(app: &mut VectorcraftApp, label: &str) {
-    let entries = menus::menu_entries(app);
-    let item = entries.iter().find(|e| e.path == ["Object", "Plug-ins", "Document Tools"] && e.label == label).expect(label);
-    let (id, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
-    menus::invoke(app, &id, p);
-}
-
-fn files(dir: &PathBuf) -> Vec<String> {
-    std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
-}
+include!("../../tests/support/addons/document/tests.rs");
 
 #[test]
-fn save_a_timestamped_copy_writes_beside_the_document() {
-    let dir = folder("beside");
-    let mut app = app();
-    app.run("document.save", json!({"path": dir.join("card.vectorcraft")})).unwrap();
-    assert_eq!(menus::menu_entries(&app).iter().find(|e| e.label == "Save a Timestamped Copy").and_then(|e| e.command.as_deref()), Some(SAVE_COPY));
-    click(&mut app, "Save a Timestamped Copy");
-    let names = files(&dir);
-    assert_eq!(names.len(), 2, "{names:?}");
-    assert!(names.iter().any(|n| n.starts_with("card_20") && n.ends_with(".vectorcraft")), "{names:?}");
-    assert!(app.ui.status.starts_with("Saved "), "{}", app.ui.status);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A `.ai` timestamped copy, and a `.ai` copy Export All Open Documents writes, name the view's
-/// active artboard as their active one.
-#[test]
-fn ai_copies_name_the_views_active_artboard() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 60, "height": 40, "artboards": 3})).unwrap();
+fn flood_fill_active_artboard_records_a_relative_action_target() {
+    let mut app = boards();
+    let start = app.session.journal.len();
+    let opening_board = app.session.doc().unwrap().doc.artboards[1].rect;
+    click(&mut app, "Flood Fill Artboards…");
+    let id = host::dialog_id(&app);
+    let params = host::read(&app, id, super::flood_params);
+    assert_eq!(params["activeArtboard"], json!(1));
+    assert!(params.get("artboards").is_none());
+    app.view_mut().unwrap().artboard = 2;
+    host::set(&app, id, "layer", json!("Paper"));
+    host::frame(&mut app);
+    assert_eq!(bottom_art(&app)[0].0, opening_board);
+    assert!(host::confirm(&app, id));
+    host::frame(&mut app);
+    assert_eq!(bottom_art(&app)[0].0, opening_board);
+    let journal = app.session.journal.since(start);
+    let (_, params) = journal.iter().find(|(cmd, _)| cmd == super::FLOOD_FILL).unwrap();
+    assert_eq!(params["activeArtboard"], json!(1));
+    let steps = app.session.journal_for_action(start);
+    let (command, params) = steps.iter().find(|(cmd, _)| cmd == super::FLOOD_FILL).unwrap();
+    assert!(params.get("activeArtboard").is_none());
+    assert!(params.get("artboards").is_none());
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
     app.sync_views();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    let opts = vectorcraft_engine::cmd::fileio::LoadOptions { native: false, ..Default::default() };
-    for (i, (cmd, artboard)) in [(SAVE_COPY, 2), (EXPORT_ALL, 1)].into_iter().enumerate() {
-        let dir = folder(&format!("active-artboard-{i}"));
-        if let Some(v) = app.view_mut() {
-            v.artboard = artboard;
+    let playback_board = app.session.doc().unwrap().doc.artboards[0].rect;
+    app.run(command, params.clone()).unwrap();
+    assert_eq!(bottom_art(&app)[0].0, playback_board);
+}
+
+#[test]
+fn flood_fill_all_artboards_in_a_chosen_color() {
+    let srgb = std::sync::Arc::new(vectorcraft_color::cms::Cms::new(&Default::default()).unwrap());
+    vectorcraft_color::cms::with_active(srgb, || {
+        let mut app = boards();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "artboards", json!("all"));
+        assert_eq!(host::read(&app, id, |f| f.color("color")), Some([1.0, 0.0, 0.0]), "Color opens on the current fill's color");
+        host::set(&app, id, "fill", json!("color"));
+        host::set(&app, id, "color", json!([0.0, 0.0, 1.0]));
+        let params = host::read(&app, id, super::flood_params);
+        assert_eq!(params, json!({"all": true, "color": [0.0, 0.0, 1.0], "layer": "Flood Fill"}));
+        assert!(host::confirm(&app, id));
+        host::frame(&mut app);
+        let blue = vectorcraft_color::Paint::solid(vectorcraft_color::Color::from_hex("#0000ff").unwrap());
+        let artboards: Vec<_> = app.session.doc().unwrap().doc.artboards.iter().map(|a| (a.rect, blue.clone())).collect();
+        assert_eq!(bottom_art(&app), artboards, "one rectangle per artboard, in the dialog's color");
+    });
+}
+
+/// A current fill outside the sRGB gamut, whose shown color does not convert back to it, keeps its
+/// working components when Color is picked without editing the color.
+#[test]
+fn flood_fill_color_keeps_an_out_of_srgb_current_fill() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() };
+    let wide = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    cms::with_active(wide, || {
+        let shown = vectorcraft_color::Color::rgb(0.0, 1.0, 0.0).to_rgb();
+        assert_ne!(super::working_rgb(shown), json!([0.0, 1.0, 0.0]), "{shown:?} does not convert back to the fill");
+        let mut app = boards();
+        app.run("paint.setFill", json!({"color": [0.0, 1.0, 0.0]})).unwrap();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "fill", json!("color"));
+        let params = host::read(&app, id, super::flood_params);
+        assert_eq!(params["color"], json!([0.0, 1.0, 0.0]));
+    });
+}
+
+/// The color the Flood Fill Artboards color row tests pick: a blue outside the CMYK gamuts they use.
+const FLOOD_FILL_PICK: [f32; 3] = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+
+/// Flood Fill Artboards opened on a document in color mode `mode`, with Color set to [`FLOOD_FILL_PICK`], after two frames.
+fn flood_fill_color_row(mode: &str) -> (Harness, craft::ui::dialog::DialogId) {
+    let mut panel = Harness::new(boards(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 700.0));
+    let id = {
+        let mut app = panel.app();
+        app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+        click(&mut app, "Flood Fill Artboards…");
+        let id = host::dialog_id(&app);
+        host::set(&app, id, "fill", json!("color"));
+        host::set(&app, id, "color", json!(FLOOD_FILL_PICK));
+        id
+    };
+    panel.frame();
+    panel.frame();
+    (panel, id)
+}
+
+/// Flood Fill Artboards' color row follows the drawing it opened on while another drawing is active. Over an RGB drawing
+/// the row draws the picked color, and over a CMYK drawing it draws the nearest color that drawing prints.
+#[test]
+fn flood_fill_color_row_follows_the_opening_drawing() {
+    use crate::panels::color::gamut_of;
+    use crate::tests::panel_harness::{assert_shown_printable, previews_of};
+    use craft::theme::Srgba;
+    use vectorcraft_color::Color;
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    let raw = Color::rgb8(3, 7, 250);
+    for (opening_mode, front_mode) in [("rgb", "cmyk"), ("cmyk", "rgb")] {
+        let (mut panel, id) = flood_fill_color_row(opening_mode);
+        let expected = if opening_mode == "cmyk" {
+            assert_shown_printable(&mut panel, raw, 1);
+            let [r, g, b] = FLOOD_FILL_PICK;
+            let profiles = doc_cms(&panel.app().session.doc().unwrap().doc);
+            let shown = gamut_of(profiles).nearest(Srgba::rgb(r, g, b)).expect("the picked color is outside the drawing's CMYK gamut");
+            Color::from_hex(&shown.to_hex()).unwrap()
+        } else {
+            assert_eq!(previews_of(&mut panel, raw), 1);
+            raw
+        };
+
+        panel.app().run("file.new", json!({"width": 200, "height": 200, "colorMode": front_mode})).unwrap();
+        panel.app().run("document.activate", json!({"index": 1})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert_eq!(previews_of(&mut panel, expected), 1, "the row follows the {opening_mode} drawing behind the {front_mode} drawing");
+        if opening_mode == "cmyk" {
+            assert_eq!(previews_of(&mut panel, raw), 0, "the CMYK drawing's row does not draw the picked color");
         }
-        app.run(cmd, json!({"folder": dir, "format": "ai"})).unwrap();
-        let names = files(&dir);
-        assert_eq!(names.len(), 1, "{cmd}: {names:?}");
-        let bytes = std::fs::read(dir.join(&names[0])).unwrap();
-        let l = vectorcraft_engine::cmd::fileio::load_with("a.ai", &bytes, &opts).unwrap();
-        assert!(l.editing_data && !l.restored, "{cmd}: {:?}", l.warnings);
-        assert_eq!(l.doc.opened_artboard.and_then(|id| l.doc.artboards.iter().position(|a| a.id == id)), Some(artboard), "{cmd}");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(host::read(&panel.app(), id, |fields| fields.color("color")), Some(FLOOD_FILL_PICK));
     }
 }
 
-/// Export All Open Documents as `.ai` names each document's own active artboard, also for a
-/// document whose artboard changed in its view after the last command and that is not active.
+/// Flood Fill Artboards' color row, opened on a CMYK drawing without an assigned CMYK profile, follows a change of the
+/// working CMYK profile while a drawing with its own CMYK profile is active.
 #[test]
-fn export_all_names_each_documents_active_artboard() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    for name in ["first", "second"] {
-        app.run("file.new", json!({"width": 60, "height": 40, "artboards": 3, "name": name})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+fn flood_fill_background_color_row_follows_the_working_cmyk_profile() {
+    use crate::panels::color::gamut_of;
+    use crate::tests::panel_harness::previews_of;
+    use craft::theme::Srgba;
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("addons::document::tests::flood_fill_background_color_row_follows_the_working_cmyk_profile") {
+        return;
     }
-    app.sync_views();
-    // Choosing a tab and an artboard runs no command.
-    assert!(app.session.set_active(0));
-    if let Some(v) = app.view_mut() {
-        v.artboard = 2;
+    cms::set_active(&Default::default()).unwrap();
+    let (mut panel, id) = flood_fill_color_row("cmyk");
+    assert!(panel.app().session.doc().unwrap().doc.color_profiles.cmyk.is_none());
+    {
+        let mut app = panel.app();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
     }
-    assert!(app.session.set_active(1));
-    if let Some(v) = app.view_mut() {
-        v.artboard = 1;
-    }
-    let dir = folder("export-all-active-artboards");
-    let r = app.run(EXPORT_ALL, json!({"folder": dir, "format": "ai"})).unwrap();
-    let opts = vectorcraft_engine::cmd::fileio::LoadOptions { native: false, ..Default::default() };
-    let written = r["files"].as_array().unwrap();
-    assert_eq!(written.len(), 2, "{r}");
-    for (f, artboard) in written.iter().zip([2, 1]) {
-        let bytes = std::fs::read(f["path"].as_str().unwrap()).unwrap();
-        let l = vectorcraft_engine::cmd::fileio::load_with("a.ai", &bytes, &opts).unwrap();
-        assert!(l.editing_data && !l.restored, "{:?}", l.warnings);
-        assert_eq!(l.doc.opened_artboard.and_then(|id| l.doc.artboards.iter().position(|a| a.id == id)), Some(artboard), "{}", f["title"]);
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+    let printable = || {
+        let [r, g, b] = FLOOD_FILL_PICK;
+        let shown = gamut_of(cms::working()).nearest(Srgba::rgb(r, g, b)).expect("the picked color is outside the working CMYK gamut");
+        Color::from_hex(&shown.to_hex()).unwrap()
+    };
+    panel.frame();
+    panel.frame();
+    let old = printable();
+    assert_eq!(previews_of(&mut panel, old), 1, "the background row uses the original working CMYK profile");
+
+    let front_key = crate::panels::color_key();
+    panel.app().run("edit.colorSettings", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let new = printable();
+    assert_ne!(old.to_hex(), new.to_hex(), "the working profiles print the picked color differently");
+    panel.frame();
+    panel.frame();
+    assert_eq!(crate::panels::color_key(), front_key, "the active drawing keeps its assigned CMYK profile");
+    assert_eq!(previews_of(&mut panel, new), 1, "the background row uses the new working CMYK profile");
+    assert_eq!(previews_of(&mut panel, old), 0, "the original printable color is gone");
+    assert_eq!(host::read(&panel.app(), id, |fields| fields.color("color")), Some(FLOOD_FILL_PICK));
 }
 
+/// Flood Fill Artboards' color row follows a CMYK profile assigned to the drawing it opened on when a command batch brings
+/// that drawing to the front, assigns the profile and sends it back between two frames.
 #[test]
-fn an_unsaved_document_asks_for_a_folder() {
-    let dir = folder("picked");
-    let mut app = app();
-    let picked = dir.to_string_lossy().into_owned();
-    app.services.pick_folder = Some(Box::new(move || Some(picked.clone())));
-    click(&mut app, "Save a Timestamped Copy");
-    assert_eq!(files(&dir).len(), 1);
-    assert!(app.session.doc().unwrap().path.is_none(), "the document stays unsaved");
-    // No folder picked: nothing written.
-    app.services.pick_folder = Some(Box::new(|| None));
-    assert_eq!(app.run(SAVE_COPY, json!({})).unwrap_err(), "cancelled");
-    assert_eq!(files(&dir).len(), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+fn flood_fill_background_color_row_follows_the_owners_assigned_profile() {
+    use crate::panels::color::gamut_of;
+    use crate::tests::panel_harness::previews_of;
+    use craft::theme::Srgba;
+    use vectorcraft_color::{Color, cms};
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
 
-#[test]
-fn new_symbols_from_layers_and_convert_layers_to_symbols() {
-    let mut app = app();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 30})).unwrap();
-    app.run("layer.new", json!({"name": "Badges"})).unwrap();
-    app.run("shape.ellipse", json!({"x": 100, "y": 10, "width": 40, "height": 40})).unwrap();
-    let symbols = |app: &VectorcraftApp| app.session.doc().unwrap().doc.symbols.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-    let before = symbols(&app).len();
-    click(&mut app, "New Symbols from Layers");
-    assert_eq!(symbols(&app).len(), before + 2);
-    assert!(symbols(&app).contains(&"Badges".to_string()));
-    app.run("edit.undo", json!({})).unwrap();
-    click(&mut app, "Convert Layers to Symbols");
-    let doc = &app.session.doc().unwrap().doc;
-    assert!(
-        doc.layers
-            .iter()
-            .all(|l| matches!(l.children().unwrap()[..], [ref one] if matches!(one.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. })))
-    );
-}
+    if !crate::testing::in_own_process("addons::document::tests::flood_fill_background_color_row_follows_the_owners_assigned_profile") {
+        return;
+    }
+    cms::set_active(&Default::default()).unwrap();
+    let (mut panel, id) = flood_fill_color_row("cmyk");
+    assert!(panel.app().session.doc().unwrap().doc.color_profiles.is_empty());
+    {
+        let mut app = panel.app();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+    }
+    let printable = |app: &VectorcraftApp| {
+        let doc = &app.session.documents()[0].doc;
+        let [r, g, b] = FLOOD_FILL_PICK;
+        let shown = gamut_of(doc_cms(doc)).nearest(Srgba::rgb(r, g, b)).expect("the picked color is outside the owner's CMYK gamut");
+        Color::from_hex(&shown.to_hex()).unwrap()
+    };
+    panel.frame();
+    panel.frame();
+    let old = printable(&panel.app());
+    assert_eq!(previews_of(&mut panel, old), 1, "the background row uses the owner's original CMYK gamut");
 
-/// #4920: Export All Open Documents as PDF asks for a folder and writes one PDF per open document,
-/// named after each, without replacing a file there, and leaves every document as it was.
-#[test]
-fn export_all_open_documents_writes_each_to_the_folder_picked() {
-    let dir = folder("export-all");
-    let mut app = app();
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-    app.run("document.save", json!({"path": dir.join("card.vectorcraft")})).unwrap();
-    app.run("file.new", json!({"width": 200, "height": 100, "name": "card"})).unwrap();
-    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
-    let untitled = app.session.doc().unwrap().doc.title.clone();
-    let out = dir.join("out");
-    std::fs::create_dir_all(&out).unwrap();
-    std::fs::write(out.join(format!("{untitled}.pdf")), b"keep").unwrap();
-    let picked = out.to_string_lossy().into_owned();
-    app.services.pick_folder = Some(Box::new(move || Some(picked.clone())));
-    let active = app.session.active_index();
-    click(&mut app, "Export All Open Documents as PDF");
-    let mut names = files(&out);
-    names.sort();
-    let mut want = vec!["card.pdf".to_string(), "card-2.pdf".into(), format!("{untitled}.pdf"), format!("{untitled}-2.pdf")];
-    want.sort();
-    assert_eq!(names, want, "one per document, the taken names numbered");
-    assert_eq!(std::fs::read(out.join(format!("{untitled}.pdf"))).unwrap(), b"keep", "no file is replaced");
-    assert!(std::fs::read(out.join("card.pdf")).unwrap().starts_with(b"%PDF"));
-    assert_eq!(app.session.active_index(), active, "the active document stays active");
-    assert!(
-        app.session.documents().iter().all(|d| d.path.as_ref().is_none_or(|p| p.ends_with("card.vectorcraft"))),
-        "no document takes a copy's path"
-    );
-    assert!(app.ui.status.starts_with("Exported 3 documents"), "{}", app.ui.status);
-    // Cancelled: nothing written.
-    app.services.pick_folder = Some(Box::new(|| None));
-    assert_eq!(app.run(super::EXPORT_ALL, json!({})).unwrap_err(), "cancelled");
-    assert_eq!(files(&out).len(), 4);
-    // The engine command refuses a missing folder and an unknown format.
-    assert!(app.session.execute(super::EXPORT_ALL, &json!({})).is_err());
-    assert!(app.session.execute(super::EXPORT_ALL, &json!({"folder": out, "format": "doc"})).is_err());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// #4921: Batch Trace Folder from Object › Plug-ins › Document Tools asks for the folder of images,
-/// then the destination, traces each image there and reports the count (a status the catalogs
-/// translate); cancelling either does nothing.
-#[test]
-fn batch_trace_folder_asks_for_both_folders() {
-    let dir = folder("batch-trace");
-    let (src, out) = (dir.join("in"), dir.join("out"));
-    std::fs::create_dir_all(&src).unwrap();
-    image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 255])).save(src.join("a.png")).unwrap();
-    std::fs::write(src.join("b.png"), b"not a png").unwrap();
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let mut picks = vec![out.to_string_lossy().into_owned(), src.to_string_lossy().into_owned()];
-    app.services.pick_folder = Some(Box::new(move || picks.pop()));
-    click(&mut app, "Batch Trace Folder");
-    assert!(out.join("a.vectorcraft").exists(), "{}", app.ui.status);
-    assert_eq!(app.ui.status, "Traced 1 image; not traced: 1");
-    let de = crate::i18n::Lang::from_code("de").unwrap();
-    assert_eq!(crate::i18n::message(de, &app.ui.status), "1 Bild nachgezeichnet; nicht nachgezeichnet: 1");
-    assert_eq!(crate::i18n::message(de, "Traced 2 images"), "2 Bilder nachgezeichnet");
-    assert_eq!(crate::i18n::message(de, "2 images couldn't be traced"), "2 Bilder konnten nicht nachgezeichnet werden");
-    assert!(app.session.documents().is_empty(), "the images' documents are closed");
-    app.services.pick_folder = Some(Box::new(|| None));
-    assert_eq!(app.run(super::BATCH_TRACE, json!({})).unwrap_err(), "cancelled");
-    let _ = std::fs::remove_dir_all(&dir);
+    {
+        let mut app = panel.app();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+    }
+    panel.frame();
+    panel.frame();
+    let new = printable(&panel.app());
+    assert_ne!(old, new, "the owner's profiles print the picked color differently");
+    assert_eq!(previews_of(&mut panel, new), 1, "the background row uses the owner's assigned CMYK profile");
+    assert_eq!(previews_of(&mut panel, old), 0, "the original printable color is gone");
+    assert_eq!(host::read(&panel.app(), id, |fields| fields.color("color")), Some(FLOOD_FILL_PICK));
 }

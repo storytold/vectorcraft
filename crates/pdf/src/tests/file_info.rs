@@ -94,8 +94,10 @@ fn the_xmp_packet_gives_file_info() {
         FileInfo {
             title: Some("Poster".into()),
             author: Some("Ada Lovelace, Charles Babbage".into()),
+            author_title: None,
             description: Some("A poster\nfor the fair".into()),
             keywords: Some(vec!["fair".into(), "print".into()]),
+            rating: None,
             copyright_notice: Some("(c) 2026 Ada".into()),
             copyright_url: Some("https://example.com/rights".into()),
             copyrighted: Some(false),
@@ -150,6 +152,92 @@ fn the_xmp_packet_wins_where_both_give_a_field() {
     assert_eq!(f.title.as_deref(), Some("Manuel"));
 }
 
+/// `description` with `name` in place of its empty `rdf:about`.
+fn about(name: &str, description: &str) -> String {
+    description.replacen("rdf:about=\"\"", name, 1)
+}
+
+/// File Info is the file's own: a description that names another resource gives none of it, in a PDF and in
+/// a metadata template.
+#[test]
+fn a_description_of_another_resource_gives_no_file_info() {
+    let titled = |title: &str| description("", &format!("<dc:title>{title}</dc:title>"));
+    let own = description("", "<dc:creator>Ada Lovelace</dc:creator>");
+    for name in ["rdf:about=\"urn:example:part\"", "about=\"urn:example:part\"", "rdf:ID=\"part\"", "rdf:nodeID=\"part\""] {
+        let xmp = packet(&format!("{}{own}", about(name, &titled("Part"))));
+        let f = file_info(&pdf(Some(INFO), Some(&xmp)), None).unwrap();
+        assert_eq!((f.title.as_deref(), f.author.as_deref()), (Some("Compiler manual"), Some("Ada Lovelace")), "{name}");
+        let f = read_template(xmp.as_bytes()).unwrap();
+        assert_eq!((f.title.as_deref(), f.author.as_deref()), (None, Some("Ada Lovelace")), "{name}");
+    }
+    // A packet that names its file in every description: those with the first `rdf:about` are the file's.
+    let named = |name: &str, d: &str| about(&format!("rdf:about=\"{name}\""), d);
+    let xmp = packet(&format!(
+        "{}{}{}{}",
+        about("rdf:nodeID=\"part\"", &titled("Part")),
+        named("uuid:1", &description("", "<dc:rights>(c) 2026 Ada</dc:rights>")),
+        named("uuid:2", &titled("Part")),
+        named("uuid:1", &own)
+    ));
+    let f = file_info(&pdf(None, Some(&xmp)), None).unwrap();
+    assert_eq!((f.copyright_notice.as_deref(), f.title, f.author.as_deref()), (Some("(c) 2026 Ada"), None, Some("Ada Lovelace")));
+}
+
+/// The Producer in an XMP packet is told by its namespace, as an attribute or an element, and only where
+/// it is the file's own.
+#[test]
+fn the_producer_in_an_xmp_packet_is_told_by_its_namespace() {
+    let written_here = |xmp: &str| crate::file_info::written_here(&crate::pages::open(&pdf(None, Some(xmp)), None).unwrap());
+    let producer = "<pdf:Producer>VectorCraft</pdf:Producer>";
+    let element = packet(&description("", producer));
+    for (case, xmp) in [
+        ("an element", element.clone()),
+        ("an attribute", packet(&description("pdf:Producer=\"VectorCraft\"", ""))),
+        ("another prefix", element.replace("xmlns:pdf", "xmlns:p").replace("pdf:", "p:")),
+        ("white space round it", packet(&description("", "<pdf:Producer>\n VectorCraft\n</pdf:Producer>"))),
+        ("no rdf:about", element.replace(" rdf:about=\"\"", "")),
+        ("the file named", element.replace("rdf:about=\"\"", "rdf:about=\"uuid:1\"")),
+        ("a namespace declared on it", element.replace("<pdf:Producer>", "<pdf:Producer xmlns:e=\"http://example.com/\">")),
+    ] {
+        assert!(written_here(&xmp), "{case}: {xmp}");
+    }
+    // A packet whose only `rdf:RDF` is inside another element.
+    let nested = |d: &str| packet(d).replace("<rdf:RDF", "<e><rdf:RDF").replace("</rdf:RDF>", "</rdf:RDF></e>");
+    let other = "<pdf:Producer>Another App</pdf:Producer>";
+    let part = about("rdf:about=\"urn:example:part\"", &description("pdf:Producer=\"VectorCraft\"", ""));
+    let inner = format!("<rdf:RDF>{}</rdf:RDF>", description("", producer));
+    let own = packet(&description("", ""));
+    for (case, xmp) in [
+        ("another resource before the file's own", packet(&format!("{part}{}", description("", other)))),
+        ("another resource beside the file's own without a Producer", packet(&format!("{part}{}", description("", "")))),
+        ("a node alone", packet(&about("rdf:nodeID=\"part\"", &description("", producer)))),
+        ("a packet in a value", packet(&description("", &format!("<dc:source>{inner}</dc:source>")))),
+        (
+            "a packet in an element before the file's own",
+            own.replace("<rdf:RDF", &format!("<e xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{inner}</e><rdf:RDF")),
+        ),
+        ("an element in a nested packet alone", nested(&description("", producer))),
+        ("an attribute in a nested packet alone", nested(&description("pdf:Producer=\"VectorCraft\"", ""))),
+        ("a language", element.replace("<pdf:Producer>", "<pdf:Producer xml:lang=\"en\">")),
+        ("a qualifier", element.replace("<pdf:Producer>", "<pdf:Producer xmlns:e=\"http://example.com/\" e:by=\"Ada\">")),
+        ("a structure with text", element.replace("<pdf:Producer>", "<pdf:Producer rdf:parseType=\"Resource\">")),
+        ("a URI", packet(&description("", "<pdf:Producer rdf:resource=\"VectorCraft\"/>"))),
+        ("a list", packet(&description("", "<pdf:Producer><rdf:Seq><rdf:li>VectorCraft</rdf:li></rdf:Seq></pdf:Producer>"))),
+        ("a structure", packet(&description("", "<pdf:Producer><rdf:Description><dc:title>VectorCraft</dc:title></rdf:Description></pdf:Producer>"))),
+        ("another namespace", element.replace("http://ns.adobe.com/pdf/1.3/", "http://example.com/")), // brand-ok: the XMP namespace the files use
+        ("a comment", packet(&description("", &format!("<!-- {producer} -->{other}")))),
+        ("in another value", packet(&description("", &format!("<dc:source><rdf:Description>{producer}</rdf:Description></dc:source>")))),
+    ] {
+        assert!(!written_here(&xmp), "{case}: {xmp}");
+    }
+    // File Info is still read from a nested packet.
+    let f = file_info(&pdf(None, Some(&nested(&description("", "<dc:title>Manual</dc:title>")))), None).unwrap();
+    assert_eq!(f.title.as_deref(), Some("Manual"));
+    // The Producer of the information dictionary is taken where both give one.
+    let both = pdf(Some("/Producer (Another App)"), Some(&element));
+    assert!(!crate::file_info::written_here(&crate::pages::open(&both, None).unwrap()));
+}
+
 #[test]
 fn an_unreadable_xmp_packet_leaves_the_information_dictionary() {
     let creator = "<dc:creator><rdf:Seq><rdf:li>Ada Lovelace</rdf:li></rdf:Seq></dc:creator>";
@@ -183,6 +271,48 @@ fn an_unreadable_xmp_packet_leaves_the_information_dictionary() {
     assert_eq!(file_info(b"%PDF-1.7\nnot a PDF", None), None);
 }
 
+/// The Producer in an XMP packet tells a file that this app wrote under its present name or its first one,
+/// and not where the packet names it only in a comment or for the file that this one came from.
+#[test]
+fn the_producer_in_an_xmp_packet_is_a_name_of_this_app() {
+    let element = |name: &str| format!("<pdf:Producer>{name}</pdf:Producer>");
+    let ours = element("VectorCraft");
+    let from = format!("<h:From xmlns:h=\"urn:example:history\"><rdf:Description>{ours}</rdf:Description></h:From>");
+    for (case, body, here) in [
+        ("the present name", ours.clone(), true),
+        ("the first name", element("DrawCraft"), true),
+        ("another app", element("Another App"), false),
+        ("a comment alone", format!("<!-- {ours} -->"), false),
+        ("the file it came from", from, false),
+    ] {
+        let file = crate::pages::open(&pdf(None, Some(&packet(&description("", &body)))), None).unwrap();
+        assert_eq!(crate::file_info::written_here(&file), here, "{case}");
+    }
+}
+
+/// A PDF/A file is told by the part of the standard in its XMP packet, as an attribute or an element, and
+/// only where it is the file's own.
+#[test]
+fn a_pdf_a_file_is_told_by_its_xmp_packet() {
+    let is_pdf_a = |xmp: Option<&str>| crate::file_info::is_pdf_a(&crate::pages::open(&pdf(None, xmp), None).unwrap());
+    let namespace = "xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"";
+    let element = description(namespace, "<pdfaid:part>2</pdfaid:part>");
+    let of_a_part = format!("{}{}", about("rdf:about=\"urn:example:part\"", &element), description("", ""));
+    for (case, body, told) in [
+        ("an element", element.clone(), true),
+        ("an attribute", description(&format!("{namespace} pdfaid:part=\"1\""), ""), true),
+        ("another prefix", element.replace("pdfaid", "a"), true),
+        ("another namespace", element.replace("www.aiim.org", "example.com"), false),
+        ("another resource beside the file's own without a part", of_a_part, false),
+        ("the namespace alone", description(namespace, ""), false),
+        ("unknown part", description(namespace, "<pdfaid:part>unknown</pdfaid:part>"), false),
+        ("part zero", description(namespace, "<pdfaid:part>0</pdfaid:part>"), false),
+    ] {
+        assert_eq!(is_pdf_a(Some(&packet(&body))), told, "{case}");
+    }
+    assert!(!is_pdf_a(None), "no packet");
+}
+
 #[test]
 fn an_xmp_packet_nested_too_deep_leaves_the_information_dictionary() {
     // The creator's `rdf:li` is 6 deep (`x:xmpmeta`, `rdf:RDF`, `rdf:Description`, `dc:creator`,
@@ -191,7 +321,7 @@ fn an_xmp_packet_nested_too_deep_leaves_the_information_dictionary() {
         let creator = format!("<dc:creator><rdf:Seq><rdf:li>{}Ada Lovelace{}</rdf:li></rdf:Seq></dc:creator>", "<a>".repeat(n), "</a>".repeat(n));
         packet(&description("", &creator))
     };
-    let author = |xmp: &str| file_info(&pdf(Some(INFO), Some(xmp)), None).unwrap().author;
+    let author = |xmp: &str| vectorcraft_testkit::with_stack(1 << 20, || file_info(&pdf(Some(INFO), Some(xmp)), None).unwrap().author);
     assert_eq!(author(&nested(250)).as_deref(), Some("Ada Lovelace"));
     assert_eq!(author(&nested(251)).as_deref(), Some("Grace Hopper"));
     // A million deep: 7 MB, within the longest packet read.
@@ -269,4 +399,49 @@ fn a_written_pdf_gives_its_copyright_back() {
     (d.metadata.author, d.metadata.copyright_notice) = ("Ada".into(), "(c)\u{1} Ada\u{FFFF}".into());
     let f = file_info(&export(&d, &PdfOptions::uncompressed()).unwrap(), None).unwrap();
     assert_eq!((f.author.as_deref(), f.copyright_notice.as_deref()), (Some("Ada"), Some("(c) Ada")));
+}
+
+#[test]
+fn a_metadata_template_gives_its_file_info_back() {
+    let f = FileInfo {
+        title: Some("Fair poster".into()),
+        author: Some("Ada & <Lovelace>".into()),
+        author_title: Some("Designer, \"lead\"".into()),
+        description: Some("A poster\r\nfor the fair".into()),
+        keywords: Some(vec!["fair".into(), "print, large".into()]),
+        rating: Some(4),
+        copyright_notice: Some("(c) 2026 Ada".into()),
+        copyright_url: Some("https://example.com/rights?a=1&b=2".into()),
+        copyrighted: Some(true),
+        ..Default::default()
+    };
+    let xmp = metadata_template(&f);
+    assert!(xmp.starts_with("<?xpacket begin=") && xmp.trim_end().ends_with("<?xpacket end=\"w\"?>"), "{xmp}");
+    assert_eq!(read_template(xmp.as_bytes()), Some(f));
+    // A public-domain status writes Marked False; fields without a value and the dates are left out.
+    let f = FileInfo { copyrighted: Some(false), author: Some("  ".into()), created: Some(CREATED), ..Default::default() };
+    let xmp = metadata_template(&f);
+    assert!(!xmp.contains("dc:creator") && !xmp.contains("CreateDate") && xmp.contains("<xmpRights:Marked>False</xmpRights:Marked>"), "{xmp}");
+    assert_eq!(read_template(xmp.as_bytes()), Some(FileInfo { copyrighted: Some(false), ..Default::default() }));
+    // The template is the PDF packet's format: a PDF whose metadata stream holds one reads the same.
+    let f = FileInfo { author: Some("Ada".into()), author_title: Some("Editor".into()), rating: Some(2), ..Default::default() };
+    let read = file_info(&pdf(None, Some(&metadata_template(&f))), None).unwrap();
+    assert_eq!((read.author, read.author_title, read.rating), (f.author, f.author_title, f.rating));
+}
+
+#[test]
+fn a_metadata_template_reads_ratings_and_refuses_what_is_not_xmp() {
+    let rated = |r: &str| read_template(packet(&description(&format!("xmp:Rating=\"{r}\""), "")).as_bytes()).unwrap().rating;
+    assert_eq!([rated("0"), rated("5"), rated("3.0"), rated(" 2 ")], [Some(0), Some(5), Some(3), Some(2)]);
+    // A rejected file's -1, fractions, ratings past 5 and words are left out.
+    assert_eq!([rated("-1"), rated("2.5"), rated("6"), rated("high")], [None; 4]);
+    // XML without `rdf:RDF`, text and a packet that isn't well-formed are not templates.
+    assert_eq!(read_template(b"<root><title>Poster</title></root>"), None);
+    assert_eq!(read_template(b"Ada Lovelace"), None);
+    assert_eq!(read_template(packet("<rdf:Description>").as_bytes()), None);
+    // An XMP packet with no File Info is a template with no fields.
+    assert_eq!(read_template(packet("").as_bytes()), Some(FileInfo::default()));
+    // Longer than the longest template read, it is refused without being parsed.
+    let long = packet(&description("", &" ".repeat(MAX_TEMPLATE_BYTES)));
+    assert_eq!(read_template(long.as_bytes()), None);
 }

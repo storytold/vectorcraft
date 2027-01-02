@@ -1,10 +1,10 @@
 //! Freeform gradients: the rendered colour grid against the colour field.
 
 use crate::*;
+use craft_geom::{Point, shapes};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::{Point, shapes};
 
 /// Red at the top left, blue at the bottom right, a half-transparent green at the top right.
 fn freeform() -> Freeform {
@@ -26,7 +26,7 @@ fn paint(f: Option<Freeform>) -> Paint {
 }
 
 /// A 100 × 100 document with `shape` (on 0..100) painted `fill`, at `opacity`.
-fn doc(shape: vectorcraft_geom::PathData, fill: Paint, opacity: f32) -> Document {
+fn doc(shape: craft_geom::PathData, fill: Paint, opacity: f32) -> Document {
     let mut d = Document::new(100.0, 100.0);
     let id = d.alloc_id();
     let mut n = Node::path(id, shape, Appearance::basic(fill, Paint::None, 0.0));
@@ -178,6 +178,25 @@ fn the_grid_is_clipped_to_the_path_and_takes_the_object_opacity() {
     assert_eq!(r.pixel(2, 2), [255, 255, 255, 255], "outside the ellipse");
     let want = expected(&f, Point::new(50.5, 50.5), 0.5);
     assert!(near(r.pixel(50, 50), want, 6), "{:?} vs {want:?}", r.pixel(50, 50));
+}
+
+/// [`Freeform::clears_paper`] shows what lies below around a paper white point, on every ink plane,
+/// and nothing of it where there is ink.
+#[test]
+fn a_freeform_gradient_that_clears_paper_is_clear_only_at_paper_white() {
+    use crate::ink::Ink;
+    let mut f = pair(Color::gray(0.0), Color::gray(0.6));
+    f.points.iter_mut().for_each(|p| p.spread = 0.2);
+    let alphas = |f: &Freeform, ink| {
+        let grid = crate::freeform::rasterize(f, Rect::new(0.0, 0.0, 101.0, 101.0), 17, 17, ink);
+        [3, 8, 13].map(|col| grid.sample(col, 8).a)
+    };
+    for ink in [Ink::Display, Ink::Cmy, Ink::K] {
+        f.clears_paper = false;
+        assert_eq!(alphas(&f, ink), [255; 3], "{ink:?}");
+        f.clears_paper = true;
+        assert_eq!(alphas(&f, ink), [0, 255, 255], "{ink:?}");
+    }
 }
 
 #[test]

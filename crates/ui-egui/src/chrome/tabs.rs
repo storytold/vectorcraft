@@ -1,273 +1,317 @@
-use super::{Sense, Stroke, Tokens, Ui, VectorcraftApp, icons, json, theme, vec2, widgets, zoom_label};
+use super::{Ui, VectorcraftApp, json, zoom_label};
+use crate::closed_docs;
+use crate::doc_windows::{self, GRAB, Win};
+use crate::field_grid::bar_lines;
+use crate::panel_drag::PanelDrag;
+use craft::host::target::{Caps, Os};
+use craft::theme::ControlSize;
+use craft::ui::bars::{Bar, BarBackgroundPress, BarKind, BreadcrumbBar};
+use craft::ui::buttons::{Button, IconButton};
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::form::Field;
+use craft::ui::layout::RowAlign;
+use craft::ui::layout_components::Row;
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::runtime::windows::{WindowAction, WindowHost, shell_of};
+use craft::ui::tabs::{DocumentTab, DocumentTabs, DocumentTabsEvent};
+use craft::ui::text::NumberField;
+use craft::ui::value_drag::Slider;
 
 /// [`view_tab_title`] for a document with one view.
 #[cfg(test)]
-pub(super) fn tab_title(d: &vectorcraft_engine::DocState, zoom: f64, outline: bool, display_print_size: bool) -> String {
-    view_tab_title(d, None, zoom, outline, display_print_size)
+pub(super) fn tab_title(d: &vectorcraft_engine::DocState, zoom: f64, outline: bool, print: Option<f64>) -> String {
+    view_tab_title(d, &view_tab_name(d, None, true), zoom, outline, print)
 }
 
 /// A document tab's title: "Name* @ 66.67 % (RGB/Preview)", or while an opacity mask is edited
-/// "Name* @ 66.67 % (<Opacity Mask>/Opacity Mask)". For a view of a document with more than one
-/// view, the view's `number` follows the name: "Name:2* @ 66.67 % (RGB/Preview)".
-fn view_tab_title(d: &vectorcraft_engine::DocState, number: Option<u32>, zoom: f64, outline: bool, display_print_size: bool) -> String {
+/// "Name* @ 66.67 % (<Opacity Mask>/Opacity Mask)". The supplied `name` ([`view_tab_name`]) carries the view
+/// number and any modified mark.
+fn view_tab_title(d: &vectorcraft_engine::DocState, name: &str, zoom: f64, outline: bool, print: Option<f64>) -> String {
     let mode = if d.doc.mask_edit.is_some() {
         format!("<{0}>/{0}", tl!("Opacity Mask"))
     } else {
         let color = if d.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { "CMYK" } else { "RGB" };
         format!("{color}/{}", if outline { tl!("Outline") } else { tl!("Preview") })
     };
-    let number = number.map(|n| format!(":{n}")).unwrap_or_default();
-    format!("{}{number}{} @ {} ({mode})", d.title(), if d.is_dirty() { "*" } else { "" }, zoom_label(zoom, display_print_size).replace('%', " %"))
+    format!("{name} @ {} ({mode})", zoom_label(zoom, print).replace('%', " %"))
 }
 
-/// The title of window `w`, a view of document `d`: with the view's zoom and Outline or Preview,
-/// and the view's number while the document has more than one view.
-fn window_tab_title(app: &VectorcraftApp, w: crate::doc_windows::Win, d: &vectorcraft_engine::DocState) -> String {
+/// The start of [`view_tab_title`], which an inactive document tab shows alone (#8582): "Name*",
+/// or for a view of a document with more than one view, "Name:2*"; the `*` only when `marked`.
+fn view_tab_name(d: &vectorcraft_engine::DocState, number: Option<u32>, marked: bool) -> String {
+    let number = number.map(|n| format!(":{n}")).unwrap_or_default();
+    format!("{}{number}{}", d.title(), if marked && d.is_dirty() { "*" } else { "" })
+}
+
+/// The title of window `w`, a view of document `d`: its prepared name with the view's zoom and Outline or Preview.
+fn window_tab_title(app: &VectorcraftApp, w: crate::doc_windows::Win, d: &vectorcraft_engine::DocState, name: &str) -> String {
     let view = crate::doc_windows::view(app, w);
     let zoom = view.map_or(1.0, |v| v.zoom);
-    view_tab_title(d, crate::doc_windows::label(app, w), zoom, view.is_some_and(|v| v.outline), app.session.prefs.display_print_size)
+    view_tab_title(d, name, zoom, view.is_some_and(|v| v.outline), app.print_ppi_of(Some(w)))
 }
 
 /// The title of window `w`'s tab and floating window ([`crate::doc_windows`]).
 pub(crate) fn document_window_title(app: &VectorcraftApp, w: crate::doc_windows::Win) -> Option<String> {
     let d = app.session.documents().get(w.0)?;
-    Some(window_tab_title(app, w, d))
+    Some(window_tab_title(app, w, d, &view_tab_name(d, doc_windows::label(app, w), true)))
 }
 
-/// The height of the tab strip and the size of a tab's title, in points: larger with User
-/// Interface › Large Tabs.
-fn tab_size(app: &VectorcraftApp) -> (f32, f32) {
-    if app.session.prefs.large_tabs { (44.0, 14.0) } else { (35.0, 12.5) }
+/// Runs command `id`, reporting its failure in the status line.
+fn run_reporting(app: &mut VectorcraftApp, id: &str, params: serde_json::Value) {
+    if let Err(e) = app.run(id, params) {
+        app.status(e);
+    }
+}
+
+/// The index among all open documents that dropping document `from` before the document of `before`
+/// (after the last shown one when `None`) puts it at, counting the documents the strip does not show.
+/// A document with several views moves as one.
+pub(super) fn reorder_target(app: &VectorcraftApp, from: usize, before: Option<Win>) -> usize {
+    let gap = match before {
+        Some(w) => w.0,
+        None => doc_windows::docked_windows(app).last().map_or(from, |w| w.0 + 1),
+    };
+    // Taking `from` out first shifts every later document left by one.
+    if from < gap { gap - 1 } else { gap }
+}
+
+/// What a close asked for on a document tab closes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabClose {
+    /// The tab's own window.
+    Window,
+    /// Every open document: a Shift-click on the tab's ×.
+    All,
+}
+
+/// What a close that a tab strip reports in this pass closes. The strip reports a middle click and a click on the × alike,
+/// so the button that came up tells them apart. Both come up in one pass only when they were held down together; the close
+/// is then the tab's own.
+fn tab_close(ui: &Ui) -> TabClose {
+    ui.input(|i| {
+        // Whether Shift was held as `wanted` came up, when it came up in this pass.
+        let released = |wanted| {
+            i.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == wanted => Some(modifiers.shift),
+                _ => None,
+            })
+        };
+        let shift_click = released(egui::PointerButton::Primary) == Some(true) && released(egui::PointerButton::Middle).is_none();
+        if shift_click { TabClose::All } else { TabClose::Window }
+    })
+}
+
+/// A command picked from the room beside the document tabs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabCommand {
+    Consolidate,
+    Close(Win),
+    CloseAll,
+    Reopen,
+    New,
+    Open,
+}
+
+impl TabCommand {
+    pub(crate) fn run(self, app: &mut VectorcraftApp) {
+        let command = match self {
+            Self::Consolidate => "window.arrange.consolidateAllWindows",
+            Self::Close(window) => {
+                if let Err(error) = doc_windows::close_window(app, window) {
+                    app.status(error);
+                }
+                return;
+            }
+            Self::CloseAll => "file.closeAll",
+            Self::Reopen => closed_docs::LAST,
+            Self::New => "file.newDialog",
+            Self::Open => "file.open",
+        };
+        run_reporting(app, command, json!({}));
+    }
+}
+
+/// Secondary clicks on the tabs themselves leave the strip's context menu closed. The place of the release decides,
+/// also when the pointer moves on or off a tab, or onto the strip, later in the same pass.
+fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::DocumentTabsOutput<Win>, window: Option<Win>) -> Option<TabCommand> {
+    use craft::ui::contract::overlay::Opener;
+
+    let anchor = &out.response;
+    if out.empty_context_release.is_none() && Opener::context_key_at(anchor).is_none() {
+        let on_tab = Opener::context_release_at(anchor).is_some();
+        // The strip asks for its menu when the pointer ends the pass over it, wherever the button came up.
+        let moved_on = anchor.hovered() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
+        if on_tab || moved_on {
+            return None;
+        }
+    }
+    let can_consolidate = (app.ui.tiled || !doc_windows::floating_windows(app).is_empty())
+        && crate::application_frame::off_reason(app, "window.arrange.consolidateAllWindows").is_none();
+    let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
+    let consolidate = if window.is_some() { tl!("Consolidate All into Main Window") } else { tl!("Consolidate All to Here") };
+    let any = !app.session.documents().is_empty();
+    let (reopens, reopen) = (closed_docs::of_command(app, closed_docs::LAST).is_some(), closed_docs::tab_menu_label(app));
+    let rows = [
+        (can_consolidate.then_some(TabCommand::Consolidate), consolidate.to_owned()),
+        (shown.map(TabCommand::Close), tl!("Close").to_owned()),
+        (any.then_some(TabCommand::CloseAll), tl!("Close All").to_owned()),
+        (reopens.then_some(TabCommand::Reopen), reopen),
+        (Some(TabCommand::New), tl!("New Document").to_owned()),
+        (Some(TabCommand::Open), tl!("Open Document").to_owned()),
+    ];
+    let menu = Menu::context(tl!("Documents"), anchor).show(ui, |ui, _| {
+        rows.iter().fold(None, |picked, (command, label)| {
+            let selected = MenuItem::new(label.clone()).enabled(command.is_some()).show(ui).ran;
+            picked.or(command.filter(|_| selected))
+        })
+    });
+    menu.inner.flatten()
+}
+
+/// Document tab strip: the current window's tab shows "Name @ 66.67 % (RGB/Preview)", each other
+/// tab "Name" alone with the whole title as its tooltip (#8582), and the tab of a document with
+/// unsaved changes the strip's modified mark. Each view Window › New Window
+/// opened has a tab of its own; floating windows have none ([`crate::doc_windows`]). A tab dragged
+/// along the strip moves its document (`document.move`, #5663); one released over no strip floats
+/// its view in a window; one from a floating window's strip docks here. A middle click closes a tab
+/// as its × does (#6506). On the Home screen no tab is the current one.
+pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let shown = doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app));
+    let tabs: Vec<DocumentTab<Win>> = doc_windows::docked_windows(app)
+        .into_iter()
+        .filter_map(|w| {
+            let d = app.session.documents().get(w.0)?;
+            // The tab's modified mark shows unsaved changes, so its text has no `*`.
+            let name = view_tab_name(d, doc_windows::label(app, w), false);
+            let whole = window_tab_title(app, w, d, &name);
+            let tab = if Some(w) == shown {
+                // The modified mark follows the document's name, before the view's zoom and mode.
+                DocumentTab::new(w, whole).name_len(name.len())
+            } else {
+                DocumentTab::new(w, name).tooltip(whole)
+            };
+            Some(tab.modified(d.is_dirty()))
+        })
+        .collect();
+    let mut strip = DocumentTabs::new(tl!("Documents"), &tabs).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
+    if let Some(w) = shown {
+        strip = strip.selected(w);
+    }
+    // The strip selects a tab on the press; the tab is shown once the press ends without moving it, as a drag along
+    // the strip or off it is not a switch.
+    let pressed = egui::Id::unique("vectorcraft.tabPressed");
+    // Art carried off the canvas that rests over a tab shows its document at once, for the art to drop in.
+    let carrying = craft::ui::runtime::drag::active::<PanelDrag>(ui.ctx()).is_some_and(|d| matches!(*d, PanelDrag::Art { .. }));
+    if !carrying {
+        app.canvas.carry_target = None;
+    }
+    let held = !carrying && ui.input(|i| i.pointer.primary_down());
+    let output = strip.show(ui);
+    if let Some(command) = empty_tab_menu(app, ui, &output, None) {
+        command.run(app);
+        return;
+    }
+    for event in output.events {
+        if matches!(event, DocumentTabsEvent::Reordered { .. } | DocumentTabsEvent::TornOff { .. } | DocumentTabsEvent::DroppedInto { .. }) {
+            ui.data_mut(|d| d.remove::<Win>(pressed));
+        }
+        match event {
+            DocumentTabsEvent::Selected(w) if held => {
+                ui.data_mut(|d| d.insert_temp(pressed, w));
+            }
+            // The move of its patterns alone goes on in the document it began in.
+            DocumentTabsEvent::Selected(_) | DocumentTabsEvent::Picked(_)
+                if carrying && crate::canvas::drag_out::moves_patterns_now(app, ui.ctx()) => {}
+            DocumentTabsEvent::Selected(w) | DocumentTabsEvent::Picked(w) => {
+                doc_windows::show_window(app, w);
+                if carrying {
+                    app.canvas.carry_target = app.session.active().map(|d| d.uid);
+                }
+            }
+            DocumentTabsEvent::CloseRequested(w) => {
+                if tab_close(ui) == TabClose::All {
+                    ui.data_mut(|d| d.remove::<Win>(pressed));
+                    run_reporting(app, "file.closeAll", json!({}));
+                    return;
+                }
+                if let Err(e) = doc_windows::close_window(app, w) {
+                    app.status(e);
+                }
+            }
+            DocumentTabsEvent::Reordered { documents, before, .. } => {
+                if let Some(&(from, _)) = documents.first() {
+                    let to = reorder_target(app, from, before);
+                    if to != from {
+                        run_reporting(app, "document.move", json!({"from": from, "to": to}));
+                    }
+                }
+            }
+            DocumentTabsEvent::TornOff { documents, at, .. } => {
+                let at = at - GRAB;
+                for (index, view) in documents {
+                    run_reporting(app, "window.arrange.floatInWindow", json!({"index": index, "view": view, "at": [at.x, at.y]}));
+                }
+            }
+            DocumentTabsEvent::DroppedInto { documents, .. } => {
+                // A tab of this strip dropped back on it past the tabs is already docked.
+                let floating: Vec<Win> = documents.into_iter().filter(|w| doc_windows::floats(app, *w)).collect();
+                for (index, view) in floating {
+                    run_reporting(app, "window.arrange.consolidateAllWindows", json!({"index": index, "view": view}));
+                }
+            }
+            // Only the room beside the tabs opens a menu. Tab activation, file drops and
+            // double clicks on the room have no separate document action here.
+            _ => {}
+        }
+    }
+    // A press that moved past a click's reach is a drag, whether or not it reordered the tabs.
+    if held && ui.input(|i| i.pointer.is_decidedly_dragging()) {
+        ui.data_mut(|d| d.remove::<Win>(pressed));
+    }
+    if !held && let Some(w) = ui.data_mut(|d| d.remove_temp::<Win>(pressed)) {
+        doc_windows::show_window(app, w);
+    }
 }
 
 /// The tab at the top of window `w`'s floating OS window ([`crate::doc_windows`]): a strip with the
-/// window's tab, as the main window's strip draws it but without its ×. → the tab's response,
-/// which senses clicks and drags.
-pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: crate::doc_windows::Win) -> egui::Response {
-    let t = Tokens::get(ui.ctx());
-    let (height, title_size) = tab_size(app);
-    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    ui.painter().rect_filled(strip, 0.0, t.tab_strip);
-    ui.painter().line_segment([strip.left_bottom(), strip.right_bottom()], Stroke::new(1.0, t.border));
-    let title = document_window_title(app, w).unwrap_or_default();
-    let galley = ui.painter().layout_no_wrap(title, theme::semibold(title_size), t.text_strong);
-    let r = egui::Rect::from_min_size(strip.min, vec2((galley.size().x + 28.0).min(strip.width()), strip.height() - 1.0));
-    ui.painter().rect_filled(r, 0.0, t.panel);
-    ui.painter().line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.5, t.border));
-    ui.painter().galley(egui::pos2(r.left() + 14.0, r.center().y - galley.size().y / 2.0), galley, t.text);
-    ui.interact(r, ui.scope_id().with("window-tab"), Sense::click_and_drag())
+/// window's tab and its ×, as the tab has under the main strip. Dragged onto the main strip it
+/// docks there ([`doc_tabs`]); the window moves by its title bar, so a tear-off is ignored. With
+/// `in_title_bar`, the strip sits in the title bar the app draws for the window, and a drag that starts on the
+/// strip's room past the tab moves the window as the rest of the bar does. → whether the tab's × or a middle click
+/// asked to close the window or all documents, and any command chosen beside the tab.
+pub(crate) fn window_tab(app: &VectorcraftApp, ui: &mut Ui, w: Win, in_title_bar: bool) -> (Option<TabClose>, Option<TabCommand>) {
+    let tabs = [DocumentTab::new(w, document_window_title(app, w).unwrap_or_default())];
+    let strip = DocumentTabs::new(tl!("Window"), &tabs).selected(w).reorderable(true).tear_off(true).large(app.session.prefs.large_tabs);
+    let out = strip.show(ui);
+    if in_title_bar {
+        move_by_empty_room(ui, &out.response, out.hovered.is_some());
+    }
+    let command = empty_tab_menu(app, ui, &out, Some(w));
+    let close = out.events.into_iter().any(|event| matches!(event, DocumentTabsEvent::CloseRequested(x) if x == w)).then(|| tab_close(ui));
+    (close, command)
 }
 
-/// While document tab `r` is dragged off the tab `strip` far enough to float its document, an
-/// outline under the pointer where its window will open; → the window's top-left corner when the
-/// drag ends there.
-fn tear_off(ui: &Ui, resp: &egui::Response, strip: egui::Rect) -> Option<egui::Pos2> {
-    use crate::doc_windows::{GRAB, torn_off};
-    if resp.dragged()
-        && let Some(p) = resp.interact_pointer_pos().filter(|p| torn_off(strip, *p))
-    {
-        let t = Tokens::get(ui.ctx());
-        let ghost = egui::Rect::from_min_size(p - GRAB, vec2(240.0, 160.0));
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("tab-tear-off")));
-        painter.rect_filled(ghost, 0.0, t.accent.gamma_multiply(0.12));
-        painter.rect_stroke(ghost, 0.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
-    }
-    if !resp.drag_stopped() {
-        return None;
-    }
-    let p = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))?;
-    torn_off(strip, p).then_some(p - GRAB)
-}
-
-/// The documents of the tabs the strip shows, from `slots` (each tab's document index and rect,
-/// left to right): one entry per document, spanning the tabs of all its views (Window › New
-/// Window), which sit side by side and move together.
-pub(super) fn tab_groups(slots: &[(usize, egui::Rect)]) -> Vec<(usize, egui::Rangef)> {
-    let mut groups: Vec<(usize, egui::Rangef)> = vec![];
-    for &(i, r) in slots {
-        match groups.last_mut() {
-            Some((d, span)) if *d == i => span.max = span.max.max(r.right()),
-            _ => groups.push((i, egui::Rangef::new(r.left(), r.right()))),
-        }
-    }
-    groups
-}
-
-/// Where document `from`'s tabs, dragged along the strip to `x`, go among the other documents'
-/// tabs in `groups` ([`tab_groups`]): before the first whose middle is right of `x`, else after
-/// the last. → the document's new index among all the open documents (floating ones and those
-/// whose tabs don't fit included) and the x of the gap the drop goes in; `None` when the drop
-/// leaves the document where it is, or there is no other tab to drop beside.
-pub(super) fn tab_drop(groups: &[(usize, egui::Rangef)], from: usize, x: f32) -> Option<(usize, f32)> {
-    let others: Vec<&(usize, egui::Rangef)> = groups.iter().filter(|(d, _)| *d != from).collect();
-    let slot = others.iter().filter(|(_, span)| span.center() < x).count();
-    let (to, gap) = match others.get(slot) {
-        // Before document `d`: it shifts left by one when `from` was before it.
-        Some(&&(d, span)) => (if from < d { d - 1 } else { d }, span.min),
-        // After the last tab shown.
-        None => {
-            let &&(d, span) = others.last()?;
-            (if from < d { d } else { d + 1 }, span.max)
-        }
-    };
-    (to != from).then_some((to, gap))
-}
-
-/// Whether a document tab's × comes before its title (macOS) rather than after it (Windows,
-/// Linux and the web).
-pub(super) const CLOSE_BEFORE_TITLE: bool = cfg!(target_os = "macos");
-
-/// The first of tabs `widths` wide that the strip shows in `room`: the first one, or a later one so
-/// that the `active` tab fits.
-pub(super) fn first_tab_shown(widths: &[f32], active: Option<usize>, room: f32) -> usize {
-    let Some(a) = active else { return 0 };
-    let mut first = 0;
-    while first < a && widths.get(first..=a).map_or(0.0, |w| w.iter().sum::<f32>()) > room {
-        first += 1;
-    }
-    first
-}
-
-/// Document tab strip: "Name* @ 66.67% (RGB/Preview)". User Interface › Large Tabs makes the tabs
-/// taller, with larger titles. Tabs that don't fit are reached from a » button at the strip's
-/// right end, which lists every open document, and the active tab is always in view (#746).
-/// Each view Window › New Window opened has a tab of its own. Windows floating have no tab
-/// ([`crate::doc_windows`]); while the current window is a floating one, the tab of the window the
-/// strip shows is the highlighted one. A tab dragged more than [`crate::doc_windows::TEAR_OFF`]
-/// above or below the strip floats its view in a window under the pointer; one dragged along the
-/// strip moves its document among the others (`document.move`, #5663), a line marking where it
-/// will go. A middle-click on a tab closes it, as its × does (#6506).
-pub fn doc_tabs(app: &mut VectorcraftApp, ui: &mut Ui) {
-    /// The width of the » button.
-    const MORE: f32 = 30.0;
-    let t = Tokens::get(ui.ctx());
-    let (height, title_size) = tab_size(app);
-    let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    app.canvas.windows.strip = Some(strip);
-    ui.painter().rect_filled(strip, 0.0, t.tab_strip);
-    ui.painter().line_segment([strip.left_bottom(), strip.right_bottom()], Stroke::new(1.0, t.border));
-    // On the Home screen no tab is the current one.
-    let shown = crate::doc_windows::tab_window(app).filter(|_| app.ui.home.is_none());
-    // The windows under the tabs; `active` is the position of the highlighted one.
-    let docked = crate::doc_windows::docked_windows(app);
-    let active = docked.iter().position(|w| Some(*w) == shown);
-    let tabs: Vec<(String, std::sync::Arc<egui::Galley>)> = docked
-        .iter()
-        .filter_map(|w| Some((*w, app.session.documents().get(w.0)?)))
-        .map(|(w, d)| {
-            let title = window_tab_title(app, w, d);
-            let color = if Some(w) == shown { t.text_strong } else { t.text_dim };
-            (title.clone(), ui.painter().layout_no_wrap(title, theme::semibold(title_size), color))
-        })
-        .collect();
-    let widths: Vec<f32> = tabs.iter().map(|(_, g)| g.size().x + 50.0).collect();
-    let overflow = widths.iter().sum::<f32>() > strip.width();
-    let room = strip.width() - if overflow { MORE } else { 0.0 };
-    let first = if overflow { first_tab_shown(&widths, active, room) } else { 0 };
-    let mut x = strip.left();
-    let mut activate = None;
-    let mut close = None;
-    let mut float = None;
-    let mut hovering_art = false;
-    // The tabs shown, by document and rect, and the document whose tab is dragged (and whether
-    // the drag just ended), for moving it along the strip.
-    let mut slots: Vec<(usize, egui::Rect)> = vec![];
-    let mut dragged = None;
-    for (k, ((_, galley), w)) in tabs.iter().zip(&widths).enumerate().skip(first) {
-        if x + w > strip.left() + room && Some(k) != active {
-            break;
-        }
-        let Some(&win) = docked.get(k) else { break };
-        let i = win.0;
-        let is_active = Some(k) == active;
-        let r = egui::Rect::from_min_size(egui::pos2(x, strip.top()), vec2(*w, strip.height() - 1.0));
-        let resp = ui.interact(r, ui.scope_id().with(("tab", i, win.1)), Sense::click_and_drag());
-        slots.push((i, r));
-        if resp.dragged() || resp.drag_stopped() {
-            dragged = Some((i, resp.drag_stopped()));
-        }
-        if is_active {
-            ui.painter().rect_filled(r, 0.0, t.panel);
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, 0.0, t.hover.gamma_multiply(0.4));
-        }
-        ui.painter().line_segment([r.right_top(), r.right_bottom()], Stroke::new(1.5, t.border));
-        // The × where each platform puts a tab's: before the title on macOS, after it elsewhere
-        // (#673).
-        let (x_center, title_left) = if CLOSE_BEFORE_TITLE { (r.left() + 16.0, r.left() + 32.0) } else { (r.right() - 16.0, r.left() + 14.0) };
-        let xr = egui::Rect::from_center_size(egui::pos2(x_center, r.center().y), vec2(12.0, 12.0));
-        let xresp = ui.interact(xr.expand(3.0), ui.scope_id().with(("tabx", i, win.1)), Sense::click());
-        icons::paint(ui, "x", xr, if xresp.hovered() { t.text_strong } else { t.text });
-        ui.painter().galley(egui::pos2(title_left, r.center().y - galley.size().y / 2.0), galley.clone(), t.text);
-        hovering_art |= crate::document_drag::hover_tab(app, &resp, win, xr.expand(3.0));
-        // A middle-click anywhere on the tab closes it as the × does (#6506), so closing a
-        // modified document's last view still asks to save first.
-        if xresp.clicked() || resp.middle_clicked() || xresp.middle_clicked() {
-            close = Some(win);
-        } else if resp.clicked() {
-            activate = Some(win);
-        } else if let Some(at) = tear_off(ui, &resp, strip) {
-            float = Some((win, at));
-        }
-        x += w;
-    }
-    crate::document_drag::finish_tabs(ui.ctx(), hovering_art);
-    // A tab dragged along the strip (not off it, which floats it) moves its document: a line marks
-    // the gap it goes in, and the release moves it there. Artwork dragged over the tabs never does.
-    let mut reorder = None;
-    if let Some((from, released)) = dragged
-        && !crate::document_drag::carrying_artwork(ui.ctx())
-        && let Some(p) = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
-        && !crate::doc_windows::torn_off(strip, p)
-    {
-        let drop = tab_drop(&tab_groups(&slots), from, p.x);
-        if released {
-            reorder = drop.map(|(to, _)| (from, to));
+/// Moves the window from a primary press on `strip` outside its tabs (`on_tab`). A tracked macOS move starts on the
+/// press. Elsewhere, Windows included, it starts after the pointer passes a click's reach, and a click on the room
+/// does not start a move.
+fn move_by_empty_room(ui: &Ui, strip: &egui::Response, on_tab: bool) {
+    let key = strip.id.with("vectorcraft.movesWindow");
+    let (pressed, down, dragging) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.is_decidedly_dragging()));
+    if pressed {
+        let on_room = strip.contains_pointer() && !on_tab;
+        let shell = shell_of(ui.ctx(), ui.ctx().viewport_id());
+        let from_press = shell.caps.contains(Caps::OS_MOVES_TRACKED) && shell.os == Os::Mac;
+        if on_room && from_press {
+            ui.data_mut(|d| d.remove::<bool>(key));
+            WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
         } else {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            if let Some((_, gap)) = drop {
-                let gap = gap.clamp(strip.left() + 1.0, strip.right() - 1.0);
-                ui.painter().vline(gap, strip.y_range().shrink(4.0), Stroke::new(2.0, t.accent));
-            }
+            ui.data_mut(|d| d.insert_temp(key, on_room));
         }
     }
-    // The » button: every window, floating ones included, the current one checked. The list
-    // scrolls once it reaches the bottom of the window, so every document of a large session stays
-    // reachable (#4017).
-    if overflow {
-        let current = crate::doc_windows::current(app).filter(|_| app.ui.home.is_none());
-        let all = crate::doc_windows::windows(app);
-        let titles: Vec<(crate::doc_windows::Win, String)> = all.iter().map(|w| (*w, document_window_title(app, *w).unwrap_or_default())).collect();
-        let more = egui::Rect::from_min_max(egui::pos2(strip.right() - MORE, strip.top()), egui::pos2(strip.right(), strip.bottom() - 1.0));
-        let resp = ui.interact(more, ui.scope_id().with("tabs-more"), Sense::click());
-        ui.painter().rect_filled(more, 0.0, if resp.hovered() { t.hover.gamma_multiply(0.4) } else { t.tab_strip });
-        icons::paint(ui, "chevrons-right", egui::Rect::from_center_size(more.center(), vec2(14.0, 14.0)), t.text);
-        let resp = resp.on_hover_text(tl!("Show all open documents"));
-        egui::Popup::menu(&resp).show(|ui| {
-            widgets::menu_scroll(ui, |ui| {
-                for (w, title) in &titles {
-                    if widgets::menu_item_name(ui, title, true, Some(*w) == current) {
-                        activate = Some(*w);
-                        ui.close();
-                    }
-                }
-            });
-        });
-    }
-    if let Some(w) = close {
-        if let Err(e) = crate::doc_windows::close_window(app, w) {
-            app.status(e);
-        }
-    } else if let Some(((i, n), at)) = float {
-        if let Err(e) = app.run("window.arrange.floatInWindow", json!({"index": i, "view": n, "at": [at.x, at.y]})) {
-            app.status(e);
-        }
-    } else if let Some((from, to)) = reorder {
-        if let Err(e) = app.run("document.move", json!({"from": from, "to": to})) {
-            app.status(e);
-        }
-    } else if let Some(w) = activate {
-        crate::doc_windows::show_window(app, w);
+    if !down {
+        ui.data_mut(|d| d.remove::<bool>(key));
+    } else if dragging && ui.data_mut(|d| d.remove_temp::<bool>(key)) == Some(true) {
+        WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
     }
 }
 
@@ -300,7 +344,7 @@ pub fn step_document(app: &mut VectorcraftApp, forward: bool) -> Result<serde_js
     if n == 0 {
         return Err("no document open".into());
     }
-    let current = crate::doc_windows::current(app).filter(|_| app.ui.home.is_none()).and_then(|c| all.iter().position(|w| *w == c));
+    let current = crate::doc_windows::current(app).filter(|_| !crate::menus::home_showing(app)).and_then(|c| all.iter().position(|w| *w == c));
     let k = match (current, forward) {
         (Some(a), true) => (a + 1) % n,
         (Some(a), false) => (a + n - 1) % n,
@@ -315,187 +359,484 @@ pub fn step_document(app: &mut VectorcraftApp, forward: bool) -> Result<serde_js
     })
 }
 
+/// The bars over the current document's canvas, drawn after it: the isolation bar and the bar of a
+/// missing language pack. They lie inside the rulers, so the rulers and scroll bars stay uncovered.
+pub(crate) fn canvas_bars(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(view) = app.canvas_view() else { return };
+    isolation_bar(app, ui, view.rect);
+    crate::language_packs::bar(app, ui, view.rect);
+}
+
+/// Forgets an edit of Dim others that has not ended when the pass that ends did not draw the isolation bar: its
+/// control is gone, and the edit with it. The canvas goes back to the saved opacity in the next pass.
+pub(crate) fn drop_unshown_dim(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    if !std::mem::take(&mut app.ui.isolation_dim_shown) && app.ui.isolation_dim_drag.take().is_some() {
+        ctx.request_repaint();
+    }
+}
+
+fn read_dim_events<T: Copy>(
+    events: &craft::behavior::EditEvents<T>,
+    to_f64: impl Fn(T) -> Option<f64>,
+    dim_update: &mut Option<(f64, bool)>,
+    dim_canceled: &mut bool,
+    dim_interacted: &mut bool,
+) {
+    if let Some(x) = events.committed().and_then(|v| to_f64(*v)) {
+        *dim_update = Some((x.clamp(0.0, 100.0), true));
+        *dim_interacted = true;
+    } else if events.iter().any(|e| matches!(e, craft::behavior::EditEvent::Cancel { .. })) {
+        *dim_canceled = true;
+    } else if let Some(x) = events.value().and_then(|v| to_f64(*v)) {
+        *dim_update = Some((x.clamp(0.0, 100.0), false));
+        *dim_interacted = true;
+    }
+}
+
 /// The isolation mode breadcrumb bar. It is drawn over the top of `area` (the canvas), after the
 /// canvas, so entering isolation mode does not change the canvas's size (#3126).
 pub fn isolation_bar(app: &mut VectorcraftApp, ui: &mut Ui, area: egui::Rect) {
-    let t = Tokens::get(ui.ctx());
-    if let Some(st) = app.session.active()
-        && let Some(iso) = st.isolation
-    {
-        let ancestry = st.doc.ancestry(iso).unwrap_or_default();
-        struct Crumb {
-            id: Option<vectorcraft_doc::NodeId>,
-            is_layer: bool,
-            name: String,
-        }
-        let mut crumbs: Vec<Crumb> = ancestry
-            .iter()
-            .filter_map(|id| st.doc.node(*id).map(|n| Crumb { id: Some(*id), is_layer: n.is_layer(), name: n.display_name() }))
-            .collect();
-        // Pattern editing mode: the pattern's name, and Save a Copy / Done / Cancel at the right.
-        let pattern_edit = st.doc.pattern_edit.as_ref().map(|e| e.pattern.clone());
-        if let Some(pn) = &pattern_edit {
-            crumbs.push(Crumb { id: None, is_layer: false, name: pn.clone() });
-        }
-        let bar = egui::Rect::from_min_size(area.min, vec2(area.width(), 24.0));
-        // Keeps the pointer off the canvas; not focusable (`click_and_drag` is), so Tab skips it.
-        ui.interact(bar, ui.scope_id().with("iso-bar"), Sense::CLICK | Sense::DRAG);
-        ui.painter().rect_filled(bar, 0.0, t.panel);
-        let back = egui::Rect::from_min_size(bar.min + vec2(6.0, 3.0), vec2(18.0, 18.0));
-        let bresp = ui.interact(back, ui.scope_id().with("iso-back"), Sense::click());
-        icons::paint(ui, "chevron-left", back, if bresp.hovered() { t.text } else { t.icon });
-
-        let mut x = bar.left() + 30.0;
-        let y_center = bar.center().y;
-        let font_id = egui::FontId::proportional(12.0);
-        let mut nav_cmd = None;
-        let total = crumbs.len();
-        for (i, crumb) in crumbs.iter().enumerate() {
-            let is_leaf = i + 1 == total;
-            let galley = ui.painter().layout_no_wrap(crumb.name.clone(), font_id.clone(), t.text);
-            let w = galley.size().x;
-            let text_pos = egui::pos2(x, y_center - galley.size().y * 0.5);
-            if !is_leaf {
-                let crumb_rect = egui::Rect::from_min_max(egui::pos2(x - 3.0, bar.top() + 3.0), egui::pos2(x + w + 3.0, bar.bottom() - 3.0));
-                let resp = ui.interact(crumb_rect, ui.scope_id().with(("iso-crumb", i)), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(crumb_rect, 3.0, t.hover);
+    let Some(st) = app.session.active() else {
+        app.ui.isolation_dim_drag = None;
+        return;
+    };
+    let Some(iso) = st.isolation else {
+        app.ui.isolation_dim_drag = None;
+        return;
+    };
+    app.ui.isolation_dim_shown = true;
+    let ancestry = st.doc.ancestry(iso).unwrap_or_default();
+    // Each crumb's node, whether it is a layer, and its name; a crumb's value in the bar is its index.
+    let mut crumbs: Vec<(Option<vectorcraft_doc::NodeId>, bool, String)> =
+        ancestry.iter().filter_map(|id| st.doc.node(*id).map(|n| (Some(*id), n.is_layer(), n.display_name()))).collect();
+    // Pattern editing mode: the pattern's name, and Save a Copy / Done / Cancel at the right.
+    let pattern_edit = st.doc.pattern_edit.as_ref().map(|e| e.pattern.clone());
+    if let Some(pn) = &pattern_edit {
+        crumbs.push((None, false, pn.clone()));
+    }
+    // Up one level: the isolated object's parent group, or `object.exitIsolation`, which goes from an
+    // isolated sublayer to its parent layer, from a group in a symbol's art to the symbol's layer, and
+    // otherwise leaves isolation mode. While a pattern is edited the back arrow is Done. Screen readers
+    // call it by what it does.
+    let parent_group = ancestry.iter().rev().nth(1).copied().filter(|p| st.doc.node(*p).is_some_and(|n| !n.is_layer()));
+    let up = match parent_group {
+        Some(parent) => ("object.isolate", json!({ "id": parent.0 })),
+        None => ("object.exitIsolation", json!({})),
+    };
+    let symbol_layer = st.doc.symbol_edit.as_ref().map(|e| e.layer);
+    let up_one = parent_group.is_some()
+        || symbol_layer.is_some_and(|l| l != iso && ancestry.contains(&l))
+        || (st.doc.mask_edit.is_none()
+            && symbol_layer.is_none()
+            && st.doc.node(iso).is_some_and(|n| n.is_layer())
+            && st.doc.parent_of(iso).is_some_and(|p| st.doc.is_editable(p)));
+    let back_name = if pattern_edit.is_some() {
+        tl!("Done")
+    } else if up_one {
+        tl!("Back One Level")
+    } else if symbol_layer == Some(iso) {
+        tl!("Exit Symbol Editing Mode")
+    } else {
+        tl!("Exit Isolation Mode")
+    };
+    let mask_editing = st.doc.mask_edit.is_some();
+    let pattern_tile_isolated = st.doc.pattern_edit.as_ref().is_some_and(|e| e.layer == iso);
+    let hide_dim = mask_editing || pattern_tile_isolated;
+    let entries: Vec<Entry<usize>> = crumbs.iter().enumerate().map(|(i, (_, _, name))| Entry::new(i, name.clone())).collect();
+    let mut nav: Option<(&str, serde_json::Value)> = None;
+    let mut pattern_cmd: Option<&str> = None;
+    let dim_now = app.ui.isolation_dim_drag.unwrap_or(app.session.prefs.isolation_dim_opacity).clamp(0.0, 100.0);
+    let mut dim_update: Option<(f64, bool)> = None;
+    let mut dim_canceled = false;
+    let mut dim_interacted = false;
+    // A child of `ui` that allocates nothing in it, so the bar takes no layout space from the canvas.
+    let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(area));
+    // The bar must own empty-space presses ahead of the canvas beneath it.
+    // In a canvas too narrow for one line, the controls go under the path, and on more lines when they need them.
+    let bar = Bar::new(tl!("Isolation mode"), BarKind::Options).wrap().align(RowAlign::SpaceBetween).background_press(BarBackgroundPress::Absorb);
+    let bar = bar.show(&mut bar_ui, |ui, _| {
+        Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+            if IconButton::new(craft::behavior::IconId::new("chevron_left")).label(back_name).show(ui).clicked() {
+                if pattern_edit.is_some() {
+                    pattern_cmd = Some("object.pattern.done");
+                } else {
+                    nav = Some(up.clone());
                 }
-                if resp.clicked() {
-                    if crumb.is_layer {
-                        nav_cmd = Some(("object.exitIsolation", json!({})));
-                    } else if let Some(target) = crumb.id {
-                        nav_cmd = Some(("object.isolate", json!({ "id": target.0 })));
-                    }
-                }
-                ui.painter().galley(text_pos, galley, if resp.hovered() { t.text } else { t.text_dim });
-                x += w + 6.0;
-                let sep = ui.painter().layout_no_wrap("›".to_string(), font_id.clone(), t.text_dim);
-                let sw = sep.size().x;
-                ui.painter().galley(egui::pos2(x, y_center - sep.size().y * 0.5), sep, t.text_dim);
-                x += sw + 6.0;
-            } else {
-                ui.painter().galley(text_pos, galley, t.text);
-                x += w;
             }
-        }
-        let mut pattern_cmd = None;
-        if pattern_edit.is_some() {
-            let mut x = bar.right() - 6.0;
-            for (label, cmd) in [("Cancel", "object.pattern.cancel"), ("Done", "object.pattern.done"), ("Save a Copy", "object.pattern.saveCopy")] {
-                let label = tl!(label);
-                let w = 12.0 + 7.0 * label.len() as f32;
-                let r = egui::Rect::from_min_max(egui::pos2(x - w, bar.top() + 3.0), egui::pos2(x, bar.bottom() - 3.0));
-                let resp = ui.interact(r, ui.scope_id().with(("pat-bar", cmd)), Sense::click());
-                ui.painter().rect_filled(r, 3.0, if resp.hovered() { t.hover } else { t.panel });
-                ui.painter().rect_stroke(r, 3.0, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(12.0), t.text);
-                if resp.clicked() {
-                    pattern_cmd = Some(cmd);
-                }
-                x -= w + 6.0;
-            }
-        }
-        if bresp.clicked() {
-            pattern_cmd = pattern_cmd.or(pattern_edit.as_ref().map(|_| "object.pattern.done"));
-            if pattern_cmd.is_none() {
-                // Up one level: the isolated object's parent, or out of isolation mode from a layer.
-                nav_cmd = Some(match ancestry.iter().rev().nth(1).filter(|p| st.doc.node(**p).is_some_and(|n| !n.is_layer())) {
-                    Some(parent) => ("object.isolate", json!({ "id": parent.0 })),
-                    None => ("object.exitIsolation", json!({})),
+            if let Some(i) = BreadcrumbBar::new(tl!("Isolation path"), &entries).show(ui).picked
+                && let Some(&(Some(target), is_layer, _)) = crumbs.get(i)
+            {
+                // The top-level layer's crumb leaves isolation mode; a sublayer's or a group's crumb
+                // isolates that level.
+                nav = Some(if is_layer && i == 0 {
+                    ("object.exitIsolation", json!({ "all": true }))
+                } else {
+                    ("object.isolate", json!({ "id": target.0 }))
                 });
             }
+        });
+        if hide_dim && pattern_edit.is_none() {
+            return;
         }
-        if let Some((cmd, params)) = nav_cmd {
-            app.run(cmd, params).ok();
+        bar_lines(ui, |ui| {
+            if !hide_dim {
+                let dim_row = Field::new(tl!("Dim others")).side(SideLabel::new()).show(ui, |ui, _| {
+                    Row::new().wrap(false).align(RowAlign::Center).show(ui, |ui, _| {
+                        let slid = Slider::new(Bind::given(dim_now), 0.0..=100.0)
+                            .short(true)
+                            .step(1.0)
+                            .label(tl!("Dim others"))
+                            .id_salt("isolation-dim-slider")
+                            .show(ui);
+                        read_dim_events(&slid.events, Some, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
+                        if slid.response.clicked() || slid.response.dragged() || slid.response.hovered() {
+                            dim_interacted = true;
+                        }
+                        let pct = NumberField::new(tl!("Dim others"), Bind::given(Some(dim_now)))
+                            .size(ControlSize::Sm)
+                            .range(0.0..=100.0)
+                            .unit("%")
+                            .id_salt("isolation-dim-pct")
+                            .show(ui);
+                        read_dim_events(&pct.edit.events, |v| v, &mut dim_update, &mut dim_canceled, &mut dim_interacted);
+                        if pct.response.clicked() || pct.response.dragged() || pct.response.hovered() {
+                            dim_interacted = true;
+                        }
+                    });
+                });
+                if dim_row.output.hovered() || dim_row.output.clicked() || dim_row.output.dragged() {
+                    dim_interacted = true;
+                }
+            }
+            if pattern_edit.is_some() {
+                for (label, cmd) in [("Save a Copy", "object.pattern.saveCopy"), ("Done", "object.pattern.done"), ("Cancel", "object.pattern.cancel")]
+                {
+                    if Button::new(tl!(label)).show(ui).clicked() {
+                        pattern_cmd = Some(cmd);
+                    }
+                }
+            }
+        });
+    });
+    if hide_dim || dim_canceled {
+        app.ui.isolation_dim_drag = None;
+    } else if let Some((val, save)) = dim_update {
+        if save {
+            app.ui.isolation_dim_drag = None;
+            app.run("prefs.set", json!({ "key": "isolationDimOpacity", "value": val })).ok();
+            app.prefs_changed = true;
+        } else {
+            app.ui.isolation_dim_drag = Some(val);
         }
-        if let Some(cmd) = pattern_cmd {
-            app.run(cmd, json!({})).ok();
+    }
+    // A click on the background leaves isolation mode altogether, symbol editing mode included.
+    // While a pattern is edited it does nothing: Save a Copy, Done and Cancel end pattern editing.
+    let leave = bar.output.response.clicked() && nav.is_none() && pattern_cmd.is_none() && pattern_edit.is_none() && !dim_interacted;
+    if let Some((cmd, params)) = nav {
+        app.run(cmd, params).ok();
+    }
+    if let Some(cmd) = pattern_cmd {
+        app.run(cmd, json!({})).ok();
+    }
+    if leave {
+        leave_isolation(app);
+    }
+}
+
+/// Runs `object.exitIsolation` until the current document is out of isolation mode. Leaving symbol
+/// editing mode from a group isolated inside the symbol's art first goes back to the art, and leaving
+/// the mode restores the isolation it was entered from; each of these is left in turn. It stops at
+/// pattern editing, which only its own buttons end, and when a step fails or changes nothing.
+fn leave_isolation(app: &mut VectorcraftApp) {
+    // Each step leaves one level; a document has far fewer levels than this.
+    const MAX_STEPS: usize = 64;
+    let state = |app: &VectorcraftApp| {
+        app.session
+            .active()
+            .map(|d| (d.isolation, d.doc.symbol_edit.as_ref().map(|e| e.layer), d.doc.mask_edit.is_some(), d.doc.pattern_edit.is_some()))
+    };
+    for _ in 0..MAX_STEPS {
+        let Some(before) = state(app) else { return };
+        if before.0.is_none() || before.3 || app.run("object.exitIsolation", json!({})).is_err() || state(app) == Some(before) {
+            return;
         }
     }
 }
 
-/// Draws the artboard navigator's field, which shows the active artboard (`cur`) by number and
-/// name. The field's list shows every artboard by number and name, as the Artboards panel lists
-/// them, and opens with the active artboard's row in view. The list lays out only the rows in view
-/// and at most one more. Returns the artboard chosen in the list.
-pub(super) fn artboard_list(app: &VectorcraftApp, ui: &mut Ui, cur: usize) -> Option<usize> {
-    /// The width of the field.
-    const FIELD_W: f32 = 140.0;
-    /// The least width of the list.
-    const LIST_W: f32 = 220.0;
-    /// The height of a row, as in the Artboards panel.
-    const ROW_H: f32 = 24.0;
-    /// The rows the list shows at once.
-    const ROWS: f32 = 10.0;
-    let t = Tokens::get(ui.ctx());
-    let boards = app.session.active().map(|d| d.doc.artboards.as_slice()).unwrap_or_default();
-    let shown = boards.get(cur).map_or_else(|| "–".to_string(), |a| format!("{}  {}", cur + 1, a.name));
-    // Under `drawn`, egui's temp data stores the pass the list was last drawn in.
-    let drawn = ui.scope_id().with("artboard-list");
-    let height = ROW_H * ROWS;
-    ui.add_enabled_ui(!boards.is_empty(), |ui| {
-        ui.set_max_width(FIELD_W);
-        ui.name_inputs(tl!("Artboard"), |ui| {
-            craft_ui::ComboBox::from_id_salt("artboard-list")
-                .selected_text(egui::RichText::new(shown).size(11.5))
-                .width(FIELD_W)
-                .wrap_mode(egui::TextWrapMode::Truncate)
-                .height(height)
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show_ui(ui, |ui| {
-                    let pass = ui.ctx().cumulative_pass_nr();
-                    let last = ui.data(|d| d.get_temp::<u64>(drawn)).unwrap_or_default();
-                    ui.data_mut(|d| d.insert_temp(drawn, pass));
-                    let mut area = egui::ScrollArea::vertical().max_height(height);
-                    // As the list opens, it scrolls the active row as close to the middle as the list allows.
-                    if last + 1 < pass || last == 0 {
-                        area = area.vertical_scroll_offset((cur as f32 * ROW_H - (height - ROW_H) * 0.5).max(0.0));
+#[cfg(test)]
+mod tests {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers, vec2};
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    fn isolated_app() -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 300, "height": 200 })).unwrap();
+        let rect_id = app.run("shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+        let group_id = app.run("object.group", json!({ "ids": [rect_id] })).unwrap()["id"].as_u64().unwrap();
+        app.run("object.isolate", json!({ "id": group_id })).unwrap();
+        assert!(app.session.active().unwrap().isolation.is_some());
+        app.prefs_changed = false;
+        app
+    }
+
+    fn draw_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0));
+        isolation_bar(app, ui, area);
+    }
+
+    /// Pattern editing mode, with a group in the tile isolated when `in_group`.
+    fn pattern_app(in_group: bool) -> VectorcraftApp {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 400, "height": 200 })).unwrap();
+        let art = app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 30, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": [art] })).unwrap();
+        app.run("object.pattern.make", json!({ "name": "Dots", "width": 40, "height": 40 })).unwrap();
+        if in_group {
+            let member = app.run("shape.rectangle", json!({ "x": 12, "y": 12, "width": 8, "height": 8 })).unwrap()["id"].as_u64().unwrap();
+            let group = app.run("object.group", json!({ "ids": [member] })).unwrap()["id"].as_u64().unwrap();
+            app.run("object.isolate", json!({ "id": group })).unwrap();
+        }
+        assert!(app.session.active().unwrap().doc.pattern_edit.is_some());
+        app
+    }
+
+    /// Every control of the bar lies whole and apart from the others inside the canvas, whatever the canvas's width.
+    #[test]
+    fn every_control_of_the_bar_is_in_reach_in_a_narrow_canvas() {
+        for in_group in [false, true] {
+            for width in [260.0, 300.0, 360.0, 420.0, 500.0, 640.0, 1200.0] {
+                let case = format!("{width} wide, in a group: {in_group}");
+                let area = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.0));
+                let mut panel = Panel::showing(pattern_app(in_group), move |app, ui| isolation_bar(app, ui, area));
+                panel.room(area.size());
+                panel.frame();
+                panel.frame();
+                // The back arrow is Done too while a pattern is edited.
+                let mut controls: Vec<(&str, egui::Rect)> =
+                    ["Save a Copy", "Done", "Cancel"].into_iter().flat_map(|name| panel.rects(name).into_iter().map(move |r| (name, r))).collect();
+                assert_eq!(controls.len(), 4, "{case}: {controls:?}");
+                if in_group {
+                    controls.push(("slider", panel.rect_role("Dim others", Role::SLIDER)));
+                    controls.push(("percentage", panel.rect_role("Dim others", Role::SPIN_BUTTON)));
+                }
+                for (i, (name, rect)) in controls.iter().enumerate() {
+                    assert!(rect.is_positive() && area.contains_rect(*rect), "{case}: {name} at {rect:?}");
+                    for (other, at) in &controls[..i] {
+                        assert!(!rect.shrink(1.0).intersects(at.shrink(1.0)), "{case}: {name} at {rect:?} and {other} at {at:?}");
                     }
-                    // Every number ends where the widest one ends.
-                    let numbers = ui.painter().layout_no_wrap(boards.len().to_string(), egui::FontId::proportional(12.0), t.text_dim).size().x;
-                    let width = ui.available_width().max(LIST_W);
-                    let mut chosen = None;
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    area.show_rows(ui, ROW_H, boards.len(), |ui, range| {
-                        for i in range {
-                            let Some(board) = boards.get(i) else { continue };
-                            let (r, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
-                            if i == cur {
-                                ui.painter().rect_filled(r, 0.0, t.row_selected);
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(r, 0.0, t.hover);
-                            }
-                            let number_end = r.left() + 8.0 + numbers;
-                            ui.painter().text(
-                                egui::pos2(number_end, r.center().y),
-                                egui::Align2::RIGHT_CENTER,
-                                (i + 1).to_string(),
-                                egui::FontId::proportional(12.0),
-                                t.text_dim,
-                            );
-                            let name_start = number_end + 10.0;
-                            let name = egui::WidgetText::from(egui::RichText::new(&board.name).size(12.5)).into_galley(
-                                ui,
-                                Some(egui::TextWrapMode::Truncate),
-                                r.right() - 8.0 - name_start,
-                                egui::TextStyle::Body,
-                            );
-                            ui.painter().galley(egui::pos2(name_start, r.center().y - name.size().y / 2.0), name, t.text);
-                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, i == cur, format!("{}  {}", i + 1, board.name)));
-                            if resp.clicked() {
-                                chosen = Some(i);
-                            }
-                        }
-                    });
-                    if chosen.is_some() {
-                        ui.close();
-                    }
-                    chosen
-                })
-                .inner
-                .flatten()
-        })
-    })
-    .inner
+                }
+                panel.click_role("Cancel", Role::BUTTON);
+                assert!(panel.app().session.active().unwrap().doc.pattern_edit.is_none(), "{case}: Cancel ends pattern editing");
+            }
+        }
+    }
+
+    /// With room for the whole bar, the path and the buttons share one line, the buttons at its end.
+    #[test]
+    fn a_wide_bar_keeps_its_controls_on_one_line() {
+        let mut panel = Panel::new(pattern_app(true), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+        let cancel = panel.rect_role("Cancel", Role::BUTTON);
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        let path = panel.rect("Isolation path");
+        assert!(path.y_range().contains(cancel.center().y) && path.y_range().contains(slider.center().y), "{path:?}, {slider:?}, {cancel:?}");
+        assert!(path.right() <= slider.left() && slider.right() < cancel.left() && cancel.right() > 1100.0, "{path:?}, {slider:?}, {cancel:?}");
+    }
+
+    /// When the bar stops showing during a wheel edit of Dim others, as in Presentation Mode, the canvas goes back to
+    /// the saved opacity.
+    #[test]
+    fn dim_others_clears_pending_wheel_preview_when_the_bar_is_not_drawn() {
+        let mut panel = Panel::new(isolated_app(), VectorcraftApp::ui);
+        panel.exact_window(vec2(1400.0, 900.0)).room(vec2(1400.0, 900.0));
+        panel.frame();
+        panel.frame();
+        let saved = panel.app().session.prefs.isolation_dim_opacity;
+        panel.focus_role("Dim others", Role::SLIDER);
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_some(), "the wheel edit is pending");
+
+        panel.app().run("view.presentation", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows_role("Dim others", Role::SLIDER), "Presentation Mode hides the bar");
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "the group stays isolated");
+        assert_eq!(panel.app().ui.isolation_dim_drag, None, "the canvas shows the saved opacity");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved).abs() < 1e-6, "the preference keeps its value");
+    }
+
+    #[test]
+    fn dim_others_control_saves_preference_and_stays_in_isolation_mode() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        assert!(panel.shows_role("Dim others", Role::SLIDER));
+        assert!(panel.shows_role("Dim others", Role::SPIN_BUTTON));
+
+        // Clicking the slider stays in isolation mode and updates the preference.
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.click_at(egui::pos2(slider.left() + slider.width() * 0.2, slider.center().y));
+        {
+            let app = panel.app();
+            assert!(app.session.active().unwrap().isolation.is_some(), "clicking the slider stays in isolation mode");
+            assert!(app.session.prefs.isolation_dim_opacity < 45.0, "slider click updates isolationDimOpacity");
+        }
+
+        // Clicking and editing the percentage field stays in isolation mode and saves the preference.
+        panel.app().prefs_changed = false;
+        panel.click_role("Dim others", Role::SPIN_BUTTON);
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "clicking the field stays in isolation mode");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("25");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let app = panel.app();
+        assert!(app.session.active().unwrap().isolation.is_some(), "committing the field stays in isolation mode");
+        assert!((app.session.prefs.isolation_dim_opacity - 25.0).abs() < 1e-6, "got {}", app.session.prefs.isolation_dim_opacity);
+        assert!(app.prefs_changed, "committing the field marks prefs_changed");
+    }
+
+    #[test]
+    fn dim_others_drag_stays_out_of_prefs_until_released() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        let from = egui::pos2(slider.center().x, slider.center().y);
+        let to = egui::pos2(slider.left() + slider.width() * 0.2, slider.center().y);
+        panel.drag_hold_between(from, to);
+        {
+            let app = panel.app();
+            assert!(app.ui.isolation_dim_drag.is_some_and(|v| v < 45.0), "drag updates preview state: {:?}", app.ui.isolation_dim_drag);
+            assert!((app.session.prefs.isolation_dim_opacity - 50.0).abs() < 1e-6, "drag must not mutate session.prefs");
+            assert!(!app.prefs_changed, "drag must not mark prefs_changed");
+        }
+
+        panel.release();
+        let app = panel.app();
+        assert!(app.ui.isolation_dim_drag.is_none(), "release clears drag preview");
+        assert!(app.session.prefs.isolation_dim_opacity < 45.0, "release commits to session.prefs");
+        assert!(app.prefs_changed, "release marks prefs_changed");
+    }
+
+    #[test]
+    fn bar_background_click_exits_isolation_even_when_pct_field_has_focus() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.click_role("Dim others", Role::SPIN_BUTTON);
+        assert!(panel.app().session.active().unwrap().isolation.is_some(), "clicking field stays in isolation mode");
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        // Click empty bar space well to the left of the controls.
+        panel.click_at(egui::pos2(slider.left() - 250.0, slider.center().y));
+        assert!(panel.app().session.active().unwrap().isolation.is_none(), "clicking empty bar exits isolation mode");
+    }
+
+    #[test]
+    fn dim_others_hidden_while_editing_opacity_mask() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({ "width": 300, "height": 200 })).unwrap();
+        let art = app.run("shape.rectangle", json!({ "x": 10, "y": 10, "width": 50, "height": 50 })).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({ "ids": [art] })).unwrap();
+        app.run("transparency.makeOpacityMask", json!({})).unwrap();
+        assert!(app.session.active().unwrap().doc.mask_edit.is_some());
+
+        let mut panel = Panel::new(app, draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+        assert!(!panel.shows_role("Dim others", Role::SLIDER), "hidden during opacity mask editing");
+        assert!(!panel.shows_role("Dim others", Role::SPIN_BUTTON), "hidden during opacity mask editing");
+    }
+
+    #[test]
+    fn dim_others_wheel_keeps_preview_between_frames_until_commit() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.focus_role("Dim others", Role::SLIDER);
+        panel.app().prefs_changed = false;
+        let saved_before = panel.app().session.prefs.isolation_dim_opacity;
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        let preview = panel.app().ui.isolation_dim_drag;
+        assert!(preview.is_some(), "wheel turn opens drag preview instead of committing immediately");
+        panel.frame();
+        assert_eq!(panel.app().ui.isolation_dim_drag, preview, "idle frame must not clear pending wheel preview");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "wheel preview stays out of prefs until commit");
+
+        panel.end_wheel();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "ending wheel gesture clears preview");
+        assert_eq!(Some(panel.app().session.prefs.isolation_dim_opacity), preview, "ending wheel gesture commits preview to prefs");
+    }
+
+    #[test]
+    fn dim_others_pct_field_drag_stays_out_of_prefs_until_released() {
+        use craft::ui::runtime::env::{ScrubDrags, with_env};
+        fn draw_bar_with_field_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+            with_env(
+                ui,
+                |env| {
+                    env.values.set(ScrubDrags::FieldAndLabel);
+                },
+                |ui| draw_bar(app, ui),
+            );
+        }
+        let mut panel = Panel::new(isolated_app(), draw_bar_with_field_scrub);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.drag_hold_role("Dim others", Role::SPIN_BUTTON, egui::vec2(-40.0, 0.0));
+        {
+            let app = panel.app();
+            assert!(app.ui.isolation_dim_drag.is_some_and(|v| v < 50.0), "field drag updates preview state: {:?}", app.ui.isolation_dim_drag);
+            assert!((app.session.prefs.isolation_dim_opacity - 50.0).abs() < 1e-6, "field drag must not mutate session.prefs");
+            assert!(!app.prefs_changed, "field drag must not mark prefs_changed");
+        }
+
+        panel.release();
+        let app = panel.app();
+        assert!(app.ui.isolation_dim_drag.is_none(), "release clears field drag preview");
+        assert!(app.session.prefs.isolation_dim_opacity < 50.0, "release commits field drag to session.prefs");
+        assert!(app.prefs_changed, "release marks prefs_changed");
+    }
+
+    #[test]
+    fn dim_others_clears_pending_wheel_preview_when_leaving_isolation() {
+        let mut panel = Panel::new(isolated_app(), draw_bar);
+        panel.room(vec2(1200.0, 600.0));
+        panel.frame();
+
+        panel.focus_role("Dim others", Role::SLIDER);
+        panel.app().prefs_changed = false;
+        let saved_before = panel.app().session.prefs.isolation_dim_opacity;
+        let group_id = panel.app().session.active().unwrap().isolation.unwrap().0;
+
+        let slider = panel.rect_role("Dim others", Role::SLIDER);
+        panel.frame_with(vec![egui::Event::PointerMoved(slider.center()), craft::ui::testing::pointer::wheel_lines(1.0)]);
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_some(), "wheel turn opens preview");
+
+        // Exit isolation before the wheel gesture commits.
+        panel.app().run("object.exitIsolation", json!({})).unwrap();
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "leaving isolation clears pending wheel preview");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "pending wheel preview must not commit on exit");
+
+        // Re-entering isolation sees the saved preference, not the discarded wheel preview.
+        panel.app().run("object.isolate", json!({ "id": group_id })).unwrap();
+        panel.frame();
+        assert!(panel.app().ui.isolation_dim_drag.is_none(), "re-entering isolation keeps preview cleared");
+        assert!((panel.app().session.prefs.isolation_dim_opacity - saved_before).abs() < 1e-6, "re-entering isolation keeps saved preference");
+    }
 }

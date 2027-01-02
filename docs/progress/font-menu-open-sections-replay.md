@@ -1,0 +1,1 @@
+Type: while the font menu of selected type is open, the Properties panel's Transform, Appearance and Paragraph sections run only when a font the menu previews changes what they show, and the docked tool rails replay. A scroll of the menu that keeps the font runs none of them. A menu that a tool rail opened still runs the rail in every pass.

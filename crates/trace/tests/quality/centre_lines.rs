@@ -491,7 +491,7 @@ pub fn report() -> String {
 
 #[test]
 fn known_geometry_measures_junctions_ends_missing_ink_and_caps() {
-    use vectorcraft_geom::PathData;
+    use craft_geom::PathData;
     use vectorcraft_trace::TracedPath;
     let make = |points: &[(f64, f64)], square_caps: bool| {
         let mut path = BezPath::new();
@@ -499,7 +499,8 @@ fn known_geometry_measures_junctions_ends_missing_ink_and_caps() {
         for &p in &points[1..] {
             path.line_to(p);
         }
-        TracedPath { path: PathData::from_bezpath(&path), color: [0; 3], pixels: 0, stroke: Some(2.0), shape: None, gradient: None, square_caps }
+        let path = PathData::from_bezpath(&path);
+        TracedPath { path, color: [0; 3], pixels: 0, stroke: Some(2.0), widths: vec![], shape: None, gradient: None, square_caps }
     };
     // An interior meeting must count as two arms, irrespective of path chaining.
     let bar = make(&[(10.27, 20.41), (50.27, 20.41)], false);

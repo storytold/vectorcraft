@@ -213,6 +213,8 @@ struct State {
     /// The refresh running, if one is ([`Deferrals::refresh`]).
     refresh: Option<Refresh>,
     clock: Clock,
+    /// The budget of the first view, and of each refresh, in milliseconds on `clock`.
+    budget_ms: u64,
 }
 
 /// A [`Deferrals::refresh`] while it runs. It applies only to the thread that runs it: drawings
@@ -265,8 +267,12 @@ impl Drop for State {
 pub struct Deferrals(Arc<Mutex<State>>);
 
 impl Default for Deferrals {
+    /// [`Deferrals::new`]. In a test build the budget lasts `steady::OPENING_BUDGET_MS`.
     fn default() -> Self {
-        Self::with_clock(Arc::new(monotonic))
+        let budget_ms = OPENING_BUDGET_MS;
+        #[cfg(any(test, feature = "test-steady"))]
+        let budget_ms = budget_ms.max(crate::steady::OPENING_BUDGET_MS);
+        Self::with_budget(Arc::new(monotonic), budget_ms)
     }
 }
 
@@ -292,14 +298,21 @@ impl Deferrals {
         Self::default()
     }
 
-    /// [`Deferrals::new`] timed by `clock` (tests give a clock of their own).
+    /// [`Deferrals::new`] timed by `clock` (tests give a clock of their own), with a budget of
+    /// [`OPENING_BUDGET_MS`] on it.
     pub fn with_clock(clock: Clock) -> Self {
+        Self::with_budget(clock, OPENING_BUDGET_MS)
+    }
+
+    /// A document's deferrals before its first view, with a budget of `budget_ms` on `clock`.
+    fn with_budget(clock: Clock, budget_ms: u64) -> Self {
         Self(Arc::new(Mutex::new(State {
             phase: Phase::Budgeted { started: None, first: true },
             deferred: Records::default(),
             report: None,
             refresh: None,
             clock,
+            budget_ms,
         })))
     }
 
@@ -414,6 +427,8 @@ impl Deferrals {
         }
         drop(s);
         if out.refreshed > 0 {
+            #[cfg(any(test, feature = "test-steady"))]
+            let _change = crate::steady::plugin_change();
             REVISION.fetch_add(1, Ordering::Relaxed);
         }
         out
@@ -489,11 +504,19 @@ impl Deferrals {
             Some(r) => r.started = Some(start),
             None => s.phase = Phase::Budgeted { started: Some(start), first },
         }
-        let until = start.saturating_add(OPENING_BUDGET_MS);
+        let until = start.saturating_add(s.budget_ms);
         match until.checked_sub(now).filter(|ms| *ms > 0) {
             Some(ms) => Allowance::Until { ms, until },
             None => Allowance::Spent,
         }
+    }
+
+    /// The time on the real clock that a run with `ms` left of the budget gets in a test build. A
+    /// budget on a test's own clock is shorter than `steady::OPENING_BUDGET_MS`, and the run gets the
+    /// difference too, because the real clock times it.
+    #[cfg(any(test, feature = "test-steady"))]
+    pub(crate) fn steady_ms(&self, ms: u64) -> u64 {
+        ms.saturating_add(crate::steady::OPENING_BUDGET_MS.saturating_sub(self.state().budget_ms))
     }
 
     /// Has the clock passed `until` (a result that came back now is too late)? Without a clock,
@@ -613,6 +636,8 @@ fn unmark(key: u64) {
 pub(crate) fn resolved(key: u64) {
     let marked = MARKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key));
     if marked {
+        #[cfg(any(test, feature = "test-steady"))]
+        let _change = crate::steady::plugin_change();
         REVISION.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -651,11 +676,13 @@ mod tests {
         });
     }
 
-    /// The default clock, which the web build also reads, gives the first view its budget.
+    /// The default clock, which the web build also reads, gives the first view its budget: in a
+    /// test build the longer one, so a loaded machine doesn't defer the effects of other tests.
     #[test]
     fn the_default_clock_gives_the_first_view_a_budget() {
         let d = Deferrals::new();
-        assert!(matches!(d.allowance(), Allowance::Until { ms: OPENING_BUDGET_MS, .. }));
+        assert!(matches!(d.allowance(), Allowance::Until { ms: crate::steady::OPENING_BUDGET_MS, .. }));
+        assert_eq!(d.steady_ms(1), 1, "a run gets no more than is left of it");
         assert!(!d.passed(u64::MAX));
     }
 
@@ -873,6 +900,25 @@ mod tests {
         assert!(marked(), "another stage holds the key");
         drop((d, other));
         assert!(!marked(), "the document closed");
+    }
+
+    /// While a thread holds [`crate::steady::steady_plugins`], a result for a deferred key given on
+    /// another thread changes the revision only once the guard is dropped.
+    #[test]
+    fn a_result_on_another_thread_waits_for_steady_plugins() {
+        const KEY: u64 = 0xdef0_0002;
+        let d = Deferrals::with_clock(stepping(1));
+        d.defer(Stage::default(), "a", Reason::Budget, KEY);
+        let steady = crate::steady::steady_plugins();
+        let before = revision();
+        std::thread::scope(|scope| {
+            let resolving = scope.spawn(|| resolved(KEY));
+            crate::steady::asked(resolving.thread().id(), || resolving.is_finished());
+            assert_eq!(revision(), before, "the other thread's result waits for the guard");
+            drop(steady);
+            resolving.join().unwrap();
+        });
+        assert!(revision() > before, "the revision changes once the guard is dropped");
     }
 
     /// Deferrals after the first view with `n` stages, one input each, keyed from `base`.

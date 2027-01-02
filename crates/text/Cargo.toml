@@ -9,48 +9,96 @@ description = "VectorCraft text: font database, shaping, layout, glyph outlines"
 workspace = true
 
 [dependencies]
-craft-text = { git = "https://github.com/storytold/craft-libs", rev = "54485a66ceb7a7b6eaa584deee5bb76a85ea310f", default-features = false, features = ["positioned"] }
-vectorcraft-geom = { workspace = true }
+# The shared font catalog (the installed fonts, and the outline, bidi and caret helpers used here),
+# with the platform's font service (CoreText, DirectWrite, fontconfig) listing the system's fonts.
+# PLAN: the workspace's `craft` dependency (root Cargo.toml) is hub-w1's to add.
+craft = { workspace = true, features = ["font-catalog-system", "font-instructions", "text-positioned"] }
+craft-geom = { workspace = true }
+# Which Chinese characters a language tag means, to choose among a font's family names (`han`).
+craft-i18n = { workspace = true }
 vectorcraft-doc = { workspace = true }
 kurbo = { workspace = true }
 skrifa = { workspace = true }
 harfrust = { workspace = true }
 log = { workspace = true }
+# Font indexes a host gives (RFC-0034: craft-font-index format) and the check of a face fetched
+# from one; the index and the check build on every target. Natively it brings its store and HTTP
+# client too, already in every app through vectorcraft-engine.
+craft-font-store = { workspace = true }
+# The characters of a font whose only character table is a Mac Roman one.
+craft-font-cmap = { workspace = true }
+thiserror = { workspace = true }
 # Font subsets for embedding (SVG @font-face); MIT OR Apache-2.0, already used by the PDF writer
 # (which turns on `variable-fonts` too: named instances of variable fonts are instanced).
 subsetter = { version = "0.2", default-features = false, features = ["variable-fonts"] }
 unicode-bidi = "0.3.18"
+# The brackets and signs that mirror one another in right-to-left type; MIT OR Apache-2.0, already in the
+# build through usvg.
+unicode-bidi-mirroring = "0.4"
 unicode-general-category = "1"
 unicode-script = "0.5"
 # Word boundaries in scripts written without spaces between words (Thai, Lao, Khmer, Myanmar), where
 # lines may break: ICU4X's line segmenter (Unicode-3.0, as icu_properties already in the build),
 # with its dictionaries on the desktop and its far smaller LSTM models on the web.
 icu_segmenter = "2.3"
+# Takes a letter apart one step at a time, as the shaper does, to tell which accented letters a font
+# draws (`coverage`); Unicode-3.0, already in the build.
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
+# The characters that stand upright in vertical type (Vertical_Orientation); Unicode-3.0, already
+# in the build.
+icu_properties = { version = "2.3", default-features = false, features = ["compiled_data"] }
 # Grapheme clusters (a Thai consonant with its vowel and tone marks, an accented letter, an emoji
 # sequence) for caret movement; MIT OR Apache-2.0, already in the build.
 unicode-segmentation = "1.13"
+# Hyphenation patterns and rules for German, Polish, Portuguese, Italian, Bulgarian, Turkish and
+# Russian; MIT OR Apache-2.0, already in the build through the engine's spell checking.
+craft-proof = { workspace = true }
+# Composes a decomposed Cyrillic word (`и` + U+0306 is `й`) before its script check; MIT OR
+# Apache-2.0, already in the build through craft-proof.
+unicode-normalization = "0.1.26"
 # Draws COLR colour glyphs whose paints documents have no form for (sweep gradients, compositing
 # modes) into images: the canvas's renderer, already in the build.
 vello_cpu = { workspace = true }
-# Builds a small variable font for tests (`test_fonts`; no font file is committed). MIT OR
-# Apache-2.0, already in the build through subsetter.
-write-fonts = { version = "0.48", optional = true }
+# Builds the fonts files carried for their type (`file_font`: a PDF's embedded fonts, from the
+# glyphs it drew) and a small variable font for tests (`test_fonts`; no font file is committed).
+# MIT OR Apache-2.0, already in the build through subsetter.
+write-fonts = "0.48"
+# The face types of the tables `build.rs` writes (`PACKED_FONTS`, and `SERVED_FONTS` on the web), and unpacking the
+# faces it stores deflated.
+craft-fonts-build = { workspace = true, features = ["packed"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Memory-maps the files of the font folder installed beside the program (`font_folder.rs`) through
+# its safe `SourceCache`; MIT OR Apache-2.0, already in the build through craft's font catalog.
+fontique = { version = "0.11.1", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+# Opens a Type 1 font without waiting on a FIFO put in its place (`fontdb/type1.rs`).
+rustix = { workspace = true, features = ["std", "fs"] }
+
+[build-dependencies]
+# Embeds the craft-fonts faces deflated (`Embed::pack`) and, for the web, writes the served ones (`Embed::serve`).
+craft-fonts-build = { workspace = true, features = ["packed"] }
+# Cut the web's face for the language names from the Chinese one (`build/language_names.rs`). Both
+# MIT OR Apache-2.0 and already in Cargo.lock (the engine's outlines, and the subsets above).
+subsetter = { version = "0.2", default-features = false }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+# `build/language_names.rs` is tested in the crate.
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+# Packs the table of letter shapes that `examples/letter_shapes.rs` writes.
+flate2 = { workspace = true }
 
 [features]
 default = ["bundled-fonts"]
-# The OFL fonts of `assets/fonts` (Source Sans 3, Source Serif 4, Inter, JetBrains Mono) compiled
-# in: 3.4 MB of the binary. Off, the font database starts without them (craft-fonts and system
+# The OFL fonts of `assets/fonts` (Source Sans 3, Source Serif 4, Inter, JetBrains Mono): compiled
+# into web builds (3.4 MB); desktop builds compile in Source Sans 3 Regular and read the others from
+# the font folder installed beside the program. Off, the font database starts without them (craft-fonts and system
 # fonts are unaffected), for an embedder that adds its own with `FontDb::add_font` and would ship
 # these twice. vectorcraft-engine turns it on by default (its `bundled-fonts` feature), and
 # vectorcraft-ui-egui and vectorcraft-mcp by default through the engine.
 bundled-fonts = []
 # `vectorcraft_text::test_fonts` for other crates' tests (dev-dependencies only).
-test-fonts = ["dep:write-fonts"]
-
-[dev-dependencies]
-write-fonts = "0.48"
-
-# Fonts registered with Windows outside its font folders ("install as shortcut", installers);
-# MIT OR Apache-2.0, a safe wrapper of the registry API from the windows-rs project.
-[target.'cfg(windows)'.dependencies]
-windows-registry = "0.6"
+test-fonts = []

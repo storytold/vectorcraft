@@ -1,32 +1,34 @@
+use super::writer::Font;
 use super::{Write, latin};
 
 /// The setup's fonts (§3.1, §3.3): `%%IncludeFont` for each, the encoding strings are in (`TE`),
 /// and each font re-encoded to it as `_name` (`TZ`; a TrueType font takes the encoding as its own,
-/// not the standard one, as the specification says of fonts that aren't Type 1).
-pub(super) fn fonts(s: &mut String, fonts: &[(String, bool)]) {
+/// not the standard one, as the specification says of fonts that aren't Type 1). A font in its
+/// Japanese form has the encoding its name ends in: its `TZ` has no encoding pairs, direction 0
+/// (horizontal), script 1 (Japanese) and `useDefault` 0.
+pub(super) fn fonts(s: &mut String, fonts: &[Font]) {
     if fonts.is_empty() {
         return;
     }
-    for (name, _) in fonts {
+    for Font { name, .. } in fonts {
         let _ = writeln!(s, "%%IncludeFont: {name}");
     }
     let te = latin::te();
     s.push_str(&te);
     // The encoding pairs, without `[` and `TE`.
     let pairs = te.trim_start_matches('[').trim_end().trim_end_matches("TE").trim_end();
-    for (name, truetype) in fonts {
+    for Font { name, truetype, japanese } in fonts {
         let _ = writeln!(s, "%AI3_BeginEncoding: _{name} {name}");
-        if *truetype {
+        if *japanese {
+            let kind = if *truetype { "TrueType" } else { "AdobeType" };
+            let _ = writeln!(s, "[/_{name}/{name} 0 1 0 TZ\n%AI3_EndEncoding {kind}");
+        } else if *truetype {
             let _ = writeln!(s, "[{pairs}\n/_{name}/{name} 0 0 0 TZ\n%AI3_EndEncoding TrueType");
         } else {
             let _ = writeln!(s, "[/_{name}/{name} 0 0 1 TZ\n%AI3_EndEncoding AdobeType");
         }
     }
 }
-
-/// The prolog's procedure set, as `%%DocumentSuppliedResources` names it: a file that has it is
-/// read from its program when its layers are asked for ([`crate::import_with`]).
-pub(crate) const PROCSET: &str = "VectorCraft_Legacy 1 0";
 
 /// The prolog: a procedure set of this writer's own (`VectorCraft_Legacy 1 0`), in a dictionary
 /// (`VCLegacy`) the setup begins and the trailer ends (§1.2: the prolog holds definitions only,
@@ -37,10 +39,12 @@ pub(crate) const PROCSET: &str = "VectorCraft_Legacy 1 0";
 /// compound paths painted as one path, clipping groups, guides that don't print, layers that are
 /// hidden or don't print marking nothing, and images drawn from the samples on the comment lines
 /// that follow `XI` (an image mask's 0 bits in the fill color). Gradients fill with the colour set before them (the writer sets the first
-/// stop's), and type marks nothing: apps that read the format draw both. The page trailer's
+/// stop's), pattern fills and strokes with the color set before them (one of the pattern's), and type marks nothing:
+/// apps that read the format draw them. Pattern definitions, a graph's designs and the patterns of its series, are
+/// skipped. The page trailer's
 /// `annotatepage` (§3, Script Setup: `gsave annotatepage grestore showpage`) marks nothing.
 pub(super) const PROLOG: &str = "%%BeginResource: procset VectorCraft_Legacy 1 0
-/VCLegacy 96 dict def
+/VCLegacy 128 dict def
 VCLegacy begin
 /bd {bind def} bind def
 % State: the fill and stroke colours (procedures that set them), their overprints, the fill rule,
@@ -71,8 +75,8 @@ VCLegacy begin
 /H {} bd /h {closepath} bd /W {/_w true def} bd
 /A {pop} bd
 /* {pop _g {newpath /_g false def} {/_g true def} ifelse} bd
-% Colours (5.4): fill and stroke colours, overprints; a custom colour as its CMYK equivalent at
-% its tint (tint 0 is the full colour).
+% Colours (5.4): fill and stroke colours, overprints; a CMYK custom colour as its CMYK equivalent
+% at its tint (tint 0 is the full colour).
 /g {/setgray load 2 array astore cvx /_fc exch def} bd
 /G {/setgray load 2 array astore cvx /_sc exch def} bd
 /k {/setcmykcolor load 5 array astore cvx /_fc exch def} bd
@@ -81,6 +85,9 @@ VCLegacy begin
 /XA {/setrgbcolor load 4 array astore cvx /_sc exch def} bd
 /_tint {1 exch sub /_t exch def pop 4 {_t mul 4 1 roll} repeat} bd
 /x {_tint k} bd /X {_tint K} bd
+% An RGB custom colour (type 1) at its tint, mixed toward white.
+/_rgbtint {pop 1 exch sub /_t exch def pop 3 {1 exch sub _t mul 1 exch sub 3 1 roll} repeat} bd
+/Xx {_rgbtint Xa} bd /XX {_rgbtint XA} bd
 /O {1 eq /_fo exch def} bd /R {1 eq /_so exch def} bd
 /w {setlinewidth} bd /J {setlinecap} bd /j {setlinejoin} bd /M {setmiterlimit} bd /d {setdash} bd
 % Gradients (3.5): definitions are skipped; an instance fills with the colour set before it
@@ -89,6 +96,9 @@ VCLegacy begin
 /Bb {gsave} bd /Bg {12 {pop} repeat} bd /Bh {pop pop pop pop} bd
 /BB {grestore _cp {0 gt {/_rs true def} if}
  {dup 2 eq {closepath} if 0 gt _on and {_stroke} if newpath} ifelse} bd
+% Patterns (3.4): a definition, whose layers are strings, is skipped.
+/@ {pop} bd /& {pop} bd /E {6 {pop} repeat} bd
+/p {11 {pop} repeat} bd /P {11 {pop} repeat} bd
 % Layers (9): a layer that is hidden or doesn't print marks nothing.
 /Lb {6 {pop} repeat exch pop exch pop 1 eq exch 1 eq and /_on exch def} bd
 /Ln {pop} bd /LB {/_on true def} bd
@@ -96,18 +106,20 @@ VCLegacy begin
 /_l 256 string def /_s 128 string def
 /_row {{currentfile _l readline not {exit} if dup length 1 gt {exit} if pop} loop
  dup length 1 gt {dup length 1 sub 1 exch getinterval /ASCIIHexDecode filter _s readstring pop} {pop ()} ifelse} bd
-% An image mask (ImageMask 1) paints its 0 bits in the fill color.
+% An image mask (ImageMask 1) paints its 0 bits in the fill color, with the fill overprint.
 /XI {1 eq /_im exch def pop pop pop /_ic exch def /_ib exch def /_ih exch def /_iw exch def pop pop pop pop
  [1 0 0 -1 0 0] exch matrix concatmatrix
- _on {gsave concat _im {_fc _iw _ih false [1 0 0 1 0 0] /_row load imagemask}
+ _on {gsave concat _im {_fc _fo setoverprint _iw _ih false [1 0 0 1 0 0] /_row load imagemask}
  {_iw _ih _ib [1 0 0 1 0 0] /_row load false _ic 1 eq {1} {_ic} ifelse colorimage} ifelse grestore} {pop} ifelse} bd
 % Type (15) is set by the app that reads the file: its operators take their operands and mark
 % nothing; encodings (3.3) are skipped.
 /TE {cleartomark} bd /TZ {cleartomark} bd
 /To {pop} bd /Tp {7 {pop} repeat} bd /TP {} bd /TO {} bd
 /Tr {pop} bd /Tf {pop pop pop pop} bd /Ts {pop} bd /Tz {pop pop} bd /Tt {pop} bd /TA {pop} bd
-/Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd /Tv {pop} bd /TY {pop} bd
-/Tk {pop pop} bd /T+ {} bd
+/Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd /TV {pop} bd /TY {pop} bd
+/Tk {pop pop} bd /T+ {} bd /Tg {pop} bd
+/TC {pop pop pop} bd /TW {pop pop pop} bd /Tq {pop} bd /Th {5 {pop} repeat} bd
+/Xb {pop pop} bd /Xe {pop pop pop pop} bd /XB {} bd
 % The page trailer (3): annotatepage marks nothing.
 /annotatepage {} bd
 end

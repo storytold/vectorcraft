@@ -8,83 +8,13 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_plugins::wat::{self as tpl, Given};
 
-use super::tests_export::{frame, kind, set};
+use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::*;
 use crate::Services;
-use crate::menus::Item;
+use crate::VectorcraftApp;
+use crate::tests::picks::{poll, scripted};
 
-/// An importer's output: one rectangle from (10, 20) to (110, 70).
-const RECT: &str =
-    r#"{"objects":[{"type":"path","path":{"subpaths":[{"closed":true,"anchors":[{"p":[10,20]},{"p":[110,20]},{"p":[110,70]},{"p":[10,70]}]}]}}]}"#;
-
-/// An app that reads files from disk, refusing to read one past the importers' input limit.
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.services.read = Some(Box::new(|p: &str| match std::fs::metadata(p) {
-        Ok(m) if m.len() > vectorcraft_plugins::import::MAX_INPUT_BYTES as u64 => Err("read past the limit".into()),
-        _ => std::fs::read(p).map_err(|e| e.to_string()),
-    }));
-    app
-}
-
-fn install(app: &mut VectorcraftApp, src: &str) {
-    let wasm = wat::parse_str(src).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
-}
-
-/// A fresh folder for files this test writes.
-fn tmp_dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("vc-ui-plugin-import-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-/// The active document's first artboard, as `(x0, y0, x1, y1)`.
-fn artboard(app: &VectorcraftApp) -> (f64, f64, f64, f64) {
-    let r = app.session.doc().unwrap().doc.artboards[0].rect;
-    (r.x0, r.y0, r.x1, r.y1)
-}
-
-/// Open With lists an importer by name; it opens an `.svg` with the importer, where File › Open
-/// keeps the built-in SVG reader.
-#[test]
-fn open_with_lists_importers_and_opens_a_file_with_one() {
-    let dir = tmp_dir("with");
-    let mut app = app();
-    install(&mut app, &tpl::returning(&tpl::importer("test.ui.svgreader", r#"["svg","tui"]"#, "{}"), RECT));
-    let menu = plugin::open_with_menu();
-    let listed = menu.iter().any(|i| match i {
-        Item::Cmd(label, "file.openWith", p) => *label == "Test test.ui.svgreader…" && p["importer"] == "plugin.test.ui.svgreader",
-        _ => false,
-    });
-    assert!(listed, "{menu:?}");
-
-    let svg = dir.join("a.svg");
-    std::fs::write(&svg, r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="10" height="10"/></svg>"#).unwrap();
-    let svg = svg.to_string_lossy().into_owned();
-    crate::io::open_path(&mut app, &svg).unwrap();
-    assert_eq!(artboard(&app), (0.0, 0.0, 50.0, 40.0), "File › Open: the built-in SVG reader");
-    app.ui.recent_files.clear();
-    let r = app.run("file.openWith", json!({"importer": "plugin.test.ui.svgreader", "path": svg})).unwrap();
-    assert_eq!(r["format"], "plugin.test.ui.svgreader");
-    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0), "Open With: the importer");
-    assert_eq!(app.session.documents().len(), 2);
-    assert_eq!(app.ui.recent_files, std::slice::from_ref(&svg), "Open With adds the file to Open Recent");
-    // `app.open {importer}` (MCP's open_file) opens as Open With does.
-    let (req, _rx) = crate::control::ControlRequest::new("app.open", json!({"path": svg, "importer": "plugin.test.ui.svgreader"}));
-    let crate::control::Outcome::Done(r) = crate::control::handle(&mut app, &egui::Context::default(), &req) else { panic!("not done") };
-    assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{r}");
-    assert_eq!(app.session.documents().len(), 3);
-
-    // An importer is not a filter: Object › Plug-ins' command says where it is.
-    let e = app.run("plugin.dialog", json!({"id": "test.ui.svgreader"})).unwrap_err();
-    assert!(e.contains("is an importer (File › Open With)"), "{e}");
-    let e = app.run("file.openWith", json!({"path": svg})).unwrap_err();
-    assert!(e.contains("missing `importer`"), "{e}");
-    app.run("plugin.remove", json!({"id": "test.ui.svgreader"})).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-}
+include!("../tests/support/dialogs/tests_plugin_import.rs");
 
 /// Open With asks for an importer's parameters, at their defaults, once the file is picked, and
 /// opens the file with the values set; given `params`, it asks nothing, and `app.open` without
@@ -101,47 +31,44 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
     let file = file.to_string_lossy().into_owned();
 
     app.run("file.openWith", json!({"importer": "plugin.test.ui.importparams", "path": file})).unwrap();
-    assert_eq!(kind(&app), Some(plugin::IMPORT_KIND));
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert_eq!((d.str("__label"), d.fields.get("density")), ("Test test.ui.importparams".to_string(), Some(&json!(4.0))));
+    assert_eq!(kind(&app).as_deref(), Some(plugin::IMPORT_KIND));
+    assert!(!app.plugin_dialog.as_ref().is_some_and(plugin::PluginDialog::opens_picked), "a named file opens in the pump");
+    assert_eq!(fields(&app)["density"], json!(4.0));
     assert!(app.session.documents().is_empty(), "nothing opened before Open");
     frame(&mut app);
     set(&mut app, "density", json!(7));
-    confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
+    try_confirm(&mut app).unwrap();
+    assert!(kind(&app).is_none());
     assert_eq!(app.session.documents().len(), 1);
     assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
     assert_eq!(app.ui.recent_files, std::slice::from_ref(&file));
 
-    // Only a file from the picker goes off the UI thread after the dialog: a caller naming `path`
-    // gets the document.
-    app.run("file.openWith", json!({"importer": "plugin.test.ui.importparams", "path": file})).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__open"]["picked"], false);
-    app.ui.dialog = None;
-    let picked = file.clone();
-    app.services.pick_open = Some(Box::new(move |_: &crate::FilePick| Some(picked.clone())));
+    // A caller naming `path` gets the document in the pump; a file from the picker is marked to go through
+    // `opening`, off the UI thread where the app can. Tests open at once (`opening::available` is off).
+    let picker = scripted(&mut app);
     app.run("file.openWith", json!({"importer": "plugin.test.ui.importparams"})).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__open"]["picked"], true);
-    app.ui.dialog = None;
+    picker.answer(&[&file]);
+    poll(&mut app, &crate::testing::ui_context());
+    assert_eq!(kind(&app).as_deref(), Some(plugin::IMPORT_KIND));
+    assert!(app.plugin_dialog.as_ref().is_some_and(plugin::PluginDialog::opens_picked), "a picked file goes through `opening`");
+    frame(&mut app);
+    set(&mut app, "density", json!(7));
+    try_confirm(&mut app).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
 
     let r = app.run("file.openWith", json!({"importer": "plugin.test.ui.importparams", "path": file, "params": {"density": 7}})).unwrap();
     assert_eq!(r["format"], "plugin.test.ui.importparams");
-    assert!(app.ui.dialog.is_none());
-    assert_eq!(app.session.documents().len(), 2);
+    assert!(kind(&app).is_none());
+    assert_eq!(app.session.documents().len(), 3);
 
     // `app.open` (MCP's open_file) passes `params` on, and asks nothing without them.
-    let control = |app: &mut VectorcraftApp, p: serde_json::Value| {
-        let (req, _rx) = crate::control::ControlRequest::new("app.open", p);
-        let crate::control::Outcome::Done(r) = crate::control::handle(app, &egui::Context::default(), &req) else { panic!("not done") };
-        r
-    };
     let r = control(&mut app, json!({"path": file, "importer": "plugin.test.ui.importparams", "params": {"density": 7}}));
     assert_eq!(r["result"]["format"], "plugin.test.ui.importparams", "{r}");
-    assert_eq!(app.session.documents().len(), 3);
+    assert_eq!(app.session.documents().len(), 4);
     let r = control(&mut app, json!({"path": file, "importer": "plugin.test.ui.importparams"}));
     assert!(r.get("error").is_some(), "the defaults (density 4) don't open the file: {r}");
-    assert_ne!(kind(&app), Some(plugin::IMPORT_KIND));
-    assert_eq!(app.session.documents().len(), 3);
+    assert_ne!(kind(&app).as_deref(), Some(plugin::IMPORT_KIND));
+    assert_eq!(app.session.documents().len(), 4);
 
     // Without `importer`, `params` go to the importer File › Open picks for the file.
     let other = dir.join("b.tup");
@@ -149,7 +76,7 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
     let other = other.to_string_lossy().into_owned();
     let r = control(&mut app, json!({"path": other, "params": {"density": 7}}));
     assert_eq!(r["result"]["format"], "plugin.test.ui.importparams", "{r}");
-    assert_eq!(app.session.documents().len(), 4);
+    assert_eq!(app.session.documents().len(), 5);
     app.run("plugin.remove", json!({"id": "test.ui.importparams"})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -160,31 +87,37 @@ fn open_with_asks_for_an_importer_s_parameters_and_passes_them_on() {
 fn only_file_open_s_dialog_lists_an_importer_s_files() {
     let mut app = app();
     install(&mut app, &tpl::module(&tpl::importer("test.ui.filters", r#"["tuf"]"#, "{}"), tpl::ECHO, "", 1));
-    let asked: std::rc::Rc<std::cell::RefCell<Vec<crate::FilePick>>> = Default::default();
-    let seen = asked.clone();
-    app.services.pick_open = Some(Box::new(move |pick: &crate::FilePick| {
-        seen.borrow_mut().push(pick.clone());
-        None
-    }));
+    let picker = scripted(&mut app);
     let lists = |filters: &[(String, Vec<String>)]| filters.iter().any(|(_, exts)| exts.iter().any(|e| e == "tuf"));
     let shown = |app: &mut VectorcraftApp, cmd: &str| {
+        let before = picker.requests().len();
         let _ = app.run(cmd, json!({}));
-        let pick = asked.borrow_mut().pop().unwrap_or_else(|| panic!("{cmd} showed no open dialog"));
-        lists(&pick.filters)
+        let requests = picker.requests();
+        assert!(requests.len() > before, "{cmd} showed no open dialog");
+        let filters: Vec<(String, Vec<String>)> =
+            requests.last().map(|r| r.filters.iter().map(|f| (f.name.clone(), f.extensions.clone())).collect()).unwrap_or_default();
+        lists(&filters)
     };
     assert!(shown(&mut app, "file.open"), "File › Open");
+    let names: Vec<String> = picker.requests().last().map(|r| r.filters.iter().map(|f| f.name.clone()).collect()).unwrap_or_default();
+    assert_eq!(names[..2], ["All readable files", "VectorCraft"]);
+    let at = |name: &str| names.iter().position(|n| n == name).unwrap_or_else(|| panic!("no {name} filter: {names:?}"));
+    assert!(at("WMF") < at("3D materials") && at("3D materials") < at("Composite fonts"), "the other files follow by name: {names:?}");
     for cmd in ["file.newFromTemplate", "ui.loadCharStyles", "ui.loadParaStyles", "ui.loadAllStyles"] {
         assert!(!shown(&mut app, cmd), "{cmd}");
     }
     for kind in ["swatches", "graphicStyles", "symbols"] {
-        let filters = crate::FilePick::filters(crate::panels::library_panel::library_pick_filters(kind));
+        let filters: Vec<(String, Vec<String>)> = crate::panels::library_panel::library_pick_filters(kind)
+            .into_iter()
+            .map(|(name, exts)| (name.to_owned(), exts.iter().map(|e| (*e).to_owned()).collect()))
+            .collect();
         assert!(!lists(&filters), "{kind}");
     }
     app.run("plugin.remove", json!({"id": "test.ui.filters"})).unwrap();
 }
 
 /// Export As lists an installed exporter and not an installed importer, whose format can only be
-/// read, and it does not preset the importer's format.
+/// read: asked for by name, that format is an error and no dialog opens.
 #[test]
 fn export_as_lists_exporters_and_not_importers() {
     let mut app = app();
@@ -193,100 +126,200 @@ fn export_as_lists_exporters_and_not_importers() {
     let listed: Vec<&str> = export_as::formats().iter().map(|f| f.id).collect();
     assert!(listed.contains(&"plugin.test.ui.writes"), "{listed:?}");
     assert!(!listed.contains(&"plugin.test.ui.readonly"), "{listed:?}");
-    app.run("file.exportAs", json!({"format": "plugin.test.ui.readonly"})).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().unwrap().str("format"), "png");
+    let error = app.run("file.exportAs", json!({"format": "plugin.test.ui.readonly"})).unwrap_err();
+    assert_eq!(Some(error), vectorcraft_engine::cmd::fileio::writable_format(Some("plugin.test.ui.readonly"), None).err());
+    assert_eq!(kind(&app), None);
+    app.run("file.exportAs", json!({"format": "plugin.test.ui.writes"})).unwrap();
+    assert_eq!(fields(&app)["format"], "plugin.test.ui.writes");
     app.run("plugin.remove", json!({"id": "test.ui.readonly"})).unwrap();
     app.run("plugin.remove", json!({"id": "test.ui.writes"})).unwrap();
 }
 
-/// A file only an importer reads opens wherever it is dropped, also when an exporter lists its
-/// extension; a file File › Place reads is still placed on the canvas.
+/// `file.place` with `importer` and `params` and no file asks for the files, and the Place dialog's
+/// OK places the picked files with that importer and those parameters: files the picker gives by
+/// their contents (the web) and by their paths. A pick without them places with neither, also while
+/// a pick with them is open.
 #[test]
-fn a_dropped_file_only_an_importer_reads_opens() {
-    use crate::place::DropTarget;
+fn a_pick_places_with_the_importer_and_params_given() {
+    let dir = tmp_dir("placepick");
     let mut app = app();
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app.sync_views();
-    app.canvas_rect = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0)));
-    let on_canvas = Some(egui::pos2(400.0, 300.0));
-    let placed = |app: &VectorcraftApp, name, pos| matches!(app.drop_target(name, pos, false), DropTarget::Place(_));
-    assert!(placed(&app, "a.tud", on_canvas), "no importer lists the extension yet");
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    let manifest = tpl::importer("test.ui.placepick", r#"["svg"]"#, params).replace(r#""kind":"importer""#, r#""kind":"importer","place":true"#);
+    install(&mut app, &tpl::when_given(&manifest, Given::Params, r#""density":7.0"#, RECT));
+    let picker = scripted(&mut app);
+    let ctx = crate::testing::ui_context();
+    let with = json!({"importer": "plugin.test.ui.placepick", "params": {"density": 7}, "showImportOptions": false});
+    let picked_files = |app: &VectorcraftApp| {
+        let mut files = fields(app)["files"].clone();
+        for file in files.as_array_mut().unwrap() {
+            let source = file.as_object_mut().unwrap().remove("__pickedSource").expect("browser files keep their source identity");
+            let token = source.as_str().unwrap();
+            assert!(app.place.picked.iter().any(|(key, bytes)| key == token && bytes == b"?"));
+        }
+        files
+    };
 
-    install(&mut app, &tpl::module(&tpl::importer("test.ui.dropped", r#"["tud","tus","png"]"#, "{}"), tpl::ECHO, "", 1));
-    install(&mut app, &tpl::module(&tpl::exporter("test.ui.dropshare", r#"["tus"]"#, "{}"), tpl::ECHO, "", 1));
-    for name in ["a.tud", "A.TUD", "a.tus"] {
-        assert_eq!(app.drop_target(name, on_canvas, false), DropTarget::Open, "{name} on the canvas");
-        assert_eq!(app.drop_target(name, None, false), DropTarget::Open, "{name} without a position");
-    }
-    assert!(placed(&app, "a.png", on_canvas), "File › Place reads the extension");
-    assert!(placed(&app, "a.png", None));
+    // The web: the picker answers with the files' contents.
+    app.run("file.place", with.clone()).unwrap();
+    picker.answer_contents(&[("a.svg", b"?")]);
+    poll(&mut app, &ctx);
+    assert_eq!(picked_files(&app), json!([{"name": "a.svg", "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
+    let steps = app.session.active().unwrap().history.undo.len();
+    try_confirm(&mut app).unwrap();
+    assert_eq!(placed_group(&app).as_deref(), Some("a.svg"), "{}", app.ui.status);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
 
-    app.run("plugin.remove", json!({"id": "test.ui.dropped"})).unwrap();
-    app.run("plugin.remove", json!({"id": "test.ui.dropshare"})).unwrap();
+    // The desktop: the picker answers with paths.
+    let path = dir.join("b.svg");
+    std::fs::write(&path, b"?").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    app.run("file.place", with.clone()).unwrap();
+    picker.answer(&[&path]);
+    poll(&mut app, &ctx);
+    assert_eq!(fields(&app)["files"], json!([{"path": path, "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
+    try_confirm(&mut app).unwrap();
+    assert_eq!(placed_group(&app).as_deref(), Some("b.svg"), "{}", app.ui.status);
+
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("c.svg", b"?")]);
+    poll(&mut app, &ctx);
+    assert_eq!(picked_files(&app), json!([{"name": "c.svg"}]));
+    cancel(&mut app);
+
+    // Two picks open at once: each one's files keep that pick's importer and parameters, also when
+    // the later pick is answered first.
+    app.run("file.place", with).unwrap();
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("e.svg", b"?")]);
+    poll(&mut app, &ctx);
+    assert_eq!(picked_files(&app), json!([{"name": "e.svg"}]));
+    cancel(&mut app);
+    picker.answer_contents(&[("d.svg", b"?")]);
+    poll(&mut app, &ctx);
+    assert_eq!(picked_files(&app), json!([{"name": "d.svg", "importer": "plugin.test.ui.placepick", "params": {"density": 7}}]));
+    try_confirm(&mut app).unwrap();
+    assert_eq!(placed_group(&app).as_deref(), Some("d.svg"), "{}", app.ui.status);
+
+    app.run("plugin.remove", json!({"id": "test.ui.placepick"})).unwrap();
 }
 
-/// The extensions File › Open's filters leave out of importers' (`fileio::opens_as_other`) are the
-/// ones File › Open installs, imports, checks or loads as something other than a document.
+/// A file past the importers' input limit stays on disk for an importer that reads it in parts, with
+/// File › Open and Open With, at once and off the UI thread. An importer that is handed the whole file
+/// gets none that large, and no reader reads it whole.
 #[test]
-fn importer_filters_leave_out_what_file_open_opens_as_something_else() {
-    use vectorcraft_engine::cmd::{self, fileio};
-    let lists: [&[&str]; 11] = [
-        cmd::plugin::EXTS,
-        cmd::shortcutset::EXTS,
-        cmd::scripts::EXTS,
-        cmd::flatten::PRESET_EXTS,
-        cmd::pdfcmds::PRESET_EXTS,
-        cmd::printpresets::PRESET_EXTS,
-        cmd::perspgrid::PRESET_EXTS,
-        fileio::SCREEN_EXPORT_PRESET_EXTS,
-        cmd::compositefonts::EXTS,
-        cmd::library::LIBRARY_EXTS,
-        cmd::swatchlib::LIBRARY_EXTS,
-    ];
-    for ext in lists.iter().flat_map(|l| l.iter().copied()).chain([vectorcraft_doc::style_libs::STYLES_EXT]) {
-        assert!(crate::io::opens_as(&format!("a.{ext}")).is_some(), "{ext}");
-        assert!(fileio::opens_as_other(ext), "{ext}");
-    }
-    for ext in ["svg", "tcl", "pdf"] {
-        assert!(crate::io::opens_as(&format!("a.{ext}")).is_none() && !fileio::opens_as_other(ext), "{ext}");
-    }
-    // File › Open's dialog lists an importer's `.tuo` but not its `.ase` (a swatch library there).
+fn a_file_an_importer_reads_in_parts_stays_on_disk() {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let dir = tmp_dir("parts");
     let mut app = app();
-    install(&mut app, &tpl::module(&tpl::importer("test.ui.claimed", r#"["tuo","ase"]"#, "{}"), tpl::ECHO, "", 1));
-    let asked: std::rc::Rc<std::cell::RefCell<Option<crate::FilePick>>> = Default::default();
-    let seen = asked.clone();
-    app.services.pick_open = Some(Box::new(move |pick: &crate::FilePick| {
-        *seen.borrow_mut() = Some(pick.clone());
-        None
-    }));
-    let _ = app.run("file.open", json!({}));
-    let pick = asked.borrow_mut().take().expect("File › Open showed its dialog");
-    let own = pick.filters.iter().find(|(label, _)| label == "Test test.ui.claimed").map(|(_, exts)| exts.clone());
-    assert_eq!(own, Some(vec!["tuo".to_string()]), "{:?}", pick.filters);
-    assert!(!pick.filters[0].1.iter().any(|e| e == "ase"), "All readable files: {:?}", pick.filters[0]);
-    app.run("plugin.remove", json!({"id": "test.ui.claimed"})).unwrap();
-}
+    app.services.read = Some(Box::new(|_| Err("the whole file was read".into())));
+    app.services.open_source = Some(Box::new(|path| vectorcraft_doc::source::OpenFile::open(std::path::Path::new(path))));
+    let at = vectorcraft_plugins::import::MAX_INPUT_BYTES as u64 + 7;
+    let manifest = r#"{"id":"test.ui.parts","name":"Parts","version":"1","kind":"importer","api":10,"extensions":["tuo"],"readsParts":true}"#;
+    install(&mut app, &tpl::returning_part(manifest, "", at, RECT.len()));
+    install(&mut app, &tpl::module(&tpl::importer("test.ui.partswhole", r#"["tuo"]"#, "{}"), tpl::ECHO, "", 1));
+    let sparse = |name: &str| {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(RECT.as_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    // Opening a file that is open already shows its tab.
+    let (path, other) = (sparse("big.tuo"), sparse("other.tuo"));
 
-/// File › Open reads a file of an extension only an importer lists, and refuses one past the
-/// importer's input limit before reading it, as Open With does.
-#[test]
-fn file_open_refuses_an_importer_s_file_past_the_limit_before_reading_it() {
-    let dir = tmp_dir("limit");
-    let mut app = app();
-    install(&mut app, &tpl::module(&tpl::importer("test.ui.big", r#"["tub"]"#, "{}"), tpl::ECHO, "", 1));
-    let small = dir.join("small.tub");
-    std::fs::write(&small, RECT).unwrap();
-    crate::io::open_path(&mut app, &small.to_string_lossy()).unwrap();
+    crate::io::open_path(&mut app, &path).unwrap();
+    assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+    app.run("file.openWith", json!({"importer": "plugin.test.ui.parts", "path": path})).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
+    crate::opening::tests::with_threads(|| {
+        assert_eq!(crate::io::open_file(&mut app, &other, true).unwrap()["background"], true);
+        crate::opening::tests::open_ready(&mut app);
+    });
+    assert_eq!(app.session.documents().len(), 3);
     assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
 
-    let big = dir.join("big.tub");
-    std::fs::File::create(&big).unwrap().set_len(vectorcraft_plugins::import::MAX_INPUT_BYTES as u64 + 1).unwrap();
-    let big = big.to_string_lossy().into_owned();
-    let e = crate::io::open_path(&mut app, &big).unwrap_err();
-    assert!(e.contains("larger than"), "{e}");
-    let e = app.run("file.openWith", json!({"importer": "plugin.test.ui.big", "path": big})).unwrap_err();
-    assert!(e.contains("larger than"), "{e}");
-    assert_eq!(app.session.documents().len(), 1);
-    app.run("plugin.remove", json!({"id": "test.ui.big"})).unwrap();
+    let e = app.run("file.openWith", json!({"importer": "plugin.test.ui.partswhole", "path": path})).unwrap_err();
+    assert!(e.contains(&vectorcraft_plugins::import::too_large().to_string()), "{e}");
+    // A file that changes while it is opened isn't read again.
+    app.services.open_source = Some(Box::new(|_| Err(vectorcraft_doc::source::SourceError::Changed)));
+    let e = app.run("file.openWith", json!({"importer": "plugin.test.ui.parts", "path": path})).unwrap_err();
+    assert!(e.contains(&vectorcraft_doc::source::SourceError::Changed.to_string()), "{e}");
+    assert_eq!(app.session.documents().len(), 3);
+    for id in ["test.ui.parts", "test.ui.partswhole"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a way to leave a file on disk, or when that fails, a file is read whole and the importer
+/// reads its ranges from memory.
+#[test]
+fn an_importer_reads_small_files_when_the_source_service_is_unavailable() {
+    use std::{cell::RefCell, rc::Rc};
+    use vectorcraft_doc::source::SourceError;
+
+    let dir = tmp_dir("parts-fallback");
+    let mut app = app();
+    let manifest = r#"{"id":"test.ui.partsfallback","name":"Parts","version":"1","kind":"importer","api":10,"extensions":["tub"],"readsParts":true}"#;
+    let head = b"header";
+    install(&mut app, &tpl::returning_part(manifest, "", head.len() as u64, RECT.len()));
+    let bytes = [head.as_slice(), RECT.as_bytes()].concat();
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let log = reads.clone();
+    app.services.read = Some(Box::new(move |path| {
+        log.borrow_mut().push(path.to_string());
+        std::fs::read(path).map_err(|e| e.to_string())
+    }));
+    for (case, count) in [("missing", 0), ("io-error", 2)] {
+        app.services.open_source =
+            if case == "missing" { None } else { Some(Box::new(|_| Err(SourceError::Io(std::io::Error::other("source unavailable"))))) };
+        let path = |kind| {
+            let path = dir.join(format!("{case}-{kind}.tub"));
+            std::fs::write(&path, &bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (named, automatic) = (path("named"), path("automatic"));
+        let r = app.run("file.openWith", json!({"importer": "plugin.test.ui.partsfallback", "path": named})).unwrap();
+        assert_eq!(r["format"], "plugin.test.ui.partsfallback");
+        assert_eq!(app.session.documents().len(), count + 1);
+        assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+        let r = crate::io::open_path(&mut app, &automatic).unwrap();
+        assert_eq!(r["format"], "plugin.test.ui.partsfallback");
+        assert_eq!(app.session.documents().len(), count + 2);
+        assert_eq!(artboard(&app), (10.0, 20.0, 110.0, 70.0));
+        assert_eq!(reads.take(), [named, automatic]);
+    }
+    app.run("plugin.remove", json!({"id": "test.ui.partsfallback"})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Where only the start of a file can be read and the FreeHand limit is below the importers' (32-bit
+/// builds), here 8 bytes, a longer file of an importer's extension is read up to the importer's
+/// limit and refused past it, a FreeHand drawing is refused after the first read, and other files are read whole.
+#[test]
+fn an_importer_s_file_past_the_freehand_limit_needs_no_whole_file_reader() {
+    let mut app = app();
+    install(&mut app, &tpl::module(&tpl::importer("test.ui.reach", r#"["tur"]"#, "{}"), tpl::ECHO, "", 1));
+    let reads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = reads.clone();
+    app.services.read = Some(Box::new(|_| Err("the whole file was read".into())));
+    app.services.read_head = Some(Box::new(move |path, max| {
+        log.borrow_mut().push(max);
+        let text = if path == "drawing.tur" { "AGD6 and more" } else { RECT };
+        // A file that goes on in spaces past every limit.
+        let more = if path == "huge.tur" { max } else { 0 };
+        Ok(text.bytes().chain(std::iter::repeat_n(b' ', more)).take(max).collect())
+    }));
+    let reach = vectorcraft_plugins::import::MAX_INPUT_BYTES;
+    for (name, read, maxes) in [
+        ("large.tur", Ok(RECT.as_bytes().to_vec()), vec![9, reach + 1]),
+        ("huge.tur", Err(vectorcraft_plugins::import::too_large().to_string()), vec![9, reach + 1]),
+        ("drawing.tur", Err("the FreeHand file is larger than can be read".to_string()), vec![9]),
+        ("other.unlisted", Err("the whole file was read".to_string()), vec![9]),
+    ] {
+        assert_eq!(crate::io::read_for_open(&app, name, 8), read, "{name}");
+        assert_eq!(reads.take(), maxes, "{name}");
+    }
+    app.run("plugin.remove", json!({"id": "test.ui.reach"})).unwrap();
 }

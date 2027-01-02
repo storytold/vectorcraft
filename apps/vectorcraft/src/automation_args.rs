@@ -1,9 +1,12 @@
-//! Parse the control port and automation roots before starting any desktop services. A malformed
-//! flag must not silently remove a root and leave the control channel unconfined, or leave the app
-//! running without the control channel that was asked for.
+//! Parse the control flags and automation roots before starting any desktop services. A malformed
+//! flag must not silently remove a root and leave the control channel with other folders than the
+//! ones named, or leave the app running without the control channel that was asked for.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use craft::automation::args::{ControlOptions, OptionsError, Source, control_port};
+use vectorcraft_engine::session_files::{FolderCommand, Program, SessionFiles};
 
 pub struct AutomationArgs {
     pub read_roots: Vec<PathBuf>,
@@ -48,54 +51,102 @@ impl AutomationArgs {
         roots.push(value.into());
         Ok(true)
     }
+
+    /// The files that control requests may use when the app listens on `port` ([`SessionFiles::new`]): `any_file` says
+    /// whether “Let agents use files outside their folders” is on. `Err`, which the app prints instead of starting, when
+    /// a kind of folder is missing or one isn't an existing folder.
+    pub fn files(&self, port: u16, any_file: impl FnOnce() -> bool) -> Result<SessionFiles, String> {
+        SessionFiles::new(&self.read_roots, &self.write_roots, any_file, |missing| {
+            let folder = vectorcraft_ui_egui::agents::default_folder().unwrap_or_else(|| "agent-files".into());
+            let exe = std::env::current_exe().unwrap_or_else(|_| "vectorcraft".into());
+            needs_folders(missing, self.example(port, &exe, |key| std::env::var_os(key), &folder))
+        })
+    }
+
+    /// A command line for this install with the folders given, and `default` for a missing kind. A folder whose name isn't
+    /// Unicode has `�` for what can't be written. `Err` when a Flatpak can't be given one of the folders.
+    fn example(&self, port: u16, exe: &Path, env: impl Fn(&str) -> Option<OsString>, default: &Path) -> Result<String, String> {
+        let text = |folders: &[PathBuf]| folders.iter().map(|folder| folder.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let (read, write) = (text(&self.read_roots), text(&self.write_roots));
+        let options = vec!["--control".to_owned(), port.to_string()];
+        FolderCommand { program: Program::App, options, read: &read, write: &write }.line(exe, env, default)
+    }
 }
 
-/// `--control <port>` or `--control=<port>`, given at most once.
+/// The message for a control port without its folders: what is `missing`, and `example`, a whole command line or why there
+/// is none for the folders given.
+fn needs_folders(missing: &str, example: Result<String, String>) -> String {
+    let hint = example.map_or_else(
+        |why| why,
+        |line| format!("For example (make the folders first if they aren't there, and add your other options, such as --safe-mode):\n  {line}"),
+    );
+    format!(
+        "--control (or VECTORCRAFT_CONTROL_PORT) needs --automation-read-root, a folder control requests may open files from, and --automation-write-root, a folder they may save files to: {missing}.\n\
+         {hint}\n\
+         Without either folder, --control works only while “Let agents use files outside their folders” is on in Preferences › AI Integrations: control requests can then open, change and replace any file that you can."
+    )
+}
+
+/// `--control <port>`, `--control-token <token>` and `--control-token-file <file>`, each in either
+/// spelling (`--control=<port>`) and given at most once.
 #[derive(Default)]
 pub struct ControlArg {
-    pub port: Option<u16>,
+    options: ControlOptions,
 }
 
 impl ControlArg {
-    /// Returns whether this argument is `--control`. The next argument is its port whatever it
-    /// is, so `--control --automation-read-root` reports the flag rather than reading it as a root.
+    /// What the command line gave, each value marked as a flag's, for
+    /// [`ControlOptions::resolve`] to put over the environment.
+    pub fn options(&self) -> ControlOptions {
+        self.options.clone()
+    }
+
+    /// Returns whether this argument is one of the control flags. The next argument is the value
+    /// whatever it is, so `--control --automation-read-root` reports the flag rather than reading
+    /// it as a root.
     pub fn consume(&mut self, arg: &str, args: &mut impl Iterator<Item = String>) -> Result<bool, String> {
-        let value = match arg.strip_prefix("--control") {
-            Some("") => args.next(),
-            Some(rest) => match rest.strip_prefix('=') {
-                Some(value) => Some(value.to_owned()),
-                None => return Ok(false),
-            },
-            None => return Ok(false),
+        let (flag, inline) = arg.split_once('=').map_or((arg, None), |(flag, value)| (flag, Some(value)));
+        let given = match flag {
+            "--control" => self.options.port.is_some(),
+            "--control-token" => self.options.token.is_some(),
+            "--control-token-file" => self.options.token_file.is_some(),
+            _ => return Ok(false),
         };
-        if self.port.is_some() {
-            return Err("--control given twice".into());
+        let value = match inline {
+            Some(value) => value.to_owned(),
+            None => args.next().ok_or_else(|| format!("a value is required for '{flag}' but none was supplied"))?,
+        };
+        if given {
+            return Err(format!("the argument '{flag}' cannot be used multiple times"));
         }
-        self.port = Some(port("--control", value.as_deref())?);
+        let options = &mut self.options;
+        let from_flag = Some(Source::Flag);
+        match flag {
+            "--control" => {
+                let not_a_port = || OptionsError::NotAPort { value: value.clone(), shown: "--control <PORT>".into() }.to_string();
+                options.port = Some(control_port(&value).map_err(|_| not_a_port())?);
+                options.sources.port = from_flag;
+            }
+            // A blank token or path would leave the channel open to anyone or name no file.
+            _ if value.trim().is_empty() => return Err(format!("a value is required for '{flag}' but none was supplied")),
+            "--control-token" => {
+                options.token = Some(value);
+                options.sources.token = from_flag;
+            }
+            _ => {
+                options.token_file = Some(PathBuf::from(value));
+                options.sources.token_file = from_flag;
+            }
+        }
         Ok(true)
-    }
-}
-
-/// `VECTORCRAFT_CONTROL_PORT`, for when `--control` isn't given: unset or empty is no control
-/// channel, anything else must be a port.
-pub fn env_control_port(value: Option<OsString>) -> Result<Option<u16>, String> {
-    match value {
-        Some(v) if !v.is_empty() => port("VECTORCRAFT_CONTROL_PORT", Some(&v.to_string_lossy())).map(Some),
-        _ => Ok(None),
-    }
-}
-
-/// A port from 1 to 65535 (the server would listen on 0's random port without saying which).
-fn port(name: &str, value: Option<&str>) -> Result<u16, String> {
-    let need = format!("{name} needs a port number from 1 to 65535");
-    match value {
-        None => Err(need),
-        Some(v) => v.parse().ok().filter(|&p| p != 0).ok_or(format!("{need}, not `{v}`")),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use vectorcraft_engine::shell::{Shell, flatpak_folder};
+
     use super::*;
 
     #[test]
@@ -147,27 +198,117 @@ mod tests {
         assert_eq!(roots.write_roots, [PathBuf::from("./-folder")]);
     }
 
-    fn control(args: &[&str]) -> Result<Option<u16>, String> {
+    fn control(args: &[&str]) -> Result<ControlOptions, String> {
         let mut control = ControlArg::default();
         let mut args = args.iter().map(|a| a.to_string());
         while let Some(a) = args.next() {
             assert!(control.consume(&a, &mut args)?, "{a}");
         }
-        Ok(control.port)
+        Ok(control.options())
+    }
+
+    /// A control port needs a folder of both kinds, on the command line or from the environment. The setting for any file
+    /// counts only without either.
+    #[test]
+    fn a_control_port_needs_both_folders() {
+        let dir = Some(std::env::temp_dir());
+        for (read, write, why) in [
+            (None, None, "neither was given"),
+            (dir.clone(), None, "--automation-write-root is missing"),
+            (None, dir.clone(), "--automation-read-root is missing"),
+        ] {
+            let neither = read.is_none() && write.is_none();
+            let args = AutomationArgs::new(read, write);
+            let error = args.files(7979, || false).map(drop).unwrap_err();
+            for part in ["--automation-read-root", "--automation-write-root", why, " --control 7979 ", "Preferences › AI Integrations"] {
+                assert!(error.contains(part), "{part}: {error}");
+            }
+            assert_eq!(matches!(args.files(7979, || true), Ok(SessionFiles::Any)), neither, "{why}");
+        }
+        for on in [false, true] {
+            let files = AutomationArgs::new(dir.clone(), dir.clone()).files(7979, || on);
+            assert!(matches!(files, Ok(SessionFiles::Folders(roots)) if !roots.is_any_file()), "{on}");
+        }
     }
 
     #[test]
-    fn control_needs_a_port_from_1_to_65535() {
-        let need = "--control needs a port number from 1 to 65535";
-        assert_eq!(control(&["--control"]), Err(need.into()));
-        assert_eq!(control(&["--control", "--automation-read-root"]), Err(format!("{need}, not `--automation-read-root`")));
-        for bad in ["abc", "0", "70000", "-1", ""] {
-            assert_eq!(control(&["--control", bad]), Err(format!("{need}, not `{bad}`")));
-            assert_eq!(control(&[&format!("--control={bad}")]), Err(format!("{need}, not `{bad}`")));
+    fn the_example_keeps_the_port_and_the_folder_given() {
+        let args = AutomationArgs::new(Some("/work/in".into()), None);
+        let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents")).unwrap();
+        assert_eq!(line, "/usr/bin/vectorcraft --control 7979 --automation-read-root /work/in --automation-write-root /work/agents");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let args = AutomationArgs::new(Some(OsString::from_vec(b"/work/\xff".to_vec()).into()), None);
+            let line = args.example(7979, Path::new("/usr/bin/vectorcraft"), |_| None, Path::new("/work/agents")).unwrap();
+            assert_eq!(line.matches("/work/agents").count(), 1, "the default folder does not replace the one given: {line}");
+            assert!(line.contains("/work/\u{fffd}"), "{line}");
         }
-        assert_eq!(control(&["--control", "7979"]), Ok(Some(7979)));
-        assert_eq!(control(&["--control=65535"]), Ok(Some(65535)));
-        assert_eq!(control(&["--control", "7979", "--control=7980"]), Err("--control given twice".into()));
+    }
+
+    /// In a Flatpak the example names a folder that Flatpak can open, and the message says why where there is none.
+    #[cfg(unix)]
+    #[test]
+    fn the_flatpak_example_names_folders_that_flatpak_can_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(base.join("far/sub")).unwrap();
+        std::fs::create_dir(base.join("far/in")).unwrap();
+        std::fs::create_dir(base.join("in")).unwrap();
+        std::os::unix::fs::symlink(base.join("far/sub"), base.join("link")).unwrap();
+        std::fs::write(base.join("file"), "").unwrap();
+        let env = |key: &str| (key == "FLATPAK_ID").then(|| "ai.storyteller.vectorcraft".into());
+        let example = |folder: PathBuf| {
+            let args = AutomationArgs::new(Some(folder), None);
+            args.example(7979, Path::new("/app/bin/vectorcraft"), env, Path::new("/work/out"))
+        };
+        let read = base.join("far/in").to_str().unwrap().to_owned();
+        let words = [
+            "flatpak",
+            "run",
+            &flatpak_folder(&read).unwrap(),
+            "--filesystem=/work/out:create",
+            "ai.storyteller.vectorcraft",
+            "--control",
+            "7979",
+            "--automation-read-root",
+            &read,
+            "--automation-write-root",
+            "/work/out",
+        ]
+        .map(str::to_owned);
+        assert_eq!(example(base.join("link/../in")), Ok(Shell::HERE.line(&words)));
+        for refused in [base.join("missing/../in"), base.join("file"), PathBuf::from("/")] {
+            let why = example(refused.clone()).unwrap_err();
+            assert!(why.starts_with(&format!("Flatpak can't open `{}` to the app.", refused.display())), "{why}");
+            let error = needs_folders("--automation-write-root is missing", Err(why.clone()));
+            assert_eq!(error.lines().nth(1), Some(why.as_str()));
+        }
+    }
+
+    #[test]
+    fn a_control_flag_takes_the_next_argument_whatever_it_is() {
+        assert!(control(&["--control"]).is_err(), "a flag with no value");
+        let err = control(&["--control", "--automation-read-root"]).unwrap_err();
+        assert!(err.contains("--automation-read-root"), "the next argument is the port, not a root flag: {err}");
+        for bad in ["abc", "70000", "-1", ""] {
+            assert!(control(&["--control", bad]).is_err(), "{bad}");
+            assert!(control(&[&format!("--control={bad}")]).is_err(), "{bad}");
+        }
+        for twice in [
+            ["--control", "7979", "--control=7980"],
+            ["--control-token", "a", "--control-token=b"],
+            ["--control-token-file", "a", "--control-token-file=b"],
+        ] {
+            assert!(control(&twice).is_err(), "{twice:?}");
+        }
+        assert!(control(&["--control-token="]).is_err(), "an empty token");
+        let port = control(&["--control", "7979"]).unwrap();
+        assert_eq!(port, control(&["--control=7979"]).unwrap(), "both spellings agree");
+        assert_eq!((port.port, port.sources.port), (Some(7979), Some(Source::Flag)));
+        assert_eq!(control(&["--control=0"]).unwrap().port, Some(0), "port 0 picks a free port");
+        let secret = control(&["--control-token", "--odd", "--control-token-file=key.txt"]).unwrap();
+        assert_eq!((secret.token.as_deref(), secret.token_file), (Some("--odd"), Some(PathBuf::from("key.txt"))));
     }
 
     #[test]
@@ -178,21 +319,9 @@ mod tests {
             assert!(!control.consume(other, &mut args).unwrap(), "{other}");
         }
         assert_eq!(args.next().as_deref(), Some("7979"));
-        assert_eq!(control.port, None);
-    }
-
-    #[test]
-    fn control_port_variable_is_a_port_or_unset() {
-        assert_eq!(env_control_port(None), Ok(None));
-        assert_eq!(env_control_port(Some("".into())), Ok(None));
-        assert_eq!(env_control_port(Some("7979".into())), Ok(Some(7979)));
-        let need = "VECTORCRAFT_CONTROL_PORT needs a port number from 1 to 65535";
-        assert_eq!(env_control_port(Some("abc".into())), Err(format!("{need}, not `abc`")));
-        assert_eq!(env_control_port(Some("0".into())), Err(format!("{need}, not `0`")));
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            assert_eq!(env_control_port(Some(OsString::from_vec(vec![0x39, 0xff]))), Err(format!("{need}, not `9\u{fffd}`")));
+        assert_eq!(control.options(), ControlOptions::default());
+        for token_flag in ["--control-token", "--control-token-file"] {
+            assert!(ControlArg::default().consume(token_flag, &mut ["x".to_owned()].into_iter()).unwrap(), "{token_flag}");
         }
     }
 }

@@ -159,12 +159,15 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
                 gid: 0,
                 xf: Affine::IDENTITY,
                 rtl,
+                upright: false,
                 scale: 1.0,
                 image: None,
                 colour: None,
                 bend: None,
                 unturned: Affine::IDENTITY,
                 pivot: Point::new(x, baseline),
+                pair_rise: 0.0,
+                turn_center: Point::new(x, baseline),
                 carets: Vec::new(),
                 width: advance,
                 width_start: 0.0,
@@ -176,6 +179,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
         }
         l.lines.push(LineInfo {
             rtl,
+            para_rtl: rtl,
             baseline,
             x0: 0.0,
             x1: x,
@@ -230,7 +234,7 @@ fn arrows_keep_to_their_line_where_a_wrapped_line_starts_at_the_same_x() {
 fn wrapping_retains_logical_line_ranges_and_reorders_each_line() {
     let s = "שלום עולם שלום עולם שלום עולם";
     let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 55.0, 400.0).to_path(0.1)) };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 55.0, 400.0).to_path(0.1)) };
     let l = layout(FontDb::global(), &t);
     assert!(l.lines.len() > 1);
     assert!(!l.overflow);
@@ -253,10 +257,16 @@ fn paragraph_direction_is_independent_and_neutrals_do_not_force_ltr() {
 #[test]
 fn hebrew_marks_stay_with_base_clusters() {
     let s = "שָׁלוֹם";
-    let l = text_layout(s);
-    for g in &l.glyphs {
-        assert!(s.get(g.byte..g.byte + g.len).is_some());
+    if FontDb::global().face_covering('ש').is_none_or(|face| !['ל', 'ו', 'ם'].into_iter().all(|c| face.covers(c))) {
+        eprintln!("SKIPPED: hebrew_marks_stay_with_base_clusters; no installed font covers Hebrew shin, lamed, vav and final mem");
+        return;
     }
+    let l = text_layout(s);
+    // Each glyph's source starts at one of the four letters, never at a point after one.
+    let starts: std::collections::BTreeSet<usize> = l.glyphs.iter().map(|g| g.byte).collect();
+    assert_eq!(starts, [0, 6, 8, 12].into(), "{:?}", l.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>());
+    assert_source_coverage(s, &l);
+    // test-lint: allow all-unguarded the glyphs start at the 4 letters asserted above
     assert!(l.glyphs.iter().all(|g| g.rtl));
 }
 
@@ -413,6 +423,10 @@ fn bidi_isolates_numbers_and_brackets_keep_valid_clusters() {
         for g in &l.glyphs {
             assert!(s.get(g.byte..g.byte + g.len).is_some());
         }
+        // Every character but the isolate marks is drawn by a glyph whose source holds it.
+        for (i, c) in s.char_indices().filter(|&(_, c)| !matches!(c, '\u{2067}' | '\u{2069}')) {
+            assert!(l.glyphs.iter().any(|g| (g.byte..g.byte + g.len).contains(&i)), "{s}: {c:?} at {i} has no glyph");
+        }
         assert!(!selection_quads(&l, 0, s.len()).is_empty());
     }
 }
@@ -420,7 +434,7 @@ fn bidi_isolates_numbers_and_brackets_keep_valid_clusters() {
 #[test]
 fn right_aligned_wrapped_rtl_keeps_trailing_spaces_outside_content() {
     let mut t = TextObject::point(Point::ZERO, "שלום עולם שלום עולם שלום עולם", CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 80.0, 400.0).to_path(0.1)) };
+    t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 80.0, 400.0).to_path(0.1)) };
     t.para.justify = vectorcraft_doc::Justify::Right;
     let l = layout(FontDb::global(), &t);
     assert!(l.lines.len() > 1);
@@ -432,6 +446,7 @@ fn right_aligned_wrapped_rtl_keeps_trailing_spaces_outside_content() {
 #[test]
 fn visual_arrows_cross_rtl_paragraph_boundaries() {
     let l = text_layout("שלום\nעולם");
+    assert_eq!(l.lines.len(), 2);
     assert!(l.lines.iter().all(|l| l.rtl));
     assert_eq!(caret_horizontal(&l, 8, false), 9);
     assert_eq!(caret_horizontal(&l, 9, true), 8);
@@ -445,7 +460,7 @@ fn automatic_alignment_follows_each_paragraph_and_explicit_choices_win() {
         t.para.justify = vectorcraft_doc::Justify::Auto;
         let l = layout(db, &t);
         assert!((l.lines[0].x1).abs() < 1e-6, "RTL point type grows left from its anchor: {s}");
-        t.kind = TextKind::Area { frame: vectorcraft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+        t.kind = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
         let l = layout(db, &t);
         assert!((l.lines[0].x1 - 200.0).abs() < 1e-6);
         t.para.justify = vectorcraft_doc::Justify::Left;
@@ -492,6 +507,7 @@ fn paragraph_direction_overrides_the_first_strong_character() {
 #[test]
 fn left_to_right_text_is_untouched() {
     let l = text_layout("Plain text, 123 (and more).");
+    assert_eq!((l.glyphs.len(), l.lines.len()), ("Plain text, 123 (and more).".len(), 1));
     assert!(l.glyphs.iter().all(|g| !g.rtl) && l.lines.iter().all(|l| !l.rtl));
     let bytes: Vec<_> = l.glyphs.iter().map(|g| g.byte).collect();
     assert!(bytes.windows(2).all(|w| w[0] < w[1]));
@@ -521,6 +537,132 @@ fn visual_text_comes_back_in_logical_order() {
     }
 }
 
+/// A line that starts with left-to-right text on the left and ends with right-to-left text on the right is
+/// read in the direction of most of its letters, and is drawn the same in either.
+#[test]
+fn a_line_that_reads_either_way_takes_the_direction_of_most_of_its_letters() {
+    let read = |visual: &str| {
+        let chars: Vec<String> = visual.chars().map(String::from).collect();
+        let read = reading_order(&chars)?;
+        Some((read.order.iter().filter_map(|&i| chars.get(i)).map(String::as_str).collect::<String>(), read.right_to_left))
+    };
+    assert_eq!(read("PDF םלוע םולש"), Some(("שלום עולם PDF".to_string(), true)));
+    assert_eq!(read("Hello םולש"), Some(("Hello שלום".to_string(), false)));
+    assert_eq!(read("abc םולש def"), Some(("abc שלום def".to_string(), false)), "only one direction reads so");
+    assert_eq!(read("1 ID םלוע םולש"), Some(("1 ID שלום עולם".to_string(), false)), "right to left, the 1 would go after the letters");
+    assert_eq!(read("Hello םולש 12"), Some(("12 שלום Hello".to_string(), true)), "left to right, the 12 would go before the letters");
+    assert_eq!(read("plain text"), None);
+    let drawn = |text: &str, direction| drawn_order(text, Some(direction)).iter().filter_map(|&i| text.chars().nth(i)).collect::<String>();
+    assert_eq!(drawn("שלום עולם PDF", ParaDirection::RightToLeft), "PDF םלוע םולש");
+    assert_eq!(reading_order(&["a", "(", "ב"]).map(|read| read.turned), Some(vec![false, false, true]));
+    let whole = reading_order(&["PDF", " ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
+    assert_eq!(whole, Some((vec![2, 1, 0], true)), "a unit moves whole, and all its letters count");
+    let spaced = reading_order(&["PDF ", "שלום עולם"]).map(|read| (read.order, read.right_to_left));
+    assert_eq!(spaced, Some((vec![0, 1], false)), "right to left, the space would go before the word");
+}
+
+/// The first bracket is typed as its mirror in a right-to-left line, so it makes no pair with the second one,
+/// and the line needs no other direction than that of its first letter.
+#[test]
+fn a_line_is_compared_with_its_brackets_as_they_are_typed() {
+    let read = reading_order(&["א", "A", ")", "A", "("]).unwrap();
+    assert_eq!((read.order, read.right_to_left), (vec![4, 1, 2, 3, 0], true));
+    assert_eq!(read.turned, [true, false, false, false, true]);
+}
+
+#[test]
+fn the_first_strong_character_tells_how_a_unit_orders() {
+    for (text, told) in [("(ab ש)", Some('a')), ("12 ש", Some('ש')), (" 12", Some('1')), ("--", Some('-')), ("\u{2029}", Some(' ')), ("", None)] {
+        assert_eq!(direction_char(text), told, "{text:?}");
+    }
+}
+
+/// The font draws beh with a glyph for each position: isolated b, initial B, medial v and final V of Source
+/// Sans 3.
+#[test]
+fn letter_forms_are_those_of_every_position() {
+    let bytes = crate::test_fonts::joining_alternates_font().unwrap();
+    let db = FontDb::global();
+    db.add_font(bytes);
+    let face = db.face(crate::test_fonts::JOINING_ALTERNATES_FAMILY, "Regular").unwrap();
+    let latin = db.face("Source Sans 3", "Regular").unwrap();
+    let mut forms = letter_forms(&face, crate::test_fonts::JOINING_LETTERS[0]);
+    let mut expected = ['b', 'B', 'v', 'V'].map(|c| latin.glyph_for(c)).to_vec();
+    forms.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(forms, expected);
+    assert_eq!(letter_forms(&latin, 'b'), [latin.glyph_for('b')]);
+    assert!(letter_forms(&latin, '\u{0628}').is_empty(), "the font lacks it");
+    assert!(joins_letters('\u{0628}') && !joins_letters('ש') && !joins_letters('b'));
+}
+
+/// Either character of a pair gives the other one.
+#[test]
+fn both_characters_of_a_mirrored_pair_give_the_other() {
+    for (first, second) in [('(', ')'), ('«', '»'), ('≤', '≥'), ('≪', '≫'), ('∈', '∋'), ('⊂', '⊃'), ('⟨', '⟩'), ('∼', '∽'), ('（', '）')]
+    {
+        assert_eq!((crate::mirrored_char(first), crate::mirrored_char(second)), (Some(second), Some(first)));
+    }
+    assert_eq!(crate::mirrored_char('A'), None);
+}
+
+/// Set right to left, a bracket is drawn with the glyph of the one that mirrors it, so a font that has only
+/// that one draws it. Set left to right, it takes another font. The characters a font is said to lack follow
+/// the same rule.
+#[test]
+fn a_font_with_the_mirrored_bracket_draws_right_to_left_brackets() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let font = crate::test_fonts::remapped_source_sans("One Bracket", "OneBracket-Regular", &[('א', 'A'), ('a', 'a'), ('(', '(')]).unwrap();
+    assert_eq!(db.add_font(font), 1);
+    let face = db.face("One Bracket", "Regular").unwrap();
+    let set = |text: &str, composer| {
+        let style = CharStyle { font_family: "One Bracket".into(), font_style: "Regular".into(), ..CharStyle::default() };
+        let mut object = TextObject::point(Point::ZERO, text, style);
+        object.para.composer = composer;
+        object
+    };
+    let bracket = |text: &str, composer| {
+        let laid = layout(&db, &set(text, composer));
+        let at = text.find(')').unwrap();
+        laid.glyphs.iter().find(|g| g.byte == at).map(|g| (g.font_id, g.gid)).unwrap()
+    };
+    assert_eq!(bracket("א)", Composer::EveryLine), (face.id(), face.glyph_for('(')));
+    assert_ne!(bracket("a)", Composer::EveryLine).0, face.id());
+    assert_ne!(bracket("א)", Composer::StandardEveryLine).0, face.id());
+    let lacking = |text: &str, composer| undrawn_in_text(&set(text, composer), |st| db.style_face(st));
+    assert_eq!(lacking("א)", Composer::EveryLine), Vec::<char>::new());
+    assert_eq!(lacking("a)", Composer::EveryLine), [')']);
+    assert_eq!(lacking("א)", Composer::StandardEveryLine), [')']);
+    assert_eq!(lacking("א]", Composer::EveryLine), [']'], "the font has neither bracket of the pair");
+}
+
+/// The brackets drawn as the one that mirrors them are found with the direction of each paragraph and the
+/// Character Direction of each run. Type on a path takes the direction of its first paragraph throughout.
+#[test]
+fn mirrored_bytes_follow_paragraph_and_character_directions() {
+    use vectorcraft_doc::ParaStyle;
+    let mirrored = |t: &TextObject| {
+        let bytes = MirroredBytes::of(t);
+        t.plain_text().char_indices().filter(|&(at, c)| c == ')' && bytes.holds(at)).map(|(at, _)| at).collect::<Vec<_>>()
+    };
+    let point = |text: &str| TextObject::point(Point::ZERO, text, CharStyle::default());
+    assert_eq!(mirrored(&point("a)")), Vec::<usize>::new());
+    // Alef takes two bytes. The bracket of the first line stays left to right.
+    assert_eq!(mirrored(&point("a)\nא)\nb)")), [5]);
+    let mut turned = point("a)\na)");
+    let rtl = ParaStyle { direction: Some(ParaDirection::RightToLeft), ..turned.para.clone() };
+    turned.set_paragraph_styles(vec![turned.para.clone(), rtl]);
+    assert_eq!(mirrored(&turned), [4]);
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((400.0, 0.0));
+    turned.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    assert_eq!(mirrored(&turned), Vec::<usize>::new());
+    let mut set_apart = point("a)");
+    set_apart.runs.push(TextRun::new(")", CharStyle { char_direction: Some(ParaDirection::RightToLeft), ..CharStyle::default() }));
+    assert_eq!(mirrored(&set_apart), [2]);
+}
+
 /// Paragraph Direction is a paragraph attribute: in one text object a right-to-left paragraph
 /// reads and aligns (Auto) right to left while the next, left to right, starts on the left.
 #[test]
@@ -543,6 +685,58 @@ fn paragraph_direction_is_per_paragraph() {
     assert_eq!(shown(&l.lines[1]), "Hello.", "the second runs left to right");
     assert!(l.lines[0].x1.abs() < 1e-6, "Auto aligns the right-to-left paragraph right: {}", l.lines[0].x1);
     assert!(l.lines[1].x0.abs() < 1e-6, "…and the left-to-right one left: {}", l.lines[1].x0);
+}
+
+/// A line of vertical type reads down the column (`rtl` false) and still tells that its paragraph
+/// runs right to left, in point type, area type and type on a path, one without a length included.
+#[test]
+fn vertical_lines_tell_their_paragraphs_direction() {
+    let on_path = |to: f64| {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((to, 0.0));
+        TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None }
+    };
+    let area = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+    for (case, kind) in [("point", TextKind::Point), ("area", area), ("path", on_path(300.0)), ("path without a length", on_path(0.0))] {
+        for (vertical, direction) in [(true, ParaDirection::RightToLeft), (true, ParaDirection::LeftToRight), (false, ParaDirection::RightToLeft)] {
+            let mut t = TextObject::point(Point::ZERO, "Wave", CharStyle::default());
+            (t.kind, t.vertical, t.para.direction) = (kind.clone(), vertical, Some(direction));
+            let l = layout(FontDb::global(), &t);
+            let right_to_left = direction == ParaDirection::RightToLeft;
+            let told: Vec<_> = l.lines.iter().map(|line| (line.para_rtl, line.rtl)).collect();
+            assert_eq!(told, [(right_to_left, right_to_left && !vertical)], "{case}, vertical {vertical}, {direction:?}");
+        }
+    }
+}
+
+/// An empty paragraph runs in the direction set for it, so its caret is where the text typed in it
+/// is going to start: in point type, area type and type on a path.
+#[test]
+fn an_empty_paragraph_runs_in_its_set_direction() {
+    use vectorcraft_doc::Justify;
+    let area = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+    let mut line = BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((300.0, 0.0));
+    let path = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    for (case, kind, end) in [("point", TextKind::Point, 0.0), ("area", area, 200.0), ("path", path, 300.0)] {
+        for vertical in [false, true] {
+            for (direction, right_to_left) in [(Some(ParaDirection::RightToLeft), true), (Some(ParaDirection::LeftToRight), false), (None, false)] {
+                let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+                (t.kind, t.vertical, t.para.direction, t.para.justify) = (kind.clone(), vertical, direction, Justify::Auto);
+                let l = layout(FontDb::global(), &t);
+                let told: Vec<_> = l.lines.iter().map(|line| (line.para_rtl, line.rtl)).collect();
+                assert_eq!(told, [(right_to_left, right_to_left && !vertical)], "{case}, vertical {vertical}, {direction:?}");
+                if !vertical {
+                    let x = if right_to_left { end } else { 0.0 };
+                    assert!((l.lines[0].x0 - x).abs() < 1e-6, "{case}, {direction:?}: the empty line is at {}", l.lines[0].x0);
+                }
+            }
+        }
+    }
+    assert!(crate::paragraph_is_rtl("", Some(ParaDirection::RightToLeft)));
+    assert!(!crate::paragraph_is_rtl("", Some(ParaDirection::LeftToRight)) && !crate::paragraph_is_rtl("", None));
 }
 
 #[test]
@@ -647,7 +841,7 @@ fn overflowing_rtl_type_on_a_path_keeps_the_start_of_its_text() {
     let s = "שלום עולם ".repeat(8);
     let mut t = TextObject::point(Point::ZERO, &s, CharStyle::default());
     let line = kurbo::Line::new((0.0, 0.0), (100.0, 0.0)).to_path(0.1);
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
     let l = layout(FontDb::global(), &t);
     assert!(l.overflow && !l.glyphs.is_empty());
     let shown: Vec<_> = source_clusters(&l).into_iter().map(|(byte, _)| byte).collect();
@@ -669,7 +863,7 @@ fn overflowing_rtl_type_on_a_spaced_curve_keeps_the_start_of_its_text() {
     path.line_to((60.0, 0.0));
     path.extend(kurbo::Arc::new((60.0, 12.0), (12.0, 12.0), -std::f64::consts::FRAC_PI_2, std::f64::consts::PI, 0.0).append_iter(0.1));
     let mut t = TextObject::point(Point::ZERO, &s, CharStyle::default());
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&path), start: 0.0, end: None };
     for spacing in (-12..=12).map(|i| f64::from(i) * 5.0) {
         t.path_spacing = spacing;
         let l = layout(FontDb::global(), &t);
@@ -688,13 +882,13 @@ fn mixed_type_on_a_path_hangs_its_final_period() {
     let s = "bא.";
     let line = kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1);
     let mut t = TextObject::point(Point::ZERO, s, CharStyle::default());
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
     t.para.roman_hanging = true;
     let advances: Vec<f64> = layout(FontDb::global(), &t).glyphs.iter().map(|g| g.advance).collect();
     assert_eq!(advances.len(), 3);
     // The end bracket halfway through the period, with path beyond it.
     let end = advances[0] + advances[1] + advances[2] * 0.5;
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end / 400.0) };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end / 400.0) };
     let l = layout(FontDb::global(), &t);
     assert!(l.glyphs.iter().any(|g| g.byte == s.len() - 1), "the period shows");
     assert!(!l.overflow, "all of it fits");
@@ -709,7 +903,7 @@ fn stepped_hebrew(db: &FontDb, n: usize, steps: &[f64], path: &BezPath, (start, 
     let mut t = TextObject::point(Point::ZERO, "", style.clone());
     t.runs = (0..n).map(|i| TextRun { text: letters[i % letters.len()].to_string(), style: style.clone(), inline: None }).collect();
     let long = kurbo::Line::new((0.0, 0.0), (100_000.0, 0.0)).to_path(0.1);
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&long), start: 0.0, end: None };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&long), start: 0.0, end: None };
     let advances = |t: &TextObject| {
         let l = layout(db, t);
         assert!(!l.overflow);
@@ -726,7 +920,7 @@ fn stepped_hebrew(db: &FontDb, n: usize, steps: &[f64], path: &BezPath, (start, 
     for (i, adv) in advances(&t).into_iter().enumerate() {
         assert!((adv - steps[i % steps.len()]).abs() < 1e-9, "letter {i} takes {adv}");
     }
-    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(path), start, end };
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start, end };
     t
 }
 
@@ -786,7 +980,7 @@ fn the_longest_rtl_start_on_a_path_is_the_one_each_start_gives() {
                 for end in (1..=25).map(|i| f64::from(i) * 0.02) {
                     t.para.direction = direction;
                     t.para.justify = justify;
-                    t.kind = TextKind::OnPath { path: vectorcraft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end) };
+                    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: Some(end) };
                     let (found, each) = (layout(&db, &t), crate::layout::layout_trying_each_start(&db, &t));
                     let case = format!("{s:?} {direction:?} {justify:?} {end}");
                     overflowed += usize::from(found.overflow);
@@ -865,4 +1059,167 @@ fn rtl_type_on_a_curve_whose_letters_take_the_line_back_is_arranged_a_bounded_nu
             assert!(end <= each.lines.first().map_or(0, |line| line.end), "{case}: no start longer than the longest that fits");
         }
     }
+}
+
+/// `s` set on `path` from its start.
+fn on_path(s: &str, path: &BezPath) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 20.0, ..Default::default() });
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(path), start: 0.0, end: None };
+    t
+}
+
+/// Whether the caret `(top, bottom)` crosses the baseline at `at`, square to the direction `angle`.
+fn stands_at((top, bottom): (Point, Point), at: Point, angle: f64) -> bool {
+    let (along, down) = (kurbo::Vec2::new(angle.cos(), angle.sin()), kurbo::Vec2::new(-angle.sin(), angle.cos()));
+    [top - at, bottom - at].iter().all(|v| v.dot(along).abs() < 1e-6) && (top - at).dot(down) < 0.0 && (bottom - at).dot(down) > 0.0
+}
+
+#[test]
+fn a_split_caret_on_a_curve_turns_each_mark_with_its_own_letter() {
+    let s = "abc שלום xyz";
+    let circle = kurbo::Circle::new((0.0, 0.0), 60.0).to_path(0.1);
+    let l = layout(FontDb::global(), &on_path(s, &circle));
+    assert!(!l.overflow);
+    let hebrew = s.find('ש').unwrap()..s.find('ם').unwrap() + 'ם'.len_utf8();
+    let glyph = |byte: usize| l.glyphs.iter().find(|g| g.byte == byte).unwrap();
+    let start = |g: &PositionedGlyph| g.origin;
+    let end = |g: &PositionedGlyph| g.origin + kurbo::Vec2::from_angle(g.angle) * g.advance;
+
+    // Into the Hebrew: after the space before it, and at the right of its first letter.
+    let (space, shin) = (glyph(hebrew.start - 1), glyph(hebrew.start));
+    let (top, bottom, rtl) = alternate_caret_position(&l, hebrew.start).expect("two places");
+    assert!(rtl);
+    assert!(stands_at((top, bottom), end(space), space.angle));
+    assert!(stands_at(caret_position(&l, hebrew.start), end(shin), shin.angle));
+    assert!((space.angle - shin.angle).abs() > 0.1, "setup: the curve turns between the marks");
+
+    // Out of it: at the left of its last letter, and before the space after it.
+    let (mem, space) = (glyph(hebrew.end - 'ם'.len_utf8()), glyph(hebrew.end));
+    let (top, bottom, rtl) = alternate_caret_position(&l, hebrew.end).expect("two places");
+    assert!(!rtl);
+    assert!(stands_at((top, bottom), start(mem), mem.angle));
+    assert!(stands_at(caret_position(&l, hebrew.end), start(space), space.angle));
+
+    for byte in [0, 1, hebrew.start + 'ש'.len_utf8(), s.len()] {
+        assert!(alternate_caret_position(&l, byte).is_none(), "one place at {byte}");
+    }
+}
+
+#[test]
+fn a_split_caret_mark_can_stand_past_the_end_of_the_path() {
+    // Set right to left, the Latin word comes last along the path.
+    let s = "abcשלום";
+    let arc = |sweep: f64| kurbo::Arc::new((0.0, 0.0), (60.0, 60.0), 0.0, sweep, 0.0).to_path(0.01);
+    let set = |sweep: f64| {
+        let mut t = on_path(s, &arc(sweep));
+        t.para.direction = Some(ParaDirection::RightToLeft);
+        // Letters closed up round the outside of the curve: the last one reaches past its step.
+        t.path_spacing = 15.0;
+        layout(FontDb::global(), &t)
+    };
+    let (taken, _) = set(4.0).path_fill.unwrap();
+    let sweep = (taken + 0.5) / 60.0;
+    let l = set(sweep);
+    assert!(!l.overflow, "setup: the whole text fits");
+    let c = l.glyphs.iter().find(|g| g.byte == 2).unwrap();
+    let edge = c.origin + kurbo::Vec2::from_angle(c.angle) * c.advance;
+    let (finish, onward) = (Point::new(60.0 * sweep.cos(), 60.0 * sweep.sin()), kurbo::Vec2::new(-sweep.sin(), sweep.cos()));
+    assert!((edge - finish).dot(onward) > 0.0, "setup: the last letter ends past the path");
+
+    let (top, bottom, rtl) = alternate_caret_position(&l, 3).expect("two places");
+    assert!(rtl);
+    assert!(stands_at((top, bottom), edge, c.angle));
+}
+
+#[test]
+fn a_split_caret_needs_both_letters_on_the_path() {
+    let s = "abc שלום";
+    let boundary = s.find('ש').unwrap();
+    let line = |len: f64| kurbo::Line::new((0.0, 0.0), (len, 0.0)).to_path(0.1);
+    let l = layout(FontDb::global(), &on_path(s, &line(400.0)));
+    assert!(alternate_caret_position(&l, boundary).is_some());
+    let shin = l.glyphs.iter().find(|g| g.byte == boundary).unwrap();
+    let latin: f64 = l.glyphs.iter().filter(|g| g.byte < boundary).map(|g| g.advance).sum();
+    let l = layout(FontDb::global(), &on_path(s, &line(latin + shin.advance * 0.5)));
+    assert!(l.overflow && !l.glyphs.is_empty(), "setup: some of the text fits");
+    assert!(l.glyphs.iter().all(|g| g.byte < boundary), "setup: only the Latin fits");
+    assert!(alternate_caret_position(&l, boundary).is_none());
+}
+
+/// Two marks that meet at their tops but lean apart, as at a sharp corner of the path, are two places.
+#[test]
+fn split_caret_marks_that_share_only_their_tops_both_show() {
+    let s = "abc שלום";
+    let boundary = s.find('ש').unwrap();
+    let mut l = layout(FontDb::global(), &on_path(s, &kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1)));
+    let (top, bottom) = caret_position(&l, boundary);
+    let ascent = l.lines[0].ascent;
+    // Turn the space before the Hebrew to run down the page, its end where its mark's top meets the caret's.
+    let space = l.glyphs.iter_mut().find(|g| g.byte == boundary - 1).unwrap();
+    space.angle = std::f64::consts::FRAC_PI_2;
+    let edge = top - kurbo::Vec2::new(ascent, 0.0);
+    space.origin = edge - kurbo::Vec2::new(0.0, space.advance);
+
+    let (other_top, other_bottom, rtl) = alternate_caret_position(&l, boundary).expect("two places");
+    assert!(rtl);
+    assert!((other_top - top).hypot() < 1e-9, "setup: the tops meet");
+    assert!((other_bottom - bottom).hypot() > 1.0);
+    assert!(stands_at((other_top, other_bottom), edge, std::f64::consts::FRAC_PI_2));
+}
+
+/// Type that starts before its open path hides the letters there: a hidden letter on either side of
+/// the boundary leaves the caret one place, and a letter with one glyph of several hidden still counts.
+#[test]
+fn a_split_caret_has_no_mark_at_a_letter_hidden_before_the_path() {
+    use vectorcraft_doc::Justify;
+    let s = "abc שלום";
+    // Set left to right the Latin and its space come first along the path, right to left the Hebrew and the space.
+    for (direction, boundary) in [(ParaDirection::LeftToRight, s.find('ש').unwrap()), (ParaDirection::RightToLeft, 3)] {
+        let set = |start: f64| {
+            let mut t = on_path(s, &kurbo::Line::new((0.0, 0.0), (400.0, 0.0)).to_path(0.1));
+            t.para.direction = Some(direction);
+            t.para.justify = Justify::Left;
+            let TextKind::OnPath { start: from, .. } = &mut t.kind else { panic!("type on a path") };
+            *from = start;
+            layout(FontDb::global(), &t)
+        };
+        let shown = |l: &TextLayout, byte: usize| l.glyphs.iter().any(|g| g.byte <= byte && byte < g.byte + g.len && !g.off_path);
+        let mut l = set(0.0);
+        assert!(alternate_caret_position(&l, boundary).is_some(), "{direction:?}: setup, both letters show");
+
+        let i = l.glyphs.iter().position(|g| g.byte + g.len == boundary).unwrap();
+        let mut hidden = l.glyphs[i].clone();
+        (hidden.advance, hidden.width, hidden.off_path) = (0.0, 0.0, true);
+        let whole = alternate_caret_position(&l, boundary);
+        l.glyphs.insert(i, hidden);
+        l.lines[0].glyph_end += 1;
+        assert_eq!(alternate_caret_position(&l, boundary), whole, "{direction:?}: a letter partly hidden");
+
+        let l = set(0.0);
+        let edge = l.glyphs.iter().filter(|g| if boundary == 3 { g.byte >= 3 } else { g.byte < boundary }).map(|g| g.origin.x + g.advance);
+        let l = set(-edge.fold(0.0, f64::max) / 400.0);
+        assert_ne!(shown(&l, boundary - 1), shown(&l, boundary), "{direction:?}: setup, one side is hidden");
+        assert_eq!(alternate_caret_position(&l, boundary), None, "{direction:?}");
+    }
+}
+
+/// A mark in a cluster of its own letter (a Hebrew point, which comes before the letter in visual
+/// order and takes no room) moves neither mark of the caret off the letter's edges.
+#[test]
+fn a_caret_on_a_path_measures_a_letter_with_its_marks() {
+    let s = "abc ש xyz";
+    let circle = kurbo::Circle::new((0.0, 0.0), 60.0).to_path(0.1);
+    let mut l = layout(FontDb::global(), &on_path(s, &circle));
+    let shin = s.find('ש').unwrap();
+    let after = shin + 'ש'.len_utf8();
+    let carets =
+        |l: &TextLayout| (caret_position(l, shin), alternate_caret_position(l, shin), caret_position(l, after), alternate_caret_position(l, after));
+    let plain = carets(&l);
+    assert!(plain.1.is_some() && plain.3.is_some(), "setup: a split caret on both sides");
+    let i = l.glyphs.iter().position(|g| g.byte == shin).unwrap();
+    let mut point = l.glyphs[i].clone();
+    (point.advance, point.width) = (0.0, 0.0);
+    l.glyphs.insert(i, point);
+    l.lines[0].glyph_end += 1;
+    assert_eq!(carets(&l), plain);
 }

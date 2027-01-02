@@ -1,7 +1,8 @@
 //! `cargo xtask web-fonts`: the Trunk `post_build` hook (`apps/*-web/Trunk.toml`). Copies the
 //! craft-fonts faces listed in `crates/text/web-fonts.txt` from `$CRAFT_FONTS_DIR` into the site,
-//! each at `fonts/<first 16 hex digits of its SHA-256>/<file>` with its licence beside it: the URLs
-//! `crates/text/build.rs` puts in `WEB_FONTS` (both use `crates/text/build/web_fonts.rs`).
+//! each at `fonts/<first 16 hex digits of its SHA-256>/<file>` with its license beside it: the URLs
+//! `crates/text/build.rs` puts in `WEB_FONTS` for documents and in `SERVED_FONTS` for the interface
+//! (both use `crates/text/build/web_fonts.rs`). The site has each face once.
 //!
 //! A no-op without `CRAFT_FONTS_DIR`. A listed face the checkout lacks (an older craft-fonts) is
 //! skipped with a warning, as `build.rs` does; a file whose SHA-256 doesn't match the manifest is an
@@ -34,8 +35,9 @@ fn run_with(root: &Path, craft_fonts: Option<PathBuf>, staging: Option<PathBuf>)
     Ok(())
 }
 
-/// Copy the faces `list_path` names from the craft-fonts checkout `dir` into `site` (at their
-/// `fonts/…` URLs). Returns how many were copied and the listed faces the checkout lacks.
+/// Copy every face `list_path` names from the craft-fonts checkout `dir` into `site`, at the
+/// `fonts/<sha16>/…` URL that documents and the interface share. Returns how many were copied and the
+/// listed faces the checkout lacks.
 fn copy(list_path: &Path, dir: &Path, site: &Path) -> Result<(usize, Vec<String>), String> {
     let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()));
     let list = read(list_path)?;
@@ -57,11 +59,11 @@ fn copy(list_path: &Path, dir: &Path, site: &Path) -> Result<(usize, Vec<String>
         if got != *sha {
             return Err(format!("{file}: sha256 {got}, manifest says {sha}"));
         }
+        let src = inside(&root, licence)?;
         let dest = site.join(list::url(sha, file));
         let folder = dest.parent().ok_or_else(|| format!("{}: no parent folder", dest.display()))?;
         std::fs::create_dir_all(folder).map_err(|err| format!("{}: {err}", folder.display()))?;
         std::fs::write(&dest, &bytes).map_err(|err| format!("{}: {err}", dest.display()))?;
-        let src = inside(&root, licence)?;
         // Served as plain text whatever the supplier named it: a `.html` licence would be a page.
         let stem = src.file_stem().ok_or_else(|| format!("{licence}: not a file"))?.to_string_lossy();
         std::fs::copy(&src, folder.join(format!("{stem}.txt"))).map_err(|err| format!("{licence}: {err}"))?;
@@ -111,6 +113,7 @@ mod tests {
     #[test]
     fn copies_listed_faces_with_their_licence_to_their_urls() {
         let (list, dir, site, sha) = fixture("copy", None);
+        std::fs::write(&list, "background | A Sans | Regular\nbackground | Missing Sans | Bold\n").unwrap();
         let (copied, skipped) = copy(&list, &dir, &site).unwrap();
         assert_eq!(copied, 1);
         let at = site.join("fonts").join(&sha[..16]);
@@ -121,10 +124,62 @@ mod tests {
     }
 
     #[test]
+    fn a_face_fetched_on_demand_is_published_once_and_needs_its_license() {
+        let (list, dir, site, sha) = fixture("demand", None);
+        std::fs::write(&list, "demand | A Sans | Regular\n").unwrap();
+        assert_eq!(copy(&list, &dir, &site).unwrap(), (1, Vec::new()));
+        let folders: Vec<_> = std::fs::read_dir(site.join("fonts")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(folders, [&sha[..16]]);
+        std::fs::remove_file(dir.join("fonts/a/OFL.txt")).unwrap();
+        let e = copy(&list, &dir, &site).unwrap_err();
+        assert!(e.starts_with("fonts/a/OFL.txt: "), "a face without its license is an error: {e}");
+    }
+
+    #[test]
     fn a_file_that_does_not_match_its_manifest_hash_is_an_error() {
         let (list, dir, site, _) = fixture("mismatch", Some(&"0".repeat(64)));
         let e = copy(&list, &dir, &site).unwrap_err();
         assert!(e.contains("A-Regular.ttf") && e.contains("sha256"), "{e}");
+    }
+
+    #[test]
+    fn served_urls_follow_the_faces_written_by_the_provider() {
+        let (list_path, dir, site, sha) = fixture("served-urls", None);
+        let file = "fonts/a/A-Regular.ttf";
+        let font = dir.join(file);
+        let table = site.join("interface.rs");
+        let embed = |required| craft_fonts_build::Embed::new().dir(&dir).required(required).serve(site.join("interface"), "fonts/ui/");
+        let rewrite = |path: &Path, entries: &[craft_fonts_build::ManifestEntry]| {
+            list::rewrite_served_urls(path, entries.iter().map(|entry| (entry.file.as_str(), entry.sha256.as_str()))).unwrap();
+        };
+
+        copy(&list_path, &dir, &site).unwrap();
+        let entries = embed(false).write_collecting(&table, &mut Vec::new()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].file, file);
+        rewrite(&table, &entries);
+        let url = list::url(&sha, file);
+        assert_eq!(std::fs::read(site.join(&url)).unwrap(), b"font bytes");
+        let projection = std::fs::read_to_string(&table).unwrap();
+        assert!(projection.contains(&format!("url: {url:?},")), "{projection}");
+        assert!(!projection.contains("\"fonts/ui/"), "{projection}");
+
+        for bad_bytes in [Some(b"changed font bytes".as_slice()), None] {
+            if let Some(bytes) = bad_bytes {
+                std::fs::write(&font, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&font).unwrap();
+            }
+            let mut cargo = Vec::new();
+            let entries = embed(false).write_collecting(&table, &mut cargo).unwrap();
+            assert!(entries.is_empty());
+            assert!(cargo.iter().any(|line| line.starts_with("cargo::warning=") && line.contains("A-Regular.ttf")), "{cargo:?}");
+            let empty = std::fs::read_to_string(&table).unwrap();
+            assert_eq!(empty.trim(), "&[]");
+            rewrite(&table, &entries);
+            assert_eq!(std::fs::read_to_string(&table).unwrap(), empty);
+            assert!(embed(true).write_collecting(&table, &mut Vec::new()).is_err());
+        }
     }
 
     #[test]
@@ -161,6 +216,48 @@ mod tests {
         copy(&list, &dir, &site).unwrap();
         let at = site.join("fonts").join(&sha[..16]);
         assert!(at.join("LICENSE.txt").exists() && !at.join("LICENSE.html").exists());
+    }
+
+    /// The real hook on the real list: every listed interface face is in the packaged site at its
+    /// `fonts/<sha16>/` URL, byte for byte the file the manifest hashes. Needs a craft-fonts checkout in `CRAFT_FONTS_DIR`; skips without one unless
+    /// `CRAFT_FONTS_REQUIRED=1`.
+    #[test]
+    fn the_packaged_site_serves_every_interface_face_as_the_manifest_hashes_it() {
+        let root = crate::root();
+        let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+            assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "CRAFT_FONTS_REQUIRED=1 but CRAFT_FONTS_DIR is unset");
+            eprintln!("skipping: set CRAFT_FONTS_DIR to a craft-fonts checkout");
+            return;
+        };
+        let dir = if dir.is_absolute() { dir } else { root.join(dir) };
+        let site = tempfile::tempdir().unwrap();
+        run_with(&root, Some(dir.clone()), Some(site.path().to_path_buf())).unwrap();
+        assert!(!site.path().join("fonts/ui").exists(), "interface faces have no second URL copy");
+
+        let list = std::fs::read_to_string(root.join("crates/text/web-fonts.txt")).unwrap();
+        let manifest = std::fs::read_to_string(dir.join("fonts/manifest.txt")).unwrap();
+        let mut checked = Vec::new();
+        for e in list::parse_list(&list).unwrap().into_iter().filter(|e| e.interface) {
+            let row = manifest
+                .lines()
+                .map(|l| l.split(" | ").map(str::trim).collect::<Vec<_>>())
+                .find(|r| r.first() == Some(&e.family) && r.get(1) == Some(&e.style));
+            let Some(row) = row else { continue }; // an older craft-fonts lacks it; build.rs skips it too
+            let url = list::url(row[6], row[2]);
+            let dest = site.path().join(&url);
+            let bytes = std::fs::read(&dest).unwrap_or_else(|err| panic!("{url}: {err}"));
+            assert_eq!(sha256::hex(&bytes), row[6], "{url} differs from the manifest");
+            let licence = Path::new(row[5]).file_stem().unwrap().to_string_lossy();
+            let published = std::fs::read(dest.with_file_name(format!("{licence}.txt"))).unwrap();
+            assert_eq!(published, std::fs::read(dir.join(row[5])).unwrap(), "{url}: adjacent licence");
+            checked.push(e.family.to_owned());
+        }
+        // An older craft-fonts may lack a face. One that has it must publish it.
+        for family in ["NanumGothic", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"] {
+            if manifest.lines().any(|l| l.starts_with(&format!("{family} | Regular |"))) {
+                assert!(checked.iter().any(|f| f == family), "{family} was not published: {checked:?}");
+            }
+        }
     }
 
     #[test]

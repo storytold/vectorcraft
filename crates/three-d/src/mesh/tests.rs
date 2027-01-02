@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use vectorcraft_geom::{BezPath, FillRule, PathData, Rect};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect};
 
 use super::*;
 use crate::{Bevel, BevelShape, Edge};
@@ -174,6 +174,437 @@ fn a_bridge_through_another_corner_touches_it() {
 }
 
 #[test]
+fn flat_triangles_keep_corners_that_lie_along_an_edge() {
+    // A square with a hole, its edges carrying corners midway, as a cell shares with its finer
+    // neighbors: every corner is a corner of some triangle, and the triangles cover the face.
+    let p = |x: f64, y: f64| Point::new(x, y);
+    let outline = vec![p(5.0, 0.0), p(10.0, 0.0), p(10.0, 5.0), p(10.0, 10.0), p(5.0, 10.0), p(0.0, 10.0), p(0.0, 5.0), p(0.0, 0.0)];
+    let hole = vec![p(1.0, 4.0), p(1.0, 6.0), p(2.0, 6.0), p(2.0, 4.0)];
+    let mut work = 0;
+    let triangles = flat_triangles(&[outline.clone(), hole], &mut work, usize::MAX).unwrap();
+    let area = |t: &[Point; 3]| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x)) / 2.0;
+    assert!(triangles.iter().all(|t| area(t) > 0.0));
+    assert!((triangles.iter().map(area).sum::<f64>() - 98.0).abs() < 1e-9);
+    for q in &outline {
+        assert!(triangles.iter().any(|t| t.contains(q)), "{q:?} is no triangle's corner");
+    }
+    assert!(work > 0);
+}
+
+#[test]
+fn flat_triangles_keep_corners_on_the_edge_an_ear_would_cut() {
+    // The first ear's new edge runs along the bottom, through its two middle corners.
+    let p = |x: f64, y: f64| Point::new(x, y);
+    let outline = vec![p(0.0, 3.0), p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0), p(3.0, 0.0)];
+    let mut work = 0;
+    let triangles = flat_triangles(std::slice::from_ref(&outline), &mut work, usize::MAX).unwrap();
+    let area = |t: &[Point; 3]| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x)) / 2.0;
+    assert!((triangles.iter().map(area).sum::<f64>() - 4.5).abs() < 1e-9);
+    for q in &outline {
+        assert!(triangles.iter().any(|t| t.contains(q)), "{q:?} is no triangle's corner");
+    }
+}
+
+#[test]
+fn flat_triangles_pass_over_an_ear_whose_new_edge_runs_through_a_dent() {
+    // The first ear's new edge, from (0, 4) to (4, 0), runs through the dent's corner at (2, 2).
+    let p = |x: f64, y: f64| Point::new(x, y);
+    let outline = vec![p(0.0, 0.0), p(4.0, 0.0), p(4.0, 4.0), p(2.0, 2.0), p(0.0, 4.0)];
+    let mut work = 0;
+    let triangles = flat_triangles(std::slice::from_ref(&outline), &mut work, usize::MAX).unwrap();
+    let area = |t: &[Point; 3]| ((t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[1].y - t[0].y) * (t[2].x - t[0].x)) / 2.0;
+    assert!((triangles.iter().map(area).sum::<f64>() - 12.0).abs() < 1e-9);
+    for t in &triangles {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            for q in &outline {
+                assert!(!super::touches((q.x, q.y), (a.x, a.y), (b.x, b.y)), "{q:?} lies inside the edge {a:?} to {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_triangles_stop_at_their_budget() {
+    let p = |x: f64, y: f64| Point::new(x, y);
+    let outline = vec![p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)];
+    let hole = vec![p(1.0, 4.0), p(1.0, 6.0), p(2.0, 6.0), p(2.0, 4.0)];
+    let mut all = 0;
+    assert!(flat_triangles(&[outline.clone(), hole.clone()], &mut all, usize::MAX).is_some());
+    let mut work = 0;
+    assert!(flat_triangles(&[outline, hole], &mut work, all - 1).is_none());
+    assert!(work >= all, "{work} of {all}");
+}
+
+fn ring_of(points: &[(f64, f64)]) -> Vec<Corner> {
+    points.iter().map(|&(x, y)| Corner { x, y, v: V3(x, y, 0.0) }).collect()
+}
+
+/// `n` corners on a circle of radius `r` about (`x`, `y`), every other one pulled in to `inner`
+/// times the radius, counterclockwise, or clockwise when `back` is set.
+fn star_ring(n: usize, x: f64, y: f64, r: f64, inner: f64, back: bool) -> Vec<Corner> {
+    let mut points: Vec<(f64, f64)> = (0..n)
+        .map(|i| {
+            let (s, c) = (std::f64::consts::TAU * i as f64 / n as f64).sin_cos();
+            let r = if i % 2 == 1 { r * inner } else { r };
+            (x + r * c, y + r * s)
+        })
+        .collect();
+    if back {
+        points.reverse();
+    }
+    ring_of(&points)
+}
+
+/// `count` rings drawn from a fixed seed, each counterclockwise about its center: corners at random
+/// angles and distances, with every other corner pulled in close to the center in some (spikes),
+/// corners rounded to whole numbers and slanted in some (so that corners on other parts of the ring
+/// lie exactly on the line between two corners), corners midway along every edge in some, some
+/// stretched along one axis, some so small that a corner within the tolerance of an ear's new edge
+/// lies in another cell, and some far from the origin.
+fn random_rings(count: usize) -> Vec<Vec<Corner>> {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut unit = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    (0..count)
+        .map(|k| {
+            let n = 70 + (unit() * 200.0) as usize;
+            let mut angles: Vec<f64> = (0..n).map(|_| unit() * std::f64::consts::TAU).collect();
+            angles.sort_by(f64::total_cmp);
+            angles.dedup();
+            let spiky = k % 3 == 1;
+            let whole = k % 3 != 0;
+            let mut points: Vec<(f64, f64)> = angles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let r = if spiky && i % 2 == 1 { 0.05 + 0.1 * unit() } else { 0.5 + 0.5 * unit() };
+                    let (x, y) = (r * a.cos(), r * a.sin());
+                    if whole {
+                        let (x, y) = ((40.0 * x).round(), (40.0 * y).round());
+                        (x + y, y)
+                    } else {
+                        (x, y)
+                    }
+                })
+                .collect();
+            points.dedup();
+            if points.first() == points.last() {
+                points.pop();
+            }
+            if k % 2 == 0 {
+                points = points.iter().zip(points.iter().cycle().skip(1)).flat_map(|(&p, &q)| [p, ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0)]).collect();
+            }
+            let (sx, sy) = [(1.0, 1.0), (1024.0, 1.0), (1.0, 1.0 / 1024.0), (32.0, 64.0), (1e-7, 1e-7)][k % 5];
+            let (ox, oy) = if k % 7 == 0 { ((1e6 * (unit() - 0.5)).round(), (1e6 * (unit() - 0.5)).round()) } else { (0.0, 0.0) };
+            ring_of(&points.iter().map(|&(x, y)| (ox + sx * x, oy + sy * y)).collect::<Vec<_>>())
+        })
+        .collect()
+}
+
+/// The triangles `ring` is cut into, with the ring's corners sorted into a grid as [`clip`] sorts
+/// them, or without one, and the number of corners tested against ears.
+fn cut_ring(ring: &[Corner], keep_straight: bool, grid: bool) -> (Vec<[[u64; 3]; 3]>, usize) {
+    let grid = if grid && ring.len() > GRID_CORNERS { Grid::new(ring) } else { None };
+    let (mut out, mut work) = (vec![], 0);
+    let tested = cut(ring, &mut out, &mut work, keep_straight, grid.as_ref()).unwrap();
+    (out.into_iter().map(|t| t.map(|v| [v.0.to_bits(), v.1.to_bits(), v.2.to_bits()])).collect(), tested)
+}
+
+#[test]
+fn a_large_cap_is_cut_testing_few_corners_per_ear() {
+    // Tested against every corner left, the ears of a ring of n corners test about n * n / 2.
+    let n = 4096;
+    let (triangles, tested) = cut_ring(&star_ring(n, 0.0, 0.0, 100.0, 1.0, false), false, true);
+    assert_eq!(triangles.len(), n - 2);
+    assert!(tested <= 64 * n, "a ring of {n} corners tested {tested} corners against its ears");
+    let (triangles, tested) = cut_ring(&star_ring(n, 0.0, 0.0, 100.0, 0.9, false), false, true);
+    assert_eq!(triangles.len(), n - 2);
+    assert!(tested <= 64 * n, "a star of {n} corners tested {tested} corners against its ears");
+}
+
+#[test]
+fn rings_cut_with_a_grid_give_the_triangles_cut_without_one() {
+    let mut rings = vec![
+        star_ring(500, 0.0, 0.0, 100.0, 1.0, false),
+        star_ring(1000, 3.0, -7.0, 50.0, 0.4, false),
+        star_ring(999, 0.0, 0.0, 1.0, 0.97, false),
+        // Far from the origin, where the rounding of the tests is largest.
+        star_ring(800, 1e7, -3e7, 20.0, 0.6, false),
+    ];
+    // Holes bridged to their outline, so that some corners appear twice.
+    let mut work = 0;
+    let mut outline = star_ring(600, 0.0, 0.0, 100.0, 0.8, false);
+    for (k, (x, y)) in [(30.0, 0.0), (-20.0, 25.0), (-10.0, -40.0)].into_iter().enumerate() {
+        let hole = star_ring(90 + 10 * k, x, y, 12.0, 0.5, true);
+        outline = bridge(outline, &hole, &[], &mut work).unwrap();
+    }
+    rings.push(outline);
+    // Edges carrying corners midway, as a cell shares with its finer neighbors.
+    let mut square = vec![];
+    for (from, to) in [((0.0, 0.0), (10.0, 0.0)), ((10.0, 0.0), (10.0, 10.0)), ((10.0, 10.0), (0.0, 10.0)), ((0.0, 10.0), (0.0, 0.0))] {
+        for i in 0..40 {
+            let t = i as f64 / 40.0;
+            square.push((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        }
+    }
+    let square = ring_of(&square);
+    let dent = ring_of(&[(4.0, 4.0), (4.0, 6.0), (6.0, 6.0), (6.0, 5.0), (6.0, 4.0), (5.0, 4.0)]);
+    rings.push(bridge(square.clone(), &dent, &[], &mut work).unwrap());
+    rings.push(square);
+    rings.extend(random_rings(1200));
+    for (k, ring) in rings.iter().enumerate() {
+        for keep_straight in [false, true] {
+            let (with, _) = cut_ring(ring, keep_straight, true);
+            let (without, _) = cut_ring(ring, keep_straight, false);
+            assert!(with == without, "ring {k} (keep_straight {keep_straight}) is cut into other triangles with a grid");
+        }
+    }
+}
+
+#[test]
+fn an_inside_bevel_stays_inside_a_collapsing_convex_outline() {
+    for points in [
+        vec![Point::new(30.0, 26.0), Point::new(100.0, 26.0), Point::new(100.0, 28.0), Point::new(30.0, 28.0)],
+        vec![Point::new(0.0, 0.0), Point::new(56.0, 42.0), Point::new(55.6, 44.2), Point::new(-0.4, 2.2)],
+        vec![Point::new(0.0, 0.0), Point::new(6.0, 0.0), Point::new(3.0, 4.0)],
+    ] {
+        let mut path = BezPath::new();
+        path.move_to(points[0]);
+        for &point in &points[1..] {
+            path.line_to(point);
+        }
+        path.close_path();
+        let (path, bounds) = shape(&path);
+        let bevel = Bevel { shape: BevelShape::Cove, width: 4.3, height: 10.3, inside: true, ..Bevel::default() };
+        let options = Extrude { depth: 17.2, bevel: Some(bevel), ..Extrude::default() };
+        let solid = extrude_meshed(&path, FillRule::NonZero, bounds, options, front()).unwrap();
+        assert!(!solid.facets.is_empty());
+        for point in solid.facets.iter().flat_map(|facet| facet.contours.iter().flatten()) {
+            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                assert!((b - a).cross(*point - a) >= -1e-8, "{point:?} escaped {points:?}");
+            }
+        }
+        let mesh = solid.mesh().unwrap();
+        assert!(mesh.parts.contains(&MeshPart::Front), "the front cap has area");
+        assert!(closed(&mesh), "the cap and bands meet for {points:?}");
+    }
+}
+
+/// An upright hole keeps its place in the solid at every depth, for a bevel carved into the solid
+/// or added around it, with flat parts across the bevel or none, and the solid stays closed. A
+/// hole wider than the limit is beveled.
+#[test]
+fn a_bevel_leaves_an_upright_hole_in_place() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    // A hole 2 pt wide and 50 pt high, 1.92 pt wide on average.
+    b.move_to((49.0, 25.0));
+    b.line_to((49.0, 75.0));
+    b.line_to((51.0, 75.0));
+    b.line_to((51.0, 25.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    // Where the walls of the hole lie across the solid.
+    let across = |m: &Mesh| -> Vec<i64> {
+        let mut xs: Vec<i64> = m.positions.iter().filter(|q| q[0].abs() < 20.0 && q[1].abs() < 40.0).map(|q| (q[0] * 1e6).round() as i64).collect();
+        xs.sort_unstable();
+        xs.dedup();
+        xs
+    };
+    for shape in [BevelShape::Cove, BevelShape::Step] {
+        for (inside, both_sides) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside, both_sides, ..Bevel::default() };
+            let options = |upright_holes: f64| Extrude { depth: 40.0, bevel: Some(bevel), upright_holes, ..Extrude::default() };
+            let mesh = |o: Extrude| extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            let upright = mesh(options(2.0));
+            assert_eq!(across(&upright), [-1_000_000, 1_000_000], "{shape:?} {inside} {both_sides}");
+            assert!(closed(&upright), "{shape:?} {inside} {both_sides}");
+            assert!(across(&mesh(options(1.9))).len() > 2, "{shape:?} {inside} {both_sides}: a wider hole is beveled");
+        }
+    }
+}
+
+/// The walls of an upright hole cover their depth once, for a custom bevel that runs back toward
+/// the front on its way, and their texture coordinates go down it evenly, without a jump at the
+/// flat parts of a bevel.
+#[test]
+fn an_upright_hole_has_one_wall_from_front_to_back() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    b.move_to((49.0, 25.0));
+    b.line_to((49.0, 75.0));
+    b.line_to((51.0, 75.0));
+    b.line_to((51.0, 25.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    let back_and_forth = crate::BevelProfile::new(&[(0.0, 0.0), (0.25, 0.75), (0.75, 0.25), (1.0, 1.0)]).unwrap();
+    for shape in [BevelShape::Custom(back_and_forth), BevelShape::Step] {
+        for both_sides in [false, true] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside: true, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 40.0, bevel: Some(bevel), upright_holes: 2.0, ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{shape:?} {both_sides}");
+            // The corners and faces of the wall at the left of the hole, without those of the caps.
+            let sides = [MeshPart::Side, MeshPart::FrontBevel, MeshPart::BackBevel];
+            let wall: Vec<[u32; 3]> = m
+                .triangles
+                .iter()
+                .zip(&m.parts)
+                .filter(|(t, part)| sides.contains(part) && corners(&m, **t).iter().all(|q| (q[0] + 1.0).abs() < 1e-6))
+                .map(|(t, _)| *t)
+                .collect();
+            let area: f64 = wall
+                .iter()
+                .map(|t| {
+                    let c = corners(&m, *t);
+                    let (a, b) = (sub(c[1], c[0]), sub(c[2], c[0]));
+                    (a[1] * b[2] - a[2] * b[1]).abs() / 2.0
+                })
+                .sum();
+            assert!((area - 50.0 * 40.0).abs() < 1e-6, "{shape:?} {both_sides}: {area}");
+            for i in wall.iter().flatten().map(|i| *i as usize) {
+                let down = (20.0 - m.positions[i][2]) / 40.0;
+                assert!((m.uvs[i][1] - down).abs() < 1e-6, "{shape:?} {both_sides}: {down} {:?}", m.uvs[i]);
+            }
+        }
+    }
+}
+
+/// A custom bevel that runs back toward the front, or back toward the cap's edge, on its way gives
+/// a closed solid, whose corners' normals lie on the same side of each face as the face's own.
+#[test]
+fn a_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    square(&mut b, 30.0, 30.0, 40.0, true);
+    let (p, r) = shape(&b);
+    let profiles: [&[(f64, f64)]; 5] = [
+        // Toward the front at 45°, steeply in two bands that are smoothed, and straight.
+        &[(0.0, 0.0), (0.25, 0.75), (0.75, 0.25), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.4, 0.9), (0.5, 0.5), (0.7, 0.1), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.5, 0.75), (0.5, 0.25), (1.0, 1.0)],
+        // Toward the cap's edge as it goes down, and level.
+        &[(0.0, 0.0), (0.75, 0.25), (0.25, 0.75), (1.0, 1.0)],
+        &[(0.0, 0.0), (0.75, 0.5), (0.25, 0.5), (1.0, 1.0)],
+    ];
+    for profile in profiles {
+        let shape = BevelShape::Custom(crate::BevelProfile::new(profile).unwrap());
+        for (inside, both_sides) in [(true, false), (true, true), (false, false), (false, true)] {
+            let bevel = Bevel { shape, width: 6.0, height: 6.0, inside, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 40.0, bevel: Some(bevel), ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{profile:?} {inside} {both_sides}");
+            let turned = m.triangles.iter().filter(|t| {
+                let [a, b, c] = corners(&m, **t);
+                let n = cross(sub(b, a), sub(c, a));
+                t.iter().any(|i| dot(n, m.normals[*i as usize]) <= 0.0)
+            });
+            assert_eq!(turned.count(), 0, "{profile:?} {inside} {both_sides}");
+        }
+    }
+}
+
+/// A strong taper turns a band that runs back on a wide hole to the other side of its slope on the
+/// profile, and the solid stays closed.
+#[test]
+fn a_tapered_bevel_that_runs_back_on_its_way_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 100.0, false);
+    square(&mut b, 5.0, 5.0, 90.0, true);
+    let (p, r) = shape(&b);
+    let profile = crate::BevelProfile::new(&[(0.0, 0.0), (0.75, 0.96875), (0.25, 0.97265625), (1.0, 1.0)]).unwrap();
+    let bevel = Bevel { shape: BevelShape::Custom(profile), width: 2.0, height: 74.0, inside: false, ..Bevel::default() };
+    let o = Extrude { depth: 75.0, taper: 0.01, bevel: Some(bevel), ..Extrude::default() };
+    let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+    assert!(closed(&m));
+}
+
+/// A taper that moves an upright hole off the center farther sideways than back leans its walls
+/// past the slope of the bevel they stand in. The solid stays closed, for one band and for bands
+/// that are smoothed, and its corners' normals lie on the same side of each face as the face's own.
+#[test]
+fn a_tapered_upright_hole_off_the_center_leaves_the_solid_closed() {
+    let mut b = BezPath::new();
+    square(&mut b, -50.0, -50.0, 100.0, false);
+    b.move_to((20.0, -10.0));
+    b.line_to((20.0, 10.0));
+    b.line_to((21.0, 10.0));
+    b.line_to((21.0, -10.0));
+    b.close_path();
+    let (p, r) = shape(&b);
+    // Two bands, each running farther across than the taper moves the edges of the square.
+    let bent = crate::BevelProfile::new(&[(0.0, 0.0), (0.5, 0.52), (1.0, 1.0)]).unwrap();
+    for shape in [BevelShape::Classic, BevelShape::Custom(bent)] {
+        for both_sides in [false, true] {
+            let bevel = Bevel { shape, width: 7.0, height: 1.0, inside: true, both_sides, ..Bevel::default() };
+            let o = Extrude { depth: 4.0, taper: 0.5, bevel: Some(bevel), upright_holes: 2.0, ..Extrude::default() };
+            let m = extrude_mesh(&p, FillRule::NonZero, r, o, front()).unwrap();
+            assert!(closed(&m), "{shape:?} {both_sides}");
+            let turned = m.triangles.iter().filter(|t| {
+                let [a, b, c] = corners(&m, **t);
+                let n = cross(sub(b, a), sub(c, a));
+                t.iter().any(|i| dot(n, m.normals[*i as usize]) <= 0.0)
+            });
+            assert_eq!(turned.count(), 0, "{shape:?} {both_sides}");
+        }
+    }
+}
+
+fn round_hole(b: &mut BezPath, x: f64, y: f64, r: f64) {
+    let k = 0.5523 * r;
+    b.move_to((x + r, y));
+    b.curve_to((x + r, y - k), (x + k, y - r), (x, y - r));
+    b.curve_to((x - k, y - r), (x - r, y - k), (x - r, y));
+    b.curve_to((x - r, y + k), (x - k, y + r), (x, y + r));
+    b.curve_to((x + k, y + r), (x + r, y + k), (x + r, y));
+    b.close_path();
+}
+
+/// A round hole is beveled when its radius is over the limit, even with coarse sampling.
+#[test]
+fn a_round_hole_is_measured_on_its_curves() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 4000.0, false);
+    let r = 1.8;
+    round_hole(&mut b, 2000.0, 2000.0, r);
+    let (p, bounds) = shape(&b);
+    let bevel = Bevel { width: 6.0, height: 6.0, inside: true, ..Bevel::default() };
+    // How far the hole reaches from its center at the front.
+    let reach = |upright_holes: f64| {
+        let o = Extrude { depth: 40.0, bevel: Some(bevel), upright_holes, ..Extrude::default() };
+        let m = extrude_mesh(&p, FillRule::NonZero, bounds, o, front()).unwrap();
+        m.positions.iter().map(|q| q[0].hypot(q[1])).filter(|d| *d < 100.0).fold(0.0, f64::max)
+    };
+    assert!((reach(1.85) - r).abs() < 0.01, "{}", reach(1.85));
+    assert!(reach(1.75) > r + 5.0, "{}", reach(1.75));
+}
+
+#[test]
+fn a_round_hole_has_the_same_cutoff_far_from_the_origin() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 1000.0, false);
+    let r = 0.25;
+    round_hole(&mut b, 500.0, 500.0, r);
+    let bevel = Bevel { width: 1.0, height: 1.0, inside: true, ..Bevel::default() };
+    for offset in [0.0, 1e7] {
+        let (p, bounds) = shape(&(Affine::translate((offset, offset)) * &b));
+        let reach = |upright_holes| {
+            let options = Extrude { depth: 4.0, bevel: Some(bevel), upright_holes, ..Extrude::default() };
+            let mesh = extrude_mesh(&p, FillRule::NonZero, bounds, options, front()).unwrap();
+            mesh.positions.iter().map(|q| q[0].hypot(q[1])).filter(|d| *d < 10.0).fold(0.0, f64::max)
+        };
+        let upright = reach(1.01 * r);
+        let beveled = reach(0.99 * r);
+        assert!((upright - r).abs() < 1e-6, "{offset}: {upright}");
+        assert!(beveled > r + 0.5, "{offset}: {beveled}");
+    }
+}
+
+#[test]
 fn a_beveled_extrusion_stays_closed() {
     let mut b = BezPath::new();
     square(&mut b, 0.0, 0.0, 100.0, false);
@@ -239,7 +670,7 @@ fn a_revolved_profile_is_a_closed_cylinder() {
 }
 
 #[test]
-fn a_partial_revolve_caps_its_ends_with_sectors() {
+fn a_partial_revolve_caps_its_ends_with_sectors_and_closes_its_cut_sides() {
     let mut b = BezPath::new();
     b.move_to((20.0, 0.0));
     b.line_to((20.0, 100.0));
@@ -247,8 +678,122 @@ fn a_partial_revolve_caps_its_ends_with_sectors() {
     let r = p.bounds().unwrap();
     let o = Revolve { angle: 90.0, offset: 10.0, segments: 64, ..Revolve::default() };
     let m = revolve_mesh(&p, FillRule::NonZero, r, o).unwrap();
-    let exact = 0.25 * (2.0 * std::f64::consts::PI * 10.0 * 100.0 + 2.0 * std::f64::consts::PI * 100.0);
+    // The side and the two end sectors, and the two cut sides, each 10 pt from the axis by 100 pt.
+    let exact = 0.25 * (2.0 * std::f64::consts::PI * 10.0 * 100.0 + 2.0 * std::f64::consts::PI * 100.0) + 2.0 * 10.0 * 100.0;
     assert!((area(&m) - exact).abs() / exact < 0.01, "{} vs {exact}", area(&m));
+    assert!(closed(&m), "the quarter of a cylinder is a closed solid");
+    let hollow = revolve_mesh(&p, FillRule::NonZero, r, Revolve { cap_ends: false, ..o }).unwrap();
+    assert!(!closed(&hollow));
+}
+
+/// A vertical line 40 pt from the axis, from y 10 to 90: an open cylinder of radius 40 about the
+/// axis at x 0, its middle height 50.
+fn tube() -> (PathData, Rect) {
+    let mut b = BezPath::new();
+    b.move_to((40.0, 10.0));
+    b.line_to((40.0, 90.0));
+    (PathData::from_bezpath(&b), Rect::new(0.0, 10.0, 40.0, 90.0))
+}
+
+#[test]
+fn a_revolved_sides_corners_lie_where_the_canvas_places_the_unrolled_side() {
+    let (p, r) = tube();
+    let o = Revolve { map_surface: true, ..Revolve::default() };
+    let (m, on) = revolve_mesh_surface(&p, FillRule::NonZero, r, o).unwrap();
+    assert_eq!(on.len(), m.triangles.len());
+    assert_eq!(m.triangles.len(), revolve_mesh(&p, FillRule::NonZero, r, o).unwrap().triangles.len());
+    let step = 40.0 * std::f64::consts::TAU / 64.0;
+    let (mut side, mut caps) = (0, 0);
+    for (t, points) in m.triangles.iter().zip(&on) {
+        let c = corners(&m, *t);
+        let Some(points) = points else {
+            // The end caps: flat at the top and bottom of the tube.
+            assert!(c.iter().all(|q| (q[1].abs() - 40.0).abs() < 1e-9), "{c:?}");
+            caps += 1;
+            continue;
+        };
+        side += 1;
+        for (q, uv) in c.iter().zip(points) {
+            // y runs down the profile from its middle (the mesh is y up), and x around the axis is
+            // the angle from the front (90°, toward the viewer), increasing to the viewer's right,
+            // times the radius.
+            assert!((uv.y + q[1]).abs() < 1e-9, "{q:?} {uv:?}");
+            let turned = std::f64::consts::FRAC_PI_2 - q[2].atan2(q[0]);
+            let around = (turned + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+            let seam = (uv.x.abs() - 40.0 * std::f64::consts::PI).abs() < step + 1e-6;
+            assert!((uv.x - 40.0 * around).abs() < 1e-6 || seam, "{q:?} {uv:?}");
+        }
+        // No triangle reaches across the cut at the back: each spans one step around the axis.
+        let (lo, hi) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.x), hi.max(p.x)));
+        assert!(hi - lo < step + 1e-6, "{points:?}");
+    }
+    assert_eq!((side, caps > 0), (2 * 64, true));
+    // The cut is at the back: the side runs half a turn each way from the front.
+    let xs = on.iter().flatten().flatten().map(|p| p.x);
+    let (lo, hi) = xs.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
+    assert!((lo + 40.0 * std::f64::consts::PI).abs() < 1e-6 && (hi - 40.0 * std::f64::consts::PI).abs() < 1e-6, "{lo} {hi}");
+}
+
+#[test]
+fn a_revolved_sides_layout_matches_its_drawn_faces_at_every_turn() {
+    let (p, r) = tube();
+    for o in [
+        Revolve { map_surface: true, angle: 90.0, ..Revolve::default() },
+        Revolve { map_surface: true, angle: 250.0, offset: 15.0, edge: Edge::Right, rotation_x: -20.0, rotation_y: 35.0, ..Revolve::default() },
+    ] {
+        let (m, on) = revolve_mesh_surface(&p, FillRule::NonZero, r, o).unwrap();
+        // The drawn faces' surface points, which the canvas places the graphics by.
+        let drawn: Vec<Point> = crate::revolve(&p, r, o).unwrap().iter().filter_map(|f| f.surface.as_ref()).flat_map(|c| c.uv.clone()).collect();
+        let near = |q: Point| drawn.iter().any(|d| d.distance(q) < 1e-6);
+        let points: Vec<Point> = on.iter().flatten().flatten().copied().collect();
+        assert!(!points.is_empty() && points.iter().all(|q| near(*q)), "{o:?}");
+        assert!(drawn.iter().all(|d| points.iter().any(|q| q.distance(*d) < 1e-6)), "{o:?}");
+        // The end sectors and the two cut sides carry no surface points.
+        assert!(on.iter().any(Option::is_none) && on.len() == m.triangles.len());
+    }
+    // Without the layout, no triangle carries one.
+    let (_, on) = revolve_mesh_surface(&p, FillRule::NonZero, r, Revolve::default()).unwrap();
+    assert!(on.iter().all(Option::is_none));
+}
+
+#[test]
+fn a_tapered_sides_triangles_are_the_drawn_faces_triangles() {
+    // A cone's side: each face's ends lie at different distances from the axis, so its layout on
+    // the surface is not one affine map, and each triangle must take the corners the canvas cuts
+    // the face into.
+    let mut b = BezPath::new();
+    b.move_to((10.0, 10.0));
+    b.line_to((40.0, 90.0));
+    let p = PathData::from_bezpath(&b);
+    let r = Rect::new(0.0, 10.0, 40.0, 90.0);
+    let o = Revolve { map_surface: true, ..Revolve::default() };
+    let key = |t: &[Point]| {
+        let mut k: Vec<(i64, i64)> = t.iter().map(|q| ((q.x * 1e6).round() as i64, (q.y * 1e6).round() as i64)).collect();
+        k.sort_unstable();
+        k
+    };
+    let drawn: Vec<_> = crate::revolve(&p, r, o).unwrap().iter().filter_map(|f| f.surface.as_ref()).map(|c| key(&c.uv)).collect();
+    assert!(drawn.iter().all(|k| k.len() == 3), "the canvas draws the smooth side in triangles");
+    let (_, on) = revolve_mesh_surface(&p, FillRule::NonZero, r, o).unwrap();
+    let side: Vec<_> = on.iter().flatten().collect();
+    assert_eq!(side.len(), drawn.len());
+    assert!(side.iter().all(|t| drawn.contains(&key(t.as_slice()))));
+}
+
+#[test]
+fn only_the_longest_contour_of_a_revolved_profile_lies_on_the_side_surface() {
+    let mut b = BezPath::new();
+    b.move_to((40.0, 10.0));
+    b.line_to((40.0, 90.0));
+    b.move_to((20.0, 30.0));
+    b.line_to((20.0, 50.0));
+    let p = PathData::from_bezpath(&b);
+    let r = Rect::new(0.0, 10.0, 40.0, 90.0);
+    let (m, on) = revolve_mesh_surface(&p, FillRule::NonZero, r, Revolve { map_surface: true, cap_ends: false, ..Revolve::default() }).unwrap();
+    for (t, points) in m.triangles.iter().zip(&on) {
+        let radius = corners(&m, *t).iter().map(|q| q[0].hypot(q[2])).fold(0.0f64, f64::max);
+        assert_eq!(points.is_some(), radius > 30.0, "{radius}");
+    }
 }
 
 #[test]
@@ -322,7 +867,8 @@ fn an_edge_that_crosses_another_contour_faces_the_hole_only_where_it_walls_it() 
         let walls = wall_directions(&m, radius);
         assert!(walls.iter().any(|s| *s > 0.0) && walls.iter().any(|s| *s < 0.0), "both ways at {radius}");
     }
-    assert!(wall_directions(&m, 150.0).iter().all(|s| *s > 0.0), "the second square's far edge faces out");
+    let far = wall_directions(&m, 150.0);
+    assert!(!far.is_empty() && far.iter().all(|s| *s > 0.0), "the second square's far edge faces out");
 }
 
 #[test]
@@ -367,10 +913,32 @@ fn join_numbers_each_parts_corners_after_the_last() {
     square(&mut b, 0.0, 0.0, 10.0, false);
     let (p, r) = shape(&b);
     let one = plane_mesh(&p, FillRule::NonZero, r, front()).unwrap();
-    let both = Mesh::join([one.clone(), one.clone()]);
+    let both = Mesh::join([one.clone(), one.clone()]).unwrap();
     assert_eq!(both.triangles.len(), 2 * one.triangles.len());
     assert!(both.triangles.iter().all(|t| t.iter().all(|i| (*i as usize) < both.positions.len())));
     assert_eq!(both.triangles[one.triangles.len()][0], one.triangles[0][0] + one.positions.len() as u32);
+    assert!(both.is_consistent());
+    assert_eq!(both.uvs.len(), 2 * one.uvs.len());
+    assert_eq!(both.parts.len(), 2 * one.parts.len());
+}
+
+#[test]
+fn join_refuses_a_mesh_whose_lists_do_not_match() {
+    let mut b = BezPath::new();
+    square(&mut b, 0.0, 0.0, 10.0, false);
+    let (p, r) = shape(&b);
+    let one = plane_mesh(&p, FillRule::NonZero, r, front()).unwrap();
+    for broken in [
+        Mesh { uvs: vec![], ..one.clone() },
+        Mesh { parts: vec![], ..one.clone() },
+        Mesh { normals: vec![], ..one.clone() },
+        Mesh { uvs: vec![[f64::NAN, 0.0]; one.uvs.len()], ..one.clone() },
+        Mesh { positions: vec![[f64::INFINITY, 0.0, 0.0]; one.positions.len()], ..one.clone() },
+        Mesh { triangles: vec![[0, 1, u32::MAX]], parts: vec![MeshPart::Front], ..one.clone() },
+    ] {
+        assert!(!broken.is_consistent());
+        assert!(Mesh::join([one.clone(), broken]).is_err());
+    }
 }
 
 /// A mesh's positions and normals as bits, and its triangles.
@@ -444,13 +1012,13 @@ fn inflated_solids_and_their_meshes_match_the_two_built_apart() {
     let mut b = BezPath::new();
     square(&mut b, 200.0, 20.0, 60.0, false);
     let (box_, _) = shape(&b);
-    let ring: Vec<vectorcraft_geom::Point> = (0..600)
+    let ring: Vec<craft_geom::Point> = (0..600)
         .map(|k| {
             let (s, c) = (k as f64 * std::f64::consts::TAU / 600.0).sin_cos();
-            vectorcraft_geom::Point::new(100.0 + 90.0 * c, 100.0 + 90.0 * s)
+            craft_geom::Point::new(100.0 + 90.0 * c, 100.0 + 90.0 * s)
         })
         .collect();
-    let ring = PathData::single(vectorcraft_geom::SubPath::polyline(&ring, true));
+    let ring = PathData::single(craft_geom::SubPath::polyline(&ring, true));
     let sets = [vec![(&star, FillRule::NonZero), (&box_, FillRule::NonZero), (&star, FillRule::EvenOdd)], vec![(&ring, FillRule::NonZero)]];
     let bounds = Rect::new(0.0, 0.0, 280.0, 200.0);
     let options = [

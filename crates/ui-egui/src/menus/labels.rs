@@ -1,61 +1,135 @@
 use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
-use super::state::{hidden_when_disabled, shortcut_of};
+use super::state::{command_chords, command_shortcuts, hidden_when_disabled};
 use super::tree::menu_tree;
 use super::ui_commands::UI_COMMANDS;
-use super::{Item, Value, VectorcraftApp};
+use super::{Node, Value, VectorcraftApp, unbound};
+use crate::panels::{action_studio, option_rows};
+use craft::keymap::{Chord, CommandRef};
+use std::sync::Arc;
+use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
 /// Label for toggles whose text flips (Outline/Preview, Hide/Show …).
 pub fn dynamic_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
-    view_toggle_label(app, id)
-        .or_else(|| window_toggle_label(app, id))
-        .or_else(|| slot_label(app, id))
-        .or_else(|| command_label(app, id, label))
-        .unwrap_or_else(|| label.into())
+    if id == "window.workspace.reset" {
+        return format!("Reset {}", crate::workspaces::current_name(&app.ui));
+    }
+    flip_label(app, id).or_else(|| slot_label(app, id)).or_else(|| command_label(app, id, label)).unwrap_or_else(|| label.into())
 }
 
-/// The View menu items that flip between Hide and Show (edges, template, threads, …).
-fn view_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
-    let v = &app.ui.view;
-    let text: String = match id {
-        "view.outline" => if app.outline_view() { "Preview" } else { "Outline" }.into(),
-        "window.workspace.reset" => format!("Reset {}", app.ui.workspace),
-        "view.edges" => if v.edges { "Hide Edges" } else { "Show Edges" }.into(),
-        "view.template" => if v.templates { "Hide Template" } else { "Show Template" }.into(),
-        "view.cornerWidget" => if v.corner_widgets { "Hide Corner Widget" } else { "Show Corner Widget" }.into(),
-        "view.textThreads" => if v.text_threads { "Hide Text Threads" } else { "Show Text Threads" }.into(),
-        "type.hiddenCharacters" => if v.hidden_chars { "Hide Hidden Characters" } else { "Show Hidden Characters" }.into(),
-        "view.gradientAnnotator" => if v.gradient_annotator { "Hide Gradient Annotator" } else { "Show Gradient Annotator" }.into(),
-        "view.livePaintGaps" => if v.live_paint_gaps { "Hide Live Paint Gaps" } else { "Show Live Paint Gaps" }.into(),
-        _ => return None,
-    };
-    Some(text)
+/// An item whose label names what choosing it does: its command id, its label while the state is on, its label while
+/// the state is off, and the state.
+type Flip = (&'static str, &'static str, &'static str, fn(&VectorcraftApp) -> bool);
+
+/// The View and Type menu items and the panel menu rows ([`option_rows`]) whose label flips between Hide and Show
+/// (Outline and Preview, Lock and Unlock Guides, …). In checkmark mode, their off-state label stays visible and the
+/// check shows the state.
+const FLIPS: &[Flip] = &[
+    ("view.outline", "Preview", "Outline", |app| app.outline_view()),
+    ("view.edges", "Hide Edges", "Show Edges", |app| app.ui.view.edges),
+    ("view.template", "Hide Template", "Show Template", |app| app.ui.view.templates),
+    ("view.cornerWidget", "Hide Corner Widget", "Show Corner Widget", |app| app.ui.view.corner_widgets),
+    ("view.shapeWidgets", "Hide Shape Widgets", "Show Shape Widgets", |app| app.ui.view.shape_widgets),
+    ("view.textThreads", "Hide Text Threads", "Show Text Threads", |app| app.ui.view.text_threads),
+    ("type.hiddenCharacters", "Hide Hidden Characters", "Show Hidden Characters", |app| app.ui.view.hidden_chars),
+    ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator", |app| app.ui.view.gradient_annotator),
+    ("view.livePaintGaps", "Hide Live Paint Gaps", "Show Live Paint Gaps", |app| app.ui.view.live_paint_gaps),
+    ("view.curvatureComb", "Hide Curvature Comb", "Show Curvature Comb", |app| app.ui.view.curvature_comb),
+    ("view.fontMetricGuides", "Hide Font Metric Guides", "Show Font Metric Guides", |app| app.ui.view.font_metric_guides),
+    ("view.objectCenters", "Hide Object Centers", "Show Object Centers", |app| app.ui.view.object_centers),
+    ("view.artboards", "Hide Artboards", "Show Artboards", |app| app.ui.view.artboards),
+    ("view.rulers", "Hide Rulers", "Show Rulers", |app| app.ui.view.rulers),
+    ("view.videoRulers", "Hide Video Rulers", "Show Video Rulers", |app| app.ui.view.video_rulers && app.ui.view.rulers),
+    ("view.globalRulers", "Change to Artboard Rulers", "Change to Global Rulers", |app| {
+        app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global)
+    }),
+    ("view.boundingBox", "Hide Bounding Box", "Show Bounding Box", |app| app.ui.view.bounding_box),
+    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| {
+        let session = &app.session;
+        session.active().is_some_and(|d| d.transparency_grid_enabled(session.prefs.transparency_grid_by_default))
+    }),
+    ("view.showMissingLinks", "Hide Missing Links", "Show Missing Links", |app| app.session.active().is_some_and(|d| d.show_missing_links)),
+    ("view.guides", "Hide Guides", "Show Guides", |app| app.ui.view.guides),
+    ("view.grid", "Hide Grid", "Show Grid", |app| app.ui.view.grid),
+    ("view.guides.lock", "Unlock Guides", "Lock Guides", |app| app.session.guides_locked()),
+    ("view.slices.hide", "Show Slices", "Hide Slices", |app| app.session.slices_hidden()),
+    ("view.printTiling", "Hide Print Tiling", "Show Print Tiling", |app| app.session.active().is_some_and(|d| d.print_tiling)),
+    ("perspective.grid.show", "Hide Grid", "Show Grid", |app| perspective_grid(app).is_some_and(|g| g.visible)),
+    ("perspective.grid.rulers", "Hide Rulers", "Show Rulers", |app| perspective_grid(app).is_some_and(|g| g.rulers)),
+    ("perspective.grid.lock", "Unlock Grid", "Lock Grid", |app| perspective_grid(app).is_some_and(|g| g.locked)),
+    (option_rows::CONTOUR_GRADIENT, "Hide Contour Gradient Type", "Show Contour Gradient Type", |app| app.session.prefs.show_contour_gradient),
+    (option_rows::OUTSIDE_EDGES, "Hide Outside Edge Align Buttons", "Show Outside Edge Align Buttons", |app| app.session.prefs.align_outside_edges),
+    (option_rows::PUSH_TOGETHER, "Hide Push Together Buttons", "Show Push Together Buttons", |app| app.session.prefs.align_push_together),
+    (option_rows::EAST_ASIAN, "Hide East Asian Options", "Show East Asian Options", |app| app.session.prefs.show_east_asian_options),
+    (option_rows::INDIC, "Hide Indic Options", "Show Indic Options", |app| app.session.prefs.show_indic_options),
+];
+
+/// The other items whose label names what choosing them does now. They have no check, so their label switches in
+/// checkmark mode too.
+const SWITCHES: &[Flip] = &[
+    ("select.globalEdit", "Stop Global Edit", "Start Global Edit", |app| app.session.active().is_some_and(|d| d.global_edit.is_some())),
+    (action_studio::TOGGLE_RECORDING, "Pause Recording", "Resume Recording", |app| {
+        app.session.active().is_some_and(|d| !d.action_studio.recording_paused)
+    }),
+    // Edit Contents reads Edit Envelope while the contents of the first selected envelope are being edited, which the
+    // command goes by.
+    ("object.envelope.editContents", "Edit Envelope", "Edit Contents", |app| {
+        app.session.active().filter(|st| st.selection.symbol_part.is_none()).is_some_and(|st| {
+            let mut find = st.doc.nearest_finder();
+            let envelope = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Envelope { .. });
+            let first = st.selection.objects.iter().find_map(|id| find.nearest(*id, envelope));
+            first.is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
+        })
+    }),
+];
+
+/// The [`FLIPS`] or [`SWITCHES`] entry of item `id`.
+fn action(id: &str) -> Option<&'static Flip> {
+    flip(id).or_else(|| SWITCHES.iter().find(|f| f.0 == id))
 }
 
-/// The rulers, guides, grid and print tiling items that flip between Hide and Show.
-fn window_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
-    let v = &app.ui.view;
-    let text: String = match id {
-        "view.artboards" => if v.artboards { "Hide Artboards" } else { "Show Artboards" }.into(),
-        "view.rulers" => if v.rulers { "Hide Rulers" } else { "Show Rulers" }.into(),
-        "view.videoRulers" => if v.video_rulers && v.rulers { "Hide Video Rulers" } else { "Show Video Rulers" }.into(),
-        "view.globalRulers" => if app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global) {
-            "Change to Artboard Rulers"
+/// The [`FLIPS`] entry of item `id`.
+fn flip(id: &str) -> Option<&'static Flip> {
+    FLIPS.iter().find(|f| f.0 == id)
+}
+
+/// Whether item `id` belongs to the show/hide-style toggles ([`FLIPS`]).
+pub(super) fn flips_label(id: &str) -> bool {
+    flip(id).is_some()
+}
+
+/// The state the label of item `id` follows (the rulers show, the document is in Outline), for a [`FLIPS`] item;
+/// `None` for any other item.
+pub(crate) fn flip_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
+    flip(id).map(|f| (f.3)(app))
+}
+
+/// The state that says what choosing item `id` of [`FLIPS`] or [`SWITCHES`] does now; `None` for any other item.
+pub(crate) fn action_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
+    action(id).map(|f| (f.3)(app))
+}
+
+/// The two English labels of item `id` of [`FLIPS`] or [`SWITCHES`], each naming what choosing the item does: the one
+/// while its state is on (Hide Rulers), then the one while it is off (Show Rulers). `None` for any other item.
+pub(crate) fn actions(id: &str) -> Option<[&'static str; 2]> {
+    action(id).map(|&(_, on, off, _)| [on, off])
+}
+
+/// The label item `id` of [`FLIPS`] shows now.
+fn flip_label(app: &VectorcraftApp, id: &str) -> Option<String> {
+    flip(id).map(|&(_, on, off, state)| {
+        if app.session.prefs.menu_toggle_checkmarks {
+            match id {
+                "view.slices.hide" => on,
+                "view.globalRulers" => "Global Rulers",
+                _ => off,
+            }
+        } else if state(app) {
+            on
         } else {
-            "Change to Global Rulers"
+            off
         }
-        .into(),
-        "view.boundingBox" => if v.bounding_box { "Hide Bounding Box" } else { "Show Bounding Box" }.into(),
-        "view.transparencyGrid" => {
-            if app.session.active().is_some_and(|d| d.transparency_grid) { "Hide Transparency Grid" } else { "Show Transparency Grid" }.into()
-        }
-        "view.guides" => if v.guides { "Hide Guides" } else { "Show Guides" }.into(),
-        "view.grid" => if v.grid { "Hide Grid" } else { "Show Grid" }.into(),
-        "view.guides.lock" => if app.session.guides_locked() { "Unlock Guides" } else { "Lock Guides" }.into(),
-        "view.slices.hide" => if app.session.slices_hidden() { "Show Slices" } else { "Hide Slices" }.into(),
-        "view.printTiling" => if app.session.active().is_some_and(|d| d.print_tiling) { "Hide Print Tiling" } else { "Show Print Tiling" }.into(),
-        _ => return None,
-    };
-    Some(text)
+        .to_string()
+    })
 }
 
 /// The menu slots that show a name: recent fonts, saved views and selections, recent files, libraries and presets.
@@ -70,6 +144,7 @@ fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
         id if id.starts_with("file.openRecent") => recent_slot(app, id)
             .map(|p| std::path::Path::new(p).file_name().map_or(p.clone(), |f| f.to_string_lossy().to_string()))
             .unwrap_or_else(|| "—".into()),
+        id if crate::closed_docs::is_slot(id) => crate::closed_docs::of_command(app, id).map_or("—", |closed| closed.title()).into(),
         id if id.starts_with(crate::panels::swatches::USER_SLOT) => {
             crate::panels::swatches::user_library(app, id).map_or_else(|| "—".into(), |l| l.name)
         }
@@ -90,35 +165,52 @@ fn slot_label(app: &VectorcraftApp, id: &str) -> Option<String> {
     Some(text)
 }
 
+/// The name Last Effect gives effect `e`: its Effect menu label, a plug-in's name in the UI language
+/// as Effect › Plug-ins shows it ([`crate::dialogs::plugin::effect_item_label`]).
+fn last_effect_name(e: &str) -> &str {
+    vectorcraft_effects::effect_info(e).map(|i| crate::dialogs::plugin::effect_item_label(&i)).unwrap_or(e)
+}
+
 /// The labels that follow the last effect, the envelope being edited, the history and the perspective grid.
 fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> {
     let text: String = match id {
         "effect.last" => match &app.last_effect {
-            Some((e, _)) => format!("Last Effect: {}", vectorcraft_effects::effect_info(e).map(|i| i.label).unwrap_or(e.as_str())),
+            Some((e, _)) => format!("Last Effect: {}", last_effect_name(e)),
             None => label.into(),
         },
-        // Edit Contents reads Edit Envelope while an envelope's contents are being edited.
-        "object.envelope.editContents" => {
-            let editing = app.session.active().is_some_and(|st| {
-                st.selection
-                    .objects
-                    .first()
-                    .and_then(|id| vectorcraft_doc::live::envelope_of(&st.doc, *id))
-                    .is_some_and(|e| matches!(e.kind, vectorcraft_doc::NodeKind::Envelope { editing: true, .. }))
-            });
-            if editing { "Edit Envelope" } else { "Edit Contents" }.into()
+        // Repeat Pathfinder is named after the Shape Mode or Pathfinder operation that ran last.
+        "pathfinder.repeat" => match last_pathfinder_label(app) {
+            Some(name) => format!("Repeat {name}"),
+            None => label.into(),
+        },
+        // Apply Last Filter and Last Filter… are named after the filter that ran last.
+        crate::dialogs::plugin::APPLY_LAST | crate::dialogs::plugin::LAST => match crate::dialogs::plugin::last_filter_name(app) {
+            Some(name) if id == crate::dialogs::plugin::APPLY_LAST => format!("Apply {name}"),
+            Some(name) => format!("{name}…"),
+            None => label.into(),
+        },
+        "edit.undo" => {
+            app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.described())).unwrap_or_else(|| "Undo".into())
         }
-        "select.globalEdit" => {
-            if app.session.active().is_some_and(|d| d.global_edit.is_some()) { "Stop Global Edit" } else { "Start Global Edit" }.into()
+        "edit.redo" => {
+            app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.described())).unwrap_or_else(|| "Redo".into())
         }
-        "edit.undo" => app.session.active().and_then(|d| d.history.undo.last()).map(|h| format!("Undo {}", h.label)).unwrap_or_else(|| "Undo".into()),
-        "edit.redo" => app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.label)).unwrap_or_else(|| "Redo".into()),
-        "perspective.grid.show" => if perspective_grid(app).is_some_and(|g| g.visible) { "Hide Grid" } else { "Show Grid" }.into(),
-        "perspective.grid.rulers" => if perspective_grid(app).is_some_and(|g| g.rulers) { "Hide Rulers" } else { "Show Rulers" }.into(),
-        "perspective.grid.lock" => if perspective_grid(app).is_some_and(|g| g.locked) { "Unlock Grid" } else { "Lock Grid" }.into(),
-        _ => return None,
+        // Replay is named after the entry it plays.
+        action_studio::REPLAY => match action_studio::replayed_name(app) {
+            Some(name) => format!("Replay {name}"),
+            None => label.into(),
+        },
+        _ => {
+            let &(_, on, off, state) = SWITCHES.iter().find(|f| f.0 == id)?;
+            if state(app) { on } else { off }.into()
+        }
     };
     Some(text)
+}
+
+/// The Pathfinder panel's name for the Shape Mode or Pathfinder operation that ran last.
+fn last_pathfinder_label(app: &VectorcraftApp) -> Option<&'static str> {
+    app.last_pathfinder.as_deref().and_then(crate::panels::pathfinder::operation_label)
 }
 
 /// Does the menu item `id` show a name that is user, file or system data rather than an interface
@@ -138,21 +230,32 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
     ];
     SLOTS.iter().any(|s| id.starts_with(s))
         || saved_selection_slot(id).is_some()
+        || crate::closed_docs::is_slot(id)
         || matches!(
             id,
-            "text.setStyle" | "plugin.dialog" | "file.openWith" | "window.toolbar.custom" | "svgFilter.apply" | crate::scripts_menu::COMMAND
+            "text.setStyle"
+                | "plugin.dialog"
+                | "file.openWith"
+                | "window.toolbar.custom"
+                | "svgFilter.apply"
+                | crate::scripts_menu::COMMAND
+                | crate::dialogs::proof_setup::LOAD
+                | action_studio::PLAY_ENTRY
         )
         || vectorcraft_engine::cmd::plugin::is_command_id(id)
-        || (id == "window.workspace" && !crate::workspaces::is_builtin(label))
-        || (matches!(id, "effect.apply" | "effect.dialog") && vectorcraft_effects::plugin_effects().iter().any(|e| e.label == label))
+        || (id == "window.workspace" && !crate::workspaces::builtins().iter().any(|w| w.name.eq_ignore_ascii_case(label.trim())))
+        || (matches!(id, "effect.apply" | "effect.dialog")
+            && vectorcraft_effects::plugin_effects().iter().any(|e| e.label == label || crate::dialogs::plugin::effect_item_label(e) == label))
 }
 
 /// Does the menu item `id` with `params` list an installed plug-in (an Object › Plug-ins filter, an
-/// Effect › Plug-ins effect or a File › Open With importer) or one of its commands, by the plug-in's
-/// own text? Told by the item itself, so it holds while another thread installs or removes plug-ins.
+/// Effect › Plug-ins effect, a File › Open With importer or a Window › Plug-ins panel) or one of its
+/// commands, by the plug-in's own text? Told by the item itself, so it holds while another thread
+/// installs or removes plug-ins.
 pub(crate) fn lists_plugin(id: &str, params: &Value) -> bool {
     matches!(id, "plugin.dialog" | "file.openWith")
         || vectorcraft_engine::cmd::plugin::is_command_id(id)
+        || (id == "window.panel" && params.get("panel").and_then(Value::as_str).and_then(crate::panels::plugin_panel::parse).is_some())
         || params.get("effect").and_then(Value::as_str).and_then(vectorcraft_plugins::effect::plugin_id).is_some()
 }
 
@@ -174,35 +277,65 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
                 None => tl!(if id == "edit.undo" { "Undo" } else { "Redo" }).to_string(),
             }
         }
+        action_studio::REPLAY => match action_studio::replayed_name(app) {
+            Some(name) => fmt(tl!("Replay {name}"), &[("name", &name)]),
+            None => crate::i18n::tr_id(lang, id, label).to_string(),
+        },
         "window.workspace.reset" => {
-            let name = &app.ui.workspace;
-            fmt(tl!("Reset {name}"), &[("name", if crate::workspaces::is_builtin(name) { tl!(name) } else { name })])
+            let name: &str = crate::workspaces::current_name(&app.ui);
+            fmt(tl!("Reset {name}"), &[("name", if crate::workspaces::is_builtin(&app.ui, name) { tl!(name) } else { name })])
+        }
+        // Basic and Advanced share this command id, so the label, not the id, is what translates.
+        "window.toolbarAdvanced" => crate::i18n::tr(lang, label).to_string(),
+        // Radial, Grid and Mirror end in "…" while they open Repeat Options after the make: the plain label translates.
+        "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror" if label.ends_with('…') => {
+            format!("{}…", crate::i18n::tr_id(lang, id, label.trim_end_matches('…')))
         }
         "effect.last" => match &app.last_effect {
             Some((e, _)) => {
-                let name = vectorcraft_effects::effect_info(e).map(|i| i.label).unwrap_or(e.as_str());
-                fmt(tl!("Last Effect: {name}"), &[("name", crate::i18n::tr_id(lang, e, name))])
+                // A plug-in's name is already in the UI language from its translations.
+                let name = if vectorcraft_plugins::effect::plugin_id(e).is_some() {
+                    last_effect_name(e).to_string()
+                } else {
+                    crate::i18n::effect_menu_label(lang, e).unwrap_or_else(|| e.clone())
+                };
+                fmt(tl!("Last Effect: {name}"), &[("name", &name)])
             }
+            None => crate::i18n::tr_id(lang, id, label).to_string(),
+        },
+        "pathfinder.repeat" => match app.last_pathfinder.as_deref().and_then(crate::panels::pathfinder::operation_name) {
+            Some(name) => fmt(tl!("Repeat {name}"), &[("name", name)]),
+            None => crate::i18n::tr_id(lang, id, label).to_string(),
+        },
+        // The filter's name is the plug-in's own text, never translated.
+        crate::dialogs::plugin::APPLY_LAST | crate::dialogs::plugin::LAST => match crate::dialogs::plugin::last_filter_name(app) {
+            Some(name) if id == crate::dialogs::plugin::APPLY_LAST => fmt(tl!("Apply {filter}"), &[("filter", &name)]),
+            Some(name) => format!("{name}…"),
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
         _ => {
             let shown = dynamic_label(app, id, label);
-            if shows_a_name(id, &shown) { shown } else { crate::i18n::tr_id(lang, id, &shown).to_string() }
+            // PLAN: is_builtin needs the UI state, which shows_a_name has no access to; a custom
+            // workspace's name is kept here, and other readers of shows_a_name must do the same.
+            let own_workspace = id == "window.workspace" && !crate::workspaces::is_builtin(&app.ui, &shown);
+            if own_workspace || shows_a_name(id, &shown) { shown } else { crate::i18n::tr_id(lang, id, &shown).to_string() }
         }
     }
 }
 
-/// The label of an Effect menu item in the UI language, by the effect's own id. Every effect item
-/// runs `effect.apply` or `effect.dialog`, so the command id can't tell them apart; an `@id` row
-/// for the effect id (for example `pathfinder.add`) wins over the plain row of the English label.
-/// `None` when the catalog has no such row, and the plain translation applies.
-pub(super) fn effect_item_label(id: &str, p: &Value) -> Option<String> {
+/// The label of an Effect menu item in `lang`, by the effect's own id
+/// ([`crate::i18n::effect_menu_label`]). Every effect item runs `effect.apply` or `effect.dialog`,
+/// so the command id can't tell them apart. `None` for any other item, and for a plug-in effect,
+/// whose item shows the plug-in's own text.
+pub(crate) fn effect_item_label(id: &str, p: &Value, lang: crate::i18n::Lang) -> Option<String> {
     if !matches!(id, "effect.apply" | "effect.dialog") {
         return None;
     }
     let effect = p.get("effect")?.as_str()?;
-    let shown = crate::i18n::tr_id(crate::i18n::current(), effect, "");
-    (!shown.is_empty()).then(|| shown.to_string())
+    if vectorcraft_plugins::effect::plugin_id(effect).is_some() {
+        return None;
+    }
+    crate::i18n::effect_menu_label(lang, effect)
 }
 
 /// The label of an item of the canvas context menu's Unlock submenu (`layer.setProps` with one id
@@ -224,21 +357,47 @@ pub(super) fn spelling_item_label(id: &str, p: &Value) -> Option<String> {
 }
 
 /// The shortcut a menu item shows: its command's (items without params), a panel's for the
-/// Window menu's `window.panel {panel}` items, an effect's for the Effect menu's items, or a filter
-/// plug-in's for Object › Plug-ins' `plugin.dialog {id}` items.
-pub fn item_shortcut(id: &str, p: &Value) -> Option<&'static str> {
-    match (id, p.get("panel").and_then(Value::as_str)) {
-        ("window.panel", Some(panel)) => crate::shortcut_editor::panel_shortcut(panel),
-        ("effect.dialog" | "effect.apply", _) => p.get("effect").and_then(Value::as_str).and_then(crate::shortcut_editor::effect_shortcut),
-        ("plugin.dialog", _) => p.get("id").and_then(Value::as_str).and_then(crate::shortcut_editor::filter_shortcut),
+/// Window menu's `window.panel {panel}` items, an effect's for the Effect menu's items, a filter
+/// plug-in's for Object › Plug-ins' `plugin.dialog {id}` items, or its own for an item whose params
+/// have a row in Keyboard Shortcuts ([`crate::shortcut_editor::has_item_row`]), as Type › Change
+/// Case's items have. Settings' first page shows Preferences' shortcut.
+pub fn item_shortcut(app: &VectorcraftApp, id: &str, p: &Value) -> Option<Chord> {
+    item_shortcut_in(&command_shortcuts(app), id, p)
+}
+
+/// Every shortcut of a menu item, as the hover text of its button lists them: the one [`item_shortcut`] gives, then the
+/// others.
+pub(crate) fn all_item_shortcuts(app: &VectorcraftApp, id: &str, p: &Value) -> Arc<[Chord]> {
+    let chords = command_chords(app);
+    item_shortcut_in(&|command| Some(chords(command)), id, p).unwrap_or_default()
+}
+
+/// [`item_shortcut`] with each entry's command looked up in `chord` ([`command_shortcuts`]), or
+/// [`all_item_shortcuts`] with a lookup of every shortcut.
+pub(crate) fn item_shortcut_in<T>(chord: &dyn Fn(&CommandRef) -> Option<T>, id: &str, p: &Value) -> Option<T> {
+    let field = |name: &str| p.get(name).and_then(Value::as_str);
+    let key = match (id, field("panel")) {
+        ("window.panel", Some(panel)) => format!("panel:{panel}"),
+        ("edit.preferences", _) if field("category") == PREF_CATEGORIES.first().copied() => id.to_string(),
+        ("effect.dialog" | "effect.apply", _) => format!("effect:{}", field("effect")?),
+        ("plugin.dialog", _) => format!("plugin:{}", field("id")?),
         // The Artboard tool's canvas menu passes the point its Paste goes to.
-        ("edit.paste", _) => shortcut_of(id),
+        ("edit.paste", _) => id.to_string(),
         // That menu's Cut and Copy: with the tool chosen, the keys run `edit.cut` and `edit.copy`, which do the same.
-        ("artboard.cut", _) => shortcut_of("edit.cut"),
-        ("artboard.copy", _) => shortcut_of("edit.copy"),
-        _ if p.is_null() => shortcut_of(id),
-        _ => None,
-    }
+        ("artboard.cut", _) => "edit.cut".to_string(),
+        ("artboard.copy", _) => "edit.copy".to_string(),
+        _ if p.is_null() => id.to_string(),
+        // An item whose params have a row of their own has that row's shortcut (#14628).
+        _ if crate::shortcut_editor::has_item_row(id, p) => return chord(&CommandRef::with_params(id, p.clone())),
+        _ => return None,
+    };
+    chord(&crate::keymap::command_of(&key))
+}
+
+/// The shortcut the lists of menu items give the item that runs `id` with `p`: [`item_shortcut_in`], or the plain
+/// command's for an item whose params have no row of their own in Keyboard Shortcuts.
+pub(crate) fn listed_shortcut_in(chord: &dyn Fn(&CommandRef) -> Option<Chord>, id: &str, p: &Value) -> Option<Chord> {
+    item_shortcut_in(chord, id, p).or_else(|| if crate::shortcut_editor::has_item_row(id, p) { None } else { chord(&crate::keymap::command_of(id)) })
 }
 
 /// Labels only the canvas context menu ([`context_items`]) shows, so the catalog tests can insist
@@ -247,7 +406,9 @@ pub const CONTEXT_LABELS: &[&str] = &[
     "Ignore All",
     "Add to Dictionary",
     "No Suggestions",
+    "Add to Library",
     "Isolate Selected Group",
+    "Isolate Selected Path",
     "Exit Isolation Mode",
     "Lock Artboards",
     "Lock Selected",
@@ -282,6 +443,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Edges",
     "Hide Corner Widget",
     "Show Corner Widget",
+    "Hide Shape Widgets",
+    "Show Shape Widgets",
     "Hide Text Threads",
     "Show Text Threads",
     "Hide Hidden Characters",
@@ -290,6 +453,12 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Gradient Annotator",
     "Hide Live Paint Gaps",
     "Show Live Paint Gaps",
+    "Hide Curvature Comb",
+    "Show Curvature Comb",
+    "Hide Font Metric Guides",
+    "Show Font Metric Guides",
+    "Hide Object Centers",
+    "Show Object Centers",
     "Hide Artboards",
     "Show Artboards",
     "Hide Rulers",
@@ -297,11 +466,14 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Hide Video Rulers",
     "Show Video Rulers",
     "Change to Global Rulers",
+    "Global Rulers",
     "Change to Artboard Rulers",
     "Hide Bounding Box",
     "Show Bounding Box",
     "Hide Transparency Grid",
     "Show Transparency Grid",
+    "Show Missing Links",
+    "Hide Missing Links",
     "Hide Guides",
     "Show Guides",
     "Hide Grid",
@@ -318,30 +490,58 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Edit Contents",
     "Start Global Edit",
     "Stop Global Edit",
+    "Resume Recording",
+    "Pause Recording",
     "Undo",
     "Redo",
     "Unlock Grid",
     "Lock Grid",
+    "Hide Contour Gradient Type",
+    "Show Contour Gradient Type",
+    "Hide Outside Edge Align Buttons",
+    "Show Outside Edge Align Buttons",
+    "Hide Push Together Buttons",
+    "Show Push Together Buttons",
+    "Hide East Asian Options",
+    "Show East Asian Options",
+    "Hide Indic Options",
+    "Show Indic Options",
+    "Basic",
+    "Advanced",
 ];
 
-/// Is `children` a plug-in's submenu: does it hold a command the plug-in declares?
-pub(crate) fn holds_plugin_commands(children: &[Item]) -> bool {
-    children.iter().any(|c| matches!(c, Item::Cmd(_, id, _) if vectorcraft_engine::cmd::plugin::is_command_id(id)))
+/// Is `children` a plug-in's submenu: does it hold a command the plug-in declares, and only items
+/// that list plug-ins? A built-in submenu that a plug-in's manifest places a command in is not.
+pub(crate) fn holds_plugin_commands(children: &[Node]) -> bool {
+    children.iter().any(|c| matches!(c, Node::Item(i) if vectorcraft_engine::cmd::plugin::is_command_id(&i.command.id)))
+        && children.iter().all(|c| match c {
+            Node::Item(i) => lists_plugin(&i.command.id, &i.command.params),
+            _ => true,
+        })
 }
 
 /// Every English string the menus, the command palette, the panel registry, the toolbar and the
 /// Preferences dialog can show: what a complete language catalog has to cover. Names that are user
 /// data (fonts, recent files, saved views, libraries, installed plug-ins, the scripts and subfolders
-/// of the Scripts folder), the point sizes and the view angles are left out.
+/// of the Scripts folder, saved proof setups), the point sizes and the view angles are left out.
 pub fn menu_strings() -> std::collections::BTreeSet<String> {
     use std::collections::BTreeSet;
+
+    use crate::i18n::LangExt as _;
     fn user_data(id: &str, params: &Value) -> bool {
-        hidden_when_disabled(id) || id.starts_with("type.recentFont") || lists_plugin(id, params) || id == crate::scripts_menu::COMMAND
+        hidden_when_disabled(id)
+            || id.starts_with("type.recentFont")
+            || lists_plugin(id, params)
+            || matches!(id, crate::scripts_menu::COMMAND | crate::dialogs::proof_setup::LOAD)
     }
-    fn walk(items: &[Item], under: &str, out: &mut BTreeSet<String>) {
-        for it in items {
-            match it {
-                Item::Cmd(l, id, params) => {
+    fn walk(nodes: &[Node], under: &str, out: &mut BTreeSet<String>) {
+        for node in nodes {
+            match node {
+                Node::Item(it) if unbound(&it.command.id) => {
+                    out.insert(it.label.clone());
+                }
+                Node::Item(it) => {
+                    let (l, id, params) = (it.label.as_str(), it.command.id.as_str(), &it.command.params);
                     let size = l.strip_suffix(" pt").is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()));
                     // View › Rotate View lists angles: an optional minus sign, digits and a degree sign.
                     let angle = l
@@ -349,24 +549,31 @@ pub fn menu_strings() -> std::collections::BTreeSet<String> {
                         .map(|n| n.strip_prefix('-').unwrap_or(n))
                         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
                     // VectorCraft › Language lists each language by its own name.
-                    let language_name = *id == "app.language" && crate::i18n::Lang::all().any(|lang| lang.name() == *l);
-                    if !user_data(id, params) && !size && !angle && !language_name && *l != "—" {
+                    let language_name = id == "app.language" && crate::i18n::Lang::all().any(|lang| lang.name() == l);
+                    if !user_data(id, params) && !size && !angle && !language_name && l != "—" {
                         out.insert(l.to_string());
                     }
                 }
-                Item::Todo(l, _) | Item::Header(l) => {
-                    out.insert(l.to_string());
+                Node::Heading(l) => {
+                    out.insert(l.clone());
                 }
                 // A plug-in's submenu is named after the plug-in, and a subfolder's after the folder.
-                Item::Sub(_, children) if holds_plugin_commands(children) || crate::scripts_menu::is_folder(children) => walk(children, under, out),
-                Item::Sub(l, children) => {
-                    out.insert(l.to_string());
+                Node::Submenu { children, .. } if holds_plugin_commands(children) || crate::scripts_menu::is_folder(children) => {
+                    walk(children, under, out)
+                }
+                // The Mac application menu's own submenus (Settings pages, languages, appearances) are named
+                // by the labels the layout asks for ([`super::MAC_LABELS`]) and by the catalogs of their own.
+                Node::Submenu { label, role: Some(_), .. } => {
+                    out.insert(label.clone());
+                }
+                Node::Submenu { label, children, .. } => {
+                    out.insert(label.clone());
                     // Type › Font lists the installed families: names, not UI text.
-                    if !(under == "Type" && *l == "Font") {
-                        walk(children, l, out);
+                    if !(under == "Type" && label == "Font") {
+                        walk(children, label, out);
                     }
                 }
-                Item::Sep => {}
+                _ => {}
             }
         }
     }
@@ -375,7 +582,7 @@ pub fn menu_strings() -> std::collections::BTreeSet<String> {
         out.insert(title.to_string());
         walk(&items, title, &mut out);
     }
-    out.extend(crate::native_menu::MAC_LABELS.iter().map(|s| s.to_string()));
+    out.extend(super::MAC_LABELS.iter().map(|s| s.to_string()));
     out.extend(DYNAMIC_LABELS.iter().map(|s| s.to_string()));
     out.extend(CONTEXT_LABELS.iter().map(|s| s.to_string()));
     out.extend(crate::scripts_menu::LABELS.iter().map(|s| s.to_string()));
@@ -400,7 +607,8 @@ pub fn menu_strings() -> std::collections::BTreeSet<String> {
         }
     }
     out.extend(crate::prefs_dialog::UI_FIELDS.iter().map(|f| f.2.to_string()));
-    out.extend(crate::dialogs::button_labels().into_iter().map(str::to_string));
+    out.extend(crate::prefs_dialog::section_titles().map(str::to_string));
+
     out.extend(crate::dialogs::FILM_GRAIN_FIELDS.iter().map(|(_, label, _)| label.to_string()));
     out.extend(crate::dialogs::PAINT_DAUB_BRUSH_TYPE_LABELS.iter().map(|label| label.to_string()));
     out.extend(crate::chrome::hint_strings().into_iter().map(str::to_string));

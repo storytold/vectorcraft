@@ -1,9 +1,9 @@
 //! A stroke with a width profile keeps its shape when the view zooms out (#995): only a stroke too
 //! thin to see is thickened, and then by what its widest point needs, not all of it at once.
 
+use craft_geom::PathData;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Node, StrokeLayer, WidthProfile};
-use vectorcraft_geom::PathData;
 
 use crate::*;
 

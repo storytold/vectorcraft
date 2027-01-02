@@ -3,577 +3,403 @@
 
 use std::sync::Arc;
 
-use egui::{Pos2, Shape, vec2};
+use egui::{Pos2, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
-use vectorcraft_testkit::pdf::{PdfPage, pdf};
+use vectorcraft_testkit::pdf::PdfPage;
 
+use super::picks::{answer_dialog, open_dialogs, poll, scripted};
 use crate::VectorcraftApp;
-use crate::canvas::Xf;
-use crate::place::{DropAt, DropTarget};
+use crate::place::{DropSpot, DropTarget, FontDrop};
 use crate::tests_folder::Folder;
 
-/// A `w`×`h` red PNG declaring `ppi`.
-fn png(w: u32, h: u32, ppi: f64) -> Vec<u8> {
-    let mut out = vec![];
-    image::RgbaImage::from_pixel(w, h, image::Rgba([255, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-    vectorcraft_engine::cmd::fileio::ppi::with_png_resolution(&out, (ppi, ppi))
-}
+include!("../tests/support/tests/place.rs");
 
-/// An app reading files from disk, with a 400×300 document.
-fn app() -> VectorcraftApp {
-    let services = crate::Services { read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))), ..Default::default() };
-    let mut app = VectorcraftApp::new(Session::new(), services);
-    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-    app
-}
-
-/// File → Place… with `path` chosen in the file picker.
-fn place_picked(app: &mut VectorcraftApp, path: &str) {
-    let path = path.to_string();
-    app.services.pick_open = Some(Box::new(move |_: &crate::FilePick| Some(path.clone())));
-    app.run("file.place", json!({})).unwrap();
-}
-
-#[derive(Debug)]
-struct Dropped(std::path::PathBuf);
-
-impl egui::DroppedFile for Dropped {
-    fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|e| e.to_string())
+#[test]
+fn cancelling_browser_place_releases_the_picked_file_buffers() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let ctx = window(&app);
+    let bytes = png(6, 4, 72.0);
+    let undo = app.session.active().unwrap().history.undo.len();
+    for name in ["first.png", "second.png"] {
+        app.run("file.place", json!({})).unwrap();
+        picker.answer_contents(&[(name, &bytes)]);
+        crate::file_asks::poll(&mut app);
+        assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
+        assert_eq!(app.place.picked.len(), 1);
+        let source = app.place.picked[0].0.clone();
+        // Cancelling a replacement file picker leaves the existing Place selection usable.
+        app.run("file.place", json!({})).unwrap();
+        picker.cancel();
+        crate::file_asks::poll(&mut app);
+        assert_eq!(app.place.picked[0].0, source);
+        dismiss(&mut app);
+        crate::place::pump(&mut app, &ctx);
+        assert!(app.place.picked.is_empty(), "a cancelled Place selection no longer owns file bytes");
+        assert!(app.session.active().unwrap().doc.layers[0].children().unwrap().is_empty());
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
     }
 }
 
-#[derive(Debug)]
-struct MockDrop {
-    path: std::path::PathBuf,
-    bytes: Result<Vec<u8>, String>,
-}
-
-impl egui::DroppedFile for MockDrop {
-    fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        self.bytes.clone()
-    }
-}
-
-/// One headless frame of the whole window (800×600) with `events` and `dropped` files.
-fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>, dropped: &[&str], shift: bool) {
-    let files = dropped.iter().map(|p| Arc::new(Dropped(p.into())) as egui::DroppedFileHandle).collect();
-    frame_files(app, ctx, events, files, shift);
-}
-
-fn frame_files(app: &mut VectorcraftApp, ctx: &egui::Context, mut events: Vec<egui::Event>, dropped: Vec<egui::DroppedFileHandle>, shift: bool) {
-    events.push(egui::Event::ModifiersChanged(egui::Modifiers { shift, ..Default::default() }));
-    let raw = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
-        events,
-        dropped_files: dropped,
-        ..Default::default()
-    };
-    let mut out = ctx.run_ui(raw, |ui| {
-        app.logic(ui.ctx());
-        app.ui(ui);
-    });
-    out.textures_delta.clear();
-}
-
-fn selected_image(app: &VectorcraftApp) -> vectorcraft_doc::Node {
-    let st = app.session.active().unwrap();
-    let n = st.doc.node(st.selection.objects[0]).unwrap().clone();
-    assert!(matches!(n.kind, NodeKind::Image(_)), "{:?}", n.kind);
-    n
-}
-
-/// A tiny SVG document.
-const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><path d="M5 5 L45 5 L30 30 Z"/></svg>"#;
-
-/// Two frames: fonts, then the canvas lays out → the canvas.
-fn laid_out(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::Rect {
-    frame(app, ctx, vec![], &[], false);
-    frame(app, ctx, vec![], &[], false);
-    app.canvas_rect.expect("the canvas is laid out")
-}
-
-/// Where the platform tells where files were dropped (the web), documents, pictures and text go
-/// as in Illustrator: placed at the pointer on the canvas, opened off it (the tab bar).
 #[test]
-fn a_drop_with_a_position_places_on_the_canvas_and_opens_off_it() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    let rect = laid_out(&mut app, &ctx);
-    let pos = rect.center() + vec2(60.0, -40.0);
-    let want = Xf::new(rect, app.view().unwrap()).to_doc(pos);
-    let uid = app.session.active().unwrap().uid;
-    for name in ["a.png", "a.svg", "a.ai", "a.vectorcraft"] {
-        assert_eq!(app.drop_target(name, Some(pos), true), DropTarget::Place(DropAt { doc: uid, reverts: 0, at: want, embed: true }), "{name}");
-        assert_eq!(app.drop_target(name, Some(Pos2::new(300.0, rect.top() - 10.0)), false), DropTarget::Open, "{name} on the tab bar");
-    }
-}
-
-/// Desktop drags carry no position (#472): a dropped document opens as a tab of its own, a
-/// picture or text is placed in the middle of the view.
-#[test]
-fn a_drop_without_a_position_opens_documents_and_places_pictures() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let center = app.view().unwrap().center;
-    let uid = app.session.active().unwrap().uid;
-    for name in ["a.svg", "a.svgz", "a.pdf", "a.ai", "a.eps", "a.vectorcraft", "a.drawcraft", "a.vctemplate", "a.dxf", "a.emf"] {
-        assert_eq!(app.drop_target(name, None, false), DropTarget::Open, "{name}");
-    }
-    for name in ["a.png", "a.jpg", "a.tiff", "a.webp", "a.txt"] {
-        assert_eq!(app.drop_target(name, None, false), DropTarget::Place(DropAt { doc: uid, reverts: 0, at: center, embed: false }), "{name}");
-    }
-}
-
-/// Swatch libraries and color books, graphic style libraries, Libraries panel files, presets,
-/// plug-ins and scripts open as File → Open opens them, dropped with or without a position, on the
-/// canvas too.
-#[test]
-fn libraries_presets_and_plugins_open_wherever_they_are_dropped() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    let rect = laid_out(&mut app, &ctx);
-    let on_canvas = rect.center() + vec2(60.0, -40.0);
-    let libraries = ["a.vcswatches", "a.gpl", "a.ase", "a.acb", "a.vcstyles", "a.vclibrary"];
-    let presets_and_plugins =
-        ["a.vcflattener", "a.vcpdfpresets", "a.vcprintpresets", "a.vcperspective", "a.vcexportpresets", "a.wasm", "a.jsx", "a.jsxinc", "a.jsxbin"];
-    for name in libraries.into_iter().chain(presets_and_plugins) {
-        assert_eq!(app.drop_target(name, None, false), DropTarget::Open, "{name}");
-        assert_eq!(app.drop_target(name, Some(on_canvas), true), DropTarget::Open, "{name} on the canvas");
-    }
-}
-
-/// A swatch library dropped on the window while a document is open loads in the library panel,
-/// as File → Open loads it.
-#[test]
-fn a_dropped_swatch_library_opens_in_the_library_panel() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let dir = Folder::new("ui-place-swatches");
-    let gpl = dir.file("dropped.gpl", b"GIMP Palette\nName: Dropped\n#\n255   0   0\tRed\n  0 128 255\tSky\n");
-    frame(&mut app, &ctx, vec![], &[&gpl], false);
-    let id = format!("loaded/{gpl}");
-    assert_eq!(crate::panels::library_panel::last_open(&app.ui).map(|o| o.id.as_str()), Some(id.as_str()), "{}", app.ui.status);
-    let lib = app.session.execute("swatch.library.get", &json!({"library": id})).unwrap();
-    let names: Vec<&str> = lib["swatches"].as_array().unwrap().iter().filter_map(|w| w["name"].as_str()).collect();
-    assert_eq!((lib["name"].as_str(), names), (Some("Dropped"), vec!["Red", "Sky"]));
-    assert_eq!((app.session.documents().len(), images(&app, 0)), (1, 0), "neither opened as a document nor placed");
-    assert_eq!(app.ui.recent_files.first(), Some(&gpl), "added to Open Recent Files as File → Open adds it");
-}
-
-/// A script dropped on the window while a document is open shows its check, as File → Open shows
-/// it, and the document is left as it was.
-#[test]
-fn a_dropped_script_shows_its_check() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let dir = Folder::new("ui-place-script");
-    let path = dir.file("dropped.jsx", b"#target acme\napp.executeMenuCommand('acmecopyall');\n");
-    frame(&mut app, &ctx, vec![], &[&path], false);
-    let d = app.ui.dialog.as_ref().expect("the check is shown");
-    assert_eq!(d.kind, crate::dialogs::script_check::KIND, "{}", app.ui.status);
-    assert_eq!(
-        (d.fields["report"]["name"].as_str(), d.fields["report"]["needs"].clone()),
-        (Some("dropped.jsx"), json!(["language", "menuCommands"]))
-    );
-    assert_eq!((app.session.documents().len(), images(&app, 0)), (1, 0), "neither opened as a document nor placed");
-}
-
-/// A Libraries panel file dropped on the window while a document is open is added to the
-/// Libraries panel as a new library, as File → Open adds it.
-#[test]
-fn a_dropped_libraries_panel_file_is_added_as_a_new_library() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let file = json!({"name": "Dropped", "colors": [{"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}}]});
-    let dir = Folder::new("ui-place-library");
-    let path = dir.file("dropped.vclibrary", file.to_string().as_bytes());
-    frame(&mut app, &ctx, vec![], &[&path], false);
-    assert_eq!(app.ui.status, "Imported library Dropped");
-    let lib = app.session.execute("library.get", &json!({})).unwrap();
-    let colors: Vec<&str> = lib["colors"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
-    assert_eq!((lib["name"].as_str(), colors), (Some("Dropped"), vec!["Red"]));
-    assert_eq!((app.session.documents().len(), images(&app, 0)), (1, 0), "neither opened as a document nor placed");
-}
-
-/// A shortcut set dropped on the window while a document is open opens Import Shortcut Set, as
-/// File → Open opens it: from its path (desktop) and from its bytes dropped on the canvas (web).
-#[test]
-fn a_dropped_shortcut_set_opens_import_shortcut_set() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    let rect = laid_out(&mut app, &ctx);
-    let set = "/Menus {\n /Acme\\ Undo { /Modifiers 11 /Key 902 }\n}\n";
-    let dir = Folder::new("ui-place-shortcuts");
-    let path = dir.file("dropped.kys", set.as_bytes());
-    frame(&mut app, &ctx, vec![], &[&path], false);
-    let kind = |app: &VectorcraftApp| app.ui.dialog.as_ref().map(|d| d.kind.clone());
-    assert_eq!(kind(&app).as_deref(), Some(crate::dialogs::shortcut_import::KIND), "{}", app.ui.status);
-    app.ui.dialog = None;
-    let target = app.drop_target("sent.kys", Some(rect.center()), false);
-    assert_eq!(target, DropTarget::Open);
-    crate::place::drop_files(&mut app, vec![(target, ("sent.kys".into(), None, set.as_bytes().to_vec()))]);
-    assert_eq!(kind(&app).as_deref(), Some(crate::dialogs::shortcut_import::KIND), "{}", app.ui.status);
-    assert_eq!((app.session.documents().len(), images(&app, 0)), (1, 0), "neither opened as a document nor placed");
-}
-
-#[test]
-fn a_dropped_png_is_placed_in_the_middle_of_the_view() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let dir = Folder::new("ui-place-png");
-    let path = dir.file("drop.png", &png(20, 10, 72.0));
-    // Where egui last saw the pointer is stale during a desktop drag: it doesn't count.
-    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(5.0, 5.0))], &[&path], false);
-    let n = selected_image(&app);
-    let want = app.view().unwrap().center;
-    let c = n.geometric_bounds().unwrap().center();
-    assert!((c.x - want.x).abs() < 1e-6 && (c.y - want.y).abs() < 1e-6, "{c:?} vs {want:?}");
-    assert!(matches!(&n.kind, NodeKind::Image(im) if im.link.as_ref().map(|l| l.path.as_str()) == Some(path.as_str())), "linked by default");
-    assert_eq!(app.session.documents().len(), 1, "placed, not opened");
-    // Shift embeds.
-    frame(&mut app, &ctx, vec![], &[&path], true);
-    assert!(matches!(&selected_image(&app).kind, NodeKind::Image(im) if im.link.is_none()));
-}
-
-/// #472: a document dropped on the window opens as a new tab, not into the open document; the
-/// pictures dropped with it are placed in the document that was open, before it opens.
-#[test]
-fn a_dropped_document_opens_as_a_tab_of_its_own() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let dir = Folder::new("ui-place-tab");
-    let svg = dir.file("dropped.svg", SVG.as_bytes());
-    let pic = dir.file("with-it.png", &png(8, 8, 72.0));
-    frame(&mut app, &ctx, vec![], &[&svg, &pic], false);
-    assert_eq!(app.session.documents().len(), 2, "opened, not placed");
-    assert_eq!(app.session.active_index(), Some(1), "the document opened is shown");
-    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(svg.as_str()));
-    assert_eq!((images(&app, 0), images(&app, 1)), (1, 0), "the picture is placed in the document that was open");
-    assert_eq!(app.ui.recent_files.first(), Some(&svg));
-}
-
-#[test]
-fn a_native_svg_drop_uses_file_open_even_with_a_path_only_handle() {
-    let dir = Folder::new("ui-place-path-only");
-    let path = dir.file("path-only.svg", SVG.as_bytes());
-    let mut dropped = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut dropped, &ctx);
-    let handle = Arc::new(MockDrop { path: path.clone().into(), bytes: Err("only a path".into()) }) as egui::DroppedFileHandle;
-    frame_files(&mut dropped, &ctx, vec![], vec![handle], false);
-
-    let mut opened = app();
-    opened.run("file.open", json!({ "path": path })).unwrap();
-    let anchors = |app: &VectorcraftApp| {
-        let mut count = 0;
-        app.session.active().unwrap().doc.walk(|n| {
-            if let NodeKind::Path { path, .. } = &n.kind {
-                count += path.anchors().count();
+fn a_finished_replacement_places_only_its_own_browser_file_before_the_next_pump() {
+    for old_ok in [false, true] {
+        let mut app = app();
+        let picker = scripted(&mut app);
+        let ctx = window(&app);
+        let old = png(6, 4, 72.0);
+        let new = png(8, 5, 72.0);
+        app.run("file.place", json!({})).unwrap();
+        picker.answer_contents(&[("same.png", &old)]);
+        crate::file_asks::poll(&mut app);
+        let id = open_dialogs(&app).pop().unwrap().id;
+        let dialogs = app.dialogs().unwrap();
+        dialogs.with(|host| {
+            if old_ok {
+                assert!(host.confirm_by_id(&ctx, id));
+            } else {
+                assert!(host.cancel_by_id(&ctx, id));
             }
         });
-        count
+        // Both openings finish before the application takes a Place result.
+        app.run("file.place", json!({})).unwrap();
+        picker.answer_contents(&[("same.png", &new)]);
+        crate::file_asks::poll(&mut app);
+        let id = open_dialogs(&app).pop().unwrap().id;
+        dialogs.with(|host| {
+            host.set_json_field(&ctx, id, "link", json!(false)).unwrap();
+            host.set_json_field(&ctx, id, "showImportOptions", json!(false)).unwrap();
+            assert!(host.confirm_by_id(&ctx, id));
+        });
+        crate::place::pump(&mut app, &ctx);
+        assert!(app.place.picked.is_empty());
+        assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1);
+        let image = selected_image(&app);
+        assert!(matches!(&image.kind, NodeKind::Image(im) if (im.width, im.height) == (8, 5)));
+        let status = app.ui.status.clone();
+        let undo = app.session.active().unwrap().history.undo.len();
+        crate::place::pump(&mut app, &ctx);
+        assert_eq!(app.ui.status, status, "no earlier result remains to report an error");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    }
+}
+
+#[test]
+fn an_old_place_ok_cannot_consume_a_newer_dialogs_browser_bytes() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let ctx = window(&app);
+    let bytes = png(6, 4, 72.0);
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("old.png", &bytes)]);
+    crate::file_asks::poll(&mut app);
+    let id = open_dialogs(&app).pop().unwrap().id;
+    assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, id)), "Place closes when its answer is filed");
+    assert_ne!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("new.png", &bytes)]);
+    crate::file_asks::poll(&mut app);
+    app.ui.status = "new selection".into();
+    crate::place::pump(&mut app, &ctx);
+    assert_eq!(app.ui.status, "new selection", "the retired OK reports no stale error");
+    assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
+    assert_eq!(app.place.picked.len(), 1);
+    assert_eq!(app.place.picked[0].1.as_slice(), bytes.as_slice());
+    assert!(app.session.active().unwrap().doc.layers[0].children().unwrap().is_empty());
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    assert!(app.place.picked.is_empty());
+    assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1);
+}
+
+#[test]
+fn an_old_place_cancellation_keeps_a_newer_dialogs_browser_bytes() {
+    let mut app = app();
+    let picker = scripted(&mut app);
+    let ctx = window(&app);
+    let bytes = png(6, 4, 72.0);
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("old.png", &bytes)]);
+    crate::file_asks::poll(&mut app);
+    dismiss(&mut app);
+    // Open the replacement before the application pump consumes the previous cancellation.
+    app.run("file.place", json!({})).unwrap();
+    picker.answer_contents(&[("new.png", &bytes)]);
+    crate::file_asks::poll(&mut app);
+    crate::place::pump(&mut app, &ctx);
+    assert_eq!(dialog_kind(&app).as_deref(), Some(crate::dialogs::place::KIND));
+    assert_eq!(app.place.picked.len(), 1, "the replacement owns only its own source bytes");
+    assert_eq!(app.place.picked[0].1.as_slice(), bytes.as_slice());
+    answer(&mut app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+    assert!(app.place.picked.is_empty(), "confirmation transfers the bytes out of the dialog cache");
+    assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1, "the newer file still places");
+}
+
+/// A dropped file without a path, as a browser gives it.
+#[derive(Debug)]
+struct Nameless(Vec<u8>);
+
+impl egui::DroppedFile for Nameless {
+    fn path(&self) -> &std::path::Path {
+        std::path::Path::new("")
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Font files dropped on Create Font join its import, over a canvas too. Other files go to the canvas.
+#[test]
+fn fonts_dropped_on_create_font_join_its_import() {
+    let mut app = app();
+    app.run("type.createFont", json!({})).unwrap();
+    let ctx = window(&app);
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![], &[], false);
+    }
+    let dialog = ctx.memory(|memory| memory.areas().visible_layer_ids().into_iter().find(|layer| layer.order != egui::Order::Background));
+    let dialog = dialog.and_then(|layer| ctx.memory(|memory| memory.area_rect(layer.id))).expect("Create Font shows");
+    let folder = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+    let font_path = |name: &str| folder.join(name).to_string_lossy().into_owned();
+    let fonts = ["Inter-Medium.ttf", "SourceSans3-Regular.ttf"].map(font_path);
+
+    frame(&mut app, &ctx, over(dialog), &[&fonts[0], &fonts[1]], false);
+    crate::background::wait_lookups(&mut app);
+    frame(&mut app, &ctx, vec![], &[], false);
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("Inter-Medium.ttf") && import.contains("SourceSans3-Regular.ttf"), "{import}");
+    assert_eq!(app.session.documents().len(), 1, "the fonts were not opened");
+    assert_eq!(app.ui.font_import_error, None);
+
+    // A browser tells the size of a file at the drop and reads its bytes later.
+    let (opened, fonts) = (crate::services::Inbox::default(), crate::place::FontInbox::default());
+    (app.services.inbox, app.services.font_inbox) = (Some(opened.clone()), Some(fonts.clone()));
+    let bytes = std::fs::read(folder.join("JetBrainsMono-Regular.ttf")).unwrap();
+    let FontDrop::Reads(row) = app.font_drop("JetBrainsMono-Regular.ttf", bytes.len() as f64) else { panic!("Create Font waits for the font") };
+    assert_eq!(app.font_drop("Large.ttf", 33.0 * 1024.0 * 1024.0), FontDrop::Refused);
+    assert_eq!(app.font_drop("Large.svg", 33.0 * 1024.0 * 1024.0), FontDrop::Other);
+    fonts.lock().unwrap().push((row, Some(bytes.clone())));
+    // This font was dropped before Create Font opened, so it does not join the import.
+    opened.lock().unwrap().push(("Earlier.ttf".into(), bytes));
+    app.drain_inbox();
+    crate::background::wait_lookups(&mut app);
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains(r#""JetBrainsMono-Regular.ttf", "Large.ttf"]"#), "{import}");
+    dismiss(&mut app);
+
+    // A drawing dropped with a font opens.
+    let dir = Folder::new("ui-create-font-mixed-drop");
+    let svg_text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="50" height="40"/></svg>"#;
+    let svg = dir.file("drawing.svg", svg_text);
+    frame(&mut app, &ctx, over(dialog), &[&font_path("SourceSans3-Bold.ttf"), &svg], false);
+    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(svg.as_str()));
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("SourceSans3-Bold.ttf") && !import.contains("drawing.svg"), "{import}");
+
+    // The bytes of files without a name tell a font from a drawing.
+    let open = app.session.documents().len();
+    let font = std::fs::read(folder.join("JetBrainsMono-Regular.ttf")).unwrap();
+    let nameless = [svg_text.to_vec(), font].map(|bytes| Arc::new(Nameless(bytes)) as egui::DroppedFileHandle);
+    frame_files(&mut app, &ctx, over(dialog), nameless.into(), false);
+    assert_eq!(app.session.documents().len(), open + 1);
+    let import = format!("{:?}", app.ui.font_import);
+    assert!(import.contains("\"Font\""), "{import}");
+    app.ui.font_studio.as_mut().unwrap().open = false;
+    assert_ne!(app.drop_target("Closed.ttf", DropSpot::Unknown, false), DropTarget::Open, "a closed Create Font takes no fonts");
+    assert_eq!(app.font_drop("Closed.ttf", 1024.0), FontDrop::Other);
+}
+
+/// Browser file names are labels, not unique source identities. Both the bytes and the cursor
+/// thumbnail must follow each selection through cycling, placement and discarding another file.
+#[test]
+fn browser_place_keeps_same_named_files_and_their_cursor_thumbnails_distinct() {
+    let mut app = app();
+    let ctx = window(&app);
+    let picker = scripted(&mut app);
+    let (a, b) = (png(8, 5, 72.0), png(3, 2, 72.0));
+    let load = |app: &mut VectorcraftApp| {
+        app.run("file.place", json!({})).unwrap();
+        picker.answer_contents(&[("same.png", &a), ("same.png", &b)]);
+        poll(app, &ctx);
+        assert_eq!(
+            fields(app)["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["same.png", "same.png"]
+        );
+        answer(app, &[("link", json!(false)), ("showImportOptions", json!(false))]);
+        assert_eq!(app.session.tool_options()["count"], 2);
     };
-    assert_eq!(anchors(&dropped), anchors(&opened), "same editable SVG anchors as File > Open");
-    assert!(anchors(&dropped) >= 3, "the imported path has editable anchors");
-    assert_eq!(dropped.session.active().unwrap().path, opened.session.active().unwrap().path);
-    assert_eq!(dropped.session.active().unwrap().selection.objects.len(), opened.session.active().unwrap().selection.objects.len());
-    assert_eq!(dropped.ui.recent_files, opened.ui.recent_files);
+    let thumbnail = |app: &VectorcraftApp| {
+        let options = app.session.tool_options();
+        let (source, image) = app.place.cursor_thumbnail(&options).expect("the selected entry has its own thumbnail");
+        (source, image.size)
+    };
+    let placed = |app: &VectorcraftApp, size| {
+        let node = selected_image(app);
+        assert_eq!(node.name.as_deref(), Some("same.png"));
+        let NodeKind::Image(image) = node.kind else { panic!("Place selects the raster just placed") };
+        assert_eq!((image.width, image.height), size);
+    };
+    load(&mut app);
+    let first = thumbnail(&app);
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Right);
+    let second = thumbnail(&app);
+    assert_eq!((first.0, second.0), (0, 1));
+    assert_ne!(first.1, second.1, "the distinct image proportions have distinct thumbnails");
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Left);
+    click(&mut app);
+    placed(&app, (8, 5));
+    assert_eq!(thumbnail(&app), second, "removing the first entry must not shift the thumbnail identity");
+    click(&mut app);
+    placed(&app, (3, 2));
+
+    load(&mut app);
+    tool_key(&mut app, vectorcraft_tools::ToolKey::Escape);
+    assert_eq!(thumbnail(&app), second, "discarding the first entry preserves the second thumbnail");
+    click(&mut app);
+    placed(&app, (3, 2));
+}
+
+/// A dropped file of each kind File → Open opens in a place of its own (a library, a script, a
+/// shortcut set) opens there wherever it is dropped: on the canvas, off it, and where the platform
+/// doesn't say.
+#[test]
+fn a_dropped_file_of_each_library_kind_opens_in_its_destination() {
+    let set = "/Menus {\n /Acme\\ Undo { /Modifiers 11 /Key 902 }\n}\n";
+    let library = json!({"name": "Dropped", "colors": [{"name": "Red", "color": {"model": "rgb", "r": 1, "g": 0, "b": 0}}]}).to_string();
+    type Opened = fn(&VectorcraftApp, &str) -> bool;
+    let checked_script: Opened =
+        |app, _| app.dialogs().is_some_and(|d| d.with(|h| h.get::<craft::ui::patterns::form_dialogs::HostedReport>().is_some()));
+    let kinds: [(&str, Vec<u8>, Opened); 6] = [
+        ("dropped.gpl", b"GIMP Palette\nName: Dropped\n#\n255   0   0\tRed\n".to_vec(), |app, path| {
+            crate::panels::library_panel::last_open(&app.ui).is_some_and(|o| o.id == format!("loaded/{path}"))
+        }),
+        ("dropped.jsx", b"#target acme\napp.executeMenuCommand('acmecopyall');\n".to_vec(), checked_script),
+        ("dropped.js", b"var color = 1;\n".to_vec(), checked_script),
+        ("dropped.mjs", b"export default 1;\n".to_vec(), checked_script),
+        ("dropped.vclibrary", library.into_bytes(), |app, _| app.ui.status == "Imported library Dropped"),
+        // PLAN: `DialogState::snapshot(..).review` (shortcuts-w8) is not asserted; the dialog open is
+        ("dropped.kys", set.as_bytes().to_vec(), |app, _| app.shortcuts_dialog.is_some()),
+    ];
+    let dir = Folder::new("ui-place-opens");
+    for (name, bytes, opened) in kinds {
+        let path = dir.file(name, &bytes);
+        for route in 0..4 {
+            let mut app = app();
+            let ctx = window(&app);
+            let rect = laid_out(&mut app, &ctx);
+            match route {
+                0 => frame(&mut app, &ctx, over(rect), &[&path], false),
+                1 => frame(&mut app, &ctx, off(), &[&path], false),
+                _ => {
+                    let spot = if route == 2 { DropSpot::Unknown } else { DropSpot::Canvas(app.canvas_view().unwrap().to_doc(rect.center())) };
+                    let target = app.drop_target(name, spot, false);
+                    assert_eq!(target, DropTarget::Open, "{name}");
+                    crate::place::drop_files(&mut app, vec![(target, (name.into(), Some(path.clone()), vec![]))]);
+                }
+            }
+            assert!(opened(&app, &path), "{name}, route {route}: {}", app.ui.status);
+            assert_eq!((app.session.documents().len(), images(&app, 0)), (1, 0), "{name}: neither opened as a document nor placed");
+        }
+    }
+    let app = app();
+    for name in [
+        "a.vcswatches",
+        "a.gpl",
+        "a.ase",
+        "a.acb",
+        "a.vcstyles",
+        "a.vclibrary",
+        "a.vcflattener",
+        "a.vcpdfpresets",
+        "a.vcprintpresets",
+        "a.vcperspective",
+        "a.vcexportpresets",
+        "a.wasm",
+        "a.js",
+        "a.mjs",
+        "a.jsx",
+        "a.jsxinc",
+        "a.jsxbin",
+    ] {
+        for spot in [DropSpot::Unknown, DropSpot::Elsewhere, DropSpot::Canvas(craft_geom::Point::new(1.0, 1.0))] {
+            assert_eq!(app.drop_target(name, spot, true), DropTarget::Open, "{name}");
+        }
+    }
 }
 
 #[test]
-fn an_svg_drop_without_a_path_is_detected_from_its_bytes() {
+fn a_mixed_canvas_drop_places_the_artwork_and_opens_the_palette() {
     let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let svg = Arc::new(MockDrop { path: Default::default(), bytes: Ok(SVG.as_bytes().to_vec()) }) as egui::DroppedFileHandle;
-    frame_files(&mut app, &ctx, vec![], vec![svg], false);
-    assert_eq!(app.session.documents().len(), 2, "SVG bytes open as a document, not placed art");
-    assert!(app.session.active().unwrap().path.is_none(), "no filesystem path was supplied");
-
-    frame(&mut app, &ctx, vec![], &[], false);
-    let image = Arc::new(MockDrop { path: Default::default(), bytes: Ok(png(6, 6, 72.0)) }) as egui::DroppedFileHandle;
-    frame_files(&mut app, &ctx, vec![], vec![image], false);
-    assert_eq!(app.session.documents().len(), 2, "an image is placed, not opened");
-    assert_eq!(images(&app, 1), 1);
-}
-
-#[test]
-fn multiple_svg_drops_open_individually() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let dir = Folder::new("ui-place-several-svg");
-    let a = dir.file("first.svg", SVG.as_bytes());
-    let b = dir.file("second.svg", SVG.as_bytes());
-    frame(&mut app, &ctx, vec![], &[&a, &b], false);
-    assert_eq!(app.session.documents().len(), 3);
-    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(b.as_str()));
-    assert_eq!(&app.ui.recent_files[..2], &[b, a]);
-}
-
-#[test]
-fn unsupported_and_unreadable_drops_leave_the_document_open() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    laid_out(&mut app, &ctx);
-    let dir = Folder::new("ui-place-unreadable");
-    let invalid = dir.file("not-art.xyz", b"not an image or document");
-    frame(&mut app, &ctx, vec![], &[&invalid], false);
-    assert!(app.ui.status.contains("Couldn't place not-art.xyz"), "{}", app.ui.status);
-
-    let invalid_svg = dir.file("broken.svg", b"<svg");
-    frame(&mut app, &ctx, vec![], &[&invalid_svg], false);
-    assert!(app.ui.status.contains("Couldn't open broken.svg"), "{}", app.ui.status);
-
-    let missing = dir.file("unreadable.svg", SVG.as_bytes());
-    std::fs::remove_file(&missing).unwrap();
-    frame(&mut app, &ctx, vec![], &[&missing], false);
-    assert!(app.ui.status.contains("Couldn't open unreadable.svg"), "{}", app.ui.status);
-    assert_eq!(app.session.documents().len(), 1);
-    assert!(app.ui.recent_files.is_empty(), "failed drops don't enter Open Recent");
-}
-
-#[test]
-fn files_dropped_with_no_document_open_open_and_are_recent() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let ctx = egui::Context::default();
-    let dir = Folder::new("ui-place-no-document");
-    let path = dir.file("open-me.png", &png(8, 8, 72.0));
-    frame(&mut app, &ctx, vec![], &[], false);
-    frame(&mut app, &ctx, vec![], &[&path], false);
-    assert_eq!(app.session.documents().len(), 1, "no document: the drop opens");
-    assert_eq!(app.ui.recent_files.first(), Some(&path));
-}
-
-/// The images in open document `i`.
-fn images(app: &VectorcraftApp, i: usize) -> usize {
-    let mut n = 0;
-    app.session.documents()[i].doc.walk(|node| n += usize::from(matches!(node.kind, NodeKind::Image(_))));
-    n
-}
-
-/// The web reads dropped files asynchronously (#359): a file that arrives after another document
-/// became active still lands where it was dropped, and is dropped itself when that document closed.
-#[test]
-fn a_file_read_after_another_document_became_active_lands_where_it_was_dropped() {
-    let mut app = app();
-    let inbox = crate::place::PlaceInbox::default();
-    app.services.place_inbox = Some(inbox.clone());
-    let ctx = egui::Context::default();
-    frame(&mut app, &ctx, vec![], &[], false);
-    frame(&mut app, &ctx, vec![], &[], false);
-    let rect = app.canvas_rect.expect("the canvas is laid out");
+    let ctx = window(&app);
+    let rect = laid_out(&mut app, &ctx);
+    let dir = Folder::new("ui-place-image-and-palette");
+    let palette = dir.file("mixed.gpl", b"GIMP Palette\nName: Mixed Drop\n#\n255   0   0\tRed\n");
+    let png = dir.file("artwork.png", &png(20, 10, 72.0));
     let pos = rect.center() + vec2(60.0, -40.0);
-    let drop_on_active = |app: &VectorcraftApp| match app.drop_target("late.png", Some(pos), false) {
-        DropTarget::Place(d) => d,
-        t => panic!("{t:?}"),
-    };
-    let arrive =
-        |name: &str, drop| inbox.lock().unwrap().push(crate::place::PlaceArrival { name: name.into(), bytes: png(20, 10, 72.0), drop: Some(drop) });
-    // Dropped on A; another document opens while the file is read.
-    let on_a = drop_on_active(&app);
-    let want = Xf::new(rect, app.view().unwrap()).to_doc(pos);
-    app.run("file.new", json!({"width": 600, "height": 500})).unwrap();
-    assert_eq!(app.session.active_index(), Some(1));
-    arrive("late.png", on_a);
-    frame(&mut app, &ctx, vec![], &[], false);
-    assert_eq!(app.session.active_index(), Some(0), "the document it was dropped on is active again");
-    assert_eq!((images(&app, 0), images(&app, 1)), (1, 0));
-    let c = selected_image(&app).geometric_bounds().unwrap().center();
-    assert!((c.x - want.x).abs() < 1e-6 && (c.y - want.y).abs() < 1e-6, "where it was dropped: {c:?} vs {want:?}");
-    // Dropped on B, which closes before the file arrives: nothing is placed.
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    let on_b = drop_on_active(&app);
-    app.run("file.close", json!({})).unwrap();
-    assert_eq!(app.session.documents().len(), 1);
-    arrive("orphan.png", on_b);
-    frame(&mut app, &ctx, vec![], &[], false);
-    assert_eq!(images(&app, 0), 1, "not placed in the document left open");
-    assert!(app.ui.status.contains("orphan.png") && app.ui.status.contains("closed"), "{}", app.ui.status);
+    let want = app.canvas_view().unwrap().to_doc(pos);
+
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)], &[&palette, &png], false);
+
+    let placed = selected_image(&app);
+    let center = placed.geometric_bounds().unwrap().center();
+    assert!((center.x - want.x).abs() < 1e-6 && (center.y - want.y).abs() < 1e-6, "{center:?} vs {want:?}");
+    assert_eq!((app.session.documents().len(), images(&app, 0)), (1, 1));
+    assert!(
+        crate::panels::library_panel::last_open(&app.ui).is_some_and(|library| library.id == format!("loaded/{palette}")),
+        "the same canvas drop must open the palette: {}",
+        app.ui.status
+    );
 }
 
 #[test]
 fn the_place_dialog_lists_the_files_and_loads_the_cursor_with_several() {
     let mut app = app();
+    let ctx = window(&app);
     let dir = Folder::new("ui-place-dialog");
     let a = dir.file("a.png", &png(300, 150, 300.0));
     let b = dir.file("b.png", &png(10, 10, 72.0));
     app.run("file.place", json!({"paths": [a, b]})).unwrap();
-    let d = app.ui.dialog.as_ref().expect("the Place dialog");
-    assert_eq!(d.kind, crate::dialogs::place::KIND);
-    assert!(d.bool("link") && !d.bool("__replace"), "Link on; Replace needs one file and one selected object");
-    assert_eq!(d.fields["__info"][0], "300 × 150 px, 300 ppi, RGB (72 pt × 36 pt)");
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    for label in ["Place", "a.png", "b.png", "Link", "Template", "Replace", "Cancel"] {
-        assert!(text.contains(label), "{label} in {text}");
-    }
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
+    assert!(flag(&app, "link") && !flag(&app, "__replace"), "Link on; Replace needs one file and one selected object");
+    assert_eq!(fields(&app)["__info"][0], "300 × 150 px, 300 ppi, RGB (72 pt × 36 pt)");
+    answer(&mut app, &[]);
+    assert!(dialog_kind(&app).is_none());
     assert_eq!(app.session.tool_id(), "place");
     assert_eq!(app.session.tool_options()["count"], 2);
-    // The cursor carries the current file's thumbnail and the number of files.
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    let mut shapes = vec![];
-    for _ in 0..2 {
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::place::paint_cursor(&mut app, ui.ctx(), ui.painter(), Pos2::new(50.0, 50.0)));
-        out.textures_delta.clear();
-        shapes = out.shapes;
-    }
-    let mut text = String::new();
-    let mut textured = false;
-    for s in shapes {
-        match s.shape {
-            Shape::Text(t) => text.push_str(t.galley.text()),
-            Shape::Mesh(m) => textured |= m.texture_id != egui::TextureId::default(),
-            _ => {}
-        }
-    }
-    assert!(textured, "the thumbnail");
-    assert_eq!(text, "2", "the badge");
+    // The cursor carries the thumbnails of the files.
+    frame(&mut app, &ctx, vec![], &[], false);
+    frame(&mut app, &ctx, vec![], &[], false);
+    let thumbs = app.place.thumbnails();
+    assert!(thumbs.contains(&"a.png") && thumbs.contains(&"b.png"), "{thumbs:?}");
 }
 
-#[test]
-fn one_file_places_centred_in_the_view_and_replace_swaps_the_selection() {
-    let mut app = app();
-    app.view_mut().unwrap().center = vectorcraft_geom::Point::new(120.0, 80.0);
-    let dir = Folder::new("ui-place-replace");
-    place_picked(&mut app, &dir.file("one.png", &png(300, 150, 300.0)));
-    let d = app.ui.dialog.as_ref().expect("the Place dialog");
-    assert_eq!(d.kind, crate::dialogs::place::KIND);
-    assert!(d.bool("link") && !d.bool("__replace"), "Link on; Replace needs one selected object");
-    assert_eq!(d.fields["__info"][0], "300 × 150 px, 300 ppi, RGB (72 pt × 36 pt)");
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    for label in ["Place", "one.png", "Link", "Template", "Replace", "Cancel"] {
-        assert!(text.contains(label), "{label} in {text}");
-    }
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!(app.ui.dialog.is_none());
-    let first = selected_image(&app);
-    assert_eq!(first.geometric_bounds().unwrap().center(), vectorcraft_geom::Point::new(120.0, 80.0), "centred in the view");
-    // With one object selected, Replace applies.
-    place_picked(&mut app, &dir.file("two.png", &png(40, 40, 144.0)));
-    assert!(app.ui.dialog.as_ref().unwrap().bool("__replace"));
-    app.ui.dialog.as_mut().unwrap().fields.insert("replace".into(), json!(true));
-    app.ui.dialog.as_mut().unwrap().fields.insert("link".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
-    let second = selected_image(&app);
-    assert_eq!(second.name.as_deref(), Some("two.png"));
-    assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 1, "replaced");
-    assert!(!app.ui.place_link, "Link is remembered");
-}
-
-#[test]
-fn the_control_bar_shows_the_image_file_link_colour_mode_and_ppi() {
-    let mut app = app();
-    let dir = Folder::new("ui-place-control-bar");
-    let path = dir.file("photo.png", &png(30, 30, 300.0));
-    app.run("file.place", json!({"path": path})).unwrap();
-    let text = crate::tests_labels::painted_text(&mut app, crate::chrome::control_bar);
-    for s in ["Linked File", "photo.png", "RGB   PPI: 300"] {
-        assert!(text.contains(s), "{s} in {text}");
-    }
-    let v: Value = app.run("file.place", json!({"path": path, "link": false})).unwrap();
-    assert_eq!(v["linked"], false);
-    let text = crate::tests_labels::painted_text(&mut app, crate::chrome::control_bar);
-    assert!(text.contains("Embedded"), "{text}");
-}
-
-/// The Control bar's label is read from the first selected object each frame, so it follows an
-/// edit, Undo, a switch to another document and back, and a selection change.
-#[test]
-fn the_control_bar_label_follows_edits_undo_documents_and_selection() {
-    let mut app = app();
-    let dir = Folder::new("ui-place-label");
-    let path = dir.file("label.png", &png(30, 30, 72.0));
-    app.run("file.place", json!({"path": path})).unwrap();
-    let text = |app: &mut VectorcraftApp| crate::tests_labels::painted_text(app, crate::chrome::control_bar);
-    assert!(text(&mut app).contains("Linked File"));
-    app.run("links.embed", json!({})).unwrap();
-    let embedded = text(&mut app);
-    assert!(embedded.contains("Embedded") && !embedded.contains("Linked File"), "{embedded}");
-    app.run("edit.undo", json!({})).unwrap();
-    assert!(text(&mut app).contains("Linked File"));
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    assert!(!text(&mut app).contains("Linked File"), "the new document has nothing selected");
-    app.session.set_active(0);
-    assert!(text(&mut app).contains("Linked File"));
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
-    let rect = text(&mut app);
-    assert!(!rect.contains("Linked File") && !rect.contains("Embedded"), "{rect}");
-}
-
-/// Click the Control bar's `label`.
-fn click_label(app: &mut VectorcraftApp, ctx: &egui::Context, label: &str) {
-    use crate::tests_removeanchors::{at, click_control, control_frame};
-    let p = at(&control_frame(app, ctx, vec![]), label);
-    click_control(app, ctx, p);
-}
-
-/// The Control bar's file name opens the link menu: Replace… puts the picked file in the image's
-/// place (an embedded image becomes linked) with the new file's own aspect ratio, fitted inside the
-/// old bounds; Placement Options… opens its dialog.
-#[test]
-fn the_control_bars_file_name_relinks_the_image() {
-    use crate::tests_removeanchors::{click_control, control_frame};
-    // Menu items are drawn after the space a check mark takes.
-    let item = |app: &mut VectorcraftApp, ctx: &egui::Context, label: &str| {
-        let texts = control_frame(app, ctx, vec![]);
-        texts.iter().find(|(t, _)| t.trim() == label).map(|(_, r)| r.center()).unwrap_or_else(|| panic!("no `{label}` in {texts:?}"))
-    };
-    let mut app = app();
-    let data = vectorcraft_format::base64_encode(&png(30, 30, 72.0));
-    app.run("file.place", json!({"name": "red.png", "dataBase64": data, "link": false})).unwrap();
-    let before = selected_image(&app).geometric_bounds().unwrap();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    click_label(&mut app, &ctx, "red.png");
-    for s in ["Replace…", "Go To Link", "Edit Original", "Update Link", "Placement Options…"] {
-        item(&mut app, &ctx, s);
-    }
-    let dir = Folder::new("ui-place-relink");
-    let other = dir.file("blue.png", &png(60, 30, 72.0));
-    let picked = other.clone();
-    app.services.pick_open = Some(Box::new(move |_: &crate::FilePick| Some(picked.clone())));
-    let p = item(&mut app, &ctx, "Replace…");
-    click_control(&mut app, &ctx, p);
-    let image = selected_image(&app);
-    let NodeKind::Image(im) = &image.kind else { panic!("an image") };
-    assert!(im.link.as_ref().is_some_and(|l| l.name() == "blue.png"), "relinked to the picked file");
-    let after = image.geometric_bounds().unwrap();
-    assert!((after.width() - before.width()).abs() < 1e-6 && (after.height() - before.height() / 2.0).abs() < 1e-6, "2:1, fitted: {after:?}");
-    assert!((after.center() - before.center()).hypot() < 1e-6, "centred where the old image was");
-    click_label(&mut app, &ctx, "blue.png");
-    let p = item(&mut app, &ctx, "Placement Options…");
-    click_control(&mut app, &ctx, p);
-    assert!(app.ui.dialog.is_some(), "Placement Options opens");
+/// The centre of the Control bar's control whose accessible name starts with `name`, read from the accessibility tree
+/// of one Control bar frame.
+fn control_named(app: &mut VectorcraftApp, ctx: &egui::Context, name: &str) -> Pos2 {
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, crate::tests_removeanchors::CONTROL_ROOM);
+    let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+    let out = crate::testing::part_frame(app, ctx, raw, crate::chrome::control_bar);
+    out.platform_output
+        .accesskit_update
+        .iter()
+        .flat_map(|u| u.nodes.iter())
+        .find_map(|(_, n)| {
+            let b = n.bounds().filter(|_| n.label().is_some_and(|l| l.starts_with(name)))?;
+            Some(egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32))
+        })
+        .unwrap_or_else(|| panic!("no control named {name}"))
 }
 
 #[test]
 fn the_control_bar_and_properties_trace_a_selected_image() {
-    use crate::panels::image_trace::{TRACE_BUTTON_W, selected_trace};
+    use crate::panels::image_trace::selected_trace;
     let selected_preset = |app: &VectorcraftApp| selected_trace(app).map(|t| t.0);
     use crate::tests_removeanchors::{at, click_control, control_frame, has, properties_frame};
     let mut app = app();
     let data = vectorcraft_format::base64_encode(&png(30, 30, 72.0));
     app.run("file.place", json!({"name": "red.png", "dataBase64": data, "link": false})).unwrap();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
+    let ctx = window(&app);
     let bar = control_frame(&mut app, &ctx, vec![]);
     for s in ["Embedded", "Unembed…", "Image Trace", "Mask", "Crop Image", "Opacity:"] {
         assert!(has(&bar, s), "{s}");
@@ -584,7 +410,8 @@ fn the_control_bar_and_properties_trace_a_selected_image() {
         assert!(has(&props, s), "Properties: {s}");
     }
     // The button's arrow lists the presets; choosing one traces the image with it.
-    click_control(&mut app, &ctx, at(&bar, "Image Trace") + vec2(TRACE_BUTTON_W / 2.0, 0.0));
+    let arrow = control_named(&mut app, &ctx, "Tracing Presets");
+    click_control(&mut app, &ctx, arrow);
     click_label(&mut app, &ctx, "6 Colors");
     assert_eq!(selected_preset(&app).as_deref(), Some("6 Colors"));
     // The button itself traces with the Default preset.
@@ -593,11 +420,12 @@ fn the_control_bar_and_properties_trace_a_selected_image() {
     assert_eq!(selected_preset(&app).as_deref(), Some("Default"));
     // An Image Trace object: its preset (another traces it again), view, the panel and Expand.
     let bar = control_frame(&mut app, &ctx, vec![]);
-    for s in ["Image Tracing", "Preset:", "Default", "View:", "Tracing Result", "Expand"] {
+    // A field's colon is drawn as a text run of its own, after its label.
+    for s in ["Image Tracing", "Preset", "Default", "View", "Tracing Result", "Expand"] {
         assert!(has(&bar, s), "{s}");
     }
     let props = properties_frame(&mut app, 260.0);
-    assert!(has(&props, "Release") && has(&props, "View:"));
+    assert!(has(&props, "Release") && has(&props, "View"));
     // Another view redraws it without tracing again.
     let traced = app.session.active().unwrap().selection.objects.clone();
     click_control(&mut app, &ctx, at(&bar, "Tracing Result"));
@@ -614,631 +442,251 @@ fn the_control_bar_and_properties_trace_a_selected_image() {
     assert!(selected_trace(&app).is_none() && g.children().unwrap().iter().all(|c| !matches!(c.kind, NodeKind::Image(_))), "expanded");
 }
 
-/// With the Control bar's Image Options group off, a selected image or Image Trace object shows
-/// neither its own controls nor Fill and Stroke in their place; its label and Opacity stay.
 #[test]
-fn the_image_options_group_holds_the_image_and_trace_controls() {
-    use crate::tests_removeanchors::{control_frame, has};
-    let mut app = app();
-    let data = vectorcraft_format::base64_encode(&png(30, 30, 72.0));
-    app.run("file.place", json!({"name": "red.png", "dataBase64": data, "link": false})).unwrap();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    let set = |app: &mut VectorcraftApp, on: bool| app.run("window.control.options", json!({"group": "imageOptions", "visible": on})).unwrap();
-    set(&mut app, false);
-    let bar = control_frame(&mut app, &ctx, vec![]);
-    for s in ["Unembed…", "Image Trace", "Crop Image", "Stroke:"] {
-        assert!(!has(&bar, s), "{s}: {bar:?}");
-    }
-    assert!(has(&bar, "Embedded") && has(&bar, "Opacity:"), "{bar:?}");
-    set(&mut app, true);
-    click_label(&mut app, &ctx, "Image Trace");
-    assert!(has(&control_frame(&mut app, &ctx, vec![]), "Expand"), "traced");
-    set(&mut app, false);
-    let bar = control_frame(&mut app, &ctx, vec![]);
-    for s in ["Preset:", "Expand", "Stroke:"] {
-        assert!(!has(&bar, s), "{s}: {bar:?}");
-    }
-    assert!(has(&bar, "Image Tracing") && has(&bar, "Opacity:"), "{bar:?}");
+fn links_tooltip_for_documents_and_images_says_what_link_off_gives_a_document() {
+    let mixed = crate::dialogs::place::link_tip(true, true);
+    let documents = mixed.lines().find(|l| l.contains("PDF")).unwrap_or_else(|| panic!("no line for PDF documents: {mixed}"));
+    assert!(documents.contains("one locked object") && documents.contains("editable copy"), "{mixed}");
+    // Images alone keep the image wording, with nothing about documents.
+    assert!(!crate::dialogs::place::link_tip(false, true).contains("locked object"));
 }
 
-#[test]
-fn the_control_bars_mask_clips_the_image_and_selects_the_clipping_path() {
-    let mut app = app();
-    let data = vectorcraft_format::base64_encode(&png(30, 30, 72.0));
-    let img = app.run("file.place", json!({"name": "red.png", "dataBase64": data, "link": false})).unwrap()["ids"][0].as_u64().unwrap();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    click_label(&mut app, &ctx, "Mask");
-    let st = app.session.active().unwrap();
-    let group = &st.doc.layers[0].children().unwrap()[0];
-    assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }));
-    let ids: Vec<u64> = group.children().unwrap().iter().map(|c| c.id.0).collect();
-    assert_eq!((ids[1], st.selection.objects.iter().map(|i| i.0).collect::<Vec<_>>()), (img, vec![ids[0]]));
-}
-
-#[test]
-fn a_vectorcraft_document_places_linked_and_edit_original_opens_it() {
-    let mut app = app();
-    // A one-artboard document with a rectangle.
+/// A one-artboard document with a rectangle, as `format` (`pdf` or `ai`).
+fn rectangle_file(format: &str) -> Vec<u8> {
     let mut src = Session::new();
     src.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
     src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
-    let bytes = vectorcraft_format::save_file(&src.active().unwrap().doc);
-    let dir = Folder::new("ui-place-document");
-    let path = dir.file("badge.vectorcraft", &bytes);
-    place_picked(&mut app, &path);
-    let d = app.ui.dialog.as_ref().expect("the Place dialog");
-    assert!(d.bool("link") && d.bool("__documents") && !d.bool("__others"), "Link on, for a document");
-    // Link's tooltip says what it does for a document.
-    assert!(crate::dialogs::place::link_tip(d).contains("editable copy"));
-    crate::dialogs::confirm(&mut app).unwrap();
-    let st = app.session.active().unwrap();
-    let id = st.selection.objects[0];
-    let vectorcraft_doc::NodeKind::PlacedDocument(p) = &st.doc.node(id).unwrap().kind else { panic!("not a placed document") };
-    assert_eq!(p.link.path, path);
-    // Edit Original opens the document in a new tab.
-    let tabs = app.session.documents().len();
-    app.run("links.editOriginal", json!({})).unwrap();
-    assert_eq!(app.session.documents().len(), tabs + 1);
-    assert_eq!(app.session.active().unwrap().path.as_deref(), Some(path.as_str()));
-    // A PNG keeps the image tooltip; a PNG and a document, both.
-    let pic = dir.file("pic.png", &png(10, 10, 72.0));
-    place_picked(&mut app, &pic);
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert!(!d.bool("__documents") && crate::dialogs::place::link_tip(d).contains("image file"));
-    app.ui.dialog = None;
-    let both = vec![pic.clone(), path.clone()];
-    app.services.pick_open_multi = Some(Box::new(move || both.clone()));
-    app.run("file.place", json!({})).unwrap();
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert!(crate::dialogs::place::link_tip(d).contains("VectorCraft documents"));
+    let r = src.execute("document.serialize", &json!({"format": format})).unwrap();
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
 }
 
 #[test]
-fn the_place_dialog_links_a_pdf_page_and_embeds_it_with_link_off() {
+fn a_document_placed_without_link_says_how_to_edit_its_clip_group() {
     let mut app = app();
-    let mut src = Session::new();
-    src.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
-    src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
-    let pdf = src.execute("document.serialize", &json!({"format": "pdf", "preserveEditing": false})).unwrap();
-    let dir = Folder::new("ui-place-pdf");
-    let path = dir.file("flyer.pdf", &vectorcraft_format::base64_decode(pdf["dataBase64"].as_str().unwrap()).unwrap());
-    // Link on (the default): one locked object, linked to the file.
-    place_picked(&mut app, &path);
-    let d = app.ui.dialog.as_ref().expect("the Place dialog");
-    assert!(d.bool("link") && d.bool("__documents") && !d.bool("__others"), "Link places it as one locked object");
-    assert!(crate::dialogs::place::link_tip(d).contains("locked object"));
-    crate::dialogs::confirm(&mut app).unwrap();
-    let st = app.session.active().unwrap();
-    let vectorcraft_doc::NodeKind::PlacedDocument(p) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("not a placed document") };
-    assert_eq!(p.link.path, path);
-    // Link off: the page's art is embedded.
-    place_picked(&mut app, &path);
-    app.ui.dialog.as_mut().unwrap().fields.insert("link".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
-    let st = app.session.active().unwrap();
-    assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().kind_label(), "Clip Group");
-}
-
-#[test]
-fn the_place_dialog_does_not_offer_a_postscript_ai_as_a_locked_object() {
-    let mut app = app();
-    let ps = b"%!PS-Adobe-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
-    let dir = Folder::new("ui-place-postscript");
-    let path = dir.file("legacy.ai", ps);
-    // file.place embeds a .ai saved without PDF compatibility, even with Link on.
-    let r = app.session.execute("file.place", &json!({"path": path, "link": true})).unwrap();
-    assert_eq!(r["linked"], json!(false), "{r}");
-    let st = app.session.active().unwrap();
-    assert!(!matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::PlacedDocument(_)));
-    // So Link's tooltip does not promise one locked object for it.
-    place_picked(&mut app, &path);
-    let d = app.ui.dialog.as_ref().expect("the Place dialog");
-    assert!(!d.bool("__documents") && d.bool("__others"), "{:?}", d.fields);
-    assert!(!crate::dialogs::place::link_tip(d).contains("locked object"));
-}
-
-/// Tool key `key` as the Control bar's Apply (Enter) and Cancel (Escape) send it.
-fn tool_key(app: &mut VectorcraftApp, key: vectorcraft_tools::ToolKey) {
-    let view = app.view_info();
-    let r = app.session.tool_key(key, vectorcraft_tools::Mods::default(), view);
-    crate::canvas::apply_requests(app, r);
-}
-
-/// #734: Crop Image shows a crop box on the image instead of cropping to the artboard at once (an
-/// image inside the artboard had nothing to cut); Apply crops to the box in one undo step, Cancel
-/// leaves the image whole, and both go back to the Selection tool.
-/// Holding Escape with the place cursor loaded discards one file for the press. The repeats discard
-/// no more and run no command bound to Escape.
-#[test]
-fn holding_escape_with_the_place_cursor_loaded_discards_one_file() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    app.run("shortcuts.set", json!({"id": "select.none", "shortcut": "Escape", "force": true})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let dir = Folder::new("ui-place-held-escape");
-    let paths: Vec<String> = ["held-a.png", "held-b.png", "held-c.png"].iter().map(|name| dir.file(name, &png(10, 10, 72.0))).collect();
-    app.run("file.place", json!({"paths": paths})).unwrap();
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(app.session.tool_options()["count"], 3);
-    let selected = app.session.active().unwrap().selection.objects.clone();
-    assert!(!selected.is_empty());
-    let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
-    frame(&mut app, &ctx, vec![], &[], false);
-    for repeat in 0..4 {
-        frame(&mut app, &ctx, vec![key(true)], &[], false);
-        assert_eq!(app.session.tool_options()["count"], 2, "repeat {repeat}: one file is discarded");
-        assert_eq!(app.session.active().unwrap().selection.objects, selected, "repeat {repeat}: no command ran");
+    let ctx = window(&app);
+    let dir = Folder::new("ui-place-clip-hint");
+    let ps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
+    let files = [dir.file("flyer.pdf", &rectangle_file("pdf")), dir.file("flyer.ai", &rectangle_file("ai")), dir.file("flyer.eps", ps)];
+    for path in &files {
+        app.status("");
+        place_picked(&mut app, &ctx, path);
+        answer(&mut app, &[("link", json!(false))]);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().kind_label(), "Clip Group", "{path}");
+        // A placed PDF page also notes that art past the page was clipped; the hint comes first.
+        let hint = app.ui.status == crate::placing::PLACED_CLIP_GROUP
+            || app
+                .ui
+                .status
+                .starts_with("Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with 1 note: ");
+        assert!(hint, "{path}: {}", app.ui.status);
     }
-    frame(&mut app, &ctx, vec![key(false)], &[], false);
-    frame(&mut app, &ctx, vec![key(true)], &[], false);
-    assert_eq!(app.session.tool_options()["count"], 1, "a new press discards the next file");
-}
-
-/// A command bound to Shift+Escape keeps repeating with the place cursor loaded, and no file is
-/// discarded.
-#[test]
-fn holding_a_chord_bound_to_a_command_repeats_it_with_the_place_cursor_loaded() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
-    app.run("shortcuts.set", json!({"id": "view.zoomIn", "shortcut": "Shift+Escape", "force": true})).unwrap();
-    let dir = Folder::new("ui-place-held-chord");
-    let paths: Vec<String> = ["chord-a.png", "chord-b.png"].iter().map(|name| dir.file(name, &png(10, 10, 72.0))).collect();
-    app.run("file.place", json!({"paths": paths})).unwrap();
-    crate::dialogs::confirm(&mut app).unwrap();
-    let modifiers = egui::Modifiers::SHIFT;
-    let press = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers };
-    frame(&mut app, &ctx, vec![], &[], false);
-    let mut zoom = app.view().unwrap().zoom;
-    for repeat in 0..3 {
-        frame(&mut app, &ctx, vec![press.clone()], &[], true);
-        assert!(app.view().unwrap().zoom > zoom, "repeat {repeat}: the command runs");
-        assert_eq!(app.session.tool_options()["count"], 2, "repeat {repeat}: no file is discarded");
-        zoom = app.view().unwrap().zoom;
-    }
-}
-
-#[test]
-fn crop_image_shows_a_box_that_apply_crops_to() {
-    use vectorcraft_tools::ToolKey;
-    let mut app = app();
-    let dir = Folder::new("ui-place-crop");
-    place_picked(&mut app, &dir.file("crop.png", &png(100, 50, 72.0)));
-    app.ui.dialog.as_mut().unwrap().fields.insert("link".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
-    let whole = selected_image(&app).geometric_bounds().unwrap();
-    assert!(crate::menus::enabled(&app, "ui.cropImage"));
-    app.run("ui.cropImage", json!({})).unwrap();
-    assert_eq!(app.session.tool_id(), "cropImage");
-    tool_key(&mut app, ToolKey::Escape);
-    assert_eq!(app.session.tool_id(), "selection");
-    assert_eq!(selected_image(&app).geometric_bounds(), Some(whole), "Cancel leaves it whole");
-    // The box set to the image's left half, as the Control bar's fields set it, then Apply.
-    app.run("ui.cropImage", json!({})).unwrap();
-    app.run("tool.setOption", json!({"key": "rect", "value": [whole.x0, whole.y0, whole.width() / 2.0, whole.height()]})).unwrap();
-    tool_key(&mut app, ToolKey::Enter);
-    assert_eq!(app.session.tool_id(), "selection");
-    let b = selected_image(&app).geometric_bounds().unwrap();
-    assert!(
-        (b.x0 - whole.x0).abs() < 1e-6 && (b.width() - whole.width() / 2.0).abs() < 1e-6 && (b.height() - whole.height()).abs() < 1e-6,
-        "{b:?} of {whole:?}"
-    );
-    app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(selected_image(&app).geometric_bounds(), Some(whole), "one undo step");
-    // Without an image selected there's nothing to crop.
-    app.run("select.none", json!({})).unwrap();
-    assert!(!crate::menus::enabled(&app, "ui.cropImage") && app.run("ui.cropImage", json!({})).is_err());
-}
-
-/// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
-/// decoded, as raster exports do.
-#[test]
-fn crop_and_rasterize_say_in_the_status_bar_when_an_image_could_not_be_decoded() {
-    const WARNING: &str = "an image couldn't be decoded and is missing from the picture";
-    // A PNG whose header reads but whose pixel data is cut short.
-    let mut app = app();
-    vectorcraft_testkit::fixtures::place_cut_png(&mut app.session, &png(100, 50, 72.0), json!({}));
-    let whole = selected_image(&app).geometric_bounds().unwrap();
-    app.run("ui.cropImage", json!({})).unwrap();
-    app.run("tool.setOption", json!({"key": "rect", "value": [whole.x0, whole.y0, whole.width() / 2.0, whole.height()]})).unwrap();
+    // The EPS file, placed last, has no notes: the hint alone.
+    assert_eq!(app.ui.status, crate::placing::PLACED_CLIP_GROUP);
+    // An image is selected with one click: no hint.
     app.status("");
-    tool_key(&mut app, vectorcraft_tools::ToolKey::Enter);
-    assert_eq!(app.ui.status, WARNING, "Crop Image's Apply");
-    // Undo puts the image back as placed; then Rasterize runs on it.
-    app.run("edit.undo", json!({})).unwrap();
-    app.status("");
-    app.run("object.rasterize", json!({"ppi": 72})).unwrap();
-    assert_eq!(app.ui.status, WARNING, "Rasterize");
+    place_picked(&mut app, &ctx, &dir.file("pic.png", &png(10, 10, 72.0)));
+    answer(&mut app, &[("link", json!(false))]);
+    assert_eq!(app.ui.status, "");
+    // With Link the document is one locked object: no hint either.
+    place_picked(&mut app, &ctx, &files[0]);
+    answer(&mut app, &[("link", json!(true))]);
+    assert!(app.ui.status.starts_with("Placed with 1 note: "), "{}", app.ui.status);
 }
 
-/// One headless frame of the whole window at `time` → how long the app asked to wait before the
-/// next one.
-fn frame_at(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> std::time::Duration {
-    // The app's background work (the link-watch look) runs on host time; drive it with this test's
-    // simulated seconds rather than the real monotonic clock, as the window loop would.
-    app.now_override = Some(time);
-    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), ..Default::default() };
-    let mut out = ctx.run_ui(raw, |ui| {
-        app.logic(ui.ctx());
-        app.ui(ui);
-    });
-    out.textures_delta.clear();
-    out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay)
+#[test]
+fn an_image_clipped_by_its_files_clipping_path_gives_no_clip_group_hint() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-clip-hint-image");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    let mut r = app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    assert!(crate::placing::in_clip_group(&app, &r), "{r}");
+    // The same clip group, named as an image's by the reply (a PSD or DCS file's clipping path).
+    r["image"] = json!(r["ids"][0]);
+    assert!(!crate::placing::in_clip_group(&app, &r), "{r}");
 }
 
-/// The window sits idle for `secs` from `*time` (a frame now, then only the frames the app asks
-/// for) or until `done` → whether it was.
-fn idle(app: &mut VectorcraftApp, ctx: &egui::Context, time: &mut f64, secs: f64, done: &dyn Fn(&VectorcraftApp) -> bool) -> bool {
-    let end = *time + secs;
-    loop {
-        let wait = frame_at(app, ctx, *time);
-        if done(app) {
-            return true;
-        }
-        let next = *time + wait.as_secs_f64().max(1.0 / 60.0);
-        if next > end {
-            *time = end;
-            return false;
-        }
-        // The look runs on a worker thread, in real time: the clock waits for it to finish, else a
-        // busy machine's slow look outlasts the simulated seconds and the test fails at random.
-        if app.session.link_scan.is_some() {
-            app.session.wait_link_scan();
-            continue;
-        }
-        *time = next;
-    }
-}
-
-/// A file placed into a document whose last look found no links, then changed by another app
-/// while the window sits idle in the background, follows Update Links: Automatically: the app
-/// wakes itself to see the new link before the change, so the change isn't taken for the file as
-/// first seen.
-/// The text of the one selected type object.
-fn selected_text(app: &VectorcraftApp) -> String {
+#[test]
+fn template_art_placed_from_a_document_gives_no_clip_group_hint() {
+    let mut app = app();
+    let ctx = window(&app);
+    let dir = Folder::new("ui-place-clip-hint-template");
+    place_picked(&mut app, &ctx, &dir.file("flyer.pdf", &rectangle_file("pdf")));
+    answer(&mut app, &[("link", json!(false)), ("template", json!(true))]);
     let st = app.session.active().unwrap();
-    let NodeKind::Text(t) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("not type") };
-    t.plain_text()
-}
-
-/// The kind of the open dialog, if any.
-fn dialog_kind(app: &VectorcraftApp) -> Option<&str> {
-    app.ui.dialog.as_ref().map(|d| d.kind.as_str())
-}
-
-const NOTES: &[u8] = b"one\r\ntwo\r\n\r\nthree\r\n";
-
-/// A DXF drawing of one 100 × 50 line.
-const LINE_DXF: &[u8] = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n50\n0\nENDSEC\n0\nEOF\n";
-
-#[test]
-fn show_import_options_is_a_place_option_saved_with_the_preferences() {
-    let mut app = app();
-    let dir = Folder::new("ui-place-show-import-options");
-    let notes = dir.file("notes.txt", NOTES);
-    app.run("file.place", json!({"paths": [notes]})).unwrap();
-    let d = app.ui.dialog.as_ref().expect("the Place dialog");
-    assert!(d.bool("showImportOptions"), "on by default");
-    let text = crate::tests_labels::painted_text(&mut app, |app, ui| crate::dialogs::show(app, ui.ctx()));
-    assert!(text.contains("Show Import Options"), "{text}");
-    // On: the text file asks for its import options first.
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    app.ui.dialog = None;
-    // Off: it is placed at once, and the next Place dialog starts off.
-    app.run("file.place", json!({"paths": [notes]})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("showImportOptions".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(dialog_kind(&app), None);
-    assert!(selected_text(&app).contains("three"));
-    assert!(!app.ui.place_import_options);
-    app.run("file.place", json!({"paths": [notes]})).unwrap();
-    assert!(!app.ui.dialog.as_ref().unwrap().bool("showImportOptions"), "remembered");
-    // `showImportOptions` given with `paths` sets the dialog's checkbox.
-    app.run("file.place", json!({"paths": [notes], "showImportOptions": true})).unwrap();
-    assert!(app.ui.dialog.as_ref().unwrap().bool("showImportOptions"));
-    // Saved with the preferences; older preferences without it start on.
-    let saved = serde_json::to_value(&app.ui).unwrap();
-    assert_eq!(saved["place_import_options"], false);
-    let old: crate::UiState = serde_json::from_value(json!({"place_link": false})).unwrap();
-    assert!(old.place_import_options && old.text_import.is_null());
-}
-
-#[test]
-fn with_show_import_options_off_a_file_takes_the_options_confirmed_last() {
-    let mut app = app();
-    let b64 = vectorcraft_format::base64_encode;
-    // Nothing confirmed yet: file.place's defaults.
-    app.run("file.place", json!({"name": "a.txt", "dataBase64": b64(NOTES), "showImportOptions": false})).unwrap();
-    assert_eq!(dialog_kind(&app), None);
-    let plain = selected_text(&app);
-    // Text Import Options remembers what it confirmed, and the next text file starts from it.
-    app.run("file.place", json!({"name": "b.txt", "dataBase64": b64(NOTES)})).unwrap();
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    for k in ["removeLineReturns", "removeParagraphReturns", "replaceSpaces"] {
-        app.ui.dialog.as_mut().unwrap().fields.insert(k.into(), json!(true));
-    }
-    app.ui.dialog.as_mut().unwrap().fields.insert("spaces".into(), json!(4));
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(selected_text(&app), "one two\nthree");
-    assert_ne!(plain, "one two\nthree");
-    app.run("file.place", json!({"name": "c.txt", "dataBase64": b64(NOTES)})).unwrap();
-    let d = app.ui.dialog.as_ref().unwrap();
-    assert!(d.bool("removeLineReturns") && d.bool("replaceSpaces"));
-    assert_eq!(d.f64("spaces", 0.0), 4.0);
-    app.ui.dialog = None;
-    app.run("file.place", json!({"name": "d.txt", "dataBase64": b64(NOTES), "showImportOptions": false})).unwrap();
-    assert_eq!((dialog_kind(&app), selected_text(&app).as_str()), (None, "one two\nthree"));
-    // A DXF drawing: placed without asking, with the fit chosen last.
-    let width = |app: &VectorcraftApp| {
-        let st = app.session.active().unwrap();
-        st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap().width()
-    };
-    app.run("file.place", json!({"name": "line.dxf", "dataBase64": b64(LINE_DXF), "showImportOptions": false})).unwrap();
-    assert_eq!(dialog_kind(&app), None);
-    let unfitted = width(&app);
-    app.ui.dxf_import = json!({"fit": true});
-    app.run("file.place", json!({"name": "line.dxf", "dataBase64": b64(LINE_DXF), "showImportOptions": false})).unwrap();
-    assert_eq!(dialog_kind(&app), None);
-    assert!(width(&app) > unfitted + 1.0, "fitted: {} vs {unfitted}", width(&app));
-    app.run("file.place", json!({"name": "line.dxf", "dataBase64": b64(LINE_DXF)})).unwrap();
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::dxf_import::KIND), "on: it asks");
-    app.ui.dialog = None;
-    // A PDF with several pages: its first page, without asking.
-    let pages = [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(300.0, 100.0, "1 0 0 rg 0 0 30 30 re f")];
-    let two = pdf(&pages, None);
-    app.run("file.place", json!({"name": "two.pdf", "dataBase64": b64(&two), "showImportOptions": false})).unwrap();
-    assert_eq!(dialog_kind(&app), None);
-    assert!((width(&app) - 100.0).abs() < 0.01, "page 1: {}", width(&app));
-    // An encrypted PDF still asks for its password, and then places its first page.
-    let locked = pdf(&pages, Some("pw"));
-    app.run("file.place", json!({"name": "locked.pdf", "dataBase64": b64(&locked), "showImportOptions": false})).unwrap();
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.bool("__locked")), Some(true));
-    app.ui.dialog.as_mut().unwrap().fields.insert("password".into(), json!("pw"));
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(dialog_kind(&app), None, "no page to pick");
-    assert!((width(&app) - 100.0).abs() < 0.01, "page 1: {}", width(&app));
-    // Given `page`, it asks for the password and places that page.
-    app.run("file.place", json!({"name": "locked.pdf", "dataBase64": b64(&locked), "page": 2, "showImportOptions": false})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("password".into(), json!("pw"));
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!((width(&app) - 300.0).abs() < 0.01, "page 2: {}", width(&app));
-    // A page past the last one is refused once the file is unlocked, not placed as another page.
-    app.run("file.place", json!({"name": "locked.pdf", "dataBase64": b64(&locked), "page": 9, "showImportOptions": false})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("password".into(), json!("pw"));
-    assert!(crate::dialogs::confirm(&mut app).is_err());
-    app.ui.dialog = None;
-    // A value that is not true or false is refused, and nothing is placed.
-    let before = app.session.active().unwrap().history.undo.len();
-    for bad in [json!("no"), json!(0)] {
-        let e = app.run("file.place", json!({"name": "e.txt", "dataBase64": b64(NOTES), "showImportOptions": bad})).unwrap_err();
-        assert!(e.contains("`showImportOptions` must be true or false"), "{e}");
-    }
-    assert_eq!((dialog_kind(&app), app.session.active().unwrap().history.undo.len()), (None, before));
-}
-
-#[test]
-fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options_is_on() {
-    let mut app = app();
-    let dir = Folder::new("ui-place-cursor-import-options");
-    let a = dir.file("a.png", &png(10, 10, 72.0));
-    let notes = dir.file("notes.txt", NOTES);
-    let click = json!({"path": notes, "rect": [10, 10, 200, 100]});
-    // On: a click on the text file asks for its import options, and OK places it in the rect.
-    app.run("file.place", json!({"paths": [a, notes]})).unwrap();
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(app.session.tool_options()["count"], 2);
-    crate::place::place_from_cursor(&mut app, &click);
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__params"]["rect"], json!([10, 10, 200, 100]));
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert!(selected_text(&app).contains("three"));
-    // A click on a PDF places the page chosen at its own size, centered where the click put the
-    // first page; a drag keeps its box.
-    let pages = [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(300.0, 100.0, "1 0 0 rg 0 0 30 30 re f")];
-    let two = dir.file("two.pdf", &pdf(&pages, None));
-    app.run("file.place", json!({"paths": [a, two]})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("link".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
-    crate::place::place_from_cursor(&mut app, &json!({"path": two, "link": false, "rect": [10, 10, 100, 100]}));
-    assert_eq!(dialog_kind(&app), Some("importPdf"));
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__place"], json!({"link": false, "at": [60.0, 60.0]}));
-    app.ui.dialog.as_mut().unwrap().fields.insert("page".into(), json!(2));
-    crate::dialogs::confirm(&mut app).unwrap();
+    assert!(st.selection.objects.is_empty(), "template art is locked and not selected");
+    assert!(app.ui.status.starts_with("Placed with 1 note: "), "{}", app.ui.status);
+    // A linked template document embedded later stays on its locked layer: no hint either.
+    let path = dir.file("linked.pdf", &rectangle_file("pdf"));
+    let r = app.run("file.place", json!({"path": path, "link": true, "template": true})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id]);
     let st = app.session.active().unwrap();
-    let b = st.doc.node(st.selection.objects[0]).unwrap().geometric_bounds().unwrap();
-    assert_eq!((b.width().round(), b.center()), (300.0, vectorcraft_geom::Point::new(60.0, 60.0)));
-    crate::place::place_from_cursor(&mut app, &json!({"path": two, "link": false, "rect": [10, 10, 50, 50]}));
-    assert_eq!(app.ui.dialog.as_ref().unwrap().fields["__place"]["rect"], json!([10, 10, 50, 50]));
-    app.ui.dialog = None;
-    // Off: the cursor's files are placed at once, with the options confirmed last.
-    app.run("file.place", json!({"paths": [a, notes]})).unwrap();
-    app.ui.dialog.as_mut().unwrap().fields.insert("showImportOptions".into(), json!(false));
-    crate::dialogs::confirm(&mut app).unwrap();
-    assert_eq!(app.session.tool_options()["count"], 2);
-    crate::place::place_from_cursor(&mut app, &click);
-    assert_eq!(dialog_kind(&app), None);
-    assert!(selected_text(&app).contains("three"));
-    // A cursor loaded by file.place.queue places at once, as before.
-    app.run("file.place", json!({"paths": [a, notes]})).unwrap();
-    crate::dialogs::confirm(&mut app).unwrap();
-    app.run("file.place.queue", json!({"paths": [a, notes]})).unwrap();
-    crate::place::place_from_cursor(&mut app, &click);
-    assert_eq!(dialog_kind(&app), None);
+    assert_eq!(st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind_label(), "Clip Group");
+    assert_eq!(app.ui.status, "Embedded 1 linked file");
 }
 
-/// A cursor loaded again after the Place dialog loaded it with Show Import Options on (a queue set
-/// on the Place tool) places its files at once.
 #[test]
-fn a_place_cursor_loaded_again_no_longer_asks_for_import_options() {
+fn embedding_a_placed_document_says_how_to_edit_its_clip_group() {
     let mut app = app();
-    let dir = Folder::new("ui-place-cursor-reloaded");
+    let dir = Folder::new("ui-embed-clip-hint");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    let r = app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind_label(), "Clip Group");
+    assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{}", app.ui.status);
+    // Break Link expands a placed document the same way.
+    let r = app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    crate::panels::links::break_link(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
+    assert!(app.ui.status.starts_with("Broke 1 link; placed art is in a clip group"), "{}", app.ui.status);
+    // A linked image becomes an embedded image, not a clip group.
+    let png = dir.file("pic.png", &png(10, 10, 72.0));
+    let r = app.run("file.place", json!({"path": png, "link": true})).unwrap();
+    crate::panels::links::embed_images(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
+    assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Partial success keeps both the unreadable-file warning and the editing instructions.
+fn embedding_with_missing_links(break_link: bool) {
+    for template in [false, true] {
+        for documents in 0..=2 {
+            let mut app = app();
+            let dir = Folder::new("ui-embed-partial-clip-hint");
+            let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+            let mut ids = Vec::new();
+            for _ in 0..documents {
+                let r = app.run("file.place", json!({"path": path, "link": true, "template": template})).unwrap();
+                ids.push(r["ids"][0].as_u64().unwrap());
+            }
+            let image = dir.file("missing.png", &png(10, 10, 72.0));
+            let r = app.run("file.place", json!({"path": image, "link": true})).unwrap();
+            let missing = r["ids"][0].as_u64().unwrap();
+            // A saved preview with its original file unavailable.
+            app.session
+                .edit("Use preview", |doc, _| {
+                    let NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(missing)).unwrap().kind else { panic!("image") };
+                    let key = im.key.clone();
+                    let blob = doc.images.get_mut(&key).unwrap();
+                    blob.proxy = Some(blob.bytes.clone());
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::remove_file(&image).unwrap();
+            ids.push(missing);
+            if break_link {
+                crate::panels::links::break_link(&mut app, ids.clone());
+            } else {
+                crate::panels::links::embed_images(&mut app, ids.clone());
+            }
+            let status = &app.ui.status;
+            let verb = if break_link { "Broke" } else { "Embedded" };
+            assert!(status.starts_with(&format!("{verb} {documents} ")) && status.contains("relink"), "{status}");
+            assert!(status.contains("1 missing") || status.contains("1 can't be read"), "{status}");
+            assert_eq!(status.contains("Object › Clipping Mask › Release"), documents > 0 && !template, "{status}");
+            assert_eq!(status.contains("double-click"), documents > 0 && !template, "{status}");
+            for id in ids.iter().take(documents) {
+                assert_eq!(crate::placing::editable_clip_group(&app.session.active().unwrap().doc, vectorcraft_doc::NodeId(*id)), !template);
+            }
+            let info = app.run("links.info", json!({"id": missing})).unwrap();
+            assert_eq!(info["status"], "missing", "{info}");
+            // A command error must remain an error, without successful-placement guidance.
+            if break_link {
+                crate::panels::links::break_link(&mut app, vec![u64::MAX]);
+            } else {
+                crate::panels::links::embed_images(&mut app, vec![u64::MAX]);
+            }
+            assert!(app.ui.status.contains("not an image or a placed document"), "{}", app.ui.status);
+            assert!(!app.ui.status.contains("double-click"), "{}", app.ui.status);
+        }
+    }
+}
+
+#[test]
+fn embedding_documents_keeps_clip_group_guidance_when_some_links_are_missing() {
+    embedding_with_missing_links(false);
+}
+
+#[test]
+fn breaking_links_keeps_clip_group_guidance_when_some_links_are_missing() {
+    embedding_with_missing_links(true);
+}
+
+/// Notes retain their count and full hover details alongside both editing instructions.
+#[test]
+fn placed_clip_group_notes_keep_release_guidance_and_hover_details() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-notes-clip-hint");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    for linked in [false, true] {
+        let mut r = app.run("file.place", json!({"path": path, "link": linked})).unwrap();
+        for notes in [vec!["First note"], vec!["First note", "Second note"]] {
+            r["warnings"] = json!(notes);
+            crate::placing::Placed::of(&app, &r).report(&mut app);
+            assert_eq!(app.ui.status.contains("Object › Clipping Mask › Release"), !linked, "{}", app.ui.status);
+            assert_eq!(app.ui.status.contains("double-click"), !linked, "{}", app.ui.status);
+            assert!(app.ui.status.contains(&format!("with {} note", notes.len())), "{}", app.ui.status);
+            assert!(app.ui.status.ends_with(": First note"), "{}", app.ui.status);
+            assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.into_iter().map(str::to_string).collect())));
+        }
+    }
+}
+
+/// A PDF the place cursor places embedded without asking takes the Import PDF Text As preference.
+#[test]
+fn the_place_cursors_embedded_pdf_takes_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{first_extra, pdf_with};
+    let mut app = app();
+    let dir = Folder::new("ui-place-cursor-pdf-text");
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let one = dir.file("one.pdf", &pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], None));
     let a = dir.file("a.png", &png(10, 10, 72.0));
-    let notes = dir.file("notes.txt", NOTES);
-    app.run("file.place", json!({"paths": [a, notes]})).unwrap();
-    crate::dialogs::confirm(&mut app).unwrap();
-    let entries: Vec<Value> = [(&a, "a.png"), (&notes, "notes.txt")]
-        .iter()
-        .map(|(path, name)| json!({"params": {"path": path}, "name": name, "width": 190, "height": 90}))
-        .collect();
-    assert_eq!(app.session.tool_id(), "place");
-    app.run("tool.setOption", json!({"values": {"queue": {"entries": entries}}})).unwrap();
-    crate::place::place_from_cursor(&mut app, &json!({"path": notes, "rect": [10, 10, 190, 90]}));
-    assert_eq!(dialog_kind(&app), None);
-    assert!(selected_text(&app).contains("three"));
-}
-
-/// The import options a click of a cursor loaded within automation roots asks for place within
-/// those roots when OK is pressed, by the person at the keyboard too: a file outside them is not
-/// read. One inside them is placed.
-#[test]
-fn the_import_options_a_place_cursor_asks_for_place_within_its_roots() {
-    use vectorcraft_engine::file_access::{AutomationRoots, confine, unconfined};
-    let mut app = app();
-    let dir = Folder::new("ui-place-cursor-ask-roots");
-    std::fs::create_dir_all(dir.join("in")).unwrap();
-    let a = dir.file("in/a.png", &png(10, 10, 72.0));
-    let notes = dir.file("in/notes.txt", NOTES);
-    let pages = [PdfPage::new(100.0, 100.0, "0 g 0 0 10 10 re f"), PdfPage::new(300.0, 100.0, "1 0 0 rg 0 0 30 30 re f")];
-    let two = dir.file("in/two.pdf", &pdf(&pages, None));
-    let outside_notes = dir.file("outside.txt", NOTES);
-    let outside_pdf = dir.file("outside.pdf", &pdf(&pages, None));
-    let roots = AutomationRoots::new(&[&dir.join("in")], &[]).unwrap();
-    confine(roots.as_ref(), || {
-        app.run("file.place", json!({"paths": [a, notes, two]})).unwrap();
-        app.ui.dialog.as_mut().unwrap().fields.insert("link".into(), json!(false));
-        crate::dialogs::confirm(&mut app).unwrap();
-    });
-    assert_eq!(app.session.tool_options()["count"], 3);
-    let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
-    let before = undo(&app);
-    // The text file's OK, its params naming a file outside the roots: nothing is placed.
-    unconfined(|| crate::place::place_from_cursor(&mut app, &json!({"path": notes, "rect": [10, 10, 200, 100]})));
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    app.ui.dialog.as_mut().unwrap().fields.get_mut("__params").unwrap()["path"] = json!(outside_notes);
-    let _ = unconfined(|| crate::dialogs::confirm(&mut app));
-    assert_eq!(undo(&app), before, "the text file outside the roots");
-    // The PDF's OK, its file outside the roots: nothing is placed.
-    unconfined(|| crate::place::place_from_cursor(&mut app, &json!({"path": two, "link": false, "rect": [10, 10, 100, 100]})));
-    assert_eq!(dialog_kind(&app), Some("importPdf"));
-    app.ui.dialog.as_mut().unwrap().fields.insert("path".into(), json!(outside_pdf));
-    let _ = unconfined(|| crate::dialogs::confirm(&mut app));
-    assert_eq!(undo(&app), before, "the PDF outside the roots");
-    app.ui.dialog = None;
-    // A caller with roots of its own confirms within those: the file in the cursor's roots but
-    // outside the caller's is not placed.
-    std::fs::create_dir_all(dir.join("b")).unwrap();
-    let narrower = AutomationRoots::new(&[&dir.join("b")], &[]).unwrap();
-    unconfined(|| crate::place::place_from_cursor(&mut app, &json!({"path": notes, "rect": [10, 10, 200, 100]})));
-    let _ = confine(narrower.as_ref(), || crate::dialogs::confirm(&mut app));
-    assert_eq!(undo(&app), before, "outside the caller's roots");
-    // The text file inside the roots is placed.
-    unconfined(|| crate::place::place_from_cursor(&mut app, &json!({"path": notes, "rect": [10, 10, 200, 100]})));
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    unconfined(|| crate::dialogs::confirm(&mut app)).unwrap();
-    assert!(selected_text(&app).contains("three"));
-    // Once the cursor is loaded again, the earlier click's import options place nothing.
-    let after = undo(&app);
-    unconfined(|| crate::place::place_from_cursor(&mut app, &json!({"path": notes, "rect": [10, 10, 200, 100]})));
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    app.run("file.place.queue", json!({"paths": [a]})).unwrap();
-    assert!(unconfined(|| crate::dialogs::confirm(&mut app)).is_err());
-    assert_eq!(undo(&app), after);
-    // So do those of a click before a queue set on the Place tool.
-    confine(roots.as_ref(), || {
-        app.run("file.place", json!({"paths": [a, notes]})).unwrap();
-        crate::dialogs::confirm(&mut app).unwrap();
-    });
-    unconfined(|| crate::place::place_from_cursor(&mut app, &json!({"path": notes, "rect": [10, 10, 200, 100]})));
-    assert_eq!(dialog_kind(&app), Some(crate::dialogs::text_import::KIND));
-    let entry = json!({"params": {"path": a}, "name": "a.png", "width": 10, "height": 10});
-    app.run("tool.setOption", json!({"values": {"queue": {"entries": [entry]}}})).unwrap();
-    let saved = app.ui.dialog.clone();
-    assert!(unconfined(|| crate::dialogs::confirm(&mut app)).is_err());
-    assert_eq!(undo(&app), after);
-    // Also when confirmed by a caller with roots that hold the file.
-    app.ui.dialog = saved;
-    assert!(confine(roots.as_ref(), || crate::dialogs::confirm(&mut app)).is_err());
-    assert_eq!(undo(&app), after);
-}
-
-#[test]
-fn a_file_placed_while_idle_follows_its_changes() {
-    let mut app = app();
-    // Every frame renders on this thread, however long it takes: a frame finished by the render
-    // worker during the idle frames asks for a repaint.
-    app.canvas.worker_started = true;
-    app.run("prefs.set", json!({"key": "updateLinks", "value": "automatically"})).unwrap();
-    let ctx = egui::Context::default();
-    let mut time = 0.0;
-    idle(&mut app, &ctx, &mut time, 3.0, &|_| false);
-    // A look finds the new document without links: no wakes of its own for it.
-    assert_eq!(frame_at(&mut app, &ctx, time), std::time::Duration::MAX, "{:?}", ctx.repaint_causes());
-    // Half a second later, before the next look is due, a file is placed. The place itself is a
-    // frame (as any command); then nothing happens for 3 s.
-    time += 0.5;
-    let dir = Folder::new("ui-place-idle-watch");
-    let path = dir.file("idle-watch.png", &png(40, 30, 72.0));
-    app.run("file.place", json!({"path": path})).unwrap();
-    let id = app.session.active().unwrap().selection.objects[0];
-    idle(&mut app, &ctx, &mut time, 3.0, &|_| false);
-    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let changed = png(60, 30, 72.0);
-    std::fs::write(&path, &changed).unwrap();
-    // The rewritten file is dated 2 s later, however fast it was written.
-    let later = std::fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(2));
-    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(later).unwrap();
-    let hash = vectorcraft_doc::links::hash_bytes(&changed);
-    let updated = |app: &VectorcraftApp| {
-        let st = app.session.active().unwrap();
-        matches!(&st.doc.node(id).unwrap().kind, NodeKind::Image(im) if im.link.as_ref().and_then(|l| l.hash.as_deref()) == Some(hash.as_str()))
+    // (type objects, paths and compound paths)
+    let count = |app: &VectorcraftApp| {
+        let (mut types, mut paths) = (0, 0);
+        app.session.active().unwrap().doc.walk(|node| {
+            types += usize::from(matches!(node.kind, NodeKind::Text(_)));
+            paths += usize::from(matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        });
+        (types, paths)
     };
-    assert!(idle(&mut app, &ctx, &mut time, 10.0, &updated), "the changed file was never read again");
+    for (pref, want) in [("outlines", 0), ("text", 1)] {
+        let before = count(&app);
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": pref})).unwrap();
+        app.run("file.place.queue", json!({"paths": [a, one]})).unwrap();
+        crate::place::place_from_cursor(&mut app, &json!({"path": one, "link": false, "rect": [10, 10, 110, 110]}));
+        assert_eq!(dialog_kind(&app), None, "{pref}");
+        let (types, paths) = count(&app);
+        assert_eq!(types, want, "{pref}");
+        if want == 0 {
+            assert!(paths > before.1, "outlines: the glyphs are placed as paths");
+        }
+    }
 }
 
-/// A look whose worker ended without stamps is cleared: the app stops asking for a frame every
-/// 100 ms, and the next look, on schedule, reads a changed file again.
 #[test]
-fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
+fn spot_psd_links_still_offer_embed() {
+    use crate::place::{LinkAction, SeveralImages, is_dcs_image};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let dir = Folder::new("spot-psd-embed");
+    let path = dir.file("art.png", &png(1, 1, 72.0));
     let mut app = app();
-    // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
-    app.canvas.worker_started = true;
-    app.run("prefs.set", json!({"key": "updateLinks", "value": "automatically"})).unwrap();
-    let dir = Folder::new("ui-place-stopped-watch");
-    let path = dir.file("stopped-watch.png", &png(40, 30, 72.0));
-    app.run("file.place", json!({"path": path})).unwrap();
-    let id = app.session.active().unwrap().selection.objects[0];
-    let ctx = egui::Context::default();
-    let mut time = 0.0;
-    idle(&mut app, &ctx, &mut time, 3.0, &|_| false);
-    // A look that is due starts in this frame and is applied in the next one, at the same time.
-    time += 3.0;
-    frame_at(&mut app, &ctx, time);
-    app.session.wait_link_scan();
-    frame_at(&mut app, &ctx, time);
-    assert!(app.session.link_scan.is_none());
-    let scan = vectorcraft_engine::link_watch::LinkScan::default();
-    scan.2.store(true, std::sync::atomic::Ordering::SeqCst);
-    app.session.link_scan = Some(scan);
-    // Half a second later, before the next look is due.
-    time += 0.5;
-    let wait = frame_at(&mut app, &ctx, time);
-    assert!(app.session.link_scan.is_none(), "the look ended");
-    assert!(wait > std::time::Duration::from_millis(100), "{wait:?}: {:?}", ctx.repaint_causes());
-    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
-    let changed = png(60, 30, 72.0);
-    std::fs::write(&path, &changed).unwrap();
-    // The rewritten file is dated 2 s later, however fast it was written.
-    let later = std::fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(2));
-    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(later).unwrap();
-    let hash = vectorcraft_doc::links::hash_bytes(&changed);
-    let updated = |app: &VectorcraftApp| {
-        let st = app.session.active().unwrap();
-        matches!(&st.doc.node(id).unwrap().kind, NodeKind::Image(im) if im.link.as_ref().and_then(|l| l.hash.as_deref()) == Some(hash.as_str()))
-    };
-    assert!(idle(&mut app, &ctx, &mut time, 10.0, &updated), "the changed file was never read again");
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let r = app.run("file.place", json!({"path":path,"link":true})).unwrap();
+        ids.push(r["ids"][0].as_u64().unwrap());
+    }
+    let plates = Separated::new(1, 1, vec![InkPlate { name: "Test Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![255] }]).unwrap();
+    let st = app.session.doc_mut().unwrap();
+    let NodeKind::Image(im) = &st.doc.node(vectorcraft_doc::NodeId(ids[0])).unwrap().kind else { panic!("placed image") };
+    let key = im.key.clone();
+    Arc::make_mut(&mut st.doc).images.insert(key, vectorcraft_doc::ImageBlob::psd_separated_tiff(&plates, None, None, None).unwrap());
+    app.run("select.set", json!({"ids":ids})).unwrap();
+    assert!(LinkAction::shown(true, is_dcs_image(&app, ids[0])).contains(&LinkAction::Embed));
+    let selected = SeveralImages::selected(&app).unwrap();
+    assert_eq!(selected.linked, ids);
+    assert!(selected.shown(&app).contains(&LinkAction::Embed));
 }

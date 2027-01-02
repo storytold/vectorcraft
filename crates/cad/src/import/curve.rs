@@ -4,11 +4,13 @@
 //! Curves are built in drawing units with tolerances relative to their own size, so they keep
 //! their accuracy at any scale the drawing is imported at.
 
+use craft_geom::{Affine, Point};
 use kurbo::{Arc, BezPath, Shape, Vec2};
-use vectorcraft_geom::{Affine, Point};
 
 /// Arcs are approximated to within this fraction of their radius.
 const ARC_TOLERANCE: f64 = 1e-6;
+/// How many Bézier pieces a whole circle or ellipse becomes at [`ARC_TOLERANCE`].
+pub(crate) const FULL_TURN_PIECES: usize = 11;
 /// Splines are approximated to within this fraction of their control polygon's size.
 const SPLINE_TOLERANCE: f64 = 1e-6;
 /// The most Bézier pieces one spline span may become.
@@ -282,7 +284,7 @@ pub(crate) fn through(pts: &[Point], closed: bool) -> Option<BezPath> {
 }
 
 /// `bp`'s bounds, when it has any finite extent.
-pub(crate) fn bounds(bp: &BezPath) -> Option<vectorcraft_geom::Rect> {
+pub(crate) fn bounds(bp: &BezPath) -> Option<craft_geom::Rect> {
     if bp.elements().is_empty() {
         return None;
     }
@@ -381,6 +383,17 @@ mod tests {
             let (p, _) = eval(&hs, f64::from(i) / 20.0).unwrap();
             let near = bp.segments().map(|s| kurbo::ParamCurveNearest::nearest(&s, p, 1e-9).distance_sq.sqrt()).fold(f64::MAX, f64::min);
             assert!(near < 0.01, "error {near}");
+        }
+    }
+
+    #[test]
+    fn a_whole_circle_or_ellipse_has_the_pieces_its_constant_says() {
+        let curves = |bp: BezPath| bp.elements().iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count();
+        let tau = std::f64::consts::TAU;
+        for radius in [0.01, 1.0, 5000.0] {
+            assert_eq!(curves(arc(Point::new(3.0, 4.0), radius, 0.0, tau).unwrap()), FULL_TURN_PIECES, "a circle of radius {radius}");
+            let frame = Affine::new([radius, 0.0, 0.0, radius / 3.0, 3.0, 4.0]);
+            assert_eq!(curves(ellipse(frame, 0.0, tau).unwrap()), FULL_TURN_PIECES, "an ellipse of radius {radius}");
         }
     }
 

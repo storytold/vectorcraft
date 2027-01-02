@@ -1,0 +1,1 @@
+When Import Custom Dictionary (`text.spelling.importDictionary`) rejects a word list because it contains an invalid word, the error gives that word's line number in the file, counting blank lines. The 10,000-word limit still counts only nonblank lines.

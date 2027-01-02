@@ -2,7 +2,15 @@
 
 use crate::justify::Flex;
 use crate::shape::SGlyph;
-pub(crate) use craft_text::composer::{Breakpoint, Exhausted, Measure, Params};
+pub(crate) use craft::text::composer::{CustomSpacing, DetailedBreakpoint as Breakpoint, DetailedParams as Params, Exhausted, Measure};
+use craft::text::composer::{Flexibility, Glyph, Spacing, SpacingFlex};
+
+fn spacing<'a>((flex, custom): (&'a [Flex], &'a [CustomSpacing])) -> Spacing<'a, Flex> {
+    let spacing = Spacing::new(flex, custom);
+    #[cfg(test)]
+    let spacing = spacing.with_candidate_callback(|| crate::layout::count_layout_work(1));
+    spacing
+}
 
 pub(crate) fn compose(
     g: &[SGlyph],
@@ -10,10 +18,10 @@ pub(crate) fn compose(
     start: &dyn Fn(usize) -> f64,
     end: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
-    flex: &[Flex],
+    flex: (&[Flex], &[CustomSpacing]),
     params: &Params,
 ) -> Option<Vec<(usize, bool)>> {
-    craft_text::composer::compose(g, width, start, end, cands, flex, params)
+    craft::text::composer::compose_detailed(g, width, start, end, cands, spacing(flex), params)
 }
 
 pub(crate) fn compose_with<M: Measure>(
@@ -22,29 +30,38 @@ pub(crate) fn compose_with<M: Measure>(
     start: &dyn Fn(usize) -> f64,
     end: &dyn Fn(usize) -> f64,
     cands: &[Breakpoint],
-    flex: &[Flex],
+    flex: (&[Flex], &[CustomSpacing]),
     params: &Params,
 ) -> Option<Vec<(usize, bool)>> {
-    craft_text::composer::compose_with(g, measure, start, end, cands, flex, params)
+    craft::text::composer::compose_detailed_with(g, measure, start, end, cands, spacing(flex), params)
 }
 
-impl craft_text::composer::Glyph for crate::shape::SGlyph {
+impl Glyph for SGlyph {
     fn advance(&self) -> f64 {
         self.adv
     }
     fn is_space(&self) -> bool {
-        crate::shape::SGlyph::is_space(self)
+        SGlyph::is_space(self)
     }
     fn is_soft_hyphen(&self) -> bool {
-        crate::shape::SGlyph::is_soft_hyphen(self)
+        SGlyph::is_soft_hyphen(self)
+    }
+    fn is_word_space(&self) -> bool {
+        crate::justify::is_word_space(self)
+    }
+    fn limits_letter_shrink(&self, previous: Option<&Self>) -> bool {
+        previous.is_none_or(|before| before.byte != self.byte) && !self.continues_tcy() && !crate::justify::is_format_control(self.ch)
     }
 }
 
-impl craft_text::composer::Flexibility for crate::justify::Flex {
+impl Flexibility for Flex {
     fn stretch(&self) -> f64 {
-        crate::justify::Flex::stretch(self)
+        Flex::stretch(self)
     }
     fn shrink(&self) -> f64 {
-        crate::justify::Flex::shrink(self)
+        Flex::shrink(self)
+    }
+    fn spacing(&self) -> SpacingFlex {
+        SpacingFlex { word: self.word, letter: self.letter, glyph: self.glyph }
     }
 }

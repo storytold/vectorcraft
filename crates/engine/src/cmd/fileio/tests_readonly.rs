@@ -4,28 +4,54 @@ use std::io::{self, ErrorKind};
 
 use serde_json::json;
 
-use super::{SaveMode, access, save_plan, save_with, write_file_with, write_save_file_with};
-use crate::{EngineError, READ_ONLY_LOCATION, Session};
+use super::{SaveMode, access, save_plan, save_with};
+use crate::{EngineError, Session};
 
 #[test]
-fn readonly_error_is_typed_and_other_writers_keep_their_error() {
-    let dir = vectorcraft_testkit::TempDir::new("save-refusal");
-    let path = dir.join("Poster.vectorcraft").to_string_lossy().into_owned();
-    for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem, ErrorKind::StorageFull, ErrorKind::NotFound, ErrorKind::Other] {
-        let typed = write_save_file_with(&path, &mut |_| Err(io::Error::new(kind, "injected"))).unwrap_err();
-        let ordinary = write_file_with(&path, &mut |_| Err(io::Error::new(kind, "injected"))).unwrap_err();
-        let reason = format!("{path}: injected");
-        assert!(matches!(&ordinary, EngineError::Other(_)));
-        assert_eq!(ordinary.to_string(), reason);
-        if matches!(kind, ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) {
-            assert!(matches!(&typed, EngineError::ReadOnlyLocation(_)));
-            assert_eq!(typed.to_string(), format!("{READ_ONLY_LOCATION}: {reason}"));
-        } else {
-            assert!(matches!(&typed, EngineError::Other(_)));
-            assert_eq!(typed.to_string(), reason);
-        }
-        assert!(!std::path::Path::new(&path).exists());
+fn readonly_export_file_leaves_every_export_destination_unchanged() {
+    let dir = vectorcraft_testkit::TempDir::new("export-readonly-sidecar");
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 40, "height": 40, "artboards": 2})).unwrap();
+    let doc = session.doc().unwrap().doc.clone();
+    let enc = super::Encoded { files: vec![(None, b"new main".to_vec()), (Some(1), b"new board".to_vec())], ..Default::default() };
+    let path = dir.join("Poster.svg").to_string_lossy().into_owned();
+    let files: Vec<String> = enc.named(&doc, &path).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(files.len(), 2);
+    for file in &files {
+        std::fs::write(file, b"old").unwrap();
     }
+    let sidecar = &files[1];
+    let original = std::fs::metadata(sidecar).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(sidecar, readonly).unwrap();
+    let result = super::write_encoded(Some(&path), "Poster.svg", &doc, &enc, json!({}), None);
+    std::fs::set_permissions(sidecar, original).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
+    for file in &files {
+        assert_eq!(std::fs::read(file).unwrap(), b"old", "{file}");
+    }
+}
+
+/// The writer of an export asks once more just before it replaces the file, which can have become read-only
+/// while the export was written.
+#[test]
+fn an_export_leaves_a_file_that_became_read_only_meanwhile() {
+    let dir = vectorcraft_testkit::TempDir::new("export-readonly-meanwhile");
+    let path = dir.join("Poster.svg").to_string_lossy().into_owned();
+    std::fs::write(&path, b"old").unwrap();
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let result = access::write_file_with(&path, &mut |w| {
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly)?;
+        w.write_all(b"new")
+    });
+    std::fs::set_permissions(&path, original).unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(error, EngineError::ReadOnlyLocation(_)), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
 }
 
 #[test]

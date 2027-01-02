@@ -1,5 +1,5 @@
 use super::*;
-use vectorcraft_geom::SubPath;
+use craft_geom::SubPath;
 
 fn square(x: f64) -> PathData {
     PathData::single(SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 10.0, 0.0), Point::new(x + 10.0, 10.0), Point::new(x, 10.0)], true))
@@ -28,7 +28,7 @@ fn names(d: &Document, layer: NodeId) -> Vec<String> {
 }
 
 /// Admits every effect record as it is (the host's checks are the engine's).
-fn keep(fx: &[Effect], _: &Node) -> std::result::Result<Vec<Effect>, String> {
+fn keep(_: &Document, fx: &[Effect], _: &Node) -> std::result::Result<Vec<Effect>, String> {
     Ok(fx.to_vec())
 }
 
@@ -68,7 +68,7 @@ fn objects_round_trip_through_the_json_model() {
 }
 
 /// A mirrored conic gradient handed back keeps its negative aspect (its sweep stays mirrored),
-/// kept within the same range as other aspects; a radial's is kept positive.
+/// kept within the range the commands keep every aspect to; a radial's is kept positive.
 #[test]
 fn a_mirrored_conic_keeps_its_sign_through_a_plug_in() {
     let (d, ids, _) = doc();
@@ -80,13 +80,108 @@ fn a_mirrored_conic_keeps_its_sign_through_a_plug_in() {
         p["gradient"]["kind"] = json!(kind);
         p
     };
-    for (kind, aspect, want) in [("Conic", -0.5, -0.5), ("Conic", -500.0, -100.0), ("Conic", 0.5, 0.5), ("Radial", -0.5, 0.01)] {
+    let (least, most) = vectorcraft_color::GradientGeom::ASPECT_RANGE.into_inner();
+    for (kind, aspect, want) in [
+        ("Conic", -0.5, -0.5),
+        ("Conic", -500.0, -most),
+        ("Conic", 0.5, 0.5),
+        ("Radial", -0.5, least),
+        ("Radial", 0.007, 0.007),
+        ("Radial", 250.0, 250.0),
+    ] {
         let mut d = d.clone();
         let out = decode_json(json!({"objects": [{"id": a, "fills": [fill(kind, aspect)]}]})).unwrap();
         apply_output(&mut d, &ids, out, None, &keep).unwrap();
         let Paint::Gradient(g) = d.node(ids[0]).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
         assert_eq!(g.geom.unwrap().aspect, want, "{kind} {aspect}");
     }
+}
+
+/// A contour gradient `distance` points deep.
+fn contour_paint(distance: f64) -> Paint {
+    let mut g = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    g.gradient.kind = GradientKind::Contour;
+    g.contour = Some(vectorcraft_color::ContourGradient { distance, ..Default::default() });
+    Paint::Gradient(Box::new(g))
+}
+
+/// A document can hold an aspect and a contour distance no command sets. A filter that hands them
+/// back changes neither, also when it recolors the gradient or gives it to a new object.
+#[test]
+fn gradient_settings_out_of_range_stay_as_the_input_has_them() {
+    let (mut d, ids, _) = doc();
+    let mut flat = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    flat.gradient.kind = GradientKind::Radial;
+    flat.geom = Some(vectorcraft_color::GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(10.0, 0.0), aspect: 0.0001, focal: None });
+    d.node_mut(ids[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(flat)));
+    d.node_mut(ids[1]).unwrap().appearance.set_stroke(contour_paint(0.0));
+    let before = d.clone();
+    let input: Value = serde_json::from_slice(&encode_input(&d, &ids)).unwrap();
+    apply_output(&mut d, &ids, decode_json(input.clone()).unwrap(), None, &keep).unwrap();
+    assert_eq!(d, before);
+
+    let mut out = input;
+    let blue = json!({"model": "rgb", "r": 0.0, "g": 0.0, "b": 1.0});
+    out["objects"][0]["fills"][0]["gradient"]["stops"][0]["color"] = blue.clone();
+    out["objects"][1]["strokes"][0]["paint"]["gradient"]["stops"][0]["color"] = blue;
+    let copy = json!({"path": square(50.0), "fills": out["objects"][0]["fills"], "strokes": out["objects"][1]["strokes"]});
+    out["objects"].as_array_mut().unwrap().push(copy);
+    let made = apply_output(&mut d, &ids, decode_json(out).unwrap(), None, &keep).unwrap();
+    for (fill, stroke) in [(made[0], made[1]), (made[3], made[3])] {
+        let Paint::Gradient(fill) = d.node(fill).unwrap().appearance.fill_paint() else { panic!("a gradient fill") };
+        let Paint::Gradient(stroke) = d.node(stroke).unwrap().appearance.stroke_paint() else { panic!("a gradient stroke") };
+        for g in [&fill, &stroke] {
+            assert_eq!(g.gradient.stops[0].color, Color::rgb(0.0, 0.0, 1.0));
+        }
+        assert_eq!((fill.geom.unwrap().aspect, stroke.contour.unwrap().distance), (0.0001, 0.0));
+    }
+}
+
+/// A contour distance that draws nothing, or is past the most a contour may have, refuses the
+/// output and is named, on an object of the input and on a new one; a distance in range is taken.
+#[test]
+fn a_contour_distance_out_of_range_refuses_the_output() {
+    let (d, ids, _) = doc();
+    let apply = |distance: f64, id: Option<u64>| {
+        let mut o = json!({"path": square(0.0), "strokes": [{"paint": contour_paint(distance)}]});
+        if let Some(id) = id {
+            o["id"] = json!(id);
+        }
+        let mut d = d.clone();
+        let out = decode_json(json!({ "objects": [o] })).unwrap();
+        let made = apply_output(&mut d, &ids, out, None, &keep)?;
+        Ok::<_, Error>(d.node(made[0]).unwrap().appearance.stroke_paint())
+    };
+    for id in [Some(ids[0].0), None] {
+        for distance in [0.0, -3.0, 2.0 * vectorcraft_color::ContourGradient::MAX_DISTANCE] {
+            let e = apply(distance, id).unwrap_err().to_string();
+            assert!(e.contains("objects[0].strokes[0].paint.contour.distance:"), "{distance}: {e}");
+        }
+        assert_eq!(apply(6.0, id).unwrap(), contour_paint(6.0));
+    }
+}
+
+/// Type whose characters have a contour distance no command sets keeps it when a filter changes
+/// their size; a distance the type does not have refuses the output.
+#[test]
+fn characters_keep_the_contour_distance_they_have() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle { fill: contour_paint(0.0), ..CharStyle::default() };
+    let t = TextObject::point(Point::new(0.0, 0.0), "Hi", style.clone());
+    let node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(d.layers[0].id), usize::MAX, node).unwrap();
+    let (bytes, read_only) = encode_input_with(&d, &[id], &[InputKind::Type], 1 << 20).unwrap();
+    let mut write = |style: CharStyle| {
+        let out = json!({"objects": [{"id": id.0, "text": {"runs": [{"text": "Hi", "style": style}]}}]});
+        write_out(&mut d, &[id], &bytes, &read_only, &[InputKind::Type], &out)?;
+        let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+        Ok::<_, Error>(t.runs[0].style.clone())
+    };
+    let big = CharStyle { size: 24.0, ..style.clone() };
+    assert_eq!(write(big.clone()).unwrap(), big);
+    let e = write(CharStyle { fill: contour_paint(-2.0), ..style }).unwrap_err().to_string();
+    assert!(e.contains("text.runs[0].style.fill.contour.distance:"), "{e}");
 }
 
 /// A focal point handed back on a conic or diamond gradient, which have none, is dropped; a
@@ -202,7 +297,7 @@ fn an_unchanged_path_stays_a_live_shape() {
         radii: [0.0; 4],
         radii_relative: false,
         kinds: Default::default(),
-        xf: vectorcraft_geom::Affine::IDENTITY,
+        xf: craft_geom::Affine::IDENTITY,
     };
     if let Some(NodeKind::Path { live: l, .. }) = d.node_mut(a).map(|n| &mut n.kind) {
         *l = Some(Box::new(live));
@@ -292,7 +387,7 @@ fn compound_guides_are_not_filter_targets() {
 #[test]
 fn new_objects_go_below_a_layers_ruler_guides() {
     let (mut d, _, layer) = doc();
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None });
     let gid = d.insert(Some(layer), usize::MAX, guide).unwrap();
     assert!(!filter_targets(&d, &[layer]).contains(&gid));
     let out = json!({"objects": [{"name": "N", "type": "path", "path": square(0.0)}]});
@@ -390,9 +485,12 @@ fn stroke_styles_and_effect_records_round_trip() {
     let (stroke, effects) = (&input["objects"][0]["strokes"][0], &input["objects"][0]["effects"]);
     assert_eq!((&stroke["join"], &stroke["cap"], &stroke["miterLimit"]), (&json!("miter"), &json!("butt"), &json!(10.0)));
     assert_eq!(*effects, json!([{"id": "distort.roughen", "params": {"size": 5.0}, "visible": true}]));
-    // Handed back unchanged, nothing changes; the host sees the records and what the object had.
+    // Handed back unchanged, nothing changes; the host sees the records and what the object had,
+    // with the document the output is applied to.
+    let layer = d.layers[0].id;
     let seen = std::cell::RefCell::new(vec![]);
-    let admit = |fx: &[Effect], n: &Node| -> std::result::Result<Vec<Effect>, String> {
+    let admit = |doc: &Document, fx: &[Effect], n: &Node| -> std::result::Result<Vec<Effect>, String> {
+        assert_eq!(doc.layers[0].id, layer);
         seen.borrow_mut().push((fx.to_vec(), n.appearance.effects.clone()));
         Ok(fx.to_vec())
     };
@@ -411,13 +509,12 @@ fn stroke_styles_and_effect_records_round_trip() {
     assert_eq!(n.appearance.effects, [Effect { id: "x.y".into(), params: json!({"k": 1}), visible: false }, z]);
     // A new object's stroke takes what it is given; the rest is a new stroke's default.
     let out = json!({"objects": [{"path": square(0.0), "strokes": [{"paint": null, "cap": "round"}]}]});
-    let layer = d.layers[0].id;
     let new = apply_output(&mut d, &[], decode_json(out).unwrap(), Some(layer), &admit).unwrap();
     let st = d.node(new[0]).unwrap().appearance.stroke().unwrap().clone();
     assert_eq!((st.cap, st.join, st.width, st.miter_limit), (LineCap::Round, LineJoin::Miter, 1.0, 10.0));
     // What the host refuses changes nothing.
     let before = d.clone();
-    let refuse = |_: &[Effect], _: &Node| -> std::result::Result<Vec<Effect>, String> { Err("not an effect".into()) };
+    let refuse = |_: &Document, _: &[Effect], _: &Node| -> std::result::Result<Vec<Effect>, String> { Err("not an effect".into()) };
     let out = json!({"objects": [{"id": a.0, "effects": [{"id": "x.y"}]}]});
     let e = apply_output(&mut d, &[a], decode_json(out).unwrap(), None, &refuse).unwrap_err();
     assert_eq!((e.to_string().contains("objects[0].effects: not an effect"), &d), (true, &before), "{e}");
@@ -450,10 +547,14 @@ fn bad_stroke_styles_and_effect_records_are_refused() {
 
 /// A `w` × `h` PNG whose pixels vary with their column, half transparent.
 fn png(w: u32, h: u32) -> Vec<u8> {
-    let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 100) as u8, (y * 7) as u8, 30, 128]));
-    let mut out = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-    out
+    let mut data = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            data.extend_from_slice(&[(x * 100) as u8, (y * 7) as u8, 30, 128]);
+        }
+    }
+    let img = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, data).unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
 /// An image object `w` × `h` pixels showing blob `key`, linked to `link`.
@@ -498,6 +599,19 @@ fn mixed() -> (Document, Vec<NodeId>, NodeId, [NodeId; 5]) {
 /// A filter that doesn't list `inputs` is given what it was before: the selected paths alone, in
 /// the same bytes. One that lists kinds is given those objects too, in paint order, under the same
 /// rules (hidden and locked ones left out, selected ones or ones in a selected layer).
+#[test]
+fn scoped_filter_skips_compounds_with_protected_members() {
+    let (mut doc, _, layer, _) = mixed();
+    let visible = Node::path(doc.alloc_id(), square(0.0), Appearance::default());
+    let mut locked = Node::path(doc.alloc_id(), square(10.0), Appearance::default());
+    locked.locked = true;
+    let kind = NodeKind::Compound { children: vec![Arc::new(visible), Arc::new(locked)], rule: FillRule::NonZero };
+    let compound = Node::new(doc.alloc_id(), kind);
+    let id = doc.insert(Some(layer), usize::MAX, compound).unwrap();
+    assert!(filter_targets_within(&doc, &[id], &InputKind::ALL).is_empty());
+    assert_eq!(filter_targets(&doc, &[id]), [id]);
+}
+
 #[test]
 fn legacy_filter_input_bytes_are_unchanged() {
     let (mut d, ids, layer, [text, embedded, linked, star, ghost]) = mixed();
@@ -560,6 +674,22 @@ fn declared_type_input_has_bounded_runs_and_paragraph_styles() {
     }
 }
 
+/// The pixels of an image in an embedded RGB profile are the colors it shows, in sRGB.
+#[test]
+fn an_image_with_a_profile_gives_its_pixels_in_srgb() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    let (mut d, _, _, [_, embedded, ..]) = mixed();
+    let icc = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();
+    let numbers = [200u8, 40, 90, 128].repeat(2);
+    let img = Image::from_u8(2, 1, ChannelLayout::Rgba, numbers.clone()).unwrap().with_icc(Some(icc));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown, numbers);
+    d.images.insert("e".into(), ImageBlob::png(craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap()));
+    let e = encode_read_only(&d, d.node(embedded).unwrap()).unwrap();
+    assert_eq!(craft_vectorcraft_format::base64::decode(e["pixelsBase64"].as_str().unwrap()).unwrap(), shown);
+}
+
 /// An embedded image comes with its pixels when they are small; a linked image never does, and
 /// nothing of its file's path is given. The color mode is read from the image.
 #[test]
@@ -590,14 +720,36 @@ fn declared_embedded_and_linked_images_have_distinct_metadata_and_pixel_omission
     let id = d.insert(Some(layer), usize::MAX, n).unwrap();
     assert_eq!(encode_read_only(&d, d.node(id).unwrap()).unwrap()["pixelsOmitted"], json!(true), "too large to count");
     // Gray pixels, and data that isn't an image.
-    let mut gray = vec![];
-    image::GrayImage::from_pixel(2, 2, image::Luma([90])).write_to(&mut std::io::Cursor::new(&mut gray), image::ImageFormat::Png).unwrap();
+    let gray = craft_image_codecs::encode(
+        &craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, vec![90; 4]).unwrap(),
+        craft_image_codecs::Format::Png,
+        &craft_image_codecs::EncodeOptions::default(),
+    )
+    .unwrap();
     for (blob, mode) in [(ImageBlob::png(gray), "gray"), (ImageBlob::png(b"not an image".to_vec()), "unknown")] {
         d.images.insert("x".into(), blob);
         let n = image_node(&mut d, "x", (2, 2), None);
         let id = d.insert(Some(layer), usize::MAX, n).unwrap();
         assert_eq!(encode_read_only(&d, d.node(id).unwrap()).unwrap()["colorMode"], json!(mode));
     }
+}
+
+/// A distorted image comes with its corners, and with the transform that matches it at its middle
+/// rather than the one it had before the distort.
+#[test]
+fn a_distorted_image_comes_with_its_corners() {
+    let (mut d, _, _, [_, embedded, linked, ..]) = mixed();
+    let q = [(40.0, 60.0), (42.0, 60.0), (44.0, 62.0), (40.0, 62.0)].map(|(x, y)| Point::new(x, y));
+    d.node_mut(embedded).unwrap().set_image_corners(q).unwrap();
+    let e = encode_read_only(&d, d.node(embedded).unwrap()).unwrap();
+    assert_eq!(e["corners"], json!([[40.0, 60.0], [42.0, 60.0], [44.0, 62.0], [40.0, 62.0]]));
+    assert_ne!(e["transform"], json!([2.0, 0.0, 0.0, 2.0, 40.0, 60.0]));
+    // The transform is the affine map nearest the corners, the one that matches them at the middle.
+    let near = vectorcraft_doc::image_quad::nearest_affine(d.node(embedded).unwrap()).unwrap().as_coeffs();
+    let got: Vec<f64> = e["transform"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(got.len() == 6 && got.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9), "{got:?} against {near:?}");
+    let plain = encode_read_only(&d, d.node(linked).unwrap()).unwrap();
+    assert!(plain.get("corners").is_none());
 }
 
 /// A CMYK image's pixels are its inks as the working CMYK profile shows them on the canvas: black
@@ -619,10 +771,124 @@ fn cmyk_image_pixels_go_through_the_working_cmyk_profile() {
     assert_ne!(&pixels[..3], &[0, 0, 0], "not converted without the profile");
 }
 
+/// The pixels of a CMYK image that shows through the profile it embeds go through that profile, as
+/// on the canvas. In a CMYK document, and with a profile that can't convert, they go through the
+/// working one.
+#[test]
+fn cmyk_image_pixels_go_through_the_profile_the_image_shows_through() {
+    use vectorcraft_color::cms;
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let fogra = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+    // A CMYK profile header with nothing a transform can be read from.
+    let mut broken = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        broken[at..at + 4].copy_from_slice(bytes);
+    }
+    let pixels = |icc: &[u8], own: bool, mode: ColorMode| {
+        let (mut d, _, layer, _) = mixed();
+        d.color_mode = mode;
+        d.images.insert("k".into(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(icc)).unwrap());
+        let mut n = image_node(&mut d, "k", (1, 1), None);
+        n.extras_mut().embedded_profile = own;
+        let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+        let o = encode_read_only(&d, d.node(id).unwrap()).unwrap();
+        craft_vectorcraft_format::base64::decode(o["pixelsBase64"].as_str().unwrap()).unwrap()
+    };
+    let working = pixels(&fogra, false, ColorMode::Rgb);
+    let own = pixels(&fogra, true, ColorMode::Rgb);
+    let want = cms::active().with_cmyk_icc(&fogra).unwrap().cmyk_to_srgb([0.0, 1.0, 0.0, 0.0], false);
+    for (got, want) in own.iter().zip(want) {
+        assert!(got.abs_diff((want.clamp(0.0, 1.0) * 255.0).round() as u8) <= 3, "{own:?} against {want:?}");
+    }
+    assert!(own.iter().zip(&working).any(|(a, b)| a.abs_diff(*b) > 10), "the profiles differ: {own:?} and {working:?}");
+    assert_eq!(pixels(&fogra, true, ColorMode::Cmyk), working, "in a CMYK document");
+    assert_eq!(pixels(&broken, true, ColorMode::Rgb), working, "with a profile that can't convert");
+}
+
+/// Images that take turns between profiles share one table for each; other color settings get their
+/// own, and the table used longest ago goes when there are too many.
+#[test]
+fn images_that_embed_different_profiles_reuse_their_tables() {
+    use vectorcraft_color::cms::{self, ColorSettings};
+    let settings = || Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    let active = settings();
+    let profile = |name| Some(cms::icc_bytes(name).unwrap().to_vec());
+    let (a, b) = (profile(cms::FOGRA51_CMYK), profile(cms::FOGRA52_CMYK));
+    let mut kept = vec![];
+    let first = [None, a.clone(), b.clone()].map(|icc| display_table(&mut kept, &active, icc));
+    assert!(!Arc::ptr_eq(&first[0], &first[1]) && !Arc::ptr_eq(&first[1], &first[2]), "a table for each profile");
+    for _ in 0..2 {
+        for (icc, table) in [None, a.clone(), b.clone()].into_iter().zip(&first) {
+            assert!(Arc::ptr_eq(&display_table(&mut kept, &active, icc), table), "built again");
+        }
+    }
+    assert_eq!(kept.len(), 3);
+
+    let other = display_table(&mut kept, &settings(), a.clone());
+    assert!(!Arc::ptr_eq(&other, &first[1]), "other settings, another table");
+    // Profiles that can't convert, each with bytes of its own, fill the rest of the tables.
+    for bytes in 1..KEPT_TABLES {
+        display_table(&mut kept, &active, Some(vec![0; bytes]));
+        assert!(Arc::ptr_eq(&display_table(&mut kept, &active, b.clone()), &first[2]), "in use, so kept");
+    }
+    assert_eq!(kept.len(), KEPT_TABLES);
+    assert!(!Arc::ptr_eq(&display_table(&mut kept, &active, a), &first[1]), "used longest ago, so gone");
+}
+
+/// One input takes images with [`MAX_INPUT_PROFILES`] embedded profiles, here ones that can't convert,
+/// which count as the others do. One with
+/// another profile comes with `pixelsOmitted`, not decoded; images with the profiles used before it,
+/// and one that shows through the working profile, still have their pixels.
+#[test]
+fn an_input_converts_through_a_limited_number_of_embedded_profiles() {
+    let (mut d, _, layer, _) = mixed();
+    let inks = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![0, 255, 0, 0]).unwrap();
+    let mut place = |n: usize, own: bool| {
+        // A CMYK profile header of its own for each `n`.
+        let mut icc = vec![0u8; 400];
+        for (at, bytes) in [(0, &400u32.to_be_bytes()), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+            icc[at..at + 4].copy_from_slice(bytes);
+        }
+        icc[399] = n as u8;
+        let key = format!("k{n}");
+        d.images.insert(key.clone(), ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap());
+        let mut image = image_node(&mut d, &key, (1, 1), None);
+        image.extras_mut().embedded_profile = own;
+        d.insert(Some(layer), usize::MAX, image).unwrap()
+    };
+    let mut ids: Vec<NodeId> = (0..=MAX_INPUT_PROFILES).map(|n| place(n, true)).collect();
+    ids.extend([place(0, true), place(MAX_INPUT_PROFILES, false)]);
+    DECODES.with(|n| n.set(0));
+    let (bytes, _) = encode_input_with(&d, &ids, &[InputKind::Image], usize::MAX).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    let omitted: Vec<bool> = v["objects"].as_array().unwrap().iter().map(|o| o["pixelsOmitted"] == json!(true)).collect();
+    assert_eq!(omitted, [vec![false; MAX_INPUT_PROFILES], vec![true, false, false]].concat());
+    assert_eq!(DECODES.with(|n| n.get()), MAX_INPUT_PROFILES + 2, "the one past the limit isn't decoded");
+}
+
 /// The image object for `key` in `d`'s layer, `size` pixels.
 fn placed(d: &mut Document, layer: NodeId, key: &str, size: (u32, u32)) -> NodeId {
     let n = image_node(d, key, size, None);
     d.insert(Some(layer), usize::MAX, n).unwrap()
+}
+
+/// An image with an EXIF orientation is given with its pixels as stored, as the canvas draws it,
+/// also one that a quarter turn would give another size.
+#[test]
+fn an_image_with_an_orientation_is_given_as_stored() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    let rgb: Vec<u8> = (0..16 * 8).flat_map(|i| if i % 16 < 8 { [0; 3] } else { [255; 3] }).collect();
+    let jpeg = craft_image_codecs::encode(&Image::from_u8(16, 8, ChannelLayout::Rgb, rgb).unwrap(), Format::Jpeg, &EncodeOptions::default()).unwrap();
+    for orientation in [2u8, 6] {
+        // An APP1 segment with a little-endian EXIF block of one entry, Orientation.
+        let exif = [b"Exif\0\0II".as_slice(), &[0x2a, 0, 8, 0, 0, 0, 1, 0], &[0x12, 1, 3, 0, 1, 0, 0, 0, orientation, 0, 0, 0], &[0; 4]].concat();
+        let file = [&jpeg[..2], &[0xff, 0xe1, 0, exif.len() as u8 + 2], &exif, &jpeg[2..]].concat();
+        let blob = ImageBlob::new("image/jpeg", file);
+        assert!(vectorcraft_doc::cmyk::exif_orientation(&blob.bytes).is_some());
+        let pixels = rgba_pixels(&blob, (16, 8), None, usize::MAX, &mut 0).unwrap_or_else(|| panic!("orientation {orientation}: pixels"));
+        assert_eq!(pixels.len(), 16 * 8 * 4);
+        assert!(pixels[0] < 60 && pixels[15 * 4] > 200, "orientation {orientation}: dark on the left");
+    }
 }
 
 /// The largest pixels one image may have fill exactly [`MAX_INPUT_PIXELS`] characters of base64
@@ -736,7 +1002,7 @@ fn an_image_that_cannot_be_given_is_not_decoded() {
         (cmyk, within(12), false, 1, "CMYK that fits"),
     ] {
         DECODES.with(|n| n.set(0));
-        let (bytes, _) = encode_input_within(&d, &[id], &[InputKind::Image], left).unwrap();
+        let (bytes, _) = encode_input_within(&d, &[id], &[InputKind::Image], None, left).unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["objects"][0]["pixelsOmitted"], json!(omitted), "{what}");
         assert_eq!(DECODES.with(|n| n.get()), decodes, "{what}");
@@ -758,7 +1024,7 @@ fn an_image_that_fails_to_decode_takes_from_the_total() {
         let omitted = |pixels: usize| {
             DECODES.with(|n| n.set(0));
             let left = Allowance { pixels, ..Allowance::FULL };
-            let (bytes, _) = encode_input_within(&d, &[bad, embedded], &[InputKind::Image], left).unwrap();
+            let (bytes, _) = encode_input_within(&d, &[bad, embedded], &[InputKind::Image], None, left).unwrap();
             let v: Value = serde_json::from_slice(&bytes).unwrap();
             (v["objects"][0]["pixelsOmitted"].clone(), v["objects"][1]["pixelsOmitted"].clone(), DECODES.with(|n| n.get()))
         };
@@ -782,6 +1048,129 @@ fn runs_in_one_paragraph_keep_their_own_leading() {
     assert_eq!(o["text"]["runs"][0]["style"]["leading"], json!(14.0));
     assert_eq!((&o["text"]["runs"][1]["text"], &o["text"]["runs"][1]["style"]["leading"]), (&json!("b"), &Value::Null));
     assert_eq!(o["text"]["paragraphs"].as_array().unwrap().len(), 1);
+}
+
+/// The selection of `ids` with `anchors` and `segments` picked on some of them.
+fn picking(ids: &[NodeId], anchors: &[(NodeId, &[(usize, usize)])], segments: &[(NodeId, &[(usize, usize)])]) -> Selection {
+    let mut s = Selection::default();
+    s.set(ids.iter().copied());
+    s.anchors.extend(anchors.iter().map(|(id, a)| (*id, a.iter().copied().collect())));
+    s.segments.extend(segments.iter().map(|(id, a)| (*id, a.iter().copied().collect())));
+    s
+}
+
+/// Each object of the input given for `ids` with `selection`: its `selected`.
+fn given_picks(d: &Document, ids: &[NodeId], selection: &Selection) -> Vec<Option<Value>> {
+    let (bytes, _) = encode_input_picked(d, ids, &[], Some(selection), usize::MAX).unwrap();
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    v["objects"].as_array().unwrap().iter().map(|o| o.get("selected").cloned()).collect()
+}
+
+/// An object with picked anchors or segments says which, by their numbers in its path; one selected
+/// whole has no `selected`. The ends of a picked segment, which the selection holds with it, are not
+/// given as picked anchors.
+#[test]
+fn an_input_says_which_anchors_and_segments_are_picked() {
+    let (d, ids, _) = doc();
+    // B: an anchor. C: the closing segment, whose ends are anchors 3 and 0, and anchor 1.
+    let s = picking(&ids, &[(ids[1], &[(0, 2)]), (ids[2], &[(0, 0), (0, 1), (0, 3)])], &[(ids[2], &[(0, 3)])]);
+    assert_eq!(
+        given_picks(&d, &ids, &s),
+        [None, Some(json!({"anchors": [[0, 2]], "segments": []})), Some(json!({"anchors": [[0, 1]], "segments": [[0, 3]]}))]
+    );
+    assert_eq!(encode_picked(d.node(ids[1]).unwrap(), Some(&s)).unwrap()["selected"], json!({"anchors": [[0, 2]], "segments": []}));
+}
+
+/// Picks the path doesn't have, as after an edit from outside, are left out: with none left the
+/// object has no `selected`. An open path has no segment after its last anchor.
+#[test]
+fn picks_a_path_does_not_have_are_left_out() {
+    let (mut d, ids, layer) = doc();
+    let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(10.0, 50.0), Point::new(20.0, 50.0)], false));
+    let n = Node::path(d.alloc_id(), line, Appearance::default());
+    let open = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let s = picking(&[ids[0], ids[1], open], &[(ids[0], &[(0, 4), (1, 0)]), (ids[1], &[(0, 1), (7, 7)]), (open, &[(0, 0)])], &[(open, &[(0, 2)])]);
+    assert_eq!(
+        given_picks(&d, &[ids[0], ids[1], open], &s),
+        [None, Some(json!({"anchors": [[0, 1]], "segments": []})), Some(json!({"anchors": [[0, 0]], "segments": []}))]
+    );
+}
+
+/// The picks on a compound path's members are numbered as the subpaths of its one `path`, the
+/// members' in order.
+#[test]
+fn picks_on_a_compound_member_are_numbered_in_the_compound_path() {
+    let (mut d, _, layer) = doc();
+    let two = PathData::new(square(0.0).subpaths.iter().chain(square(20.0).subpaths.iter()).cloned().collect());
+    let first = Node::path(d.alloc_id(), two, Appearance::default());
+    let second = Node::path(d.alloc_id(), square(40.0), Appearance::default());
+    let (first_id, second_id) = (first.id, second.id);
+    let compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(first), Arc::new(second)], rule: FillRule::EvenOdd });
+    let id = d.insert(Some(layer), usize::MAX, compound).unwrap();
+    let s = picking(&[id], &[(first_id, &[(1, 3)]), (second_id, &[(0, 1), (0, 2)])], &[(second_id, &[(0, 1)])]);
+    assert_eq!(given_picks(&d, &[id], &s), [Some(json!({"anchors": [[1, 3]], "segments": [[2, 1]]}))]);
+    // The numbers find the anchors in the path the object comes with.
+    let o = encode(d.node(id).unwrap()).unwrap();
+    assert_eq!(o["path"]["subpaths"][2]["anchors"][1]["p"], json!([50.0, 0.0]));
+}
+
+/// An object handed back with its `selected` changes nothing, and picks a plug-in makes up are
+/// not read.
+#[test]
+fn picks_handed_back_change_nothing() {
+    let (mut d, ids, _) = doc();
+    let s = picking(&ids, &[(ids[0], &[(0, 1)])], &[]);
+    let (bytes, _) = encode_input_picked(&d, &ids, &[], Some(&s), usize::MAX).unwrap();
+    let before = d.clone();
+    for made_up in [None, Some(json!({"anchors": [[9, 9]]})), Some(json!("all"))] {
+        let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(m) = made_up {
+            v["objects"][0]["selected"] = m;
+        }
+        let out = decode_json(v).unwrap();
+        apply_output(&mut d, &ids, out, None, &keep).unwrap();
+        assert!(d.layers == before.layers);
+    }
+}
+
+/// The picks count toward the most bytes an input may be. An input that fits only without them has
+/// none and says so, also when they are on an object before the one that has no room; one that
+/// doesn't fit at all fails the run.
+#[test]
+fn picks_past_the_input_limit_are_omitted() {
+    let (d, ids, _) = doc();
+    let s = picking(&ids, &[(ids[0], &[(0, 0), (0, 1), (0, 2)])], &[]);
+    let (bytes, _) = encode_input_picked(&d, &ids, &[], Some(&s), usize::MAX).unwrap();
+    assert_eq!(encode_input_picked(&d, &ids, &[], Some(&s), bytes.len()).unwrap().0, bytes, "the exact size fits");
+    let (under, _) = encode_input_picked(&d, &ids, &[], Some(&s), bytes.len() - 1).unwrap();
+    let mut whole: Value = serde_json::from_slice(&encode_input(&d, &ids)).unwrap();
+    whole["selectedOmitted"] = json!(true);
+    assert_eq!(serde_json::from_slice::<Value>(&under).unwrap(), whole);
+    // Never without picks and without saying so.
+    let e = encode_input_picked(&d, &ids, &[], Some(&s), under.len() - 1).unwrap_err();
+    assert!(matches!(&e, Error::Limit(m) if m == crate::runtime::SELECTION_TOO_LARGE), "{e}");
+}
+
+/// Picks don't take the room of an image's pixels: where only one of the two fits, the pixels are
+/// given. Where the pixels don't fit without the picks either, the picks are given.
+#[test]
+fn picks_do_not_take_the_room_of_pixels() {
+    let (mut d, ids, layer) = doc();
+    // 1,600 bytes of pixels, far more than the picks take.
+    d.images.insert("i".into(), ImageBlob::png(png(20, 20)));
+    let image = image_node(&mut d, "i", (20, 20), None);
+    let image = d.insert(Some(layer), usize::MAX, image).unwrap();
+    let order = [ids[0], image];
+    let s = picking(&order, &[(ids[0], &[(0, 0), (0, 1), (0, 2)])], &[]);
+    let read = |capacity: usize| {
+        let (bytes, _) = encode_input_picked(&d, &order, &[InputKind::Image], Some(&s), capacity).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        (v["objects"][0].get("selected").is_some(), v["objects"][1].get("pixelsBase64").is_some(), v.get("selectedOmitted").is_some())
+    };
+    let (whole, _) = encode_input_with(&d, &order, &[InputKind::Image], usize::MAX).unwrap();
+    assert_eq!(read(usize::MAX), (true, true, false));
+    assert_eq!(read(whole.len() + PICKS_OMITTED.len()), (false, true, true));
+    assert_eq!(read(whole.len() - 500), (true, false, false));
 }
 
 /// Each read-only object's place in the input holds that object, pixels included, and the input's
@@ -856,7 +1245,8 @@ fn input_totals_cover_images_and_type_in_order() {
     let size: usize = ["runs", "paragraphs"].iter().map(|k| one["text"][k].to_string().len() - 2).sum();
     // A 2 × 1 image is 12 characters of base64: two fit 30, the third doesn't.
     let ids = [text, text2, embedded, image2, image3];
-    let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, Allowance { pixels: 30, text: size, input: usize::MAX }).unwrap();
+    let left = Allowance { pixels: 30, text: size, ..Allowance::FULL };
+    let (bytes, read_only) = encode_input_within(&d, &ids, &InputKind::ALL, None, left).unwrap();
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     let objects = v["objects"].as_array().unwrap();
     assert_eq!(objects.len(), 5);
@@ -988,13 +1378,21 @@ fn objects_that_clip_a_clip_group_are_not_inputs() {
     by_paths.set_clips(true);
     let by_compound = d.insert(Some(layer), usize::MAX, by_compound).unwrap();
     let by_paths = d.insert(Some(layer), usize::MAX, by_paths).unwrap();
-    let ids = |list: &[NodeId]| filter_targets_with(&d, list, &InputKind::ALL);
-    assert_eq!(ids(&[by_type]), [e_source.id], "the type clips; the image is clipped");
-    assert_eq!(ids(&[by_group]), [t_clipped.id], "the group's type and image clip");
-    assert_eq!(ids(&[by_compound]), [clipped_by_compound.id], "the compound path clips");
-    assert_eq!(ids(&[by_paths]), [clipped_by_paths.id], "the group's path clips");
-    assert_eq!(filter_targets(&d, &[by_compound]), [clipped_by_compound.id], "a filter without inputs");
-    assert_eq!(filter_targets(&d, &[by_paths]), [clipped_by_paths.id], "a filter without inputs");
+    // The clipping paths below the art they clip, and above it.
+    let mut above = d.clone();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    for (d, at) in [(&d, 0), (&above, 1)] {
+        for group in [by_type, by_group, by_compound, by_paths] {
+            assert_eq!(d.node(group).unwrap().clipping_path_index(), Some(at));
+        }
+        let ids = |list: &[NodeId]| filter_targets_with(d, list, &InputKind::ALL);
+        assert_eq!(ids(&[by_type]), [e_source.id], "the type clips; the image is clipped");
+        assert_eq!(ids(&[by_group]), [t_clipped.id], "the group's type and image clip");
+        assert_eq!(ids(&[by_compound]), [clipped_by_compound.id], "the compound path clips");
+        assert_eq!(ids(&[by_paths]), [clipped_by_paths.id], "the group's path clips");
+        assert_eq!(filter_targets(d, &[by_compound]), [clipped_by_compound.id], "a filter without inputs");
+        assert_eq!(filter_targets(d, &[by_paths]), [clipped_by_paths.id], "a filter without inputs");
+    }
 }
 
 /// A TIFF with more strips and planes than the decoder can count comes as `"unknown"`, without its
@@ -1040,7 +1438,8 @@ fn a_changed_field_is_named_escaped_and_short() {
 }
 
 /// A filter given read-only objects returns each one as `{"id": …}` or exactly as given (numbers by
-/// value), and they stay as they are, new objects listed after one going just above it. Any change,
+/// value; an image may leave out its `opacity`), and they stay as they are, new objects listed
+/// after one going just above it. Any change,
 /// an object left out or listed twice, and a new object of such a kind are refused before anything
 /// changes.
 #[test]
@@ -1061,6 +1460,14 @@ fn read_only_kind_field_and_omission_refuse() {
     let mut echo = input.clone();
     echo["objects"][3]["transform"] = json!([1, 0, 0, 1, 5, 50]);
     assert!(decode_output_with(echo.to_string().as_bytes(), &bytes, &read_only).is_ok());
+    // An image without `opacity`, as plug-in API level 2 gave it, is the image as given.
+    let mut echo = input.clone();
+    for i in [4, 5] {
+        assert_eq!(echo["objects"][i]["type"], json!("image"));
+        echo["objects"][i].as_object_mut().unwrap().remove("opacity");
+    }
+    let out = decode_output_with(echo.to_string().as_bytes(), &bytes, &read_only).unwrap();
+    assert_eq!(out.objects.iter().filter(|o| o.kept).count(), 5);
     // So is an id written as a float; a fractional one names no object.
     let id = input["objects"][3]["id"].as_u64().unwrap();
     let mut echo = input.clone();
@@ -1125,6 +1532,566 @@ fn read_only_kind_field_and_omission_refuse() {
     assert_eq!(d, before);
 }
 
+/// [`mixed`] with a second symbol, "Moon", and its targets and input for a filter that reads and may
+/// change every kind.
+fn writable() -> (Document, Vec<NodeId>, Vec<u8>, ReadOnlySpans, [NodeId; 5]) {
+    let (mut d, _, layer, extra) = mixed();
+    let art = Arc::new(Node::path(d.alloc_id(), square(5.0), Appearance::default()));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Moon".into(), art, dynamic: false });
+    let targets = filter_targets_with(&d, &[layer], &InputKind::ALL);
+    let (bytes, read_only) = encode_input_with(&d, &targets, &InputKind::ALL, usize::MAX).unwrap();
+    (d, targets, bytes, read_only, extra)
+}
+
+#[test]
+fn typed_filter_deletion_requires_an_explicit_scoped_input_and_declared_kind() {
+    let (mut doc, targets, bytes, read_only, [text, embedded, linked, star, ghost]) = writable();
+    let retained = |id: NodeId| json!({"id": id.0});
+    let remove = |id: NodeId| json!({"id": id.0, "delete": true});
+    let decode =
+        |output: Value, deletes: &[InputKind]| decode_output_with_typed_edits(output.to_string().as_bytes(), &bytes, &read_only, &[], deletes);
+    let all = &InputKind::ALL;
+    for (entry, deletes, reason) in [
+        (Some(remove(text)), &[][..], "not listed in `deleteInputs`"),
+        (None, &all[..], "a read-only object was left out"),
+        (Some(remove(NodeId(u64::MAX))), &all[..], "id of a typed input object"),
+        (Some(remove(targets[0])), &all[..], "id of a typed input object"),
+        (Some(json!({"id": text.0, "delete": false})), &all[..], "`delete: true`"),
+        (Some(json!({"id": text.0, "delete": true, "name": "Both"})), &all[..], "`delete: true`"),
+    ] {
+        let mut objects = vec![retained(embedded), retained(linked), retained(star), retained(ghost)];
+        objects.extend(entry);
+        let err = decode(json!({"objects": objects}), deletes).unwrap_err().to_string();
+        assert!(err.contains(reason), "{err}");
+    }
+    let repeated = json!({"objects": [remove(text), retained(text), retained(embedded), retained(linked), retained(star), retained(ghost)]});
+    assert!(decode(repeated, all).unwrap_err().to_string().contains("listed twice"));
+
+    let output = json!({"objects": [remove(text), remove(embedded), retained(linked), remove(star), retained(ghost)]});
+    let out = decode(output, all).unwrap();
+    let mut changed = doc.clone();
+    changed.node_mut(text).unwrap().locked = true;
+    let before = changed.clone();
+    let err = apply_output(&mut changed, &targets, out.objects.clone(), None, &keep).unwrap_err().to_string();
+    assert!(err.contains("can no longer be deleted"), "{err}");
+    assert_eq!(changed, before);
+
+    assert_eq!(apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap(), [linked, ghost]);
+    for removed in [text, embedded, star] {
+        assert!(doc.node(removed).is_none());
+    }
+    for kept in [linked, ghost] {
+        assert!(doc.node(kept).is_some());
+    }
+}
+
+#[test]
+fn explicitly_deleted_inputs_keep_their_position_for_new_output_objects() {
+    let (mut doc, ids, base_layer, [text, ..]) = mixed();
+    let layer = doc.add_layer(Some("Other"));
+    let mut anchor = doc.node(text).unwrap().clone();
+    anchor.id = doc.alloc_id();
+    let text = doc.insert(Some(layer), usize::MAX, anchor).unwrap();
+    let source = ids[0];
+    let targets = [source, text];
+    let (bytes, spans) = encode_input_with(&doc, &targets, &[InputKind::Type], usize::MAX).unwrap();
+
+    let out = json!({"objects": [
+        {"id": source.0},
+        {"id": text.0, "delete": true},
+        {"name": "Replacement", "path": square(0.0)}
+    ]});
+    let out = decode_output_with_typed_edits(out.to_string().as_bytes(), &bytes, &spans, &[], &[InputKind::Type]).unwrap();
+    let selected = apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0], source);
+    assert!(doc.node(text).is_none());
+    assert_eq!(doc.layer_of(source), Some(base_layer));
+    assert_eq!(doc.layer_of(selected[1]), Some(layer));
+    assert_eq!(names(&doc, layer), ["Replacement"]);
+}
+
+/// Decodes `out` for [`writable`]'s input with `writes` and applies it to `d`.
+fn write_out(
+    d: &mut Document,
+    targets: &[NodeId],
+    bytes: &[u8],
+    read_only: &ReadOnlySpans,
+    writes: &[InputKind],
+    out: &Value,
+) -> Result<Vec<NodeId>> {
+    let out = decode_output_writing(out.to_string().as_bytes(), bytes, read_only, writes)?;
+    apply_output(d, targets, out.objects, None, &keep)
+}
+
+/// A filter that may write type, images and symbol instances changes type's runs and character
+/// attributes, an image's transform and opacity, and the symbol and transform of an instance,
+/// with entries that give only the fields they change. What it writes reads back the same. An
+/// exact echo, `{"id": …}` alone and fields given as they were (numbers by value) change nothing.
+#[test]
+fn writable_kinds_take_type_runs_image_placement_and_instance_symbols() {
+    use vectorcraft_doc::{CharStyle, ParaStyle};
+    let (mut d, targets, bytes, read_only, [text, embedded, linked, star, ghost]) = writable();
+    let before = d.clone();
+    let all = &InputKind::ALL;
+    let echo = decode_output_writing(&bytes, &bytes, &read_only, all).unwrap();
+    assert!(echo.objects.iter().all(|o| o.edit.is_none()));
+    apply_output(&mut d, &targets, echo.objects, None, &keep).unwrap();
+    assert_eq!(d, before, "an exact echo changes nothing");
+    let ro = |id: NodeId| json!({"id": id.0});
+    let paths: Vec<Value> = targets.iter().filter(|id| !read_only.contains_key(id)).map(|id| ro(*id)).collect();
+    let with = |entries: Vec<Value>| {
+        let objects = [paths.clone(), entries].concat();
+        json!({ "objects": objects })
+    };
+    let same = with(vec![
+        json!({"id": text.0, "transform": [1, 0, 0, 1, 5, 50], "name": "T"}),
+        json!({"id": embedded.0, "opacity": 1}),
+        ro(linked),
+        json!({"id": star.0, "symbolId": "Star"}),
+        ro(ghost),
+    ]);
+    let out = decode_output_writing(same.to_string().as_bytes(), &bytes, &read_only, all).unwrap();
+    assert!(out.objects.iter().all(|o| o.edit.is_none()));
+    assert_eq!(out.objects.iter().filter(|o| o.kept).count(), 5, "fields given as they were change nothing");
+    // The changes, each entry giving only what it changes.
+    let big = CharStyle { size: 24.0, ..CharStyle::default() };
+    let runs = json!([{"text": "Bye\n", "style": CharStyle::default()}, {"text": "now", "style": big}]);
+    let out = with(vec![
+        json!({"id": text.0, "name": "Renamed", "text": {"runs": runs}}),
+        json!({"id": embedded.0, "transform": [1, 0, 0, 1, 10, 20], "opacity": 0.5}),
+        ro(linked),
+        json!({"id": star.0, "symbolId": "Moon", "transform": [1, 0, 0, 1, 50, 0]}),
+        ro(ghost),
+    ]);
+    let made = write_out(&mut d, &targets, &bytes, &read_only, all, &out).unwrap();
+    assert_eq!(made.len(), targets.len());
+    let node = |id: NodeId| d.node(id).unwrap().clone();
+    let NodeKind::Text(t) = &node(text).kind else { panic!("type") };
+    assert_eq!((t.plain_text().as_str(), t.runs[1].style.size), ("Bye\nnow", 24.0));
+    assert_eq!(t.para_at(1).space_before, 6.0, "paragraphs keep their styles");
+    assert_eq!(t.para_at(0), &ParaStyle::default());
+    assert_eq!(node(text).name.as_deref(), Some("Renamed"));
+    let NodeKind::Image(im) = &node(embedded).kind else { panic!("image") };
+    assert_eq!((im.xf, node(embedded).opacity), (Affine::new([1.0, 0.0, 0.0, 1.0, 10.0, 20.0]), 0.5));
+    assert_eq!(node(star).kind, NodeKind::SymbolInstance { symbol: "Moon".into(), xf: Affine::translate((50.0, 0.0)) });
+    for id in [linked, ghost] {
+        assert_eq!(d.node(id), before.node(id), "objects returned by id stay as they were");
+    }
+    // Read again, the changed objects give what was written.
+    let read = |id: NodeId| encode_read_only(&d, d.node(id).unwrap()).unwrap();
+    assert_eq!(read(text)["text"]["runs"], runs);
+    assert_eq!((&read(embedded)["transform"], &read(embedded)["opacity"]), (&json!([1.0, 0.0, 0.0, 1.0, 10.0, 20.0]), &json!(0.5)));
+    assert_eq!((&read(star)["symbolId"], &read(star)["transform"]), (&json!("Moon"), &json!([1.0, 0.0, 0.0, 1.0, 50.0, 0.0])));
+    assert!(read(star).get("missing").is_none());
+    // An instance of a symbol the document lacks can point to one it has.
+    let mut d = before.clone();
+    let out = with(vec![ro(text), ro(embedded), ro(linked), ro(star), json!({"id": ghost.0, "symbolId": "Star"})]);
+    write_out(&mut d, &targets, &bytes, &read_only, all, &out).unwrap();
+    assert!(matches!(&d.node(ghost).unwrap().kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Star"));
+}
+
+/// An entry that changes a field its kind can't change, a kind the manifest doesn't list in
+/// `writes`, or gives a value out of range is refused naming the object and the field, before
+/// anything changes.
+#[test]
+fn bad_writes_are_refused_naming_the_object_and_the_field() {
+    use vectorcraft_doc::CharStyle;
+    let (d, targets, bytes, read_only, [text, embedded, linked, star, ghost]) = writable();
+    let input: Value = serde_json::from_slice(&bytes).unwrap();
+    let at = |id: NodeId| input["objects"].as_array().unwrap().iter().position(|o| o["id"] == json!(id.0)).unwrap();
+    let style = serde_json::to_value(CharStyle::default()).unwrap();
+    let styled = |f: &dyn Fn(&mut Value)| {
+        let mut s = style.clone();
+        f(&mut s);
+        json!([{"text": "Hi\nthere", "style": s}])
+    };
+    let (t, e, l, s) = (text.0, embedded.0, linked.0, star.0);
+    let (ti, ei, si) = (at(text), at(embedded), at(star));
+    let cases: Vec<(NodeId, Value, &[InputKind], String)> = vec![
+        (text, json!({"text": {"kind": "area"}}), &InputKind::ALL, format!("objects[{ti}] (id {t}): read-only field 'text.kind' changed")),
+        (text, json!({"text": {"x": 1}}), &InputKind::ALL, format!("(id {t}): read-only field 'text.x' changed")),
+        (text, json!({"bounds": [0, 0, 1, 1]}), &InputKind::ALL, format!("(id {t}): read-only field 'bounds[0]' changed")),
+        (text, json!({"opacity": 0.5}), &InputKind::ALL, format!("(id {t}): read-only field 'opacity' changed")),
+        (text, json!({"text": {"runs": []}}), &InputKind::ALL, "text.runs: type needs at least one run".into()),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["fontSzie"] = json!(9))}}),
+            &InputKind::ALL,
+            "text.runs[0].style: unknown key 'fontSzie'".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["size"] = json!(5000))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.size: `size` must be from 0.1 to 1296".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuCharsBefore"] = json!(2.5))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuCharsBefore: `warichuCharsBefore` must be a whole number from 1 to 10".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuLines"] = json!(-1))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuLines: `warichuLines` must be a whole number from 1 to 6".into(),
+        ),
+        (text, json!({"text": {"runs": styled(&|s| s["size"] = json!("big"))}}), &InputKind::ALL, "text.runs[0].style:".into()),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["font_family"] = json!(" "))}}),
+            &InputKind::ALL,
+            "font_family: must be 1-256 printable characters".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["font_family"] = json!(format!(" {}", "a".repeat(256))))}}),
+            &InputKind::ALL,
+            "font_family: must be 1-256 printable characters".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["fill"] = json!({"type": "solid", "color": s["fill"]["color"], "tintt": 0.5}))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.fill: unknown key 'tintt'".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["stroke"] = json!({"type": "none", "pattern": "Dots"}))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.stroke: unknown key 'pattern'".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": [{"text": "A\nB\nC", "style": style}], "paragraphs": input["objects"][at(text)]["text"]["paragraphs"]}}),
+            &InputKind::ALL,
+            "text.paragraphs: expected 3 paragraph styles, one per paragraph".into(),
+        ),
+        (text, json!({"text": {"runs": [{"text": "Hi", "style": style, "color": 1}]}}), &InputKind::ALL, "text.runs[0]: unknown key 'color'".into()),
+        (text, json!({"text": 5}), &InputKind::ALL, format!("objects[{ti}] (id {t}): `text` must be an object")),
+        (text, json!({"text": {"runs": [{"text": 5, "style": style}]}}), &InputKind::ALL, "text.runs[0]: `text` must be a string".into()),
+        (text, json!({"text": {"runs": [{"text": "Hi", "style": 5}]}}), &InputKind::ALL, "text.runs[0]: `style` must be an object".into()),
+        (text, json!({"text": {"paragraphs": [5, {}]}}), &InputKind::ALL, "text: `paragraphs[0]` must be an object".into()),
+        (text, json!({"text": {"paragraphs": [{"spaceBefor": 1}, {}]}}), &InputKind::ALL, "text.paragraphs[0]: unknown key 'spaceBefor'".into()),
+        (
+            text,
+            json!({"text": {"paragraphs": [{"hyphenation": {"wordLongerThen": 3}}, {}]}}),
+            &InputKind::ALL,
+            "text.paragraphs[0].hyphenation: unknown key 'wordLongerThen'".into(),
+        ),
+        (
+            text,
+            json!({"text": {"paragraphs": [{"justification": {"wordSpacng": [80, 100, 133]}}, {}]}}),
+            &InputKind::ALL,
+            "text.paragraphs[0].justification: unknown key 'wordSpacng'".into(),
+        ),
+        (
+            text,
+            json!({"text": {"paragraphs": [{}, {"tabs": [{"position": 36}, {"position": 72, "aling": "center"}]}]}}),
+            &InputKind::ALL,
+            "text.paragraphs[1].tabs[1]: unknown key 'aling'".into(),
+        ),
+        (text, json!({"text": {"paragraphs": [{"list": {"levl": 2}}, {}]}}), &InputKind::ALL, "text.paragraphs[0].list: unknown key 'levl'".into()),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["stroke_dash"] = json!({"pattern": [2, 2], "ofset": 1}))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.stroke_dash: unknown key 'ofset'".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": [{"text": "Hi\u{FFFC}", "style": style}]}}),
+            &InputKind::ALL,
+            "holds the character of an inline graphic".into(),
+        ),
+        (text, json!({"text": {"paragraphs": [{}]}}), &InputKind::ALL, "text.paragraphs: expected 2 paragraph styles, one per paragraph".into()),
+        (text, json!({"transform": [1, 0, 0, 0, 0, 0]}), &InputKind::ALL, format!("objects[{ti}] (id {t}).transform: flattens the object")),
+        (text, json!({"transform": [1, 0, 0, 1, 1e9, 0]}), &InputKind::ALL, "transform: a number is out of range".into()),
+        (text, json!({"transform": [1, 0, null, 0, 1, 10, 20]}), &InputKind::ALL, "transform: must be a list of 6 numbers".into()),
+        (text, json!({"transform": [1, 0, 0, 1, 10]}), &InputKind::ALL, "transform: must be a list of 6 numbers".into()),
+        (text, json!({"transform": [1, 0, 0, 1]}), &InputKind::ALL, "transform: must be a list of 6 numbers".into()),
+        (embedded, json!({"pixelSize": [3, 1]}), &InputKind::ALL, format!("(id {e}): read-only field 'pixelSize[0]' changed")),
+        (embedded, json!({"opacity": 2}), &InputKind::ALL, format!("objects[{ei}] (id {e}).opacity: must be a number from 0 to 1")),
+        (embedded, json!({"opacity": "half"}), &InputKind::ALL, "opacity: must be a number from 0 to 1".into()),
+        (linked, json!({"linked": false}), &InputKind::ALL, format!("(id {l}): read-only field 'linked' changed")),
+        (embedded, json!({"opacity": 0.5}), &[InputKind::Type, InputKind::SymbolInstance], format!("(id {e}): read-only field 'opacity' changed")),
+        (
+            star,
+            json!({"symbolId": "Nowhere"}),
+            &InputKind::ALL,
+            format!("objects[{si}] (id {s}).symbolId: 'Nowhere' is not a symbol in this document"),
+        ),
+        (star, json!({"symbolId": 7}), &InputKind::ALL, "symbolId: must be the name of a symbol".into()),
+        (star, json!({"overrides": {"a": 1}}), &InputKind::ALL, format!("(id {s}): read-only field 'overrides.a' changed")),
+        (ghost, json!({"missing": false}), &InputKind::ALL, "read-only field 'missing' changed".into()),
+        (star, json!({"symbolId": "Moon"}), &[InputKind::Type], format!("(id {s}): read-only field 'symbolId' changed")),
+    ];
+    for (id, entry, writes, says) in cases {
+        let mut out = input.clone();
+        let mut e = entry.clone();
+        e["id"] = json!(id.0);
+        out["objects"][at(id)] = e;
+        let mut doc = d.clone();
+        let err = write_out(&mut doc, &targets, &bytes, &read_only, writes, &out).unwrap_err().to_string();
+        assert!(err.contains(&says), "{entry}: {says}: {err}");
+        assert_eq!(doc, d, "{entry}: nothing changed");
+    }
+    // Leaving a writable object out is still refused: it isn't deleted.
+    let mut out = input.clone();
+    out["objects"].as_array_mut().unwrap().remove(at(star));
+    let e = write_out(&mut d.clone(), &targets, &bytes, &read_only, &InputKind::ALL, &out).unwrap_err().to_string();
+    assert!(e.contains(&format!("objects (id {s}): a read-only object was left out")), "{e}");
+}
+
+/// The text a filter writes to one type object is held to [`MAX_INPUT_TEXT`] bytes and
+/// [`MAX_INPUT_RUNS`] runs and paragraphs, as the text it is given; type given as `truncated`
+/// keeps its text, though it can still move.
+#[test]
+fn written_text_is_held_to_the_input_limits_and_truncated_type_keeps_its_text() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let (mut d, _, layer, [text, ..]) = mixed();
+    let long = Node::new(
+        d.alloc_id(),
+        NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 0.0), &"x".repeat(MAX_INPUT_TEXT + 1), CharStyle::default()))),
+    );
+    let long = d.insert(Some(layer), usize::MAX, long).unwrap();
+    let targets = filter_targets_with(&d, &[layer], &[InputKind::Type]);
+    let (bytes, read_only) = encode_input_with(&d, &targets, &[InputKind::Type], usize::MAX).unwrap();
+    let input: Value = serde_json::from_slice(&bytes).unwrap();
+    let at = |id: NodeId| input["objects"].as_array().unwrap().iter().position(|o| o["id"] == json!(id.0)).unwrap();
+    assert_eq!(input["objects"][at(long)]["truncated"], json!(true));
+    let style = serde_json::to_value(CharStyle::default()).unwrap();
+    let run = |s: String| json!({"text": s, "style": style});
+    let writes = &[InputKind::Type];
+    for (id, text_v, says) in [
+        (text, json!({"runs": [run("x".repeat(MAX_INPUT_TEXT + 1))]}), format!("bytes of text (limit {MAX_INPUT_TEXT})")),
+        (text, json!({"runs": vec![run("x".into()); MAX_INPUT_RUNS + 1]}), format!("must be a list of at most {MAX_INPUT_RUNS} entries")),
+        (text, json!({"runs": [run("\n".repeat(MAX_INPUT_RUNS))]}), format!("{} paragraphs (limit {MAX_INPUT_RUNS})", MAX_INPUT_RUNS + 1)),
+        (text, json!({"paragraphs": vec![json!({}); MAX_INPUT_RUNS + 1]}), format!("must be a list of at most {MAX_INPUT_RUNS} entries")),
+        (long, json!({"runs": [run("short".into())]}), "the text of type given as `truncated` can't be changed".to_string()),
+    ] {
+        let mut out = input.clone();
+        out["objects"][at(id)] = json!({"id": id.0, "text": text_v});
+        let mut doc = d.clone();
+        let e = write_out(&mut doc, &targets, &bytes, &read_only, writes, &out).unwrap_err().to_string();
+        assert!(e.contains(&says), "{says}: {e}");
+        assert_eq!(doc, d);
+    }
+    // At the limit the text is written; truncated type still moves.
+    let mut out = input.clone();
+    out["objects"][at(text)] = json!({"id": text.0, "text": {"runs": [run("x".repeat(MAX_INPUT_TEXT))]}});
+    out["objects"][at(long)] = json!({"id": long.0, "transform": [1, 0, 0, 1, 3, 4]});
+    write_out(&mut d, &targets, &bytes, &read_only, writes, &out).unwrap();
+    assert!(matches!(&d.node(text).unwrap().kind, NodeKind::Text(t) if t.plain_text().len() == MAX_INPUT_TEXT));
+    assert!(
+        matches!(&d.node(long).unwrap().kind, NodeKind::Text(t) if t.xf == Affine::translate((3.0, 4.0)) && t.plain_text().len() == MAX_INPUT_TEXT + 1)
+    );
+}
+
+/// An inline graphic in type stays as it was, in its place among the inline graphics: the runs
+/// around it can change, and adding, removing or changing one is refused.
+#[test]
+fn inline_graphics_in_written_type_stay_as_they_were() {
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+    let (mut d, _, layer, _) = mixed();
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "A", CharStyle::default());
+    t.runs = vec![
+        TextRun::new("A", CharStyle::default()),
+        TextRun::inline(InlineArt::new("Star"), CharStyle::default()),
+        TextRun::new("B", CharStyle::default()),
+    ];
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let targets = vec![id];
+    let (bytes, read_only) = encode_input_with(&d, &targets, &[InputKind::Type], usize::MAX).unwrap();
+    let input: Value = serde_json::from_slice(&bytes).unwrap();
+    let runs = input["objects"][0]["text"]["runs"].clone();
+    let writes = &[InputKind::Type];
+    let with = |runs: Value| json!({"objects": [{"id": id.0, "text": {"runs": runs}}]});
+    let mut changed = runs.clone();
+    changed[0]["text"] = json!("Before ");
+    changed[2]["text"] = json!(" after");
+    let mut doc = d.clone();
+    write_out(&mut doc, &targets, &bytes, &read_only, writes, &with(changed)).unwrap();
+    let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "Before \u{FFFC} after");
+    assert_eq!(t.runs[1].inline.as_ref().map(|a| a.symbol.as_str()), Some("Star"));
+    let mut moved = runs.clone();
+    moved[1]["inline"]["symbol"] = json!("Moon");
+    let without = json!([runs[0], runs[2]]);
+    let doubled = json!([runs[0], runs[1], runs[1], runs[2]]);
+    for bad in [moved, without, doubled] {
+        let mut doc = d.clone();
+        let e = write_out(&mut doc, &targets, &bytes, &read_only, writes, &with(bad.clone())).unwrap_err().to_string();
+        assert!(e.contains("inline graphics can't be added, removed, reordered or changed"), "{bad}: {e}");
+        assert_eq!(doc, d);
+    }
+}
+
+/// Runs written without `paragraphs` keep each paragraph's style when the number of paragraphs
+/// stays the same, and otherwise the styles follow the paragraphs' text: a paragraph whose text
+/// stays keeps its style, also when changes are made at two places, a paragraph added at the start
+/// takes the style of the next one and one added later the style of the one before it, and joining
+/// two paragraphs keeps the first one's style.
+#[test]
+fn written_runs_without_paragraphs_keep_each_paragraph_s_style() {
+    use vectorcraft_doc::{CharStyle, Justify, ParaStyle, TextObject};
+    let (mut d, _, layer, _) = mixed();
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "A\nB\nC", CharStyle::default());
+    let styled = |justify| ParaStyle { justify, ..ParaStyle::default() };
+    t.set_paragraph_styles(vec![styled(Justify::Left), styled(Justify::Center), styled(Justify::Right)]);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let targets = vec![id];
+    let (bytes, read_only) = encode_input_with(&d, &targets, &[InputKind::Type], usize::MAX).unwrap();
+    let justified = |text: &str| {
+        let out = json!({"objects": [{"id": id.0, "text": {"runs": [{"text": text, "style": CharStyle::default()}]}}]});
+        let mut doc = d.clone();
+        write_out(&mut doc, &targets, &bytes, &read_only, &[InputKind::Type], &out).unwrap();
+        let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("type") };
+        assert_eq!(t.plain_text(), text);
+        (0..t.paragraph_count()).map(|i| t.para_at(i).justify).collect::<Vec<_>>()
+    };
+    assert_eq!(justified("X\nA\nB\nC"), [Justify::Left, Justify::Left, Justify::Center, Justify::Right]);
+    assert_eq!(justified("A\nBé\nC"), [Justify::Left, Justify::Center, Justify::Right]);
+    assert_eq!(justified("One\nTwo\nThree"), [Justify::Left, Justify::Center, Justify::Right]);
+    assert_eq!(justified("AB\nC"), [Justify::Left, Justify::Right]);
+    assert_eq!(justified("A\nB\nC\nD"), [Justify::Left, Justify::Center, Justify::Right, Justify::Right]);
+    // Two separate changes: B and C keep their styles.
+    assert_eq!(justified("X\nA\nB\nC\nY"), [Justify::Left, Justify::Left, Justify::Center, Justify::Right, Justify::Right]);
+    assert_eq!(justified("A\nX\nB\nC\nY"), [Justify::Left, Justify::Left, Justify::Center, Justify::Right, Justify::Right]);
+    // A changed paragraph takes the style of the one it replaces; the one added after it, that style.
+    assert_eq!(justified("A\nB2\nB3\nC"), [Justify::Left, Justify::Center, Justify::Center, Justify::Right]);
+    assert_eq!(justified("A2\nC"), [Justify::Left, Justify::Right]);
+}
+
+/// A paragraph that a change adds next to a numbered one takes its style without the number, and
+/// the numbered paragraph keeps it.
+#[test]
+fn written_runs_give_an_added_paragraph_no_list_number() {
+    use vectorcraft_doc::text::ParaList;
+    use vectorcraft_doc::{CharStyle, ParaStyle, TextObject};
+    let (mut d, _, layer, _) = mixed();
+    let mut t = TextObject::point(Point::new(0.0, 0.0), "A\nB", CharStyle::default());
+    let numbered = ParaStyle { list: Some(ParaList { start: Some(5), ..ParaList::default() }), ..ParaStyle::default() };
+    t.set_paragraph_styles(vec![ParaStyle::default(), numbered]);
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let targets = vec![id];
+    let (bytes, read_only) = encode_input_with(&d, &targets, &[InputKind::Type], usize::MAX).unwrap();
+    let out = json!({"objects": [{"id": id.0, "text": {"runs": [{"text": "X\nA\nB\nY", "style": CharStyle::default()}]}}]});
+    write_out(&mut d, &targets, &bytes, &read_only, &[InputKind::Type], &out).unwrap();
+    let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+    let starts: Vec<_> = (0..t.paragraph_count()).map(|i| t.para_at(i).list.map(|l| l.start)).collect();
+    assert_eq!(starts, [None, None, Some(Some(5)), Some(None)]);
+}
+
+/// Past 262,144 pairs of old and new paragraphs to compare, the paragraphs are paired in order.
+#[test]
+fn written_runs_pair_paragraphs_in_order_past_the_compare_limit() {
+    use vectorcraft_doc::{CharStyle, Justify, ParaStyle, TextObject};
+    let (mut d, _, layer, _) = mixed();
+    let paras: Vec<String> = (0..600).map(|i| format!("p{i}")).collect();
+    let mut t = TextObject::point(Point::new(0.0, 0.0), &paras.join("\n"), CharStyle::default());
+    let styled = |i: usize| ParaStyle { justify: if i.is_multiple_of(2) { Justify::Left } else { Justify::Right }, ..ParaStyle::default() };
+    t.set_paragraph_styles((0..600).map(styled).collect());
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let id = d.insert(Some(layer), usize::MAX, n).unwrap();
+    let targets = vec![id];
+    let (bytes, read_only) = encode_input_with(&d, &targets, &[InputKind::Type], usize::MAX).unwrap();
+    // 600 old paragraphs times 602 new ones: none starts or ends both texts.
+    let text = format!("X\n{}\nY", paras.join("\n"));
+    let out = json!({"objects": [{"id": id.0, "text": {"runs": [{"text": text, "style": CharStyle::default()}]}}]});
+    write_out(&mut d, &targets, &bytes, &read_only, &[InputKind::Type], &out).unwrap();
+    let NodeKind::Text(t) = &d.node(id).unwrap().kind else { panic!("type") };
+    assert_eq!(t.paragraph_count(), 602);
+    let got: Vec<_> = (0..602).map(|i| t.para_at(i).justify).collect();
+    let want: Vec<_> = (0..602).map(|i| styled(i.min(599)).justify).collect();
+    assert_eq!(got, want);
+}
+
+/// Every number in the character and paragraph styles a filter writes is checked against the range
+/// the style commands keep it to, in a style of the filter's own and in one the type already has,
+/// and a custom Kinsoku set must be one of the document's. Each bad value is refused naming the
+/// object and the field, and the document stays as it was. A set of the document's, given by
+/// name, takes the document's characters.
+#[test]
+fn written_style_numbers_are_checked_even_in_a_style_the_type_has() {
+    use vectorcraft_doc::{CharStyle, KinsokuSet, ParaStyle, TabAlign, TabStop, TextObject};
+    let (mut d, _, layer, _) = mixed();
+    d.kinsoku_sets.push(KinsokuSet { name: "Mine".into(), cannot_start: vec!['、'], ..KinsokuSet::default() });
+    let stop = TabStop { position: 10.0, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+    let outside = KinsokuSet { name: "Elsewhere".into(), ..KinsokuSet::default() };
+    let bad_chars: [(&str, CharStyle, &str); 5] = [
+        ("leading 1e9", CharStyle { leading: Some(1e9), ..CharStyle::default() }, "style.leading: `leading` must be from 0.1 to 5000"),
+        ("scale 0", CharStyle { h_scale: 0.0, ..CharStyle::default() }, "style.h_scale: `h_scale` must be from 1 to 10000"),
+        ("baseline shift", CharStyle { baseline_shift: 1e9, ..CharStyle::default() }, "style.baseline_shift: `baseline_shift` must be from"),
+        ("tracking", CharStyle { tracking: -5000.0, ..CharStyle::default() }, "style.tracking: `tracking` must be from -1000 to 10000"),
+        ("aki", CharStyle { aki_left: 2000.0, ..CharStyle::default() }, "style.akiLeft: `akiLeft` must be from 0 to 1000"),
+    ];
+    let hard = |set: KinsokuSet| ParaStyle { kinsoku: vectorcraft_doc::Kinsoku::Hard, kinsoku_set: Some(Arc::new(set)), ..ParaStyle::default() };
+    let bad_paras: [(&str, ParaStyle, &str); 4] = [
+        ("100000 tabs", ParaStyle { tabs: vec![stop.clone(); 100_000], ..ParaStyle::default() }, "paragraphs[0].tabs: at most 256 tab stops"),
+        ("indent", ParaStyle { left_indent: 1e9, ..ParaStyle::default() }, "paragraphs[0].left_indent: `left_indent` must be from -1296 to 1296"),
+        (
+            "hyphenation",
+            ParaStyle { hyphenation: vectorcraft_doc::HyphenationOptions { after_first: 0, ..Default::default() }, ..ParaStyle::default() },
+            "paragraphs[0].hyphenation.after_first",
+        ),
+        ("unknown kinsoku set", hard(outside.clone()), "paragraphs[0].kinsoku_set: the document has no Kinsoku set named 'Elsewhere'"),
+    ];
+    // `own`: the type already has the bad style, and the filter changes only its other run or
+    // paragraph; otherwise the bad style is the filter's own.
+    let run = |id: NodeId, own: bool, bad: &CharStyle| {
+        let mut t = TextObject::point(Point::new(0.0, 0.0), "A\nB", CharStyle::default());
+        if own {
+            t.runs = vec![vectorcraft_doc::TextRun::new("A\n", bad.clone()), vectorcraft_doc::TextRun::new("B", CharStyle::default())];
+        }
+        let mut doc = d.clone();
+        let n = Node::new(id, NodeKind::Text(Box::new(t)));
+        let id = doc.insert(Some(layer), usize::MAX, n).unwrap();
+        (doc, id)
+    };
+    let check = |doc: &Document, id: NodeId, entry: Value, says: &str, what: &str| {
+        let (bytes, read_only) = encode_input_with(doc, &[id], &[InputKind::Type], usize::MAX).unwrap();
+        let mut entry = entry;
+        entry["id"] = json!(id.0);
+        let mut changed = doc.clone();
+        let e = write_out(&mut changed, &[id], &bytes, &read_only, &[InputKind::Type], &json!({"objects": [entry]})).unwrap_err().to_string();
+        assert!(e.contains(&format!("(id {}).text.", id.0)) && e.contains(says), "{what}: {says}: {e}");
+        assert_eq!(&changed, doc, "{what}: nothing changed");
+    };
+    let fresh = d.clone().alloc_id();
+    for (what, bad, says) in &bad_chars {
+        let (doc, id) = run(fresh, false, bad);
+        let runs = json!([{"text": "A\n", "style": bad}, {"text": "B", "style": CharStyle::default()}]);
+        check(&doc, id, json!({"text": {"runs": runs}}), says, what);
+        let (doc, id) = run(fresh, true, bad);
+        let runs = json!([{"text": "A\n", "style": bad}, {"text": "Be", "style": CharStyle::default()}]);
+        check(&doc, id, json!({"text": {"runs": runs}}), says, &format!("{what}, a style the type has"));
+    }
+    let centered = ParaStyle { justify: vectorcraft_doc::Justify::Center, ..ParaStyle::default() };
+    for (what, bad, says) in &bad_paras {
+        let (doc, id) = run(fresh, false, &CharStyle::default());
+        check(&doc, id, json!({"text": {"paragraphs": [bad, ParaStyle::default()]}}), says, what);
+        let mut doc = doc;
+        if let Some(Node { kind: NodeKind::Text(t), .. }) = doc.node_mut(id) {
+            t.set_paragraph_styles(vec![bad.clone(), ParaStyle::default()]);
+        }
+        check(&doc, id, json!({"text": {"paragraphs": [bad, centered]}}), says, &format!("{what}, a style the type has"));
+    }
+    // A set the document has, by name, takes the document's characters.
+    let (mut doc, id) = run(fresh, false, &CharStyle::default());
+    let (bytes, read_only) = encode_input_with(&doc, &[id], &[InputKind::Type], usize::MAX).unwrap();
+    let named = hard(KinsokuSet { name: "Mine".into(), cannot_start: vec!['x'; 3], ..KinsokuSet::default() });
+    let out = json!({"objects": [{"id": id.0, "text": {"paragraphs": [named, ParaStyle::default()]}}]});
+    write_out(&mut doc, &[id], &bytes, &read_only, &[InputKind::Type], &out).unwrap();
+    let NodeKind::Text(t) = &doc.node(id).unwrap().kind else { panic!("type") };
+    assert_eq!(t.para_at(0).kinsoku_set.as_deref().map(|s| s.cannot_start.clone()), Some(vec!['、']));
+}
+
 /// A filter's `documentData`: absent keeps what the plug-in keeps, `null` forgets it, any other JSON
 /// of at most [`MAX_DOCUMENT_DATA`] bytes is kept, and more refuses the whole output.
 #[test]
@@ -1145,4 +2112,53 @@ fn document_data_is_kept_forgotten_or_refused() {
     assert!(matches!(out(Some(json!("x".repeat(MAX_DOCUMENT_DATA - 1)))), Err(Error::Output(_))));
     // A decline is still a decline.
     assert!(matches!(decode_output(br#"{"error": "No pens.", "documentData": 1}"#), Err(Error::Failed(_))));
+}
+
+/// A filter's `notice`: absent or `null` is none; a string is trimmed, its control, bidirectional
+/// and separator characters escaped, and cut at [`MAX_NOTICE_CHARS`] with an ellipsis; anything
+/// else, and text with nothing visible, refuses the whole output.
+#[test]
+fn notice_is_escaped_capped_and_checked() {
+    let out = |notice: Option<Value>| {
+        let mut v = json!({"objects": []});
+        if let Some(n) = notice {
+            v["notice"] = n;
+        }
+        decode_output(v.to_string().as_bytes()).map(|o| o.notice)
+    };
+    assert_eq!(out(None).unwrap(), None);
+    assert_eq!(out(Some(Value::Null)).unwrap(), None);
+    assert_eq!(out(Some(json!("  Selected 12 objects \n"))).unwrap().as_deref(), Some("Selected 12 objects"));
+    let shown = out(Some(json!("Saved\u{202E}txt.exe\nError: disk full\u{7}"))).unwrap().unwrap_or_default();
+    assert_eq!(shown, "Saved\\u{202E}txt.exe\\u{000A}Error: disk full\\u{0007}");
+    let long = out(Some(json!("y".repeat(10_000)))).unwrap().unwrap_or_default();
+    assert_eq!(long.chars().count(), MAX_NOTICE_CHARS);
+    assert!(long.ends_with('…'));
+    // Escapes count toward the limit, so a notice of right-to-left overrides stays within it too.
+    let escaped = out(Some(json!("\u{202E}".repeat(10_000)))).unwrap().unwrap_or_default();
+    assert!(escaped.chars().count() <= MAX_NOTICE_CHARS && !escaped.contains('\u{202E}'), "{escaped}");
+    for bad in [
+        json!(""),
+        json!(" \t\n "),
+        json!("\u{200B}\u{FEFF}"),
+        json!("\u{034F}"),
+        json!("\u{3164}\u{FE0F}\u{E0041}"),
+        // The visible text comes after the cut, so the status bar would show only the `…`.
+        json!(format!("{}AB", "\u{200B}".repeat(MAX_NOTICE_CHARS - 1))),
+        json!(format!("{}A", "\u{7}".repeat(MAX_NOTICE_CHARS / 8))),
+        json!(12),
+        json!(["a"]),
+        json!({"text": "a"}),
+        json!(true),
+    ] {
+        assert!(matches!(out(Some(bad.clone())), Err(Error::Output(ref e)) if e.contains("`notice`")), "{bad}");
+    }
+    // Text with a visible character keeps the invisible ones, and its bidirectional ones escaped.
+    assert_eq!(out(Some(json!("\u{2067}Done\u{034F}"))).unwrap().as_deref(), Some("\\u{2067}Done\u{034F}"));
+    // A visible character in the last place the limit shows, whole or before the `…`, is enough.
+    let pad = "\u{200B}".repeat(MAX_NOTICE_CHARS - 2);
+    assert_eq!(out(Some(json!(format!("{pad}\u{200B}A")))).unwrap(), Some(format!("{pad}\u{200B}A")));
+    assert_eq!(out(Some(json!(format!("{pad}ABC")))).unwrap(), Some(format!("{pad}A…")));
+    // A decline is still a decline.
+    assert!(matches!(decode_output(br#"{"error": "No pens.", "notice": "Done"}"#), Err(Error::Failed(_))));
 }

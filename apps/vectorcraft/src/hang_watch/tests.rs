@@ -85,6 +85,7 @@ fn the_report_names_the_stage_the_activity_the_commands_and_the_platform() {
     beacon.command("edit.copy");
     beacon.command("edit.paste");
     beacon.frame(FrameTime { work_ms: 1.24, previous_total_ms: Some(3.5) }, 2);
+    beacon.drew(1004.0);
     let s = Sample { step: 9, stage: Stage::Interface, activity: Activity::ClipboardRead };
     let text = report(UNIX_EPOCH + Duration::from_secs(1_794_385_145), ms(3_240), s, &beacon, Duration::from_secs(754), &facts());
     for want in [
@@ -95,6 +96,7 @@ fn the_report_names_the_stage_the_activity_the_commands_and_the_platform() {
         "Recent commands, oldest first: edit.copy, edit.paste",
         "App work per frame (ms), oldest first: 1.2",
         "without waiting for the display (ms), oldest first: 3.5",
+        "with the wait for the display (ms), oldest first: 1004.0",
         "Session: running for 754 s, 2 documents open",
         "Window system: Wayland; desktop: KDE; session type: wayland; Flatpak: yes",
         "Graphics: Test GPU (Vulkan, DiscreteGpu); requested present mode AutoVsync, frame latency 1",
@@ -134,6 +136,17 @@ fn a_stall_writes_the_report_file_and_its_end_removes_it() {
     assert!(!path.exists());
     // This session's report stays for Copy Troubleshooting Info.
     assert!(shared.last.lock().unwrap().is_some());
+}
+
+#[test]
+fn a_dropped_report_frees_its_lock_while_a_copy_of_its_handle_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = write_report(dir.path(), "left\n").unwrap();
+    // A child process that is starting holds such a copy.
+    let copy = held.file.try_clone().unwrap();
+    drop(held);
+    assert_eq!(take_previous(dir.path()).as_deref(), Some("left\n"), "a dropped report is no longer locked");
+    drop(copy);
 }
 
 #[test]
@@ -267,4 +280,46 @@ fn troubleshooting_info_holds_both_sessions_reports() {
     assert!(text.contains("This session's last hang report:\nVectorCraft hang report, this session\n"));
     assert!(text.contains("(it was closed while it did not answer):\nVectorCraft hang report, last session\n"));
     assert!(text.contains("Recent commands, oldest first: none"));
+    let drawing_line = "From a main window frame with input to the next one's start, with the wait for the display (ms), oldest first: none";
+    assert!(text.lines().any(|line| line == drawing_line));
+}
+
+#[test]
+fn troubleshooting_info_tells_of_the_accessibility_tree_and_a_lost_graphics_device() {
+    let shared = shared(None);
+    let beacon = Beacon::new();
+    let line = |beacon: &Beacon| {
+        let text = troubleshooting(&shared, beacon, UNIX_EPOCH);
+        text.lines().find(|line| line.starts_with("Accessibility tree")).map(str::to_string)
+    };
+    let ctx = egui::Context::default();
+    let pass = || ctx.run_ui(egui::RawInput::default(), |ui| beacon.read_accessibility(ui.ctx())).drop_without_applying_deltas();
+    pass();
+    assert_eq!(line(&beacon).as_deref(), Some("Accessibility tree in the last drawn frame: not built; graphics device: no loss reported"));
+    ctx.enable_accesskit();
+    pass();
+    assert_eq!(line(&beacon).as_deref(), Some("Accessibility tree in the last drawn frame: built; graphics device: no loss reported"));
+    ctx.disable_accesskit();
+    pass();
+    beacon.lose_graphics();
+    assert_eq!(line(&beacon).as_deref(), Some("Accessibility tree in the last drawn frame: not built; graphics device: lost"));
+}
+
+#[test]
+fn troubleshooting_info_distinguishes_drivers_on_the_same_adapter() {
+    let mut shared = shared(None);
+    let beacon = Beacon::new();
+    for (driver, info, expected) in [
+        (" 32.0.16.1088 ", "", Some("32.0.16.1088")),
+        ("32.0.16.2124", "", Some("32.0.16.2124")),
+        ("Mesa\nRADV", "Mesa 25.2", Some("MesaRADV / Mesa 25.2")),
+        ("Mesa", "Mesa", Some("Mesa")),
+        ("0.0.0.0", "", None),
+        ("", "", None),
+    ] {
+        shared.facts = facts().with_graphics_driver(driver, info);
+        let text = troubleshooting(&shared, &beacon, UNIX_EPOCH);
+        assert!(text.contains("Graphics: Test GPU"), "the adapter description is still in the report");
+        assert_eq!(text.lines().find_map(|line| line.strip_prefix("Graphics driver: ")), expected);
+    }
 }

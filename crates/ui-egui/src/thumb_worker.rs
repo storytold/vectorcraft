@@ -59,7 +59,7 @@ impl<S: PartialEq + Send + 'static, K: Send + 'static> ThumbWorker<S, K> {
     /// tests (they look at the panel right after the frame that asks), with
     /// `VECTORCRAFT_SYNC_RENDER` set, or if the thread can't start.
     pub fn spawn(ctx: &egui::Context, name: &str) -> Option<Self> {
-        if cfg!(target_arch = "wasm32") || cfg!(test) || std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_some() {
+        if cfg!(target_arch = "wasm32") || crate::under_test() || std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_some() {
             return None;
         }
         Self::start(ctx, name)
@@ -117,9 +117,9 @@ impl<S: PartialEq + Send + 'static, K: Send + 'static> ThumbWorker<S, K> {
                     if skip {
                         continue;
                     }
-                    let t0 = crate::now_ms();
+                    let t0 = craft::platform::clock::monotonic_ms();
                     let img = (job.run)(&mut r);
-                    let done = Done { key: job.key, img, ms: crate::now_ms() - t0 };
+                    let done = Done { key: job.key, img, ms: craft::platform::clock::monotonic_ms() - t0 };
                     // Sent under the lock, so a `forget` either drops it here or comes after it
                     // and finds it in the next `poll`.
                     let Ok(f) = gone.lock() else { break };
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn jobs_come_back_newest_last_per_slot() {
-        let Some(w) = ThumbWorker::<u8, u32>::start(&egui::Context::default(), "test") else { return };
+        let w = ThumbWorker::<u8, u32>::start(&crate::testing::ui_context(), "test").expect("the worker thread starts");
         let job = |n: u32| -> JobFn { Box::new(move |_| Some(Rendered { width: n, height: 1, pixels: vec![0; 4] })) };
         for k in 1..=3 {
             assert!(w.submit(0, k, job(k)));
@@ -231,6 +231,7 @@ mod tests {
         }
         let slot0: Vec<u32> = got.iter().copied().filter(|k| *k < 10).collect();
         assert_eq!(slot0.last(), Some(&3), "the newest job of a slot is the last done: {got:?}");
+        // test-lint: allow all-unguarded a newer job may replace a queued one of its slot, so only the last is sure to come back
         assert!(slot0.windows(2).all(|p| p[0] < p[1]), "{got:?}");
         assert!(got.contains(&10));
         drop(w);
@@ -238,7 +239,7 @@ mod tests {
 
     #[test]
     fn discarded_jobs_do_not_run_and_the_running_one_finishes() {
-        let Some(w) = ThumbWorker::<u8, u32>::start(&egui::Context::default(), "test") else { return };
+        let w = ThumbWorker::<u8, u32>::start(&crate::testing::ui_context(), "test").expect("the worker thread starts");
         let job = |n: u32| -> JobFn { Box::new(move |_| Some(Rendered { width: n, height: 1, pixels: vec![0; 4] })) };
         // A job that holds the thread until it is let go, so the others queue behind it.
         let (started, running) = channel::<()>();
@@ -259,25 +260,5 @@ mod tests {
         assert_eq!(w.wait().map(|d| d.key), Some(0), "the running job finishes");
         assert_eq!(w.wait().map(|d| d.key), Some(2), "slot 1's jobs were dropped");
         assert_eq!(w.wait().map(|d| d.key), Some(4), "a job submitted after the discard runs");
-    }
-
-    #[test]
-    fn settles_after_the_document_stays_unchanged() {
-        let ctx = egui::Context::default();
-        let mut s = Settle::default();
-        assert!(!s.settled(&ctx, 1, 1, 10.0), "a change starts the wait");
-        assert!(!s.settled(&ctx, 1, 1, 10.05));
-        assert!(s.settled(&ctx, 1, 1, 10.15));
-        assert!(!s.settled(&ctx, 1, 2, 10.2), "a new revision starts it again");
-        assert!(!s.settled(&ctx, 2, 2, 10.25), "so does another document");
-        assert!(s.settled(&ctx, 2, 2, 1.0), "a clock that went back doesn't hold it up");
-        assert!(!s.settled(&ctx, 2, 2, f64::NAN), "an unknown elapsed time is still unsettled");
-
-        let mut s = Settle::default();
-        assert!(!s.settled(&ctx, 1, 1, 0.0));
-        for (now, expected) in [(f64::NEG_INFINITY, true), (-0.0, false), (0.0, false), (SETTLE_SECS, true), (f64::INFINITY, true), (f64::NAN, false)]
-        {
-            assert_eq!(s.settled(&ctx, 1, 1, now), expected, "clock boundary {now}");
-        }
     }
 }

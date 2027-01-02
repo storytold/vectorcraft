@@ -3,10 +3,11 @@
 use super::bezier::{fit_cubics, tangent};
 use super::geom::{
     Cubic, all_within, arc_cubics, circle_fit, find_corners, finite, resample_closed, resample_open, sample_cubics, smooth_closed, smooth_open,
-    smooth_pinned,
+    smooth_pinned, wide_pinned_kernel,
 };
 use super::restore::{RestoreParams, restore_corners};
-use vectorcraft_geom::Point;
+use super::sharp::{Sharp, sharpen_corners};
+use craft_geom::Point;
 
 /// How an outline is fitted. Lengths are in (working) pixels.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +34,12 @@ pub(crate) struct Style {
     /// whatever its length (not by at most an eighth of it), and the fit is checked against the
     /// outline smoothed by `sigma` (not against the outline itself).
     pub contour: bool,
+    /// How loosely Black and White mode follows an outline, 0 (Paths 100: as tightly as `tol`
+    /// says) to 1 (Paths 0): bumps along an edge shorter than a length this sets, which grows with
+    /// the image's size, are smoothed away (see `fit::loosen`). The other modes leave it 0.
+    pub loose: f64,
+    /// Find corners of a gentler turn than `corner_deg` too, where they are sharp.
+    pub sharp: Option<Sharp>,
 }
 
 impl Default for Style {
@@ -52,6 +59,8 @@ impl Default for Style {
             check_step: 0.03,
             upright: false,
             contour: false,
+            loose: 0.0,
+            sharp: None,
         }
     }
 }
@@ -71,6 +80,21 @@ fn line_cubic(a: Point, b: Point) -> Cubic {
     [a, a + d / 3.0, a + d * (2.0 / 3.0), b]
 }
 
+fn snap_line(run: &[Point], st: &Style, stats: &mut Stats, segs: &mut Vec<Cubic>) -> bool {
+    let [a, .., b] = run else { return false };
+    let d = *b - *a;
+    let len = d.hypot();
+    if st.snap && len > 1.5 {
+        let nrm = kurbo::Vec2::new(-d.y, d.x) / len;
+        if run.iter().all(|q| (*q - *a).dot(nrm).abs() < st.line_tol) {
+            stats.lines += 1;
+            segs.push(line_cubic(*a, *b));
+            return true;
+        }
+    }
+    false
+}
+
 /// The sweep of angles from the first to the last point of `pts` about `c` (continuous, may exceed π).
 fn sweep(pts: &[Point], c: Point) -> Option<(f64, f64)> {
     let ang = |p: &Point| (p.y - c.y).atan2(p.x - c.x);
@@ -80,10 +104,11 @@ fn sweep(pts: &[Point], c: Point) -> Option<(f64, f64)> {
     for p in pts.iter().skip(1) {
         let a = ang(p);
         let mut d = a - prev;
-        while d > std::f64::consts::PI {
+        // Both angles are from -π to π, so one turn is enough.
+        if d > std::f64::consts::PI {
             d -= std::f64::consts::TAU;
         }
-        while d < -std::f64::consts::PI {
+        if d < -std::f64::consts::PI {
             d += std::f64::consts::TAU;
         }
         total += d;
@@ -118,17 +143,11 @@ fn fit_run(run: &[Point], sg: f64, st: &Style, stats: &mut Stats, segs: &mut Vec
         return;
     }
     let sm = if st.contour { smooth_pinned(run, sg) } else { smooth_open(run, sg) };
+    if snap_line(&sm, st, stats, segs) {
+        return;
+    }
     let (Some(&a), Some(&b)) = (sm.first(), sm.last()) else { return };
     let len = a.distance(b);
-    if st.snap && len > 1.5 {
-        let d = b - a;
-        let nrm = kurbo::Vec2::new(-d.y, d.x) / len;
-        if sm.iter().all(|q| (*q - a).dot(nrm).abs() < st.line_tol) {
-            stats.lines += 1;
-            segs.push(line_cubic(a, b));
-            return;
-        }
-    }
     if st.snap
         && st.arcs
         && sm.len() > 12
@@ -166,7 +185,7 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
             segs.push(line_cubic(first, last));
         }
     };
-    let Some((r, step)) = resample_open(p, st.step) else {
+    let Some((mut r, step)) = resample_open(p, st.step) else {
         whole(&mut segs);
         return segs;
     };
@@ -186,9 +205,16 @@ pub(crate) fn fit_open(p: &[Point], st: &Style, stats: &mut Stats) -> Vec<Cubic>
         }
     }
     cuts.push(n - 1);
+    if let Some(sharp) = &st.sharp {
+        cuts.extend(sharpen_corners(&mut r, &s0, false, &cuts, step, sharp));
+        cuts.sort_unstable();
+    }
     let sg = st.sigma / step;
     for pair in cuts.windows(2) {
         let Some(run) = r.get(pair[0]..=pair[1]) else { continue };
+        if st.contour && wide_pinned_kernel(run.len(), sg) && snap_line(run, st, stats, &mut segs) {
+            continue;
+        }
         let before = segs.len();
         fit_run(run, sg, st, stats, &mut segs);
         // Every stretch must lead on to the next.
@@ -210,20 +236,27 @@ fn styled_fit(p: &[Point], st: &Style, stats: &mut Stats) -> Option<Vec<Cubic>> 
     let (mut r, step) = resample_closed(p, st.step)?;
     let sg = st.sigma / step;
     let light = (0.18 / step).max(1.0);
-    let mut s0 = smooth_closed(&r, light);
+    let s0 = smooth_closed(&r, light);
     let mut forced: Vec<usize> = Vec::new();
     if let Some(rp) = &st.restore {
         let (nr, f) = restore_corners(&r, &s0, step, rp);
         if !f.is_empty() {
             stats.restored += f.len();
-            s0 = nr.clone();
             r = nr;
             forced = f;
         }
     }
     let w = ((st.corner_win / step).round() as usize).max(2);
-    let mut corners = find_corners(&s0, w, st.corner_deg);
+    let corner_samples = if forced.is_empty() { &s0 } else { &r };
+    let mut corners = find_corners(corner_samples, w, st.corner_deg);
+    let restored = !forced.is_empty();
     corners.extend(forced);
+    if let Some(sharp) = &st.sharp {
+        let s = if restored { smooth_closed(&r, light) } else { s0 };
+        corners.extend(sharpen_corners(&mut r, &s, true, &corners, step, sharp));
+    } else {
+        drop(s0);
+    }
     corners.sort_unstable();
     corners.dedup();
     let n = r.len();
@@ -285,10 +318,15 @@ pub(crate) fn fit_outline(p: &[Point], st: &Style, stats: &mut Stats) -> Option<
     };
     // A fit that strays is tried again without the clever parts before the plain fit, which
     // nothing checks.
-    let fitted = checked(st, &mut local).or_else(|| {
-        local = Stats::default();
-        checked(&Style { snap: false, restore: None, ..*st }, &mut local)
-    });
+    let plainer = Style { snap: false, restore: None, ..*st };
+    let mut fitted = checked(st, &mut local);
+    let sharp = st.sharp.is_some();
+    for (other, style) in [(sharp, Style { sharp: None, ..*st }), (true, plainer), (sharp, Style { sharp: None, ..plainer })] {
+        if other && fitted.is_none() {
+            local = Stats::default();
+            fitted = checked(&style, &mut local);
+        }
+    }
     match fitted {
         Some(segs) => {
             stats.restored += local.restored;
@@ -387,6 +425,31 @@ mod tests {
         for q in smooth_open(&run, sg) {
             let d = samples.iter().map(|s| s.distance(q)).fold(f64::MAX, f64::min);
             assert!(d <= st.tol + 1e-3, "{q:?} is {d} from the fit");
+        }
+    }
+
+    #[test]
+    fn wide_runs_keep_post_smoothing_line_snapping_optional() {
+        let run: Vec<Point> = (0..513)
+            .map(|i| {
+                let y = if i == 0 || i == 512 {
+                    0.0
+                } else if i % 2 == 0 {
+                    0.6
+                } else {
+                    -0.6
+                };
+                Point::new(i as f64 / 2.0, y)
+            })
+            .collect();
+        for snap in [false, true] {
+            let style = Style { contour: true, step: 0.5, sigma: 32.0, corner_deg: f64::INFINITY, snap, ..Style::default() };
+            let mut stats = Stats::default();
+            let segs = fit_open(&run, &style, &mut stats);
+            assert_eq!(stats.lines, usize::from(snap));
+            if snap {
+                assert_eq!(segs, [line_cubic(run[0], run[512])]);
+            }
         }
     }
 

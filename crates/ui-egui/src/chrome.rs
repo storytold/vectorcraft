@@ -1,383 +1,714 @@
 //! Window chrome: application bar (menus), Control bar, document tabs, status bar.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::cell::RefCell;
 
-use egui::{CornerRadius, Sense, Stroke, Ui, vec2};
+use craft::behavior::IconId;
+use craft::menu::MenuBarUi;
+use craft::theme::ControlSize;
+use craft::ui::buttons::{Button, IconButton, ToggleButton};
+use craft::ui::contract::{Bind, BodyCx, Gap, Props, Show, ShowContainer};
+use craft::ui::display::Picture;
+use craft::ui::layout_components::Row;
+use craft::ui::patterns::whats_new::WhatsNewButton;
+use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::windows::{WindowAction, WindowHost};
+use craft::ui::shell::{Frame, MacInset, Title, TitleBar};
+use craft::ui::style::{GlyphRole, SurfaceKind, Variant};
+use egui::Ui;
 use serde_json::json;
-use vectorcraft_doc::NodeKind;
 
-use crate::panels::stroke as stroke_panel;
-use crate::state::{ROTATE_VIEW_ANGLES, ZOOM_STOPS, zoom_label};
-use crate::theme::{self, Tokens};
-use crate::widgets;
-use crate::{VectorcraftApp, icons, menus, titlebar};
+use crate::state::{ROTATE_VIEW_ANGLES, zoom_label};
+use crate::{VectorcraftApp, brand, menus};
 
 mod control_bar;
+mod document_bar;
 mod hints;
-mod status_bar;
+pub(crate) mod status_bar;
 mod tabs;
 
 pub use control_bar::{
-    AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_moving, control_bar_placement,
-    read_hidden_groups,
+    AnchorControls, CONTROL_BAR_EDGES, CONTROL_BAR_GROUPS, anchor_buttons, anchor_controls, control_bar, control_bar_placement, read_hidden_groups,
 };
+pub(crate) use control_bar::{
+    BarOpener, BarPopovers, close_hidden_bar_popovers, control_bar_place, control_version, group_on, keep_control_bar_place, note_popover_opener,
+    preference_switch, rank, with_shortcut,
+};
+pub use document_bar::{DOCUMENT_BAR_SLOT, document_bar};
+pub(crate) use document_bar::{document_bar_version, document_bar_visible};
 #[cfg(test)]
-use control_bar::{CONTROL_BAR_FLOAT_AT, ISOLATION_BUTTON};
-pub(crate) use control_bar::{Fit, group_separator, left_out, link_reserve};
+pub(crate) use hints::bar_segments;
 #[cfg(test)]
 use hints::hint_segments;
-pub use hints::{hint_bar, hint_strings};
-pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar};
+pub use hints::{HINT_SLOT, hint_bar, hint_strings};
+pub(crate) use hints::{hint_version, tool_hint};
+pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
+pub(crate) use status_bar::{agent_files_bar, note_status_before_work, status_message, status_version};
 #[cfg(test)]
-use status_bar::{StatusReadoutWidths, color_profile_name, date_time_label, status_readouts};
+use status_bar::{color_profile_name, date_time_label};
 #[cfg(test)]
-use tabs::{CLOSE_BEFORE_TITLE, first_tab_shown, tab_drop, tab_groups, tab_title};
+use tabs::tab_title;
+pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, drop_unshown_dim, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
-pub(crate) use tabs::{document_window_title, show_document, window_tab};
 
-/// The application bar's height, in points (compact, as in PhotoCraft).
+/// The application bar's height, in points (compact).
 pub const APP_BAR_HEIGHT: f32 = 32.0;
-/// The brand mark's side.
-const MARK: f32 = 18.0;
-/// Height of the workspace switcher.
-const WIDGET_H: f32 = 22.0;
 
-/// The application bar: brand mark, Home, menus, then Discord, search and the workspace switcher
-/// at the right. With [`VectorcraftApp::custom_titlebar`] it is also the window's title bar
-/// ([`titlebar`]): the caption buttons take the ends [`VectorcraftApp::caption_layout`] names and the
-/// rest of the bar drags the window.
-/// On macOS, under the system's transparent title bar, its empty space drags and zooms the window
-/// too ([`titlebar::drag_area`]). With the system title bar (Windows and Linux, `system_title_bar`) the OS draws its own icon and
-/// title, so the in-app bar shows Home, menus and workspace controls only: no brand mark.
-pub fn app_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let custom = app.custom_titlebar;
-    let system = system_title_bar(app);
-    let left = app.titlebar_inset.clamp(8.0, f32::from(i8::MAX)) as i8;
-    // The room the caption buttons take at each end of the bar.
-    let (captions_left, captions_right) = if custom { (app.caption_layout.left_width(), app.caption_layout.right_width()) } else { (0.0, 0.0) };
-    let right_margin = if captions_right > 0.0 { 0 } else { 14 };
-    let frame = egui::Frame::NONE.fill(t.app_bar).inner_margin(egui::Margin { left, right: right_margin, top: 0, bottom: 0 });
-    let bar = egui::Panel::top("app_bar").exact_size(APP_BAR_HEIGHT).frame(frame.stroke(Stroke::new(1.0, t.border))).show(ui, |ui| {
-        // macOS draws the bar under its transparent title bar, so the bar gets the title bar's
-        // clicks: without this a double-click there zooms nothing (#1932).
-        if custom || cfg!(target_os = "macos") {
-            titlebar::drag_area(ui, ui.max_rect());
+/// Context menu on empty space of a bottom bar (Document Bar, Help Bar) with a single
+/// hide item. Secondary releases over any rect in `occupied` leave the menu closed; keyboard
+/// context requests on the bar still open it. Returns `true` when the hide item was chosen.
+pub(crate) fn bar_hide_menu(
+    ui: &mut Ui,
+    bar_response: &egui::Response,
+    menu_label: &'static str,
+    item_label: &'static str,
+    occupied: &[egui::Rect],
+) -> bool {
+    use craft::ui::menu::MenuItem;
+
+    bar_menu(ui, bar_response, menu_label, occupied, |ui| MenuItem::new(item_label).show(ui).ran) == Some(true)
+}
+
+/// The context menu of [`bar_hide_menu`] with the items `rows` shows. Returns what `rows` returned while the menu is
+/// open.
+fn bar_menu<R>(
+    ui: &mut Ui,
+    bar_response: &egui::Response,
+    menu_label: &'static str,
+    occupied: &[egui::Rect],
+    mut rows: impl FnMut(&mut Ui) -> R,
+) -> Option<R> {
+    use craft::ui::contract::overlay::Opener;
+    use craft::ui::menu::Menu;
+
+    let on_member = Opener::context_release_at(bar_response).is_some_and(|pos| occupied.iter().any(|r| r.contains(pos)));
+    if on_member {
+        return None;
+    }
+    Menu::context(menu_label, bar_response).show(ui, |ui, _| rows(ui)).inner
+}
+
+/// Runs `command` to hide a bottom bar and posts an info toast telling the user where to show it again.
+pub(crate) fn hide_bar(app: &mut VectorcraftApp, command: &'static str, toast_message: &'static str) {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+
+    menus::invoke(app, command, json!({}));
+    app.session.toast(Toast::new(toast_message, Level::Info));
+}
+
+/// The command the search button runs and shows the chord of.
+const PALETTE: &str = "help.commandPalette";
+
+/// A control of the bar's trailing group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trailing {
+    /// The Safe Mode label, shown only in Safe Mode.
+    Safe,
+    /// The community button.
+    Discord,
+    /// The search icon that opens the command palette.
+    Search,
+    /// The bell that opens What's New, with a dot while it has unread entries.
+    WhatsNew,
+    /// The workspace switcher.
+    Switcher,
+}
+
+impl Trailing {
+    /// The controls in the order they are drawn.
+    const SHOWN: [Trailing; 5] = [Trailing::Discord, Trailing::Search, Trailing::WhatsNew, Trailing::Safe, Trailing::Switcher];
+
+    /// The rank the bar gives it up in, lowest first: Discord, then What's New, then the search. Each is also in a menu,
+    /// so a hidden one goes nowhere. Safe Mode and the switcher always show.
+    fn rank(self) -> Option<u8> {
+        match self {
+            Trailing::Discord => Some(1),
+            Trailing::WhatsNew => Some(2),
+            Trailing::Search => Some(3),
+            Trailing::Safe | Trailing::Switcher => None,
         }
-        ui.horizontal_centered(|ui| {
-            if captions_left > 0.0 {
-                ui.add_space(captions_left);
-            }
-            // With the system title bar the OS draws its own icon: no in-app brand mark.
-            if !system {
-                let (r, _) = ui.allocate_exact_size(vec2(MARK, MARK), Sense::hover());
-                crate::brand::paint_mark(ui, r);
-                ui.add_space(6.0);
-            }
-            let on_home = menus::home_showing(app);
-            if widgets::icon_button(ui, "house", tl!("Home"), on_home, 20.0).clicked() {
-                app.run("app.home", json!({})).ok();
-            }
-            ui.add_space(2.0);
-            // With the macOS menu bar the menus are at the top of the screen instead.
-            let menus_end = if app.services.native_menu.is_some() { ui.cursor().min.x } else { menus::menu_bar(app, ui) };
-            // The right-side group fills the space after the menus from the right; when it runs
-            // short, Discord goes first (it is also under Help), then Explore tutorials (also
-            // Window › Learn), then the search icon (the palette stays under its shortcut), then
-            // the workspace switcher narrows.
-            let full = ui.max_rect();
-            let right_edge = if captions_right > 0.0 { full.right() - captions_right - 10.0 } else { full.right() };
-            let right = egui::Rect::from_min_max(egui::pos2(menus_end + 8.0, full.top()), egui::pos2(right_edge, full.bottom()));
-            // In Safe Mode, a label that stays in the bar whatever document is open, and opens
-            // Help › Safe Mode; the other controls fit in the room it leaves, and the workspace
-            // switcher (also under Window › Workspace) goes when a minimal one doesn't fit.
-            let safe = vectorcraft_plugins::safe_mode::active().then(|| egui::RichText::new(tl!("Safe Mode")).color(t.warning).size(12.0));
-            let safe_w = safe.as_ref().map_or(0.0, |label| {
-                let text = ui.painter().layout_no_wrap(label.text().to_string(), egui::FontId::proportional(12.0), t.warning);
-                text.size().x + 2.0 * ui.spacing().button_padding.x + 8.0 + ui.spacing().item_spacing.x
-            });
-            let room = (right.width() - safe_w).max(0.0);
-            let switcher = safe.is_none() || room >= 64.0 + 8.0;
-            // Built-in workspace names translate; the user's own stay as typed.
-            let ws_name =
-                if crate::workspaces::is_builtin(&app.ui.workspace) { tl!(&app.ui.workspace).to_string() } else { app.ui.workspace.clone() };
-            let ws = ui.painter().layout_no_wrap(ws_name, egui::FontId::proportional(12.0), t.text);
-            let ws_w = (ws.size().x + 36.0).clamp(112.0, 190.0);
-            let gap = ui.spacing().item_spacing.x;
-            // The search icon, as in PhotoCraft: shown while a minimal switcher fits beside it.
-            let icon = 28.0;
-            let search = switcher && room >= 64.0 + 8.0 + gap + icon;
-            let ws_w = ws_w.min(room - 8.0 - gap - if search { icon } else { 0.0 }).max(64.0);
-            // Explore tutorials, beside the search icon, opens the Learn panel.
-            let learn = search && room >= ws_w + 8.0 + 2.0 * (gap + icon);
-            let discord = learn && room >= ws_w + 8.0 + 2.0 * (gap + icon) + 10.0 + gap + crate::community::discord_width(ui, false);
-            let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            let ui = &mut rui;
-            // Workspace switcher: shows the current workspace, opens Window → Workspace.
-            if switcher {
-                let (wr, wresp) = ui.allocate_exact_size(vec2(ws_w, WIDGET_H), Sense::click());
-                ui.painter().rect_filled(wr, CornerRadius::same(4), if wresp.hovered() { t.hover } else { t.panel });
-                ui.painter().with_clip_rect(wr.shrink2(vec2(4.0, 0.0))).galley(wr.left_center() + vec2(10.0, -ws.size().y / 2.0), ws, t.text);
-                icons::paint(ui, "chevron-down", egui::Rect::from_center_size(wr.right_center() - vec2(12.0, 0.0), vec2(12.0, 12.0)), t.text_dim);
-                let wresp = wresp.on_hover_text(tl!("Switch workspace"));
-                egui::Popup::menu(&wresp).show(|ui| crate::workspaces::popup(app, ui));
-                ui.add_space(8.0);
-            }
-            if let Some(label) = safe {
-                if ui.add(egui::Button::new(label).frame(false)).on_hover_text(tl!("Safe Mode…")).clicked() {
+    }
+
+    /// Shows the control.
+    fn show(self, app: &mut VectorcraftApp, ui: &mut Ui) {
+        match self {
+            Trailing::Safe => {
+                let tip = menus::name_with_keys(app, tl!("Safe Mode…"), "help.safeMode");
+                let shown = Button::new(tl!("Safe Mode")).variant(Variant::GHOST).tooltip(tip).show(ui);
+                if shown.clicks > 0 {
                     app.run("help.safeMode", json!({})).ok();
                 }
-                ui.add_space(8.0);
             }
-            // Search → command palette (its shortcut opens it too).
-            if search {
-                let tip = match menus::shortcut_of("help.commandPalette") {
-                    Some(sc) => format!("{}  ({})", tl!("Search commands and tools"), menus::shown_shortcut(sc)),
-                    None => tl!("Search commands and tools").to_string(),
-                };
-                if widgets::icon_button(ui, "search", &tip, app.ui.palette_open, icon).clicked() {
-                    app.ui.palette_open = !app.ui.palette_open;
-                    app.ui.palette_query.clear();
-                }
+            Trailing::Discord => crate::community::discord_button(app, ui),
+            // Named as production's search, not after the command's menu row.
+            Trailing::Search => {
+                IconButton::command(IconId::new("search"), PALETTE).label(tl!("Search commands")).show(ui);
             }
-            if learn {
-                let shown = crate::panels::learn::visible(&app.ui);
-                if widgets::icon_button(ui, "graduation-cap", tl!("Explore tutorials"), shown, icon).clicked()
-                    && let Err(e) = app.run("window.learn", json!({}))
-                {
-                    app.ui.status = e;
-                }
-            }
-            if discord {
-                ui.add_space(10.0);
-                crate::community::discord_button(app, ui, false);
-            }
-            if app.services.native_menu.is_some() {
-                let title = ui.painter().layout_no_wrap("VectorCraft".into(), egui::FontId::proportional(13.5), t.text);
-                let title_rect = egui::Rect::from_center_size(full.center(), title.size());
-                // Keep the title centered only while the interactive groups leave room for it.
-                if title_rect.left() >= menus_end + 8.0 && title_rect.right() <= ui.min_rect().left() - 8.0 {
-                    ui.painter().galley(title_rect.min, title, t.text);
-                }
-            }
-        });
-    });
-    if custom {
-        titlebar::caption_buttons(app, ui, bar.response.rect);
+            Trailing::WhatsNew => WhatsNewButton::new(crate::whats_new::listed(app)).show(ui),
+            // PLAN: assumed `crate::workspaces::switcher(app: &mut VectorcraftApp, ui: &mut Ui)` (chrome-w14's `WorkspaceSwitcher`).
+            Trailing::Switcher => crate::workspaces::switcher(app, ui),
+        }
     }
 }
 
-/// Whether the window shows the system's title bar instead of the app drawing its own
-/// ([`VectorcraftApp::desktop_frame`]): Windows with Preferences › User Interface › System Title
-/// Bar, and Linux whenever the desktop draws the frame, with or without the preference. The
-/// preference is read when the app starts, so changing it later does not change this. macOS
-/// always has system decorations, but keeps the in-app brand mark, so it never counts as system
-/// mode here; nor does the web build (the browser tab has no document title), nor an embedder
-/// without a window of its own.
-pub fn system_title_bar(app: &VectorcraftApp) -> bool {
-    app.desktop_frame && !app.custom_titlebar && !cfg!(any(target_os = "macos", target_arch = "wasm32"))
+/// The start of the bar in every window frame: the brand mark, the ArtCraft mark, Home and the menus.
+fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
+    Picture::sized(tl!("VectorCraft"), brand::BRAND_KEY, brand::image_at).show(ui);
+    // A `Picture` takes no click, so the mark is the icon of a button.
+    let about = tl!("About VectorCraft");
+    let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);
+    if mark.clicks > 0 {
+        app.run("help.about", json!({})).ok();
+    }
+    let mut home = menus::home_showing(app);
+    let before = home;
+    // The title bar's Home has no rule after it, as an options bar's `BarHome` does. It is a small control: its square
+    // and glyph take the small sizes (`size.control.sm`, `size.icon.glyph_sm`).
+    ToggleButton::new(tl!("Home"), Bind::bound(&mut home)).icon(IconSpec::svg(IconId::new("home"))).icon_only().size(ControlSize::Sm).show(ui);
+    // A second click returns to the active document, or to the desktop while the Application Frame is off; in a window
+    // with no document open the Home screen stays.
+    if home && !before {
+        app.run("app.home", json!({})).ok();
+    } else if !home && before && (app.session.active().is_some() || crate::application_frame::see_through(app)) {
+        app.ui.home = None;
+    }
+    // With the macOS menu bar the menus are at the top of the screen instead. General › Alt Key Selects the Menu Bar
+    // decides whether a lone Alt and Alt with a letter reach this bar; F10 and clicks reach it either way.
+    let alt_keys = app.session.prefs.alt_selects_menu_bar;
+    if app.services.native_menu.is_none() && MenuBarUi::new(&app.menus.laid).alt_keys(alt_keys).show(ui).opened {
+        // A menu opened: File › Scripts lists the Scripts folder as it is now.
+        crate::scripts_menu::refresh(app, ui.ctx());
+    }
+}
+
+/// The end of the bar: each ranked control in a row of its own, which the fitted title bar gives up whole, lowest rank
+/// first, before the menus narrow. The controls are `space.gap.item` apart, the gap between neighboring controls in a
+/// bar.
+fn trailing(ui: &mut Ui, app: &mut VectorcraftApp) {
+    let safe = vectorcraft_plugins::safe_mode::active();
+    Row::new().gap(Gap::Item).show(ui, |ui, _| {
+        for t in Trailing::SHOWN.into_iter().filter(|t| safe || *t != Trailing::Safe) {
+            match t.rank() {
+                Some(rank) => {
+                    Row::new().fit_rank(rank).show(ui, |ui, _| t.show(app, ui));
+                }
+                None => t.show(app, ui),
+            }
+        }
+    });
+}
+
+fn caption_title() -> &'static str {
+    if crate::os_window::stable_services_allowed() { tl!("VectorCraft") } else { crate::os_window::name() }
+}
+
+/// The raw title-bar values beyond the shell's layout and routed command state.
+pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    let native_menu = app.services.native_menu.is_some();
+    let (alt, menu_key) = ctx.input(|input| (input.modifiers.alt, input.key_pressed(egui::Key::F10)));
+    let alt_id = egui::Id::unique(("title-bar-alt", ctx.viewport_id()));
+    let was_alt = ctx.data_mut(|data| {
+        let was_alt = data.get_temp::<bool>(alt_id).unwrap_or(false);
+        data.insert_temp(alt_id, alt);
+        was_alt
+    });
+    // Alt and F10 can reach the menu from outside the title bar. Keep the same widget IDs
+    // when the key is pressed and released.
+    let menu_pass = (!native_menu && (alt || was_alt || menu_key)).then(|| ctx.cumulative_pass_nr());
+    let host = WindowHost::of(ctx);
+    let shell = host.shell();
+    let set = &app.ui.workspaces.set;
+    let listed = set.listed().into_iter().map(|w| (w.id.clone(), w.title().to_owned(), set.edited.contains_key(&w.id))).collect::<Vec<_>>();
+    Some(crate::dock::inputs::generation(
+        ctx,
+        "title-slot",
+        (
+            (host.frame(), app.titlebar_inset, shell.window.state, shell.double_click),
+            native_menu,
+            menus::home_showing(app),
+            app.session.prefs.alt_selects_menu_bar,
+            vectorcraft_plugins::safe_mode::active(),
+            app.menus.laid.revision(),
+            craft::ui::runtime::commands::keymap_generation(ctx),
+            caption_title(),
+            set.current.clone(),
+            listed,
+            menu_pass,
+        ),
+    ))
+}
+
+/// macOS: the main window's frame with the room its window buttons take once they are centered on the app bar
+/// ([`VectorcraftApp::titlebar_inset`]). `None` for a frame without them and while they stand where the OS puts them.
+fn centered_buttons_frame(app: &VectorcraftApp, ctx: &egui::Context) -> Option<Frame> {
+    match WindowHost::of(ctx).frame() {
+        Frame::Inset(inset) if app.titlebar_inset > 0.0 => Some(Frame::Inset(MacInset { leading: app.titlebar_inset, ..inset })),
+        _ => None,
+    }
+}
+
+/// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
+/// the search, What's New and the workspace switcher at the end. The title bar draws
+/// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
+/// menu bar, where the bar has the room the menus leave.
+pub fn app_bar(ui: &mut Ui, _cx: &mut BodyCx<'_>, app: &mut VectorcraftApp) {
+    let titled = app.services.native_menu.is_some();
+    let mut bar = TitleBar::new().surface(SurfaceKind::Background);
+    if let Some(frame) = centered_buttons_frame(app, ui.ctx()) {
+        bar = bar.frame(frame);
+    }
+    let app = RefCell::new(app);
+    // Both closures need the app; the bar runs them one after the other.
+    let start = |ui: &mut Ui, _: &mut BodyCx<'_>| leading(ui, &mut app.borrow_mut());
+    let end = |ui: &mut Ui, _: &mut BodyCx<'_>| trailing(ui, &mut app.borrow_mut());
+    // A nightly's window and Dock entry carry its own name, so they never read as the stable app's.
+    let title = caption_title();
+    let out = if titled { bar.show_titled(ui, Title::new(title), start, end) } else { bar.show_fitted(ui, start, end) };
+    // The title bar reports a caption Close click in its output and never acts on it. The window host sends the close,
+    // and a close of the main window goes through the app's close guard, so the unsaved-changes prompt runs as it does
+    // for an OS close.
+    if out.close_requested {
+        close_window(ui);
+    }
+}
+
+/// The title bar with the title and the caption buttons alone, for a window whose content does not draw
+/// ([`crate::caught`]).
+pub(crate) fn plain_bar(ui: &mut Ui) {
+    let bar = TitleBar::new().surface(SurfaceKind::Background).show_titled(ui, Title::new(caption_title()), |_, _| {}, |_, _| {});
+    if bar.close_requested {
+        close_window(ui);
+    }
+}
+
+/// Asks the window host to close the window `ui` is in.
+fn close_window(ui: &Ui) {
+    let ctx = ui.ctx().clone();
+    WindowHost::of(&ctx).act(ctx.viewport_id(), WindowAction::Close);
 }
 
 /// The OS window title: the active document's name suffixed with the app name (a `*` prefix
 /// marks unsaved changes, like the `*` in the document tabs), or just the app name with no
-/// document open; in Safe Mode, followed by "(Safe Mode)".
+/// document open; in Safe Mode, followed by "(Safe Mode)". The app name is the build's own
+/// ([`crate::os_window::name`]): a nightly's window is not the stable app's.
 pub fn window_title(app: &VectorcraftApp) -> String {
+    window_title_named(app, crate::os_window::name())
+}
+
+/// [`window_title`] with the app name given, so both channels' titles can be read in one build.
+fn window_title_named(app: &VectorcraftApp, app_name: &str) -> String {
     let title = app
         .session
         .active()
-        .map(|d| format!("{}{} \u{2014} VectorCraft", if d.is_dirty() { "*" } else { "" }, d.title()))
-        .unwrap_or_else(|| "VectorCraft".into());
+        .map(|d| format!("{}{} \u{2014} {app_name}", if d.is_dirty() { "*" } else { "" }, d.title()))
+        .unwrap_or_else(|| app_name.to_string());
     if vectorcraft_plugins::safe_mode::active() { format!("{title} ({})", tl!("Safe Mode")) } else { title }
-}
-
-/// Keep the OS window title (and the taskbar / Alt-Tab entry) on the active file. Sends
-/// `ViewportCommand::Title` only when the title changed since the last frame.
-pub fn sync_window_title(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let want = window_title(app);
-    if app.last_window_title != want {
-        app.last_window_title = want.clone();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(want));
-        // One more frame: a new title makes AppKit lay its title bar out again, putting the window
-        // buttons back where it keeps them until the next frame centres them on the bar (#968).
-        ctx.request_repaint();
-    }
-}
-
-/// Full Screen Mode and Presentation Mode fill the screen (#4365: the taskbar and the window's
-/// frame stayed): the window goes full screen when one of them starts, and back when a mode with
-/// the menu bar returns. A window that was full screen already stays so.
-pub fn sync_fullscreen(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let want = app.ui.screen_mode >= 2;
-    let is = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-    if want && !is && !app.fullscreen_for_mode {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        app.fullscreen_for_mode = true;
-    } else if !want && app.fullscreen_for_mode {
-        if is {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
-        app.fullscreen_for_mode = false;
-    }
 }
 
 #[cfg(test)]
 mod tests;
 
 #[cfg(test)]
-mod visual_regressions {
-    use super::*;
+mod slot_tests {
+    use craft::ui::runtime::env::WindowKey;
+    use craft::ui::shell::{AppShell, Slot};
 
-    fn scaled_input(size: egui::Vec2, scale: f32) -> egui::RawInput {
-        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
-        input
-    }
+    use serde_json::json;
 
-    struct NativeMenus;
-    impl crate::native_menu::Backend for NativeMenus {
-        fn sync(&mut self, _: &crate::native_menu::MenuBar) {}
-        fn drain(&mut self) -> Vec<crate::native_menu::Event> {
-            Vec::new()
-        }
+    use super::{
+        HINT_SLOT, StatusBarShow, app_bar, control_bar, control_version, hint_bar, hint_version, status_bar, status_readouts, status_version,
+        title_version,
+    };
+    use crate::tests::panel_harness::Panel;
+    use crate::{VectorcraftApp, menus};
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        AppShell::new(WindowKey::main())
+            .title_bar_if(true, |app| title_version(app, &ctx), app_bar)
+            .options_bar(true, |app| control_version(app, &ctx), |ui, _, app| control_bar(app, ui))
+            .status(true, |app| status_version(app, &ctx), |ui, _, app| status_bar(app, ui))
+            .bottom(Slot::new(HINT_SLOT), |app| hint_version(app, &ctx), |ui, _, app| hint_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+        status_readouts(app, ui);
     }
 
     #[test]
-    fn capture_chrome_visual_fixtures() {
-        let Some(directory) = std::env::var_os("CRAFT_UI_VISUAL_FIXTURES").map(std::path::PathBuf::from) else {
-            return;
-        };
-        std::fs::create_dir_all(&directory).unwrap();
-        for brightness in theme::Brightness::ALL {
-            for width in [800.0, 1280.0] {
-                for scale in [1.0, 1.5, 2.0] {
-                    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-                    app.services.native_menu = Some(crate::native_menu::NativeMenu::new(Box::new(NativeMenus)));
-                    app.ui.status = format!("Saved /Users/example/Documents/{}/illustration.svg", "long-folder-name/".repeat(10));
-                    let mut ready = false;
-                    let mut harness =
-                        egui_kittest::Harness::builder().with_size(vec2(width, 200.0)).with_pixels_per_point(scale).wgpu().build_ui_state(
-                            move |ui, app: &mut VectorcraftApp| {
-                                if !ready {
-                                    egui_extras::install_image_loaders(ui.ctx());
-                                    theme::install_fonts(ui.ctx());
-                                    theme::apply(ui.ctx(), brightness);
-                                    ready = true;
-                                    return;
-                                }
-                                app_bar(app, ui);
-                                status_bar(app, ui);
-                            },
-                            app,
-                        );
-                    harness.input_mut().max_texture_side = Some(8192);
-                    harness.run_steps(4);
-                    let stem = format!("vectorcraft-chrome-{brightness:?}-{width}-{scale}x");
-                    harness.render().unwrap().save(directory.join(format!("{stem}.png"))).unwrap();
-                    let mut regions = serde_json::Map::new();
-                    for id in ["app_bar", "status_bar"] {
-                        let rect = egui::containers::panel::PanelState::load(&harness.ctx, egui::Id::unique(id)).unwrap().outer_rect;
-                        regions.insert(id.into(), json!([rect.left(), rect.top(), rect.width(), rect.height()]));
+    fn versioned_shell_slots_route_home_options_and_status_controls() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("circle");
+        app.session.set_tool_option("roundSizes", &json!(false));
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        for _ in 0..8 {
+            panel.frame();
+        }
+        assert!(!menus::home_showing(&panel.app()));
+        panel.click("Home");
+        assert!(menus::home_showing(&panel.app()));
+        // Home opens the screen; the registered document-navigation command returns to the drawing.
+        panel.app().run("window.nextDocument", json!({})).unwrap();
+        panel.frame();
+        assert!(!menus::home_showing(&panel.app()));
+
+        panel.click("Round Sizes");
+        assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+        panel.click("Show");
+        panel.click("Number of Undos");
+        assert_eq!(panel.app().ui.status_bar_show, StatusBarShow::Undos);
+        panel.frame();
+        assert!(panel.texts().iter().any(|(text, _)| text.starts_with("Undos:")));
+    }
+
+    /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
+    /// each pixel it covers. A new density and a new theme each give it a new texture: the blue mark on the dark bar,
+    /// the black one on the light gray bar.
+    #[test]
+    fn the_artcraft_mark_follows_the_density_and_the_theme() {
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        panel.app().session.prefs.ui_brightness = "dark".into();
+        panel.frame();
+        for (brightness, per_point, blue) in [("dark", 2.0_f32, true), ("mediumLight", 2.0, false), ("mediumLight", 1.0, false)] {
+            panel.app().session.prefs.ui_brightness = brightness.into();
+            let (shapes, uploads) = panel.paint_at(per_point);
+            let button = panel.rect("About VectorCraft");
+            let mesh = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && button.contains_rect(mesh.calc_bounds()) => {
+                        Some(mesh)
                     }
-                    let dynamic: Vec<_> = harness
-                        .output()
-                        .shapes
-                        .iter()
-                        .filter_map(|shape| match &shape.shape {
-                            egui::Shape::Text(text) if text.galley.job.text.contains(" fps") => {
-                                let r = text.visual_bounding_rect();
-                                Some(json!([r.left(), r.top(), r.width(), r.height()]))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    std::fs::write(
-                        directory.join(format!("{stem}.json")),
-                        serde_json::to_vec_pretty(&json!({
-                            "screen": [width, 200.0], "scale": scale, "regions": regions, "native_dynamic_text_regions": dynamic
-                        }))
-                        .unwrap(),
-                    )
-                    .unwrap();
-                }
+                    _ => None,
+                })
+                .expect("the button shows a picture");
+            assert!(!mesh.vertices.is_empty(), "the picture has corners");
+            assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE), "the mark is tinted");
+            let place = mesh.calc_bounds();
+            assert!((place.width() - place.height()).abs() < 0.01, "the mark is stretched: {place:?}");
+            let upright = |v: &egui::epaint::Vertex| (v.pos - place.min - v.uv.to_vec2() * place.size()).length() < 0.01;
+            assert!(mesh.vertices.iter().all(upright), "the mark is turned or cropped: {:?}", mesh.vertices);
+            let (_, delta) = uploads.iter().find(|(id, _)| *id == mesh.texture_id).expect("the change uploads a new texture");
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.width(), (place.width() * per_point).round() as usize, "one texel for each pixel");
+            let solid = image.pixels.iter().find(|p| p.a() == 255).expect("the mark has solid pixels");
+            assert_eq!(solid.b() > 128, blue, "the {brightness} bar shows the mark in {solid:?}");
+        }
+    }
+
+    enum SlotChange {
+        Initial,
+        Home,
+        RoundSizes,
+        Undos,
+        Selection,
+    }
+
+    fn change_slot(app: &mut VectorcraftApp, change: SlotChange) {
+        match change {
+            SlotChange::Initial => {}
+            SlotChange::Home => {
+                app.run("app.home", json!({})).unwrap();
+            }
+            SlotChange::RoundSizes => {
+                app.session.set_tool_option("roundSizes", &json!(true));
+                assert_eq!(app.session.tool_options()["roundSizes"], json!(true));
+            }
+            SlotChange::Undos => {
+                app.run("view.statusBarShow", json!({"show": "undos"})).unwrap();
+            }
+            SlotChange::Selection => {
+                app.select_tool("selection");
             }
         }
     }
 
+    /// Each preference of the Selection Options menu, and the Tool Icons style of its button, changes the Control slot's
+    /// version, so the bar is drawn again.
     #[test]
-    fn native_title_does_not_overlap_header_controls() {
-        for brightness in theme::Brightness::ALL {
-            for width in [800.0, 1280.0] {
-                for scale in [1.0, 1.5, 2.0] {
-                    let ctx = egui::Context::default();
-                    egui_extras::install_image_loaders(&ctx);
-                    theme::install_fonts(&ctx);
-                    theme::apply(&ctx, brightness);
-                    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-                    app.services.native_menu = Some(crate::native_menu::NativeMenu::new(Box::new(NativeMenus)));
-                    let mut output = ctx.run_ui(scaled_input(vec2(width, 640.0), scale), |ui| app_bar(&mut app, ui));
-                    output.textures_delta.clear();
-                    assert_eq!(ctx.content_rect().size(), vec2(width, 640.0));
-                    assert_eq!(ctx.pixels_per_point(), scale);
-                    let texts: Vec<_> = output
-                        .shapes
-                        .iter()
-                        .filter_map(|shape| match &shape.shape {
-                            egui::Shape::Text(text) => Some(text),
-                            _ => None,
-                        })
-                        .collect();
-                    let title = texts.iter().find(|text| text.galley.job.text == "VectorCraft");
-                    if width >= 1280.0 {
-                        assert!(title.is_some(), "the title remains visible when the header has room");
-                    }
-                    if let Some(title) = title {
-                        for text in texts.iter().filter(|text| text.galley.job.text != "VectorCraft") {
+    fn the_control_slot_reads_the_selection_options() {
+        let _steady = crate::testing::steady_inputs();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("selection");
+        let mut panel = Panel::new(app, draw);
+        panel.frame();
+        let version = |panel: &Panel| control_version(&panel.app(), panel.ctx()).expect("the Selection tool's bar has a version");
+        for (key, value) in [
+            ("marqueeSelection", json!("enclosed")),
+            ("objectSelectionByPathOnly", json!(true)),
+            ("typeSelectionByPathOnly", json!(true)),
+            ("selectInsideUnfilledShapes", json!(true)),
+            ("selectBlendsAndEnvelopesByArt", json!(true)),
+            ("doubleClickToIsolate", json!(false)),
+            ("uiToolIcons", json!("current")),
+        ] {
+            let before = version(&panel);
+            assert_eq!(version(&panel), before, "nothing changed before {key}");
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            assert_ne!(version(&panel), before, "{key}");
+        }
+    }
+
+    /// The interface language changes the Control slot's version, with a document open and with none, so the bar's
+    /// labels are drawn again.
+    #[test]
+    fn the_control_slot_reads_the_interface_language() {
+        use crate::i18n::{Lang, LangExt as _, in_language};
+
+        let _steady = crate::testing::steady_inputs();
+        let german = Lang::from_code("de").expect("German is bundled");
+        for document in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            if document {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            }
+            app.select_tool("selection");
+            let mut panel = Panel::new(app, draw);
+            panel.frame();
+            let version = |lang| in_language(lang, || control_version(&panel.app(), panel.ctx()).expect("the bar has a version"));
+            let english = version(Lang::EN);
+            assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
+            assert_ne!(version(german), english, "document open: {document}");
+        }
+    }
+
+    /// The lines along the edges of the title bar, the Control bar, the Help bar and the status bar meet no button of the
+    /// bars, and the status bar's snapping buttons stand on the line of its other buttons.
+    #[test]
+    fn the_lines_along_the_bars_meet_no_button() {
+        const WIDTH: f32 = 1600.0;
+        for contrast in ["standard", "high"] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.session.prefs.ui_contrast = contrast.into();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(WIDTH, 500.0));
+            for per_point in [1.0, 1.5, 2.0] {
+                for _ in 0..8 {
+                    panel.paint_at(per_point);
+                }
+                let mut lines: Vec<egui::Rect> = panel
+                    .clipped_shapes()
+                    .iter()
+                    .filter(|(_, shape)| matches!(shape, egui::Shape::LineSegment { .. }))
+                    .map(|(clip, shape)| shape.visual_bounding_rect().intersect(*clip))
+                    .filter(|line| line.width() >= WIDTH && line.height() > 0.0 && line.height() < 2.0)
+                    .collect();
+                lines.sort_by(|a, b| a.top().total_cmp(&b.top()));
+                let [title, control, help, status] = lines[..] else {
+                    panic!("{contrast} contrast at {per_point}: each bar shows one line along it: {lines:?}")
+                };
+                let (home, menu, show) = (panel.rect("Home"), panel.rect("Panel menu"), panel.rect("Show"));
+                let in_order = [home.center().y, title.top(), menu.center().y, control.top(), help.top(), status.top(), show.center().y];
+                assert!(
+                    in_order.is_sorted_by(|a, b| a < b),
+                    "{contrast} contrast at {per_point}: each line stands at the edge of its bar: {in_order:?}"
+                );
+                let snapping = ["Smart Guides", "Smart Guides Options", "Snap to Point", "Snap to Grid", "Snapping"];
+                for name in ["Home", "Panel menu", "Show"].into_iter().chain(snapping) {
+                    for button in panel.rects(name) {
+                        for line in &lines {
                             assert!(
-                                !title.visual_bounding_rect().intersects(text.visual_bounding_rect()),
-                                "{width}: title overlaps {:?}",
-                                text.galley.job.text
+                                button.bottom() <= line.top() || button.top() >= line.bottom(),
+                                "{contrast} contrast at {per_point}: the line {line:?} covers a part of {name} at {button:?}"
                             );
                         }
                     }
                 }
+                for name in snapping {
+                    // The Control bar has a control of the same name; the status bar is the lowest one.
+                    let line = panel.rects(name).iter().map(|button| button.center().y).fold(f32::MIN, f32::max);
+                    assert!((show.center().y - line).abs() < 0.5, "{contrast} contrast at {per_point}: {show:?} and {name} at {line}");
+                }
             }
         }
     }
 
+    /// Unchanged shell slots replay, and their actual pixels match fresh callbacks in the same scope.
     #[test]
-    fn long_status_stays_between_navigation_and_performance_readouts() {
-        for brightness in theme::Brightness::ALL {
-            for width in [800.0, 1280.0] {
-                for scale in [1.0, 1.5, 2.0] {
-                    let ctx = egui::Context::default();
-                    egui_extras::install_image_loaders(&ctx);
-                    theme::install_fonts(&ctx);
-                    theme::apply(&ctx, brightness);
-                    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-                    app.ui.status = format!("Saved /Users/example/Documents/{}/illustration.svg", "long-folder-name/".repeat(10));
-                    let mut output = ctx.run_ui(scaled_input(vec2(width, 640.0), scale), |ui| status_bar(&mut app, ui));
-                    output.textures_delta.clear();
-                    assert_eq!(ctx.content_rect().size(), vec2(width, 640.0));
-                    assert_eq!(ctx.pixels_per_point(), scale);
-                    let texts: Vec<_> = output
-                        .shapes
-                        .iter()
-                        .filter_map(|shape| match &shape.shape {
-                            egui::Shape::Text(text) => Some(text),
-                            _ => None,
-                        })
-                        .collect();
-                    let status = texts.iter().find(|text| text.galley.job.text.starts_with("Saved ")).expect("status stays visible");
-                    assert_eq!(status.galley.rows.len(), 1, "status is one line");
-                    assert!(status.galley.elided, "long status retains the full text for the label tooltip");
-                    let bounds = status.visual_bounding_rect();
-                    assert!(bounds.left() >= 0.0 && bounds.right() <= width, "{width}: {bounds:?}");
-                    for text in texts.iter().filter(|text| !text.galley.job.text.starts_with("Saved ")) {
-                        assert!(!bounds.intersects(text.visual_bounding_rect()), "{width}: status overlaps {:?}", text.galley.job.text);
-                    }
+    fn versioned_shell_slots_preserve_pixels_and_refresh_visible_settings() {
+        use std::collections::HashSet;
+
+        use craft::ui::testing::{MemoRun, audit_replays, last_pass_memo_runs};
+        use egui_kittest::TestRenderer as _;
+
+        struct Audit(egui::Context);
+        impl Drop for Audit {
+            fn drop(&mut self) {
+                audit_replays(&self.0, false);
+            }
+        }
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let _steady = crate::testing::steady_inputs();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("circle");
+        app.session.set_tool_option("roundSizes", &json!(false));
+        let mut panel = Panel::recording(app, draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        let mut renderer = egui_kittest::wgpu::WgpuTestRenderer::new();
+        let mut previous = None;
+        for (step, change) in
+            [SlotChange::Initial, SlotChange::Home, SlotChange::RoundSizes, SlotChange::Undos, SlotChange::Selection].into_iter().enumerate()
+        {
+            let versions = |panel: &Panel| {
+                let app = panel.app();
+                [
+                    title_version(&app, panel.ctx()),
+                    control_version(&app, panel.ctx()),
+                    status_version(&app, panel.ctx()),
+                    hint_version(&app, panel.ctx()),
+                ]
+            };
+            let before = versions(&panel);
+            change_slot(&mut panel.app(), change);
+            let after = versions(&panel);
+            assert_eq!(after.into_iter().flatten().count(), 4, "the ordinary fixture versions all four slots");
+            if step != 0 {
+                assert_ne!(before[step - 1], after[step - 1], "the visible setting changes its slot version");
+                panel.frame();
+                let updated: Vec<_> =
+                    last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).collect();
+                assert!(!updated.is_empty(), "the update reaches real shell slots");
+                assert!(updated.iter().any(|(_, _, run)| matches!(run, MemoRun::Ran)), "the update reruns a shell callback");
+            }
+            for _ in 0..12 {
+                panel.frame();
+            }
+            let mut quiet = 0;
+            for _ in 0..256 {
+                panel.frame();
+                quiet = if panel.next_frame_asked() { 0 } else { quiet + 1 };
+                if quiet == 2 {
+                    break;
                 }
             }
+            assert_eq!(quiet, 2, "the shell settles before measuring replay");
+            panel.frame();
+            let slots: Vec<_> = last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).collect();
+            assert_eq!(slots.len(), 4, "all four configured shell slots are visible");
+            let ids: HashSet<_> = slots.iter().map(|(_, id, _)| *id).collect();
+            assert_eq!(ids.len(), 4, "the four slot records name distinct callbacks");
+            for (_, _, run) in slots {
+                assert!(matches!(run, MemoRun::Replayed), "an unchanged slot replays its real body");
+            }
+            let mut paint = panel.take_paint();
+            renderer.handle_delta(&mut paint.textures_delta);
+            let replay = renderer.render(panel.ctx(), &paint).expect("the shell replay renders");
+            assert!(replay.width() > 0 && replay.height() > 0);
+            assert!(replay.pixels().any(|pixel| pixel.0[3] != 0), "the shell paints visible pixels");
+            if let Some(previous) = &previous {
+                assert!(replay.as_raw() != previous, "each setting changes visible shell pixels");
+            }
+            let fresh = {
+                let _reset = Audit(panel.ctx().clone());
+                audit_replays(panel.ctx(), true);
+                panel.frame();
+                let mut paint = panel.take_paint();
+                renderer.handle_delta(&mut paint.textures_delta);
+                renderer.render(panel.ctx(), &paint).expect("the fresh shell callbacks render")
+            };
+            assert_eq!(replay.dimensions(), fresh.dimensions());
+            assert!(replay.as_raw() == fresh.as_raw(), "shell replay and fresh pixels differ at step {step}");
+            previous = Some(replay.into_raw());
+            eprintln!("perf19562 shell_step={step} replayed_slots=4 differing_channels=0");
+        }
+        assert!(menus::home_showing(&panel.app()));
+        assert_eq!(panel.app().ui.status_bar_show, StatusBarShow::Undos);
+        assert_eq!(panel.app().session.tool_id(), "selection");
+        assert!(panel.texts().iter().any(|(text, _)| text.starts_with("Undos:")));
+        panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        assert!(control_version(&panel.app(), panel.ctx()).is_none(), "the default Graphic Style controls keep their live fallback");
+        panel.frame();
+        assert!(panel.shows("Graphic Styles"), "the live fallback still draws its controls");
+    }
+    fn draw_plain(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        AppShell::new(WindowKey::main())
+            .title_bar_if(true, |_| None, app_bar)
+            .options_bar(true, |_| None, |ui, _, app| control_bar(app, ui))
+            .status(true, |_| None, |ui, _, app| status_bar(app, ui))
+            .bottom(Slot::new(HINT_SLOT), |_| None, |ui, _, app| hint_bar(app, ui))
+            .body(|_, _, _| {})
+            .show(ui, app);
+        status_readouts(app, ui);
+    }
+
+    /// Both histories use their own app and layout caches from their first frame. The original
+    /// unversioned shell must paint exactly like the newly versioned shell after visible changes.
+    #[test]
+    fn versioned_shell_pixels_match_the_plain_shell_through_visible_changes() {
+        use craft::ui::testing::{MemoRun, last_pass_memo_runs};
+        use egui_kittest::TestRenderer as _;
+
+        struct Picture {
+            size: (u32, u32),
+            bytes: Vec<u8>,
+        }
+
+        fn pictures(versioned: bool) -> Vec<Picture> {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            let _steady = crate::testing::steady_inputs();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.select_tool("circle");
+            app.session.set_tool_option("roundSizes", &json!(false));
+            let draw = if versioned { draw as fn(&mut VectorcraftApp, &mut egui::Ui) } else { draw_plain };
+            let mut panel = Panel::recording(app, draw);
+            panel.room(egui::vec2(1600.0, 500.0));
+            let mut renderer = egui_kittest::wgpu::WgpuTestRenderer::new();
+            let mut pictures = Vec::new();
+            for change in [SlotChange::Initial, SlotChange::Home, SlotChange::RoundSizes, SlotChange::Undos, SlotChange::Selection] {
+                change_slot(&mut panel.app(), change);
+                for _ in 0..12 {
+                    panel.frame();
+                }
+                let mut quiet = 0;
+                for _ in 0..256 {
+                    panel.frame();
+                    quiet = if panel.next_frame_asked() { 0 } else { quiet + 1 };
+                    if quiet == 2 {
+                        break;
+                    }
+                }
+                assert_eq!(quiet, 2, "the shell history settles before capture");
+                panel.frame();
+                let slots: Vec<_> =
+                    last_pass_memo_runs(panel.ctx()).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).collect();
+                if versioned {
+                    assert_eq!(slots.len(), 4, "all versioned slots remain present");
+                    for (_, _, run) in slots {
+                        assert!(matches!(run, MemoRun::Replayed), "the versioned shell captures a replay");
+                    }
+                } else {
+                    assert!(slots.is_empty(), "the plain shell has no outer SlotView");
+                }
+                let mut paint = panel.take_paint();
+                renderer.handle_delta(&mut paint.textures_delta);
+                let image = renderer.render(panel.ctx(), &paint).expect("the independent shell fixture renders");
+                assert!(image.width() > 0 && image.height() > 0);
+                assert!(image.pixels().any(|pixel| pixel.0[3] != 0), "the shell paints visible pixels");
+                pictures.push(Picture { size: image.dimensions(), bytes: image.into_raw() });
+            }
+            pictures
+        }
+
+        let plain = pictures(false);
+        let memo = pictures(true);
+        assert_eq!(plain.len(), 5, "the plain history includes each visible setting");
+        assert_eq!(memo.len(), plain.len(), "the versioned shell runs the same full history");
+        for pair in plain.windows(2) {
+            assert!(pair[0].bytes != pair[1].bytes, "each real setting changes the plain shell's visible pixels");
+        }
+        for (step, (plain, memo)) in plain.iter().zip(&memo).enumerate() {
+            assert_eq!(memo.size, plain.size, "the shell keeps its plain image dimensions at step {step}");
+            assert!(
+                memo.bytes == plain.bytes,
+                "the shell changes its plain pixels at step {step}; first differing channel {:?}",
+                memo.bytes.iter().zip(&plain.bytes).position(|(left, right)| left != right),
+            );
+            eprintln!("perf19562 plain_shell_step={step} pixels={} differing_channels=0", memo.size.0 * memo.size.1);
         }
     }
 }

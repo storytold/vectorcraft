@@ -10,11 +10,11 @@ mod tests;
 
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::{Appearance, Node};
-use vectorcraft_geom::{Point, Rect, shapes};
 
 use super::super::super::edit::selected_roots;
 use super::super::super::paint::swatch_solid;
@@ -22,6 +22,8 @@ use super::super::super::pathops::length_given;
 use super::super::super::{CommandSpec, bad, cmd, has_doc, switch_or, text_param};
 use super::weed::outside_clips;
 use crate::{Result, Session};
+
+use vectorcraft_addons::cutting::banner::{Sides, grommet_centers};
 
 /// Banner Hems and Grommets' command.
 pub const BANNER: &str = "addon.cutting.banner";
@@ -31,8 +33,6 @@ const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const MAX_DISTANCE: f64 = 100_000.0;
 /// The most grommets one run adds.
 const MAX_GROMMETS: usize = 100_000;
-/// Two grommet centers closer than this are one grommet (the corner that two sides share).
-const SAME: f64 = 1e-6;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -64,9 +64,6 @@ fn size(p: &Value, key: &str, default: f64) -> Result<f64> {
     }
 }
 
-/// Which sides are on, in [`SIDES`] order.
-type Sides = [bool; 4];
-
 /// Whether marks `depth` inside a banner's near and far edges, `len` apart, fit: they stay inside
 /// the banner, and when both edges are chosen the two sets stay apart.
 fn fits(depth: f64, len: f64, near: bool, far: bool) -> bool {
@@ -90,45 +87,6 @@ fn hem_lines(r: Rect, hem: f64, sides: Sides) -> Vec<(Point, Point)> {
         (Point::new(r.x0 + hem, r.y0), Point::new(r.x0 + hem, r.y1)),
     ];
     lines.into_iter().zip(sides).filter(|(_, on)| *on).map(|(l, _)| l).collect()
-}
-
-/// The grommet centers of banner `r`: on each chosen side, `inset` inside the edge, one at each end
-/// (`inset` from the edges across it) and the rest spread evenly between them, as few as keep them
-/// at most `spacing` apart. They go round the banner clockwise from the top left; a corner that two
-/// chosen sides share has one grommet. `None` when there would be more than `limit`.
-fn grommet_centers(r: Rect, inset: f64, spacing: f64, sides: Sides, limit: usize) -> Option<Vec<Point>> {
-    let (l, t, rt, b) = (r.x0 + inset, r.y0 + inset, r.x1 - inset, r.y1 - inset);
-    // Each side from its start to its end, clockwise.
-    let runs = [
-        (Point::new(l, t), Point::new(rt, t)),
-        (Point::new(rt, t), Point::new(rt, b)),
-        (Point::new(rt, b), Point::new(l, b)),
-        (Point::new(l, b), Point::new(l, t)),
-    ];
-    let mut out: Vec<Point> = vec![];
-    for ((a, z), on) in runs.into_iter().zip(sides) {
-        if !on {
-            continue;
-        }
-        let gaps = ((z - a).hypot() / spacing - 1e-9).ceil().max(1.0);
-        if !gaps.is_finite() || gaps > limit as f64 {
-            return None;
-        }
-        let gaps = gaps as usize;
-        for i in 0..=gaps {
-            let p = a.lerp(z, i as f64 / gaps as f64);
-            // A side starts where the one before it ends, and the last one ends where the first
-            // starts.
-            let shared = |q: Option<&Point>| q.is_some_and(|q| (*q - p).hypot() < SAME);
-            if !shared(out.last()) && !shared(out.first()) {
-                out.push(p);
-            }
-            if out.len() > limit {
-                return None;
-            }
-        }
-    }
-    Some(out)
 }
 
 fn banner(s: &mut Session, p: &Value) -> Result<Value> {

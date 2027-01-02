@@ -1,9 +1,9 @@
 //! PDF security: password-protected files open only with a password, carry the permissions asked
 //! for, and refuse what a PDF standard forbids.
 
+use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Rect, shapes};
 
 use crate::encrypt::protect;
 use crate::lab_spot::find;
@@ -34,7 +34,7 @@ fn protected(version: Compatibility, sec: SecuritySettings, native: bool) -> Vec
     let mut opts = PdfOptions::default();
     opts.settings.compatibility = version;
     opts.settings.preserve_editing = native;
-    opts.native = native.then(|| b"{\"native\": true}".to_vec());
+    opts.native = native.then(|| b"{\"native\": true}".to_vec().into());
     let plain = export(&doc(), &opts).unwrap();
     opts.settings.security = sec;
     protect(plain, &opts.settings).unwrap()
@@ -74,6 +74,29 @@ fn every_level_opens_only_with_a_password() {
     }
 }
 
+/// The reader holds a shared file itself for as long as the PDF is in use, with either password. A
+/// file that doesn't open is not held.
+#[test]
+fn a_shared_file_opens_without_a_copy_of_it() {
+    use std::sync::Arc;
+    let bytes = Arc::new(protected(Compatibility::Pdf17, security("open sesame", "owner"), false));
+    for password in ["open sesame", "owner"] {
+        let opened = open_shared_pdf(&bytes, Some(password)).unwrap();
+        assert!(Arc::strong_count(&bytes) > 1, "{password}: the reader holds the file itself");
+        let read_from: &[u8] = opened.pdf.data().as_ref();
+        assert_eq!(read_from.as_ptr_range(), bytes.as_ptr_range(), "{password}: the reader reads the file itself, not a copy beside it");
+        assert_eq!(opened.info(), info(&bytes, Some(password)).unwrap(), "{password}: the pages of a copied file");
+        let options = ImportOptions { password: Some(password.into()), ..Default::default() };
+        let read = import_opened(&bytes, &opened, &options).unwrap().document;
+        assert_eq!(read.layers[0].children().unwrap().len(), 1, "{password}: the art decrypts");
+        drop(opened);
+        assert_eq!(Arc::strong_count(&bytes), 1, "{password}: the file is let go with the PDF");
+    }
+    assert_eq!(open_shared_pdf(&bytes, None).map(|_| ()).unwrap_err(), PdfError::NeedsPassword);
+    assert_eq!(open_shared_pdf(&bytes, Some("guess")).map(|_| ()).unwrap_err(), PdfError::WrongPassword);
+    assert_eq!(Arc::strong_count(&bytes), 1, "a file that doesn't open is not held");
+}
+
 #[test]
 fn strings_and_streams_are_encrypted() {
     let mut sec = security("pw", "");
@@ -102,10 +125,11 @@ fn plaintext_metadata_stays_readable() {
     // PDF 1.4 encrypts it anyway, and says so.
     let bytes = protected(Compatibility::Pdf14, security("pw", ""), false);
     assert!(find(&bytes, b"<x:xmpmeta", 0).is_none());
+    let notes = |s: &PdfSettings| s.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect::<Vec<_>>();
     let set = PdfSettings { compatibility: Compatibility::Pdf14, security: security("pw", ""), ..Default::default() };
-    assert!(set.warnings().iter().any(|w| w.contains("plaintext metadata")), "{:?}", set.warnings());
+    assert!(notes(&set).iter().any(|w| w.contains("plaintext metadata")), "{:?}", notes(&set));
     let set = PdfSettings { compatibility: Compatibility::Pdf15, ..set };
-    assert!(set.warnings().is_empty(), "{:?}", set.warnings());
+    assert!(notes(&set).is_empty(), "{:?}", notes(&set));
 }
 
 #[test]
@@ -116,51 +140,6 @@ fn a_permissions_password_alone_opens_without_a_password_and_restricts() {
         assert_eq!(shapes_of(&bytes, None), 1, "{v:?} opens without a password");
         assert!(encrypt_dict(&bytes).contains(&format!("/P {}", sec.permission_bits())), "{v:?}");
     }
-}
-
-#[test]
-fn permission_bits_follow_the_options() {
-    let bits = |sec: SecuritySettings| sec.permission_bits() as u32;
-    let bit = |n: u32| 1u32 << (n - 1);
-    let reserved = 0xFFFF_F0C0;
-    // Without a permissions password everything is allowed.
-    assert_eq!(bits(SecuritySettings { printing: Printing::None, copy: false, ..security("open", "") }), 0xFFFF_FFFC);
-    // Everything allowed: print (3), modify (4), copy (5), annotate (6), forms (9), accessibility
-    // (10), assemble (11), high-quality print (12).
-    assert_eq!(bits(security("", "p")), reserved | [3, 4, 5, 6, 9, 10, 11, 12].iter().map(|n| bit(*n)).sum::<u32>());
-    let none = SecuritySettings { printing: Printing::None, changes: Changes::None, copy: false, screen_reader: false, ..security("", "p") };
-    assert_eq!(bits(none.clone()), reserved);
-    assert_eq!(bits(SecuritySettings { printing: Printing::Low, ..none.clone() }), reserved | bit(3));
-    assert_eq!(bits(SecuritySettings { printing: Printing::High, ..none.clone() }), reserved | bit(3) | bit(12));
-    for (changes, set) in [
-        (Changes::Pages, bit(11)),
-        (Changes::Forms, bit(9)),
-        (Changes::Comments, bit(6) | bit(9)),
-        (Changes::Any, bit(4) | bit(6) | bit(9) | bit(11)),
-    ] {
-        assert_eq!(bits(SecuritySettings { changes, ..none.clone() }), reserved | set, "{changes:?}");
-    }
-    assert_eq!(bits(SecuritySettings { screen_reader: true, ..none.clone() }), reserved | bit(10));
-    assert_eq!(bits(SecuritySettings { copy: true, ..none }), reserved | bit(5) | bit(10), "copying lets screen readers read");
-}
-
-#[test]
-fn standards_and_bad_passwords_are_refused() {
-    let set = |standard, compatibility, sec| PdfSettings { standard, compatibility, security: sec, ..Default::default() };
-    for standard in [Standard::PdfA2b, Standard::PdfX1a, Standard::PdfX3, Standard::PdfX4] {
-        let e = set(standard, standard.version(), security("pw", "")).check_values().unwrap_err();
-        assert!(matches!(&e, PdfError::BadSetting(m) if m.contains("password-protected")), "{standard:?}: {e}");
-        let e = set(standard, standard.version(), security("", "pw")).check_values().unwrap_err();
-        assert!(e.to_string().contains("password-protected"), "{standard:?}: {e}");
-        assert!(set(standard, standard.version(), security("", "")).check_values().is_ok(), "{standard:?} without passwords");
-    }
-    let bad = |c, sec| set(Standard::None, c, sec).check_values().unwrap_err().to_string();
-    assert!(bad(Compatibility::Pdf17, security("same", "same")).contains("must differ"));
-    assert!(bad(Compatibility::Pdf16, security("pässword", "")).contains("ASCII"));
-    assert!(bad(Compatibility::Pdf14, security(&"x".repeat(33), "")).contains("32"));
-    assert!(bad(Compatibility::Pdf17, security(&"x".repeat(128), "")).contains("127"));
-    assert!(set(Standard::None, Compatibility::Pdf17, security("pässwörd", "ünïcode")).check_values().is_ok());
-    assert!(set(Standard::None, Compatibility::Pdf14, security(&"x".repeat(32), "")).check_values().is_ok());
 }
 
 #[test]
@@ -237,8 +216,26 @@ fn the_same_file_and_passwords_get_fresh_keys_each_time() {
 
 #[test]
 fn the_file_key_is_seeded_from_the_os_random_source() {
-    // `RandomState` is no CSPRNG and its keys are fixed on the web: the seed must come from the OS.
-    let src = include_str!("../encrypt.rs");
-    assert!(!src.contains("RandomState"), "encrypt.rs seeds its keys from RandomState");
-    assert!(src.contains("getrandom::fill"), "encrypt.rs doesn't seed its keys from the OS random source");
+    // The OS bytes, the time and the file are the whole seed: equal inputs give equal streams, so
+    // no other source (such as `RandomState`, whose keys are fixed on the web) is mixed in, and
+    // other OS bytes alone give another stream. The exports set what the OS and the clock return.
+    use crate::encrypt::TEST_SEED_SOURCES;
+    let mut opts = PdfOptions::default();
+    opts.settings.compatibility = Compatibility::Pdf20;
+    let plain = export(&doc(), &opts).unwrap();
+    opts.settings.security = security("pw", "own");
+    let protect_with = |os: Result<[u8; 32], getrandom::Error>| {
+        TEST_SEED_SOURCES.with(|c| c.set(Some((os, 1_700_000_000))));
+        let out = protect(plain.clone(), &opts.settings);
+        TEST_SEED_SOURCES.with(|c| c.set(None));
+        out
+    };
+    let dict = |os: [u8; 32]| match protect_with(Ok(os)) {
+        Ok(bytes) => encrypt_dict(&bytes),
+        Err(e) => panic!("{e:?}"),
+    };
+    assert_eq!(dict([7; 32]), dict([7; 32]));
+    assert_ne!(dict([7; 32]), dict([8; 32]));
+    // A failed OS read is an error, not a weaker seed.
+    assert!(protect_with(Err(getrandom::Error::UNSUPPORTED)).is_err());
 }

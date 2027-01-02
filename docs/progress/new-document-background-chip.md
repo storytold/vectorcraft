@@ -1,0 +1,1 @@
+In the New Document dialog, the color chip after Background Contents is as tall as the list beside it. Regression test: `new_document_background_contents_shows_its_chip` in `crates/ui-egui/src/dialogs/new_document.rs`.

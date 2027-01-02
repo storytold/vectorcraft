@@ -2,15 +2,13 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
-use super::{ControlRequest, MAX_DIALOG_FIELDS, Outcome, handle};
-use crate::state::Dialog;
-use crate::{Services, VectorcraftApp};
+use craft::automation::{ControlRequest, Reply};
 
-fn input_request(app: &mut VectorcraftApp, method: &str, params: Value) -> Value {
-    let (req, _) = ControlRequest::new(method, params);
-    let Outcome::Done(r) = handle(app, &egui::Context::default(), &req) else { panic!("expected immediate reply") };
-    r
-}
+use super::handle;
+use crate::{Services, VectorcraftApp};
+use vectorcraft_ui_dialogs::control::testing::{leave_out_unreadable_params, unreadable_absolute};
+
+include!("../tests/support/control/tests.rs");
 
 /// A reply hides a hidden library's id and path at every occurrence, in an error that wraps them in
 /// spaces, brackets or quotes, follows them with more path text, or quotes the path with `{:?}`.
@@ -24,11 +22,31 @@ fn a_reply_hides_a_hidden_library_whatever_surrounds_it() {
     assert_eq!(reply["error"], "can't add ( loaded/b.svg ) or 'loaded/b.svg', from b.svg; also loaded/b.svg.bak and \"b.svg\"", "{reply}");
 }
 
+/// The absolute path of a written file that the request named by a relative path stays in the reply,
+/// and where hiding cut it to its name, the reply gives the path as the request did.
+#[test]
+fn a_reply_keeps_a_relative_path_it_was_given() {
+    let given = ["out/errors.txt".to_string()];
+    let absolute = std::path::absolute("out/errors.txt").unwrap();
+    let other = std::path::absolute("other/errors.txt").unwrap();
+    let mut reply = json!({"ok": true, "result": {"errorLogPath": absolute.to_string_lossy(), "path": other.to_string_lossy()}});
+    let kept = super::kept_written_paths(&reply, &given);
+    assert_eq!(kept, [("/result/errorLogPath".to_string(), given[0].clone())]);
+    // A path given in the reply's own form comes before a relative one.
+    let both = [given[0].clone(), absolute.to_string_lossy().into_owned()];
+    assert_eq!(super::kept_written_paths(&reply, &both), [("/result/errorLogPath".to_string(), both[1].clone())]);
+    super::restore_written_paths(&mut reply, kept.clone());
+    assert_eq!(reply["result"]["errorLogPath"], json!(absolute.to_string_lossy()));
+    reply["result"]["errorLogPath"] = json!("errors.txt");
+    super::restore_written_paths(&mut reply, kept);
+    assert_eq!(reply["result"]["errorLogPath"], json!(given[0]));
+}
+
 /// A [`super::Hiding`] with `hidden` ids, each with its shown id, and `readable` ids.
 fn hiding(hidden: &[(&str, &str)], readable: &[&str]) -> super::Hiding {
     let mut hidden: Vec<(String, String)> = hidden.iter().map(|(id, shown)| (id.to_string(), shown.to_string())).collect();
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    super::Hiding { hidden, readable: readable.iter().map(|id| id.to_string()).collect(), sent: Vec::new() }
+    super::Hiding { hidden, readable: readable.iter().map(|id| id.to_string()).collect(), ..Default::default() }
 }
 
 /// [`super::hide_library_ids`] on `reply`, under a read root made for `tag`.
@@ -277,19 +295,19 @@ fn an_absolute_path_outside_the_read_root_is_unreadable() {
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&base.join("in")], &[]).unwrap();
     let inside = base.join("in").join("a.svg").to_string_lossy().into_owned();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        assert!(super::unreadable_absolute("/outside/root/x"));
-        assert!(super::unreadable_absolute("file:///outside/root/x"));
-        assert!(super::unreadable_absolute("FILE:///outside/root/x"));
-        assert!(super::unreadable_absolute("file://other-host/share/x"));
+        assert!(unreadable_absolute("/outside/root/x"));
+        assert!(unreadable_absolute("file:///outside/root/x"));
+        assert!(unreadable_absolute("FILE:///outside/root/x"));
+        assert!(unreadable_absolute("file://other-host/share/x"));
         let url = if inside.starts_with('/') { format!("File://{inside}") } else { format!("File:///{}", inside.replace('\\', "/")) };
-        assert!(!super::unreadable_absolute(&url), "{url}");
+        assert!(!unreadable_absolute(&url), "{url}");
         assert!(super::readable_value(&url), "{url}");
         let escaped = url.replacen("/in/a.svg", "/%69n/a.svg", 1);
-        assert!(!super::unreadable_absolute(&escaped) && super::readable_value(&escaped), "{escaped}");
-        assert!(super::unreadable_absolute("file:///outside%2Froot/x"));
-        assert!(!super::unreadable_absolute(""));
-        assert!(!super::unreadable_absolute("keep"));
-        assert!(!super::unreadable_absolute(&inside));
+        assert!(!unreadable_absolute(&escaped) && super::readable_value(&escaped), "{escaped}");
+        assert!(unreadable_absolute("file:///outside%2Froot/x"));
+        assert!(!unreadable_absolute(""));
+        assert!(!unreadable_absolute("keep"));
+        assert!(!unreadable_absolute(&inside));
     });
 }
 
@@ -306,7 +324,7 @@ fn a_spaced_absolute_path_outside_the_read_root_is_left_out() {
         assert!(super::unreadable_path_like(" /outside/root/x"));
         assert!(super::unreadable_path_like("\tfile:///outside/root/x "));
         assert!(!super::unreadable_path_like(&inside), "{inside}");
-        super::leave_out_unreadable_params(params.as_object_mut().unwrap(), vectorcraft_engine::cmd::ParamsPlace::top(None));
+        leave_out_unreadable_params(params.as_object_mut().unwrap(), vectorcraft_engine::cmd::ParamsPlace::top(None));
     });
     assert_eq!(params, json!({"keep": inside, "list": []}));
 }
@@ -333,11 +351,11 @@ fn an_empty_path_param_stays_under_a_read_root() {
 /// it.
 #[test]
 fn a_url_naming_another_host_stays_without_a_read_root() {
-    assert!(!super::unreadable_absolute("file://host/share/a.svg"));
+    assert!(!unreadable_absolute("file://host/share/a.svg"));
     assert!(super::readable_value("file://host/share/a.svg"));
     let mut params = json!({"path": "file://host/share/a.svg", "list": ["file://host/share/b.svg"]});
     let fields = params.as_object_mut().unwrap();
-    super::leave_out_unreadable_params(fields, vectorcraft_engine::cmd::ParamsPlace::top(None));
+    leave_out_unreadable_params(fields, vectorcraft_engine::cmd::ParamsPlace::top(None));
     assert_eq!(params, json!({"path": "file://host/share/a.svg", "list": ["file://host/share/b.svg"]}));
 }
 
@@ -367,7 +385,7 @@ fn recorded_steps_filter_only_unreadable_locations() {
             .iter()
             .map(|(id, params)| {
                 let mut params = params.clone();
-                super::leave_out_unreadable_params(params.as_object_mut().unwrap(), ParamsPlace::of(id));
+                leave_out_unreadable_params(params.as_object_mut().unwrap(), ParamsPlace::of(id));
                 params
             })
             .collect()
@@ -384,6 +402,393 @@ fn recorded_steps_filter_only_unreadable_locations() {
         json!({"commands": [{"command": "document.save", "params": {}}]}),
     ];
     assert_eq!(filtered, want);
+}
+
+/// Under a read root, a recorded step loses the relative paths outside it that `dxf.xrefPaths` gives by
+/// the names of the external references, also inside a `command.batch` step, and keeps those inside it.
+#[test]
+fn recorded_steps_leave_out_unreadable_xref_paths() {
+    let base = crate::tests_folder::Folder::new("recorded-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let dxf = json!({"fit": true, "xrefPaths": {"Plan": "private/plan.dxf", "folder": "private/folder.dxf", "Rooms": inside}});
+    let mut place = json!({"path": inside, "dxf": dxf});
+    let mut batch = json!({"commands": [{"command": "document.open", "params": place}]});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::leave_out_unreadable_step("file.place", place.as_object_mut().unwrap());
+        super::leave_out_unreadable_step("command.batch", batch.as_object_mut().unwrap());
+    });
+    let want = json!({"path": inside, "dxf": {"fit": true, "xrefPaths": {"Rooms": inside}}});
+    assert_eq!(place, want);
+    assert_eq!(batch, json!({"commands": [{"command": "document.open", "params": want}]}));
+}
+
+/// Under a read root, a recorded step's dialog field loses a `value` outside it when its `field` names a
+/// path param, alone or in a `fields` list, and keeps one inside it, a web link in a `file` field and the
+/// value of any other field.
+#[test]
+fn recorded_steps_read_a_dialog_fields_value_as_the_field_it_sets() {
+    let base = crate::tests_folder::Folder::new("recorded-dialog");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let inside = base.join("rooms.dxf").to_string_lossy().into_owned();
+    let mut one = json!({"field": "path", "value": "private/plan.dxf"});
+    let mut list = json!({"fields": [
+        {"field": "xrefPaths", "value": {"Plan": "private/plan.dxf", "Rooms": inside}},
+        {"field": "paths", "value": ["private/plan.dxf", inside]},
+        {"field": "path", "value": inside},
+        {"field": "path", "value": "https://plans/e.dxf"},
+        {"field": "file", "value": "https://example.com/lib/b.js"},
+        {"field": "layout", "value": "a/b"},
+    ]});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::leave_out_unreadable_step("ui.dialog.set", one.as_object_mut().unwrap());
+        super::leave_out_unreadable_step("ui.dialog.set", list.as_object_mut().unwrap());
+    });
+    assert_eq!(one, json!({"field": "path"}));
+    let want = json!({"fields": [
+        {"field": "xrefPaths", "value": {"Rooms": inside}},
+        {"field": "paths", "value": [inside]},
+        {"field": "path", "value": inside},
+        {"field": "path"},
+        {"field": "file", "value": "https://example.com/lib/b.js"},
+        {"field": "layout", "value": "a/b"},
+    ]});
+    assert_eq!(list, want);
+}
+
+/// The dialog fields that hold a path under a name no command takes as a param, and the scratch disk
+/// preferences, are read as paths in a reply and in a recorded step; a scratch disk choice is not one.
+#[test]
+fn a_dialog_field_that_is_no_commands_param_holds_a_path() {
+    let base = crate::tests_folder::Folder::new("dialog-own-paths");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        for field in ["chosen", "picks"] {
+            let mut step = json!({"field": field, "value": ["private/job", null]});
+            let mut sent = Vec::new();
+            super::sent_paths(&step, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{field}");
+            super::leave_out_unreadable_step("ui.dialog.set", step.as_object_mut().unwrap());
+            assert_eq!(step, json!({"field": field, "value": [null]}));
+        }
+        for field in ["devicePath", "ppd.path", "searchFolder", "texturePath", "scratchPrimary", "scratchSecondary"] {
+            let mut step = json!({"field": field, "value": "private/job"});
+            let mut sent = Vec::new();
+            super::sent_paths(&step, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{field}");
+            super::leave_out_unreadable_step("ui.dialog.set", step.as_object_mut().unwrap());
+            assert_eq!(step, json!({"field": field}));
+        }
+        let mut choice = json!({"field": "scratchPrimary", "value": "Startup"});
+        super::leave_out_unreadable_step("ui.dialog.set", choice.as_object_mut().unwrap());
+        assert_eq!(choice, json!({"field": "scratchPrimary", "value": "Startup"}));
+    });
+}
+
+/// A folder that `prefs.set` sets, as its `value` or among its `values`, is a path that the request sends, also in a step
+/// of a batch, and a recorded step leaves it out. A scratch disk choice and the value of another preference are not.
+#[test]
+fn a_folder_that_prefs_set_sets_is_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("prefs-set-paths");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let set = |params: Value| json!({"command": "prefs.set", "params": params});
+    let single = json!({"key": "scratchPrimary", "value": "private/job"});
+    let several = json!({"values": {"scratchPrimary": "Startup", "scratchSecondary": "private/job"}});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        let batch = json!({"command": "command.batch", "params": {"commands": [set(single.clone())]}});
+        for request in [set(single.clone()), set(several.clone()), batch] {
+            let mut sent = Vec::new();
+            super::sent_paths(&request, &mut sent);
+            assert_eq!(sent, [("loaded/private/job".to_string(), "loaded/job".to_string())], "{request}");
+        }
+        let mut sent = Vec::new();
+        super::sent_paths(&set(json!({"key": "scratchPrimary", "value": "Startup"})), &mut sent);
+        super::sent_paths(&set(json!({"key": "units", "value": "private/job"})), &mut sent);
+        assert_eq!(sent, []);
+        for (mut step, kept) in [(single, json!({"key": "scratchPrimary"})), (several, json!({"values": {"scratchPrimary": "Startup"}}))] {
+            super::leave_out_unreadable_step("prefs.set", step.as_object_mut().unwrap());
+            assert_eq!(step, kept);
+        }
+    });
+}
+
+/// The reply to a `prefs.set` that is refused names the folder it sends by its last part, whether the request gives the
+/// preference as its `key` or among its `values`.
+#[test]
+fn a_refused_folder_preference_is_named_by_its_last_part() {
+    let base = crate::tests_folder::Folder::new("prefs-set-refused");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[&*base]).unwrap();
+    for params in [json!({"key": "recoveryFolder", "value": "elsewhere/job"}), json!({"values": {"recoveryFolder": "elsewhere/job"}})] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        let request = json!({"command": "prefs.set", "params": params});
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "engine.execute", request));
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains("outside the write root") && error.ends_with(": job"), "{reply}");
+    }
+}
+
+/// A command may name a path it was given with spaces around it without them, and the reply hides that path too. On
+/// Windows it also hides the folders of a path separated by colons, which is one file name on other systems.
+#[test]
+fn an_error_hides_the_folders_of_a_sent_path_however_it_is_written() {
+    let base = crate::tests_folder::Folder::new("sent-forms");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let colons = "Disk:Folder:menu.js";
+    for (file, shown) in [(" private/menu.js ", "menu.js"), (colons, if cfg!(windows) { "menu.js" } else { colons })] {
+        let request = json!({"command": "svgInteractivity.removeFile", "params": {"file": file}});
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(&mut app, "engine.execute", request));
+        let error = reply["error"].as_str().unwrap_or_default();
+        assert!(error.contains(&format!("\"{shown}\" isn't linked")), "{reply}");
+    }
+}
+
+/// A reply without a `/`, a `\` or a `%` is searched for a colon-separated path the request sends on Windows or that
+/// is written for another platform.
+#[test]
+fn a_reply_is_searched_for_a_path_separated_by_colons_on_windows() {
+    let reply = json!({"error": "\"Disk:Folder:menu.js\" isn't linked"});
+    let sent = json!({"command": "svgInteractivity.removeFile", "params": {"file": "Disk:Folder:menu.js"}});
+    assert!(super::may_hold_a_path(&reply, &sent, true));
+    assert!(!super::may_hold_a_path(&reply, &sent, false));
+    assert!(!super::may_hold_a_path(&reply, &json!({"params": {"file": "menu.js"}}), true));
+    #[cfg(not(windows))]
+    {
+        let base = crate::tests_folder::Folder::new("sent-foreign-drive-relative");
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+        let mut reply = json!({"error": "\"D:Work:menu.js\" isn't linked"});
+        let sent = json!({"command": "svgInteractivity.removeFile", "params": {"file": " D:Work:menu.js "}});
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || super::Hiding::default().hide(&mut reply, &sent));
+        assert_eq!(reply["error"], "\"menu.js\" isn't linked");
+    }
+}
+
+/// JavaScript Files replies name unreadable selected files by their file names and show whole web links.
+#[test]
+fn a_file_selected_in_javascript_files_is_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("sent-selected");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let file = "private/menu.js";
+    let link = "https://example.com/menu.js";
+    for linked in [file, link] {
+        app.run("svgInteractivity.addFile", json!({"file": linked})).unwrap();
+    }
+    let set = |app: &mut VectorcraftApp, params| {
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || crate::testing::control_reply(app, "ui.dialog.set", params))
+    };
+    crate::dialogs::javascript_files::open(&mut app).unwrap();
+    let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": file}]}));
+    assert_eq!(reply["result"]["fields"]["selected"], "menu.js", "{reply}");
+    let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": link}]}));
+    assert_eq!(reply["result"]["fields"]["selected"], link, "{reply}");
+
+    // The unknown field echoes the selected value in an error. The dialog snapshot's redaction does not apply here.
+    for (selected, shown) in [(file, "menu.js"), (link, link)] {
+        let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": selected}, {"field": selected, "value": ""}]}));
+        let error = reply["error"].as_str().unwrap();
+        assert!(error.contains(&format!("no field `{shown}`")), "{reply}");
+    }
+
+    let reply = set(&mut app, json!({"fields": [{"field": "selected", "value": file}], "action": "cancel"}));
+    assert_eq!(reply["result"]["dialog"]["fields"]["selected"], "menu.js", "{reply}");
+    assert!(!app.dialogs().unwrap().with(|host| host.is_open::<crate::dialogs::javascript_files::JavaScriptFiles>()));
+
+    crate::dialogs::javascript_files::open(&mut app).unwrap();
+    crate::dialogs::confirm::ask(&mut app, "Really?", "", "edit.undo", json!({}));
+    let params = json!({"fields": [{"field": "selected", "value": file}]});
+    let reply = set(&mut app, params.clone());
+    assert!(reply["error"].is_string(), "{reply}");
+    // The top dialog refuses the field without echoing its value.
+    let hiding = super::Hiding { field_names: super::field_names(&app, &params), ..Default::default() };
+    let mut reply = json!({"error": format!("no file {file} here")});
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || hiding.hide(&mut reply, &params));
+    assert_eq!(reply["error"], "no file private/menu.js here", "another dialog is on top");
+}
+
+/// Under a read root, a recorded step keeps a web link in the `file` param of a command that takes links,
+/// also inside a `command.batch` step, and loses a path (a colon-separated one on Windows too) or a `file:`
+/// URL there and a URL in a param that takes only files.
+#[test]
+fn recorded_steps_keep_a_web_link_where_links_are_taken() {
+    let base = crate::tests_folder::Folder::new("recorded-links");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let link = json!({"file": "https://example.com/lib/b.js"});
+    let steps = [
+        ("svgInteractivity.addFile", link.clone(), link.clone()),
+        ("svgInteractivity.removeFile", link.clone(), link.clone()),
+        ("svgInteractivity.addFile", json!({"file": "private/g.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "file:///outside/root/a.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "Studio:Clients:menu.js"}), json!({})),
+        ("svgInteractivity.addFile", json!({"file": "Studio:Clients/menu.js"}), json!({})),
+        // A listed scheme needs no `//`; an unlisted name before a colon may be a disk's.
+        ("svgInteractivity.addFile", json!({"file": "data:text/javascript,go()"}), json!({"file": "data:text/javascript,go()"})),
+        ("svgInteractivity.addFile", json!({"file": "acme:menu.js"}), json!({})),
+        ("document.open", json!({"path": "private://plans/f.dxf"}), json!({})),
+    ];
+    let batch = |params: fn(&(&str, Value, Value)) -> Value| {
+        let commands: Vec<Value> = steps.iter().map(|step| json!({"command": step.0, "params": params(step)})).collect();
+        json!({"commands": commands})
+    };
+    let mut batched = batch(|step| step.1.clone());
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        for (command, params, want) in &steps {
+            let mut params = params.clone();
+            super::leave_out_unreadable_step(command, params.as_object_mut().unwrap());
+            assert_eq!(params, *want, "{command}");
+        }
+        super::leave_out_unreadable_step("command.batch", batched.as_object_mut().unwrap());
+    });
+    assert_eq!(batched, batch(|step| step.2.clone()));
+}
+
+/// Inside `xrefPaths`, `field` and `value` are names of external references, not a dialog field: a URL-like
+/// path under `value` is hidden in a reply and left out of a recorded step, as the other references' are.
+/// In a data set's `values` they are names of variables, whose text stays.
+#[test]
+fn members_named_field_and_value_are_not_a_dialog_field() {
+    let base = crate::tests_folder::Folder::new("named-field-value");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    let mut params = json!({"dxf": {"xrefPaths": {"field": "file", "value": "https://plans/f.dxf"}}});
+    let sent_params = json!({"command": "document.open", "params": params});
+    let variables = json!({"values": {"field": "searchFolder", "value": "Summer/Sale"}});
+    let mut data_set = variables.clone();
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&json!({"command": "dataset.set", "params": data_set}), &mut sent);
+        assert_eq!(sent, []);
+        super::leave_out_unreadable_step("dataset.set", data_set.as_object_mut().unwrap());
+        super::sent_paths(&sent_params, &mut sent);
+        super::leave_out_unreadable_step("document.open", params.as_object_mut().unwrap());
+    });
+    assert_eq!(data_set, variables);
+    assert_eq!(sent, [("loaded/https://plans/f.dxf".to_string(), "loaded/f.dxf".to_string())]);
+    assert_eq!(params, json!({"dxf": {"xrefPaths": {}}}));
+}
+
+/// A relative path outside the read root that a request gives in `dxf.xrefPaths` is hidden in its
+/// reply as one under `path` is.
+#[test]
+fn a_reply_hides_the_xref_paths_the_request_sent() {
+    let sent = json!({"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": "private/plan.dxf"}}}});
+    let mut reply = json!({"error": "can't read private/plan.dxf"});
+    let base = crate::tests_folder::Folder::new("sent-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&*base], &[]).unwrap();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || super::Hiding::default().hide(&mut reply, &sent));
+    assert_eq!(reply["error"], "can't read plan.dxf");
+}
+
+/// The `value` a request gives a dialog's path field counts as that field's param, alone or in a
+/// `fields` list: its relative paths outside the read root are hidden, also as the absolute paths the
+/// dialog keeps. The value of another field is not a path.
+#[test]
+fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
+    let base = crate::tests_folder::Folder::new("dialog-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let one = json!({"field": "xrefPaths", "value": {"Plan": "private/plan.dxf"}});
+    let list = json!({"fields": [{"field": "layout", "value": "a/b"}, {"field": "file", "value": "private/log.txt"}]});
+    let kept = std::path::absolute("private/plan.dxf").unwrap().to_string_lossy().into_owned();
+    let mut reply = json!({"result": {"dialog": {"fields": {"xrefPaths": {"Plan": kept}}}}});
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&list, &mut sent);
+        super::Hiding::default().hide(&mut reply, &one);
+    });
+    assert_eq!(sent, [("loaded/private/log.txt".to_string(), "loaded/log.txt".to_string())]);
+    assert_eq!(reply["result"]["dialog"]["fields"]["xrefPaths"], json!({"Plan": "plan.dxf"}));
+}
+
+/// A plug-in's text param named as a path field of the app's own dialogs is text in a reply, in the plug-in
+/// effect's dialog and in a filter's own dialog. The Glass effect's `texturePath` is a path, and so is a
+/// plug-in's `path`.
+#[test]
+fn a_plug_ins_param_named_as_a_dialogs_path_field_is_text_in_a_reply() {
+    use vectorcraft_plugins::wat as tpl;
+    let base = crate::tests_folder::Folder::new("plug-in-fields");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let text = r#"{"type":"string","default":"","label":"Text"}"#;
+    let params = format!(r#"{{"texturePath":{text},"searchFolder":{text},"path":{text}}}"#);
+    for (id, kind) in [("test.ui.replyeffect", "effect"), ("test.ui.replyfilter", "filter")] {
+        let wasm = wat::parse_str(tpl::module(&tpl::manifest(id, kind, &params), tpl::ECHO, "", 1)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    }
+    let mut shown = |command: &str, params: Value, fields: &[&str]| {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app.run(command, params).unwrap();
+        let sets: Vec<Value> = fields.iter().map(|field| json!({"field": field, "value": format!("private/{field}")})).collect();
+        let request = json!({"fields": sets, "action": "cancel"});
+        let ctx = app.ui_ctx.clone().expect("a window");
+        let (request, _) = ControlRequest::new("ui.dialog.set", request);
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || handle(&mut app, &ctx, &request));
+        let Reply::Done(reply) = reply else { panic!("expected immediate reply") };
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let set = &reply["result"]["dialog"]["fields"];
+        fields.iter().map(|field| set[*field].as_str().unwrap_or_else(|| panic!("{field}: {reply}")).to_owned()).collect::<Vec<_>>()
+    };
+    let all = ["texturePath", "searchFolder", "path"];
+    let effect = shown("effect.dialog", json!({"effect": "plugin.test.ui.replyeffect", "item": null}), &all);
+    let filter = shown("plugin.dialog", json!({"id": "test.ui.replyfilter"}), &all);
+    let glass = shown("effect.dialog", json!({"effect": "distort.glass", "item": null}), &["texturePath"]);
+    for id in ["test.ui.replyeffect", "test.ui.replyfilter"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+    assert_eq!(effect, ["private/texturePath", "private/searchFolder", "path"]);
+    assert_eq!(filter, ["private/texturePath", "private/searchFolder", "path"]);
+    assert_eq!(glass, ["texturePath"]);
+    // A path sent as a field's name is still hidden, since a refusal may repeat it.
+    let outside = std::path::absolute("private/secret.svg").unwrap().to_string_lossy().into_owned();
+    let sent = super::without_own_fields(&json!({"fields": [{"field": outside, "value": 1}]}));
+    let mut paths = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || super::sent_paths(&sent, &mut paths));
+    assert_eq!(paths, [(format!("loaded/{outside}"), "loaded/secret.svg".to_string())]);
+}
+
+/// A URL of any scheme but `file:` in a dialog's `file` field or in the `file` param of a command that
+/// takes links is not a path, so a reply shows it whole. A path or a `file:` URL there, and a URL in a
+/// param that takes only files, is a path.
+#[test]
+fn a_web_link_where_links_are_taken_is_not_a_sent_path() {
+    let base = crate::tests_folder::Folder::new("sent-links");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let mut sent = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::sent_paths(&json!({"field": "file", "value": "https://example.com/lib/b.js"}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "HTTP://example.com/lib/d.js"}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "https://example.com/lib/b.js"}}), &mut sent);
+        super::sent_paths(&json!({"command": "svgInteractivity.removeFile", "params": {"file": " ftp://example.com/lib/b.js"}}), &mut sent);
+        assert_eq!(sent, []);
+        super::sent_paths(&json!({"command": "svgInteractivity.addFile", "params": {"file": "private/g.js"}}), &mut sent);
+        super::sent_paths(&json!({"field": "file", "value": "FILE:///outside/root/a.js"}), &mut sent);
+        super::sent_paths(&json!({"field": "path", "value": "https://plans/e.dxf"}), &mut sent);
+        super::sent_paths(&json!({"command": "document.open", "params": {"path": "private://plans/f.dxf"}}), &mut sent);
+    });
+    let names: Vec<&str> = sent.iter().map(|(_, shown)| shown.as_str()).collect();
+    assert_eq!(names, ["loaded/g.js", "loaded/a.js", "loaded/e.dxf", "loaded/f.dxf"], "{sent:?}");
+}
+
+/// A request only reads the files `dxf.xrefPaths` gives, and a dialog field may name a file that is only
+/// read, so neither counts as a file the request wrote inside the write roots; a command's `path` does.
+#[test]
+fn xref_paths_and_dialog_values_are_not_written_paths() {
+    let base = crate::tests_folder::Folder::new("written-xrefs");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[], &[&*base]).unwrap();
+    let xref = base.join("plan.dxf").to_string_lossy().into_owned();
+    let out = base.join("out.svg").to_string_lossy().into_owned();
+    let sent = json!({"commands": [
+        {"command": "document.open", "params": {"dxf": {"xrefPaths": {"Plan": xref}}}},
+        {"field": "xrefPaths", "value": {"path": xref}},
+        {"field": "path", "value": xref},
+        {"command": "document.save", "params": {"path": out}},
+    ]});
+    let mut given = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || {
+        super::written_paths(&sent, vectorcraft_engine::cmd::ParamsPlace::top(None), false, &mut given);
+    });
+    assert_eq!(given, [out]);
 }
 
 /// A request's relative path outside the read root is hidden in a reply where the command it calls
@@ -463,7 +868,7 @@ fn another_platforms_absolute_path_is_unreadable() {
     let path = r"C:\Users\someone\private.svg";
     let mut sent = Vec::new();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        assert!(!super::readable(path) && super::unreadable_absolute(path));
+        assert!(!super::readable(path) && unreadable_absolute(path));
         super::sent_paths(&json!({"list": [path]}), &mut sent);
     });
     assert_eq!(sent, [(format!("loaded/{path}"), "loaded/private.svg".to_string())]);
@@ -497,77 +902,6 @@ fn a_sent_path_keeps_a_backslash_in_its_file_name() {
     assert_eq!(sent, [("loaded//out/weird\\name.svg".to_string(), "loaded/weird\\name.svg".to_string())]);
 }
 
-/// `ui.inspect` and `ui.docking` show a hidden library whose file is at the top of the file system
-/// (`/b.svg`) as `loaded/b.svg`, with its separator.
-#[test]
-fn a_hidden_library_at_the_top_of_the_file_system_keeps_its_shown_id() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let panel = "library:swatches:loaded//b.svg".to_string();
-    app.ui.color_guide_limit = "loaded//b.svg".to_string();
-    app.ui.open_panel = Some(panel);
-    let root = crate::tests_folder::Folder::new("top-level-library");
-    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
-    let (inspected, docking) = vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        (input_request(&mut app, "ui.inspect", json!({})), input_request(&mut app, "ui.docking", json!({})))
-    });
-    assert_eq!(inspected["result"]["ui"]["color_guide_limit"], "loaded/b.svg", "{inspected}");
-    assert_eq!(inspected["result"]["ui"]["open_panel"], "library:swatches:loaded/b.svg", "{inspected}");
-    assert_eq!(docking["result"]["flyout"], "library:swatches:loaded/b.svg", "{docking}");
-}
-
-/// `ui.inspect` shows a recovery folder outside the read root that the status text names (a failed
-/// recovery copy) by its folder name, also in the paths under it: the folder in use, and one a
-/// failure named before the preference moved on. A readable one stays.
-#[test]
-fn a_recovery_folder_outside_the_read_root_is_hidden_in_the_status() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.session.recovery.set_default_folder(Some("/outside/recovery".into()));
-    let root = crate::tests_folder::Folder::new("recovery-status");
-    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
-    let inspect = |app: &mut VectorcraftApp, status: String| {
-        app.ui.status = status;
-        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || input_request(app, "ui.inspect", json!({})));
-        reply["result"]["ui"]["status"].clone()
-    };
-    let status = "Couldn't save recovery data: /outside/recovery/a-1 is not a folder. Copies go to /outside/recovery".to_string();
-    assert_eq!(inspect(&mut app, status), "Couldn't save recovery data: recovery/a-1 is not a folder. Copies go to recovery");
-    let inside = root.as_path().join("copies").to_string_lossy().into_owned();
-    app.session.prefs.recovery_folder = inside.clone();
-    app.recovery.named = vec!["/outside/earlier".into()];
-    assert_eq!(inspect(&mut app, "Copies go to /outside/earlier".into()), "Copies go to earlier");
-    assert_eq!(inspect(&mut app, format!("Copies go to {inside}")), json!(format!("Copies go to {inside}")));
-}
-
-/// `ui.inspect` shows a file on the way to a recovery folder outside the read root, which a failed
-/// recovery copy names, by its name, and a missing folder on the way too. A path that only begins or
-/// only ends with a folder on the way stays.
-#[test]
-fn a_file_on_the_way_to_a_recovery_folder_outside_the_read_root_is_hidden_in_the_status() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let outside = crate::tests_folder::Folder::new("recovery-in-the-way");
-    let file = outside.file("private", b"a file");
-    let folder = std::path::Path::new(&file).join("recovery").to_string_lossy().into_owned();
-    app.session.recovery.set_default_folder(Some(folder));
-    let root = crate::tests_folder::Folder::new("recovery-in-the-way-root");
-    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
-    let inspect = |app: &mut VectorcraftApp, status: String| {
-        app.ui.status = status;
-        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || input_request(app, "ui.inspect", json!({})));
-        reply["result"]["ui"]["status"].clone()
-    };
-    let status = format!("Couldn't save recovery data: {file} is not a folder");
-    assert_eq!(inspect(&mut app, status), "Couldn't save recovery data: private is not a folder");
-    let missing = outside.join("gone");
-    let folder = missing.join("recovery").to_string_lossy().into_owned();
-    app.session.recovery.set_default_folder(Some(folder));
-    let status = format!("Couldn't save recovery data: couldn't make {}", missing.display());
-    assert_eq!(inspect(&mut app, status), "Couldn't save recovery data: couldn't make gone");
-    let under = format!("Copies go near {}", outside.join("other.svg").display());
-    assert_eq!(inspect(&mut app, under.clone()), json!(under));
-    let longer = format!("Copies go near /work{}", missing.display());
-    assert_eq!(inspect(&mut app, longer.clone()), json!(longer));
-}
-
 /// A path outside the read root that a request sent is shown by its file name in a reply that succeeded
 /// as in one that failed.
 #[test]
@@ -592,365 +926,281 @@ fn deferred_pointer_reply_uses_the_gesture_document_after_file_new() {
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    let (reply, received) = std::sync::mpsc::channel();
-    let at = app.session.input_count();
-    app.pointer_replies.push(super::PendingPointerReply { from: at, to: at, document: app.session.active().map(|d| d.uid), reply });
+    let gesture = app.session.active().map(|d| d.uid);
 
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
-    app.answer_pointer_replies(&egui::Context::default());
 
-    let result = received.try_recv().unwrap();
+    let result = super::pointer_reply_for(&app, gesture);
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["result"]["selection"], json!([id]));
     assert_eq!(result["result"]["key"], Value::Null);
     assert_eq!(result["result"]["tool"], "rectangle");
 }
 
+/// Params that are no object are refused, so a request that names its dialog in a list answers no other one.
 #[test]
-fn control_lists_and_selects_optional_addon_tools() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let listed = input_request(&mut app, "ui.tool.list", json!({}));
-    assert_eq!(listed["ok"], true);
-    let groups = listed["result"].as_array().unwrap();
-    for tool in vectorcraft_tools::addons::GROUPS.iter().flat_map(|group| group.iter()) {
-        let matching: Vec<_> = groups.iter().flat_map(|group| group.as_array().unwrap()).filter(|entry| entry["id"] == tool.id).collect();
-        assert_eq!(matching.len(), 1, "{}", tool.id);
-        assert_eq!(matching[0]["label"], tool.label);
-        assert!(matching[0]["shortcut"].is_null());
-        let selected = input_request(&mut app, "ui.tool.select", json!({"tool": tool.id}));
-        assert_eq!(selected["ok"], true, "{selected}");
-        assert_eq!(selected["result"]["tool"], tool.id);
-    }
-}
-
-#[test]
-fn ui_set_turns_the_image_trace_preview_off_and_on() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    assert!(app.ui.image_trace_preview);
-    for on in [false, true] {
-        let r = input_request(&mut app, "ui.set", json!({"imageTracePreview": on}));
-        assert_eq!(r["ok"], true, "{r}");
-        assert_eq!(app.ui.image_trace_preview, on);
-    }
-}
-
-/// #3797: `ui.set` `outline` sets the active document's view; without a document it is an error
-/// and sets nothing else either.
-#[test]
-fn ui_set_outline_sets_the_active_documents_view() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    for params in [json!({"outline": false}), json!({"outline": true, "grid": true})] {
-        let r = input_request(&mut app, "ui.set", params);
-        assert_eq!(r["ok"], false, "{r}");
-    }
-    assert!(!app.ui.view.grid, "nothing is set");
-    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
-    let r = input_request(&mut app, "ui.set", json!({"outline": true}));
-    assert_eq!(r["ok"], true, "{r}");
-    assert!(app.outline_view());
-    assert_eq!(app.views.iter().map(|v| v.outline).collect::<Vec<_>>(), [false, true], "the other document stays in Preview");
-}
-
-#[test]
-fn the_image_trace_preview_is_a_command() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    assert!(crate::menus::UI_COMMANDS.iter().any(|c| c.0 == "imageTrace.preview"));
-    assert_eq!(app.run("imageTrace.preview", json!({})), Ok(json!(false)), "toggles");
-    assert!(!app.ui.image_trace_preview);
-    assert_eq!(app.run("imageTrace.preview", json!({"on": false})), Ok(json!(false)), "stays off");
-    assert_eq!(app.run("imageTrace.preview", json!({"on": true})), Ok(json!(true)));
-    assert!(app.ui.image_trace_preview);
-    assert!(app.run("imageTrace.preview", json!({"on": "yes"})).is_err());
-    assert!(app.ui.image_trace_preview, "a bad value leaves it");
-    let r = input_request(&mut app, "engine.execute", json!({"command": "imageTrace.preview", "params": {"on": false}}));
-    assert_eq!(r["ok"], true, "{r}");
-    assert!(!app.ui.image_trace_preview, "the control channel reaches it");
-}
-
-#[test]
-fn control_input_rejects_excessive_counts_before_mutation() {
-    // Only modest over-limit values on the baseline: never exercise an unbounded loop.
-    for (method, params) in [("ui.click", json!({"count": 17})), ("ui.drag", json!({"steps": 257})), ("ui.drag", json!({"steps": 2, "count": 17}))] {
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.synthetic.push(egui::Event::Text("already queued".into()));
-        let before = format!("{:?}", app.synthetic);
-        let r = input_request(&mut app, method, params);
-        assert_eq!(r["ok"], false, "oversized input must be rejected: {r}");
-        assert_eq!(format!("{:?}", app.synthetic), before, "rejection must preserve the entire queue");
-    }
-}
-
-#[test]
-fn control_input_respects_existing_queue_budget() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.synthetic = vec![egui::Event::PointerMoved(egui::pos2(1.0, 2.0)); 1023];
-    let before = format!("{:?}", app.synthetic);
-    let r = input_request(&mut app, "ui.click", json!({}));
-    assert_eq!(r["ok"], false, "a whole click must fit before any part is appended");
-    assert_eq!(format!("{:?}", app.synthetic), before);
-}
-
-#[test]
-fn control_input_yields_control_channel_after_frame_budget() {
+fn dialog_requests_refuse_params_that_are_no_object() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
-    let mut replies = vec![];
-    for _ in 0..65 {
-        let (req, reply) = ControlRequest::new("ui.move", json!({"x": 1, "y": 2}));
-        tx.send(req).unwrap();
-        replies.push(reply);
-    }
-    app.drain_control(&egui::Context::default());
-    assert_eq!(replies.iter().filter(|r| r.try_recv().is_ok()).count(), 64);
-    assert_eq!(app.synthetic.len(), 64);
-    app.drain_control(&egui::Context::default());
-    assert_eq!(replies.last().unwrap().try_recv().unwrap()["ok"], true);
-    assert_eq!(app.synthetic.len(), 65);
-}
-
-#[test]
-fn control_input_rejects_invalid_and_extreme_counts() {
-    for value in [json!(u64::MAX), json!(-1), json!(1.5), json!("2"), Value::Null] {
-        for (method, key) in [("ui.click", "count"), ("ui.drag", "count"), ("ui.drag", "steps")] {
-            let mut app = VectorcraftApp::new(Session::new(), Services::default());
-            app.synthetic.push(egui::Event::Text("pending".into()));
-            let before = format!("{:?}", app.synthetic);
-            let mut params = json!({});
-            params[key] = value.clone();
-            let r = input_request(&mut app, method, params);
-            assert_eq!(r["ok"], false, "{method}/{key}: {r}");
-            assert!(r["error"].as_str().unwrap().contains(key));
-            assert_eq!(format!("{:?}", app.synthetic), before);
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    for method in ["ui.dialog.set", "ui.dialog.confirm", "ui.dialog.cancel"] {
+        for params in [json!([]), json!(["top"]), json!("top"), json!(1)] {
+            let (req, reply) = ControlRequest::new(method, params.clone());
+            tx.send(req).unwrap();
+            crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+            let refused = reply.try_recv().ok().map(|reply| (reply["ok"].clone(), reply["error"].is_string()));
+            assert_eq!(refused, Some((json!(false), true)), "{method} {params}");
+            assert!(app.any_dialog_open(), "{method} {params} leaves the dialog open");
         }
     }
 }
 
+/// A confirm of a dialog that holds its OK replies with the app's answer, through both ways of confirming:
+/// `ui.dialog.confirm` gets the refusal of a color adjustment confirmed in another document than the one it
+/// opened in, and `ui.dialog.set {action: "confirm"}` in its own document gets the acceptance. While the
+/// window is hidden, the request asks for the pass that pumps the dialogs, and the reply waits for it.
 #[test]
-fn control_input_accepts_boundary_gestures_and_preserves_event_order() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let r = input_request(
-        &mut app,
-        "ui.drag",
-        json!({"x": 2, "y": 3, "toX": 20, "toY": 30,
-        "steps": 256, "count": 16, "button": "right", "shift": true}),
-    );
-    assert_eq!(r["ok"], true);
-    assert_eq!(app.synthetic.len(), 289);
-    assert!(matches!(app.synthetic.first(), Some(egui::Event::PointerMoved(p)) if *p == egui::pos2(2.0, 3.0)));
-    assert!(
-        matches!(app.synthetic.get(1), Some(egui::Event::PointerButton { pressed: true, button: egui::PointerButton::Secondary, modifiers, .. }) if modifiers.shift)
-    );
-    assert!(matches!(app.synthetic.get(257), Some(egui::Event::PointerMoved(p)) if *p == egui::pos2(20.0, 30.0)));
-    assert!(matches!(app.synthetic.get(258), Some(egui::Event::PointerButton { pressed: false, .. })));
-    assert!(matches!(app.synthetic.last(), Some(egui::Event::PointerButton { pressed: false, pos, .. }) if *pos == egui::pos2(20.0, 30.0)));
-    for (method, params, events) in [
-        ("ui.click", json!({}), 3),
-        ("ui.click", json!({"count": 2}), 5),
-        ("ui.drag", json!({}), 11),
-        ("ui.drag", json!({"steps": 0, "count": 0}), 4),
-    ] {
-        app.synthetic.clear();
-        assert_eq!(input_request(&mut app, method, params)["ok"], true);
-        assert_eq!(app.synthetic.len(), events);
-    }
-    app.synthetic = vec![egui::Event::PointerMoved(egui::pos2(0.0, 0.0)); 1021];
-    assert_eq!(input_request(&mut app, "ui.click", json!({}))["ok"], true);
-    assert_eq!(app.synthetic.len(), 1024, "the exact queue boundary is permitted");
-}
-
-#[test]
-fn control_input_budget_covers_every_synthetic_method() {
-    for (method, params) in [
-        ("ui.key", json!({"key": "Enter", "text": "x"})),
-        ("ui.move", json!({})),
-        ("ui.wheel", json!({"dy": 1})),
-        ("ui.text", json!({"text": "hello"})),
-        ("ui.click", json!({})),
-        ("ui.drag", json!({"steps": 1})),
-    ] {
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.synthetic = vec![egui::Event::PointerMoved(egui::pos2(1.0, 2.0)); 1024];
-        let before = format!("{:?}", app.synthetic);
-        let r = input_request(&mut app, method, params);
-        assert_eq!(r["ok"], false, "{method}: {r}");
-        assert_eq!(format!("{:?}", app.synthetic), before);
-        app.synthetic.clear();
-        assert_eq!(input_request(&mut app, method, json!({"key": "Enter", "steps": 1}))["ok"], true, "queue space becomes usable after draining");
-    }
-}
-
-/// `ui.dialog.set {fields}` stores the whole list in order, or nothing when an item is refused.
-#[test]
-fn dialog_set_stores_a_field_list_whole_or_not_at_all() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.ui.dialog = Some(crate::state::Dialog::new("move", json!({"dx": "0 pt", "dy": "0 pt"})));
-    let fields = |app: &VectorcraftApp| app.ui.dialog.as_ref().map(|d| serde_json::to_value(&d.fields).unwrap());
-    let before = fields(&app);
-    for params in [
-        json!({"fields": [{"field": "copy", "value": true}, {"value": 1}]}),
-        json!({"fields": [{"field": "copy", "value": true}, 7]}),
-        json!({"fields": {"field": "copy"}}),
-        json!({"field": "dx", "fields": [{"field": "copy", "value": true}]}),
-        json!({"fields": [{"field": "copy", "value": true}, {"field": "note"}]}),
-    ] {
-        let r = input_request(&mut app, "ui.dialog.set", params.clone());
-        assert_eq!(r["ok"], false, "{params}: {r}");
-        assert_eq!(fields(&app), before, "{params}: a refused list stores no field");
-    }
-    let list = json!([{"field": "copy", "value": true}, {"field": "dx", "value": "3 pt"}, {"field": "dx", "value": "5 pt"}, {"field": "dy"}]);
-    let r = input_request(&mut app, "ui.dialog.set", json!({"fields": list}));
-    assert_eq!(r["ok"], true, "{r}");
-    let after = fields(&app).unwrap();
-    assert_eq!(after, json!({"copy": true, "dx": "5 pt", "dy": null}));
-    assert_eq!(r["result"]["fields"], after);
-    let r = input_request(&mut app, "ui.dialog.set", json!({"field": "dy", "value": "2 pt"}));
-    assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(fields(&app).unwrap()["dy"], "2 pt");
-    app.ui.dialog = None;
-    assert_eq!(input_request(&mut app, "ui.dialog.set", json!({"fields": []}))["error"], "no dialog open");
-}
-
-/// `ui.dialog.set {fields}` stores at most `MAX_DIALOG_FIELDS` items; a longer list stores none.
-#[test]
-fn dialog_set_refuses_a_field_list_over_the_limit() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.ui.dialog = Some(crate::state::Dialog::new("move", json!({"dx": "0 pt"})));
-    let list = |n: usize| Value::Array((0..n).map(|i| json!({"field": "dx", "value": format!("{i} pt")})).collect());
-    let r = input_request(&mut app, "ui.dialog.set", json!({"fields": list(MAX_DIALOG_FIELDS + 1)}));
-    assert_eq!(r["ok"], false, "{r}");
-    assert_eq!(r["error"], format!("`fields` holds {} items; at most {MAX_DIALOG_FIELDS}", MAX_DIALOG_FIELDS + 1));
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.fields["dx"].clone()), Some(json!("0 pt")), "a refused list stores no field");
-    let r = input_request(&mut app, "ui.dialog.set", json!({"fields": list(MAX_DIALOG_FIELDS)}));
-    assert_eq!(r["ok"], true, "{r}");
-    let last = format!("{} pt", MAX_DIALOG_FIELDS - 1);
-    assert_eq!(app.ui.dialog.as_ref().map(|d| d.fields["dx"].clone()), Some(json!(last)), "the whole list is stored, in order");
-}
-
-/// `ui.dialog.set {fields, action}` confirms or cancels the dialog it set the fields in, within the
-/// same request, and replies `{dialog, result}`. A bad `action` or a refused field sets nothing and
-/// leaves the dialog open.
-#[test]
-fn dialog_set_with_an_action_answers_the_same_dialog() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let open = |app: &mut VectorcraftApp| app.ui.dialog = Some(crate::state::Dialog::new("note", json!({"text": "a"})));
-    let text = |app: &VectorcraftApp| app.ui.dialog.as_ref().map(|d| d.fields["text"].clone());
-    open(&mut app);
-    for params in [
-        json!({"fields": [{"field": "text", "value": "b"}], "action": "ok"}),
-        json!({"fields": [{"field": "text", "value": "b"}], "action": true}),
-        json!({"fields": [{"field": "text", "value": "b"}], "action": null}),
-        json!({"fields": [{"field": "text", "value": "b"}, {"field": "nope", "value": 1}], "action": "confirm"}),
-    ] {
-        let r = input_request(&mut app, "ui.dialog.set", params.clone());
-        assert_eq!(r["ok"], false, "{params}: {r}");
-        assert_eq!(text(&app), Some(json!("a")), "{params}: the dialog stays open as it was");
-    }
-    let r = input_request(&mut app, "ui.dialog.set", json!({"fields": [{"field": "text", "value": "b"}], "action": "confirm"}));
-    assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["result"], json!({"dialog": {"kind": "note", "fields": {"text": "b"}}, "result": null}));
-    assert!(app.ui.dialog.is_none(), "confirmed in the same request");
-    open(&mut app);
-    let r = input_request(&mut app, "ui.dialog.set", json!({"fields": [{"field": "text", "value": "c"}], "action": "cancel"}));
-    assert_eq!(r["ok"], true, "{r}");
-    assert_eq!(r["result"], json!({"dialog": {"kind": "note", "fields": {"text": "c"}}, "result": null}));
-    assert!(app.ui.dialog.is_none(), "canceled in the same request");
-    let r = input_request(&mut app, "ui.dialog.set", json!({"fields": [], "action": "confirm"}));
-    assert_eq!(r["error"], "no dialog open");
-}
-
-/// #1004: `ui.render` (the MCP `screenshot` of a connected app) renders the artboard asked
-/// for, at the scale asked for; the first without one.
-#[test]
-fn render_takes_the_artboard_asked_for() {
+fn a_held_confirm_replies_with_the_apps_answer() {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
-    let mut request = |method: &str, params: Value| {
-        let (req, reply) = ControlRequest::new(method, params);
-        tx.send(req).unwrap();
-        app.drain_control(&egui::Context::default());
-        reply.try_recv().unwrap()
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        ids.push(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    }
+    let fill = |app: &VectorcraftApp, id: u64| {
+        let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        node.appearance.fill_paint().color().unwrap().to_hex()
     };
-    let new = json!({"width": 64, "height": 64, "units": "Points", "artboards": 2});
-    request("engine.execute", json!({"command": "file.new", "params": new}));
-    let board = json!({"index": 1, "x": 100, "y": 0, "width": 96, "height": 48});
-    let r = request("engine.execute", json!({"command": "artboard.setProps", "params": board}));
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    app.dialogs()
+        .unwrap()
+        .with(|h| h.set_json_field(&ctx, craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND), "r", json!(20)))
+        .unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let refused = json!({"ok": false, "error": "This adjustment can only apply to the document where it was opened."});
+    assert_eq!(reply.try_recv().ok(), Some(refused), "the confirm replies with the app's refusal");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "the other document is not adjusted");
+    assert_eq!(fill(&app, ids[1]), "#808080");
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let hidden = || {
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
+        raw
+    };
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A hidden window runs only the app's logic until it is asked to paint.
+    let out = crate::testing::part_frame(&mut app, &ctx, hidden(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    let commands = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(&[][..], |v| v.commands.as_slice());
+    assert!(commands.contains(&egui::ViewportCommand::RequestPaintWhileHidden), "the held OK asks for a pass: {commands:?}");
+    crate::testing::app_frame(&mut app, &ctx, hidden());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
     assert_eq!(r["ok"], true, "{r}");
-    for (params, size) in [
-        (json!({}), [64, 64]),
-        (json!({"artboard": 0}), [64, 64]),
-        (json!({"artboard": 1}), [96, 48]),
-        (json!({"artboard": 1, "scale": 0.5}), [48, 24]),
-    ] {
-        let r = request("ui.render", params.clone());
-        let got = [&r["result"]["width"], &r["result"]["height"]].map(Value::as_u64);
-        assert_eq!(got, size.map(Some), "{params}: {r}");
-    }
-    assert!(request("ui.render", json!({"artboard": 2}))["error"].is_string());
-    for (params, key) in [
-        (json!({"artboard": "1"}), "artboard"),
-        (json!({"artboard": -1}), "artboard"),
-        (json!({"scale": "0.5"}), "scale"),
-        (json!({"traceViews": 1}), "traceViews"),
-        (json!({"data": "yes"}), "data"),
-    ] {
-        let r = request("ui.render", params.clone());
-        assert!(r["error"].as_str().is_some_and(|e| e.contains(&format!("`{key}`"))), "{params}: {r}");
-    }
-    let r = request("ui.render", json!({"artboard": null, "scale": null}));
-    assert_eq!([&r["result"]["width"], &r["result"]["height"]].map(Value::as_u64), [Some(64), Some(64)], "null keeps the default: {r}");
+    // A set with an `action` replies `{dialog, result}` once the app has answered too.
+    assert_eq!(r["result"]["dialog"]["key"], crate::dialogs::color_balance::KIND, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["r"].as_f64(), Some(20.0), "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert_eq!(fill(&app, ids[0]), "#b38080", "the adjustment applies in its own document");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
-/// The control channel's input methods refuse a number or switch of the wrong type before they
-/// queue any event; omitting it keeps its default.
+/// A held confirm whose dialog closes before the app answers its OK replies with an error, and a second confirm
+/// sent while the first waits is refused without answering the first.
 #[test]
-fn control_input_refuses_params_of_the_wrong_type() {
-    let move_to = |mods: Value| json!({"events": [{"kind": "move", "x": 5, "y": 5}, {"kind": "move", "x": 6, "y": 6, "mods": mods}]});
+fn a_held_confirm_answers_when_its_dialog_closes_first() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    // A pass that runs only the app's logic answers the control requests, but not the held OK.
+    let logic = |app: &mut VectorcraftApp, method: &str| {
+        let (req, reply) = ControlRequest::new(method, json!({}));
+        tx.send(req).unwrap();
+        crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+        reply
+    };
+    let first = logic(&mut app, "ui.dialog.confirm");
+    assert!(first.try_recv().is_err(), "the reply waits for the app's answer");
+    let second = logic(&mut app, "ui.dialog.confirm");
+    let r = second.try_recv().expect("a second confirm replies at once");
+    assert_eq!(r["ok"], false, "a second confirm while the first waits is refused: {r}");
+    assert!(first.try_recv().is_err(), "the first confirm still waits");
+    let cancel = logic(&mut app, "ui.dialog.cancel");
+    assert_eq!(cancel.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)));
+    let closed = json!({"ok": false, "error": "the dialog closed while its OK waited for the app's answer"});
+    assert_eq!(first.try_recv().ok(), Some(closed), "the first confirm replies that the dialog closed");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// Under a read root, a confirm's reply held on a dialog's OK shows a library the request could not read by the id
+/// `ui.inspect` shows for it, even when the library is no longer in use once the app answers.
+#[test]
+fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
+    let root = crate::tests_folder::Folder::new("held-before-root");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+    let path = std::env::temp_dir().join("vc-held-before").join("b.svg").to_string_lossy().into_owned();
+    let id = format!("loaded/{path}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.ui.color_guide_limit = id.clone();
+    crate::dialogs::action_set_options::open_new(&mut app);
+    let dialog = craft::ui::dialog::dialog_id("actionSetOptions");
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "name", json!(format!("from {id}")))).unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A pass that runs only the app's logic answers the request, but not the held OK.
+    crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    app.ui.color_guide_limit.clear();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["name"], "from loaded/b.svg", "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// Once the app accepts a dialog's held OK, the dialog closes at the next pass. Until then `ui.inspect` does not list
+/// it, and a `ui.dialog.confirm` or `ui.dialog.cancel` of it, as `"top"` or by id, is refused instead of answering it
+/// again, and Reset does not reach it: the adjustment applies once. While no other hosted dialog is open, a `"top"` set
+/// with an answer finds no dialog, and a `"top"` request reaches the Simplify and Smooth sliders and Preferences.
+#[test]
+fn an_accepted_held_ok_leaves_its_dialog_out_of_automation() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    let dialog = craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND);
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "r", json!(20))).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, _) = ControlRequest::new(method, params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The pass's dialog pump answers the held OK after the shell has run the dialogs, and the confirm replies in that
+    // pass; the dialog closes at the next pass. One egui pass per frame keeps the frame from running that next pass.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert_eq!(reply.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)), "the confirm replies once the app accepts it");
+    let accepted = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert_eq!(accepted, Some(craft::ui::dialog::HeldOk::Accepted), "the app accepted the held OK");
+
+    let r = request(&mut app, "ui.inspect", json!({}));
+    let listed: Vec<Value> = r["result"]["dialogs"].as_array().unwrap().iter().map(|d| d["key"].clone()).collect();
+    assert!(!listed.contains(&json!(crate::dialogs::color_balance::KIND)), "the accepted dialog is not listed: {listed:?}");
+    for (method, named) in [("ui.dialog.confirm", json!("top")), ("ui.dialog.cancel", json!("top")), ("ui.dialog.cancel", json!(dialog.value()))] {
+        let r = request(&mut app, method, json!({"dialog": named}));
+        assert_eq!(r["ok"], false, "{method} {named}: {r}");
+    }
+    let reset = app.run("ui.dialogReset", json!({}));
+    assert!(reset.is_err(), "Reset does not reach the accepted dialog: {reset:?}");
+    // A set with an answer as `"top"` finds no open dialog instead of naming the accepted one.
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "r", "value": 5, "action": "confirm"}));
+    assert_eq!(r["error"], json!("no hosted dialog is open"), "{r}");
+    // With no other hosted dialog open, `"top"` names the Simplify or Smooth slider.
+    for kind in [crate::dialogs::simplify_slider::StripKind::Simplify, crate::dialogs::simplify_slider::StripKind::Smooth] {
+        crate::dialogs::simplify_slider::open(&mut app, kind);
+        let r = request(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{kind:?}: {r}");
+        assert!(app.object_dialogs.strip.is_none(), "{kind:?}: the slider closed");
+    }
+    // With no other hosted dialog open, `"top"` names Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert!(app.dialogs().unwrap().with(|h| h.stack().is_empty()), "the dialog closed with the accepted answer");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the adjustment applies once");
+    let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(rect)).unwrap().clone();
+    assert_eq!(node.appearance.fill_paint().color().unwrap().to_hex(), "#b38080");
+}
+
+/// Each method of the control table reaches its handler and refuses a param of the wrong type before
+/// it changes anything; the app's own commands refuse one too, and omitting it or giving null keeps
+/// its default.
+#[test]
+fn the_method_table_routes_each_method_and_checks_its_params() {
+    {
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        let listed = input_request(&mut app, "ui.tool.list", json!({}));
+        assert_eq!(listed["ok"], true);
+        let groups = listed["result"].as_array().unwrap();
+        for tool in vectorcraft_tools::addons::GROUPS.iter().flat_map(|group| group.iter()) {
+            let matching: Vec<_> = groups.iter().flat_map(|group| group.as_array().unwrap()).filter(|entry| entry["id"] == tool.id).collect();
+            assert_eq!(matching.len(), 1, "{}", tool.id);
+            assert_eq!(matching[0]["label"], tool.label);
+            assert!(matching[0]["shortcut"].is_null());
+            let selected = input_request(&mut app, "ui.tool.select", json!({"tool": tool.id}));
+            assert_eq!(selected["ok"], true, "{selected}");
+            assert_eq!(selected["result"]["tool"], tool.id);
+        }
+        assert!(app.ui.image_trace_preview);
+        for on in [false, true] {
+            let r = input_request(&mut app, "ui.set", json!({"imageTracePreview": on}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(app.ui.image_trace_preview, on);
+        }
+        let r = input_request(&mut app, "engine.execute", json!({"command": "imageTrace.preview", "params": {"on": false}}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(!app.ui.image_trace_preview, "the control channel reaches the command");
+        // #3797: `ui.set` `outline` sets the active document's view; without a document it is an
+        // error and sets nothing else either.
+        for params in [json!({"outline": false}), json!({"outline": true, "grid": true})] {
+            let r = input_request(&mut app, "ui.set", params);
+            assert_eq!(r["ok"], false, "{r}");
+        }
+        assert!(!app.ui.view.grid, "nothing is set");
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let r = input_request(&mut app, "ui.set", json!({"outline": true}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(app.outline_view());
+        assert_eq!(app.views.iter().map(|v| v.outline).collect::<Vec<_>>(), [false, true], "the other document stays in Preview");
+    }
     for (method, params, key) in [
-        ("ui.move", json!({"x": "10"}), "x"),
-        ("ui.move", json!({"y": true}), "y"),
-        ("ui.wheel", json!({"dy": "1"}), "dy"),
-        ("ui.wheel", json!({"dy": 1, "shift": "yes"}), "shift"),
-        ("ui.click", json!({"x": [1]}), "x"),
-        ("ui.click", json!({"cmd": 1}), "cmd"),
-        ("ui.drag", json!({"toX": "5"}), "toX"),
-        ("ui.key", json!({"key": "Enter", "alt": "true"}), "alt"),
         ("ui.resize", json!({"width": "800"}), "width"),
         ("ui.screenshot", json!({"focus": "no"}), "focus"),
-        ("ui.screenshot", json!({"data": 1}), "data"),
         ("ui.set", json!({"rulers": "true"}), "rulers"),
         ("ui.set", json!({"grid": true, "controlBar": 0}), "controlBar"),
-        ("ui.pointer", json!({"events": [{"kind": "move", "x": "5", "y": 0}]}), "x"),
-        ("ui.pointer", move_to(json!({"shift": "yes"})), "mods"),
-        ("ui.pointer", move_to(json!([true])), "mods"),
-        ("ui.pointer", json!({"mods": "shift", "events": [{"kind": "move", "x": 1, "y": 1}]}), "mods"),
     ] {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.synthetic.push(egui::Event::Text("pending".into()));
-        let before = (format!("{:?}", app.synthetic), app.ui.view.rulers, app.ui.view.grid, app.ui.control_bar);
+        let before = (app.ui.view.rulers, app.ui.view.grid, app.ui.control_bar);
         let r = input_request(&mut app, method, params.clone());
         assert_eq!(r["ok"], false, "{method} {params}: {r}");
         assert!(r["error"].as_str().is_some_and(|e| e.contains(&format!("`{key}`"))), "{method} {params}: {r}");
-        let after = (format!("{:?}", app.synthetic), app.ui.view.rulers, app.ui.view.grid, app.ui.control_bar);
-        assert_eq!(after, before, "{method} {params}: nothing is queued or set");
+        assert_eq!((app.ui.view.rulers, app.ui.view.grid, app.ui.control_bar), before, "{method} {params}: nothing is set");
     }
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    assert_eq!(input_request(&mut app, "ui.move", json!({"x": null, "y": 4}))["ok"], true);
-    assert!(matches!(app.synthetic.first(), Some(egui::Event::PointerMoved(p)) if *p == egui::pos2(0.0, 4.0)));
-}
-
-/// The app's own commands refuse a param of the wrong type and change nothing; omitting it or
-/// giving null keeps its default.
-#[test]
-fn ui_commands_refuse_params_of_the_wrong_type() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
     app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
     let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
     app.run("select.set", json!({"ids": [id]})).unwrap();
     app.run("view.setZoom", json!({"zoom": 300, "center": [5, 5]})).unwrap();
     let view = |app: &VectorcraftApp| app.view().map(|v| (v.zoom, v.center.x, v.center.y));
-    let before = (view(&app), app.ui.screen_mode, app.session.documents().len(), app.ui.dialog.is_some(), app.ui.open_panel.clone());
+    let before = (view(&app), app.ui.screen_mode, app.session.documents().len(), dialog_open(&app), app.ui.open_panel.clone());
     for (id, params, key) in [
         ("view.setZoom", json!({"zoom": "200"}), "zoom"),
         ("view.setZoom", json!({"zoom": 200, "center": [1]}), "center"),
@@ -970,459 +1220,249 @@ fn ui_commands_refuse_params_of_the_wrong_type() {
     ] {
         let e = app.run(id, params.clone()).unwrap_err();
         assert!(e.contains(&format!("`{key}`")), "{id} {params}: {e}");
-        let after = (view(&app), app.ui.screen_mode, app.session.documents().len(), app.ui.dialog.is_some(), app.ui.open_panel.clone());
+        let after = (view(&app), app.ui.screen_mode, app.session.documents().len(), dialog_open(&app), app.ui.open_panel.clone());
         assert_eq!(after, before, "{id} {params}: nothing changes");
     }
     app.run("view.setZoom", json!({"zoom": null, "center": null})).unwrap();
-    assert_eq!(app.view().map(|v| v.zoom), Some(crate::state::zoom_from_display_percent(100.0, app.session.prefs.display_print_size)));
+    assert_eq!(app.view().map(|v| v.zoom), Some(crate::state::zoom_from_display_percent(100.0, app.print_ppi())));
 }
 
+/// `engine.commands` lists each UI command's default shortcut on this platform: Select Last
+/// Selection Tool shows Ctrl+` (`Cmd+~`) on Windows and Linux and none on macOS.
 #[test]
-fn synthetic_pointer_backquote_keeps_solid_object_in_place() {
+fn the_command_list_shows_this_platforms_default_shortcut() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let tile = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
-    app.run("object.pattern.make", json!({"ids": [tile], "name": "Dots", "width": 20, "height": 20})).unwrap();
-    app.run("object.pattern.done", json!({})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-    app.run("paint.setFill", json!({"ids": [id], "swatch": "Dots"})).unwrap();
-    let solid = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-    app.run("paint.setFill", json!({"ids": [solid], "color": "#3366cc"})).unwrap();
-    app.run("select.set", json!({"ids": [id, solid]})).unwrap();
-    let before = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
-    let before_solid = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(solid)).unwrap().clone();
-    let r = input_request(
-        &mut app,
-        "ui.pointer",
-        json!({"events": [
-        {"kind": "down", "x": 125, "y": 125},
-        {"kind": "drag", "x": 145, "y": 125},
-        {"kind": "up", "x": 145, "y": 125}
-    ], "backquote": true}),
-    );
-    assert_eq!(r["ok"], true, "{r}");
-    let after = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
-    assert_eq!(after.geometric_bounds(), before.geometric_bounds());
-    assert_eq!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(solid)).unwrap(), &before_solid);
-    let vectorcraft_color::Paint::Pattern { xf, .. } = after.appearance.fill_paint() else { panic!("pattern fill expected") };
-    assert_eq!(xf.as_coeffs()[4], 20.0, "synthetic backquote drag changes pattern paint");
-}
-
-/// `ui.pointer` rejects a `backquote` that is not a boolean, given for the request or for any
-/// event, before any of the events runs.
-#[test]
-fn synthetic_pointer_rejects_a_backquote_that_is_not_a_boolean() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "selection"}))["ok"], true);
-    let before = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
-    let down = json!({"kind": "down", "x": 125, "y": 125});
-    let drag = json!({"kind": "drag", "x": 145, "y": 125});
-    for params in [
-        json!({"events": [down, drag, {"kind": "up", "x": 145, "y": 125}], "backquote": "true"}),
-        json!({"events": [down, drag, {"kind": "up", "x": 145, "y": 125, "backquote": 1}]}),
-    ] {
-        let r = input_request(&mut app, "ui.pointer", params.clone());
-        assert_eq!(r["ok"], false, "{params}: {r}");
-        assert!(r["error"].as_str().is_some_and(|e| e.contains("`backquote` must be a boolean")), "{r}");
-        assert_eq!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap(), &before, "{params}");
+    let r = input_request(&mut app, "engine.commands", json!({}));
+    let row = r["result"].as_array().unwrap().iter().find(|c| c["id"] == "tool.selectLastSelection").cloned();
+    let row = row.unwrap_or_else(|| panic!("listed: {r}"));
+    assert_eq!(row["shortcut"], if crate::keymap::platform().is_mac() { "" } else { "Cmd+~" }, "{row}");
+    for p in [craft::keymap::Platform::Windows, craft::keymap::Platform::Linux] {
+        assert_eq!(crate::shortcut_editor::ui_command_default("tool.selectLastSelection", "Cmd+~", p), "Cmd+~", "{p:?}");
     }
+    assert_eq!(crate::shortcut_editor::ui_command_default("tool.selectLastSelection", "Cmd+~", craft::keymap::Platform::Mac), "");
+    assert_eq!(crate::shortcut_editor::ui_command_default("view.zoomIn", "Cmd+=", craft::keymap::Platform::Mac), "Cmd+=");
 }
 
-/// `ui.pointer` refuses an unknown event kind, a pen value or `space` of the wrong type, or a
-/// screen-space event with no canvas, before any of the packet's events runs.
+/// `ui.render` draws with the canvas's renderer, but as a PNG export draws: every stack of
+/// colorized images whole, even right after a canvas frame that left a stack for a later frame
+/// (its budget for making stacks' pixels is the canvas frame's alone).
 #[test]
-fn synthetic_pointer_rejects_an_unknown_kind_before_any_event_runs() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    assert_eq!(input_request(&mut app, "ui.tool.select", json!({"tool": "selection"}))["ok"], true);
-    let before = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
-    let moves = [json!({"kind": "down", "x": 125, "y": 125}), json!({"kind": "drag", "x": 145, "y": 125}), json!({"kind": "up", "x": 145, "y": 125})];
-    for (last, error) in [
-        (json!({"kind": "wiggle", "x": 145, "y": 125}), "unknown pointer kind `wiggle`"),
-        (json!({"kind": "move", "x": 145, "y": 125, "space": "screen"}), "no canvas yet"),
-        (json!({"kind": "move", "x": 145, "y": 125, "pressure": "bad"}), "`pressure` must be a number"),
-        (json!({"kind": "move", "x": 145, "y": 125, "holdMs": "800"}), "`holdMs` must be a number"),
-        (json!({"kind": "move", "x": 145, "y": 125, "tiltY": true}), "`tiltY` must be a number"),
-        (json!({"kind": "move", "x": 145, "y": 125, "rotation": "90"}), "`rotation` must be a number"),
-        (json!({"kind": "move", "x": 145, "y": 125, "space": "screeen"}), "`space` must be doc or screen"),
-        (json!({"kind": "move", "x": 145, "y": 125, "space": true}), "`space` must be doc or screen"),
-    ] {
-        let events = moves.iter().cloned().chain([last]).collect::<Vec<_>>();
-        let r = input_request(&mut app, "ui.pointer", json!({"events": events}));
-        assert_eq!(r["ok"], false, "{error}: {r}");
-        assert!(r["error"].as_str().is_some_and(|e| e.contains(error)), "{r}");
-        assert_eq!(app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap(), &before, "{error}: the drag does not run");
-    }
-}
-
-/// `ui.pointer` replies with the key object: a click on one of two selected objects makes it
-/// the key, and a click on the key again lets it go.
-#[test]
-fn pointer_replies_name_the_key_object() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-    let b = app.run("shape.rectangle", json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    app.run("tool.select", json!({"tool": "selection"})).unwrap();
-    let ctx = egui::Context::default();
-    let click = |app: &mut VectorcraftApp| {
-        let events = json!([{"kind": "down", "x": 110, "y": 20}, {"kind": "up", "x": 110, "y": 20}]);
-        let (req, _) = ControlRequest::new("ui.pointer", json!({"events": events}));
-        let Outcome::Done(r) = handle(app, &ctx, &req) else { panic!("not done") };
-        assert_eq!(r["ok"], true, "{r}");
-        r["result"].get("key").cloned()
-    };
-    assert_eq!(click(&mut app), Some(b), "a click on a selected object makes it the key");
-    assert_eq!(click(&mut app), Some(Value::Null), "a click on the key again lets it go");
-}
-
-/// A Shape Builder click on a large selection merges on another thread: the frames go on, and
-/// the `ui.pointer` reply comes once the merge is applied, with the selection after it.
-#[test]
-fn pointer_reply_waits_for_a_merge_on_another_thread() {
+fn render_draws_every_stacks_pixels_after_a_canvas_frame_past_its_budget() {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
-    app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-    for k in 0..40 {
-        app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-    }
-    app.run("select.all", json!({})).unwrap();
-    app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-    let ctx = egui::Context::default();
-    let send = |app: &mut VectorcraftApp, events: Value| {
-        let (req, reply) = ControlRequest::new("ui.pointer", json!({"events": events}));
-        tx.send(req).unwrap();
-        app.drain_control(&ctx);
-        reply
-    };
-    let hover = send(&mut app, json!([{"kind": "move", "x": 15, "y": 10}]));
-    assert_eq!(hover.try_recv().unwrap()["ok"], true, "a hover is answered at once");
-    app.session.tool_poll(app.view_info(), true).unwrap();
-    let revision = app.session.active().unwrap().revision;
-    let click = send(&mut app, json!([{"kind": "down", "x": 15, "y": 10}, {"kind": "up", "x": 15, "y": 10}]));
-    assert!(click.try_recv().is_err() && app.session.tool_editing(), "the click is not answered before the merge is applied");
-    // A hover sent meanwhile is answered at once; a click is made after the merge, and its
-    // reply waits until then.
-    let hover = send(&mut app, json!([{"kind": "move", "x": 35, "y": 10}]));
-    assert_eq!(hover.try_recv().map(|r| r["ok"].clone()), Ok(json!(true)), "a hover during the merge");
-    let cmd = json!({"cmd": true});
-    let press = send(&mut app, json!([{"kind": "down", "x": 500, "y": 150, "mods": cmd}, {"kind": "up", "x": 500, "y": 150, "mods": cmd}]));
-    assert!(press.try_recv().is_err(), "a Cmd-click during the merge waits for it");
-    let hover = send(&mut app, json!([{"kind": "move", "x": 45, "y": 10}]));
-    assert_eq!(hover.try_recv().map(|r| r["ok"].clone()), Ok(json!(true)), "a hover after the held Cmd-click");
-    let start = std::time::Instant::now();
-    let reply = loop {
-        if let Ok(r) = click.try_recv() {
-            break r;
-        }
-        assert!(app.session.tool_editing(), "the merge is being computed until the reply goes");
-        assert_eq!(app.session.active().unwrap().revision, revision);
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "no reply");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        // A frame: the canvas checks on the tool, then the replies are answered.
-        let r = app.session.tool_poll(app.view_info(), false);
-        crate::canvas::apply_requests(&mut app, r);
-        app.answer_pointer_replies(&ctx);
-    };
-    assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(reply["result"]["selection"].as_array().map(Vec::len), Some(41), "{reply}: the selection after the merge");
-    assert_ne!(app.session.active().unwrap().revision, revision);
-    let press = loop {
-        if let Ok(r) = press.try_recv() {
-            break r;
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "no reply to the Cmd-click");
-        let r = app.session.tool_poll(app.view_info(), false);
-        crate::canvas::apply_requests(&mut app, r);
-        app.answer_pointer_replies(&ctx);
-    };
-    assert_eq!(press["result"]["selection"].as_array().map(Vec::len), Some(0), "{press}: the lent selection tool deselected after the merge");
-    assert_eq!(press["result"]["tool"], "shapeBuilder", "{press}");
+    app.session.add_document(crate::testing::two_stacks(), None);
+    // The canvas draws on this thread, with room for the lower stack's pixels (two 400-pixel
+    // squares) a frame, not for both stacks'.
+    app.canvas.worker_started = true;
+    crate::canvas::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+    let _ = crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::canvas::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert!(app.canvas.renderer.stats.stacks_deferred > 0, "the canvas frame left a stack for later");
+    // At a scale of its own, so neither stack's pixels are made yet.
+    let (req, reply) = ControlRequest::new("ui.render", json!({"scale": 0.5}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().unwrap();
+    assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "ui.render makes every stack's pixels: {r}");
+    let got = vectorcraft_format::base64_decode(r["result"]["pngBase64"].as_str().unwrap()).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let opts = vectorcraft_render::encode::RasterExportOptions { background: Some([255; 3]), ..Default::default() }
+        .render_options(vectorcraft_render::encode::RasterFormat::Png);
+    let want = vectorcraft_render::Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 0.5, &opts).to_png().unwrap();
+    assert!(got == want, "ui.render draws as a renderer with no budget does");
 }
 
-/// A Cmd-click held while a Shape Builder merge is computed on another thread makes the artboard
-/// it lands in active once it is made, as a Cmd-click made at once does: by the frames' checks,
-/// by choosing another tool first, or before a command that acts on the active artboard takes
-/// it.
+/// A frame whose first pass egui discards reports both passes and the reason once the next frame's
+/// input has run, and a frame that asks for a rerun in every pass lists the request egui denied.
 #[test]
-fn a_held_cmd_click_makes_its_artboard_active() {
-    for then in ["frames", "another tool", "All on Active Artboard", "another document"] {
-        held_cmd_click(then);
+fn a_discarded_pass_counts_in_the_frame_and_names_its_reason() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            ctx.request_discard("perf test discard");
+        }
+    });
+    next_input(&mut app, &ctx);
+    let spans = &app.spans;
+    assert_eq!(spans.passes, 2, "{spans:?}");
+    assert_eq!(spans.discard_reasons.len(), 1, "{spans:?}");
+    assert!(spans.discard_reasons[0].ends_with(" perf test discard"), "{spans:?}");
+    assert!(spans.discard_reasons[0].starts_with("tests.rs:"), "the reason names the file without its folders: {spans:?}");
+    // The next frame without a discard reports one pass and no reasons.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    next_input(&mut app, &ctx);
+    assert_eq!((app.spans.passes, app.spans.discard_reasons.len()), (1, 0), "{:?}", app.spans);
+    // A request in every pass: the last one, which egui's pass limit denies, is listed too.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| ctx.request_discard("perf test discard"));
+    next_input(&mut app, &ctx);
+    assert!(app.spans.passes > 1, "{:?}", app.spans);
+    assert_eq!(app.spans.discard_reasons.len(), app.spans.passes, "{:?}", app.spans);
+}
+
+/// A window's canvas time adds up within one pass, a later pass of that window (a rerun) replaces
+/// it, and the frame's `canvasMs` adds up each window's last pass.
+#[test]
+fn canvas_time_keeps_each_windows_last_pass() {
+    let mut spans = crate::caches::FrameSpans::default();
+    let (main, floating) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("floating document"));
+    spans.add_canvas(main, 1, 2.0);
+    spans.add_canvas(main, 1, 1.0);
+    spans.add_canvas(floating, 4, 8.0);
+    spans.add_canvas(floating, 5, 0.5);
+    spans.next_passes = 1;
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
+    // A frame that ran no pass of the main window publishes nothing.
+    spans.add_canvas(main, 2, 9.0);
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
+}
+
+/// `ui.menu.invoke` of the two options rows of View › Snapping opens their dialogs, as a click on them does, and OK
+/// sets the options. With params it sets them at once, and `engine.execute` reads them; neither opens a dialog.
+#[test]
+fn invoking_a_snapping_options_row_opens_its_dialog() {
+    let new_app = || crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    for (id, kind, field) in [
+        ("view.snapToPixel.options", crate::dialogs::pixel_snap_options::KIND, "moving"),
+        ("view.snapToGlyph.options", crate::dialogs::glyph_snap_options::KIND, "bounds"),
+    ] {
+        for request in [json!({"command": id}), json!({"command": id, "params": null}), json!({"command": id, "params": {}})] {
+            let mut app = new_app();
+            let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", request.clone());
+            assert_eq!((&r["ok"], &r["result"]), (&json!(true), &Value::Null), "{request}: {r}");
+            let dialog = crate::tests::picks::open_dialogs(&app).pop().unwrap_or_else(|| panic!("{request} opens a dialog"));
+            assert_eq!(dialog.key.as_deref(), Some(kind), "{request}");
+            crate::tests::picks::answer_dialog(&mut app, dialog.id, &[(field, json!(false))], true);
+            assert!(!dialog_open(&app), "{request}");
+            assert_eq!(app.session.execute(id, &json!({})).unwrap()[field], json!(false), "{request}");
+        }
+
+        let mut app = new_app();
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": id, "params": {field: false}}));
+        assert_eq!(r["result"][field], json!(false), "{id}: {r}");
+        let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": id, "params": {}}));
+        assert_eq!(r["result"][field], json!(false), "{id}: {r}");
+        assert!(!dialog_open(&app), "{id}");
+
+        app.ui_ctx = None;
+        let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], false, "{id} without a window is an error: {r}");
     }
 }
 
-fn held_cmd_click(then: &str) {
+#[test]
+fn invoking_construction_guide_angles_refuses_a_set_while_guides_are_off() {
     let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    if then == "another document" {
-        // A document with an artboard where the press is, whose view keeps its own.
-        app.run("file.new", json!({"width": 1400, "height": 200})).unwrap();
-        app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 300, "height": 200})).unwrap();
-        app.view_mut().unwrap().artboard = 0;
-    }
-    app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-    app.run("artboard.new", json!({"x": 1000, "y": 0, "width": 300, "height": 200})).unwrap();
-    for k in 0..40 {
-        app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-    }
-    app.run("select.all", json!({})).unwrap();
-    app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-    app.view_mut().unwrap().artboard = 0;
-    let view = app.view_info();
-    let at = |kind, x, mods| PointerEvent { kind, pos: vectorcraft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
-    crate::canvas::dispatch(&mut app, &at(PointerKind::Move, 15.0, Mods::default()), view);
-    app.session.tool_poll(view, true).unwrap();
-    crate::canvas::dispatch(&mut app, &at(PointerKind::Down, 15.0, Mods::default()), view);
-    crate::canvas::dispatch(&mut app, &at(PointerKind::Up, 15.0, Mods::default()), view);
-    let cmd = Mods { cmd: true, ..Default::default() };
-    crate::canvas::dispatch(&mut app, &at(PointerKind::Down, 1100.0, cmd), view);
-    crate::canvas::dispatch(&mut app, &at(PointerKind::Up, 1100.0, cmd), view);
-    assert_eq!(app.view().unwrap().artboard, 0, "{then}: the Cmd-click is held");
-    if then == "another tool" {
-        app.select_tool("rectangle");
-        assert!(!app.session.tool_editing(), "{then}");
-    }
-    if then == "All on Active Artboard" {
-        app.run("select.allOnArtboard", json!({})).unwrap();
-        assert!(app.session.doc().unwrap().selection.is_empty(), "{then}: the second artboard, which holds no art");
-    }
-    let doc = app.session.active_index().unwrap();
-    if then == "another document" {
-        // A document tab chosen.
-        app.session.set_active(0);
-    }
-    while app.session.tool_waiting() {
-        let r = app.session.tool_poll(view, true);
-        crate::canvas::apply_requests(&mut app, r);
-    }
-    app.sync_views();
-    assert_eq!(app.views[doc].artboard, 1, "{then}: the Cmd-click made the artboard it landed in active");
-    if then == "another document" {
-        assert_eq!(app.views[0].artboard, 0, "{then}: the other document's view keeps its artboard");
+    app.run("prefs.set", json!({"key": "constructionAngles", "value": "60° Angles"})).unwrap();
+    app.run("prefs.set", json!({"key": "constructionGuides", "value": false})).unwrap();
+    let id = crate::menus::smart_guides::ANGLES;
+    let set = json!({"command": id, "params": {"angles": "30° Angles"}});
+    let read = json!({"command": id, "params": {}});
+
+    let r = input_request(&mut app, "ui.menu.invoke", set.clone());
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "turn on Construction Guides first");
+    assert_eq!(app.session.prefs.construction_angles, "60° Angles");
+
+    let r = input_request(&mut app, "ui.menu.invoke", read.clone());
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["angles"], "60° Angles");
+
+    let r = input_request(&mut app, "engine.execute", set);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.construction_angles, "30° Angles");
+    let r = input_request(&mut app, "engine.execute", read);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["angles"], "30° Angles");
+
+    app.run("prefs.set", json!({"key": "constructionGuides", "value": true})).unwrap();
+    let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id, "params": {"angles": "45° Angles"}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.construction_angles, "45° Angles", "with Construction Guides on, the row sets the angles");
+}
+
+/// `ui.menu.invoke` of the row that asks for a rotation step opens its dialog, as a click on it does, and
+/// `engine.execute` reads the step. While the angle ticks are off, the row of their step is refused and Shift's opens.
+#[test]
+fn invoking_a_rotation_step_row_opens_its_dialog() {
+    use crate::menus::smart_guides::{SHIFT_STEP, TICK_STEP};
+    for (id, ticks, opens) in [(TICK_STEP, true, true), (TICK_STEP, false, false), (SHIFT_STEP, false, true)] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("prefs.set", json!({"key": "rotationAngleTicks", "value": ticks})).unwrap();
+        app.run(id, json!({"angle": 30})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": id, "params": {}}));
+        assert_eq!(r["result"], json!({"angle": 30.0}), "{id}: {r}");
+        assert!(!dialog_open(&app), "{id}");
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], opens, "{id} with the ticks {ticks}: {r}");
+        assert_eq!(dialog_open(&app), opens, "{id} with the ticks {ticks}");
+        if !opens {
+            assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+        }
     }
 }
 
-/// A dialog chosen from the menu, or with `ui.menuDialog`, while a Shape Builder merge is
-/// computed on another thread opens after the merge is applied, on the merged art. So do the
-/// app's own dialogs (Recolor Artwork), from the menu or a panel's button.
+/// The rotation step dialog rejects out-of-range angle values from automation and keeps its current value.
 #[test]
-fn menu_dialogs_open_after_a_merge_on_another_thread() {
-    for route in ["menu", "ui.menuDialog", "app dialog from the menu", "app dialog from a panel"] {
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-        for k in 0..40 {
-            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-        let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
-        app.session.tool_poll(view, true).unwrap();
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
-        assert!(app.session.tool_editing(), "{route}");
-        match route {
-            "menu" => crate::menus::invoke(&mut app, "object.move", json!({})),
-            "ui.menuDialog" => {
-                app.run("ui.menuDialog", json!({"command": "object.move"})).unwrap();
-            }
-            "app dialog from the menu" => crate::menus::invoke(&mut app, "ui.recolorDialog", json!({})),
-            _ => {
-                app.run("ui.recolorDialog", json!({})).unwrap();
-            }
-        }
-        assert!(app.ui.dialog.is_some(), "{route}: the dialog is open");
-        assert!(!app.session.tool_editing(), "{route}");
-        let merged = app.session.doc().unwrap().history.undo.last().map(|e| e.label.clone());
-        assert_eq!(merged.as_deref(), Some("Shape Builder"), "{route}");
-        assert_eq!(app.session.doc().unwrap().selection.objects.len(), 41, "{route}: the dialog acts on the merged art");
+fn setting_a_rotation_step_dialog_angle_out_of_range_is_refused() {
+    use crate::menus::smart_guides::SHIFT_STEP;
+    use crate::testing::control_reply;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run(SHIFT_STEP, json!({"angle": 22.5})).unwrap();
+    let r = control_reply(&mut app, "ui.menu.invoke", json!({"command": SHIFT_STEP}));
+    assert_eq!(r["ok"], true, "{r}");
+    for angle in [0, 181] {
+        let r = control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "angle", "value": angle}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().is_some_and(|error| error.starts_with(&format!("`angle` can't take {angle}"))), "{r}");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the rotation step dialog");
+        assert_eq!(dialog.fields.unwrap()["angle"], json!(22.5));
     }
 }
 
-/// The Separations panel's checkboxes and a preference set while a Shape Builder merge is
-/// computed on another thread apply the merge first, and the document keeps it. The checkboxes
-/// leave the view off, so they apply it by command id without giving the documents new revisions.
 #[test]
-fn panels_that_redraw_apply_a_merge_on_another_thread_first() {
-    let cases = [
-        ("view.separationsPreview", json!({"on": false})),
-        ("view.overprintPreview", json!({"on": false})),
-        ("prefs.set", json!({"values": {"gridlineEvery": 90}})),
-    ];
-    for (id, params) in cases {
-        let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-        for k in 0..40 {
-            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-        let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
-        app.session.tool_poll(view, true).unwrap();
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
+fn invoking_the_angle_tick_step_with_a_value_requires_angle_ticks() {
+    use crate::menus::smart_guides::TICK_STEP;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.session.prefs.rotation_angle_ticks = false;
+    app.session.prefs.rotation_tick_step = 15.0;
+    let params = json!({"command": TICK_STEP, "params": {"angle": 30}});
+
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params.clone());
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+    assert_eq!(app.session.prefs.rotation_tick_step, 15.0);
+    assert!(!dialog_open(&app));
+
+    app.session.prefs.rotation_angle_ticks = true;
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.rotation_tick_step, 30.0);
+    assert!(!dialog_open(&app));
+}
+
+#[test]
+fn invoking_a_snapping_options_row_applies_a_pending_tool_edit() {
+    for (id, kind) in [
+        ("view.snapToPixel.options", crate::dialogs::pixel_snap_options::KIND),
+        ("view.snapToGlyph.options", crate::dialogs::glyph_snap_options::KIND),
+    ] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        start_shape_builder_merge(&mut app);
         assert!(app.session.tool_editing(), "{id}");
-        app.run(id, params).unwrap();
+
+        let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], true, "{r}");
         assert!(!app.session.tool_editing(), "{id}");
-        for _ in 0..3 {
-            app.session.tool_poll(view, false).unwrap();
-        }
         let merged = app.session.doc().unwrap().history.undo.last().map(|e| e.label.clone());
         assert_eq!(merged.as_deref(), Some("Shape Builder"), "{id}");
-        assert_eq!(app.session.doc().unwrap().selection.objects.len(), 41, "{id}");
+        assert!(crate::tests::picks::open_dialogs(&app).iter().any(|dialog| dialog.key.as_deref() == Some(kind)), "{id}");
     }
-}
-
-/// Saving, exporting or closing while a Shape Builder merge is computed on another thread
-/// applies the merge first: the file holds it, and closing asks to save it.
-#[test]
-fn save_and_close_apply_a_merge_on_another_thread_first() {
-    let dir = crate::tests_folder::Folder::adopt(vectorcraft_testkit::temp_dir("control-merge-save"));
-    for then in ["file.saveAs", "file.exportAs", "file.close"] {
-        let services = Services { write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))), ..Default::default() };
-        let mut app = VectorcraftApp::new(Session::new(), services);
-        app.run("file.new", json!({"width": 800, "height": 200})).unwrap();
-        for k in 0..40 {
-            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
-        }
-        app.run("select.all", json!({})).unwrap();
-        app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
-        // As if just saved: only the merge modifies it.
-        app.session.doc_mut().unwrap().mark_saved();
-        let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
-        app.session.tool_poll(view, true).unwrap();
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
-        crate::canvas::dispatch(&mut app, &at(PointerKind::Up), view);
-        assert!(app.session.tool_editing() && !app.session.doc().unwrap().is_dirty(), "{then}");
-        let path = dir.join(if then == "file.exportAs" { "a.svg" } else { "a.vectorcraft" });
-        let p = if then == "file.close" { json!({}) } else { json!({"path": path.to_string_lossy()}) };
-        let r = app.run(then, p).unwrap();
-        assert!(!app.session.tool_editing(), "{then}");
-        let merged = app.session.doc().unwrap().history.undo.last().map(|e| e.label.clone());
-        assert_eq!(merged.as_deref(), Some("Shape Builder"), "{then}");
-        match then {
-            "file.saveAs" => assert!(!app.session.doc().unwrap().is_dirty(), "the file holds the merge"),
-            "file.exportAs" => assert!(app.session.doc().unwrap().is_dirty(), "an export leaves the document modified"),
-            _ => assert_eq!(r["pending"], "saveChanges", "closing asks to save the merge"),
-        }
-    }
-}
-
-/// `ui.dialog.set` of a field the open dialog does not have is an error that lists its fields,
-/// and the dialog stays as it was. Fields a dialog may not hold yet are still set: `discard`
-/// with a discard button, `preview` with a live preview and the spec's `inputs`. A `__` field that
-/// is not one of the controls of the dialog's kind is refused.
-#[test]
-fn dialog_set_refuses_a_field_the_dialog_does_not_have() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    let fields = json!({"index": 0, "uid": 1, "name": "Untitled-1", "then": "close"});
-    app.ui.dialog = Some(Dialog::new(crate::unsaved::KIND, fields.clone()));
-    let r = input_request(&mut app, "ui.dialog.set", json!({"field": "discrad", "value": true}));
-    assert_eq!(r["ok"], false, "{r}");
-    assert_eq!(r["error"], "the `saveChanges` dialog has no field `discrad`; its fields: discard, index, name, then, uid");
-    assert_eq!(app.ui.dialog.as_ref().map(|d| Value::Object(d.fields.clone())), Some(fields.clone()));
-    let r = input_request(&mut app, "ui.dialog.set", json!({"field": "__note", "value": true}));
-    assert_eq!(r["error"], "the `saveChanges` dialog cannot set protected field `__note`", "{r}");
-    assert_eq!(app.ui.dialog.as_ref().map(|d| Value::Object(d.fields.clone())), Some(fields));
-    for field in ["name", "discard"] {
-        let r = input_request(&mut app, "ui.dialog.set", json!({"field": field, "value": true}));
-        assert_eq!(r["ok"], true, "{field}: {r}");
-    }
-    // Move opens without Copy, which its checkbox adds once clicked; Scale's options and the
-    // reference point belong to the other transform dialogs.
-    let set = |app: &mut VectorcraftApp, kind: &str, fields: Value, cases: &[(&str, bool)]| {
-        app.ui.dialog = Some(Dialog::new(kind, fields));
-        for (field, ok) in cases {
-            let r = input_request(app, "ui.dialog.set", json!({"field": field, "value": true}));
-            assert_eq!(r["ok"], *ok, "{kind} {field}: {r}");
-        }
-    };
-    let moved = [("copy", true), ("preview", true), ("distance", true), ("discard", false), ("copies", false), ("corners", false), ("origin", false)];
-    set(&mut app, "move", json!({"dx": "0 pt", "dy": "0 pt"}), &moved);
-    set(
-        &mut app,
-        "scale",
-        json!({"sx": 100, "sy": 100, "uniform": true}),
-        &[("corners", true), ("strokes", true), ("origin", true), ("distance", false)],
-    );
-    set(&mut app, "rotate", json!({"angle": 0}), &[("origin", true), ("objects", true), ("corners", false)]);
-    set(&mut app, "rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}), &[("radius", true), ("sides", false)]);
-    set(&mut app, "ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}), &[("radius", false)]);
-    // Corners that differ in kind and radius open without either.
-    let mixed = json!({"id": 1, "corners": [0, 1, 2, 3], "relativeRadii": false});
-    set(&mut app, vectorcraft_tools::corners::DIALOG, mixed, &[("kind", true), ("radius", true), ("radii", false)]);
-    set(&mut app, "saveForOffice", json!({"ppi": 150, "transparent": false, "artboard": 0}), &[("path", true)]);
-    set(&mut app, "brushOptions", json!({"name": "Dots"}), &[("tips", true), ("tip", false)]);
-    set(&mut app, "justification", json!({"wordDesired": 100}), &[("wordMin", true), ("singleWord", true), ("wordMid", false)]);
-    set(&mut app, "hyphenation", json!({"hyphenate": true}), &[("afterFirst", true), ("hyphenationZone", true), ("afterfirst", false)]);
-    set(&mut app, "effectGallery", json!({"stack": []}), &[("browseEffect", true), ("browseParams", true), ("browse", false)]);
-    // A new artboard's dialog opens without a background color or display marks.
-    let new_board = json!({"new": true, "name": "Artboard 2", "x": 0, "y": 0, "width": 10, "height": 10});
-    let marks = [
-        ("color", true),
-        ("showCenterMark", true),
-        ("showCrossHairs", true),
-        ("showVideoSafeAreas", true),
-        ("videoRulerPixelAspectRatio", true),
-        ("showCenterMarks", false),
-    ];
-    set(&mut app, "artboardOptions", new_board, &marks);
-    // Glass and Texturizer take the texture Load Texture… reads; other effects don't.
-    set(&mut app, "effect", json!({"__effect": "distort.glass"}), &[("textureImage", true)]);
-    set(&mut app, "effect", json!({"__effect": "blur.gaussian"}), &[("textureImage", false)]);
-    // The generic dialog takes every parameter of its command.
-    set(&mut app, "command", json!({"__command": "shape.rectangle", "x": 0, "y": 0}), &[("width", true), ("widht", false)]);
-    // Transparency Flattener Presets holds the selected preset's options before its first frame.
-    crate::dialogs::flattener_presets::open(&mut app, None);
-    let r = input_request(&mut app, "ui.dialog.set", json!({"field": "textToOutlines", "value": true}));
-    assert_eq!(r["ok"], true, "{r}");
-    // Edit Selection takes `deleted<i>` for each of its rows only.
-    app.run("file.new", json!({})).unwrap();
-    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
-    for name in ["A", "B"] {
-        app.run("select.save", json!({ "name": name })).unwrap();
-    }
-    crate::dialogs::edit_selection::open(&mut app).unwrap();
-    for (field, ok) in [("deleted1", true), ("deleted", false), ("deletedx", false), ("deleted01", false), ("deleted2", false)] {
-        let r = input_request(&mut app, "ui.dialog.set", json!({"field": field, "value": true}));
-        assert_eq!(r["ok"], ok, "{field}: {r}");
-    }
-    let r = input_request(&mut app, "ui.dialog.set", json!({"field": "name", "value": "A"}));
-    assert_eq!(
-        r["error"],
-        "the `editSelection` dialog has no field `name`; its fields: count, deleted0, deleted1, name0, name1, orig0, orig1, selected"
-    );
-    app.ui.dialog = None;
-    assert_eq!(input_request(&mut app, "ui.dialog.set", json!({"field": "name", "value": "A"}))["error"], "no dialog open");
 }

@@ -1,17 +1,17 @@
 //! A warp grid kept before type's measure is registered is built again once it is, even when the
-//! registered inputs number is 0. One test in its own process, so nothing has registered the
-//! measure before it runs.
+//! registered inputs number is 0. The original node also serves as the cache key when a Repeat
+//! measures warped type.
 // Integration tests: unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::live::{EnvelopeOptions, set_type_ink, warp_grid};
 use vectorcraft_doc::{CharStyle, EnvelopeKind, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 /// A measure that gives every type the same box, well away from its laid-out box.
-fn fixed_ink(_: &TextObject, _: Affine, _: Option<(vectorcraft_geom::Homography, Affine)>) -> Option<Rect> {
+fn fixed_ink(_: &TextObject, _: Affine, _: Option<(craft_geom::Homography, Affine)>) -> Option<Rect> {
     Some(Rect::new(0.0, 0.0, 400.0, 300.0))
 }
 
@@ -46,4 +46,42 @@ fn a_warp_grid_kept_before_the_type_measure_is_built_again() {
     assert!(fresh.is_some());
     assert_ne!(fresh, before, "the registered measure moves the grid");
     assert_eq!(warp_grid(&n), fresh, "the grid kept from before the registration is built again");
+    // A group uses glyph bounds, while an interlaced container keeps its geometric text bounds.
+    let mut boxes = Vec::new();
+    for interlaced in [false, true] {
+        let text = Arc::new(Node::new(NodeId(3), NodeKind::Text(Box::new(t.clone()))));
+        let kind = if interlaced { NodeKind::Intertwine { children: vec![text] } } else { NodeKind::Group { children: vec![text], clip: false } };
+        let mut envelope = warp_of(&t);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("envelope") };
+        *content = vec![Arc::new(Node::new(NodeId(4), kind))];
+        let expected = envelope.geometric_bounds();
+        assert!(expected.is_some());
+        let boundary = Arc::new(Node::path(
+            NodeId(5),
+            craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        ));
+        let repeat = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(envelope)], boundary);
+        assert_eq!(repeat.source_bounds(), expected, "interlaced={interlaced}");
+        boxes.push(expected);
+    }
+    assert_ne!(boxes[0], boxes[1], "the container text rules must stay distinct");
+    warped_repeat_source_caches_original_text_node();
+}
+
+fn warped_repeat_source_caches_original_text_node() {
+    let t = TextObject::point(Point::new(100.0, 100.0), "Repeated type", CharStyle::default());
+    let mut envelope = warp_of(&t);
+    let NodeKind::Envelope { content, frame, .. } = &mut envelope.kind else { panic!("envelope") };
+    **frame = Affine::rotate(0.3);
+    let text = Arc::clone(&content[0]);
+    let boundary =
+        Arc::new(Node::path(NodeId(5), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)), vectorcraft_doc::Appearance::default_art()));
+    let mut repeat = vectorcraft_doc::RepeatSpec::repeater(vec![], boundary);
+    repeat.source.insert(0, Arc::new(envelope));
+    assert_eq!(Arc::weak_count(&text), 0, "the fixture must start without a glyph-bounds entry");
+    let first = repeat.source_bounds();
+    assert!(first.is_some());
+    assert_eq!(repeat.source_bounds(), first);
+    assert!(Arc::weak_count(&text) > 0, "the glyph-bounds cache must hold the original text's identity");
 }

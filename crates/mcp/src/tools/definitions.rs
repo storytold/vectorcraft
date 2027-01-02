@@ -1,6 +1,7 @@
-use super::dispatch::{BRIEF, MAX_SIDE_WINDOW, MENU_FILTER, TRACE_VIEWS};
+use super::dispatch::{BRIEF, MAX_SIDE_WINDOW, MENU_FILTER, TRACE_VIEWS, VIEWPORT_WINDOW};
 use super::handlers::MAX_DIALOG_FIELDS;
-use super::{FORMATS, OPEN_EXTS, SAVE_FORMATS, Value, format, json};
+use super::{SAVE_FORMATS, Value, format, json, open_exts, written_formats};
+use vectorcraft_engine::cmd::fileio::MAX_ACKNOWLEDGED;
 
 // ---------- schemas ----------
 
@@ -8,12 +9,17 @@ fn num(desc: &str) -> Value {
     json!({"type": "number", "description": desc})
 }
 
+/// A number or null.
+fn num_or_null(desc: &str) -> Value {
+    json!({"description": desc, "anyOf": [{"type": "number"}, {"type": "null"}]})
+}
+
 fn string(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
 }
 
 /// The arguments `save_file` passes on to `document.save` beside `path`.
-pub(super) const SAVE_FILE_OPTIONS: [&str; 5] = ["compress", "version", "preview", "precision", "options"];
+pub(super) const SAVE_FILE_OPTIONS: [&str; 6] = ["compress", "version", "preview", "precision", "options", "acknowledgeLoss"];
 
 /// The arguments `doc_inspect` / `inspect_document` pass on to `document.inspect`.
 pub(super) const INSPECT_KEYS: [&str; 6] = ["depth", "childLimit", "ids", "kind", "limit", "offset"];
@@ -32,7 +38,16 @@ fn inspect_props() -> Value {
 
 fn paint_schema(what: &str) -> Value {
     json!({
-        "description": format!("{what}: \"#rrggbb\", \"none\", [r,g,b] (0..1), {{\"c\",\"m\",\"y\",\"k\"}}, {{\"gray\"}}, or a full paint.setFill params object ({{\"gradient\":…}} / {{\"swatch\":name}})"),
+        "description": format!("{what}: \"#rrggbb\", \"none\", [r,g,b] (0..1), {{\"c\",\"m\",\"y\",\"k\"}}, {{\"gray\"}}, or a full paint.setFill params object ({{\"gradient\":…}} / {{\"swatch\":name}} / {{\"pattern\":name}})"),
+        "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}, {"type": "object"}]
+    })
+}
+
+/// The color of new type: one color, which `text.create` and `text.createInPath` take. They take no
+/// gradient, swatch or pattern.
+fn text_color_schema() -> Value {
+    json!({
+        "description": "Text colour, one color: \"#rrggbb\", [r,g,b] (0..1), {\"c\",\"m\",\"y\",\"k\"} or {\"gray\"} (set_paint gives type a gradient, swatch or pattern)",
         "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "number"}}, {"type": "object"}]
     })
 }
@@ -66,12 +81,25 @@ fn mods_schema() -> Value {
     })
 }
 
+/// [`mods_schema`] for a pointer event, which also takes `space`.
+fn pointer_mods_schema() -> Value {
+    let mut schema = mods_schema();
+    schema["properties"]["space"] = json!({"type": "boolean", "description": "The Space bar held during the gesture"});
+    schema
+}
+
 fn obj(props: Value, required: &[&str]) -> Value {
     let mut o = json!({"type": "object", "properties": props, "additionalProperties": false});
     if !required.is_empty() {
         o["required"] = json!(required);
     }
     o
+}
+
+/// The schema of a pointer event, requiring `x` and `y` of every kind but `leave`.
+fn placed_unless_leaving(mut event: Value) -> Value {
+    event["anyOf"] = json!([{"properties": {"kind": {"enum": ["leave"]}}}, {"required": ["x", "y"]}]);
+    event
 }
 
 /// The extension of each format Save writes, in [`SAVE_FORMATS`] order.
@@ -98,7 +126,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "command_list",
             "List commands",
-            "Discover command ids, labels, parameter descriptions and enabled state. Lists engine and plug-in commands, and desktop UI menu commands (ui: true; running a UI-only id headless needs --connect). A command with a parameter schema also lists it as schema (JSON Schema 2020-12) and as inputSchema (the same schema with an object root, the form of a tool's inputSchema). Returns an array. The whole catalogue is large: narrow it with filter (or query), menu, and brief. list_commands lists the same commands; it takes enabledOnly instead of enabled_only and returns {count, commands}. Effect ids (effect.list) are not command ids.",
+            "Discover command ids, labels, parameter descriptions and enabled state. Lists engine and plug-in commands, and desktop UI menu commands (ui: true; running a UI-only id needs the open window). A command with a parameter schema also lists it as schema (JSON Schema 2020-12) and as inputSchema (the same schema with an object root, the form of a tool's inputSchema). Returns an array. The whole catalogue is large: narrow it with filter (or query), menu, and brief. list_commands lists the same commands; it takes enabledOnly instead of enabled_only and returns {count, commands}. Effect ids (effect.list) are not command ids.",
             obj(
                 json!({"filter": string("Case-insensitive id, label or menu substring"), "query": string("Same as filter"), "menu": string(MENU_FILTER), "enabled_only": {"type":"boolean"}, "brief": {"type":"boolean", "description": BRIEF}}),
                 &[],
@@ -123,6 +151,13 @@ pub fn tool_definitions() -> Vec<Value> {
             false,
         ),
         tool(
+            "list_documents",
+            "List Open Documents",
+            "Read the current session's open documents in tab order: {documents: [{index, title, dirty}], activeIndex}. The zero-based indices are those used by document.activate; the titles are the displayed tab titles, not file paths. Returns an empty list and null activeIndex when none are open. Does not activate or edit a document.",
+            empty(),
+            true,
+        ),
+        tool(
             "doc_inspect",
             "Inspect document",
             "Summary of the active document, including artboards, layer tree, selection and history. A node below full opacity reports `opacity` as a 0–1 fraction and `opacityPct` in the 0–100 % scale the drawing tools and object.setProps take: pass `opacityPct` back, never `opacity`. On a large document scope it: depth 0 for the layer skeleton, ids for just those nodes, kind for every node of one kind, limit/offset to page. inspect_document returns the same summary.",
@@ -132,7 +167,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "render_preview",
             "Render a preview",
-            "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096.",
+            "Render an artboard (default the first) as inline PNG without changing the document. max_side defaults to 1024, limited to 1..4096. Linked images and placed documents are drawn from their files, the artboard's background color behind its art, and the temporary layer of symbol or opacity mask editing is left out. The text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview.",
             obj(
                 json!({"max_side":{"type":"integer","minimum":1,"maximum":4096},"artboard":{"type":"integer","minimum":0,"description":"0-based artboard (default 0)"},"traceViews":{"type":"boolean","description":TRACE_VIEWS}}),
                 &[],
@@ -149,14 +184,20 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "ui_screenshot",
             "Capture the interface",
-            "Capture the connected desktop window as inline PNG; requires a running desktop app. The same call as screenshot with window:true. max_side scales the returned image down to at most that many pixels on its longer side (1..4096; default: the full capture).",
-            obj(json!({"max_side": {"type":"integer","minimum":1,"maximum":4096,"description":MAX_SIDE_WINDOW}}), &[]),
+            "Capture the connected desktop window as inline PNG; requires a running desktop app. The same call as screenshot with window:true. max_side scales the returned image down to at most that many pixels on its longer side (1..4096; default: the full capture). viewport picks the window: the main window (default), the Preferences window or a floating panel's window.",
+            obj(
+                json!({
+                    "max_side": {"type":"integer","minimum":1,"maximum":4096,"description":MAX_SIDE_WINDOW},
+                    "viewport": string(VIEWPORT_WINDOW),
+                }),
+                &[],
+            ),
             true,
         ),
         tool(
             "list_commands",
             "List commands",
-            "List VectorCraft commands (id, label, menu path, shortcut, parameter description, enabled state, and schema and inputSchema for a command with a parameter schema). Includes engine commands and desktop UI menu commands (ui: true; a UI-only id run headless needs --connect). Every editing action is a command; run any of them with run_command (or invoke_menu for a menu path). Coordinates are points in document space, y down, origin at the first artboard's top-left. command_list lists the same commands as a bare array and takes enabled_only. Effect ids (effect.list) are not command ids.",
+            "List VectorCraft commands (id, label, menu path, shortcut, parameter description, enabled state, and schema and inputSchema for a command with a parameter schema). Includes engine commands and desktop UI menu commands (ui: true; a UI-only id needs the open window). Every editing action is a command; run any of them with run_command (or invoke_menu for a menu path). Coordinates are points in document space, y down, origin at the first artboard's top-left. command_list lists the same commands as a bare array and takes enabled_only. Effect ids (effect.list) are not command ids.",
             obj(
                 json!({"filter": string("Case-insensitive substring matched against id, label and menu path (e.g. \"align\", \"Object\")"), "query": string("Same as filter"), "menu": string(MENU_FILTER), "enabledOnly": {"type": "boolean", "description": "Only commands that can run right now"}, "brief": {"type": "boolean", "description": BRIEF}}),
                 &[],
@@ -190,7 +231,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "select_tool",
             "Select tool",
-            "Switch the active tool (as clicking it in the Tools panel). Ids: selection, directSelection, groupSelection, pen, rectangle, roundedRectangle, ellipse, polygon, star, lineSegment, …",
+            "Switch the active tool (as clicking it in the Tools panel). Ids: selection, directSelection, groupSelection, sharedPoints (moves the points and edges neighboring shapes share together), pen, rectangle, roundedRectangle, ellipse, polygon, star, lineSegment, …",
             obj(json!({"tool": string("Tool id")}), &["tool"]),
             false,
         ),
@@ -204,21 +245,22 @@ pub fn tool_definitions() -> Vec<Value> {
                     "events": {
                         "type": "array",
                         "minItems": 1,
-                        "items": obj(json!({
-                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "doubleclick", "tripleclick"]},
-                            "x": num("Document x (pt)"),
-                            "y": num("Document y (pt)"),
-                            "mods": mods_schema(),
-                            "backquote": {"type": "boolean", "description": "Backquote held for this event: Selection and transform tool drags transform only pattern paint"},
+                        "items": placed_unless_leaving(obj(json!({
+                            "kind": {"type": "string", "enum": ["down", "drag", "up", "move", "leave", "doubleclick", "tripleclick"], "description": "leave: the pointer leaves the canvas, which ends the hover a move began. While the button is held it does nothing"},
+                            "x": num("Document x (pt). Required, except for leave"),
+                            "y": num("Document y (pt). Required, except for leave"),
+                            "mods": pointer_mods_schema(),
+                            "backquote": {"type": "boolean", "description": "Backquote held for this event: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                             "pressure": num("Pen pressure 0..1 (default 1): the Liquify tools' intensity with Use Pressure Pen on, and the pressure the Paintbrush records"),
                             "tiltX": num("Pen tilt in degrees −90..90, positive leaning right (document axes); with tiltY, the tilt the Paintbrush records for Tilt and Bearing brushes. One without the other is 0"),
                             "tiltY": num("Pen tilt in degrees −90..90, positive leaning down the page"),
                             "rotation": num("Pen barrel rotation in degrees clockwise: the rotation the Paintbrush records for Rotation brushes"),
-                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying"),
-                        }), &["kind", "x", "y"]),
+                            "wheel": num("Airbrush pen finger wheel 0..1 (clamped): the wheel the Paintbrush records for Stylus Wheel brushes"),
+                            "holdMs": num("Milliseconds the pointer then holds still, button down (0..60000): Twirl, Pucker and Bloat keep applying. Ignored for leave."),
+                        }), &["kind"])),
                     },
-                    "mods": mods_schema(),
-                    "backquote": {"type": "boolean", "description": "Default backquote held state for events: Selection and transform tool drags transform only pattern paint"},
+                    "mods": pointer_mods_schema(),
+                    "backquote": {"type": "boolean", "description": "Default backquote held state for events: Selection and transform tool drags transform only pattern paint; Rectangle, Rounded Rectangle, Ellipse, Polygon, Star and Line Segment drags leave copies of the shape being drawn"},
                 }),
                 &["events"],
             ),
@@ -244,7 +286,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "draw_shape",
             "Draw shape",
-            "Create a live shape and apply optional paint. rectangle/ellipse: x, y, width, height (rectangle: radius = corner radius). polygon: cx, cy, radius, sides. star: cx, cy, radius1, radius2, points. line: x1, y1, x2, y2. Omitted paint fields inherit the current new-art appearance (initially white fill and 1 pt black stroke); lines start with no fill and a visible stroke. For a filled shape without an outline, pass an explicit fill and stroke:\"none\". Stroke dash/cap/join, opacity, name and live effects apply to the new shape as in draw_path. Returns the new object id.",
+            "Create a live shape and apply optional paint. rectangle/ellipse: x, y, width, height (rectangle: radius = corner radius; ellipse: anchors, default 4, where any other count from 2 to 1000 draws a plain path unless live is true or, with live left out, the keepEllipseAnchorsLive preference is on). polygon: cx, cy, radius, sides. star: cx, cy, radius1, radius2, points. line: x1, y1, x2, y2. Omitted paint fields inherit the current new-art appearance (initially white fill and 1 pt black stroke); lines start with no fill and a visible stroke. For a filled shape without an outline, pass an explicit fill and stroke:\"none\". Stroke dash/cap/join, opacity, name and live effects apply to the new shape as in draw_path. Returns the new object id.",
             obj(
                 with_draw_options(json!({
                     "shape": {"type": "string", "enum": ["rectangle", "ellipse", "polygon", "star", "line"]},
@@ -253,6 +295,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "width": num("Width (rectangle/ellipse)"),
                     "height": num("Height (rectangle/ellipse)"),
                     "radius": num("Corner radius (rectangle) or radius (polygon)"),
+                    "anchors": {"type": "integer", "minimum": 2, "maximum": 1000, "description": "Ellipse anchors, spaced evenly by angle (default 4)"},
+                    "live": {"type": "boolean", "description": "Ellipse: true draws a live ellipse, false a plain path (default: true with 4 anchors, else the keepEllipseAnchorsLive preference, off by default)"},
                     "cx": num("Centre x (polygon/star)"),
                     "cy": num("Centre y (polygon/star)"),
                     "sides": {"type": "integer", "minimum": 3, "description": "Polygon sides (default 6)"},
@@ -275,7 +319,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "set_paint",
             "Set paint",
-            "Set fill, stroke and/or stroke weight on the selection (or `ids`) and as the default for new art. Returns {applied, objects}: `objects` counts the objects painted, as paint.setFill, paint.setStroke and stroke.set report them (the largest of their counts); when it is 0, a `note` says that only the default for new art changed.",
+            "Set fill, stroke and/or stroke weight on the selection (or `ids`) and as the default for new art, as one undo step; when one of them is refused, none is kept. Returns {applied, objects}: `objects` counts the objects painted, as paint.setFill, paint.setStroke and stroke.set report them (the largest of their counts); when it is 0, a `note` says that only the default for new art changed, and when only some of those commands painted no object, `unpainted` lists them with a `note`.",
             obj(
                 json!({
                     "fill": paint_schema("Fill"),
@@ -307,7 +351,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "answer_dialog",
             "Answer dialog",
-            "Set fields of the desktop app's open dialog in order, then confirm (OK) or cancel it, as the control protocol's ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel do. The app stores all the fields or none and answers that same dialog in the same request (ui.dialog.set with action). When the app refuses the ui.dialog.set, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. inspect_ui shows the open dialog and its fields (ui.dialog). After invoke_menu app.quit or file.close replies {\"pending\":\"saveChanges\"}: {action:\"confirm\"} saves, {set:[{field:\"discard\",value:true}],action:\"confirm\"} closes without saving, {action:\"cancel\"} cancels. Returns {dialog, result}: the dialog after the fields were set, and the reply to confirm or cancel. Desktop app only.",
+            "Set fields of the desktop app's open dialog in order, then confirm (OK) or cancel it, as the control protocol's ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel do. The app stores all the fields or none and answers that same dialog in the same request (ui.dialog.set with action). An app older than 0.24.0 ignores that action, so a separate confirm or cancel follows and answers whichever dialog is open when it arrives. When the app refuses the ui.dialog.set, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. inspect_ui shows the open dialog and its fields (ui.dialog). After invoke_menu app.quit, file.close or file.closeAll replies {\"pending\":\"saveChanges\"}: {action:\"confirm\"} saves, {set:[{field:\"choice\",value:\"dontSave\"}],action:\"confirm\"} closes without saving, and {action:\"cancel\"} cancels the close or quit. choice takes save, dontSave or cancel; while more modified documents wait to be asked about, adding {field:\"applyToAll\",value:true} to set gives the same answer for each of them. Returns {dialog, result}: the dialog after the fields were set, and the reply to confirm or cancel. When OK in Swatch Conflict moves to the next conflict, result is null and the dialog stays open, so use inspect_ui to see whether another answer is needed and check the paste separately (for example, with inspect_document). Desktop app only.",
             obj(
                 json!({
                     "set": {
@@ -316,7 +360,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "items": obj(json!({"field": string("Dialog field"), "value": {"description": "The field's new value (any JSON; default null)"}}), &["field"]),
                         "description": "Fields to set, in order (one ui.dialog.set that sets all of them or none)",
                     },
-                    "action": {"type": "string", "enum": ["confirm", "cancel"], "description": "Then confirm (OK) or cancel the dialog the fields were set in"},
+                    "action": {"type": "string", "enum": ["confirm", "cancel"], "description": "Then confirm (OK) or cancel the dialog the fields were set in. Until the next pass closes a dialog whose OK the app accepted, it is unreachable: \"top\" names the dialog under it; with no other dialog open, \"top\" goes to Preferences when it is open, otherwise to an open Simplify or Smooth strip. Confirming or canceling a dialog it was opened from, directly or through other dialogs, is refused without setting any fields. A dialog under it that it was not opened from can still be confirmed or canceled."},
                 }),
                 &[],
             ),
@@ -339,7 +383,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "screenshot",
             "Screenshot",
-            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`). With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture).",
+            "Render the active artboard to PNG and return it as an image (optionally also saving it to `path`), with linked images and placed documents drawn from their files, the artboard's background color behind its art, and the temporary layer of symbol or opacity mask editing left out; the text block's `warnings`, when present, are a PNG export's: type that doesn't fit its frame or is in a missing font, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made at the resolution of the drawing around it, or a linked file drawn from its preview. With window:true (desktop app only) captures the whole app window instead, as ui_screenshot does; max_side then scales the returned image down (a file written to `path` keeps the full capture), and viewport picks the Preferences window or a floating panel's window in place of the main window.",
             obj(
                 json!({
                     "path": string("Also write the PNG here"),
@@ -347,6 +391,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "artboard": {"type": "integer", "minimum": 0, "description": "Artboard index (default 0)"},
                     "window": {"type": "boolean", "description": "Capture the app window (desktop app only)"},
                     "max_side": {"type": "integer", "minimum": 1, "maximum": 4096, "description": MAX_SIDE_WINDOW},
+                    "viewport": string(VIEWPORT_WINDOW),
                     "traceViews": {"type": "boolean", "description": TRACE_VIEWS},
                 }),
                 &[],
@@ -357,8 +402,8 @@ pub fn tool_definitions() -> Vec<Value> {
             "open_file",
             "Open file",
             &format!(
-                "Open a file as a new, active document: .{} (see run_command document.formats). Templates (.ait, native templates) open as a new untitled document. The reply's `warnings` say what didn't come in as it was (an EPS shown as its preview image says why its PostScript couldn't be read). A file of an extension no built-in format reads opens with the installed importer plug-in that lists it; `importer` names the importer to use (File › Open With), also for an extension a built-in format reads, and `params` gives that importer's parameters.",
-                OPEN_EXTS.join(", .")
+                "Open a file as a new, active document: .{} (see run_command document.formats). When an open document was opened from or saved to this file, it comes to the front with its unsaved edits instead (`activated: true`) and the file is not read again, unless `importer` is given; run_command document.open reads it again as a new document. In the desktop app the reply is null while a dialog, a question or a drag holds the active document, and the open document comes to the front once that ends. A document converted from a file Save does not write back to (a PNG, a .ai without its VectorCraft document) counts until it is saved under a name; the file opens as a new document when it changed on disk since, when the document was opened with import options (pages, layers, a DXF layout) or when `params` holds at least one value. Templates (.ait, native templates) open as a new untitled document. A text, RTF or Word file (.txt, .rtf, .docx, .doc) opens as a new letter-size document of its text as area type. A file with one of those extensions that starts with a PDF header or an Affinity signature opens as that format instead. The reply's `warnings` say what didn't come in as it was (an EPS shown as its preview image says why its PostScript couldn't be read). When the opened file is a picture that opens as a single image object (including one wrapped in its file's clipping group), the reply includes `imageId` so commands like `image.info` and `imageTrace.make` can use it directly without changing selection; `imageId` comes when the file is read, not when an open document is activated (`activated: true`). A file of an extension no built-in format reads opens with the installed importer plug-in that lists it; `importer` names the importer to use (File › Open With), also for an extension a built-in format reads, and `params` gives that importer's parameters.",
+                open_exts().join(", .")
             ),
             obj(
                 json!({
@@ -374,17 +419,21 @@ pub fn tool_definitions() -> Vec<Value> {
             "save_file",
             "Save file",
             &format!(
-                "Save the active document with the engine's document.save: by default to its own file in its own format (native .vectorcraft unless it was opened from or saved as SVG, PDF or a restorable .ai). With `path`, the extension picks the format: .{}. Other formats are exports (see export). A native file is gzipped when `compress` is true (default: the useCompression preference, Preferences > File Handling > Use Compression); `version` writes it for an older VectorCraft, `preview` embeds a PNG of the first artboard, and `precision` rounds path anchors and handles to that many decimal places for that save only. `options` carries the format's save options (see run_command document.formats); giving `compress`, `version`, `preview` or `precision` both at the top level and in `options` with different values is an error. The reply's `format` says what was written and `warnings` what that format loses and each option given that the format doesn't read (such as `compress` for .svg). In the running app the call returns once the file is written, or with the error, even with Background Save on. When the save asks first (before replacing a file that opened with losses, or with a file dialog for an untitled document without `path`), the reply is `pending` or \"cancelled\" as before.",
+                "Save the active document with the engine's document.save: by default to its own file in its own format (native .vectorcraft unless it was opened from or saved as SVG, PDF or a restorable .ai), or, for a document library.editGraphic or library.editText opened, to its library while it has no file of its own, the library holds the item, and no path or option other than `acknowledgeLoss` is given; the reply is then {{library, kind: \"graphic\" or \"text\", item, name, warnings}}. With `path`, the extension picks the format: .{}. Other formats are exports (see export). A native file is gzipped when `compress` is true (default: the useCompression preference, Preferences > File Handling > Use Compression); `version` writes it for an older VectorCraft, `preview` embeds a PNG of the first artboard, and `precision` rounds path anchors and handles to that many decimal places for that save only. `options` carries the format's save options (see run_command document.formats); giving `compress`, `version`, `preview` or `precision` both at the top level and in `options` with different values is an error. For a file, the reply's `format` says what was written and `warnings` what that format loses and each option given that the format doesn't read (such as `compress` for .svg). In the running app the call returns once the file is written, or with the error, even with Background Save on. When the save asks first (before replacing a file that opened with losses without `acknowledgeLoss`, which a headless save refuses, or with a file dialog for an untitled document without `path`), the reply is `pending` or \"cancelled\" as before.",
                 save_extensions().join(", .")
             ),
             obj(
                 json!({
-                    "path": string("Destination; its extension picks the format (default: the document's own file)"),
+                    "path": string("Destination; its extension picks the format (default: the document's own file, or its library when library.editGraphic or library.editText opened it, it has no file of its own, the library holds the item and no option other than acknowledgeLoss is given)"),
                     "compress": {"type": "boolean", "description": "Native files: gzip the file (default: the useCompression preference)"},
-                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: the current one; 1 and 2 are never compressed)"},
-                    "preview": {"type": "boolean", "description": "Native files: embed a PNG of the first artboard, at most 256 px (default false)"},
+                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when the document still goes with it; otherwise 6 for a document that needs it, such as one on an infinite canvas, and 5 for any other; 1 and 2 are never compressed)"},
+                    "preview": {"type": "boolean", "description": "Native files: embed a PNG of the first artboard, at most 1024 px (default: as last saved, else true; false leaves it out)"},
                     "precision": {"type": "integer", "minimum": 0, "maximum": vectorcraft_format::MAX_PRECISION, "description": "Native files: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact (default: exact)"},
                     "options": {"type": "object", "description": "The format's save options, passed through (see run_command document.formats); default: as last saved"},
+                    "acknowledgeLoss": {
+                        "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good; a list of real absolute paths accepts the loss of those files alone (default false: such a save is refused, or asked about in the app)",
+                        "anyOf": [{"type": "boolean"}, {"type": "array", "maxItems": MAX_ACKNOWLEDGED, "items": {"type": "string"}}]
+                    },
                 }),
                 &[],
             ),
@@ -393,17 +442,18 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "export",
             "Export",
-            "Export the active document with the engine's document.export (the same bytes in the app and headless), in any format of the `format` enum: vectors (svg/svgz with the artboard as viewBox, eps, dxf, emf, wmf, hpgl pen moves for plotters and cutters), pdf and ai (one page per artboard: all, or `artboard` / `range`; ai is the PDF-compatible .ai file that Save writes, which carries the document when every artboard is written in order), rasters (one rendered artboard: png, jpg, webp, gif, png8 as an indexed .png, tiff, bmp, tga, psd with its layers), txt (the stories, back to front), vectorcraft or template (a native copy or template; the document keeps its path). run_command document.formats lists each format's options. For SVG/SVGZ, top-level `outlineText: true` writes text as paths; DXF takes it too (its type is outlined anyway unless `preserve: editability`). PDF instead uses `options.advanced.outlineText: true`, default false (live text). `selection: true` exports only the selected objects, cropped to their bounds. Template layers are left out; live effects are kept (geometry baked, SVG filters for shadows/glows/blur). Without `path` the bytes come back as dataBase64.",
+            "Export the active document with the engine's document.export (the same bytes in the app and headless), in any format of the `format` enum: vectors (svg/svgz with the artboard as viewBox, eps, dxf, dwg (the DXF drawing as a DWG file, versions 2000 to 2018; not in web or FreeBSD aarch64 builds), emf, wmf, hpgl pen moves for plotters and cutters, cmx exchange files of fills and strokes, pict QuickDraw pictures as .pct), pdf and ai (one page per artboard: all, or `artboard` / `range`; ai is the PDF-compatible .ai file that Save writes, which carries the document when every artboard is written in order), rasters (one rendered artboard: png, jpg, webp, jxl, gif, png8 as an indexed .png, tiff, bmp, tga, psd with its layers), txt (the stories, back to front), vectorcraft or template (a native copy or template; the document keeps its path). run_command document.formats lists each format's options. For SVG/SVGZ, top-level `outlineText: true` writes text as paths; DXF and DWG take it too (its type is outlined anyway unless `preserve: editability`). PDF instead uses `options.advanced.outlineText: true`, default false (live text). `selection: true` exports only the selected objects, cropped to their bounds. Template layers are left out; live effects are kept (geometry baked, SVG filters for shadows/glows/blur). Without `path` the bytes come back as dataBase64.",
             obj(
                 json!({
-                    "format": {"type": "string", "enum": FORMATS.iter().filter(|f| f.write).map(|f| f.id).collect::<Vec<_>>(), "description": "Default: from the path's extension"},
+                    "format": {"type": "string", "enum": written_formats().map(|f| f.id).collect::<Vec<_>>(), "description": "Default: from the path's extension"},
                     "path": string("Destination file (omit to get dataBase64)"),
                     "scale": num("Raster pixels per point (without scale or options.ppi, uses the document's raster effects resolution; options.ppi wins)"),
                     "artboard": {"type": "integer", "minimum": 0, "description": "0-based artboard (default: the first; PDF and .ai default: all)"},
-                    "range": string("1-based artboards such as \"1-3, 5\" (PDF and .ai: one page each; SVG and SVGZ: one file each; EPS: one file each, after a central file of the whole document when there are two or more and art shows; rasters, DXF, EMF, WMF and HP-GL: one, or one file each with options.useArtboards: true)"),
+                    "range": string("1-based artboards such as \"1-3, 5\" (PDF and .ai: one page each; SVG and SVGZ: one file each; EPS: one file each, after a central file of the whole document when there are two or more and art shows; rasters, DXF, DWG, EMF, WMF and HP-GL: one, or one file each with options.useArtboards: true; CMX: one, or one page each in one file with options.useArtboards: true)"),
                     "selection": {"type": "boolean", "description": "Export only the selection, cropped to it"},
-                    "outlineText": {"type": "boolean", "description": "SVG/SVGZ: true writes text as outlines (viewable without the fonts). DXF takes it too (type outlined anyway unless preserve: editability). PDF uses options.advanced.outlineText instead (default false: live text)"},
+                    "outlineText": {"type": "boolean", "description": "SVG/SVGZ: true writes text as outlines (viewable without the fonts). DXF and DWG take it too (type outlined anyway unless preserve: editability). PDF uses options.advanced.outlineText instead (default false: live text)"},
                     "options": {"type": "object", "description": "More format options, passed through (see run_command document.formats), e.g. {\"quality\": 80} for jpg or {\"advanced\": {\"outlineText\": true}} for PDF text as outlines (default false: live text)"},
+                    "acknowledgeLoss": {"type": "boolean", "description": "true writes over a file the document was read from although reading it left things out, which are then lost for good (default false: such an export is refused)"},
                 }),
                 &[],
             ),
@@ -428,7 +478,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "pathEffect": {"type": "string", "enum": ["rainbow", "skew", "3dRibbon", "stairStep", "gravity"]},
                     "size": num("Font size in pt"),
                     "font": {"type": "string", "description": "Font family"},
-                    "color": paint_schema("Text colour (#rrggbb)"),
+                    "color": text_color_schema(),
                     "justify": {"type": "string", "enum": ["auto", "left", "center", "right", "justifyAll"], "description": "Paragraph alignment (default auto: the start of the text's direction). Point type lines up on x: center centres each line on it, right ends it there"},
                 }),
                 &["text"],
@@ -465,20 +515,20 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "transform",
             "Transform",
-            "Move, rotate, scale, reflect or shear the selection (or `ids`); several may be combined and run in that order. Angles in degrees (counter-clockwise), scale in %. Scale and reflect act along the selection's bounding box, turned with rotated objects until Reset Bounding Box. `origin` [x,y] defaults to the selection centre; `copy` transforms a copy.",
+            "Move, rotate, scale, reflect or shear the selection (or `ids`); several may be combined and run in that order. Angles in degrees (counter-clockwise), scale in %. Scale and reflect act along the page's axes, also for rotated objects (with `basis: \"box\"`, command `object.scale` and command `object.reflect` with a named axis act along the turned bounding box of whole objects or their pattern tiles; anchors selected with Direct Selection keep the page's axes, and a numeric `axis` is always a line on the page). `origin` [x,y] defaults to the selection center. Returns `applied`, the steps run in order. With `copy: true`, duplicates the selection once and also returns `ids` for the copied objects (not ruler guide IDs; selected ruler guides may be copied too when `ids` is omitted). With `copy: true` and no transform steps, copies in place and returns an empty `applied` list. `warnings` says when a connected app of an older version gets a fixed `origin` for a scale or reflection, or acts about its own center. A scale, reflect or shear its command refuses, or an argument of the wrong type, returns that error before any step runs, and nothing changes.",
             obj(
                 json!({
                     "ids": {"type": "array", "items": {"type": "integer"}},
-                    "dx": num("Move right"),
-                    "dy": num("Move down"),
-                    "rotate": num("Rotation in degrees counter-clockwise"),
-                    "scale": num("Uniform scale in %"),
-                    "scaleX": num("Horizontal scale in %"),
-                    "scaleY": num("Vertical scale in %"),
-                    "reflect": {"type": "string", "enum": ["vertical", "horizontal"]},
-                    "shear": num("Shear angle in degrees (horizontal axis: positive moves the top to the right, turning the vertical edges clockwise)"),
-                    "origin": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-                    "copy": {"type": "boolean"},
+                    "dx": num_or_null("Move right (null: 0)"),
+                    "dy": num_or_null("Move down (null: 0)"),
+                    "rotate": num_or_null("Rotation in degrees counter-clockwise"),
+                    "scale": num_or_null("Uniform scale in %"),
+                    "scaleX": num_or_null("Horizontal scale in %"),
+                    "scaleY": num_or_null("Vertical scale in %"),
+                    "reflect": {"anyOf": [{"type": "string", "enum": ["vertical", "horizontal"]}, {"type": "null"}]},
+                    "shear": num_or_null("Shear angle in degrees (horizontal axis: positive moves the top to the right, turning the vertical edges clockwise)"),
+                    "origin": {"anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}, {"type": "null"}]},
+                    "copy": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
                 }),
                 &[],
             ),
@@ -493,8 +543,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "type": {"type": "string", "enum": ["column", "stackedColumn", "bar", "stackedBar", "line", "area", "scatter", "pie", "radar"]},
                     "x": num("Plot left"),
                     "y": num("Plot top"),
-                    "width": num("Plot width"),
-                    "height": num("Plot height"),
+                    "width": {"type": "number", "minimum": 1, "description": "Plot width"},
+                    "height": {"type": "number", "minimum": 1, "description": "Plot height"},
                     "csv": {"type": "string"},
                     "series": {"type": "array", "items": {"type": "string"}},
                     "categories": {"type": "array", "items": {"type": "string"}},
@@ -507,7 +557,11 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "text_wrap",
             "Text wrap",
-            "Make the selected (or `ids`) objects wrap objects: area type below them in the same layer flows around them (offset in pt, invert = flow inside). `release: true` removes the wrap. An offset outside -1000 to 1000 or not a number, or an invert or release that is not true or false, is an error and changes nothing.",
+            "Make the selected (or `ids`) objects wrap objects: area type below them in the same layer flows around them (offset in pt, \
+             invert = flow inside). A type object in `ids` below another of them is the text to wrap, not a wrap object. \
+             A `warning` says when no area type lies below them or the objects have no area for text to wrap around. \
+             `release: true` removes the wrap. An offset outside -1000 to 1000 or not a number, or an invert or release that is not true or false, \
+             is an error and changes nothing.",
             obj(
                 json!({
                     "ids": {"type": "array", "items": {"type": "integer"}},
@@ -521,5 +575,6 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool("undo", "Undo", "Undo the last change (Edit → Undo). redo reapplies it.", empty(), false),
         tool("redo", "Redo", "Redo the last undone change (Edit → Redo): the change the last undo took back.", empty(), false),
+        tool(craft::control::agents::FOLDERS_TOOL, "Agent folders", craft::control::agents::FOLDERS_TOOL_DESCRIPTION, empty(), true),
     ]
 }

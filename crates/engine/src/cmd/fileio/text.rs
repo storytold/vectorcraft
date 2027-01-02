@@ -21,8 +21,12 @@ const ENCODING: FormatOption = FormatOption {
 };
 const LINE_ENDINGS: FormatOption =
     FormatOption { name: "lineEndings", ty: "string", default: "\"lf\"", description: "lf (macOS, Linux) or crlf (Windows)" };
-const SELECTION_ONLY: FormatOption =
-    FormatOption { name: "selectionOnly", ty: "boolean", default: "false", description: "only the selected type objects (document.export)" };
+const SELECTION_ONLY: FormatOption = FormatOption {
+    name: "selectionOnly",
+    ty: "boolean",
+    default: "false",
+    description: "only the selected type objects (document.export and file.exportAs)",
+};
 
 /// The options `document.formats` lists for text.
 pub(super) const OPTIONS: &[FormatOption] = &[ENCODING, LINE_ENDINGS, SELECTION_ONLY];
@@ -45,7 +49,7 @@ pub(super) fn encode(doc: &Document, p: &Value) -> Result<Vec<u8>> {
     let mut text = String::new();
     for story in stories(doc) {
         // Any line break in the story becomes the chosen one; every story ends with one.
-        let story = story.replace("\r\n", "\n").replace('\r', "\n");
+        let story = story.replace("\r\n", "\n").replace(['\r', '\u{2028}'], "\n");
         for line in story.split('\n') {
             text.push_str(line);
             text.push_str(eol);

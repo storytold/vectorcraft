@@ -6,41 +6,11 @@ use vectorcraft_doc::{AreaFit, NodeId, NodeKind, TextKind, TextObject};
 
 use crate::Session;
 
-fn session() -> Session {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
-    s
-}
-
-fn area(s: &mut Session, w: f64, h: f64, text: &str) -> u64 {
-    let id = s.execute("text.create", &json!({"x": 40, "y": 40, "size": 12, "area": {"width": w, "height": h}, "text": text})).unwrap()["id"]
-        .as_u64()
-        .unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    id
-}
-
-fn text(s: &Session, id: u64) -> TextObject {
-    match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => (**t).clone(),
-        k => panic!("not text: {k:?}"),
-    }
-}
-
-fn undo_len(s: &Session) -> usize {
-    s.doc().unwrap().history.undo.len()
-}
+include!("../../tests/support/cmd/typecmd/block_tests.rs");
 
 /// The size of the character at `byte`.
 fn size_at(t: &TextObject, byte: usize) -> f64 {
     super::block::size_at(&t.runs, byte)
-}
-
-/// Each laid-out line's (start byte, content width, room): the room is the frame's span less the
-/// indents.
-fn lines(t: &TextObject) -> Vec<(usize, f64, f64)> {
-    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    lay.lines.iter().map(|l| (l.start, l.x1 - l.x0, l.avail.1 - l.avail.0)).collect()
 }
 
 /// Every typed line is one laid-out line whose width is within one 0.1 pt size step of its room.
@@ -76,6 +46,7 @@ fn block_sets_each_typed_line_to_the_frame_width_by_its_size() {
         assert!(((size * 10.0).round() - size * 10.0).abs() < 1e-6, "{size} is a whole number of tenths");
     }
     // Each character's leading is its size (line gap 0).
+    assert_eq!(t.runs.len(), 3, "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| r.style.leading == Some(r.style.size)), "{:?}", t.runs);
     // Inspect reports it.
     let doc = s.execute("document.inspect", &json!({})).unwrap();
@@ -115,112 +86,6 @@ fn block_keeps_the_proportions_inside_a_line_and_fits_again_after_edits() {
 }
 
 #[test]
-fn block_turns_off_keeping_its_sizes_and_records_nothing_when_nothing_changes() {
-    let mut s = session();
-    // The tab goes to a stop that stays where it is as the size changes.
-    let id = area(&mut s, 300.0, 400.0, "Fit me\nand\tme too");
-    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
-    let fitted = text(&s, id).runs;
-    let laid = lines(&text(&s, id));
-    assert_eq!(laid.iter().map(|l| l.0).collect::<Vec<_>>(), vec![0, 7], "{laid:?}");
-    assert!(laid.iter().all(|l| l.1 <= l.2 + 0.01 && l.1 > l.2 * 0.95), "each line fills its room: {laid:?}");
-    let n = undo_len(&s);
-    assert_eq!(s.execute("type.dynamicText", &json!({"on": true})).unwrap()["on"], true);
-    assert_eq!(undo_len(&s), n, "already on: no undo step");
-    let r = s.execute("type.dynamicText", &json!({})).unwrap();
-    assert_eq!(r["on"], false);
-    assert_eq!(undo_len(&s), n + 1);
-    let t = text(&s, id);
-    assert!(!t.dynamic_text);
-    assert_eq!(t.runs, fitted, "off keeps the sizes it was drawn at");
-    // Edits no longer fit the lines.
-    s.execute("text.areaOptions", &json!({"width": 100})).unwrap();
-    assert_eq!(text(&s, id).runs, fitted);
-    assert_eq!(s.execute("type.dynamicText", &json!({"on": false})).unwrap()["on"], false);
-    assert_eq!(undo_len(&s), n + 2, "already off: no undo step");
-}
-
-#[test]
-fn convert_to_point_type_turns_block_off_keeping_its_sizes() {
-    let mut s = session();
-    let id = area(&mut s, 300.0, 400.0, "BIG\na much longer second line");
-    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
-    let sizes = |t: &TextObject| t.runs.iter().map(|r| (r.text.clone(), r.style.size, r.style.leading)).collect::<Vec<_>>();
-    let fitted = sizes(&text(&s, id));
-    let n = undo_len(&s);
-    s.execute("type.convertToPointType", &json!({})).unwrap();
-    assert_eq!(undo_len(&s), n + 1, "one undo step");
-    let t = text(&s, id);
-    assert!(matches!(t.kind, TextKind::Point));
-    assert!(!t.dynamic_text, "point type has Dynamic Text off");
-    assert_eq!(sizes(&t), fitted, "point type keeps the sizes Block set");
-    assert!(serde_json::to_value(&t).unwrap().get("dynamicText").is_none(), "saved without dynamicText");
-    // Back to area type, the frame is not refitted: Block stays off.
-    s.execute("type.convertToAreaType", &json!({})).unwrap();
-    let t = text(&s, id);
-    assert!(matches!(t.kind, TextKind::Area { .. }));
-    assert!(!t.dynamic_text, "Block does not come on again");
-    assert_eq!(sizes(&t), fitted);
-    // Undo gives the Block frame back.
-    s.execute("edit.undo", &json!({})).unwrap();
-    s.execute("edit.undo", &json!({})).unwrap();
-    let t = text(&s, id);
-    assert!(t.dynamic_text && matches!(t.kind, TextKind::Area { .. }));
-    assert_eq!(sizes(&t), fitted);
-}
-
-#[test]
-fn bad_params_and_other_type_are_refused() {
-    let mut s = session();
-    let id = area(&mut s, 300.0, 400.0, "Fit me");
-    for bad in [
-        json!({"on": "yes"}),
-        json!({"on": 1}),
-        json!({"wordGap": "wide"}),
-        json!({"wordGap": -1}),
-        json!({"wordGap": 1001}),
-        json!({"lineGap": 1297}),
-        json!({"lineGap": -1297}),
-        json!({"lineGap": true}),
-    ] {
-        assert!(s.execute("type.dynamicText", &bad).is_err(), "{bad}");
-    }
-    assert!(!text(&s, id).dynamic_text);
-    let point = s.execute("text.create", &json!({"x": 10, "y": 500, "text": "point"})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [point]})).unwrap();
-    // Off leaves point type as it is, with no undo step, and a gap needs it turned on.
-    let n = undo_len(&s);
-    assert_eq!(s.execute("type.dynamicText", &json!({"on": false})).unwrap()["ids"], json!([point]));
-    let e = s.execute("type.dynamicText", &json!({"on": false, "wordGap": 200})).unwrap_err().to_string();
-    assert!(e.contains("need area type"), "{e}");
-    assert_eq!(undo_len(&s), n);
-    assert!(matches!(text(&s, point).kind, TextKind::Point));
-    let shape = s.execute("shape.rectangle", &json!({"x": 500, "y": 500, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [shape]})).unwrap();
-    let e = s.execute("type.dynamicText", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("select type on a path or area type"), "{e}");
-    // With point type selected too, both turn on, the point type as area type with Block on.
-    s.execute("select.set", &json!({"ids": [id, point]})).unwrap();
-    let n = undo_len(&s);
-    let r = s.execute("type.dynamicText", &json!({})).unwrap();
-    assert_eq!(r["ids"], json!([id, point]));
-    assert!(text(&s, id).dynamic_text && text(&s, point).dynamic_text);
-    assert!(matches!(text(&s, point).kind, TextKind::Area { .. }));
-    assert_eq!(undo_len(&s), n + 1);
-    // A gap with only type on a path selected is an error, and nothing changes.
-    let path = s.execute("path.create", &json!({"d": "M60 550 L340 550"})).unwrap()["id"].as_u64().unwrap();
-    let along = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Along"})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [along]})).unwrap();
-    let n = undo_len(&s);
-    for gap in [json!({"wordGap": 300}), json!({"on": false, "lineGap": 2})] {
-        let e = s.execute("type.dynamicText", &gap).unwrap_err().to_string();
-        assert!(e.contains("need area type"), "{e}");
-    }
-    assert_eq!(undo_len(&s), n);
-    assert!(!text(&s, along).dynamic_text);
-}
-
-#[test]
 fn gaps_set_word_spacing_and_leading() {
     let mut s = session();
     let id = area(&mut s, 300.0, 400.0, "two words\nthree more words");
@@ -234,6 +99,8 @@ fn gaps_set_word_spacing_and_leading() {
     // The layout uses the gap as the Desired word spacing; the paragraph keeps its own.
     assert_eq!(t.para_at(0).justification.word_spacing, [80.0, 100.0, 133.0]);
     assert_eq!(t.layout_justification(t.para_at(0)).word_spacing, [80.0, 300.0, 300.0]);
+    assert_eq!(t.plain_text(), "two words\nthree more words", "the runs hold the text");
+    assert_eq!(t.runs.len(), 2, "{:?}", t.runs);
     assert!(t.runs.iter().all(|r| (r.style.leading.unwrap() - r.style.size - 6.0).abs() < 1e-9), "{:?}", t.runs);
     assert_block(&t);
     assert!(size_at(&t, 0) < size_at(&plain, 0), "wider word spaces leave the letters less room");
@@ -325,33 +192,6 @@ fn area_type_options_offer_block_with_its_gaps() {
 }
 
 #[test]
-fn block_round_trips_through_the_native_format() {
-    let mut s = session();
-    let id = area(&mut s, 300.0, 400.0, "Fit me\nand me too");
-    s.execute("type.dynamicText", &json!({"wordGap": 120, "lineGap": 3})).unwrap();
-    let doc = s.doc().unwrap().doc.clone();
-    let bytes = vectorcraft_format::save(&doc, false);
-    let back = vectorcraft_format::load(&bytes).unwrap();
-    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
-    assert_eq!((t.dynamic_text, t.area.word_gap, t.area.line_gap), (true, 120.0, 3.0));
-    assert_eq!(t.runs, text(&s, id).runs, "the fitted sizes are saved in the characters");
-    // Saved as `dynamicText` with the gaps beside the area options; missing gaps read as their
-    // defaults, which are left out when saved.
-    let saved = serde_json::to_value(&**t).unwrap();
-    assert_eq!((&saved["dynamicText"], &saved["area"]["wordGap"], &saved["area"]["lineGap"]), (&json!(true), &json!(120.0), &json!(3.0)));
-    let plain = serde_json::from_value::<vectorcraft_doc::AreaOptions>(json!({})).unwrap();
-    assert_eq!((plain.word_gap, plain.line_gap), (100.0, 0.0));
-    let plain: Value = serde_json::to_value(&plain).unwrap();
-    assert!(plain.get("wordGap").is_none() && plain.get("lineGap").is_none(), "{plain}");
-    // Turned off, it opens off with the sizes it had.
-    s.execute("type.dynamicText", &json!({"on": false})).unwrap();
-    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
-    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
-    assert!(!t.dynamic_text);
-    assert_eq!(t.runs, text(&s, id).runs);
-}
-
-#[test]
 fn edge_cases_fit_without_failing() {
     let mut s = session();
     // Empty text, an empty line and a line of spaces keep their sizes.
@@ -392,6 +232,7 @@ fn block_fits_columns_lists_vertical_and_right_to_left_type() {
     s.execute("type.dynamicText", &json!({"on": true})).unwrap();
     let t = text(&s, cols);
     assert_block(&t);
+    assert_eq!(lines(&t).len(), 2, "{:?}", lines(&t));
     assert!(lines(&t).iter().all(|l| (l.2 - 190.0).abs() < 1e-6), "{:?}", lines(&t));
     // A bulleted list: each item stays one line, the marker and its tab taking their room before
     // the text (the room the layout reports takes in the marker's too).
@@ -421,48 +262,12 @@ fn block_fits_columns_lists_vertical_and_right_to_left_type() {
     let t = text(&s, v);
     assert!(t.vertical);
     assert_block(&t);
+    assert_eq!(lines(&t).len(), 2, "{:?}", lines(&t));
     assert!(lines(&t).iter().all(|l| (l.2 - 200.0).abs() < 1e-6), "{:?}", lines(&t));
 }
 
-#[test]
-fn threaded_frames_are_refused_and_threading_turns_block_off() {
-    let mut s = session();
-    let a = area(&mut s, 200.0, 300.0, "Fit me\nand me too");
-    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
-    let fitted = text(&s, a).runs;
-    let b = s.execute("shape.rectangle", &json!({"x": 400, "y": 40, "width": 200, "height": 300})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
-    let n = undo_len(&s);
-    s.execute("text.thread.create", &json!({})).unwrap();
-    assert_eq!(undo_len(&s), n + 1);
-    let t = text(&s, a);
-    assert!(!t.dynamic_text, "threading turns Block off");
-    assert_eq!(t.runs, fitted, "the text keeps its sizes");
-    s.execute("select.set", &json!({"ids": [a]})).unwrap();
-    let e = s.execute("type.dynamicText", &json!({"on": true})).unwrap_err().to_string();
-    assert!(e.contains("area type in a thread") && e.contains(&a.to_string()), "{e}");
-    let runs = text(&s, a).runs;
-    let e = s.execute("text.areaOptions", &json!({"fit": "block"})).unwrap_err().to_string();
-    assert!(e.contains("area type in a thread") && e.contains(&a.to_string()), "{e}");
-    assert_eq!(text(&s, a).runs, runs, "Area Type Options refuses it too, changing nothing");
-    s.execute("edit.undo", &json!({})).unwrap();
-    assert!(text(&s, a).dynamic_text, "undo brings it back with the thread gone");
-    assert!(matches!(text(&s, a).kind, TextKind::Area { .. }));
-}
-
-/// 12 pt point type at (300, 100) with `extra` params for `text.create`, selected.
-fn point(s: &mut Session, text: &str, extra: Value) -> u64 {
-    let mut p = json!({"x": 300, "y": 100, "size": 12, "text": text});
-    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
-        p.extend(extra.clone());
-    }
-    let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    id
-}
-
 /// Where the first glyph of the laid-out line starting at byte `start` is in the document.
-fn line_start(t: &TextObject, start: usize) -> vectorcraft_geom::Point {
+fn line_start(t: &TextObject, start: usize) -> craft_geom::Point {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let l = lay.lines.iter().find(|l| l.start == start).expect("a line starts there");
     t.xf * lay.glyphs[l.glyph_start].origin
@@ -580,13 +385,54 @@ fn point_type_with_gaps_indents_and_vertical_type_turns_into_block() {
     assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
 }
 
+/// Block keeps point type that ends in typed spaces where it was drawn: its frame holds the line
+/// without the spaces, as the room it needs is measured, also with a word gap other than 100%.
+/// Negative tracking with no spaces after it keeps the line where it is aligned, too. With another
+/// word gap the line's width changes, so its center or right end is what stays.
+#[test]
+fn point_type_that_ends_in_spaces_turns_into_block_where_it_was() {
+    // The widest line is the last one.
+    let kept = |t: &TextObject, align: &str| {
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let l = lay.lines.last().expect("a line");
+        let (x0, x1) = ((t.xf * craft_geom::Point::new(l.x0, l.baseline)).x, (t.xf * craft_geom::Point::new(l.x1, l.baseline)).x);
+        if align == "center" { (x0 + x1) / 2.0 } else { x1 }
+    };
+    let cases = [
+        ("Zorbin    ", 0, "center", 100),
+        ("Zorbin    ", 0, "right", 100),
+        ("Zorbin  ", -100, "center", 100),
+        ("Zorbin", -100, "center", 100),
+        ("Zorbin", -100, "right", 100),
+        ("An owl    ", 0, "center", 50),
+        ("An owl    ", 0, "right", 50),
+        ("An owl    ", 0, "center", 200),
+        ("An owl    ", 0, "right", 200),
+        ("Ab\nAn owl    ", 0, "center", 200),
+        ("Ab\nAn owl    ", 0, "right", 50),
+    ];
+    for (words, tracking, align, gap) in cases {
+        let case = format!("{words:?} {align} at tracking {tracking}, word gap {gap}");
+        let mut s = session();
+        let id = point(&mut s, words, json!({}));
+        s.execute("text.setStyle", &json!({"ids": [id], "justify": align, "tracking": tracking})).unwrap();
+        let before = kept(&text(&s, id), align);
+        s.execute("type.dynamicText", &json!({"on": true, "wordGap": gap})).unwrap();
+        let t = text(&s, id);
+        assert!(t.dynamic_text && matches!(t.kind, TextKind::Area { .. }), "{case}");
+        assert_eq!(size_at(&t, words.len() - 1), 12.0, "{case}: the widest line fits at its size");
+        let after = kept(&t, align);
+        assert!((after - before).abs() < 1e-3, "{case}: the line's {align} moved from {before} to {after}");
+    }
+}
+
 #[test]
 fn point_type_with_negative_indents_wider_than_its_line_turns_into_block() {
     // Block makes the line larger; it keeps its start, center or end by its alignment.
     let ends = |t: &TextObject| {
         let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let l = &lay.lines[0];
-        ((t.xf * vectorcraft_geom::Point::new(l.x0, l.baseline)).x, (t.xf * vectorcraft_geom::Point::new(l.x1 - l.trailing, l.baseline)).x)
+        ((t.xf * craft_geom::Point::new(l.x0, l.baseline)).x, (t.xf * craft_geom::Point::new(l.x1 - l.trailing, l.baseline)).x)
     };
     for justify in ["left", "center", "right"] {
         let mut s = session();
@@ -612,43 +458,6 @@ fn point_type_with_negative_indents_wider_than_its_line_turns_into_block() {
 }
 
 #[test]
-fn point_type_under_a_text_wrap_object_turns_into_block_that_holds_every_line() {
-    let mut s = session();
-    let id = point(&mut s, "One\nTwo\nThree\nA much longer line than the rest", json!({}));
-    // A wrap object above the type, across the top of the frame it becomes.
-    let r = s.execute("shape.rectangle", &json!({"x": 250, "y": 80, "width": 400, "height": 40})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [r]})).unwrap();
-    s.execute("object.textWrap.make", &json!({})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
-    let t = text(&s, id);
-    assert!(t.dynamic_text && matches!(t.kind, TextKind::Area { .. }));
-    assert!(!t.wrap.is_empty(), "the new area type takes the wrap object");
-    assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow, "the frame holds every line around the wrap");
-    // A wrap object deeper than any size Block sets, across the whole frame: the lines go below it.
-    let id = point(&mut s, "Below", json!({"x": 1000, "y": 100}));
-    let r = s.execute("shape.rectangle", &json!({"x": 900, "y": 80, "width": 400, "height": 9000})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [r]})).unwrap();
-    s.execute("object.textWrap.make", &json!({})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
-    let t = text(&s, id);
-    assert!(t.dynamic_text && !t.wrap.is_empty());
-    assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow, "the frame reaches past a deep wrap object");
-    // An inverted wrap object far below the type holds the lines inside it: the frame reaches it.
-    let id = point(&mut s, "Inside", json!({"x": 1600, "y": 100}));
-    let r = s.execute("shape.rectangle", &json!({"x": 1550, "y": 9000, "width": 400, "height": 100})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [r]})).unwrap();
-    s.execute("object.textWrap.make", &json!({})).unwrap();
-    s.execute("object.textWrap.options", &json!({"invert": true})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
-    let t = text(&s, id);
-    assert!(t.dynamic_text && !t.wrap.is_empty());
-    assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow, "the frame reaches a distant inverted wrap object");
-}
-
-#[test]
 fn point_type_with_nothing_to_fit_is_left_as_it_is() {
     let mut s = session();
     for blank in ["", "   ", "\n\n"] {
@@ -670,6 +479,91 @@ fn point_type_with_nothing_to_fit_is_left_as_it_is() {
     assert!(t.dynamic_text);
     assert_eq!(size_at(&t, 0), 1296.0);
     assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
+}
+
+/// The distances between the baselines of `t`'s lines.
+fn baseline_steps(t: &TextObject) -> Vec<f64> {
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    lay.lines.windows(2).map(|w| w[1].baseline - w[0].baseline).collect()
+}
+
+/// Block owns each character's leading (its size plus the line gap): a leading change from
+/// `text.setStyle`, `text.setRangeStyle` or `type.step` on area type with Block on changes the
+/// line gap by the difference from the first character's leading, in one undo step, and sticks.
+#[test]
+fn a_leading_change_with_block_on_moves_the_line_gap() {
+    let mut s = session();
+    let id = area(&mut s, 300.0, 400.0, "BIG\na much longer second line\nmid one");
+    s.execute("type.dynamicText", &json!({"on": true})).unwrap();
+    let t = text(&s, id);
+    let (first, second) = (t.runs[0].style.size, size_at(&t, 4));
+    let steps = baseline_steps(&t);
+    let n = undo_len(&s);
+
+    // The whole object: the first character's leading becomes the leading given.
+    s.execute("text.setStyle", &json!({"ids": [id], "leading": first + 6.0})).unwrap();
+    assert_eq!(undo_len(&s), n + 1, "one undo step");
+    let t = text(&s, id);
+    assert!((t.area.line_gap - 6.0).abs() < 1e-9, "line gap {}", t.area.line_gap);
+    assert!(t.runs.iter().all(|r| r.style.leading.is_some_and(|l| (l - r.style.size - 6.0).abs() < 1e-9)), "{:?}", t.runs);
+    assert_block(&t);
+    let wider = baseline_steps(&t);
+    assert!(wider.iter().zip(&steps).all(|(w, s)| (w - s - 6.0).abs() < 1e-6), "every line spreads: {steps:?} -> {wider:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id).area.line_gap, 0.0);
+
+    // A range: measured from the leading of its first character.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 4, "end": 10, "leading": second - 3.0})).unwrap();
+    let t = text(&s, id);
+    assert!((t.area.line_gap + 3.0).abs() < 1e-9, "line gap {}", t.area.line_gap);
+    assert!(baseline_steps(&t).iter().zip(&steps).all(|(w, s)| w < s), "every line tightens");
+
+    // Alt+Up/Down steps by the Size/Leading increment.
+    let inc = s.prefs.type_size_increment;
+    s.execute("type.step", &json!({"attribute": "leading", "by": 1, "id": id, "start": 0, "end": 3})).unwrap();
+    assert!((text(&s, id).area.line_gap - (inc - 3.0)).abs() < 1e-9);
+
+    // Auto: the first character's Auto leading, 120% of its size.
+    s.execute("text.setStyle", &json!({"ids": [id], "leading": "auto"})).unwrap();
+    let t = text(&s, id);
+    assert!((t.area.line_gap - t.runs[0].style.size * 0.2).abs() < 1e-6, "line gap {}", t.area.line_gap);
+
+    // The leading the first character already has changes nothing.
+    let n = undo_len(&s);
+    let lead = text(&s, id).runs[0].style.leading.unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "leading": lead})).unwrap();
+    assert_eq!(undo_len(&s), n, "no undo step");
+
+    // The gap stays within its range.
+    s.execute("text.setStyle", &json!({"ids": [id], "leading": 5000})).unwrap();
+    assert_eq!(text(&s, id).area.line_gap, vectorcraft_doc::AreaOptions::LINE_GAP.1);
+    // From a gap that holds every leading at its least, the leading given still applies.
+    s.execute("text.areaOptions", &json!({"lineGap": -1296})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "leading": 1})).unwrap();
+    let lead = text(&s, id).runs[0].style.leading.unwrap();
+    assert!((lead - 1.0).abs() < 1e-6, "leading {lead}");
+    s.execute("text.areaOptions", &json!({"lineGap": 0})).unwrap();
+    // A size set with the leading: the gap follows the size Block gives the first character, on an
+    // empty line (whose size Block keeps) too.
+    s.execute("text.setStyle", &json!({"ids": [id], "size": 20, "leading": 50})).unwrap();
+    let lead = text(&s, id).runs[0].style.leading.unwrap();
+    assert!((lead - 50.0).abs() < 1e-6, "leading {lead}");
+    s.execute("text.setText", &json!({"text": "\nwords"})).unwrap();
+    s.execute("text.setStyle", &json!({"ids": [id], "size": 20, "leading": 30})).unwrap();
+    let t = text(&s, id);
+    assert_eq!(size_at(&t, 0), 20.0, "the empty line keeps the size set");
+    assert!((t.runs[0].style.leading.unwrap() - 30.0).abs() < 1e-6, "{:?}", t.runs[0].style);
+    s.execute("text.setText", &json!({"text": "BIG\na much longer second line\nmid one"})).unwrap();
+    s.execute("text.areaOptions", &json!({"lineGap": 0})).unwrap();
+
+    // Scaled type: the leading given and the line gap are in document points.
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let points = text(&s, id).style_scale().unwrap().points;
+    s.execute("text.setStyle", &json!({"ids": [id], "leading": 150})).unwrap();
+    let t = text(&s, id);
+    let (size, lead) = (t.runs[0].style.size * points, t.runs[0].style.leading.unwrap() * points);
+    assert!((lead - 150.0).abs() < 1e-6, "leading {lead}");
+    assert!((t.area.line_gap - (150.0 - size)).abs() < 1e-6, "line gap {} for size {size}", t.area.line_gap);
 }
 
 #[test]
@@ -697,4 +591,89 @@ fn long_text_fits_in_a_bounded_number_of_layouts() {
     assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
     let bound = 2 * (2 + 2 * super::block::BLOCK_PASSES as u64) + 8;
     assert!(used <= bound, "point type: {used} layouts");
+}
+
+/// A character style edited to set a leading while Block text uses it moves the line gap; a style
+/// without a leading leaves the gap.
+#[test]
+fn a_character_style_edited_to_a_leading_with_block_on_moves_the_line_gap() {
+    let mut s = session();
+    let id = block_text(&mut s);
+    s.execute("charStyle.new", &json!({"name": "Plain", "attrs": {"tracking": 0}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Plain", "id": id})).unwrap();
+    assert_eq!(text(&s, id).area.line_gap, 0.0, "no leading in the style");
+    s.execute("charStyle.edit", &json!({"name": "Plain", "to": "Plain", "attrs": {"tracking": 0, "leading": 60}})).unwrap();
+    let t = text(&s, id);
+    assert!((t.area.line_gap - (60.0 - t.runs[0].style.size)).abs() < 1e-6, "edit: line gap {}", t.area.line_gap);
+    assert!(leading_at(&t, 0).is_some_and(|l| (l - 60.0).abs() < 1e-6));
+    assert_spread(&t);
+
+    // Once Block has given the characters other leadings than the style's (a new line gap here), a
+    // new leading in the style still applies: Block's leadings are not overrides.
+    s.execute("text.areaOptions", &json!({"lineGap": 0})).unwrap();
+    let gap = text(&s, id).area.line_gap;
+    s.execute("charStyle.edit", &json!({"name": "Plain", "to": "Plain", "attrs": {"tracking": 0, "leading": 70}})).unwrap();
+    let t = text(&s, id);
+    assert!(t.area.line_gap != gap, "the line gap moved");
+    assert!(leading_at(&t, 0).is_some_and(|l| (l - 70.0).abs() < 1e-6), "{:?}", leading_at(&t, 0));
+    assert_spread(&t);
+}
+
+/// Every character's leading is its size plus the frame's line gap (at least the least size), so
+/// every line spread or tightened by the same amount.
+fn assert_spread(t: &TextObject) {
+    let gap = t.area.line_gap;
+    let least = super::block::SIZES.0;
+    assert!(t.runs.iter().all(|r| r.style.leading.is_some_and(|l| (l - (r.style.size + gap).max(least)).abs() < 1e-6)), "{:?}", t.runs);
+}
+
+/// A character style that sets a leading, applied to Block text, moves the line gap.
+#[test]
+fn a_character_style_leading_applied_with_block_on_moves_the_line_gap() {
+    let mut s = session();
+    let id = block_text(&mut s);
+    s.execute("charStyle.new", &json!({"name": "Loose", "attrs": {"leading": 50}})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Loose", "id": id})).unwrap();
+    let t = text(&s, id);
+    assert!((t.area.line_gap - (50.0 - t.runs[0].style.size)).abs() < 1e-6, "apply: line gap {}", t.area.line_gap);
+    assert!(leading_at(&t, 0).is_some_and(|l| (l - 50.0).abs() < 1e-6));
+    assert_spread(&t);
+
+    // Clearing overrides gives the text the leading of the Normal style.
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"leading": 44}})).unwrap();
+    s.execute("charStyle.new", &json!({"name": "Plain", "attrs": {"tracking": 0}})).unwrap();
+    s.execute("text.areaOptions", &json!({"lineGap": 0})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Plain", "id": id, "clearOverrides": true})).unwrap();
+    let t = text(&s, id);
+    assert!(leading_at(&t, 0).is_some_and(|l| (l - 44.0).abs() < 1e-6), "clear: {:?}", leading_at(&t, 0));
+    assert!((t.area.line_gap - (44.0 - t.runs[0].style.size)).abs() < 1e-6, "clear: line gap {}", t.area.line_gap);
+    assert_spread(&t);
+}
+
+/// Text Tweaker's leading ramp on Block text moves the line gap to its first character's value;
+/// Block then gives every other character its size plus that gap.
+#[test]
+fn a_text_tweaker_leading_with_block_on_moves_the_line_gap() {
+    let mut s = session();
+    let id = block_text(&mut s);
+    s.execute("addon.type.textTweaker", &json!({"attribute": "leading", "from": 40, "to": 45, "ids": [id]})).unwrap();
+    let t = text(&s, id);
+    assert!((t.area.line_gap - (40.0 - t.runs[0].style.size)).abs() < 1e-6, "line gap {}", t.area.line_gap);
+    assert!(leading_at(&t, 0).is_some_and(|l| (l - 40.0).abs() < 1e-6));
+    assert_spread(&t);
+}
+
+/// The Eyedropper copies a whole character style, so the leading it copies onto Block text is not
+/// a leading change: the line gap stays, and Block gives every character its size plus the gap.
+#[test]
+fn an_eyedropper_copy_onto_block_text_keeps_the_line_gap() {
+    let mut s = session();
+    let source = point(&mut s, "source", json!({}));
+    s.execute("text.setStyle", &json!({"ids": [source], "leading": 33})).unwrap();
+    let id = block_text(&mut s);
+    let gap = text(&s, id).area.line_gap;
+    s.execute("appearance.copyFrom", &json!({"source": source, "ids": [id]})).unwrap();
+    let t = text(&s, id);
+    assert_eq!(t.area.line_gap, gap);
+    assert_spread(&t);
 }

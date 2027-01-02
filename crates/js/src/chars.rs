@@ -52,6 +52,12 @@ pub fn is_id_part(c: u32) -> bool {
     }
 }
 
+/// `name` is written as an identifier, without `\u` escapes; a reserved word is one too.
+pub fn is_identifier_name(name: &str) -> bool {
+    let mut chars = name.chars().map(u32::from);
+    chars.next().is_some_and(is_id_start) && chars.all(is_id_part)
+}
+
 /// `Other_ID_Start` (Unicode PropList): characters kept in `ID_Start` though their category is
 /// not a letter.
 fn is_other_id_start(c: u32) -> bool {
@@ -123,7 +129,7 @@ pub fn hex_value(c: u32) -> Option<u32> {
     }
 }
 
-/// The value of the digit values `digits` in `radix` (8 or 16), rounded once to the nearest number
+/// The value of the digit values `digits` in `radix` (2, 8 or 16), rounded once to the nearest number
 /// with ties to even (sections 7.8.3 and 9.3.1), or `None` when there are no digits. Digits are
 /// kept exactly in a `u128` while they fit; past that, each later digit counts only for its
 /// position and for whether any of the dropped bits is set.

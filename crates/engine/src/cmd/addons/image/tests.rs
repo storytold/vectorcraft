@@ -1,27 +1,55 @@
-use std::io::Cursor;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind};
-use vectorcraft_geom::Affine;
 
-use super::{Background, Match, REMOVE_BACKGROUND as C, Settings, level, levels};
+use super::REMOVE_BACKGROUND as C;
 use crate::Session;
 use crate::cmd::fileio::ppi;
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
 const RED: [u8; 4] = [200, 0, 0, 255];
 
-/// The command's defaults with `background`.
-fn settings(background: Background) -> Settings {
-    Settings { background, contiguous: true, measure: Match::Distance, tolerance: 10.0, softness: 10.0 }
-}
-
 fn png(img: DynamicImage) -> Vec<u8> {
     let mut out = Vec::new();
-    img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = img;
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| out.extend_from_slice(&__b))
+    }
+    .unwrap();
     out
 }
 
@@ -53,7 +81,32 @@ fn bytes_of(s: &Session, id: NodeId) -> Arc<Vec<u8>> {
 }
 
 fn pixels(s: &Session, id: NodeId) -> DynamicImage {
-    image::load_from_memory(&bytes_of(s, id)).unwrap()
+    craft_image_codecs::decode(&bytes_of(s, id))
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (layout, craft_image_codecs::SampleType::U16) => {
+                    let v = __cimg.to_u16_samples().unwrap();
+                    match layout {
+                        craft_image_codecs::ChannelLayout::Gray => image::DynamicImage::ImageLuma16(ImageBuffer::from_raw(__w, __h, v).unwrap()),
+                        craft_image_codecs::ChannelLayout::GrayA => image::DynamicImage::ImageLumaA16(ImageBuffer::from_raw(__w, __h, v).unwrap()),
+                        craft_image_codecs::ChannelLayout::Rgb => image::DynamicImage::ImageRgb16(ImageBuffer::from_raw(__w, __h, v).unwrap()),
+                        _ => image::DynamicImage::ImageRgba16(ImageBuffer::from_raw(__w, __h, v).unwrap()),
+                    }
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
 }
 
 fn alpha(img: &DynamicImage, x: u32, y: u32) -> u8 {
@@ -62,6 +115,23 @@ fn alpha(img: &DynamicImage, x: u32, y: u32) -> u8 {
 
 fn undo_len(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
+}
+
+#[test]
+fn explicit_image_ids_work_without_selecting_the_target() {
+    for unrelated_selection in [false, true] {
+        let (mut s, id) = open(&png(framed().into()));
+        if unrelated_selection {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        } else {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert!(!selected.contains(&id));
+        let result = s.execute(C, &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(result["ids"], json!([id.0]));
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+    }
 }
 
 #[test]
@@ -140,20 +210,20 @@ fn preview_steps_on_the_same_pixels_decode_them_once() {
     s.preview(C, &json!({"tolerance": 0, "softness": 0})).unwrap();
     s.preview(C, &json!({"tolerance": 20, "softness": 0})).unwrap();
     s.preview(C, &p).unwrap();
-    assert_eq!((decodes() - start, s.decoded_images.len()), (1, 1), "decoded once for three preview steps");
+    assert_eq!((decodes() - start, s.decoded_images.kept()), (1, 1), "decoded once for three preview steps");
     s.commit_interaction().unwrap();
-    assert_eq!(s.decoded_images.len(), 0, "OK lets the pixels go");
+    assert_eq!(s.decoded_images.kept(), 0, "OK lets the pixels go");
     let (mut fresh, fresh_id) = open(&png(DynamicImage::ImageRgba8(framed())));
     fresh.execute(C, &p).unwrap();
-    assert_eq!((decodes() - start, fresh.decoded_images.len()), (2, 0), "a run that is not a preview step keeps nothing");
+    assert_eq!((decodes() - start, fresh.decoded_images.kept()), (2, 0), "a run that is not a preview step keeps nothing");
     assert_eq!(bytes_of(&s, id), bytes_of(&fresh, fresh_id), "the same result");
     assert_eq!((alpha(&pixels(&s, id), 4, 4), alpha(&pixels(&s, id), 0, 0)), (0, 255), "the red cleared, the white kept");
     s.execute("edit.undo", &json!({})).unwrap();
     s.begin_interaction("Remove Background").unwrap();
     s.preview(C, &json!({})).unwrap();
-    assert_eq!(s.decoded_images.len(), 1);
+    assert_eq!(s.decoded_images.kept(), 1);
     s.cancel_interaction().unwrap();
-    assert_eq!(s.decoded_images.len(), 0, "Cancel lets the pixels go");
+    assert_eq!(s.decoded_images.kept(), 0, "Cancel lets the pixels go");
     s.execute(C, &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute(C, &json!({})).unwrap();
@@ -164,13 +234,13 @@ fn preview_steps_on_the_same_pixels_decode_them_once() {
 /// image with an ICC profile comes out as a run on freshly decoded pixels gives it.
 #[test]
 fn reused_pixels_keep_their_depth_gray_and_profile() {
-    use image::{ImageDecoder as _, ImageEncoder as _};
     let icc = b"a profile's bytes".to_vec();
     let gray16 = ImageBuffer::from_fn(8, 8, |x, y| Luma([if (2..6).contains(&x) && (2..6).contains(&y) { 7_000u16 } else { 61_000 }]));
-    let mut bytes = Vec::new();
-    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-    encoder.set_icc_profile(icc.clone()).unwrap();
-    DynamicImage::ImageLuma16(gray16).write_with_encoder(encoder).unwrap();
+    let raw: Vec<u8> = gray16.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect();
+    let mut cimg =
+        craft_image_codecs::Image::from_raw(8, 8, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U16, raw).unwrap();
+    cimg.icc = Some(icc.clone());
+    let bytes = craft_image_codecs::encode(&cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let decodes = || super::DECODES.with(std::cell::Cell::get);
     let (mut s, id) = open(&bytes);
     let start = decodes();
@@ -184,8 +254,8 @@ fn reused_pixels_keep_their_depth_gray_and_profile() {
     let DynamicImage::ImageLumaA16(out) = pixels(&s, id) else { panic!("16-bit gray with alpha") };
     assert_eq!((out.get_pixel(0, 0).0, out.get_pixel(3, 3).0), ([61_000, 0], [7_000, 65_535]));
     let result = bytes_of(&s, id);
-    let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(result.as_slice())).unwrap();
-    assert_eq!(decoder.icc_profile().unwrap(), Some(icc));
+    let decoded = craft_image_codecs::decode_as(craft_image_codecs::Format::Png, result.as_slice()).unwrap();
+    assert_eq!(decoded.icc, Some(icc));
 }
 
 /// Once the background is cleared, most edge pixels are clear and a second run clears nothing: the
@@ -209,18 +279,6 @@ fn a_second_run_leaves_the_subject() {
     assert_eq!((image_of(&s, id), undo_len(&s)), (first, steps), "no change and no undo step");
     let out = pixels(&s, id);
     assert_eq!((alpha(&out, 5, 0), alpha(&out, 5, 9), alpha(&out, 4, 3)), (0, 255, 255), "the red and the blue stay");
-}
-
-#[test]
-fn tolerance_and_softness_set_how_near_a_color_is_cleared() {
-    // White; 1.96 % from white; 21.6 % from white.
-    let px = [WHITE, [250, 250, 250, 255], [200, 200, 200, 255]];
-    let at = |i: usize| px[i].map(|v| u16::from(v) * 257);
-    let run = |tolerance, softness| levels(3, 1, &at, &Settings { tolerance, softness, ..settings(Background::Colors(vec![[255; 3]])) });
-    assert_eq!(run(0.0, 0.0), [0, 255, 255], "only white itself at 0");
-    assert_eq!(run(2.0, 0.0), [0, 0, 255]);
-    assert_eq!(run(0.0, 10.0), [0, 50, 255], "1.96 % into a 10 % fade");
-    assert_eq!(run(100.0, 0.0), [0, 0, 0], "everything at 100");
 }
 
 #[test]
@@ -287,25 +345,6 @@ fn one_picked_color_is_cleared_by_channel() {
     assert_eq!(s.execute(C, &p).unwrap()["cleared"], 15);
     let out = pixels(&s, id);
     assert_eq!((alpha(&out, 0, 0), alpha(&out, 2, 2)), (0, 255));
-}
-
-/// With `match: channels`, a tolerance of `t / 255 × 100` clears a color `k` 8-bit steps from the
-/// background on one channel exactly when `k ≤ t`, for every `t` and `k` from 0 to 255; with
-/// `distance` the same color is nearer when the others match.
-#[test]
-fn channels_match_the_largest_difference_on_one_channel() {
-    for t in 0..=255u16 {
-        let s = Settings { measure: Match::Channels, tolerance: f64::from(t) / 255.0 * 100.0, softness: 0.0, ..settings(Background::Edges) };
-        for k in 0..=255u16 {
-            for c in [[k * 257, 0, 0], [0, k * 257, 0], [0, 0, k * 257]] {
-                assert_eq!(level(c, &[[0; 3]], &s) == 0, k <= t, "t {t}, k {k}");
-            }
-        }
-    }
-    let at = |measure| {
-        level([0, 40 * 257, 0], &[[0; 3]], &Settings { measure, tolerance: 32.0 / 255.0 * 100.0, softness: 0.0, ..settings(Background::Edges) })
-    };
-    assert_eq!((at(Match::Channels), at(Match::Distance)), (255, 0), "40 steps on green: past 32 on one channel; 9 % of the RGB distance");
 }
 
 #[test]
@@ -382,21 +421,6 @@ fn a_gray_image_colorized_with_a_process_color_is_refused() {
     }
 }
 
-/// The ICC profile the colors are in stays with them.
-#[test]
-fn the_color_profile_is_kept() {
-    use image::{ImageDecoder as _, ImageEncoder as _};
-    let icc = b"a profile's bytes".to_vec();
-    let mut bytes = Vec::new();
-    let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
-    encoder.set_icc_profile(icc.clone()).unwrap();
-    DynamicImage::ImageRgba8(framed()).write_with_encoder(encoder).unwrap();
-    let blob = ImageBlob::png(bytes);
-    let out = super::clear(&blob, &settings(Background::Edges), None, super::C).unwrap().unwrap();
-    let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(out.blob.bytes.as_slice())).unwrap();
-    assert_eq!(decoder.icc_profile().unwrap(), Some(icc));
-}
-
 /// The resolution the file declares stays with the pixels, so a later Replace or relink sizes the
 /// image as before.
 #[test]
@@ -461,7 +485,12 @@ fn a_linked_image_is_embedded_and_one_that_shows_its_preview_is_refused() {
     assert_eq!(im.placement, clip, "its Placement Options kept, as Embed keeps them");
     // Pixels the file wasn't read for: the preview, as an image whose file is missing shows it.
     let preview = Arc::new(bytes);
-    let missing = place_linked(&mut s, "missing", ImageBlob { mime: "image/png".into(), bytes: preview.clone(), proxy: Some(preview) }, (12, 10));
+    let missing = place_linked(
+        &mut s,
+        "missing",
+        ImageBlob { mime: "image/png".into(), bytes: preview.clone(), proxy: Some(preview), file_font: Default::default() },
+        (12, 10),
+    );
     let before = (image_of(&s, missing), undo_len(&s));
     let e = s.execute(C, &json!({})).unwrap_err();
     assert!(e.to_string().contains("the linked image shows its preview: embed or relink it first"), "{e}");

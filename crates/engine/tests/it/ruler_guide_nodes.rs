@@ -18,7 +18,7 @@ fn rect(s: &mut Session, x: f64) -> NodeId {
 /// A ruler guide added on top of `layer`'s contents.
 fn guide(s: &mut Session, layer: NodeId, pos: f64) -> NodeId {
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos, artboard: None });
+    let g = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos, angle: 0.0, artboard: None });
     d.insert(Some(layer), usize::MAX, g).unwrap()
 }
 
@@ -74,7 +74,9 @@ fn release_and_clipping_leave_ruler_guides_alone() {
     let (mut s, layer, art, guides) = session();
     // Make Clipping Mask clips by the top object, not by a guide above it.
     assert_eq!(s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap()["clip"], json!(true));
-    assert_eq!(children(&s, layer), [art[1], art[0], guides[0], guides[1]]);
+    assert_eq!(children(&s, layer), [art[0], art[1], guides[0], guides[1]], "the top object, on top, under the guides");
+    let clips_by = s.doc().unwrap().doc.node(layer).unwrap().clipping_path().map(|c| c.id);
+    assert_eq!(clips_by, Some(art[1]), "the top object clips, not the first");
     s.execute("edit.undo", &json!({})).unwrap();
 
     // Release to Layers makes layers of the art only, below the guides.
@@ -172,7 +174,7 @@ fn a_ruler_guide_stays_directly_in_a_layer() {
     // So do the document's own insert and move.
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     assert!(d.move_node(guides[1], Some(group), 0).is_err());
-    let loose = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 3.0, artboard: None });
+    let loose = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 3.0, angle: 0.0, artboard: None });
     assert!(d.insert(Some(group), 0, loose.clone()).is_err());
     assert!(d.insert(None, 0, loose.clone()).is_err());
     assert_eq!(d.ruler_guides().iter().filter_map(|g| g.id).collect::<Vec<_>>(), guides);
@@ -269,7 +271,7 @@ fn undated(bytes: &[u8]) -> Vec<u8> {
 
 /// The bytes of each export format (PDF without the embedded native document, which keeps the
 /// guides, and without its dates), and the box Fit All in Window fits (the art and every artboard).
-fn exports(s: &mut Session) -> (Vec<(String, Vec<u8>)>, Option<vectorcraft_geom::Rect>) {
+fn exports(s: &mut Session) -> (Vec<(String, Vec<u8>)>, Option<craft_geom::Rect>) {
     let files = [json!({"format": "svg"}), json!({"format": "pdf", "preserveEditing": false}), json!({"format": "png"}), json!({"format": "psd"})]
         .iter()
         .map(|p| {

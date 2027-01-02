@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn b64(v: &Value) -> Vec<u8> {
-    vectorcraft_format::base64_decode(v["dataBase64"].as_str().expect("dataBase64")).unwrap()
-}
+include!("../../tests/support/cmd/fileio/tests_text.rs");
 
 fn text(s: &mut Session, x: f64, y: f64, t: &str) -> u64 {
     s.execute("text.create", &json!({"x": x, "y": y, "text": t})).unwrap()["id"].as_u64().unwrap()
@@ -54,50 +52,45 @@ fn text_export_writes_the_stories_in_stacking_order() {
 }
 
 #[test]
-fn webp_is_lossless_and_says_so_when_lossy_is_asked_for() {
+fn text_export_ends_a_line_at_a_forced_line_break() {
     let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 30, "height": 20})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
-    let r = s.execute("document.export", &json!({"format": "webp"})).unwrap();
-    let file = b64(&r);
-    assert_eq!((&file[..4], &file[8..12], &file[12..16]), (&b"RIFF"[..], &b"WEBP"[..], &b"VP8L"[..]), "lossless bitstream");
-    assert_eq!(r["warnings"], json!([]));
-    let r = s.execute("document.export", &json!({"format": "webp", "lossless": false, "quality": 60, "background": "black"})).unwrap();
-    assert_eq!(&b64(&r)[12..16], b"VP8L");
-    assert!(r["warnings"][0].as_str().unwrap().contains("lossless"), "{r}");
-    assert_eq!(image::load_from_memory(&b64(&r)).unwrap().to_rgba8().get_pixel(29, 19).0, [0, 0, 0, 255]);
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    text(&mut s, 10.0, 40.0, "One\u{2028}Two");
+    let file = b64(&s.execute("document.export", &json!({"format": "txt", "lineEndings": "crlf"})).unwrap());
+    assert_eq!(String::from_utf8(file).unwrap(), "One\r\nTwo\r\n");
 }
 
 #[test]
-fn save_for_office_writes_a_png_at_the_resolution() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 612, "height": 792, "artboards": 2})).unwrap();
-    let r = s.execute("document.exportForOffice", &json!({"ppi": 150})).unwrap();
-    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(1275), Some(1650)), "Letter at 150 ppi");
-    let img = image::load_from_memory(&b64(&r)).unwrap().to_rgba8();
-    assert_eq!(img.dimensions(), (1275, 1650));
-    assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 255], "on white");
-    let r = s.execute("document.exportForOffice", &json!({"ppi": 72, "transparent": true, "artboard": 1})).unwrap();
-    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(612), Some(792)));
-    assert_eq!(image::load_from_memory(&b64(&r)).unwrap().to_rgba8().get_pixel(0, 0)[3], 0, "transparent");
-    assert!(s.execute("document.exportForOffice", &json!({"artboard": 2})).is_err());
-    assert!(s.execute("document.exportForOffice", &json!({"ppi": -3})).is_err());
-    let spec = crate::cmd::find_command("document.exportForOffice").unwrap();
-    assert_eq!((spec.label, spec.menu), ("Save for Office Documents…", &["File"][..]));
-}
+fn webp_is_lossless_by_default_and_lossy_when_asked() {
+    let mut s = varied_art();
+    let export = |s: &mut Session, p: Value| -> (Vec<u8>, Value) {
+        let r = s.execute("document.export", &merge(json!({"format": "webp", "background": "white"}), p)).unwrap();
+        (b64(&r), r["warnings"].clone())
+    };
+    let (lossless, warnings) = export(&mut s, json!({}));
+    assert_eq!(webp_chunks(&lossless), [*b"VP8X", *b"ICCP", *b"VP8L"], "lossless with the profile by default");
+    assert_eq!(warnings, json!([]));
+    // Quality doesn't change a lossless file.
+    assert_eq!(export(&mut s, json!({"lossless": true, "quality": 10})).0, lossless);
 
-#[test]
-fn save_for_office_says_when_an_image_or_a_font_is_missing() {
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-    assert_eq!(s.execute("document.exportForOffice", &json!({"ppi": 72})).unwrap()["warnings"], json!([]));
-    // The renderer can't decode the placed image, and the type's family isn't installed.
-    crate::tests_menucmds::place_undecodable_png(&mut s);
-    s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
-    let r = s.execute("document.exportForOffice", &json!({"ppi": 72})).unwrap();
-    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert_eq!(warnings.len(), 2, "{warnings:?}");
-    assert!(warnings.contains(&"an image couldn't be decoded and is missing from the picture"), "{warnings:?}");
-    assert!(warnings.iter().any(|w| w.contains("fallback font") && w.contains("Nonexistent Sans Probe")), "{warnings:?}");
-    assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(200), Some(100)), "the PNG is still written");
+    let (lossy, warnings) = export(&mut s, json!({"lossless": false}));
+    assert_eq!(webp_chunks(&lossy), [*b"VP8X", *b"ICCP", *b"VP8 "], "opaque art has no alpha chunk");
+    assert_eq!(warnings, json!([]), "no note: the file is lossy");
+    assert_eq!(export(&mut s, json!({"lossless": false, "quality": 90})).0, lossy, "quality 90 by default");
+    // At quality 90 each channel stays within 4 levels of the exact pixels on average.
+    let ((w, h, exact), (lw, lh, near)) = (rgba(&lossless), rgba(&lossy));
+    assert_eq!((lw, lh), (w, h));
+    assert_eq!((w, h), (120, 80));
+    let diff: u64 = exact.iter().zip(&near).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    let mean = diff as f64 / exact.len() as f64;
+    assert!(mean <= 4.0, "mean difference {mean}");
+    // Lower quality, smaller file.
+    let low = export(&mut s, json!({"lossless": false, "quality": 10})).0;
+    let high = export(&mut s, json!({"lossless": false, "quality": 95})).0;
+    assert_eq!(webp_chunks(&low), [*b"VP8X", *b"ICCP", *b"VP8 "]);
+    assert!(low.len() < high.len(), "{} vs {} bytes", low.len(), high.len());
+    for q in [0, 100] {
+        let file = export(&mut s, json!({"lossless": false, "quality": q, "embedIcc": false})).0;
+        assert_eq!(webp_chunks(&file), [*b"VP8 "], "quality {q}: a plain lossy file without the profile");
+    }
 }

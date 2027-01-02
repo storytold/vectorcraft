@@ -9,6 +9,7 @@
 //! in isolation mode or pattern editing mode ([`can_edit_mask`]), and neither mode is entered while
 //! a mask is edited ([`outside_mask_editing`]).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -18,6 +19,9 @@ use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, object
 
 /// Name of the temporary mask-editing layer.
 pub const MASK_EDIT_LAYER: &str = "Opacity Mask Editing";
+
+/// The error for an edit that requires leaving opacity mask editing.
+pub const STOP_EDITING_OPACITY_MASK: &str = "stop editing the opacity mask first";
 
 /// Name of the group that holds several mask objects (or none) as one mask art node.
 const MASK_GROUP: &str = "Opacity Mask";
@@ -87,10 +91,46 @@ fn can_enter(s: &Session) -> std::result::Result<(), String> {
 }
 
 /// A document is open and no opacity mask is being edited: isolation mode and pattern editing mode
-/// are not entered while an opacity mask is edited.
+/// are not entered while an opacity mask is edited, and the commands that make layers are off.
 pub(crate) fn outside_mask_editing(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
-    if st.doc.mask_edit.is_some() { Err("stop editing the opacity mask first".into()) } else { Ok(()) }
+    if st.doc.mask_edit.is_some() { Err(STOP_EDITING_OPACITY_MASK.into()) } else { Ok(()) }
+}
+
+/// Refuse the edit from `before` to `d` when it puts a layer, or the masked object itself, into the mask
+/// being edited. Mask art is a plain group, which holds no layers ([`mask_group`]), and an object in
+/// its own mask is removed with the editing layer. Refuse it too when the masked object or its mask is
+/// gone after it and the editing layer holds new or changed art: [`discard_invalid_editor`] deletes that
+/// art with the layer. Edits of a stored mask that already holds a layer are not refused, so the layer can
+/// be taken out.
+pub(crate) fn check_edited_mask(before: &Document, d: &Document) -> Result<()> {
+    fn add_layers(around: &Node, found: &mut HashSet<NodeId>) {
+        for layer in around.children().into_iter().flatten().filter(|c| c.is_layer()) {
+            found.insert(layer.id);
+            add_layers(layer, found);
+        }
+    }
+    let Some(me) = d.mask_edit.filter(|me| before.mask_edit == Some(*me)) else { return Ok(()) };
+    let layers = |d: &Document| -> HashSet<NodeId> {
+        let mut found = HashSet::new();
+        if let Some(editing) = d.node(me.layer) {
+            add_layers(editing, &mut found);
+        }
+        found
+    };
+    let masks_itself = |d: &Document| d.ancestry(me.object).is_some_and(|around| around.contains(&me.layer));
+    if !layers(d).is_subset(&layers(before)) || (masks_itself(d) && !masks_itself(before)) {
+        return Err(EngineError::Other(STOP_EDITING_OPACITY_MASK.into()));
+    }
+    if d.node(me.object).is_none_or(|n| n.extras().mask.is_none())
+        && let Some(children) = d.node(me.layer).and_then(Node::children)
+    {
+        let old: HashMap<NodeId, &Arc<Node>> = before.node(me.layer).and_then(Node::children).into_iter().flatten().map(|c| (c.id, c)).collect();
+        if children.iter().any(|c| old.get(&c.id).is_none_or(|was| *was != c)) {
+            return Err(EngineError::Other(STOP_EDITING_OPACITY_MASK.into()));
+        }
+    }
+    Ok(())
 }
 
 /// Mask art made of `children`: a plain group, so the mask keeps one art node. Editing spreads it
@@ -108,6 +148,7 @@ fn is_mask_group(n: &Node) -> bool {
         && n.has_default_transparency()
         && n.appearance.items.is_empty()
         && n.appearance.effects.is_empty()
+        && n.extras().wrap.is_none()
 }
 
 /// The objects mask art is made of: the members of a [`mask_group`], else the art itself.
@@ -185,12 +226,13 @@ pub(crate) fn begin(d: &mut Document, sel: &mut Selection, id: NodeId) -> Result
     let layer = d.add_layer(Some(MASK_EDIT_LAYER));
     let parts = mask_parts(&art);
     let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        // Fresh ids: copies of a masked object share the ids inside their mask art.
-        let copy = d.reid(part);
+    for mut copy in d.reid_stored_parts(&parts) {
+        // The mask may have been turned with its object: the connectors stay as the mask draws them.
+        copy.keep_connector_routes();
+        // Fresh IDs keep separate instances of mask art independent.
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
     }
-    // Copied type whose layout caches `reid` dropped has them again.
+    // Type that the mask holds without its layout gets it.
     super::typecmd::refresh_bounds_of(d, &ids);
     d.mask_edit = Some(MaskEdit { object: id, layer });
     sel.set(ids);
@@ -227,7 +269,7 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
 /// also ends View Opacity Mask).
 pub(crate) fn show_editing(s: &mut Session, layer: Option<NodeId>) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = layer;
+    st.choose_isolation(layer);
     st.active_layer = layer.or_else(|| st.doc.default_layer());
     if layer.is_none() {
         st.mask_view = None;
@@ -255,31 +297,46 @@ pub(crate) fn follow_history(st: &mut crate::DocState, was: Option<NodeId>) {
     }
 }
 
-/// Write the editing layer's art into the object's mask (called after every edit). Leaves the
-/// mode when the object or the layer is gone (e.g. deleted).
-pub(crate) fn sync(d: &mut Document) {
+/// Close a mask editor whose host, mask or editing layer was removed by the current edit.
+pub(crate) fn discard_invalid_editor(d: &mut Document) {
     let Some(me) = d.mask_edit else { return };
+    if d.node(me.layer).and_then(Node::children).is_none() || d.node(me.object).is_none_or(|n| n.extras().mask.is_none()) {
+        d.mask_edit = None;
+        let _ = d.remove_edit_layer(me.layer);
+    }
+}
+
+/// Write the editing layer's art into the object's mask (called after every edit). Leaves the
+/// mode when the object or the layer is gone (e.g. deleted). Returns whether mask art changed.
+pub(crate) fn sync(d: &mut Document) -> bool {
+    discard_invalid_editor(d);
+    let Some(me) = d.mask_edit else { return false };
     // The layer's art: ruler guides on it are not part of the mask.
     let art: Option<Vec<Arc<Node>>> =
         d.node(me.layer).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect());
-    let (Some(art), true) = (art, d.node(me.object).is_some_and(|n| n.extras().mask.is_some())) else {
-        d.mask_edit = None;
-        let _ = d.remove_edit_layer(me.layer);
-        return;
-    };
+    let stored = d.node(me.object).and_then(|n| n.extras().mask.as_deref());
+    let (Some(art), Some(stored)) = (art, stored) else { return false };
     let new_art = match art.as_slice() {
+        [one] if Arc::ptr_eq(&stored.art, one) => return false,
         [one] => one.clone(),
         // Several objects (or none): a group, so the mask keeps one art node.
-        many => Arc::new(mask_group(many.to_vec())),
+        many => {
+            if is_mask_group(&stored.art)
+                && stored
+                    .art
+                    .children()
+                    .is_some_and(|children| children.len() == many.len() && children.iter().zip(many).all(|(a, b)| Arc::ptr_eq(a, b)))
+            {
+                return false;
+            }
+            Arc::new(mask_group(art))
+        }
     };
-    if let Some(m) = d.node(me.object).and_then(|n| n.extras().mask.as_ref())
-        && Arc::ptr_eq(&m.art, &new_art)
-    {
-        return;
-    }
     if let Some(m) = d.node_mut(me.object).and_then(|n| n.extras_if_any().and_then(|e| e.mask.as_mut())) {
         m.art = new_art;
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -310,7 +367,7 @@ mod tests {
         // Rendered: the object shows through the moved mask; the mask art itself isn't painted
         // (the ellipse pokes out of the object at x = 210).
         let doc = s.doc().unwrap().doc.clone();
-        let img = vectorcraft_render::Renderer::new().render(&doc, 300, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+        let img = vectorcraft_render::Renderer::new().render(&doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
         assert!(img.pixel(100, 100)[3] > 200);
         assert_eq!(img.pixel(25, 100)[3], 0);
         assert_eq!(img.pixel(212, 170)[3], 0);

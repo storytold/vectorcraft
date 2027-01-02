@@ -1,0 +1,1 @@
+Where the window shows the tool cursors as cursor images, each image is cut down to its drawing, with the click point on the same pixel of it. On Windows at 100% display scale the Pen's cursor image is 24 by 22 pixels instead of 49 by 49, and the Eyedropper's is 24 by 24 instead of 49 by 49. The pointers keep the size they are drawn at.

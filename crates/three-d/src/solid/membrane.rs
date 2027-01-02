@@ -3,6 +3,7 @@ use std::cell::Cell;
 use super::build::segment_distance;
 use super::rings::{MAX_PLANE_POINTS, TOO_COMPLEX_SURFACE, left, rings, signed_area};
 use super::{FillRule, PathData, Point, Rect, Vec2};
+use crate::work::{charge, spend_boolean_work, spend_geometry_work};
 
 /// Most entries the edge index of one inflated shape holds: one for each bucket an edge's bounds
 /// cover (64 MiB).
@@ -74,6 +75,7 @@ impl Edges {
         if entries > MAX_EDGE_ENTRIES {
             return Err(TOO_COMPLEX_SURFACE.into());
         }
+        charge(entries)?;
         for (k, e) in edges.iter().enumerate() {
             let ((i0, i1), (j0, j1)) = spans(e);
             for j in j0..=j1 {
@@ -97,12 +99,24 @@ impl Edges {
     }
 
     /// Count `amount` more work; `false` once the budget is spent, when the work is not to be done.
+    /// Work that does not fit the steps left for all geometry ([`spend_geometry_work`]) spends it.
     pub(super) fn charge(&self, amount: usize) -> bool {
         if self.spent() {
             return false;
         }
-        self.work.set(self.work.get().saturating_add(amount));
+        let total = if spend_geometry_work(amount) { self.work.get().saturating_add(amount) } else { usize::MAX };
+        self.work.set(total);
         !self.spent()
+    }
+
+    /// Count one sweep of the solver over `nodes` nodes among the steps left for all geometry. It is
+    /// not counted against the index's own budget, but one that does not fit spends that too.
+    fn charge_sweep(&self, nodes: usize) -> bool {
+        let fits = spend_geometry_work(nodes);
+        if !fits {
+            self.work.set(usize::MAX);
+        }
+        fits
     }
 
     /// The edges filed in bucket (`i`, `j`), counted as work; none once the budget is spent.
@@ -128,6 +142,27 @@ impl Edges {
                 })
             })
         }
+    }
+
+    /// The edge that both `a` and `b` lie on within `tolerance`: its index, counted through the
+    /// rings in order, and how far along it `a` and `b` lie (0 at its start, 1 at its end). Only the
+    /// bucket of the midpoint of `a` and `b` is looked in, and each edge looked at takes one from
+    /// `work`, which is not counted against the index's own budget: `None` once `work` is spent.
+    pub(super) fn holding(&self, a: Point, b: Point, tolerance: f64, work: &mut usize) -> Option<(usize, f64, f64)> {
+        let m = a.midpoint(b);
+        let (i, j) = (self.cell(m.x, self.origin.x), self.cell(m.y, self.origin.y));
+        let bucket = self.buckets.get((j * self.n as isize + i) as usize)?;
+        for k in bucket {
+            *work = work.checked_sub(1)?;
+            let Some(&(p, q)) = self.edges.get(*k as usize) else { continue };
+            let d = q - p;
+            if d.hypot2() < 1e-18 || segment_distance(a, p, q) > tolerance || segment_distance(b, p, q) > tolerance {
+                continue;
+            }
+            let along = |v: Point| ((v - p).dot(d) / d.hypot2()).clamp(0.0, 1.0);
+            return Some((*k as usize, along(a), along(b)));
+        }
+        None
     }
 
     /// Call `f` with each edge whose bounding box overlaps `r` (an edge in several of the
@@ -336,6 +371,9 @@ impl Membrane {
         let mut phi = vec![0.0; nx * ny];
         let tolerance = 1e-9 * step * step * (nx * ny) as f64;
         for _ in 0..2000 {
+            if !edges.charge_sweep(nx * ny) {
+                break;
+            }
             let mut change: f64 = 0.0;
             for k in 0..nx * ny {
                 if !inside[k] {
@@ -364,7 +402,6 @@ impl Membrane {
                 if inside[k] {
                     continue;
                 }
-                let d_out = edges.distance(node(i, j));
                 let mut slopes = vec![];
                 for (di, dj) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
                     let (ni, nj) = (i as isize + di, j as isize + dj);
@@ -375,6 +412,9 @@ impl Membrane {
                     slopes.push(phi[idx(ni as usize, nj as usize)] / d_in);
                 }
                 if !slopes.is_empty() {
+                    // Measured for these nodes alone: finding the edge nearest to a node far from a
+                    // small shape searches all of the shape's buckets.
+                    let d_out = edges.distance(node(i, j));
                     ext[k] = -d_out * slopes.iter().sum::<f64>() / slopes.len() as f64;
                 }
             }
@@ -461,18 +501,20 @@ pub(super) fn cell_triangles(pieces: &[Vec<Point>]) -> Option<Vec<[Point; 3]>> {
 pub(super) const MAX_MATERIAL_SEGMENTS: usize = 4_000_000;
 
 /// The part of `outline` (its rings, each with its bounds) inside `cell`, as rings (holes running
-/// the other way). Only the rings whose bounds meet the cell's go into the boolean.
-pub(super) fn material(outline: &[(Rect, vectorcraft_geom::SubPath)], cell: Rect) -> Option<Vec<Vec<Point>>> {
-    let r = PathData::single(vectorcraft_geom::SubPath::polyline(
+/// the other way). Only the rings whose bounds meet the cell's go into the boolean, which counts its
+/// steps before it is done ([`spend_boolean_work`]): `None` when they do not fit those left.
+pub(super) fn material(outline: &[(Rect, craft_geom::SubPath)], cell: Rect) -> Option<Vec<Vec<Point>>> {
+    let r = PathData::single(craft_geom::SubPath::polyline(
         &[Point::new(cell.x0, cell.y0), Point::new(cell.x1, cell.y0), Point::new(cell.x1, cell.y1), Point::new(cell.x0, cell.y1)],
         true,
     ));
     let near = PathData::new(
         outline.iter().filter(|(b, _)| b.x0 <= cell.x1 && cell.x0 <= b.x1 && b.y0 <= cell.y1 && cell.y0 <= b.y1).map(|(_, s)| s.clone()).collect(),
     );
+    if !spend_boolean_work([&r, &near]) {
+        return None;
+    }
     let rule = FillRule::NonZero;
-    let part =
-        vectorcraft_pathops::try_boolean(&r, rule, &near, rule, vectorcraft_pathops::BoolOp::Intersect, vectorcraft_pathops::DEFAULT_PRECISION)
-            .ok()?;
+    let part = craft_pathops::try_boolean(&r, rule, &near, rule, craft_pathops::BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION).ok()?;
     rings(&part, rule, cell.width(), MAX_PLANE_POINTS).ok()
 }

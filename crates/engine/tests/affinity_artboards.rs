@@ -90,7 +90,10 @@ fn nested_boards_keep_order_and_negative_origins_at_document_resolution() {
         assert_eq!(boards[2].rect, Rect::new(75.0, 0.0, 95.0, 40.0));
         let reopened = vectorcraft_format::load_file(&vectorcraft_format::save_file(&loaded.doc)).unwrap();
         assert_eq!(reopened.doc.artboards, loaded.doc.artboards);
-        assert_eq!(reopened.doc.layers, loaded.doc.layers);
+        // Opening puts each clipping path on top of its clip's art, marked.
+        let mut opened = loaded.doc.clone();
+        opened.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        assert_eq!(reopened.doc.layers, opened.layers);
     }
 }
 
@@ -149,9 +152,9 @@ fn several_spreads_preserve_each_board_and_leave_room_between_spreads() {
 /// Coordinate fields use setProps rather than the drag tool's artboard.move command.
 #[test]
 fn coordinate_edits_move_imported_clipping_groups_and_undo_together() {
+    use craft_geom::Vec2;
     use serde_json::json;
     use vectorcraft_engine::Session;
-    use vectorcraft_geom::Vec2;
 
     for current in [false, true] {
         let child = shape(20, "Oversized", false, false, [-10.0, -10.0, 110.0, 70.0], IDENTITY, vec![]);

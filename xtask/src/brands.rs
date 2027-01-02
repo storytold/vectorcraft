@@ -20,6 +20,8 @@ use std::path::Path;
 const DENY: &[&str] = &[
     "adobe",
     "illustrator",
+    "coreldraw",
+    "corel",
     "photoshop",
     "acrobat",
     "indesign",
@@ -112,7 +114,11 @@ fn kind_of(path: &str) -> Option<Kind> {
 fn is_test_path(path: &str) -> bool {
     let mut parts = path.split('/').rev();
     let file = parts.next().unwrap_or_default();
-    file == "tests.rs" || file.starts_with("tests_") || file.ends_with("_tests.rs") || parts.any(|d| d == "tests" || d == "benches")
+    file == "tests.rs"
+        || file.starts_with("tests_")
+        || file.ends_with("_tests.rs")
+        || parts.any(|d| d == "tests" || d == "benches")
+        || ["crates/engine-test", "crates/ui-egui-tests-", "crates/ui-egui/src/testing"].iter().any(|start| path.starts_with(start))
 }
 
 /// (line, term, line text) for each denied name on the lines `keep` selects, but those marked
@@ -341,6 +347,9 @@ line Pantone"; }
         assert_eq!(terms_in("Adobe's app", DENY), ["adobe"]);
         assert_eq!(terms_in("an ILLUSTRATOR-style UI", DENY), ["illustrator"]);
         assert!(terms_in("illustrators illustration copyAicb aicbMode", DENY).is_empty());
+        assert_eq!(terms_in("a CorelDRAW drawing", DENY), ["coreldraw"]);
+        assert_eq!(terms_in("application/vnd.corel-draw", DENY), ["corel"]);
+        assert!(terms_in("wCorel3Dict corels", DENY).is_empty());
     }
 
     #[test]
@@ -366,6 +375,10 @@ line Pantone"; }
         assert_eq!(kind_of("crates/tools/src/text_tests.rs"), None);
         assert_eq!(kind_of("crates/color/src/cms/tests.rs"), None);
         assert_eq!(kind_of("crates/engine/tests/command_sweep.rs"), None);
+        assert_eq!(kind_of("crates/engine-tests-draw/src/cmd/align.rs"), None);
+        assert_eq!(kind_of("crates/ui-egui-tests-dialogs/src/dialogs/relink.rs"), None);
+        assert_eq!(kind_of("crates/ui-egui/src/testing/synthetic.rs"), None);
+        assert_eq!(kind_of("crates/ui-egui/src/dialogs/relink.rs"), Some(Kind::Rust));
         assert_eq!(kind_of(SELF), None);
         assert_eq!(kind_of("crates/ui-egui/Cargo.toml"), Some(Kind::Manifest));
         assert_eq!(kind_of("docs/brand/LICENSE-brand.txt"), Some(Kind::Text));

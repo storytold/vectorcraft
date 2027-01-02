@@ -1,0 +1,43 @@
+name: Nightly macOS build
+
+# Builds the unsigned native VectorCraft Nightly (packaging/macos/nightly.sh) on a hosted
+# macOS runner and checks the archive as the Launcher unpacks it, ending with the bundle's version
+# query (packaging/macos/nightly-verify.sh --expect unsigned). No secrets and no environment: the real
+# Nightly is signed and notarized by the shared release-ref signer (craft-common-actions), which calls
+# packaging/macos/nightly-sign.sh.
+on:
+  # macOS runners are shared with release builds and have a monthly minute cap: pull requests run
+  # this only when the `full-ci` label is added (start-ci.yml), never by changed paths. After a new
+  # push, remove the label and add it again.
+  pull_request:
+    types: [synchronize, labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A push, or adding `full-ci` again, cancels the pull request's older run. Any other label gets a
+# group of its own, so it never cancels a real build.
+concurrency:
+  group: nightly-macos-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'full-ci') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Lets a pull request's build start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+    with:
+      labels: '["full-ci"]'
+
+  build:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
+    uses: storytold/craft-common-actions/.github/workflows/nightly-macos.yml@main
+    with:
+      app-name: vectorcraft
+      # The release's pin (release.yml craft-fonts-ref), so the bundle's notices match a shipped build.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      timeout-minutes: 180

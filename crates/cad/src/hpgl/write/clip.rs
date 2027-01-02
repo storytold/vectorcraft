@@ -1,7 +1,7 @@
 //! Polylines cut by a region: each segment is split where it crosses the region's edges, and the
 //! pieces whose middle lies inside are kept, joined where they meet.
 
-use vectorcraft_geom::{FillRule, Point, Rect};
+use craft_geom::{FillRule, Point, Rect};
 
 /// A clipping region: closed rings (each closes implicitly) and the rule that decides inside.
 pub(super) struct Region {
@@ -16,6 +16,11 @@ impl Region {
         let rings: Vec<Vec<Point>> = rings.into_iter().filter(|r| r.len() >= 3).collect();
         let bounds = rings.iter().flatten().fold(None, |b: Option<Rect>, p| Some(b.map_or(Rect::from_points(*p, *p), |b| b.union_pt(*p))))?;
         Some(Self { rings, rule, bounds })
+    }
+
+    /// The part of `r` that the region's box holds; `None` when they do not meet.
+    pub fn cut_box(&self, r: Rect) -> Option<Rect> {
+        overlaps(r, self.bounds).then(|| r.intersect(self.bounds))
     }
 
     /// The edges this region has, which [`Region::cut`] tests each segment against.

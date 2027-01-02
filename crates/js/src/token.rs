@@ -210,12 +210,22 @@ pub enum Punct {
     ColonColon,
     /// `@`, read only with [`crate::Options::e4x`].
     At,
+    /// `=>`, read only with [`crate::Options::es2015`].
+    Arrow,
+    /// `...`, read only with [`crate::Options::es2015`].
+    Ellipsis,
+    /// `?.` not followed by a decimal digit (ECMA-262 2020 section 11.7), read only with
+    /// [`crate::Options::es2015`].
+    QuestionDot,
+    /// `??`, read only with [`crate::Options::es2015`].
+    QuestionQuestion,
 }
 
 impl Punct {
     /// Punctuators by spelling, longest first, so the first that matches is the longest.
     pub(crate) const ALL: &'static [(&'static str, Punct)] = &[
         (">>>=", Punct::UShrEq),
+        ("...", Punct::Ellipsis),
         ("===", Punct::EqEqEq),
         ("!==", Punct::NotEqEq),
         (">>>", Punct::UShr),
@@ -223,6 +233,7 @@ impl Punct {
         (">>=", Punct::ShrEq),
         ("<=", Punct::LtEq),
         (">=", Punct::GtEq),
+        ("=>", Punct::Arrow),
         ("==", Punct::EqEq),
         ("!=", Punct::NotEq),
         ("++", Punct::PlusPlus),
@@ -239,6 +250,8 @@ impl Punct {
         ("|=", Punct::PipeEq),
         ("^=", Punct::CaretEq),
         ("/=", Punct::SlashEq),
+        ("??", Punct::QuestionQuestion),
+        ("?.", Punct::QuestionDot),
         ("..", Punct::DotDot),
         ("::", Punct::ColonColon),
         ("@", Punct::At),
@@ -275,10 +288,13 @@ impl Punct {
 
 /// A preprocessor line's directive: `#include`, `#includepath`, `#script`, `#strict`, `#target`
 /// and `#targetengine`, as the public JavaScript Tools Guide lists them
-/// (<https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/>).
-/// Only the names are taken from it.
+/// (<https://extendscript.docsforadobe.dev/extendscript-tools-features/preprocessor-directives/>),
+/// and `#engine`, as an earlier scripting reference lists it, on page 321
+/// (<https://web.archive.org/web/20211230134545/https://www.adobe.com/content/dam/acom/en/devnet/illustrator/pdf/AICS2-JavaScriptGuide.pdf>).
+/// Only the names are taken from them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DirectiveName {
+    Engine,
     Include,
     IncludePath,
     Script,
@@ -288,21 +304,25 @@ pub enum DirectiveName {
 }
 
 impl DirectiveName {
+    /// Every directive a preprocessor line can name.
+    pub const ALL: [DirectiveName; 7] = [
+        DirectiveName::Engine,
+        DirectiveName::Include,
+        DirectiveName::IncludePath,
+        DirectiveName::Script,
+        DirectiveName::Strict,
+        DirectiveName::Target,
+        DirectiveName::TargetEngine,
+    ];
+
     /// The directive named `name`, compared without case.
     pub fn from_name(name: &str) -> Option<DirectiveName> {
-        const NAMES: [(&str, DirectiveName); 6] = [
-            ("include", DirectiveName::Include),
-            ("includepath", DirectiveName::IncludePath),
-            ("script", DirectiveName::Script),
-            ("strict", DirectiveName::Strict),
-            ("target", DirectiveName::Target),
-            ("targetengine", DirectiveName::TargetEngine),
-        ];
-        NAMES.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, d)| *d)
+        DirectiveName::ALL.into_iter().find(|d| d.as_str().eq_ignore_ascii_case(name))
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            DirectiveName::Engine => "engine",
             DirectiveName::Include => "include",
             DirectiveName::IncludePath => "includepath",
             DirectiveName::Script => "script",
@@ -317,7 +337,7 @@ impl DirectiveName {
 /// that names a directive. It is read and kept, never run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Directive {
-    /// The directive, when the name is one of the six (`#name` lines with another name are kept
+    /// The directive, when the name is one of the seven (`#name` lines with another name are kept
     /// with `None`).
     pub known: Option<DirectiveName>,
     /// The name as written.
@@ -352,6 +372,15 @@ pub enum TokenKind {
     Directive(Directive),
     /// An XML or XMLList literal; the tokens of its embedded expressions follow it.
     XmlLiteral,
+    /// A piece of a template literal (read only with [`crate::Options::es2015`]): from its
+    /// backtick, or from the `}` that ends a substitution, to the next `${` or the closing
+    /// backtick (`tail`). `cooked` is the text with its escapes read and `raw` the text as written,
+    /// both with each CR LF and each CR read as a line feed; U+2028 and U+2029 stay as written.
+    Template {
+        cooked: Vec<u16>,
+        raw: Vec<u16>,
+        tail: bool,
+    },
 }
 
 /// A token, with where it is and the facts the grammar's rules need about it.

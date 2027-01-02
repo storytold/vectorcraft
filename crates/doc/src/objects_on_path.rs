@@ -14,10 +14,11 @@
 //! Behavior: <https://helpx.adobe.com/illustrator/using/objects-on-path.html>.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::{Affine, PathData, Point};
 
 use crate::blend::Spine;
 use crate::symbols::SymbolBoxes;
@@ -96,6 +97,13 @@ impl Member {
     pub fn new(n: &Node) -> Self {
         let frame = upright_frame(n);
         Self { id: n.id, frame, angle: x_angle(frame) }
+    }
+
+    /// Does the frame keep an area? [`place`] leaves an object whose frame is flattened to almost
+    /// none where it is.
+    pub fn has_area(&self) -> bool {
+        let det = self.frame.determinant();
+        det.is_finite() && det.abs() >= 1e-12
     }
 }
 
@@ -231,6 +239,11 @@ pub fn is_objects_on_path(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { .. }) && n.extras().objects_on_path.is_some()
 }
 
+/// The path of `n` when it is an Objects on Path group.
+pub fn guide_of(n: &Node) -> Option<NodeId> {
+    n.extras().objects_on_path.as_deref().filter(|_| is_objects_on_path(n)).map(|on_path| on_path.path)
+}
+
 /// The path of `n` if it is a path object an Objects on Path group can attach objects to: a path
 /// (not a guide) whose first subpath has a length ([`path_length`]).
 pub fn attachable_path(n: &Node) -> Option<&PathData> {
@@ -274,7 +287,7 @@ pub fn held(d: &Document, id: NodeId) -> Option<Held> {
     }
     for (depth, n) in chain.iter().enumerate().rev() {
         let Some(parent) = depth.checked_sub(1).and_then(|up| chain.get(up)) else { break };
-        if matches!(n.kind, NodeKind::Path { clipping: true, .. }) || (parent.clips() && path.get(depth) == Some(&0)) {
+        if matches!(n.kind, NodeKind::Path { clipping: true, .. }) || path.get(depth).is_some_and(|&i| parent.clipping_path_index() == Some(i)) {
             return Some(Held::Clipping);
         }
         if matches!(
@@ -341,8 +354,12 @@ impl Measured {
     }
     /// [`stops`] on this path.
     pub fn stops(&self, n: usize, spacing: Option<f64>, start: f64) -> Vec<(Point, f64)> {
+        self.iter_stops(n, spacing, start).collect()
+    }
+    /// The attachment positions in member order, without allocating a collection of positions.
+    pub fn iter_stops(&self, n: usize, spacing: Option<f64>, start: f64) -> impl Iterator<Item = (Point, f64)> + '_ {
         let (start, gap) = layout(self.len, self.closed, n, spacing, start);
-        (0..n).map(|i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i))).collect()
+        (0..n).map(move |i| self.spine.at_length(nth_length(self.len, self.closed, start, gap, i)))
     }
     /// [`stop`] on this path: `None` for an `i` of `n` or more.
     pub fn stop(&self, n: usize, spacing: Option<f64>, start: f64, i: usize) -> Option<(Point, f64)> {
@@ -425,13 +442,12 @@ fn tilt(rotate: f64) -> f64 {
 /// by `angle` (radians, the document's axes) instead of `m`'s angle: the frame's own scale, shear
 /// and reflection are kept. Symbol instances are measured by their art (`symbols`).
 fn placed_frame(n: &Node, symbols: &SymbolBoxes, m: &Member, pivot: u8, at: Point, angle: f64) -> Option<Affine> {
-    let det = m.frame.determinant();
-    if !det.is_finite() || det.abs() < 1e-12 || !at.x.is_finite() || !at.y.is_finite() || !angle.is_finite() || !m.angle.is_finite() {
+    if !m.has_area() || !at.x.is_finite() || !at.y.is_finite() || !angle.is_finite() || !m.angle.is_finite() {
         return None;
     }
     let mut local = n.clone();
     local.transform(m.frame.inverse(), false);
-    let q = vectorcraft_geom::reference_point(local.geometric_bounds_with(symbols)?, usize::from(pivot.min(8)));
+    let q = craft_geom::reference_point(local.geometric_bounds_with(symbols)?, usize::from(pivot.min(8)));
     let [a0, a1, a2, a3, _, _] = m.frame.as_coeffs();
     let shape = Affine::rotate(-m.angle) * Affine::new([a0, a1, a2, a3, 0.0, 0.0]);
     Some(Affine::translate(at.to_vec2()) * Affine::rotate(angle) * shape * Affine::translate(-q.to_vec2()))
@@ -491,10 +507,100 @@ pub fn place(g: &mut Node, symbols: &SymbolBoxes) -> bool {
     moved
 }
 
+/// Whether an object of the Objects on Path group `g` has other bounds with the boxes `now` than with `was`, as
+/// [`place`] measures it. That is so for an object with an instance of a symbol whose art changed its size, and
+/// for one with type that an inline graphic of such a symbol is in: the type is laid out for the new size, so
+/// it is compared with the object in `before`, the group with the type laid out for `was`.
+pub fn resized(g: &Node, before: Option<&Node>, was: &SymbolBoxes, now: &SymbolBoxes) -> bool {
+    let Some(rec) = g.extras().objects_on_path.as_deref() else { return false };
+    let frames = |rec: &ObjectsOnPath| -> HashMap<NodeId, Affine> { rec.members.iter().map(|m| (m.id, m.frame)).collect() };
+    let now_in = frames(rec);
+    // The objects in `before` with their frames, read when the first type with inline graphics is found.
+    let before: std::cell::LazyCell<HashMap<NodeId, (&Node, Affine)>, _> = std::cell::LazyCell::new(|| {
+        let Some((before, rec)) = before.and_then(|b| Some((b, b.extras().objects_on_path.as_deref()?))) else { return HashMap::new() };
+        let was_in = frames(rec);
+        before.children().into_iter().flatten().filter_map(|c| Some((c.id, (&**c, *was_in.get(&c.id)?)))).collect()
+    });
+    let holds = |n: &Node, found: fn(&NodeKind) -> bool| {
+        n.try_walk(&mut |n| if found(&n.kind) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+    };
+    let in_frame = |n: &Node, frame: Affine| {
+        let mut local = n.clone();
+        local.transform(frame.inverse(), false);
+        local
+    };
+    // Allow for rounding when the bounds are measured in different frames.
+    // Use the current frame's largest absolute linear coefficient, with a minimum of 1.0,
+    // to scale the local differences before applying the document-space tolerance.
+    let near = |a: Rect, b: Rect, at: Affine| {
+        let [a0, a1, a2, a3, _, _] = at.as_coeffs();
+        let scale = a0.abs().max(a1.abs()).max(a2.abs()).max(a3.abs()).max(1.0);
+        [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() * scale < 1e-6)
+    };
+    let laid_out_anew = |c: &Node, at: Affine| {
+        let (old, old_at) = *before.get(&c.id)?;
+        Some(!near(in_frame(old, old_at).geometric_bounds_with(was)?, in_frame(c, at).geometric_bounds_with(now)?, at))
+    };
+    let instance = |k: &NodeKind| matches!(k, NodeKind::SymbolInstance { .. });
+    let inline = |k: &NodeKind| matches!(k, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()));
+    g.children().into_iter().flatten().any(|c| {
+        let Some(&at) = now_in.get(&c.id) else { return false };
+        if holds(c, instance) {
+            let local = in_frame(c, at);
+            if local.geometric_bounds_with(was) != local.geometric_bounds_with(now) {
+                return true;
+            }
+        }
+        holds(c, inline) && laid_out_anew(c, at).unwrap_or(false)
+    })
+}
+
+/// Puts the objects of the Objects on Path group `group` back on its path ([`place`]), which has another route
+/// than in `old`. They are placed at the size the art is drawn at, which `actual` scales it to, with the
+/// distances along the path that they had there, and only those that move there change.
+pub fn place_along(old: &Node, group: &mut Node, symbols: &SymbolBoxes, actual: Affine) {
+    if actual == Affine::IDENTITY {
+        place(group, symbols);
+        return;
+    }
+    let mut drawn = group.clone();
+    drawn.transform(actual, false);
+    // Start and Space are distances along the path, which an uneven scale changes by the route they are on.
+    let mut old = old.clone();
+    old.transform(actual, false);
+    drawn.extras_mut().objects_on_path = old.extras().objects_on_path.clone();
+    // The frame of each object before it is placed. One that the record does not list joins it in its frame
+    // as drawn.
+    let mut was: HashMap<NodeId, Affine> = drawn.children().into_iter().flatten().map(|c| (c.id, Member::new(c).frame)).collect();
+    was.extend(drawn.extras().objects_on_path.iter().flat_map(|on_path| &on_path.members).map(|m| (m.id, m.frame)));
+    place(&mut drawn, symbols);
+    let Some(mut placed) = drawn.extras().objects_on_path.as_deref().cloned() else { return };
+    let inverse = actual.inverse();
+    let moves: HashMap<NodeId, Affine> = placed
+        .members
+        .iter()
+        .filter_map(|m| Some((m.id, m.frame, *was.get(&m.id)?)))
+        .filter(|(_, now, was)| now != was)
+        .map(|(id, now, was)| (id, inverse * now * was.inverse() * actual))
+        .collect();
+    for child in group.children_mut().into_iter().flatten() {
+        if let Some(by) = moves.get(&child.id) {
+            Arc::make_mut(child).transform(*by, false);
+        }
+    }
+    placed.transform(inverse, route_in(&drawn, placed.path).zip(route_in(group, placed.path)));
+    group.extras_mut().objects_on_path = Some(Box::new(placed));
+}
+
+/// The path of the child `guide` of `group`.
+fn route_in(group: &Node, guide: NodeId) -> Option<&PathData> {
+    group.children()?.iter().find(|c| c.id == guide)?.path_data()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::{Rect, shapes};
+    use craft_geom::shapes;
 
     fn rect(id: u64, r: Rect) -> Node {
         Node::path(NodeId(id), shapes::rectangle(r), Default::default())
@@ -632,7 +738,7 @@ mod tests {
     fn a_stretch_keeps_the_first_and_last_objects_where_it_takes_them() {
         // 100 pt to the right, then 100 pt down; twice as wide, the first part is 200 pt long.
         let points = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
-        let corner = PathData::single(vectorcraft_geom::SubPath::polyline(&points, false));
+        let corner = PathData::single(craft_geom::SubPath::polyline(&points, false));
         let stretch = Affine::scale_non_uniform(2.0, 1.0);
         let wide = corner.transformed(stretch);
         let (a, b) = (rect(2, Rect::new(0.0, 0.0, 10.0, 10.0)), rect(3, Rect::new(20.0, 0.0, 30.0, 10.0)));
@@ -688,7 +794,7 @@ mod tests {
     fn length_near_measures_along_the_path_and_past_its_ends() {
         // An L: 400 pt to the right, then 300 pt up.
         let points = [Point::new(0.0, 300.0), Point::new(400.0, 300.0), Point::new(400.0, 0.0)];
-        let l = PathData::single(vectorcraft_geom::SubPath::polyline(&points, false));
+        let l = PathData::single(craft_geom::SubPath::polyline(&points, false));
         let spine = Spine::new(&l).unwrap();
         assert!((spine.length_near(Point::new(300.0, 320.0), None) - 300.0).abs() < 1e-9);
         assert!((spine.length_near(Point::new(420.0, 100.0), None) - 600.0).abs() < 1e-9);
@@ -697,7 +803,7 @@ mod tests {
         // A path that turns back near its start: beyond its end, the pointer is nearer the first
         // segment than the last one, but on the line of the last one.
         let hook = [Point::new(0.0, 0.0), Point::new(200.0, 0.0), Point::new(200.0, 10.0), Point::new(100.0, 10.0)];
-        let hook = Spine::new(&PathData::single(vectorcraft_geom::SubPath::polyline(&hook, false))).unwrap();
+        let hook = Spine::new(&PathData::single(craft_geom::SubPath::polyline(&hook, false))).unwrap();
         assert!((hook.length_near(Point::new(80.0, 10.0), None) - 330.0).abs() < 1e-9);
         assert!((hook.length_near(Point::new(50.0, 10.0), None) - 360.0).abs() < 1e-9);
         let closed = Spine::new(&shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0))).unwrap();
@@ -708,7 +814,7 @@ mod tests {
     fn length_near_a_point_followed_stays_on_that_part_of_the_path() {
         // A narrow U, open on the left: its ends are 20 pt apart, 620 pt from each other along it.
         let u = [Point::new(0.0, 0.0), Point::new(300.0, 0.0), Point::new(300.0, 20.0), Point::new(0.0, 20.0)];
-        let u = Spine::new(&PathData::single(vectorcraft_geom::SubPath::polyline(&u, false))).unwrap();
+        let u = Spine::new(&PathData::single(craft_geom::SubPath::polyline(&u, false))).unwrap();
         assert!((u.length_near(Point::new(-26.0, 20.0), None) - 646.0).abs() < 1e-9, "beyond the end");
         // Nearer the first segment's line, the pointer stays beyond the end it was following.
         assert!((u.length_near(Point::new(-26.0, 8.0), None) + 26.0).abs() < 1e-9);

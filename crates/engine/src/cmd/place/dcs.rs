@@ -6,17 +6,48 @@
 //! opened or embedded (Embed, Place without Link): the image stays linked to its file, which the
 //! Links commands read again ([`raster`]).
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::swatch::Swatch;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::separated::PlateFile;
+use vectorcraft_doc::source::{Source, free_memory, need_memory};
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
+use vectorcraft_eps::{EpsFile, ReadError};
 
 use super::super::fileio::{self, RasterImage};
 use super::super::{EngineError, Result};
 
-/// The largest plate file read (bytes).
+/// The largest plate file read (bytes) without a look at the free memory ([`plate_limit`]).
 const MAX_PLATE_FILE: u64 = 1 << 30;
+
+#[cfg(not(test))]
+const fn max_plate_file() -> u64 {
+    MAX_PLATE_FILE
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_PLATE_FILE`] on this thread, for a test to lower.
+    pub(crate) static TEST_MAX_PLATE_FILE: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_PLATE_FILE) };
+}
+
+#[cfg(test)]
+fn max_plate_file() -> u64 {
+    TEST_MAX_PLATE_FILE.get()
+}
+
+/// The most bytes read of the plate file `name` of `size` bytes: [`MAX_PLATE_FILE`], or `size` when that is
+/// more and there is memory for it. The error says why it is not read.
+fn plate_limit(name: &str, size: u64) -> std::result::Result<u64, String> {
+    let most = max_plate_file();
+    if size <= most {
+        return Ok(most);
+    }
+    if cfg!(target_family = "wasm") || free_memory().is_none() {
+        return Err(format!("`{name}` is larger than {} MB", most >> 20));
+    }
+    need_memory(size).map(|()| size).map_err(|_| format!("there is not enough memory to read `{name}`"))
+}
 
 /// What refuses to open or embed a DCS file.
 pub(crate) const LINK_ONLY: &str = "DCS files can only be placed linked: use File › Place with Link on";
@@ -37,6 +68,19 @@ pub(crate) struct DcsArt {
 /// Is `bytes` a DCS file (an EPS file naming its plates)?
 pub(crate) fn is_dcs(bytes: &[u8]) -> bool {
     vectorcraft_eps::dcs::read(bytes).is_some()
+}
+
+/// [`is_dcs`] of `file`: of a file on disk, its headers are read. An error when they can't be.
+pub(super) fn file_is_dcs(file: Source<'_>) -> Result<bool> {
+    let Source::File(_) = file else { return Ok(is_dcs(file.head())) };
+    if !vectorcraft_pdf::is_postscript(file.head()) {
+        return Ok(false);
+    }
+    match EpsFile::open(file) {
+        Ok(eps) => Ok(eps.is_dcs()?),
+        Err(ReadError::Source(e)) => Err(e.into()),
+        Err(ReadError::File(_)) => Ok(false),
+    }
 }
 
 /// The most bytes read from the start of a file to look at its DCS header.
@@ -104,15 +148,31 @@ pub(crate) fn read(bytes: &[u8], path: Option<&str>) -> Result<DcsArt> {
     };
     let blob = ImageBlob::separated_tiff_clipped(&p.separated, p.ppi, &files, clip.as_ref())
         .ok_or_else(|| EngineError::Other("the plates can't be kept".into()))?;
-    let img = RasterImage { key: blob.content_key(), blob, width: p.separated.width, height: p.separated.height, ppi: p.ppi, clip };
+    let clip = clip.map(|path| (path, craft_geom::FillRule::NonZero));
+    let (width, height) = (p.separated.width, p.separated.height);
+    let img = RasterImage {
+        key: blob.content_key(),
+        blob,
+        width,
+        height,
+        ppi: p.ppi,
+        clip,
+        note: None,
+        icc_left_out: false,
+        untagged: false,
+        embedded_profile: None,
+        gray: false,
+    };
     let spots = p.separated.spots().map(|s| (s.name.clone(), s.cmyk)).collect();
     Ok(DcsArt { img, xf: p.xf, page: p.page, clip: p.clip, spots, warnings: p.warnings })
 }
 
 /// A linked file's image, as the Links commands read it again: a DCS file's plates
-/// ([`read`]), else the image file ([`fileio::raster_image`]).
-pub(crate) fn raster(bytes: &[u8], path: Option<&str>) -> Result<RasterImage> {
-    if is_dcs(bytes) { read(bytes, path).map(|a| a.img) } else { fileio::raster_image(bytes) }
+/// ([`read`]), else the image file ([`fileio::raster_image`]). An image that keeps its file's bytes
+/// holds the buffer of a file the caller shares.
+pub(crate) fn raster<'a>(file: impl Into<fileio::FileBytes<'a>>, path: Option<&str>) -> Result<RasterImage> {
+    let file = file.into();
+    if is_dcs(file.bytes()) { read(file.bytes(), path).map(|a| a.img) } else { file.raster_image() }
 }
 
 /// The path of the plate file a DCS file at `main` names `name`: the file of that name (its last
@@ -135,24 +195,116 @@ pub(crate) fn plate_file_path(main: &str, name: &str) -> Option<String> {
 /// The plate file a DCS file at `main` names `name` ([`plate_path`]), noted in `files` as it is now.
 fn plate_file(main: Option<&str>, name: &str, files: &mut Vec<PlateFile>) -> std::result::Result<Vec<u8>, String> {
     let (path, base) = plate_path(main, name)?;
+    super::super::links::watch_output_file(&path);
     match fileio::file_stamp(&path) {
         None => Err(format!("`{base}` is not in the DCS file's folder")),
-        Some((size, _)) if size > MAX_PLATE_FILE => Err(format!("`{base}` is larger than {} MB", MAX_PLATE_FILE >> 20)),
         Some((size, modified)) => {
-            let bytes = fileio::read_file(&path).map_err(|e| e.to_string())?;
-            files.push(PlateFile { name: base, size, modified: modified.unwrap_or(0) });
+            let limit = plate_limit(&base, size).inspect_err(|_| super::super::links::watch_output_without_memory(&path))?;
+            let bytes = fileio::with_read_limit(usize::try_from(limit).unwrap_or(usize::MAX), || fileio::read_file(&path))
+                .inspect_err(|_| super::super::links::watch_output_read_failure(&path, limit))
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 != size || fileio::file_stamp(&path) != Some((size, modified)) {
+                return Err(format!("{base} changed while reading its plate"));
+            }
+            let hash = vectorcraft_doc::links::hash_bytes(&bytes);
+            super::super::links::watch_output_hash(&path, size, || hash.clone());
+            files.push(PlateFile { name: base, size, modified: modified.unwrap_or(0), hash: Some(hash) });
             Ok(bytes)
         }
     }
 }
 
-/// Whether one of `files`, the plate files of their own a separated image was read from
-/// ([`ImageBlob::plate_files`]), next to the DCS file at `main`, is gone or changed since.
-pub(crate) fn plate_files_changed(files: &[PlateFile], main: &str) -> bool {
-    files.iter().any(|f| {
-        let stamp = plate_path(Some(main), &f.name).ok().and_then(|(path, _)| fileio::file_stamp(&path));
-        stamp.is_none_or(|(size, modified)| size != f.size || modified.unwrap_or(0) != f.modified)
-    })
+/// The result of checking external plate files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlateComparison {
+    /// The file stamps and any hashes checked matched.
+    Unchanged,
+    /// A plate path was invalid, a file stamp was missing, or a checked value differed.
+    Changed,
+    /// A hash could not be read, and no change was found.
+    CouldNotRead,
+}
+
+/// Hashes read in the current scan interval, keyed by the resolved file and its metadata.
+pub(crate) type PlateFingerprints = std::collections::HashMap<(String, u64, Option<u64>), String>;
+
+/// Compare external plates next to the DCS file. The missing-link overlay only compares stamps.
+pub(crate) fn compare_plate_files(files: &[PlateFile], main: &str, compare_content: bool) -> PlateComparison {
+    compare_plate_files_with(files, main, compare_content, None)
+}
+
+/// Check current metadata even if a successful fingerprint can be reused.
+pub(crate) fn compare_plate_files_with(
+    files: &[PlateFile],
+    main: &str,
+    compare_content: bool,
+    mut fingerprints: Option<&mut PlateFingerprints>,
+) -> PlateComparison {
+    let mut result = PlateComparison::Unchanged;
+    for f in files {
+        let Ok((path, _)) = plate_path(Some(main), &f.name) else { return PlateComparison::Changed };
+        let Some((size, modified)) = fileio::file_stamp(&path) else { return PlateComparison::Changed };
+        if size != f.size || modified.unwrap_or(0) != f.modified {
+            return PlateComparison::Changed;
+        }
+        if compare_content && let Some(hash) = f.hash.as_deref() {
+            let matches = if let Some(cache) = fingerprints.as_deref_mut() {
+                let key = (path, size, modified);
+                if let Some(seen) = cache.get(&key) {
+                    Some(seen == hash)
+                } else {
+                    plate_hash(&key.0, size).map(|seen| {
+                        let matches = seen == hash;
+                        cache.insert(key, seen);
+                        matches
+                    })
+                }
+            } else {
+                plate_hash(&path, size).map(|seen| seen == hash)
+            };
+            match matches {
+                Some(false) => return PlateComparison::Changed,
+                Some(true) => {}
+                None => result = PlateComparison::CouldNotRead,
+            }
+        }
+    }
+    result
+}
+
+fn plate_hash(path: &str, size: u64) -> Option<String> {
+    #[cfg(test)]
+    if FingerprintFailure::blocked(path) {
+        return None;
+    }
+    fileio::hash_file(path, size)
+}
+
+/// Inject a fingerprint read failure for one fixture without changing its metadata.
+#[cfg(test)]
+pub(crate) struct FingerprintFailure(std::path::PathBuf);
+
+#[cfg(test)]
+static FAILED_FINGERPRINTS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+impl FingerprintFailure {
+    pub(crate) fn for_path(path: &str) -> Self {
+        let path = std::path::PathBuf::from(path);
+        FAILED_FINGERPRINTS.lock().unwrap().push(path.clone());
+        Self(path)
+    }
+
+    fn blocked(path: &str) -> bool {
+        FAILED_FINGERPRINTS.lock().unwrap().iter().any(|failed| failed.as_path() == std::path::Path::new(path))
+    }
+}
+
+#[cfg(test)]
+impl Drop for FingerprintFailure {
+    fn drop(&mut self) {
+        FAILED_FINGERPRINTS.lock().unwrap().retain(|failed| *failed != self.0);
+    }
 }
 
 /// Add `spots` to `d` as spot swatches, each whose name no swatch has, in its process equivalent.

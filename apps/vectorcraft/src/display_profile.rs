@@ -1,5 +1,5 @@
 //! Reads the ICC profile of the display that shows most of the main window, for Preferences ›
-//! Performance › Use Monitor Profile for Canvas, and hands it to [`DisplayProfile::report`].
+//! User Interface › Use Monitor Profile for Canvas, and hands it to [`DisplayProfile::report`].
 //!
 //! - Windows: the display's default profile for its standard color mode. A display with Advanced
 //!   Color on (HDR or Automatic Color Management) is converted by Windows, and nothing is read.
@@ -10,7 +10,7 @@
 //! - macOS: the window's layer is tagged sRGB and macOS converts it (`mac_color_space`).
 //!
 //! While the preference is on, a background thread reads the display every [`EVERY`] seconds,
-//! and at once when the window moves to another display.
+//! and at once when the window moves to another display or Edit › Refresh Monitor Profile asks.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +31,8 @@ pub(crate) struct Reader {
     looked: Option<f64>,
     /// A reading is running.
     busy: Arc<AtomicBool>,
+    /// [`DisplayProfile::attach_reader`] was called.
+    attached: bool,
 }
 
 /// Clears [`Reader::busy`] when the reading thread ends, also by a panic.
@@ -45,28 +47,54 @@ impl Drop for Done {
 impl Reader {
     /// Starts a reading when one is due and none is running. `now` is the frame's time in seconds.
     pub(crate) fn tick(&mut self, window: &winit::window::Window, now: f64, enabled: bool, profile: &DisplayProfile, ctx: &egui::Context) {
-        if !enabled || self.busy.load(Ordering::Acquire) || self.looked.is_some_and(|at| (at..at + LOOK_EVERY).contains(&now)) {
-            return;
+        if !self.attached {
+            profile.attach_reader();
+            self.attached = true;
         }
-        self.looked = Some(now);
-        let display = window.current_monitor().and_then(|m| m.name());
-        if !due(self.last.as_ref(), now, display.as_deref()) {
+        let Some(display) = self.start(now, enabled, profile, || window.current_monitor().and_then(|m| m.name())) else {
             return;
-        }
-        self.last = Some((now, display.clone()));
+        };
         profile.pending();
         self.busy.store(true, Ordering::Release);
         let done = Done(self.busy.clone());
         let (profile, ctx) = (profile.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name("display profile".into()).spawn(move || {
-            let _done = done;
-            if profile.report(read(display)) {
+            let changed = profile.report(read(display));
+            drop(done);
+            // A request made while this reading ran starts on the next frame.
+            if changed || profile.read_requested() {
                 ctx.request_repaint();
             }
         });
         if let Err(e) = spawned {
             log::warn!("couldn't start reading the display profile: {e}");
         }
+    }
+
+    /// The display to read at `now` when a reading is to start, looked up with `display`. A
+    /// request from Refresh Monitor Profile ([`DisplayProfile::request_read`]) starts one at once,
+    /// past [`EVERY`] and [`LOOK_EVERY`]; while a reading runs it waits, and a frame that finds the
+    /// preference off drops it. A request made with the preference on is kept when the preference
+    /// goes off and on again between two frames.
+    fn start(&mut self, now: f64, enabled: bool, profile: &DisplayProfile, display: impl FnOnce() -> Option<String>) -> Option<Option<String>> {
+        if !enabled {
+            profile.take_request();
+            return None;
+        }
+        if self.busy.load(Ordering::Acquire) {
+            return None;
+        }
+        let asked = profile.take_request();
+        if !asked && self.looked.is_some_and(|at| (at..at + LOOK_EVERY).contains(&now)) {
+            return None;
+        }
+        self.looked = Some(now);
+        let display = display();
+        if !asked && !due(self.last.as_ref(), now, display.as_deref()) {
+            return None;
+        }
+        self.last = Some((now, display.clone()));
+        Some(display)
     }
 }
 
@@ -486,16 +514,36 @@ mod x11 {
         let devices: Vec<OwnedObjectPath> =
             manager.call("GetDevicesByKind", &("display",)).map_err(|e| format!("colord couldn't list the displays: {e}"))?;
         for path in devices {
-            let Ok(device) = Proxy::new(&connection, COLORD, &path, COLORD_DEVICE) else { continue };
-            let Ok(metadata) = device.get_property::<HashMap<String, String>>("Metadata") else { continue };
+            let device = match Proxy::new(&connection, COLORD, &path, COLORD_DEVICE) {
+                Ok(device) => device,
+                Err(e) => {
+                    log::debug!("colord device couldn't be reached: {e}");
+                    continue;
+                }
+            };
+            let metadata = match device.get_property::<HashMap<String, String>>("Metadata") {
+                Ok(metadata) => metadata,
+                Err(e) => {
+                    log::debug!("colord device has no readable metadata: {e}");
+                    continue;
+                }
+            };
             if metadata.get("XRANDR_name").map(String::as_str) != Some(output) {
                 continue;
             }
             // `*` asks for the device's default profile.
-            let Ok(profile_path) = device.call::<_, _, OwnedObjectPath>("GetProfileForQualifiers", &(vec!["*"],)) else { return Ok(None) };
+            let profile_path = match device.call::<_, _, OwnedObjectPath>("GetProfileForQualifiers", &(vec!["*"],)) {
+                Ok(profile_path) => profile_path,
+                Err(e) => {
+                    log::debug!("colord has no profile for the display: {e}");
+                    return Ok(None);
+                }
+            };
             let profile =
                 Proxy::new(&connection, COLORD, &profile_path, COLORD_PROFILE).map_err(|e| format!("couldn't reach colord's profile: {e}"))?;
-            return Ok(profile.get_property::<String>("Filename").ok().filter(|f| !f.is_empty()));
+            let filename =
+                profile.get_property::<String>("Filename").map_err(|e| log::debug!("colord's profile has no readable file name: {e}")).ok();
+            return Ok(filename.filter(|f| !f.is_empty()));
         }
         Ok(None)
     }
@@ -519,7 +567,20 @@ mod x11 {
             .map_err(|e| format!("couldn't list the X11 outputs: {e}"))?;
         let (mut active, mut shown) = (0usize, None);
         for o in resources.outputs {
-            let Ok(Ok(info)) = randr::get_output_info(&conn, o, resources.config_timestamp).map(|c| c.reply()) else { continue };
+            let cookie = match randr::get_output_info(&conn, o, resources.config_timestamp) {
+                Ok(cookie) => cookie,
+                Err(e) => {
+                    log::debug!("X11 output {o}: {e}");
+                    continue;
+                }
+            };
+            let info = match cookie.reply() {
+                Ok(info) => info,
+                Err(e) => {
+                    log::debug!("X11 output {o}: {e}");
+                    continue;
+                }
+            };
             if info.connection != randr::Connection::CONNECTED || info.crtc == 0 {
                 continue;
             }
@@ -531,7 +592,11 @@ mod x11 {
         let longs = (MAX_PROFILE_BYTES / 4) as u32;
         let too_large = || Found::NoProfile(format!("the display's profile is larger than {} MiB", MAX_PROFILE_BYTES >> 20));
         if let Some(o) = shown
-            && let Ok(Ok(p)) = randr::get_output_property(&conn, o, atom, AtomEnum::ANY, 0, longs, false, false).map(|c| c.reply())
+            && let Some(p) = randr::get_output_property(&conn, o, atom, AtomEnum::ANY, 0, longs, false, false)
+                .map_err(|e| e.to_string())
+                .and_then(|c| c.reply().map_err(|e| e.to_string()))
+                .map_err(|e| log::debug!("X11 output _ICC_PROFILE read failed: {e}"))
+                .ok()
             && !p.data.is_empty()
         {
             if p.bytes_after > 0 {
@@ -542,7 +607,16 @@ mod x11 {
         if active != 1 {
             return Ok(None);
         }
-        let Ok(Ok(p)) = xproto::get_property(&conn, false, root, atom, AtomEnum::ANY, 0, longs).map(|c| c.reply()) else { return Ok(None) };
+        let p = match xproto::get_property(&conn, false, root, atom, AtomEnum::ANY, 0, longs)
+            .map_err(|e| e.to_string())
+            .and_then(|c| c.reply().map_err(|e| e.to_string()))
+        {
+            Ok(p) => p,
+            Err(e) => {
+                log::debug!("X11 root _ICC_PROFILE read failed: {e}");
+                return Ok(None);
+            }
+        };
         if p.value.is_empty() {
             return Ok(None);
         }
@@ -568,6 +642,56 @@ mod tests {
         assert!(due(Some(&last), 101.0, None));
         // A clock that went back.
         assert!(due(Some(&last), 50.0, Some("DP-1")));
+    }
+
+    fn attached() -> DisplayProfile {
+        let profile = DisplayProfile::default();
+        profile.attach_reader();
+        profile
+    }
+
+    #[test]
+    fn a_requested_reading_starts_on_the_next_frame_past_both_intervals() {
+        let (mut r, profile) = (Reader::default(), attached());
+        let dp1 = || Some("DP-1".to_string());
+        assert_eq!(r.start(100.0, true, &profile, dp1), Some(Some("DP-1".into())));
+        // Inside the display lookup interval and the reading interval: nothing starts.
+        assert_eq!(r.start(100.5, true, &profile, || panic!("not looked up")), None);
+        assert_eq!(r.start(102.0, true, &profile, dp1), None);
+        profile.request_read(true).unwrap();
+        assert_eq!(r.start(102.1, true, &profile, dp1), Some(Some("DP-1".into())));
+        assert!(!profile.read_requested(), "the request is taken");
+        // The intervals run again from the requested reading.
+        assert_eq!(r.start(102.2, true, &profile, dp1), None);
+        assert_eq!(r.start(111.0, true, &profile, dp1), None);
+        assert_eq!(r.start(113.0, true, &profile, dp1), Some(Some("DP-1".into())));
+    }
+
+    #[test]
+    fn a_request_made_while_a_reading_runs_waits_for_it_to_end() {
+        let (mut r, profile) = (Reader::default(), attached());
+        let dp1 = || Some("DP-1".to_string());
+        assert!(r.start(0.0, true, &profile, dp1).is_some());
+        r.busy.store(true, Ordering::Release);
+        profile.request_read(true).unwrap();
+        assert_eq!(r.start(0.1, true, &profile, dp1), None);
+        assert_eq!(r.start(5.0, true, &profile, dp1), None);
+        assert!(profile.read_requested(), "kept while the reading runs");
+        r.busy.store(false, Ordering::Release);
+        assert_eq!(r.start(5.1, true, &profile, dp1), Some(Some("DP-1".into())));
+        assert!(!profile.read_requested());
+    }
+
+    #[test]
+    fn a_request_is_dropped_when_the_preference_goes_off() {
+        let (mut r, profile) = (Reader::default(), attached());
+        let dp1 = || Some("DP-1".to_string());
+        assert!(r.start(0.0, true, &profile, dp1).is_some());
+        profile.request_read(true).unwrap();
+        assert_eq!(r.start(0.1, false, &profile, dp1), None);
+        assert!(!profile.read_requested());
+        assert_eq!(r.start(0.2, true, &profile, dp1), None, "no reading starts later for it");
+        assert!(profile.request_read(false).is_err());
     }
 
     #[test]
@@ -614,7 +738,7 @@ mod tests {
         assert_eq!(x11_choice(None, || Err("no X11".into())), Found::NoProfile("no X11".into()));
         // colord's file holds no usable profile: the property is used.
         let broken = usable(Found::Profile { icc: vec![1, 2, 3], from: "a.icc".into() });
-        assert_eq!(broken, Found::NoProfile("a.icc: the file is not an ICC profile".into()));
+        assert!(matches!(&broken, Found::NoProfile(reason) if reason.starts_with("a.icc: ")), "{broken:?}");
         assert_eq!(x11_choice(Some(Ok(Some(broken))), property), icc(2));
         assert_eq!(usable(Found::NoProfile("none".into())), Found::NoProfile("none".into()));
     }

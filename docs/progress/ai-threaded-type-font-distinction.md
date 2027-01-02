@@ -1,0 +1,1 @@
+Page text with the same spelling and position in two different font faces now counts as two occurrences when matching editable threaded type. Repainting the same face for fill and stroke still counts once. A frame that only shows the word once keeps the import-loss warning for the additional occurrence.

@@ -1,11 +1,13 @@
 //! QuickDraw pictures read from hand-built opcodes: versions 1 and 2, with and without the file's
-//! application data; shapes, lines, regions, patterns, text, bitmaps, pixel maps and QuickTime
-//! JPEG images; and pictures that are cut short, damaged or never end.
+//! application data; shapes, lines, regions, patterns, text, bitmaps, pixel maps, transfer modes
+//! and QuickTime images; and pictures that are cut short, damaged or never end.
 
+use craft_geom::{Point, Rect};
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
-use vectorcraft_geom::{Point, Rect};
 
-use crate::import_pict;
+use super::pict_export::polys;
+use crate::{Kind, export, import_pict};
 
 /// Big-endian words.
 fn be(v: &[i16]) -> Vec<u8> {
@@ -87,7 +89,8 @@ fn images(d: &Document) -> Vec<(Node, image::RgbaImage)> {
         .into_iter()
         .filter_map(|n| match &n.kind {
             NodeKind::Image(im) => {
-                let png = image::load_from_memory(&d.images[&im.key].bytes).unwrap().to_rgba8();
+                let decoded = craft_image_codecs::decode(&d.images[&im.key].bytes).unwrap();
+                let png = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
                 Some((n.clone(), png))
             }
             _ => None,
@@ -146,7 +149,7 @@ fn a_bare_picture_and_a_version_1_picture_open() {
     v1.extend([0xA0, 0x00, 0x05, 0x50]);
     v1.extend(rect(20, 20, 30, 30));
     v1.push(0xFF);
-    assert!(!crate::is_pict(&v1));
+    assert!(crate::is_pict(&v1));
     let p = import_pict(&v1).unwrap();
     assert!(p.warnings.is_empty(), "{:?}", p.warnings);
     assert_eq!(p.document.artboards[0].rect.size(), (60.0, 40.0).into());
@@ -219,7 +222,7 @@ fn polygons_and_regions_fill_and_clip() {
 }
 
 #[test]
-fn patterns_fill_with_their_average_color() {
+fn two_color_patterns_fill_with_a_pattern() {
     let gray = vec![0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55];
     let bytes = v2(
         [0, 0, 10, 10],
@@ -227,25 +230,43 @@ fn patterns_fill_with_their_average_color() {
     );
     let p = import_pict(&bytes).unwrap();
     let v = paths(&p.document);
-    assert_eq!(fill_rgb(&v[0]), Some([128, 128, 128]));
+    let AppearanceItem::Fill(f) = &v[0].appearance.items[0] else { panic!("a fill") };
+    let vectorcraft_color::Paint::Pattern { pattern, .. } = &f.paint else { panic!("a pattern fill: {:?}", f.paint) };
+    let def = p.document.pattern(pattern).unwrap();
+    // A pixel is a point, and black and white take turns along each row.
+    assert_eq!(def.tile, Rect::new(0.0, 0.0, 8.0, 8.0));
+    let NodeKind::Image(im) = &def.art[0].kind else { panic!("an image: {:?}", def.art[0].kind) };
+    let px = craft_image_codecs::decode(&p.document.images[&im.key].bytes).unwrap().to_rgba8();
+    let px = px.as_chunks::<4>().0;
+    assert_eq!(px.len(), 64);
+    for (i, c) in px.iter().enumerate() {
+        let want = if (i % 8 + i / 8) % 2 == 0 { 0 } else { 255 };
+        assert_eq!(*c, [want, want, want, 255], "pixel {i}");
+    }
     // eraseRect with an RGB background pattern.
     assert_eq!(fill_rgb(&v[1]), Some([0, 255, 0]));
-    assert!(p.warnings.iter().any(|w| w.contains("average of their colors")), "{:?}", p.warnings);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
 }
 
 #[test]
 fn text_comes_in_as_point_type_in_the_named_font() {
-    let name = [be(&[9, 300]), vec![6], b"Geneva".to_vec()].concat();
+    let name = [be(&[9, 300]), vec![6], b"Gen\x8Eva".to_vec()].concat();
     let bytes = v2(
         [0, 0, 100, 200],
-        &[(0x2C, name), (0x03, be(&[300])), (0x0D, be(&[18])), (0x04, vec![1]), (0x28, [be(&[50, 10]), vec![4], b"Caf\x8E".to_vec()].concat())],
+        &[
+            (0x2C, name),
+            (0x03, be(&[300])),
+            (0x0D, be(&[18])),
+            (0x04, vec![1]),
+            (0x28, [be(&[50, 10]), vec![8], b"Caf\x8E\xCA\xDB\xDE\xF0".to_vec()].concat()),
+        ],
     );
     let p = import_pict(&bytes).unwrap();
     let texts: Vec<_> = all(&p.document).into_iter().filter(|n| matches!(n.kind, NodeKind::Text(_))).collect();
     let NodeKind::Text(t) = &texts[0].kind else { panic!("text") };
-    assert_eq!(t.plain_text(), "Café");
+    assert_eq!(t.plain_text(), "Café\u{a0}€ﬁ\u{f8ff}");
     let st = &t.runs[0].style;
-    assert_eq!((st.font_family.as_str(), st.font_style.as_str(), st.size), ("Geneva", "Bold", 18.0));
+    assert_eq!((st.font_family.as_str(), st.font_style.as_str(), st.size), ("Genéva", "Bold", 18.0));
     // The text location is the baseline's start.
     assert_eq!(t.xf.translation(), Point::new(10.0, 50.0).to_vec2());
 }
@@ -374,10 +395,15 @@ fn quicktime(ctype: &[u8; 4], matrix: [f64; 6], w: i16, h: i16, data: &[u8]) -> 
 }
 
 fn red_jpeg() -> Vec<u8> {
-    let img = image::RgbImage::from_pixel(4, 2, image::Rgb([255, 0, 0]));
-    let mut out = std::io::Cursor::new(vec![]);
-    img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
-    out.into_inner()
+    let img = craft_image_codecs::Image::from_raw(
+        4,
+        2,
+        craft_image_codecs::ChannelLayout::Rgb,
+        craft_image_codecs::SampleType::U8,
+        [255u8, 0, 0].repeat(8),
+    )
+    .unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
 #[test]
@@ -395,7 +421,125 @@ fn quicktime_jpeg_images_are_placed_by_their_matrix() {
     let [r, g, b, _] = px.get_pixel(1, 1).0;
     assert!(r > 240 && g < 16 && b < 16, "{r} {g} {b}");
     assert!(near(n.geometric_bounds().unwrap(), Rect::new(10.0, 5.0, 18.0, 9.0), 1e-9));
-    assert!(p.warnings.iter().any(|w| w.contains("other than JPEG")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("couldn't be read was left out")), "{:?}", p.warnings);
+}
+
+/// The objects of `d` other than clipping paths, with their blending modes.
+fn blends(d: &Document) -> Vec<(Option<[u8; 3]>, BlendMode)> {
+    paths(d).iter().map(|n| (fill_rgb(n).or_else(|| stroke(n).map(|s| s.0)), n.blend)).collect()
+}
+
+const WHITE: Option<[u8; 3]> = Some([255; 3]);
+
+#[test]
+fn an_inverted_shape_is_a_white_difference_over_white_paper() {
+    let ops = [fg(0xFFFF, 0, 0), (0x31, rect(0, 0, 20, 20)), (0x33, rect(10, 10, 30, 30)), (0x31, rect(40, 40, 50, 50))];
+    let p = import_pict(&v2([0, 0, 50, 50], &ops)).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let red = (Some([255, 0, 0]), BlendMode::Normal);
+    assert_eq!(blends(&p.document), [(WHITE, BlendMode::Normal), red, (WHITE, BlendMode::Difference), red]);
+    let v = paths(&p.document);
+    assert_eq!(v[0].geometric_bounds(), v[2].geometric_bounds(), "the paper is as large as the shape");
+}
+
+/// A picture with an inverted shape, opened and exported: the new picture inverts the shape too.
+#[test]
+fn an_inverted_shape_of_an_opened_picture_is_exported_inverted() {
+    let ops = [fg(0xFFFF, 0, 0), (0x31, rect(0, 0, 20, 20)), (0x33, rect(10, 10, 30, 30)), (0x31, rect(40, 40, 50, 50))];
+    let opened = import_pict(&v2([0, 0, 50, 50], &ops)).unwrap().document;
+    let out = export(&opened, opened.artboards[0].rect, Kind::Pict).unwrap();
+    assert!(out.warnings.is_empty() && !out.changes_look, "{:?}", out.warnings);
+    // The paper and the first red square are painted, the shape is inverted, and the second square is
+    // painted. The box of a polygon follows its size, in 16 units a point.
+    let drawn = polys(&out.bytes);
+    assert_eq!(drawn.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>(), [0x0071, 0x0071, 0x0073, 0x0071]);
+    assert_eq!(drawn[2].1[2..10], rect(160, 160, 480, 480));
+    let inverted = |d: &Document| {
+        let found = paths(d).into_iter().filter(|n| n.blend == BlendMode::Difference);
+        found.filter_map(|n| n.geometric_bounds()).collect::<Vec<_>>()
+    };
+    let again = import_pict(&out.bytes).unwrap();
+    assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+    let (before, after) = (inverted(&opened), inverted(&again.document));
+    assert_eq!((before.len(), after.len()), (1, 1));
+    assert!(near(before[0], after[0], 0.01), "{before:?} {after:?}");
+}
+
+#[test]
+fn lines_text_and_clipped_images_take_their_blending_mode() {
+    let clip = [be(&[10]), rect(0, 0, 40, 40)].concat();
+    let bitmap = [be(&[2]), rect(0, 0, 1, 16), rect(0, 0, 1, 16), rect(0, 0, 1, 16), be(&[2]), vec![0xFF, 0]].concat();
+    let ops = [
+        (0x01, clip),
+        (0x08, be(&[10])),
+        (0x20, be(&[10, 10, 10, 30])),
+        (0x08, be(&[8])),
+        (0x20, be(&[20, 10, 20, 30])),
+        (0x05, be(&[2])),
+        (0x28, [be(&[30, 10]), vec![1], b"A".to_vec()].concat()),
+        (0x90, bitmap),
+    ];
+    let p = import_pict(&v2([0, 0, 50, 50], &ops)).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let kind = |n: &Node| match &n.kind {
+        NodeKind::Path { clipping: false, .. } => Some("path"),
+        NodeKind::Text(_) => Some("text"),
+        NodeKind::Image(_) => Some("image"),
+        NodeKind::Group { .. } => Some("group"),
+        _ => None,
+    };
+    let found: Vec<_> = all(&p.document).iter().filter_map(|n| Some((kind(n)?, n.blend))).collect();
+    let (normal, invert) = (BlendMode::Normal, BlendMode::Difference);
+    // The paper of the line, the text and the bitmap (its outline), then the drawings, in one
+    // clipping group.
+    let want = [("group", normal), ("path", normal), ("text", normal), ("path", normal)];
+    assert_eq!(found, [&want[..], &[("path", invert), ("path", normal), ("text", invert), ("image", invert)]].concat());
+}
+
+/// TextFace with the underline bit, then LongText of spaces at (10, 20): the line under them is drawn.
+#[test]
+fn underlined_spaces_draw_their_line() {
+    let text = [be(&[20, 10]), vec![3], b"   ".to_vec()].concat();
+    let [plain, lined] = [0, 4].map(|face| {
+        let p = import_pict(&v2([0, 0, 50, 50], &[(0x04, vec![face]), (0x28, text.clone())])).unwrap();
+        paths(&p.document).iter().filter_map(Node::geometric_bounds).collect::<Vec<_>>()
+    });
+    assert_eq!((plain.len(), lined.len()), (0, 1));
+    let b = lined[0];
+    assert!((b.x0 - 10.0).abs() < 0.01 && b.width() > b.height() && b.y0 > 20.0 && b.y1 < 30.0, "{b:?}");
+}
+
+#[test]
+fn spaces_in_a_copy_mode_fill_their_cells() {
+    let objects = |mode: i16| {
+        let green = (0x1B, be(&[0, -1, 0]));
+        let text = [be(&[30, 10]), vec![3], b"   ".to_vec()].concat();
+        let p = import_pict(&v2([0, 0, 50, 50], &[green, (0x05, be(&[mode])), (0x28, text)])).unwrap();
+        all(&p.document).iter().map(fill_rgb).collect::<Vec<_>>()
+    };
+    // srcCopy paints the background color behind the letters; srcOr draws only the letters.
+    assert_eq!(objects(0), [Some([0, 255, 0])]);
+    assert!(objects(1).is_empty());
+}
+
+#[test]
+fn a_mode_drawn_only_nearly_is_a_warning() {
+    // addOver, whose sum wraps around.
+    let file = |n: usize| v2([0, 0, 50, 50], &[&[(0x08, be(&[34])), fg(0xFFFF, 0, 0)][..], &vec![(0x31, rect(0, 0, 9, 9)); n]].concat());
+    let warnings = |n| import_pict(&file(n)).unwrap().warnings;
+    assert_eq!(warnings(1), ["1 drawing in a transfer mode that VectorCraft can only approximate may look different"]);
+    assert_eq!(warnings(2), ["2 drawings in a transfer mode that VectorCraft can only approximate may look different"]);
+}
+
+#[test]
+fn an_uncompressed_quicktime_image_opens_as_an_image() {
+    let mut q = quicktime(b"raw ", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 2, 1, &[255, 0, 0, 0, 0, 255]);
+    // Its depth, before the color table id: 24 bits a pixel.
+    q[154..156].copy_from_slice(&be(&[24]));
+    let p = import_pict(&v2([0, 0, 50, 50], &[(0x8200, q)])).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let imgs = images(&p.document);
+    assert_eq!((imgs.len(), imgs[0].1.as_raw().as_slice()), (1, &[255, 0, 0, 255, 0, 0, 255, 255][..]));
 }
 
 /// An image whose matrix flattens it is left out, and adds nothing to the document's images.
@@ -445,7 +589,27 @@ fn a_picture_that_never_ends_stops_at_the_opcode_limit() {
     b.resize(b.len() + 2 * ((1 << 22) + 1), 0);
     let p = import_pict(&b).unwrap();
     assert_eq!(paths(&p.document).len(), 1);
-    assert!(p.warnings.iter().any(|w| w.contains("more opcodes")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("limit on what one file may hold")), "{:?}", p.warnings);
+}
+
+/// When free memory is known, each 4 MiB chunk gets its own opcode budget.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_opcodes_of_a_picture_are_limited_for_each_chunk() {
+    use crate::import::PICT_TRUNCATED;
+    use vectorcraft_doc::source::with_free;
+
+    let mut b = v2([0, 0, 50, 50], &[(0x31, rect(0, 0, 10, 10))]);
+    b.truncate(b.len() - 2);
+    b.resize(b.len() + 2 * ((1 << 22) + 1), 0);
+    b.extend(be(&[0x31, 20, 20, 30, 30, 0xFF]));
+
+    let p = with_free(None, None, || import_pict(&b)).unwrap();
+    assert_eq!(paths(&p.document).len(), 1);
+    assert!(p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
+    let p = with_free(Some(u64::MAX), None, || import_pict(&b)).unwrap();
+    assert_eq!(paths(&p.document).len(), 2);
+    assert!(!p.warnings.iter().any(|w| w == PICT_TRUNCATED), "{:?}", p.warnings);
 }
 
 /// Regions share one budget of inversion points per picture: past it, a region is left out.
@@ -458,7 +622,7 @@ fn regions_past_the_picture_budget_are_left_out() {
     let body = [rect(0, 0, 1, 16_000), be(&words)].concat();
     let region = [be(&[(body.len() + 2) as i16]), body].concat();
     let p = import_pict(&v2([0, 0, 300, 300], &[(0x81, region.clone()), (0x81, region.clone()), (0x81, region)])).unwrap();
-    assert!(p.warnings.iter().any(|w| w.contains("regions larger")), "{:?}", p.warnings);
+    assert!(p.warnings.iter().any(|w| w.contains("skipped")), "{:?}", p.warnings);
     let v = paths(&p.document);
     assert_eq!(v.len(), 2);
     let NodeKind::Path { path, .. } = &v[0].kind else { panic!("a path") };

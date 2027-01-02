@@ -9,10 +9,10 @@
 //! axis foreshortens by the distance from the viewer to its vanishing point, which keeps the grid
 //! cells square in the scene whatever the angle.
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
 
 use super::{PerspectiveGrid, Plane};
 
@@ -41,6 +41,26 @@ pub const BUILTINS: [(&str, u8, f64); 8] = [
 /// Is `name` a built-in preset's (any case)?
 pub fn is_builtin(name: &str) -> bool {
     BUILTINS.iter().any(|b| b.0.eq_ignore_ascii_case(name.trim()))
+}
+
+/// The characters of `name` in lowercase, with the final sigma ς read as σ.
+fn folded_chars(name: &str) -> impl Iterator<Item = char> {
+    name.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c })
+}
+
+/// The preset name `name` for a comparison in any case: equal for names that differ only in the case
+/// of their letters, non-ASCII letters included.
+pub fn folded_name(name: &str) -> String {
+    folded_chars(name).collect()
+}
+
+/// The place in `names` of the preset name `name`: the first that is exactly it, else the first that
+/// is it in any case.
+pub fn place_of_name<'a>(names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<usize> {
+    names.clone().position(|n| n == name).or_else(|| {
+        let folded = folded_name(name);
+        names.clone().position(|n| folded_chars(n).eq(folded.chars()))
+    })
 }
 
 /// The first artboard of `doc` (a Letter page without one).
@@ -394,8 +414,8 @@ impl PerspectiveGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use serde_json::json;
-    use vectorcraft_geom::Point;
 
     const AB: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
 

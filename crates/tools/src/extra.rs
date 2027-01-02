@@ -2,18 +2,23 @@
 //!
 //! Flare: drag sets the center and its size and turns the rays as the pointer moves up or down
 //! (Shift holds their turn, ↑/↓ add or remove rays and Ctrl/Cmd keeps the center's size while the
-//! drag sizes the halo; click without dragging opens the Flare Tool Options), then a click sets the
+//! drag sizes the halo; click without dragging opens the Flare Tool Options, and Alt-click (Option
+//! on macOS) draws a flare there with them at once), then a click sets the
 //! end point of the rings (↑/↓ add or remove rings and ~ places them anew); Space held during
-//! either drag moves the flare. The rest comes
-//! from the tool's options (the Flare Tool Options, which last). Reshape: a click on a selected
+//! either drag moves the flare. A new flare's rays start, and its options' ring direction is
+//! measured, from the axes General › Constrain Angle turns. The rest comes
+//! from the tool's options (the Flare Tool Options, which last). With one flare selected, the tool
+//! shows its center and end handles, and dragging either changes the flare's length and direction
+//! (`shape.editFlare`). Reshape: a click on a selected
 //! path sets a focal point (adding an anchor on a segment), Shift-click adds or removes more, and
 //! a drag from a focal point moves them all; the engine's `path.reshape` stretches the selected
 //! anchors between them and the anchors that stay.
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::distort::{BLUE, ellipse_path};
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -59,6 +64,9 @@ pub struct FlareTool {
     /// The pointer at the last press or drag, from which Space held moves the flare.
     last: Point,
     began: bool,
+    /// Whether Alt (Option on macOS) was held when the button went down for the center: a release
+    /// without a drag then draws a flare with the options at once.
+    alt_press: bool,
     /// Ray count changed with ↑/↓ during the center drag (None = the options' count).
     rays: Option<u64>,
     /// Ring count changed with ↑/↓ while the rings' end point is placed (None = the options' count).
@@ -72,13 +80,50 @@ pub struct FlareTool {
     held: Option<(f64, f64, f64)>,
     /// The Halo growth (%) the drag set while Ctrl/Cmd held the center (None = the options').
     growth: Option<f64>,
-    /// The rays' turn (`shape.flare`'s `rotation`, degrees) the center drag set.
+    /// The rays' turn (`shape.flare`'s `rotation`, degrees): General › Constrain Angle's at the
+    /// press, then what the center drag adds.
     turn: f64,
+    /// General › Constrain Angle when the center was pressed.
+    constrain: f64,
     /// The options' values, in [`FLARE_OPTIONS`] order.
     values: [f64; 12],
     /// Whether the flare has rays and rings (the options' Rays and Rings checkboxes).
     rays_on: bool,
     rings_on: bool,
+    /// A drag of the selected flare's center or end handle.
+    handle: Option<HandleDrag>,
+}
+
+/// A drag of a selected flare's handle: the flare, whether it is the end handle (else the center),
+/// where the handle was, where it was pressed, whether Alt (Option on macOS) was held at the press
+/// and whether the drag has begun its undo step.
+#[derive(Clone, Copy, Debug)]
+struct HandleDrag {
+    id: vectorcraft_doc::NodeId,
+    end: bool,
+    from: Point,
+    at: Point,
+    alt: bool,
+    began: bool,
+}
+
+/// The flare whose handles the Flare tool shows: the one selected object, when it is a flare that
+/// can be edited, with its center and the rings' end point.
+fn selected_flare(cx: &ToolContext) -> Option<(vectorcraft_doc::NodeId, Point, Point)> {
+    let [id] = cx.selection.objects.as_slice() else { return None };
+    if !cx.doc.is_editable(*id) {
+        return None;
+    }
+    let node = cx.doc.node(*id)?;
+    let spec = node.extras().flare.as_deref().filter(|spec| spec.draws(node))?;
+    Some((*id, spec.center()?, spec.end()?))
+}
+
+/// `shape.editFlare`'s params for handle drag `h` with the pointer at `pointer`: the handle moves
+/// as far as the pointer has.
+fn handle_params(h: HandleDrag, pointer: Point) -> Value {
+    let p = h.from + (pointer - h.at);
+    if h.end { json!({ "ids": [h.id.0], "x2": p.x, "y2": p.y }) } else { json!({ "ids": [h.id.0], "cx": p.x, "cy": p.y }) }
 }
 
 impl Default for FlareTool {
@@ -89,6 +134,7 @@ impl Default for FlareTool {
             hover: Point::ZERO,
             last: Point::ZERO,
             began: false,
+            alt_press: false,
             rays: None,
             rings: None,
             ring_seed: None,
@@ -96,9 +142,11 @@ impl Default for FlareTool {
             held: None,
             growth: None,
             turn: 0.0,
+            constrain: 0.0,
             values: FLARE_OPTIONS.map(|(_, default, _, _)| default),
             rays_on: true,
             rings_on: true,
+            handle: None,
         }
     }
 }
@@ -114,15 +162,29 @@ fn option_json(key: &str, x: f64) -> Value {
 }
 
 /// `shape.flare`'s params for a flare at `c` drawn with the Flare Tool Options `o` (as the tool
-/// reports them, [`Tool::options`]): with Rays or Rings off it has none.
-pub fn flare_params(o: &Value, c: Point) -> Value {
+/// reports them, [`Tool::options`]): with Rays or Rings off it has none, and a diameter below 1 pt is
+/// 1 pt, the least the command takes. Its rays and its rings'
+/// direction are turned by General › Constrain Angle `constrain` (degrees counter-clockwise); at 0°
+/// and whole turns they are the options' as they are, without a `rotation`.
+pub fn flare_params(o: &Value, c: Point, constrain: f64) -> Value {
     let mut v = json!({ "cx": c.x, "cy": c.y });
     for (key, default, ..) in FLARE_OPTIONS {
         v[key] = o.get(key).cloned().unwrap_or_else(|| option_json(key, default));
     }
+    // The option goes down to 0, and a flare is at least 1 pt across.
+    if v["diameter"].as_f64().is_some_and(|d| d < 1.0) {
+        v["diameter"] = json!(1.0);
+    }
     for (on, key) in [("raysOn", "rays"), ("ringsOn", "rings")] {
         if o.get(on).and_then(Value::as_bool) == Some(false) {
             v[key] = json!(0);
+        }
+    }
+    if let Some(rotation) = craft_geom::constrain_rotation(constrain) {
+        v["rotation"] = json!(rotation);
+        // `direction` is counter-clockwise and `rotation` clockwise.
+        if let Some(direction) = v["direction"].as_f64() {
+            v["direction"] = json!((direction - rotation).rem_euclid(360.0));
         }
     }
     v
@@ -163,7 +225,7 @@ impl FlareTool {
     /// the ray and ring counts ↑/↓ chose, the Halo growth Ctrl/Cmd set, the ring placement ~ chose
     /// and the rings' end point once placed.
     fn params(&self, c: Point, diameter: f64, end: Option<Point>) -> Value {
-        let mut v = flare_params(&self.options(), c);
+        let mut v = flare_params(&self.options(), c, self.constrain);
         v["diameter"] = json!(diameter.max(1.0));
         v["rotation"] = json!(self.turn);
         if let Some(r) = self.rays.filter(|_| self.rays_on) {
@@ -221,9 +283,42 @@ impl FlareTool {
         }
     }
 
+    /// Update the center gesture with this pointer sample, including a moved release.
+    fn drag_center(&mut self, cx: &ToolContext, ev: &PointerEvent, mut c: Point, p: Point) -> (Point, bool) {
+        // Space held moves the center with the pointer, so the size and the turn stay.
+        let before = p.distance(c);
+        let dy = ev.pos.y - self.last.y;
+        crate::shape::space_moves(&mut c, &mut self.last, ev, self.began);
+        if !ev.mods.space {
+            self.turn = ray_turn(self.turn, dy, ev.mods.shift);
+        }
+        let dist = ev.pos.distance(c);
+        let begins = !self.began && dist >= cx.tol(3.0);
+        self.began |= begins;
+        // With the key held from the start, the center keeps the first size the flare shows.
+        self.hold_center(if begins { dist } else { before }, dist, ev.mods.cmd);
+        (c, begins)
+    }
+
     /// The center's diameter with the pointer `dist` from it: twice that, unless Ctrl/Cmd holds it.
     fn center_diameter(&self, dist: f64) -> f64 {
         self.held.map_or(2.0 * dist, |(d, ..)| d)
+    }
+
+    /// Alt-click (Option-click on macOS) at `c`: one flare drawn with the options as they are, as one
+    /// command, so a refusal (a click beyond the plane's horizon) reaches the caller as an error.
+    /// While the perspective grid shows with an active plane, the flare goes on that plane with its
+    /// sizes in plane units from the click, as the Flare Tool Options opened by a click draw it;
+    /// else it is turned by General › Constrain Angle.
+    fn click_flare(&self, cx: &ToolContext, c: Point) -> Vec<Action> {
+        let grid = crate::distort::perspective::PerspectiveGrid::current(cx.doc);
+        let on_plane = grid.visible && grid.plane != crate::distort::perspective::Plane::None;
+        let params = flare_params(&self.options(), c, if on_plane { 0.0 } else { cx.constrain_angle });
+        if on_plane {
+            vec![Action::Exec("perspective.draw".into(), json!({ "command": "shape.flare", "params": params, "at": [c.x, c.y] }))]
+        } else {
+            vec![Action::Exec("shape.flare".into(), params)]
+        }
     }
 }
 
@@ -232,7 +327,7 @@ impl Tool for FlareTool {
         "flare"
     }
     fn busy(&self) -> bool {
-        self.drag.is_some() || self.placed.is_some()
+        self.drag.is_some() || self.placed.is_some() || self.handle.is_some()
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.hover = ev.pos;
@@ -242,8 +337,43 @@ impl Tool for FlareTool {
         if quote_pressed && self.rings_on && self.placed.is_some() && matches!(ev.kind, PointerKind::Drag | PointerKind::Move | PointerKind::Up) {
             self.ring_seed = Some(next_ring_seed(self.ring_seed, ev.pos));
         }
+        if let Some(mut h) = self.handle {
+            return match ev.kind {
+                PointerKind::Drag if h.began => vec![Action::Preview("shape.editFlare".into(), handle_params(h, ev.pos))],
+                PointerKind::Drag if ev.pos.distance(h.at) < cx.tol(3.0) => vec![],
+                PointerKind::Drag => {
+                    h.began = true;
+                    self.handle = Some(h);
+                    vec![Action::Begin("Edit Flare".into()), Action::Preview("shape.editFlare".into(), handle_params(h, ev.pos))]
+                }
+                PointerKind::Up => {
+                    self.handle = None;
+                    if h.began {
+                        vec![Action::Preview("shape.editFlare".into(), handle_params(h, ev.pos)), Action::Commit]
+                    } else if h.alt {
+                        // A click on a handle without a drag is a click with the tool.
+                        self.click_flare(cx, h.at)
+                    } else {
+                        vec![Action::Dialog("flare".into(), json!({ "x": h.at.x, "y": h.at.y }))]
+                    }
+                }
+                _ => vec![],
+            };
+        }
         match ev.kind {
             PointerKind::Down => {
+                // A press on the selected flare's center or end handle drags that handle.
+                if self.placed.is_none()
+                    && let Some((id, c, e)) = selected_flare(cx)
+                {
+                    let tol = cx.tol(4.0);
+                    let (dc, de) = (ev.pos.distance(c), ev.pos.distance(e));
+                    if dc.min(de) <= tol {
+                        let end = de < dc;
+                        self.handle = Some(HandleDrag { id, end, from: if end { e } else { c }, at: ev.pos, alt: ev.mods.alt, began: false });
+                        return vec![];
+                    }
+                }
                 if self.placed.is_none() {
                     self.drag = Some((ev.pos, ev.pos));
                     self.rays = None;
@@ -251,27 +381,18 @@ impl Tool for FlareTool {
                     self.ring_seed = None;
                     self.held = None;
                     self.growth = None;
-                    self.turn = 0.0;
+                    self.constrain = cx.constrain_angle;
+                    self.turn = craft_geom::constrain_rotation(self.constrain).unwrap_or(0.0);
+                    self.alt_press = ev.mods.alt;
                 }
                 self.last = ev.pos;
                 vec![]
             }
             PointerKind::Drag => {
-                if let Some((mut c, p)) = self.drag {
-                    // Space held moves the center with the pointer, so the size and the turn stay.
-                    let before = p.distance(c);
-                    let dy = ev.pos.y - self.last.y;
-                    crate::shape::space_moves(&mut c, &mut self.last, ev, self.began);
+                if let Some((c, p)) = self.drag {
+                    let (c, begins) = self.drag_center(cx, ev, c, p);
                     self.drag = Some((c, ev.pos));
-                    if !ev.mods.space {
-                        self.turn = ray_turn(self.turn, dy, ev.mods.shift);
-                    }
-                    let dist = ev.pos.distance(c);
-                    let begins = !self.began && dist >= cx.tol(3.0);
-                    self.began |= begins;
-                    // With the key held from the start, the center keeps the first size the flare shows.
-                    self.hold_center(if begins { dist } else { before }, dist, ev.mods.cmd);
-                    let preview = Action::Preview("shape.flare".into(), self.params(c, self.center_diameter(dist), None));
+                    let preview = Action::Preview("shape.flare".into(), self.params(c, self.center_diameter(ev.pos.distance(c)), None));
                     if begins {
                         return vec![Action::Begin("Flare".into()), preview];
                     }
@@ -295,9 +416,14 @@ impl Tool for FlareTool {
                 let Some((c, p)) = self.drag.take() else { return vec![] };
                 if self.began {
                     // Keep the interaction open: the next click places the end point.
-                    self.placed = Some((c, self.center_diameter(p.distance(c))));
+                    let moved = p != ev.pos;
+                    let (c, p) = if moved { (self.drag_center(cx, ev, c, p).0, ev.pos) } else { (c, p) };
+                    let diameter = self.center_diameter(p.distance(c));
+                    self.placed = Some((c, diameter));
                     self.held = None;
-                    vec![]
+                    if moved { vec![Action::Preview("shape.flare".into(), self.params(c, diameter, None))] } else { vec![] }
+                } else if std::mem::take(&mut self.alt_press) {
+                    self.click_flare(cx, c)
                 } else {
                     vec![Action::Dialog("flare".into(), json!({ "x": c.x, "y": c.y }))]
                 }
@@ -328,6 +454,11 @@ impl Tool for FlareTool {
             };
             return vec![Action::Preview("shape.flare".into(), preview)];
         }
+        if key == ToolKey::Escape
+            && let Some(h) = self.handle.take()
+        {
+            return if h.began { vec![Action::Cancel] } else { vec![] };
+        }
         if key == ToolKey::Escape && self.busy() {
             self.rays = None;
             self.rings = None;
@@ -345,16 +476,27 @@ impl Tool for FlareTool {
         // Switching away after the centre drag keeps the flare with the rings its options give.
         self.drag = None;
         self.held = None;
+        if self.handle.take().is_some_and(|h| h.began) {
+            return vec![Action::Commit];
+        }
         if self.placed.take().is_some() && std::mem::take(&mut self.began) { vec![Action::Commit] } else { vec![] }
     }
-    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
+    fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         match (self.drag, self.placed) {
             (Some((c, p)), _) => {
                 let r = self.center_diameter(p.distance(c)) / 2.0;
                 vec![Overlay::Path { path: ellipse_path(c, r, r, 0.0), color: BLUE, width: 1.0, dashed: false }]
             }
             (_, Some((c, _))) => vec![Overlay::Line { a: c, b: self.hover, color: BLUE, dashed: true }],
-            _ => vec![],
+            // The selected flare's center and end handles.
+            _ => match selected_flare(cx) {
+                Some((_, c, e)) => vec![
+                    Overlay::Line { a: c, b: e, color: BLUE, dashed: true },
+                    Overlay::Anchor { p: c, color: BLUE, filled: self.handle.is_some_and(|h| !h.end), size: 7.0 },
+                    Overlay::Anchor { p: e, color: BLUE, filled: self.handle.is_some_and(|h| h.end), size: 7.0 },
+                ],
+                None => vec![],
+            },
         }
     }
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
@@ -377,6 +519,18 @@ impl Tool for FlareTool {
                 *slot = if is_count(key) { x.round() } else { x };
             }
         }
+    }
+    /// The switches and [`FLARE_OPTIONS`] within their ranges, the counts whole.
+    fn check_option(&self, key: &str, v: &Value) -> Result<(), String> {
+        use crate::option_check as c;
+        if matches!(key, "raysOn" | "ringsOn") {
+            return c::boolean(key, v);
+        }
+        let Some(&(_, _, lo, hi)) = FLARE_OPTIONS.iter().find(|(k, ..)| *k == key) else { return Err(c::unknown(key)) };
+        if is_count(key) && v.as_f64().is_none_or(|n| n.fract() != 0.0) {
+            return Err(format!("`{key}` must be a whole number from {lo} to {hi}"));
+        }
+        c::number(key, v, lo, hi)
     }
 }
 
@@ -538,7 +692,7 @@ impl Tool for ReshapeTool {
                 let Some(at) = self.press.as_ref().map(|p| p.at) else { return vec![] };
                 let mut d: Vec2 = ev.pos - at;
                 if ev.mods.shift {
-                    d = vectorcraft_geom::constrain_angle_from(d, 45.0, cx.constrain_angle);
+                    d = craft_geom::constrain_angle_from(d, 45.0, cx.constrain_angle);
                 }
                 let mut out = vec![];
                 if !self.began {
@@ -554,7 +708,7 @@ impl Tool for ReshapeTool {
                 }
                 let Some(press) = self.press.as_mut() else { return out };
                 press.d = d;
-                self.measure = cx.measurement_labels.then(|| (ev.pos + Vec2::new(cx.tol(12.0), cx.tol(12.0)), cx.offset_label(d.x, d.y)));
+                self.measure = cx.measurement_labels.then(|| (ev.pos, cx.offset_label(d.x, d.y)));
                 out.push(Action::Preview("path.reshape".into(), Self::params(cx, press, d)));
                 out
             }
@@ -623,7 +777,7 @@ impl Tool for ReshapeTool {
         if cx.measurement_labels
             && let Some((p, t)) = &self.measure
         {
-            out.push(Overlay::Measure { p: *p, text: t.clone() });
+            out.push(Overlay::Measure { p: past_mark(cx, *p), text: t.clone() });
         }
         out
     }
@@ -647,13 +801,9 @@ impl Tool for ShaperTool {
         !self.points.is_empty()
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        use vectorcraft_geom::recognize::{Recognized, recognize};
+        use craft_geom::recognize::{Recognized, recognize};
         match ev.kind {
             PointerKind::Down => {
-                if let Some(a) = crate::shaperwidget::click(cx, ev.pos) {
-                    self.points.clear();
-                    return vec![a];
-                }
                 self.points = vec![ev.pos];
                 vec![]
             }
@@ -674,13 +824,13 @@ impl Tool for ShaperTool {
                     // source shape's outline enters Construction mode.
                     let construction =
                         cx.isolation.and_then(|id| cx.doc.node(id)).is_some_and(|n| n.name.as_deref() == Some(vectorcraft_doc::shaper::SOURCES));
-                    let mut params = json!({"point": [ev.pos.x, ev.pos.y], "tolerance": cx.tol(3.0).min(1000.0)});
+                    let mut params = json!({"point": [ev.pos.x, ev.pos.y], "tolerance": cx.tol(3.0).min(1000.0), "outline": cx.outline});
                     if construction {
                         params["source"] = json!(true);
                     }
                     return vec![Action::Exec("shaper.select".into(), params)];
                 }
-                let r = |x: vectorcraft_geom::Rect, rotation: f64| json!({ "x": x.x0, "y": x.y0, "width": x.width(), "height": x.height(), "rotation": rotation });
+                let r = |x: craft_geom::Rect, rotation: f64| json!({ "x": x.x0, "y": x.y0, "width": x.width(), "height": x.height(), "rotation": rotation });
                 match recognize(&pts) {
                     Some(Recognized::Line { a, b }) => vec![Action::Exec("shape.line".into(), json!({ "x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y }))],
                     Some(Recognized::Rectangle { rect, rotation }) => vec![Action::Exec("shape.rectangle".into(), r(rect, rotation))],
@@ -693,15 +843,13 @@ impl Tool for ShaperTool {
                     }
                     Some(Recognized::Scribble(_)) => vec![Action::Exec(
                         "shaper.scribble".into(),
-                        json!({"points": pts.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(), "tolerance": cx.tol(4.0)}),
+                        json!({"points": pts.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(), "tolerance": cx.tol(4.0), "outline": cx.outline}),
                     )],
                     None => vec![],
                 }
             }
-            // The mode widget answers each click of a double-click on it.
-            PointerKind::DoubleClick if crate::shaperwidget::over_widget(cx, ev.pos) => vec![],
             PointerKind::DoubleClick => vec![
-                Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true})),
+                Action::Exec("shaper.select".into(), json!({"point": [ev.pos.x, ev.pos.y], "source": true, "outline": cx.outline})),
                 Action::SwitchTool("selection".into()),
             ],
             _ => vec![],
@@ -743,13 +891,13 @@ impl GraphTool {
         vectorcraft_doc::GraphKind::parse(self.id).unwrap_or_default().id()
     }
     /// The plot rectangle a drag from `s` to `p` draws (Shift = square, Alt = from the centre).
-    fn plot_rect(s: Point, p: Point, m: Mods) -> vectorcraft_geom::Rect {
+    fn plot_rect(s: Point, p: Point, m: Mods) -> craft_geom::Rect {
         let mut d = p - s;
         if m.shift {
             let k = d.x.abs().max(d.y.abs());
             d = Vec2::new(k * d.x.signum(), k * d.y.signum());
         }
-        if m.alt { vectorcraft_geom::Rect::from_points(s - d, s + d) } else { vectorcraft_geom::Rect::from_points(s, s + d) }
+        if m.alt { craft_geom::Rect::from_points(s - d, s + d) } else { craft_geom::Rect::from_points(s, s + d) }
     }
     fn params(&self, s: Point, p: Point, m: Mods) -> Value {
         let r = Self::plot_rect(s, p, m);
@@ -825,6 +973,37 @@ impl Tool for GraphTool {
 mod tests {
     use super::*;
 
+    /// The Shaper tool sends the view's outline setting with a tap, a scribble, and a double-click.
+    #[test]
+    fn shaper_gestures_send_the_view_outline_setting() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        let mut tool = ShaperTool::default();
+        for outline in [false, true] {
+            cx.outline = outline;
+            let mut send = |kind, x, y| tool.pointer(&cx, &PointerEvent::new(kind, x, y));
+            send(PointerKind::Down, 100.0, 100.0);
+            let tap = send(PointerKind::Up, 100.0, 100.0);
+
+            send(PointerKind::Down, 100.0, 100.0);
+            for (x, y) in [(160.0, 105.0), (100.0, 110.0), (160.0, 115.0), (100.0, 120.0), (160.0, 125.0)] {
+                send(PointerKind::Drag, x, y);
+            }
+            let scribble = send(PointerKind::Up, 100.0, 130.0);
+            let double_click = send(PointerKind::DoubleClick, 100.0, 100.0);
+            for (actions, command) in [(tap, "shaper.select"), (scribble, "shaper.scribble"), (double_click, "shaper.select")] {
+                let Some(Action::Exec(id, params)) = actions.first() else { panic!("expected {command}, got {actions:?}") };
+                assert_eq!(id, command);
+                assert_eq!(params["outline"], json!(outline));
+            }
+        }
+    }
+
     /// The Flare Tool Options: kept within their ranges, and what the next drag draws with.
     #[test]
     fn flare_options_last_and_draw_the_next_flare() {
@@ -845,6 +1024,9 @@ mod tests {
         assert_eq!(p["longest"].as_f64(), Some(300.0));
         t.set_option("raysOn", &json!(false));
         assert_eq!(t.params(Point::ZERO, 1.0, None)["rays"].as_u64(), Some(0));
+        // A flare placed with a diameter option of 0 is 1 pt across.
+        t.set_option("diameter", &json!(0));
+        assert_eq!(flare_params(&t.options(), Point::ZERO, 0.0)["diameter"].as_f64(), Some(1.0));
     }
 
     /// The last `shape.flare` preview of `a`.
@@ -852,6 +1034,129 @@ mod tests {
         match a.iter().rev().find(|a| matches!(a, Action::Preview(..))) {
             Some(Action::Preview(c, v)) if c == "shape.flare" => v.clone(),
             other => panic!("no flare preview: {other:?}"),
+        }
+    }
+
+    /// Alt-click (Option-click on macOS): with Alt held when the button goes down, a release without
+    /// a drag draws one flare at the click with the options as they are, Rays and Rings off included,
+    /// and opens no dialog. A plain click, or Alt pressed only for the release, opens the Flare Tool
+    /// Options; an Alt drag draws the flare in two stages as any drag does; Escape drops the press.
+    #[test]
+    fn alt_click_draws_a_flare_with_the_options_at_once() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let alt = Mods { alt: true, ..Default::default() };
+        let click = |t: &mut FlareTool, down: Mods, up: Mods| {
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 120.0, 140.0).with_mods(down));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 120.0, 140.0).with_mods(up))
+        };
+        let mut t = FlareTool::default();
+        for (k, v) in [("diameter", json!(40)), ("rays", json!(7)), ("growth", json!(80)), ("ringsOn", json!(false))] {
+            t.set_option(k, &v);
+        }
+        let options = t.options();
+        let a = click(&mut t, alt, alt);
+        let c = Point::new(120.0, 140.0);
+        let v = flare_params(&options, c, 0.0);
+        assert_eq!(a, vec![Action::Exec("shape.flare".into(), v.clone())]);
+        assert_eq!(
+            (v["cx"].as_f64(), v["cy"].as_f64(), v["diameter"].as_f64(), v["rays"].as_u64(), v["growth"].as_f64(), v["rings"].as_u64()),
+            (Some(120.0), Some(140.0), Some(40.0), Some(7), Some(80.0), Some(0))
+        );
+        assert_eq!(t.options(), options, "the click leaves the options as they are");
+        assert!(!t.busy());
+        // Alt let go before the release still counts; Alt pressed only for the release does not.
+        assert_eq!(click(&mut t, alt, Mods::default()), vec![Action::Exec("shape.flare".into(), v)]);
+        let dialog = vec![Action::Dialog("flare".into(), json!({ "x": 120.0, "y": 140.0 }))];
+        assert_eq!(click(&mut t, Mods::default(), alt), dialog);
+        assert_eq!(click(&mut t, Mods::default(), Mods::default()), dialog, "a plain click after an Alt-click opens the dialog");
+        // An Alt drag places the center and waits for the rings' end point, as any drag does.
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(alt));
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 140.0, 100.0).with_mods(alt)).first(), Some(&Action::Begin("Flare".into())));
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 140.0, 100.0).with_mods(alt)), vec![]);
+        assert!(t.placed.is_some());
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 200.0).with_mods(alt));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 300.0, 200.0).with_mods(alt));
+        assert_eq!(a.last(), Some(&Action::Commit));
+        assert_eq!((flare_preview(&a)["diameter"].as_f64(), flare_preview(&a)["x2"].as_f64()), (Some(80.0), Some(300.0)));
+        // Escape before the release drops the press: no flare and no dialog.
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 120.0, 140.0).with_mods(alt));
+        assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![]);
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 120.0, 140.0).with_mods(alt)), vec![]);
+    }
+
+    /// With the perspective grid showing and a plane active, an Alt-click draws the flare on that
+    /// plane from the click (`perspective.draw` with `at`), as the click-opened dialog does, along
+    /// the plane's own axes; drawn flat it is turned by General › Constrain Angle.
+    #[test]
+    fn alt_click_draws_on_the_active_perspective_plane() {
+        use crate::distort::perspective::{PerspectiveGrid, Plane};
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+        let (mut d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let alt = Mods { alt: true, ..Default::default() };
+        let c = Point::new(300.0, 380.0);
+        let mut t = FlareTool::default();
+        PerspectiveGrid { visible: true, plane: Plane::Left, ..PerspectiveGrid::current(&d) }.store(&mut d);
+        let mut alt_click = |d: &vectorcraft_doc::Document| {
+            let mut cx = cx(d, &s, &p);
+            cx.constrain_angle = 30.0;
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, c.x, c.y).with_mods(alt));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Up, c.x, c.y).with_mods(alt))
+        };
+        let params = flare_params(&FlareTool::default().options(), c, 0.0);
+        let on_plane = json!({ "command": "shape.flare", "params": params, "at": [c.x, c.y] });
+        assert_eq!(alt_click(&d), vec![Action::Exec("perspective.draw".into(), on_plane)]);
+        // With no active plane, or the grid hidden, the flare is drawn flat.
+        let flat = flare_params(&FlareTool::default().options(), c, 30.0);
+        assert_eq!((flat["rotation"].as_f64(), flat["direction"].as_f64()), (Some(-30.0), Some(75.0)));
+        for g in [
+            PerspectiveGrid { plane: Plane::None, ..PerspectiveGrid::current(&d) },
+            PerspectiveGrid { visible: false, ..PerspectiveGrid::current(&d) },
+        ] {
+            let mut d = d.clone();
+            g.store(&mut d);
+            assert_eq!(alt_click(&d), vec![Action::Exec("shape.flare".into(), flat.clone())]);
+        }
+    }
+
+    /// General › Constrain Angle turns a new flare: its rays start at that angle, the drag turns
+    /// them on from there and Shift holds them, and its options' ring direction is measured from it.
+    /// The rings' end point stays at the pointer. At 0° and a whole turn nothing is turned.
+    #[test]
+    fn flares_follow_the_constrain_angle() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let shift = Mods { shift: true, ..Default::default() };
+        // (Constrain Angle, the options' direction, the rays' first turn, the rings' direction).
+        for (angle, option, turn, direction) in
+            [(0.0, 45.0, 0.0, 45.0), (360.0, 45.0, 0.0, 45.0), (90.0, 45.0, -90.0, 135.0), (30.0, 350.0, -30.0, 20.0), (-90.0, 45.0, 90.0, 315.0)]
+        {
+            let mut cx = cx(&d, &s, &p);
+            cx.constrain_angle = angle;
+            let mut t = FlareTool::default();
+            t.set_option("direction", &json!(option));
+            let options = t.options();
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0).with_mods(shift));
+            let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 130.0, 140.0).with_mods(shift)));
+            assert_eq!((v["rotation"].as_f64(), v["direction"].as_f64()), (Some(turn), Some(direction)), "{angle}°");
+            // Without Shift, 10 points down turn them 10° clockwise.
+            let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 130.0, 150.0)));
+            assert_eq!(v["rotation"].as_f64(), Some((turn + 10.0f64).rem_euclid(360.0)), "{angle}°");
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 130.0, 150.0));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 300.0, 200.0));
+            let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 300.0, 200.0)));
+            assert_eq!((v["x2"].as_f64(), v["y2"].as_f64()), (Some(300.0), Some(200.0)), "{angle}°");
+            assert_eq!(t.options(), options, "{angle}°: the options keep no turn");
         }
     }
 
@@ -902,6 +1207,69 @@ mod tests {
         assert_eq!(t.turn, 10.0);
     }
 
+    /// With one flare selected, the tool shows its center and end handles where the flare is now
+    /// drawn, and dragging either edits the flare (`shape.editFlare`) as one undo step; a press
+    /// away from them draws a new flare.
+    #[test]
+    fn dragging_a_selected_flares_handles_changes_its_length_and_direction() {
+        use crate::testutil::*;
+        use vectorcraft_doc::flare::{FlareSpec, part_node, parts};
+        use vectorcraft_doc::{Node, Selection};
+        let (mut d, _) = doc_with_rect();
+        let gid = d.alloc_id();
+        let v = json!({ "cx": 100.0, "cy": 100.0, "x2": 300.0, "y2": 100.0, "rays": 3, "rings": 2, "seed": 5, "diameter": 30.0,
+            "opacity": 50.0, "brightness": 30.0, "growth": 20.0, "fuzziness": 50.0, "longest": 300.0, "rayFuzziness": 100.0,
+            "rotation": 0.0, "largest": 50.0 });
+        let xf = craft_geom::Affine::translate((10.0, 20.0));
+        let children: Vec<_> = parts(&v).into_iter().map(|part| std::sync::Arc::new(part_node(d.alloc_id(), part, xf, false))).collect();
+        let edited = children[0].id;
+        let mut g = Node::group(gid, children);
+        g.extras_mut().flare = Some(Box::new(FlareSpec { params: v, transform: xf }));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, g).unwrap_or_else(|e| panic!("{e}"));
+        let s = Selection { objects: vec![gid], ..Default::default() };
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = FlareTool::default();
+        let ov = t.overlays(&cx);
+        let anchors: Vec<Point> = ov.iter().filter_map(|o| if let Overlay::Anchor { p, .. } = o { Some(*p) } else { None }).collect();
+        assert_eq!(anchors, vec![Point::new(110.0, 120.0), Point::new(310.0, 120.0)]);
+        // The end handle, grabbed 2 points off: it moves as far as the pointer.
+        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 312.0, 120.0)).is_empty());
+        assert!(t.busy());
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 312.0, 160.0));
+        assert_eq!(a.first(), Some(&Action::Begin("Edit Flare".into())));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 302.0, 200.0));
+        assert_eq!(a, vec![Action::Preview("shape.editFlare".into(), json!({ "ids": [gid.0], "x2": 300.0, "y2": 200.0 })), Action::Commit]);
+        // The center handle; Escape cancels its drag.
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 121.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 121.0));
+        assert_eq!(a.last(), Some(&Action::Preview("shape.editFlare".into(), json!({ "ids": [gid.0], "cx": 150.0, "cy": 120.0 }))));
+        assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+        assert!(!t.busy());
+        // A click on a handle without a drag is a click with the tool: it opens the dialog, and
+        // with Alt held it draws a flare there with the tool's options.
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 120.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 110.0, 120.0));
+        assert_eq!(a, vec![Action::Dialog("flare".into(), json!({ "x": 110.0, "y": 120.0 }))]);
+        assert!(!t.busy());
+        let alt = Mods { alt: true, ..Default::default() };
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 310.0, 121.0).with_mods(alt));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 310.0, 121.0).with_mods(alt));
+        assert_eq!(a, vec![Action::Exec("shape.flare".into(), flare_params(&t.options(), Point::new(310.0, 121.0), 0.0))]);
+        assert!(!t.busy());
+        // Away from the handles a drag draws a new flare.
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 200.0, 300.0));
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 240.0, 300.0));
+        assert_eq!(a.first(), Some(&Action::Begin("Flare".into())));
+        // Without a flare selected, no handles show.
+        let none = Selection::default();
+        assert!(FlareTool::default().overlays(&crate::testutil::cx(&d, &none, &p)).is_empty());
+        // A flare with an edited part is no longer edited as a flare: no handles show.
+        d.node_mut(edited).unwrap_or_else(|| panic!("no part")).opacity = 0.25;
+        assert!(FlareTool::default().overlays(&crate::testutil::cx(&d, &s, &p)).is_empty());
+    }
+
     /// Space held while dragging out a flare moves it at its current size and turn, in the center
     /// drag and in the drag that places the rings' end point; let go, the drag goes on from there.
     #[test]
@@ -948,6 +1316,39 @@ mod tests {
         t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 320.0, 300.0));
         let v = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 340.0, 310.0).with_mods(space)));
         assert_eq!((v["cx"].as_f64(), v["cy"].as_f64(), v["x2"].as_f64()), (Some(120.0), Some(110.0), Some(340.0)));
+    }
+
+    /// The release may carry a final position before the second-stage placement begins.
+    #[test]
+    fn flare_center_release_uses_final_drag_sample() {
+        use crate::testutil::*;
+        use vectorcraft_doc::Selection;
+
+        let (d, _) = doc_with_rect();
+        let s = Selection::default();
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        for (mods, center_y, diameter, rotation) in [
+            (Mods::default(), 100.0, 100.0, 50.0),
+            (Mods { space: true, ..Default::default() }, 120.0, 60.0, 30.0),
+            (Mods { shift: true, ..Default::default() }, 100.0, 100.0, 30.0),
+            (Mods { cmd: true, ..Default::default() }, 100.0, 60.0, 50.0),
+        ] {
+            let mut t = FlareTool::default();
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+            t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 100.0, 130.0));
+            let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 100.0, 150.0).with_mods(mods));
+            let released = flare_preview(&actions);
+            assert_eq!(actions.len(), 1, "the center release keeps the interaction open");
+            assert_eq!(
+                (released["cy"].as_f64(), released["diameter"].as_f64(), released["rotation"].as_f64()),
+                (Some(center_y), Some(diameter), Some(rotation))
+            );
+            let placed = flare_preview(&t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 300.0, 300.0)));
+            for key in ["cx", "cy", "diameter", "rotation", "growth"] {
+                assert_eq!(placed[key], released[key], "the rings placement keeps the final center: {key}");
+            }
+        }
     }
 
     /// ↑/↓ change the rays in the center drag and the rings while the rings' end point is placed,

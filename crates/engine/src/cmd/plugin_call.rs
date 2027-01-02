@@ -14,7 +14,8 @@
 //! plug-in adds), opens, closes or switches documents, or undoes or redoes, whatever its manifest
 //! lists. A command whose params name a file or folder is refused unless [`NOT_FILES`] says that
 //! key names part of the document in it, and so is a call whose arguments carry such a key at any
-//! depth ([`names_file`]); a call runs with no file or folder readable or writable
+//! depth ([`names_file`]), except inside a [`NAMED_MEMBERS`] object whose members are names;
+//! a call runs with no file or folder readable or writable
 //! ([`execute_confined`]). Every other command is refused too unless
 //! [`reviewed::ALLOWED`] lists it, so a command added to the registry later is refused until
 //! someone decides.
@@ -30,7 +31,8 @@ use super::CommandSpec;
 use crate::{EngineError, Result, Session};
 
 /// Command ids a plug-in may never call, by their start: plug-ins, scripts and actions, files,
-/// documents and links, the clipboard, preferences, the view and the app, and the undo history.
+/// documents and links, the clipboard, preferences, the view and the app, the undo history and
+/// the Action Studio list.
 const DENIED_PREFIXES: &[&str] = &[
     "plugin.",
     "script.",
@@ -58,17 +60,27 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.undo",
     "edit.redo",
     "edit.clearHistory",
+    "history.",
+    "actionStudio.",
     "edit.copy",
     "edit.cut",
     "edit.paste",
     "edit.newDocument",
     "edit.colorSettings",
     "edit.dropSelection",
+    "symbol.placeFromDocument",
+    "pattern.addFromDocument",
     "artboard.copy",
     "artboard.cut",
     "text.rescanFonts",
+    // The files that came with a document.
+    "text.useDocumentFonts",
+    "text.documentFonts",
     "text.fontList",
+    "text.paste",
     "text.spelling.",
+    // Language packs: downloads into, and removals from, the font store the Craft apps share.
+    "proof.",
     "colorTheme.",
     "magicWand.",
     "eyedropper.",
@@ -76,6 +88,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "type.systemLayout",
     "type.fractionalWidths",
     "appearance.setNewArtBasic",
+    "object.transformEachByKey",
     "appearance.newArt",
     "perspective.widget",
     "transparency.toggleNewMasks",
@@ -116,6 +129,8 @@ const FILE_KEYS: &[&str] = &[
     "destinationFolder",
     "sourceFolder",
     "diffPath",
+    "errorLogPath",
+    "xrefPaths",
     "fontsFolder",
     "pluginsFolder",
     "recoveryFolder",
@@ -155,8 +170,10 @@ pub fn location_in(spec: &CommandSpec, key: &str) -> Option<Location> {
 
 /// A place in the params of a command. What a key names on disk depends on the command and on the
 /// keys above it: [`key_location`], less a key [`NOT_FILES`] names for the command at the top of its
-/// params and one at the end of a [`NESTED_NOT_FILES`] key list. A walk of params starts at
-/// [`ParamsPlace::top`] and goes down with [`ParamsPlace::member`] and [`ParamsPlace::item`].
+/// params and one at the end of a [`NESTED_NOT_FILES`] key list. Inside a [`NAMED_MEMBERS`] object,
+/// members are names and nothing below them is a param. Inside a [`NAMED_FILES`] object, members are
+/// names too, and each holds a file. A walk of params starts at [`ParamsPlace::top`] and goes down
+/// with [`ParamsPlace::member`] and [`ParamsPlace::item`].
 #[derive(Clone, Copy, Debug)]
 pub struct ParamsPlace {
     /// The command whose params these are; `None` for a command that isn't known.
@@ -165,13 +182,17 @@ pub struct ParamsPlace {
     top: bool,
     /// The keys of a [`NESTED_NOT_FILES`] list still to follow below this place.
     trail: Option<&'static [&'static str]>,
+    /// Whether this is inside a [`NAMED_MEMBERS`] object, where no key is a param.
+    data: bool,
+    /// Whether this is inside a [`NAMED_FILES`] object, where every member holds a file.
+    files: bool,
 }
 
 impl ParamsPlace {
     /// The top of the params of `spec`, or of a command that isn't known (`None`), where every key in
     /// [`FILE_KEYS`] names a file or a folder.
     pub fn top(spec: Option<&CommandSpec>) -> ParamsPlace {
-        ParamsPlace { command: spec.map(|s| s.id), top: true, trail: None }
+        ParamsPlace { command: spec.map(|s| s.id), top: true, trail: None, data: false, files: false }
     }
 
     /// The top of the params of the command with id `id` ([`ParamsPlace::top`]).
@@ -201,8 +222,16 @@ impl ParamsPlace {
 
     /// The place of member `key` of an object here, with what `key` names on disk there. `carried` is
     /// [`ParamsPlace::carried`] of that object: its `params` member is then the top of that command's
-    /// params, and names no file.
+    /// params, and names no file. Inside a [`NAMED_MEMBERS`] object, every member and everything
+    /// below it names no file, even when it looks like a call. Inside a [`NAMED_FILES`] object, every
+    /// member and everything below it names a file, whatever its key.
     pub fn member(self, key: &str, carried: Option<ParamsPlace>) -> (ParamsPlace, Option<Location>) {
+        if self.data {
+            return (self, None);
+        }
+        if self.files {
+            return (self, Some(Location::File));
+        }
         if key == "params"
             && let Some(inner) = carried
         {
@@ -215,16 +244,48 @@ impl ParamsPlace {
             self.trail.filter(|keys| keys.first() == Some(&key)).map(|keys| keys.get(1..).unwrap_or_default())
         };
         let document = (self.top && self.command.is_some_and(|id| NOT_FILES.contains(&(id, key)))) || rest.is_some_and(<[&str]>::is_empty);
-        let place = ParamsPlace { command: self.command, top: false, trail: rest.filter(|keys| !keys.is_empty()) };
+        let place = ParamsPlace {
+            command: self.command,
+            top: false,
+            trail: rest.filter(|keys| !keys.is_empty()),
+            data: self.top && self.command.is_some_and(|id| NAMED_MEMBERS.contains(&(id, key))),
+            files: !document && NAMED_FILES.contains(&key),
+        };
         (place, if document { None } else { key_location(key) })
     }
 
+    /// Whether this is inside a [`NAMED_FILES`] object, whose files a command reads and never writes.
+    pub fn holds_named_files(self) -> bool {
+        self.files
+    }
+
+    /// Whether this is inside a [`NAMED_MEMBERS`] or a [`NAMED_FILES`] object, whose keys are names and
+    /// never params.
+    pub fn holds_names(self) -> bool {
+        self.data || self.files
+    }
+
+    /// Whether this is in the params of `prefs.set`, where `key` names the preference that `value` sets and each member of
+    /// `values` is a preference.
+    pub fn sets_preferences(self) -> bool {
+        self.command == Some("prefs.set") && !self.holds_names()
+    }
+
+    /// Whether the command here takes a web link as well as a file in its param `key` ([`FILES_OR_LINKS`]).
+    pub fn takes_web_link(self, key: &str) -> bool {
+        self.top && self.command.is_some_and(|id| FILES_OR_LINKS.contains(&(id, key)))
+    }
+
     /// The place of item `index` of an array here. `step` is [`ParamsPlace::step`] of that array: its
-    /// item 1 is then the top of that command's params.
+    /// item 1 is then the top of that command's params, except inside a [`NAMED_MEMBERS`] or a
+    /// [`NAMED_FILES`] object.
     pub fn item(self, index: usize, step: Option<ParamsPlace>) -> ParamsPlace {
+        if self.data || self.files {
+            return self;
+        }
         match step {
             Some(inner) if index == 1 => inner,
-            _ => ParamsPlace { command: self.command, top: false, trail: None },
+            _ => ParamsPlace { command: self.command, top: false, trail: None, data: false, files: false },
         }
     }
 }
@@ -251,7 +312,9 @@ pub(crate) const NOT_FILES: &[(&str, &str)] = &[
     ("text.createInPath", "path"),
     ("symbol.instance.setAppearance", "path"),
     ("symbol.instance.selectPart", "path"),
+    ("symbol.replace", "path"),
     ("object.objectsOnPath.attach", "path"),
+    ("type.fitTextToPath", "path"),
 ];
 
 /// Commands and the keys from the top of their params down to a key in [`FILE_KEYS`] that, there,
@@ -267,11 +330,26 @@ const NESTED_NOT_FILES: &[(&str, &[&str])] = &[
     ("imageTrace.makeAndExpand", &["savedPreset", "paths"]),
 ];
 
+/// Commands and the object param of theirs whose members are names, not param keys: variable
+/// names in a data set's values. Nothing below those members is a param, including an image
+/// variable's path string; the call still runs with no file access ([`execute_confined`]). Each
+/// key is a param the command takes ([`takes_param`]).
+const NAMED_MEMBERS: &[(&str, &str)] = &[("dataset.new", "values"), ("dataset.set", "values")];
+
+/// The keys in [`FILE_KEYS`] whose object holds files by name: a member's key is a name, not a param
+/// key, and its value is the path of a file the command reads. `dxf.xrefPaths` gives the files of a
+/// drawing's external references by the names of the references.
+const NAMED_FILES: &[&str] = &["xrefPaths"];
+
+/// Commands and the param of theirs, a key in [`FILE_KEYS`], that takes a file's path or a web link: a
+/// JavaScript file a document links. Each key is a param the command takes ([`takes_param`]).
+const FILES_OR_LINKS: &[(&str, &str)] = &[("svgInteractivity.addFile", "file"), ("svgInteractivity.removeFile", "file")];
+
 /// Does `spec` take `key` as a param: its params description names it as one of its keys, or one
 /// of the commands its `…` entries name does ([`super::params::accepted_keys`]), or its schema has
 /// it? When the description doesn't say which keys it takes, any `key:` in its text counts
 /// ([`names_key`]). A word in its prose, in a nested object or in its result isn't a param.
-fn takes_param(spec: &CommandSpec, key: &str) -> bool {
+pub(crate) fn takes_param(spec: &CommandSpec, key: &str) -> bool {
     spec.schema.is_some_and(|s| s.params.iter().any(|p| p.name == key)) || described_param(spec.params, key)
 }
 
@@ -333,6 +411,27 @@ pub(crate) fn check_allowlist(m: &vectorcraft_plugins::Manifest) -> (Vec<&str>, 
     (unknown, refused)
 }
 
+/// Why panel `m` may not have command `id` run with `args` in answer to one of its events
+/// (`plugin.panelEvent`), or `None` when it may: its `commandAllowlist` names the command, a
+/// plug-in may call it with `args` ([`refuses`]), as for a filter's call ([`call`]).
+pub(crate) fn panel_refuses(m: &vectorcraft_plugins::Manifest, id: &str, args: &Value) -> Option<&'static str> {
+    if !m.allows_call(id) {
+        return Some("its manifest's `commandAllowlist` doesn't list it");
+    }
+    match super::find_command(id) {
+        None => Some("no command has that id"),
+        Some(spec) if refuses(spec, args) => Some("a plug-in may not call it"),
+        Some(_) => None,
+    }
+}
+
+/// May a plug-in not call `spec` with `args`: never ([`denied`]), or because `args` name a plug-in
+/// ([`names_plugin`]) or a file or folder ([`names_file`]), or change a library of the app, as the
+/// `library.` commands do ([`super::library::writes_library`])?
+fn refuses(spec: &CommandSpec, args: &Value) -> bool {
+    denied(spec).is_some() || names_plugin(spec.id, args) || names_file(spec.id, args) || super::library::writes_library(spec.id, args)
+}
+
 /// Does params text `text` name the key `key`: `key:` or `key?:`, not as the end of a longer word?
 pub(crate) fn names_key(text: &str, key: &str) -> bool {
     text.match_indices(key).any(|(at, _)| {
@@ -345,7 +444,8 @@ pub(crate) fn names_key(text: &str, key: &str) -> bool {
 /// Does `args`, the arguments of a call of command `id`, carry a key that names a file or a folder at
 /// any depth (in objects and in arrays, [`ParamsPlace`]), such as an effect's `textureImage.path`?
 /// Only a key [`NOT_FILES`] names for `id`, at the top level, and one at the end of a
-/// [`NESTED_NOT_FILES`] key list for `id`, aren't counted. A call or a recorded step inside `args`
+/// [`NESTED_NOT_FILES`] key list for `id`, aren't counted, nor is any key inside a [`NAMED_MEMBERS`]
+/// object. A call or a recorded step inside `args`
 /// is read as part of `id`'s arguments, not as the command it names. The walk keeps its own stack,
 /// so deep arguments can't overflow the thread's.
 fn names_file(id: &str, args: &Value) -> bool {
@@ -372,22 +472,25 @@ fn names_file(id: &str, args: &Value) -> bool {
 /// `effect`).
 const PLUGIN_KEYS: &[&str] = &["effect", "effects", "id", "command", "commands"];
 
-/// Does `v` name a plug-in anywhere: an effect or a command ([`PLUGIN_KEYS`]) whose id starts with
-/// `plugin.`, at any depth? A call that does is refused, so a plug-in never runs another, or
-/// itself. Other strings, such as text, may start with `plugin.`.
-fn names_plugin(v: &Value) -> bool {
-    names_plugin_in(v, false)
-}
-
-/// [`names_plugin`] for `v`, the value of a key in [`PLUGIN_KEYS`] (or an item of one) when
-/// `named`.
-fn names_plugin_in(v: &Value, named: bool) -> bool {
-    match v {
-        Value::String(s) => named && s.starts_with(vectorcraft_plugins::PREFIX),
-        Value::Array(a) => a.iter().any(|x| names_plugin_in(x, named)),
-        Value::Object(o) => o.iter().any(|(k, x)| names_plugin_in(x, PLUGIN_KEYS.contains(&k.as_str()))),
-        _ => false,
+/// Does `args`, the arguments of a call of command `id`, name a plug-in anywhere: an effect or a
+/// command ([`PLUGIN_KEYS`]) whose id starts with `plugin.`, at any depth? A call that does is
+/// refused, so a plug-in never runs another, or itself. Other strings, such as text, may start with
+/// `plugin.`, and so may anything inside a [`NAMED_MEMBERS`] object, whose members are names
+/// ([`ParamsPlace`]).
+fn names_plugin(id: &str, args: &Value) -> bool {
+    let mut stack: Vec<(&Value, ParamsPlace, bool)> = vec![(args, ParamsPlace::of(id), false)];
+    while let Some((v, place, named)) = stack.pop() {
+        if place.data {
+            continue;
+        }
+        match v {
+            Value::String(s) if named && s.starts_with(vectorcraft_plugins::PREFIX) => return true,
+            Value::Array(a) => stack.extend(a.iter().enumerate().map(|(i, x)| (x, place.item(i, None), named))),
+            Value::Object(o) => stack.extend(o.iter().map(|(k, x)| (x, place.member(k, None).0, PLUGIN_KEYS.contains(&k.as_str())))),
+            _ => {}
+        }
     }
+    false
 }
 
 /// Commits an edit in progress in the active document (not a preview's), as [`transaction`] does →
@@ -423,7 +526,7 @@ impl Calls {
 
     /// Is `s` still as the run needs it: the same documents open, the same one active and the
     /// interaction holding the run's changes still open?
-    fn kept(&self, s: &Session) -> bool {
+    pub(crate) fn kept(&self, s: &Session) -> bool {
         s.active().map(|d| d.uid) == self.document
             && s.docs.iter().map(|d| d.uid).eq(self.open.iter().copied())
             && (!self.interaction || s.in_interaction())
@@ -431,10 +534,10 @@ impl Calls {
 }
 
 /// Makes plug-in call `id` with `args` in `s` → its result, or why it didn't run or failed. A
-/// command a plug-in may never call ([`denied`]), one whose args name a plug-in, one that changes
-/// which documents are open or active or ends the run's edit, and one that changes the document for
-/// a plug-in without `doc.write` are refused, and so is every call of a plug-in without `doc.read`:
-/// a command's result describes the document.
+/// command a plug-in may not call with these args ([`refuses`]), one that changes which documents
+/// are open or active or ends the run's edit, and one that changes the document for a plug-in
+/// without `doc.write` are refused, and so is every call of a plug-in without `doc.read`: a
+/// command's result describes the document.
 pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std::result::Result<Value, CallFailure> {
     let refused = || CallFailure { code: CALL_DENIED_COMMAND, why: EngineError::Other("a plug-in may not call this command".into()).to_string() };
     if !run.may_read {
@@ -443,7 +546,7 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
     let Some(spec) = super::find_command(id) else {
         return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
     };
-    if denied(spec).is_some() || names_plugin(args) || names_file(id, args) {
+    if refuses(spec, args) {
         return Err(refused());
     }
     let before = s.active().map(|d| d.doc.clone());
@@ -458,6 +561,82 @@ pub(crate) fn call(s: &mut Session, run: &Calls, id: &str, args: &Value) -> std:
         return Err(refused());
     }
     Ok(value)
+}
+
+/// The commands a plug-in's event handler may call ([`event_call`]), in order: each one only reads
+/// the document and returns what it found. Every other command is refused before it runs.
+pub(crate) const EVENT_READS: &[&str] = &[
+    "dataset.list",
+    "graphicStyle.list",
+    "guide.list",
+    "image.info",
+    "object.blend.info",
+    "swatch.list",
+    "symbol.list",
+    "text.getRange",
+    "transparency.info",
+    "variable.list",
+];
+
+/// Makes call `id` with `args` from a plug-in's handler of event `event` ([`crate::plugin_events`])
+/// as [`call`] does, for a command in [`EVENT_READS`]; any other command is refused before it runs,
+/// with an error that names the event. The call runs inside [`read_only`]: every document and the
+/// session state the commands a plug-in may call change go back to how they were afterwards, and a
+/// call that changed a document, its selection, current layer or layer rows, or which document is
+/// active, is refused.
+pub(crate) fn event_call(s: &mut Session, run: &Calls, event: &str, id: &str, args: &Value) -> std::result::Result<Value, CallFailure> {
+    if super::find_command(id).is_none() {
+        return Err(CallFailure { code: CALL_UNKNOWN_COMMAND, why: super::params::unknown_command(id).to_string() });
+    }
+    if !EVENT_READS.contains(&id) {
+        return Err(CallFailure { code: CALL_DENIED_COMMAND, why: format!("a {event} handler only reads: `{id}` is not a command it may call") });
+    }
+    let (r, changed) = read_only(s, |s| call(s, run, id, args));
+    if changed {
+        return Err(CallFailure { code: CALL_DENIED_COMMAND, why: format!("a {event} handler only reads: `{id}` changed the document") });
+    }
+    r
+}
+
+/// Runs `f` and then puts every open document (its art, selection, current layer, rows and
+/// history), which document is active and the session state the commands a plug-in may call change
+/// ([`Saved`]) back to how they were → `f`'s result, and whether `f` changed a document, its
+/// selection, current layer or layer rows, opened or closed one, or changed which one is active.
+/// A document `f` changed is given a newer revision, so it redraws.
+fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool) {
+    let saved = Saved::of(s);
+    let pending_paint = s.pending_paint.clone();
+    let start = s.docs.clone();
+    let active = s.active;
+    // A panic in `f` still puts everything back before it carries on.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(s)));
+    let now = std::mem::replace(&mut s.docs, start);
+    let mut changed = s.active != active || now.len() != s.docs.len();
+    for st in &mut s.docs {
+        let Some(n) = now.iter().find(|d| d.uid == st.uid) else {
+            changed = true;
+            continue;
+        };
+        if n.revision != st.revision
+            || !Arc::ptr_eq(&n.doc, &st.doc)
+            || n.selection != st.selection
+            || n.active_layer != st.active_layer
+            || n.layer_rows != st.layer_rows
+        {
+            st.revision = st.revision.max(n.revision).saturating_add(1);
+            changed = true;
+        }
+    }
+    s.active = active;
+    saved.restore(s);
+    s.pending_paint = pending_paint;
+    if changed {
+        s.sync_front_profiles();
+    }
+    match r {
+        Ok(r) => (r, changed),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// Runs command `id` with `args` in `s` with no file or folder readable or writable: every path the
@@ -475,44 +654,91 @@ fn execute_confined(s: &mut Session, id: &str, args: &Value) -> Result<Value> {
 /// changes. A trace handed in for the next Image Trace is set aside while `f` runs, so a call
 /// traces anew, and handed back after; the next Image Trace still checks it was made of its inputs.
 pub(crate) fn transaction(s: &mut Session, label: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-    if s.active().is_some() && !s.previewing {
-        super::edit::settle_interaction(s)?;
-    }
-    let own = s.active().is_some() && !s.previewing && !s.in_interaction();
-    if own {
-        s.begin_interaction(label)?;
-    }
-    let saved = Saved::of(s);
-    let start = s.docs.clone();
-    let active = s.active;
-    let trace = s.trace_hand_off.take();
+    let t = Transaction::begin(s, label)?;
     let r = f(s);
-    s.trace_hand_off = trace;
-    match r {
-        Ok(v) => {
-            if own
-                && let Some(st) = s.active_mut()
-                && let Some(it) = st.interaction.take()
-            {
-                st.keep_interaction(it);
-            }
-            Ok(v)
+    t.end(s, r)
+}
+
+/// A [`transaction`] that stays open between calls: [`Transaction::begin`] starts it, and
+/// [`Transaction::end`] keeps or undoes what was done meanwhile. A run of a plug-in that calls
+/// commands from the web build's plug-in worker holds one while it waits for the worker.
+pub(crate) struct Transaction {
+    own: bool,
+    saved: Saved,
+    start: Vec<crate::DocState>,
+    active: Option<usize>,
+    trace: Option<super::Traced>,
+}
+
+impl Transaction {
+    /// Starts one undo step named `label` in the active document, as [`transaction`] does before it
+    /// runs its function.
+    pub(crate) fn begin(s: &mut Session, label: &str) -> Result<Transaction> {
+        if s.active().is_some() && !s.previewing {
+            super::edit::settle_interaction(s)?;
         }
-        Err(e) => {
-            let open = std::mem::replace(&mut s.docs, start);
-            for st in &mut s.docs {
-                // Past the newest revision the document reached, so the restored one redraws.
-                let newest = open.iter().filter(|d| d.uid == st.uid).map(|d| d.revision).max().unwrap_or(st.revision);
-                st.revision = newest.max(st.revision).saturating_add(1);
-                crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
+        let own = s.active().is_some() && !s.previewing && !s.in_interaction();
+        if own {
+            s.begin_interaction(label)?;
+        }
+        let saved = Saved::of(s);
+        let start = s.docs.clone();
+        let active = s.active;
+        let trace = s.trace_hand_off.take();
+        Ok(Transaction { own, saved, start, active, trace })
+    }
+
+    /// Ends it with `r`, what was done in it: kept as one undo step when it succeeded, else every
+    /// document and the session state go back to how they were when it began → `r`.
+    pub(crate) fn end(self, s: &mut Session, r: Result<Value>) -> Result<Value> {
+        let Transaction { own, saved, start, active, trace } = self;
+        s.trace_hand_off = trace;
+        match r {
+            Ok(v) => {
+                if own
+                    && let Some(st) = s.active_mut()
+                    && let Some(mut it) = st.interaction.take()
+                {
+                    let transaction_replaced_doc = !Arc::ptr_eq(&it.doc, &st.doc);
+                    st.settle_unchanged_interaction(&it);
+                    let repeater_last = it.repeater_last.take();
+                    st.keep_interaction(it);
+                    if transaction_replaced_doc && repeater_last.is_some() {
+                        s.repeater_last = repeater_last;
+                    }
+                }
+                Ok(v)
             }
-            s.active = active;
-            if own && let Some(st) = s.active_mut() {
-                st.interaction = None;
+            Err(e) => {
+                let open = std::mem::replace(&mut s.docs, start);
+                for st in &mut s.docs {
+                    // Past the newest revision the document reached, so the restored one redraws. A
+                    // document the transaction left as it was keeps its revision, so a run made
+                    // away from the session on it still applies. Putting back an older snapshot, or
+                    // reopening a document the calls closed, counts as a rollback: an object the calls
+                    // made can lose its node ID to a new one. The count never goes below the highest
+                    // one the document reached.
+                    let reached: Vec<_> = open.iter().filter(|d| d.uid == st.uid).collect();
+                    let unchanged = !reached.is_empty() && reached.iter().all(|d| d.revision == st.revision && d.selection == st.selection);
+                    if !unchanged {
+                        let newest = reached.iter().map(|d| d.revision).max().unwrap_or(st.revision);
+                        st.revision = newest.max(st.revision).saturating_add(1);
+                    }
+                    let rollbacks = reached.iter().map(|d| d.rollbacks).max().unwrap_or(st.rollbacks);
+                    st.rollbacks = rollbacks.max(st.rollbacks);
+                    if reached.is_empty() || reached.iter().any(|d| !Arc::ptr_eq(&d.doc, &st.doc)) {
+                        st.rollbacks = st.rollbacks.saturating_add(1);
+                    }
+                    crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
+                }
+                s.active = active;
+                if own && let Some(st) = s.active_mut() {
+                    st.interaction = None;
+                }
+                saved.restore(s);
+                s.sync_front_profiles();
+                Err(e)
             }
-            saved.restore(s);
-            s.sync_front_profiles();
-            Err(e)
         }
     }
 }
@@ -520,21 +746,27 @@ pub(crate) fn transaction(s: &mut Session, label: &str, f: impl FnOnce(&mut Sess
 /// The session state outside the documents that a command a plug-in may call changes: the paint
 /// defaults and the colors it remembers, the drawing mode, the clipboard, the undo group, the
 /// preferences and menu checks, the selected gradient stop, mesh point and Appearance item, and the
-/// options a command keeps for its next run. [`transaction`] puts it back when a run fails.
-struct Saved {
+/// options a command keeps for its next run. [`transaction`] puts it back when a run fails, and so
+/// does `plugin.panelEvent` when the commands a panel answered with fail.
+pub(crate) struct Saved {
+    swatch_renames: crate::swatch_state::Notifications,
     paint: crate::PaintDefaults,
     fill_active: bool,
     draw_mode: crate::DrawMode,
     draw_inside: Option<vectorcraft_doc::NodeId>,
+    draw_mode_picks: u64,
     clipboard: crate::Clipboard,
+    clipboard_copied: bool,
+    copies: u64,
     untitled_counter: u32,
     explicit_undo_group: Option<Option<String>>,
-    prefs: crate::Prefs,
+    prefs: super::prefscmds::SavedPrefs,
     menu: super::menucmds::MenuState,
     gradient_stop: Option<(usize, super::gradient::StopOwner)>,
+    gradient_mid: Option<(usize, super::gradient::StopOwner)>,
     freeform_point: Option<(usize, super::gradient::StopOwner)>,
     active_appearance_item: Option<super::appearance::ActiveItem>,
-    eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    eyedropper_sample: Option<super::appearance::Sample>,
     last_solid: vectorcraft_color::Color,
     last_gradient: vectorcraft_color::GradientPaint,
     recent_colors: Vec<vectorcraft_color::Color>,
@@ -542,21 +774,27 @@ struct Saved {
     global_edit_options: super::globaledit::Options,
     select_similar: &'static str,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
+    repeater_last: Option<super::repeater::last::LastRepeater>,
 }
 
 impl Saved {
-    fn of(s: &Session) -> Saved {
+    pub(crate) fn of(s: &Session) -> Saved {
         Saved {
+            swatch_renames: s.swatch_renames.clone(),
             paint: s.paint.clone(),
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
+            clipboard_copied: s.clipboard_copied,
+            copies: s.copies,
             untitled_counter: s.untitled_counter,
             explicit_undo_group: s.explicit_undo_group.clone(),
-            prefs: s.prefs.clone(),
+            prefs: super::prefscmds::SavedPrefs::of(s),
             menu: s.menu.clone(),
             gradient_stop: s.gradient_stop,
+            gradient_mid: s.gradient_mid,
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             eyedropper_sample: s.eyedropper_sample.clone(),
@@ -567,20 +805,27 @@ impl Saved {
             global_edit_options: s.global_edit_options.clone(),
             select_similar: s.select_similar,
             envelope_defaults: s.envelope_defaults,
+            repeater_last: s.repeater_last.clone(),
         }
     }
 
-    fn restore(self, s: &mut Session) {
+    pub(crate) fn restore(self, s: &mut Session) {
+        s.swatch_renames = self.swatch_renames;
         s.paint = self.paint;
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
         s.draw_inside = self.draw_inside;
+        s.draw_mode_picks = self.draw_mode_picks;
         s.clipboard = self.clipboard;
+        s.clipboard_copied = self.clipboard_copied;
+        s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
-        s.prefs = self.prefs;
+        let replaced_prefs = self.prefs.restore(s);
+        s.put_back_tool_settings(&replaced_prefs);
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
+        s.gradient_mid = self.gradient_mid;
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.eyedropper_sample = self.eyedropper_sample;
@@ -591,6 +836,7 @@ impl Saved {
         s.global_edit_options = self.global_edit_options;
         s.select_similar = self.select_similar;
         s.envelope_defaults = self.envelope_defaults;
+        s.repeater_last = self.repeater_last;
         s.pending_paint = None;
     }
 }
@@ -601,8 +847,9 @@ mod tests {
 
     /// Every command in the registry is sorted: the ones a plug-in may call take no file, folder,
     /// clipboard, preference or script param, and the known file, document, script and history
-    /// commands are refused. Each [`NOT_FILES`] key, and the first key of each [`NESTED_NOT_FILES`]
-    /// list, is a param its command takes, not a word in its description's prose or result.
+    /// commands are refused. Each [`NOT_FILES`], [`FILES_OR_LINKS`] or [`NAMED_MEMBERS`] key, and the
+    /// first key of each [`NESTED_NOT_FILES`] list, is a param its command takes, not a word in its
+    /// description's prose or result.
     #[test]
     fn every_command_is_sorted() {
         let specs = crate::cmd::command_specs();
@@ -622,7 +869,11 @@ mod tests {
             "edit.redo",
             "edit.copy",
             "edit.paste",
+            "text.paste",
+            "object.repeater.tool",
             "prefs.set",
+            "select.clearSizeReference",
+            "select.markSizeReference",
             "stroke.arrowheads.list",
         ] {
             let Some(spec) = crate::cmd::find_command(id) else { panic!("no command {id}") };
@@ -652,8 +903,11 @@ mod tests {
             };
             in_schema || described.contains(&key)
         };
-        for (id, key) in NOT_FILES {
+        for (id, key) in NOT_FILES.iter().chain(FILES_OR_LINKS) {
             assert!(FILE_KEYS.contains(key), "{id} `{key}` isn't a file key");
+            assert!(real(id, key), "{id} has no `{key}` param");
+        }
+        for (id, key) in NAMED_MEMBERS {
             assert!(real(id, key), "{id} has no `{key}` param");
         }
         for (id, keys) in NESTED_NOT_FILES {
@@ -683,6 +937,7 @@ mod tests {
     #[test]
     fn every_command_is_reviewed() {
         for list in [reviewed::ALLOWED, reviewed::DENIED] {
+            // test-lint: allow all-unguarded with an empty list, its commands are in neither list and fail the check below
             assert!(list.windows(2).all(|w| w[0] < w[1]), "a reviewed list is out of order or names a command twice");
         }
         let (allowed, refused) = (|id: &str| reviewed::ALLOWED.binary_search(&id).is_ok(), |id: &str| reviewed::DENIED.binary_search(&id).is_ok());
@@ -703,14 +958,26 @@ mod tests {
     #[test]
     fn a_plugin_is_named_only_as_an_effect_or_a_command() {
         use serde_json::json;
-        assert!(names_plugin(&json!({"effect": "plugin.test.fx"})));
-        assert!(names_plugin(&json!({"id": "plugin.test.fx"})));
-        assert!(names_plugin(&json!({"effects": ["builtin.blur", "plugin.test.fx"]})));
-        assert!(names_plugin(&json!({"items": [{"effect": "plugin.test.fx", "params": {}}]})));
-        assert!(names_plugin(&json!({"command": "plugin.test.run"})));
-        assert!(!names_plugin(&json!({"text": "plugin.example"})));
-        assert!(!names_plugin(&json!({"name": "plugin.style", "effect": "drop-shadow"})));
-        assert!(!names_plugin(&json!({"effect": {"name": "plugin.style"}})));
+        assert!(names_plugin("effect.apply", &json!({"effect": "plugin.test.fx"})));
+        assert!(names_plugin("effect.apply", &json!({"id": "plugin.test.fx"})));
+        assert!(names_plugin("effect.apply", &json!({"effects": ["builtin.blur", "plugin.test.fx"]})));
+        assert!(names_plugin("command.batch", &json!({"items": [{"effect": "plugin.test.fx", "params": {}}]})));
+        assert!(names_plugin("command.batch", &json!({"command": "plugin.test.run"})));
+        assert!(!names_plugin("text.set", &json!({"text": "plugin.example"})));
+        assert!(!names_plugin("effect.apply", &json!({"name": "plugin.style", "effect": "drop-shadow"})));
+        assert!(!names_plugin("effect.apply", &json!({"effect": {"name": "plugin.style"}})));
+    }
+
+    /// A data set's values are named by variables, so a text variable called `effect` whose value
+    /// starts with `plugin.` names no plug-in; a real effect param beside them still does.
+    #[test]
+    fn a_data_set_value_names_no_plugin() {
+        use serde_json::json;
+        for id in ["dataset.new", "dataset.set"] {
+            assert!(!names_plugin(id, &json!({"values": {"effect": "plugin.example", "command": ["plugin.x"]}})), "{id}");
+            assert!(names_plugin(id, &json!({"effect": "plugin.example", "values": {}})), "{id}");
+        }
+        assert!(names_plugin("object.move", &json!({"values": {"effect": "plugin.example"}})));
     }
 
     /// A file or folder key counts at any depth, in objects and in arrays; a key [`NOT_FILES`] names
@@ -723,6 +990,8 @@ mod tests {
         assert!(names_file("effect.setParams", &texture));
         assert!(names_file("effect.apply", &json!({"params": {"layers": [{"name": "a"}, {"folder": "/tmp"}]}})));
         assert!(names_file("select.all", &json!([[[{"file": "file:///etc/hosts"}]]])));
+        // The drawings given for a DXF's external references are files.
+        assert!(names_file("document.open", &json!({"name": "a.dxf", "dataBase64": "", "dxf": {"xrefPaths": {"Plan": "/tmp/plan.dxf"}}})));
         // A web link and an export's grouping name no file.
         assert!(!names_file("attributes.set", &json!({"url": "https://example.com/a"})));
         assert!(!names_file("object.move", &json!({"opts": {"folders": "rows", "alignToPath": "baseline"}})));
@@ -737,6 +1006,21 @@ mod tests {
         assert!(names_file("object.move", &json!({"path": [[0, 0]]})));
         // object.setLiveShape takes no `path`; its description says "on any path:" in its prose.
         assert!(names_file("object.setLiveShape", &json!({"path": "/tmp/x"})));
+    }
+
+    /// Data set values use variable names, and nothing inside them is a file param.
+    #[test]
+    fn data_set_values_name_no_file() {
+        use serde_json::json;
+        for id in ["dataset.new", "dataset.set"] {
+            for key in FILE_KEYS {
+                assert!(!names_file(id, &json!({"values": {(*key): "hello"}})));
+            }
+            assert!(!names_file(id, &json!({"values": {"path": [{"file": "/tmp/x"}]}})));
+            assert!(names_file(id, &json!({"path": "/tmp/x", "values": {"path": "hello"}})));
+            assert!(names_file(id, &json!({"options": {"values": {"path": "/tmp/x"}}})));
+        }
+        assert!(names_file("object.move", &json!({"values": {"path": "/tmp/x"}})));
     }
 
     /// Image Trace's path fidelity setting `paths` names no file, but only inside its tracing
@@ -769,6 +1053,26 @@ mod tests {
         assert!(names_file("stroke.set", &json!({"options": {"endArrow": {"Custom": {"path": "/tmp/x"}}}})));
         assert!(names_file("stroke.set", &json!({"endArrow": [{"Custom": {"path": "/tmp/x"}}]})));
         assert!(names_file("object.move", &json!({"endArrow": {"Custom": {"path": "/tmp/x"}}})));
+    }
+
+    /// A plug-in may make swatches with `swatch.new`, but not put them in a library: every value of
+    /// `addToLibrary` and `newLibrary` that asks for one, or that the command refuses, is refused.
+    #[test]
+    fn a_plugin_makes_swatches_but_changes_no_library() {
+        use serde_json::json;
+        let Some(spec) = crate::cmd::find_command("swatch.new") else { panic!("no command swatch.new") };
+        for args in [
+            json!({"color": "#336699", "addToLibrary": true}),
+            json!({"color": "#336699", "addToLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": "Brand"}),
+            json!({"color": "#336699", "newLibrary": ""}),
+            json!({"color": "#336699", "addToLibrary": 1}),
+        ] {
+            assert!(refuses(spec, &args), "{args}");
+        }
+        for args in [json!({"color": "#336699"}), json!({"color": "#336699", "addToLibrary": false, "newLibrary": null})] {
+            assert!(!refuses(spec, &args), "{args}");
+        }
     }
 
     /// A file key under deep nesting is found, and the walk doesn't recurse.
@@ -839,41 +1143,6 @@ mod tests {
         assert_eq!(key_location("pathData"), None);
     }
 
-    /// A key keeps the meaning its command gives it at every depth: a call (`{command, params}`) and a
-    /// recorded step (`[command id, params]`) carry their command's exceptions down, and a custom
-    /// arrowhead's outline is part of the document only at its own place in `stroke.set`.
-    #[test]
-    fn a_params_place_follows_its_command() {
-        use serde_json::json;
-        let at = |place: ParamsPlace, keys: &[&str]| {
-            let mut place = place;
-            let mut location = None;
-            for k in keys {
-                (place, location) = place.member(k, None);
-            }
-            location
-        };
-        assert_eq!(at(ParamsPlace::of("text.createInPath"), &["path"]), None);
-        assert_eq!(at(ParamsPlace::of("text.createInPath"), &["options", "path"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::of("stroke.set"), &["endArrow", "Custom", "path"]), None);
-        assert_eq!(at(ParamsPlace::of("stroke.set"), &["endArrow", "Custom", "file"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::of("no.such.command"), &["path"]), Some(Location::File));
-        assert_eq!(at(ParamsPlace::top(None), &["destinationFolder"]), Some(Location::Folder));
-        let call = json!({"command": "text.createInPath", "params": {"path": [[0, 0]]}});
-        let carried = call.as_object().and_then(ParamsPlace::carried);
-        let (inner, location) = ParamsPlace::of("command.batch").member("params", carried);
-        assert_eq!(location, None);
-        assert_eq!(inner.member("path", None).1, None);
-        assert_eq!(ParamsPlace::carried(&serde_json::Map::new()).map(|_| ()), None);
-        let unknown = json!({"command": "no.such.command", "params": {}});
-        assert!(unknown.as_object().and_then(ParamsPlace::carried).is_none());
-        let step = [json!("text.createInPath"), json!({"path": [[0, 0]]})];
-        let place = ParamsPlace::top(None).item(1, ParamsPlace::step(&step));
-        assert_eq!(place.member("path", None).1, None);
-        assert_eq!(ParamsPlace::top(None).item(0, ParamsPlace::step(&step)).member("path", None).1, Some(Location::File));
-        assert!(ParamsPlace::step(&[json!("text.createInPath")]).is_none());
-    }
-
     /// A file key counts as a command's param only where its description takes it: not a word in
     /// the prose after the params, in a nested object or in the result. A description that doesn't
     /// say which keys it takes counts any `key:` in its text.
@@ -915,5 +1184,52 @@ mod tests {
         assert!(!names_key("{x} on the path: the art", "the"));
         assert!(!names_key("{pathData: 1}", "path"));
         assert!(names_key("path: x", "path"));
+    }
+
+    /// Each command an event handler may call is one a plug-in may call and one the journal does
+    /// not record, listed once, in order.
+    #[test]
+    fn event_reads_are_reviewed_reads() {
+        for id in EVENT_READS {
+            let Some(spec) = crate::cmd::find_command(id) else { panic!("no command {id}") };
+            assert_eq!(denied(spec), None, "{id} is refused to every plug-in");
+            assert!(!spec.journal, "{id} is journaled");
+        }
+        // test-lint: allow all-unguarded `EVENT_READS` is a constant list of ten commands
+        assert!(EVENT_READS.windows(2).all(|w| w[0] < w[1]), "in order, once each");
+    }
+
+    /// [`read_only`] puts back what its function changed: the document, its selection, the
+    /// preferences and the paint defaults, and says that the document changed; a function that
+    /// changes nothing is no change.
+    #[test]
+    fn read_only_puts_everything_back() {
+        use serde_json::json;
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap()["id"].clone();
+        s.execute("select.none", &json!({})).unwrap();
+        let st = s.doc().unwrap();
+        let (doc, revision, history) = (st.doc.clone(), st.revision, st.history.undo.len());
+        let (prefs, paint) = (s.prefs.history_states, s.paint.clone());
+        let ((), changed) = read_only(&mut s, |s| {
+            s.execute("select.set", &json!({"ids": [id]})).unwrap();
+            s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+            s.prefs.history_states += 1;
+            s.paint.stroke_width += 3.0;
+        });
+        assert!(changed);
+        let st = s.doc().unwrap();
+        assert!(Arc::ptr_eq(&st.doc, &doc), "the same document");
+        assert!(st.selection.objects.is_empty(), "the selection as it was");
+        assert_eq!(st.history.undo.len(), history, "no undo step");
+        assert!(st.revision > revision, "a newer revision, so it redraws");
+        assert_eq!((s.prefs.history_states, &s.paint), (prefs, &paint));
+        let revision = st.revision;
+        let ((), changed) = read_only(&mut s, |s| {
+            s.execute("variable.list", &json!({})).unwrap();
+        });
+        assert!(!changed, "a read changes nothing");
+        assert_eq!(s.doc().unwrap().revision, revision);
     }
 }

@@ -2,9 +2,9 @@
 // Example (dev tool): unwrapping and panicking on failure is fine here, unlike in shipped code (AGENTS.md › Robustness).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_render::{RenderOptions, Renderer};
 
 fn rng(seed: &mut u64) -> f64 {
@@ -15,7 +15,7 @@ fn rng(seed: &mut u64) -> f64 {
 }
 
 fn main() {
-    let n: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(20_000);
+    let n: usize = std::env::args_os().nth(1).and_then(|s| s.to_str()?.parse().ok()).unwrap_or(20_000);
     let mut d = Document::new(1600.0, 1200.0);
     let l = d.layers[0].id;
     let mut seed = 42u64;

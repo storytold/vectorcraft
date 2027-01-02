@@ -3,10 +3,10 @@
 //! blur, or any blur zoomed in) draws its raster from the last frame. A cropped raster made again
 //! after a pan is kept while later pans stay within the margin it is made with.
 
+use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Rect, shapes};
 
 use crate::{RenderOptions, Renderer};
 
@@ -115,7 +115,41 @@ fn rasters_cropped_to_the_view_follow_a_pan_and_a_zoom() {
 fn large_image(effects: &[(&str, serde_json::Value)]) -> Document {
     let img = image::RgbaImage::from_fn(300, 200, |x, y| image::Rgba([(x * 7) as u8, (y * 13) as u8, ((x + y) * 3) as u8, 255]));
     let mut png = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     let mut d = Document::new(6000.0, 4000.0);
     d.images.insert("viewraster-pan".into(), ImageBlob::new("image/png", png));
     let im = ImageObject {
@@ -191,7 +225,7 @@ fn a_frame_counts_the_art_it_draws_by_its_size() {
     let effect = |id: &str, params: serde_json::Value| backdrop(&[(id, params)]).0;
     let mesh = |side: f64| {
         let mut d = Document::new(595.0, 842.0);
-        let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| vectorcraft_geom::Point::new(u * side, v * side), &|u, v| {
+        let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| craft_geom::Point::new(u * side, v * side), &|u, v| {
             Color::rgb(u as f32, v as f32, 0.5)
         });
         let layer = d.layers[0].id;
@@ -242,6 +276,10 @@ fn a_frame_counts_the_art_it_draws_by_its_size() {
     let mut r = Renderer::new();
     r.render(&mesh(100.0), 2100, 2100, Affine::IDENTITY, &RenderOptions::default());
     assert_eq!(r.stats.view_sized, 0, "a mesh within the mesh buffer");
+    assert!(
+        r.render_plain_patch(&mesh(100.0), 60, 60, Affine::translate((-50.0, -50.0)), &RenderOptions::default()).is_none(),
+        "a patch through a mesh must fall back even when the full mesh fits"
+    );
     r.render(&mesh(3000.0), 2100, 2100, Affine::IDENTITY, &RenderOptions::default());
     assert!(r.stats.view_sized > 0, "a mesh past the mesh buffer");
 }
@@ -382,18 +420,11 @@ fn a_shadow_over_a_cropped_shadow_keeps_to_the_earlier_ones_margin() {
 
 /// Time a drag of the square over each backdrop in a 2560 × 1440 view: the first frame renders as
 /// before a drag, the next eight as a drag's frames (`interacting` and `dragging`, as the canvas
-/// renders them), then the frame after the drag. The hashes of that frame and of a fresh renderer's
-/// frame compare builds.
+/// renders them), then the frame after the drag, which draws what a fresh renderer draws.
 /// Run with `cargo test --release -p vectorcraft-render backdrop_drag_perf -- --ignored --nocapture`.
 #[test]
 #[ignore = "manual timing probe; wall-clock performance depends on machine load"]
 fn backdrop_drag_perf() {
-    let hash = |px: &[u8]| {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        px.hash(&mut h);
-        h.finish()
-    };
     let size = (2560, 1440);
     for (name, effects, zoom) in cases() {
         let (base, id) = backdrop(&effects);
@@ -417,15 +448,30 @@ fn backdrop_drag_perf() {
         let still = r.render(&doc, size.0, size.1, xf, &opts);
         let after = start.elapsed().as_secs_f64() * 1000.0;
         let fresh = Renderer::new().render(&doc, size.0, size.1, xf, &opts);
+        assert!(still.pixels == fresh.pixels, "{name} at {zoom}x: the frame after the drag");
         ms.sort_by(f64::total_cmp);
         println!(
-            "{name} at {:.0}%: first frame {first:.1} ms; drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms; hashes {:016x} {:016x}",
+            "{name} at {:.0}%: first frame {first:.1} ms; drag frames median {:.1} ms (min {:.1}, max {:.1}), {previewed} previewed; the frame after the drag {after:.1} ms",
             zoom * 100.0,
             (ms[3] + ms[4]) * 0.5,
             ms[0],
             ms[7],
-            hash(&still.pixels),
-            hash(&fresh.pixels)
         );
     }
+}
+
+/// A gradient mesh far larger than any buffer (a damaged file can give one) is drawn without
+/// flattening its whole outline in device pixels, which would make more segments than memory holds.
+#[test]
+fn a_mesh_past_any_buffer_draws_without_flattening_its_outline() {
+    let side = 1e30;
+    let mut d = Document::new(595.0, 842.0);
+    let m = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| craft_geom::Point::new(u * side, v * side + u * u * side), &|u, v| {
+        Color::rgb(u as f32, v as f32, 0.5)
+    });
+    let layer = d.layers[0].id;
+    let node = Node::new(d.alloc_id(), NodeKind::Mesh(m));
+    d.insert(Some(layer), 0, node).unwrap();
+    let image = Renderer::new().render(&d, 640, 900, view(1.0, (640, 900)), &RenderOptions::default());
+    assert_eq!(image.pixels.len(), 640 * 900 * 4);
 }

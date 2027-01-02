@@ -9,8 +9,8 @@
 //! The samples leave out U+2028 and U+2029: the polyfill escapes them, and section 15.12.3 does not
 //! escape them.
 //!
-//! The polyfill uses `Date`, `String.prototype.replace` and regular expression `test`. While the
-//! interpreter lacks any of them, the test prints that it skipped and passes.
+//! The polyfill uses `Date`, `String.prototype.replace` and regular expression `test`. The test
+//! fails when the interpreter lacks one of them.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,8 @@ fn json2_file() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("VECTORCRAFT_JSON2") {
         return Some(PathBuf::from(path));
     }
-    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/json2");
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+    let corpus = Path::new(&krate).join("../../corpus/json2");
     let mut dirs: Vec<PathBuf> =
         std::fs::read_dir(corpus).ok()?.filter_map(|e| e.ok().map(|e| e.path().join("json2.js"))).filter(|p| p.is_file()).collect();
     dirs.sort();
@@ -68,20 +69,16 @@ problem;
 
 #[test]
 fn json2_polyfill_round_trips_with_the_built_in_json() {
+    let mut realm = Realm::new();
+    match realm.run(NEEDS) {
+        Ok(JsValue::Bool(true)) => {}
+        other => panic!("json2: the interpreter lacks Date, String.prototype.replace or RegExp, which json2.js uses: {other:?}"),
+    }
     let Some(path) = json2_file() else {
         println!("json2: SKIPPED (no json2.js; run cargo xtask test262)");
         return;
     };
     let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let mut realm = Realm::new();
-    match realm.run(NEEDS) {
-        Ok(JsValue::Bool(true)) => {}
-        Ok(JsValue::Bool(false)) => {
-            println!("json2: SKIPPED (the interpreter lacks Date, String.prototype.replace or RegExp, which json2.js uses)");
-            return;
-        }
-        other => panic!("json2: the built-in check failed: {other:?}"),
-    }
     match realm.run(&format!("{BEFORE}\n{source}\n{ROUND_TRIP}")) {
         Ok(JsValue::String(s)) if s == "ok" => println!("json2: the polyfill and the built-in JSON agree on every sample"),
         other => panic!("json2: {other:?}"),

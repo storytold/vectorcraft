@@ -2,10 +2,10 @@
 //! https://www.w3.org/TR/css-masking-1/#ClipPathElement: `<text>` and `<use>` are clip path
 //! content).
 
+use craft_geom::kurbo::Shape;
+use craft_geom::{Point, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Node, NodeKind, TextKind};
-use vectorcraft_geom::kurbo::Shape;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
 
 fn svg(body: &str) -> String {
@@ -122,7 +122,50 @@ fn a_text_clip_path_with_a_clip_rule_or_a_clip_of_its_own_clips_by_its_outlines(
     let (clip, _) = clip_group(&top(&d)[0]);
     let shapes = clip.clip_shapes(None);
     assert_eq!(shapes.len(), 1);
-    assert_eq!(shapes[0].1, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
+}
+
+/// The importer works on a thread of its own: the outlines it makes of a clip's type are set in the
+/// composite fonts lent where the import starts. With none lent, that is the installed font, also
+/// when the front document has a composite font of its name.
+#[test]
+fn text_clip_outlines_do_not_take_a_front_documents_composite_font() {
+    const NAME: &str = "SVG Clip Installed";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::named_copy(true, (NAME, "Regular", "1.0", "SVGClipInstalled")).unwrap());
+    let body = format!(
+        r##"<clipPath id="c"><text x="20" y="150" font-size="100" clip-rule="evenodd" font-family="{NAME}">HI</text></clipPath>
+        <rect width="400" height="300" clip-path="url(#c)"/>"##
+    );
+    let bounds = |d: &Document| {
+        let (clip, _) = clip_group(&top(d)[0]);
+        assert!(!matches!(clip.kind, NodeKind::Text(_)), "CONTROL: the clip is outlines");
+        clip_bounds(clip)
+    };
+    let installed = bounds(&open(&body));
+    let front = vectorcraft_doc::CompositeFont::new(NAME, "JetBrains Mono", "Regular");
+    db.set_composite_font(&front);
+    let composite = bounds(&open(&body));
+    let lent = db.lend_document_composite_fonts(&[]);
+    let read = bounds(&open(&body));
+    drop(lent);
+    db.remove_composite_font(NAME);
+    assert_ne!(composite, installed, "CONTROL: the composite font draws otherwise");
+    assert_eq!(read, installed);
+}
+
+#[test]
+fn a_text_imported_as_several_objects_clips_by_all_their_outlines() {
+    // One object cannot put ג on its x, so the text is several objects; the clip outlines all of them.
+    let d = open(
+        r##"<clipPath id="c"><text x="100 160 220" y="80" direction="rtl" font-size="20">אbג</text></clipPath>
+        <rect width="400" height="300" clip-path="url(#c)"/>"##,
+    );
+    let (clip, _) = clip_group(&top(&d)[0]);
+    assert!(!matches!(clip.kind, NodeKind::Text(_)), "{:?}", clip.kind);
+    let b = clip_bounds(clip);
+    // ג ends at 220, the first object at 160.
+    assert!(b.x1 > 200.0 && b.x1 <= 220.0 + 1e-6 && b.x0 < 100.0, "{b:?}");
 }
 
 #[test]
@@ -167,6 +210,14 @@ fn a_use_of_a_text_in_a_clip_path_clips_where_the_use_places_it() {
     let (clip, _) = clip_group(&top(&d)[0]);
     let NodeKind::Text(t) = &clip.kind else { panic!("only the displayed use: {:?}", clip.kind) };
     assert!(t.xf.translation().to_point().distance(Point::new(80.0, 120.0)) < 1e-9, "{:?}", t.xf);
+    // Positions in percent are of the viewport around the clip path, here that of a nested `<svg>`.
+    let d = open(
+        r##"<defs><text id="t" font-size="50">HI</text></defs><svg width="200" height="100" overflow="visible">
+        <clipPath id="c"><use href="#t" x="50%" y="80%"/></clipPath><rect width="200" height="100" clip-path="url(#c)"/></svg>"##,
+    );
+    let (clip, _) = clip_group(&top(&d)[0]);
+    let NodeKind::Text(t) = &clip.kind else { panic!("{:?}", clip.kind) };
+    assert!(t.xf.translation().to_point().distance(Point::new(100.0, 80.0)) < 1e-9, "{:?}", t.xf);
     // The same text drawn as well as used in a clip path.
     let d = open(
         r##"<text id="t" x="0" y="100" font-size="50">HI</text>
@@ -354,7 +405,7 @@ fn style_rules_for_paths_do_not_reach_a_text_in_a_clip_path() {
     let (clip, _) = clip_group(&top(&d)[0]);
     let shapes = clip.clip_shapes(None);
     assert_eq!(shapes.len(), 1);
-    assert_eq!(shapes[0].1, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
 }
 
 #[test]

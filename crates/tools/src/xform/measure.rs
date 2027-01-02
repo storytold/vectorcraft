@@ -3,11 +3,12 @@
 //! document is never changed. Escape during a drag cancels it: the result of the drag before
 //! comes back.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2};
 
 use super::CYAN;
 use crate::guides::DrawSnap;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
@@ -16,6 +17,8 @@ pub struct MeasureTool {
     dragging: bool,
     /// The line measured before the drag under way, which Escape puts back.
     before: Option<(Point, Point)>,
+    /// Where the pointer is during a drag, which snapping and Shift can move the end away from.
+    raw: Point,
     /// Snapping for both ends, its targets kept while nothing they depend on changes.
     snap: DrawSnap,
 }
@@ -37,7 +40,7 @@ pub(crate) fn end_point(cx: &ToolContext, snap: &mut DrawSnap, a: Point, p: Poin
     if !shift {
         return snap.measure(cx, p, None);
     }
-    let d = vectorcraft_geom::constrain_angle_from(p - a, 45.0, cx.constrain_angle);
+    let d = craft_geom::constrain_angle_from(p - a, 45.0, cx.constrain_angle);
     let len = d.hypot();
     if len < 1e-12 {
         return a;
@@ -61,6 +64,10 @@ impl Tool for MeasureTool {
         self.dragging
     }
 
+    fn edits_on_release(&self) -> bool {
+        false
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Down => {
@@ -70,6 +77,7 @@ impl Tool for MeasureTool {
                 self.dragging = true;
             }
             PointerKind::Drag | PointerKind::Up if self.dragging => {
+                self.raw = ev.pos;
                 if let Some((a, _)) = self.line {
                     self.line = Some((a, end_point(cx, &mut self.snap, a, ev.pos, ev.mods.shift)));
                 }
@@ -95,10 +103,9 @@ impl Tool for MeasureTool {
         // Measurement Labels decides the readout; the line the tool draws stays.
         if cx.measurement_labels {
             let (dist, ang, dx, dy) = measure(a, b);
-            out.push(Overlay::Measure {
-                p: b + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)),
-            });
+            // By the pointer during the drag, by the end of the line after it.
+            let at = if self.dragging { self.raw } else { b };
+            out.push(Overlay::Measure { p: past_mark(cx, at), text: format!("D: {}\nAngle: {ang:.1}°\n{}", cx.len(dist), cx.offset_label(dx, dy)) });
         }
         out.extend(guides);
         out
@@ -124,9 +131,9 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use crate::{GlyphSnap, ScreenFrame};
+    use craft_geom::kurbo::{ParamCurve, Shape};
+    use craft_geom::{Affine, Rect, Vec2};
     use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, Selection, TextObject};
-    use vectorcraft_geom::kurbo::{ParamCurve, Shape};
-    use vectorcraft_geom::{Affine, Rect};
     use vectorcraft_text::{FontDb, layout as layout_text};
 
     #[test]
@@ -520,7 +527,7 @@ mod tests {
         let end = |c: &ToolContext| measured(&mut MeasureTool::default(), c, start, to, false).1;
         assert_eq!(end(&on), Point::new(to.x, base));
         let grid = ToolContext { snap_to_grid: true, ..on };
-        assert_eq!(end(&grid), vectorcraft_geom::snap::snap_point_to_grid(to, grid.grid_step()));
+        assert_eq!(end(&grid), craft_geom::snap::snap_point_to_grid(to, grid.grid_step()));
         assert_eq!(end(&ToolContext { snap_to_pixel: true, ..on }), Point::new(to.x.round(), to.y.round()));
         assert_eq!(end(&ToolContext { smart_guides: false, snap_to_point: true, ..on }), to);
         assert_eq!(end(&ToolContext { alignment_guides: false, ..on }), to);
@@ -538,7 +545,8 @@ mod tests {
         let end = |c: &ToolContext| measured(&mut MeasureTool::default(), c, start, to, false).1;
         assert_eq!(end(&on), to, "5 pt is out of reach at 100%");
         assert_eq!(end(&ToolContext { zoom: 0.25, ..on }), Point::new(to.x, base));
-        let frame = |origin: Point| ScreenFrame { origin, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0) };
+        let frame =
+            |origin: Point| ScreenFrame { origin, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (800.0, 600.0), bars: (0.0, 0.0) };
         let near = Point::new(to.x, base + 2.0);
         let end = |c: &ToolContext| measured(&mut MeasureTool::default(), c, start, near, false).1;
         assert_eq!(end(&ToolContext { screen: Some(frame(Point::ZERO)), ..on }), Point::new(to.x, base));

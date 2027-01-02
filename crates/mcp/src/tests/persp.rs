@@ -27,7 +27,7 @@ fn perspective_selection_takes_5_and_the_arrows_over_mcp() {
     let (_, _, rect) = g.plane_bounds(doc, &[vectorcraft_doc::NodeId(id)]).unwrap();
     let from = g.homography_at(Plane::Right, 0.0).unwrap().apply(rect.center()).unwrap();
     let to = g.homography_at(Plane::Right, 30.0).unwrap().apply(rect.center()).unwrap();
-    let ev = |kind: &str, p: vectorcraft_geom::Point| json!({"kind": kind, "x": p.x, "y": p.y});
+    let ev = |kind: &str, p: craft_geom::Point| json!({"kind": kind, "x": p.x, "y": p.y});
     text(&call_tool(&mut h, "pointer_gesture", &json!({"tool": "perspectiveSelection", "events": [ev("down", from), ev("drag", to)]})));
     assert_eq!(text(&call_tool(&mut h, "press_key", &json!({"key": "5"})))["handledBy"], "tool");
     text(&call_tool(&mut h, "pointer_gesture", &json!({"events": [ev("up", to)]})));

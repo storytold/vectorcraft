@@ -1,126 +1,16 @@
 //! `File` and `Folder` in a script: their classes and names, reading inside the script's own folder,
-//! the paths refused before anything is looked up, the read limits, and the parts that write, which
-//! are not available.
+//! the paths refused before anything is looked up, the read limits, writing in the run's temporary
+//! folder, the script's data folder and what a person allowed in a file dialog, and the grants kept
+//! for a script.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::file_access::{AutomationRoots, confine, script_probes};
+use crate::file_access::script_probes;
 use crate::*;
 
-const DENIED: &str = "Script file access denied";
-
-/// A fresh folder for test `name`, with a `main` folder inside it for the script.
-fn folder(name: &str) -> PathBuf {
-    let base = std::env::temp_dir().join(format!("vc-script-io-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(base.join("main")).unwrap();
-    base
-}
-
-fn write(path: &Path, bytes: &[u8]) {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    std::fs::write(path, bytes).unwrap();
-}
-
-/// Runs `main/main.jsx` in `base`, with the text `text`.
-fn run(base: &Path, text: &str) -> Value {
-    let main = base.join("main/main.jsx");
-    write(&main, text.as_bytes());
-    Session::new().execute("script.run", &json!({"path": main.to_string_lossy()})).unwrap()
-}
-
-/// The values the run of `text` logged.
-fn logged(base: &Path, text: &str) -> Value {
-    run(base, text)["log"].clone()
-}
-
-#[test]
-fn file_constructor_identity_and_folder_path() {
-    let base = folder("identity");
-    write(&base.join("main/data.txt"), b"x");
-    std::fs::create_dir_all(base.join("main/sub")).unwrap();
-    let log = logged(
-        &base,
-        "var a = new File('data.txt'), b = new File('data.txt');\n\
-         vc.log([a === b, a instanceof File, a instanceof Folder, File('sub') instanceof Folder, new File('sub') instanceof File,\n\
-         Folder('data.txt') instanceof File, new Folder('data.txt') instanceof Folder, File('nope') instanceof File,\n\
-         a.parent instanceof Folder, a.name, a.parent.fsName === Folder.current.fsName, String(a) === a.absoluteURI,\n\
-         a.exists, new File('nope').exists, a.length, a.created instanceof Date, Folder('sub').exists, new File().exists]);",
-    );
-    assert_eq!(log, json!([[false, true, false, true, true, true, true, true, true, "data.txt", true, true, true, false, 1, true, true, false]]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// `exists` is true only when the path names an entry of the object's own kind.
-#[test]
-fn script_file_exists_checks_the_kind() {
-    let base = folder("kind");
-    write(&base.join("main/data.txt"), b"x");
-    std::fs::create_dir_all(base.join("main/sub")).unwrap();
-    let log =
-        logged(&base, "vc.log([new File('sub').exists, new Folder('data.txt').exists, new File('data.txt').exists, new Folder('sub').exists]);");
-    assert_eq!(log, json!([[false, false, true, true]]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// A property a script puts on `Object.prototype` is not read as part of what the app returns.
-#[test]
-fn script_file_ignores_inherited_result_fields() {
-    let base = folder("inherited");
-    write(&base.join("main/data.txt"), b"data");
-    let log = logged(
-        &base,
-        "Object.prototype.error = 'inherited'; Object.prototype.exists = true;\n\
-         var f = new File('data.txt'); var opened = f.open('r');\n\
-         vc.log([f.exists, new File('nope').exists, opened, f.error, f.read()]);",
-    );
-    assert_eq!(log, json!([[true, false, true, "", "data"]]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// `File.encode`, `File.decode`, `File.isEncodingAvailable` and the `Folder` locations are counted as
-/// calls to the app.
-#[test]
-fn script_file_class_functions_are_counted() {
-    let source = "File.encode('x'); File.decode('y'); Folder.isEncodingAvailable('UTF-8'); Folder.temp;";
-    let r = Session::new().execute("script.run", &json!({"source": source})).unwrap();
-    assert_eq!(r["hostCallCounts"]["fileCalls"], 4, "{r}");
-}
-
-#[test]
-fn file_names_are_uri_encoded_and_current_relative() {
-    let base = folder("names");
-    std::fs::create_dir_all(base.join("main/sub")).unwrap();
-    let log = logged(
-        &base,
-        "var f = new File('caf%C3%A9 x.txt');\n\
-         var sep = File.fs === 'Windows' ? '\\\\' : '/';\n\
-         vc.log([f.name, f.displayName, f.relativeURI, f.fsName === Folder.current.fsName + sep + 'caf\\u00e9 x.txt',\n\
-         File.encode('\\u00e9 /'), File.decode('%C3%A9'), new File('sub/../sub/./y.txt').relativeURI,\n\
-         new File('~/z').fsName === new Folder('~').fsName + sep + 'z', new File('a/b').path === new Folder('a').absoluteURI]);\n\
-         Folder.current = new Folder('sub');\n\
-         vc.log([new File('w').parent.name, new File('w').relativeURI, new File('../w').getRelativeURI(Folder.current.parent)]);\n\
-         var l = new File('literal%2520name.txt'); Folder.current = new Folder('p%2541');\n\
-         vc.log([l.displayName, l.name, l.absoluteURI.slice(-20), l.fsName === new File(l).fsName, Folder.current.displayName, new File('x').parent.displayName]);",
-    );
-    assert_eq!(
-        log,
-        json!([
-            ["caf%C3%A9%20x.txt", "caf\u{e9} x.txt", "caf%C3%A9%20x.txt", true, "%C3%A9%20/", "\u{e9}", "sub/y.txt", true, true],
-            ["sub", "w", "w"],
-            ["literal%20name.txt", "literal%2520name.txt", "literal%2520name.txt", true, "p%41", "p%41"]
-        ])
-    );
-    if cfg!(windows) {
-        let log = logged(&base, "vc.log([new File('/c/a b/x.txt').fsName, new File('C:/a/x.txt').absoluteURI, new File('d:\\\\q').fsName]);");
-        assert_eq!(log, json!([["C:\\a b\\x.txt", "/c/a/x.txt", "D:\\q"]]));
-    }
-    let _ = std::fs::remove_dir_all(base);
-}
+include!("support/script_io.rs");
 
 #[test]
 fn script_file_without_scope_cannot_probe_home() {
@@ -164,319 +54,357 @@ fn script_file_unc_rejected_before_lookup() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A file whose bytes fail to be written after it was opened for them has lost its old bytes, so the
+/// failed run names it among the files that stay written.
 #[test]
-fn script_file_link_escape_refused() {
-    let base = folder("links");
-    write(&base.join("outside/secret.txt"), b"secret");
-    write(&base.join("main/own.txt"), b"own");
-    std::fs::create_dir_all(base.join("main/inner")).unwrap();
-    // A folder link: a symbolic link, or on Windows a junction, which needs no privilege.
-    let link_folder = |target: &Path, link: &Path| {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).unwrap();
-        #[cfg(windows)]
-        {
-            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
-            assert!(made.status.success(), "mklink /J: {}", String::from_utf8_lossy(&made.stderr));
-        }
-    };
-    link_folder(&base.join("outside"), &base.join("main").join("away"));
-    link_folder(&base.join("main").join("inner"), &base.join("main").join("near"));
-    let log = logged(
+fn script_file_whose_write_fails_partway_is_named_as_written() {
+    let base = folder("flushfails");
+    let mut s = with_data(&base);
+    let r = run_in(&mut s, &base, "var f = new File(Folder.userData.fsName + '/f.txt'); f.open('w'); f.write('old'); f.close(); vc.log(f.fsName);")
+        .unwrap();
+    let path = r["log"][0].as_str().unwrap().to_string();
+    crate::script::files::FLUSH_WRITE_FAILS.set(u32::MAX);
+    let r = run_in(&mut s, &base, "var f = new File(Folder.userData.fsName + '/f.txt'); f.open('e'); f.write('new'); f.close();");
+    crate::script::files::FLUSH_WRITE_FAILS.set(0);
+    let e = format!("{}", r.unwrap_err());
+    assert!(e.split("these files stay written:").nth(1).is_some_and(|w| w.contains(&path)), "{e}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `copy` reads its source under the rules for reading: a source that a link to a file outside the
+/// script's places replaced after it was looked up is refused, and nothing is copied.
+#[cfg(unix)]
+#[test]
+fn a_copy_whose_source_becomes_a_link_outside_copies_nothing() {
+    let base = folder("copy-link");
+    let mut s = with_data(&base);
+    let secret = base.join("secret.txt");
+    write(&secret, b"secret");
+    crate::script::files::BEFORE_COPY_READ.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_: &Path, source: &Path| {
+            std::fs::remove_file(source).unwrap();
+            std::os::unix::fs::symlink(&secret, source).unwrap();
+        }));
+    });
+    let r = run_in(
+        &mut s,
         &base,
-        "var away = new Folder('away'); var s = new File('away/secret.txt');\n\
-         vc.log([away.exists, away.getFiles(), away.error, away.resolve(), s.exists, s.open('r'), s.error,\n\
-         Folder.current.getFiles().map(function (f) { return f.name; }), new Folder('near').alias, new Folder('near').resolve().name]);",
-    );
-    assert_eq!(log, json!([[false, null, DENIED, null, false, false, DENIED, ["inner", "main.jsx", "near", "own.txt"], true, "inner"]]));
-    // A missing file behind the link is refused like an existing one, so nothing tells them apart.
-    let log = logged(&base, "var n = new File('away/nope.txt'); vc.log([n.exists, n.open('r'), n.error]);");
-    assert_eq!(log, json!([[false, false, DENIED]]));
-    // A folder link to an outside folder that does not exist is refused the same way, so a script
-    // cannot tell whether the folder it leads to exists.
-    link_folder(&base.join("gone"), &base.join("main").join("dangling"));
-    let log = logged(
+        "var d = Folder.userData.fsName, a = new File(d + '/a.txt'); a.open('w'); a.write('mine'); a.close();\n\
+         vc.log([a.copy(d + '/b.txt'), a.error, new File(d + '/b.txt').exists]);",
+    )
+    .unwrap();
+    crate::script::files::BEFORE_COPY_READ.with(|h| h.borrow_mut().take());
+    assert_eq!(r["log"], json!([[false, "Script file access denied", false]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// `copy` of a link whose target changes after it was looked up is refused, also when both files
+/// are in the script's places.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_link_that_leads_elsewhere_after_it_was_looked_up_copies_nothing() {
+    let base = folder("copy-relink");
+    let mut s = with_data(&base);
+    let first = run_in(
+        &mut s,
         &base,
-        "var d = new File('dangling/nope.txt'); var e = new File('dangling/a/b.txt');\n\
-         vc.log([d.exists, d.open('r'), d.error, e.open('r'), e.error]);",
-    );
-    assert_eq!(log, json!([[false, false, DENIED, false, DENIED]]));
-    let dangling = base.join("main").join("dangling");
-    std::fs::remove_dir(&dangling).or_else(|_| std::fs::remove_file(&dangling)).unwrap();
-    #[cfg(unix)]
-    let made = |target: &Path, link: &Path| std::os::unix::fs::symlink(target, link).is_ok();
-    #[cfg(windows)]
-    let made = |target: &Path, link: &Path| std::os::windows::fs::symlink_file(target, link).is_ok();
-    #[cfg(not(any(unix, windows)))]
-    let made = |_: &Path, _: &Path| false;
-    // Windows needs Developer Mode or elevation to make a link to a file.
-    if !made(&base.join("outside/secret.txt"), &base.join("main/leak.txt")) {
-        eprintln!("skipped: links to files can't be made here");
-        let _ = std::fs::remove_dir_all(base);
-        return;
+        "var d = Folder.userData.fsName;\n\
+         ['a', 'c'].forEach(function (n) { var f = new File(d + '/' + n + '.txt'); f.open('w'); f.write(n); f.close(); });\n\
+         vc.log(d);",
+    )
+    .unwrap();
+    let data = PathBuf::from(first["log"][0].as_str().unwrap());
+    std::os::unix::fs::symlink(data.join("a.txt"), data.join("link.txt")).unwrap();
+    let other = data.join("c.txt");
+    crate::script::files::BEFORE_COPY_READ.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |given: &Path, _: &Path| {
+            std::fs::remove_file(given).unwrap();
+            std::os::unix::fs::symlink(&other, given).unwrap();
+        }));
+    });
+    let r = run_in(
+        &mut s,
+        &base,
+        "var d = Folder.userData.fsName, l = new File(d + '/link.txt');\n\
+         vc.log([l.copy(d + '/b.txt'), l.error, new File(d + '/b.txt').exists]);",
+    )
+    .unwrap();
+    crate::script::files::BEFORE_COPY_READ.with(|h| h.borrow_mut().take());
+    assert_eq!(r["log"], json!([[false, "Script file access denied", false]]));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The grants file is written through a temporary file of its own, so a temporary file another
+/// process left beside it, or one an earlier write left under the name this write takes first,
+/// does not stop a change and is left where it is.
+#[test]
+fn a_grants_change_does_not_use_another_writers_temporary_file() {
+    let base = folder("grants-part");
+    let data = base.join("settings/Script Data");
+    let grant = json!({"script": "/s.jsx", "sha256": "0", "code": [], "path": "/p", "write": false, "folder": false});
+    write(&base.join("settings/Script Grants.json"), json!({"version": 1, "grants": [grant]}).to_string().as_bytes());
+    std::fs::create_dir_all(base.join("settings/Script Grants.json.part/held")).unwrap();
+    let next = crate::script::files::NEXT_PART.load(std::sync::atomic::Ordering::Relaxed);
+    let left_behind: Vec<PathBuf> =
+        (next..next + 8).map(|n| base.join(format!("settings/Script Grants.json.{}-{n}.part", std::process::id()))).collect();
+    for p in &left_behind {
+        write(p, b"earlier");
     }
-    assert!(made(&base.join("main/own.txt"), &base.join("main/alias.txt")));
-    let log = logged(
-        &base,
-        "var leak = new File('leak.txt');\n\
-         vc.log([leak.exists, leak.open('r'), leak.error, leak.resolve(), new File('away/secret.txt').exists, new Folder('away').getFiles(),\n\
-         Folder.current.getFiles().map(function (f) { return f.name; }), new File('alias.txt').alias, new File('alias.txt').resolve().name]);",
-    );
-    assert_eq!(log, json!([[false, false, DENIED, null, false, null, ["alias.txt", "inner", "main.jsx", "near", "own.txt"], true, "own.txt"]]));
+    assert_eq!(crate::script::files::revoke_grants(&data, None, None).unwrap(), 1);
+    let left: Value = serde_json::from_slice(&std::fs::read(base.join("settings/Script Grants.json")).unwrap()).unwrap();
+    assert_eq!(left["grants"], json!([]));
+    assert_eq!(left_behind.len(), 8);
+    assert!(left_behind.iter().all(|p| std::fs::read(p).is_ok_and(|b| b == b"earlier")), "files this write did not make stay");
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// A path whose names differ from the script's folder only in case is that folder where case does
-/// not matter, and outside it where case matters, whether or not the file is there.
+/// A change to the grants file is not made when its lock cannot be taken.
 #[test]
-fn script_file_case_variant_folder() {
-    let base = crate::cmd::findfiles::plain(folder("case").canonicalize().unwrap());
-    write(&base.join("main/own.txt"), b"own");
-    let upper = base.join("MAIN");
-    let source = |name: &str| {
-        let p = format!("{:?}", upper.join(name).to_string_lossy());
-        format!("var f = new File({p}); vc.log([f.exists, f.open('r'), f.error]);")
-    };
-    if upper.exists() {
-        // Case does not matter here: `MAIN` is the script's folder.
-        assert_eq!(logged(&base, &source("own.txt")), json!([[true, true, ""]]));
-        assert_eq!(logged(&base, &source("nope.txt")), json!([[false, false, "Script file does not exist"]]));
-    } else {
-        let denied = json!([[false, false, DENIED]]);
-        assert_eq!(logged(&base, &source("nope.txt")), denied, "MAIN does not exist");
-        write(&upper.join("secret.txt"), b"secret");
-        assert_eq!(logged(&base, &source("secret.txt")), denied);
-        assert_eq!(logged(&base, &source("nope.txt")), denied, "MAIN exists beside main");
-    }
+fn a_grants_change_without_its_lock_changes_nothing() {
+    let base = folder("grants-lock");
+    let data = base.join("settings/Script Data");
+    let grant = json!({"script": "/s.jsx", "sha256": "0", "code": [], "path": "/p", "write": false, "folder": false});
+    let text = json!({"version": 1, "grants": [grant]}).to_string();
+    write(&base.join("settings/Script Grants.json"), text.as_bytes());
+    std::fs::create_dir_all(base.join("settings/Script Grants.lock/held")).unwrap();
+    assert!(crate::script::files::revoke_grants(&data, None, None).is_err());
+    assert_eq!(std::fs::read_to_string(base.join("settings/Script Grants.json")).unwrap(), text);
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Reading and changing the grants file wait for a lock another handle holds only for a bounded
+/// number of tries: then a listing and a change fail, with the file unchanged. A lock
+/// released while it waits is taken.
 #[test]
-fn script_file_oversize_refused_before_read() {
-    let base = folder("oversize");
-    let big = std::fs::File::create(base.join("main/big.bin")).unwrap();
-    big.set_len(9 << 20).unwrap();
-    drop(big);
-    write(&base.join("main/small.txt"), b"ok");
-    let r =
-        run(&base, "var f = new File('big.bin'); var s = new File('small.txt'); vc.log([f.length, f.open('r'), f.error, s.open('r'), s.read()]);");
-    assert_eq!(r["log"], json!([[9437184, false, "Script file exceeds 8 MiB", true, "ok"]]));
+fn a_grants_change_waits_for_a_held_lock_a_bounded_number_of_tries() {
+    use crate::script::files::{LOCK_TRIES, WHILE_GRANTS_LOCKED, revoke_grants, stored_grants};
+    let base = folder("grants-lock-held");
+    let data = base.join("settings/Script Data");
+    let grant = json!({"script": "/s.jsx", "sha256": "0", "code": [], "path": "/p", "write": false, "folder": false});
+    let text = json!({"version": 1, "grants": [grant]}).to_string();
+    write(&base.join("settings/Script Grants.json"), text.as_bytes());
+    let held = std::fs::File::options().create(true).truncate(false).read(true).write(true).open(base.join("settings/Script Grants.lock")).unwrap();
+    held.lock().unwrap();
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = waits.clone();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || counted.set(counted.get() + 1))));
+    let listed = stored_grants(&data);
+    assert_eq!(listed.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut), "grants are not listed without the lock");
+    assert_eq!(waits.get(), LOCK_TRIES - 1);
+    waits.set(0);
+    let refused = revoke_grants(&data, None, None);
+    assert_eq!(refused.map_err(|e| e.kind()), Err(std::io::ErrorKind::TimedOut));
+    assert_eq!(waits.get(), LOCK_TRIES - 1, "it waits between tries and gives up after the last");
+    assert_eq!(std::fs::read_to_string(base.join("settings/Script Grants.json")).unwrap(), text);
+    let mut released = Some(held);
+    let counted = waits.clone();
+    waits.set(0);
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || {
+        counted.set(counted.get() + 1);
+        drop(released.take());
+    })));
+    assert_eq!(revoke_grants(&data, None, None).unwrap(), 1, "a lock released while it waits is taken");
+    assert_eq!(waits.get(), 1);
+    WHILE_GRANTS_LOCKED.set(None);
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A grants lock that is dropped frees the grants file while a copy of its handle is open, as a
+/// child process that is starting holds one: the next change takes the lock without waiting.
 #[test]
-fn script_files_read_at_most_32_mib_in_a_run() {
-    let base = folder("total");
-    write(&base.join("main/seven.bin"), &vec![b'a'; 7 << 20]);
-    let mut s = Session::new();
-    let main = base.join("main/main.jsx");
-    write(&main, b"var f = new File('seven.bin'); for (var i = 0; i < 5; i++) { f.open('r'); vc.log(i); }");
-    let e = s.execute("script.run", &json!({"path": main.to_string_lossy()}));
-    assert!(e.is_err(), "the fifth open passes 32 MiB");
-    let report = s.script_report().unwrap();
-    assert_eq!(report["log"], json!([0, 1, 2, 3]));
-    assert!(report["message"].as_str().unwrap().contains("32 MiB"), "{report}");
+fn a_dropped_grants_lock_frees_the_file_while_a_copy_of_its_handle_is_open() {
+    use crate::script::files::{GRANTS_FILE, WHILE_GRANTS_LOCKED, lock_store, revoke_grants};
+    let base = folder("grants-lock-copied");
+    let data = base.join("settings/Script Data");
+    let grant = json!({"script": "/s.jsx", "sha256": "0", "code": [], "path": "/p", "write": false, "folder": false});
+    write(&base.join("settings").join(GRANTS_FILE), json!({"version": 1, "grants": [grant]}).to_string().as_bytes());
+    let lock = lock_store(&base.join("settings").join(GRANTS_FILE)).unwrap();
+    let copy = lock.file().try_clone().unwrap();
+    drop(lock);
+    let waits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = waits.clone();
+    WHILE_GRANTS_LOCKED.set(Some(Box::new(move || counted.set(counted.get() + 1))));
+    let revoked = revoke_grants(&data, None, None);
+    WHILE_GRANTS_LOCKED.set(None);
+    assert_eq!(revoked.map_err(|e| e.kind()), Ok(1), "a dropped lock is free");
+    assert_eq!(waits.get(), 0, "it is taken without waiting");
+    drop(copy);
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// A link put in place of the folder an alias goes in, after the alias's place was looked up, does
+/// not leave a new link where it leads.
+#[cfg(unix)]
 #[test]
-fn script_files_have_at_most_256_open() {
-    let base = folder("open");
-    write(&base.join("main/empty.txt"), b"");
-    let log = logged(
-        &base,
-        "var all = [], fails = 0, error = '';\n\
-         for (var i = 0; i < 300; i++) { var f = new File('empty.txt'); if (f.open('r')) all.push(f); else { fails++; error = f.error; } }\n\
-         var closed = all[0].close(); var again = new File('empty.txt');\n\
-         vc.log([all.length, fails, error, closed, again.open('r'), all[1].open('r'), new File('empty.txt').open('r')]);",
-    );
-    assert_eq!(log, json!([[256, 44, "Script has 256 files open", true, true, true, false]]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
-#[test]
-fn script_folder_getfiles_stays_inside_scope() {
-    let base = folder("list");
-    for name in ["a.jsx", "b.txt", "C.JSX"] {
-        write(&base.join("main").join(name), b"");
-    }
-    std::fs::create_dir_all(base.join("main/sub")).unwrap();
-    write(&base.join("outside.jsx"), b"");
-    let log = logged(
-        &base,
-        "var d = Folder.current; var names = function (l) { var o = []; for (var i = 0; i < l.length; i++) o.push(l[i].name); return o; };\n\
-         vc.log(names(d.getFiles('*.jsx')));\n\
-         vc.log(names(d.getFiles(function (f) { return f instanceof Folder; })));\n\
-         var up = d.parent; vc.log([names(d.getFiles('?.txt')), d.getFiles().length, up.getFiles(), up.error]);\n\
-         try { d.getFiles(function () { throw new Error('stop'); }); } catch (e) { vc.log(e.message); }\n\
-         vc.log([new Folder('nope').getFiles(), d.getFiles('*.jsx')[0] instanceof File]);",
-    );
-    assert_eq!(log, json!([["C.JSX", "a.jsx", "main.jsx"], ["sub"], [["b.txt"], 5, null, DENIED], "stop", [null, true]]));
-    let many = base.join("main/many");
-    for i in 0..=crate::script::files::MAX_ENTRIES {
-        write(&many.join(format!("{i:04}.txt")), b"");
-    }
-    let log = logged(&base, "var m = new Folder('many'); vc.log([m.getFiles(), m.error, m.getFiles('0001.*').length]);");
-    assert_eq!(log, json!([[null, "Script folder has more than 2,048 entries", 1]]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
-#[test]
-fn script_file_bom_and_line_read() {
-    let base = folder("lines");
-    write(&base.join("main/lines.txt"), b"\xEF\xBB\xBFone\r\ntwo\n\rthree\rfour\nfin");
-    write(&base.join("main/e.txt"), "\u{e9}t\u{e9}".as_bytes());
-    let log = logged(
-        &base,
-        "var f = new File('lines.txt'); var out = [f.eof, f.open('r'), f.encoding, f.tell()];\n\
-         var lines = []; while (!f.eof) lines.push(f.readln()); out.push(lines, f.tell());\n\
-         out.push(f.seek(3), f.read(3), f.seek(-3, 2), f.read(), f.seek(1, 1), f.seek(100), f.seek(-1), f.tell());\n\
-         f.seek(6); out.push(f.readch(), f.readch(), f.tell(), f.close(), f.read(), f.error, f.eof);\n\
-         var e = new File('e.txt'); e.open(); out.push(e.read(1), e.tell(), e.read(5), e.tell());\n\
-         vc.log(out);",
-    );
-    assert_eq!(
-        log,
-        json!([[
-            true,
-            true,
-            "UTF-8",
-            3,
-            ["one", "two", "three", "four", "fin"],
-            27,
-            true,
-            "one",
-            true,
-            "fin",
-            false,
-            false,
-            false,
-            27,
-            "\n",
-            "t",
-            9,
-            true,
-            "",
-            "Script file is not open",
-            true,
-            "\u{e9}",
-            2,
-            "t\u{e9}",
-            5
-        ]])
-    );
-    let _ = std::fs::remove_dir_all(base);
-}
-
-#[test]
-fn script_file_encoding_binary_ascii() {
-    let base = folder("encodings");
-    write(&base.join("main/bytes.bin"), &[0xE8, 0x41]);
-    write(&base.join("main/euro.txt"), &[0x80]);
-    let log = logged(
-        &base,
-        "var b = new File('bytes.bin'); b.encoding = 'BINARY'; b.open('r'); var t = b.read();\n\
-         var a = new File('bytes.bin'); a.encoding = 'ASCII'; a.open('r');\n\
-         var out = [t.charCodeAt(0), t.charAt(1), b.encoding, a.read(), a.error, a.tell()];\n\
-         a.encoding = 'binary'; out.push(a.encoding, a.read().length);\n\
-         var c = new File('euro.txt'); c.open('r'); out.push(c.encoding, c.read().charCodeAt(0));\n\
-         var k = new File('bytes.bin'); k.encoding = 'KLINGON'; out.push(k.open('r'), k.error);\n\
-         out.push(File.isEncodingAvailable('utf-8'), Folder.isEncodingAvailable('BINARY'), File.isEncodingAvailable('KLINGON'));\n\
-         vc.log(out);\n\
-         var m = new File('bytes.bin'); m.encoding = 'BINARY'; m.open('r'); m.encoding = 'KLINGON'; vc.log([m.error, m.encoding, m.read().length]);\n\
-         var r = new File('bytes.bin'); r.open('r'); r.encoding = 'ASCII'; r.close(); vc.log([r.encoding, r.open('r'), r.read(), r.error]);",
-    );
-    let undecodable = "Script file cannot be decoded";
-    assert_eq!(log[0], json!([232, "A", "BINARY", "", undecodable, 0, "BINARY", 2, "CP1252", 0x20AC, false, undecodable, true, true, false]));
-    assert_eq!(log[1], json!([undecodable, "BINARY", 2]), "a name that is not an encoding leaves the open file's encoding");
-    assert_eq!(log[2], json!(["ASCII", true, "", undecodable]), "an encoding set while open is kept after close");
-    let _ = std::fs::remove_dir_all(base);
-}
-
-#[test]
-fn script_file_writes_dialogs_and_execute_are_not_available() {
-    let base = folder("writes");
+fn script_file_alias_is_not_left_behind_a_folder_replaced_by_a_link() {
+    let base = folder("aliasrace");
     write(&base.join("main/keep.txt"), b"keep");
-    let r = run(
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let mut s = with_data(&base);
+    let to = outside.clone();
+    crate::script::files::BEFORE_ALIAS_LINK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |at: &Path| {
+            let sub = at.parent().unwrap();
+            std::fs::rename(sub, sub.with_file_name("moved")).unwrap();
+            std::os::unix::fs::symlink(&to, sub).unwrap();
+        }));
+    });
+    let r = run_in(
+        &mut s,
         &base,
-        "var f = new File('keep.txt'); var n = new File('new.txt');\n\
-         var out = [n.open('w'), n.error, f.open('a'), f.open('e'), f.open('x'), f.error, f.write('x'), f.remove(), f.copy('c.txt'), f.rename('r.txt')];\n\
-         out.push(new Folder('made').create(), f.openDlg(), f.error, File.openDialog(), Folder.selectDialog(), f.execute(), f.error);\n\
-         f.hidden = true; out.push(f.error, f.hidden); f.error = ''; out.push(f.error);\n\
-         vc.log(out);",
+        "var d = Folder.userData.fsName; new Folder(d + '/sub').create(); var l = new File(d + '/sub/l'); vc.log([l.createAlias('keep.txt'), l.error]);",
     );
-    assert_eq!(
-        r["log"],
-        json!([[
-            false,
-            "Script file writing is not available",
-            false,
-            false,
-            false,
-            "Script file open mode must be r, w, e or a",
-            false,
-            false,
-            false,
-            false,
-            false,
-            null,
-            "Script file dialogs are not available",
-            null,
-            null,
-            false,
-            "Script files cannot be opened in another application",
-            "Script file writing is not available",
-            false,
-            ""
-        ]])
-    );
-    assert_eq!(r["hostCallCounts"]["fileExecutes"], 1);
-    assert!(r["hostCallCounts"]["fileCalls"].as_u64().unwrap() > 0);
-    assert_eq!(std::fs::read(base.join("main/keep.txt")).unwrap(), b"keep");
-    assert!(!base.join("main/new.txt").exists() && !base.join("main/made").exists() && !base.join("main/c.txt").exists());
+    crate::script::files::BEFORE_ALIAS_LINK.with(|h| h.borrow_mut().take());
+    assert_eq!(r.unwrap()["log"], json!([[false, DENIED]]));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "no link is left outside the script's places");
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// A run with automation roots in force reads inside its folder and the read roots, and a run given
-/// as text reads nothing even where the roots allow it.
+/// A script's change to a file makes a batch forget the contents it noted for that file, also when
+/// the file keeps its length, a renamed folder brings it, the file or its folder is renamed and given
+/// its name back, or the script writes it by another name (hard link) or removes it. The notes of
+/// other files stay.
 #[test]
-fn script_files_read_inside_the_automation_read_roots() {
-    let base = folder("roots");
-    write(&base.join("main/data.txt"), b"data");
-    let source = "var f = new File('data.txt'); vc.log([f.exists, f.open('r'), f.error, f.read()]);";
-    let roots = AutomationRoots::new(&[&base.join("main")], &[]).unwrap();
-    assert_eq!(confine(roots.as_ref(), || logged(&base, source)), json!([[true, true, "", "data"]]));
-    let text = format!("var f = new File({:?}); vc.log([f.exists, f.error]);", base.join("main/data.txt").to_string_lossy());
-    let r = confine(roots.as_ref(), || Session::new().execute("script.run", &json!({"source": text})).unwrap());
-    assert_eq!(r["log"], json!([[false, "Script file access denied"]]));
+fn script_file_changes_forget_the_noted_contents() {
+    use crate::file_access::{note_contents, with_written_contents, wrote_contents};
+
+    let base = folder("noted");
+    let mut s = with_data(&base);
+    let r = run_in(&mut s, &base, "vc.log(Folder.userData.fsName);").unwrap();
+    let d = PathBuf::from(r["log"][0].as_str().unwrap());
+    for (what, script) in [
+        ("copy", "vc.log(new File(d + '/other/image').copy(d + '/set/image'));"),
+        ("write", "var f = new File(d + '/set/image'); vc.log(f.open('w') && f.write('two') && f.close());"),
+        ("rename", "vc.log(new File(d + '/set/image').remove() && new File(d + '/set/second').rename('image'));"),
+        ("length", "var f = new File(d + '/set/image'); f.length = 1; f.length = 3; vc.log(f.length === 3);"),
+        ("folder rename", "vc.log(new Folder(d + '/set').rename('old') && new Folder(d + '/other').rename('set'));"),
+        ("rename and back", "var f = new File(d + '/set/image'); vc.log(f.rename('away') && f.rename('image'));"),
+        ("folder rename and back", "var f = new Folder(d + '/set'); vc.log(f.rename('old') && f.rename('set'));"),
+        ("hard link", "var f = new File(d + '/linked/alias'); vc.log(f.open('w') && f.write('two') && f.close());"),
+    ] {
+        for name in ["set", "other", "old", "linked"] {
+            let _ = std::fs::remove_dir_all(d.join(name));
+        }
+        write(&d.join("set/image"), b"one");
+        std::fs::create_dir(d.join("linked")).unwrap();
+        std::fs::hard_link(d.join("set/image"), d.join("linked/alias")).unwrap();
+        write(&d.join("set/second"), b"two");
+        write(&d.join("other/image"), b"two");
+        write(&d.join("kept"), b"one");
+        let (image, kept) = (d.join("set/image"), d.join("kept"));
+        let (image_path, kept_path) = (image.to_str().unwrap(), kept.to_str().unwrap());
+        with_written_contents(|| {
+            note_contents(image_path, b"one");
+            note_contents(kept_path, b"one");
+            let r = run_in(&mut s, &base, &format!("var d = Folder.userData.fsName; {script}")).unwrap();
+            assert_eq!(r["log"], json!([true]), "{what}: {r}");
+            assert_eq!(std::fs::metadata(&image).unwrap().len(), 3, "{what}");
+            assert!(!wrote_contents(image_path, b"one"), "{what}");
+            assert!(wrote_contents(kept_path, b"one"), "{what}");
+        });
+    }
+    // A file or folder that the script removes or renames is gone when its notes are dropped.
+    for (what, script) in [
+        ("remove", "vc.log(new File(d + '/set/image').remove());"),
+        ("rename away", "vc.log(new File(d + '/set/image').rename('gone'));"),
+        ("folder rename away", "vc.log(new Folder(d + '/set').rename('gone'));"),
+    ] {
+        for name in ["set", "gone"] {
+            let _ = std::fs::remove_dir_all(d.join(name));
+        }
+        let image = d.join("set/image");
+        write(&image, b"one");
+        with_written_contents(|| {
+            note_contents(image.to_str().unwrap(), b"one");
+            let r = run_in(&mut s, &base, &format!("var d = Folder.userData.fsName; {script}")).unwrap();
+            assert_eq!(r["log"], json!([true]), "{what}: {r}");
+            assert!(!image.exists(), "{what}");
+            assert!(!wrote_contents(image.to_str().unwrap(), b"one"), "{what}");
+        });
+    }
+    // Renaming and removing another name (hard link) of a noted file leaves its contents as they were.
+    let _ = std::fs::remove_file(d.join("alias"));
+    std::fs::hard_link(d.join("kept"), d.join("alias")).unwrap();
+    with_written_contents(|| {
+        note_contents(d.join("kept").to_str().unwrap(), b"one");
+        let script = "var f = new File(Folder.userData.fsName + '/alias'); vc.log(f.rename('alias2') && f.remove());";
+        let r = run_in(&mut s, &base, script).unwrap();
+        assert_eq!(r["log"], json!([true]), "{r}");
+        assert!(!d.join("alias").exists() && !d.join("alias2").exists(), "{r}");
+        assert!(wrote_contents(d.join("kept").to_str().unwrap(), b"one"), "another name renamed and removed");
+    });
+    // Setting `readonly` leaves the file's contents as they were.
+    let image = d.join("kept");
+    with_written_contents(|| {
+        note_contents(image.to_str().unwrap(), b"one");
+        let script = "var f = new File(Folder.userData.fsName + '/kept'); f.readonly = true; f.readonly = false; vc.log(f.readonly);";
+        let r = run_in(&mut s, &base, script).unwrap();
+        assert_eq!(r["log"], json!([false]), "{r}");
+        assert!(wrote_contents(image.to_str().unwrap(), b"one"), "readonly");
+    });
+    // A link to a noted file that a script makes or renames leaves that file as it was.
+    #[cfg(unix)]
+    {
+        let kept = d.join("kept");
+        let path = kept.to_str().unwrap();
+        let script = "var d = Folder.userData.fsName, l = new File(d + '/link');\n\
+                      vc.log(l.createAlias(d + '/kept') && l.rename('moved'));";
+        with_written_contents(|| {
+            note_contents(path, b"one");
+            let r = run_in(&mut s, &base, script).unwrap();
+            assert_eq!(r["log"], json!([true]), "{r}");
+            assert!(wrote_contents(path, b"one"), "the note of the file the link leads to");
+        });
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// A path longer than 32,767 characters is refused before it is split into names.
+/// A folder granted in a file dialog cannot have a folder in it renamed when that folder holds the
+/// settings folder.
 #[test]
-fn script_file_path_length_is_bounded() {
-    let base = folder("longpath");
-    let log = logged(
-        &base,
-        "var s = 'a/'; while (s.length < 40000) s += s;\n\
-         var out = []; try { new File(s); } catch (e) { out.push(e.name, e.message); }\n\
-         try { new Folder('x').getRelativeURI(s); } catch (e) { out.push(e.name); }\n\
-         out.push(new File(s.slice(0, 30000)).exists); vc.log(out);",
-    );
-    assert_eq!(log, json!([["RangeError", "Script file path exceeds 32,767 characters", "RangeError", false]]));
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// An error `File` or `Folder` throws is reported at the script's line that called it.
-#[test]
-fn script_file_errors_are_at_the_calling_line() {
-    let base = folder("errors");
+fn script_file_rename_does_not_move_the_settings_folder() {
+    let base = folder("moveup");
     let mut s = Session::new();
-    let main = base.join("main/main.jsx");
-    write(&main, b"\n\n\nnew File('x').read(-1);");
-    assert!(s.execute("script.run", &json!({"path": main.to_string_lossy()})).is_err());
-    let report = s.script_report().unwrap();
-    assert!(report["message"].as_str().unwrap().contains("RangeError: File.read: the count must be a finite number"), "{report}");
-    assert_eq!(report["line"].as_u64(), Some(4), "{report}");
+    s.attach_script_data(base.join("cfg/settings/Script Data"));
+    std::fs::create_dir_all(base.join("cfg/settings")).unwrap();
+    start_framed(&mut s, &base, "var p = Folder.selectDialog('p'); var c = new Folder(p.fsName + '/cfg'); vc.log([c.rename('cfg2'), c.error]);");
+    assert!(pump_to_picker(&mut s).is_none());
+    assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths: vec![base.to_string_lossy().into_owned()], always: false }));
+    let r = pump_to_picker(&mut s).unwrap().unwrap();
+    assert_eq!(r["log"], json!([[false, DENIED]]));
+    assert!(base.join("cfg/settings").is_dir());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// The filter of an open or save dialog gives the file types the dialog shows; an open dialog with
+/// `multiSelect` takes every file picked and gives them as a list.
+#[test]
+fn script_file_dialogs_show_the_filters_file_types_and_open_several_files() {
+    use crate::script::files::dialog_filters;
+    let f = |types: &[(&str, &[&str])]| -> Vec<(String, Vec<String>)> {
+        types.iter().map(|(n, e)| (n.to_string(), e.iter().map(|e| e.to_string()).collect())).collect()
+    };
+    assert_eq!(dialog_filters("JavaScript files:*.jsx;All files:*.*"), f(&[("JavaScript files", &["jsx"]), ("All files", &["*"])]));
+    assert_eq!(dialog_filters("Images:*.png,*.JPG , Text:*.txt"), f(&[("Images", &["png", "JPG"]), ("Text", &["txt"])]));
+    assert_eq!(dialog_filters("*.svg;*.ai"), f(&[("*.svg;*.ai", &["svg", "ai"])]));
+    assert_eq!(dialog_filters("All files:*.*"), f(&[]), "every file");
+    assert_eq!(dialog_filters("Odd:a*b.txt;Bad:*.a/b;Text:*.txt"), f(&[("Text", &["txt"])]), "patterns that are not *.ext are left out");
+    assert_eq!(dialog_filters(""), f(&[]));
+
+    let base = folder("pickfilter");
+    for name in ["a.txt", "b.txt"] {
+        write(&base.join("picked").join(name), b"x");
+    }
+    let mut s = with_data(&base);
+    start_framed(&mut s, &base, "var f = File.openDialog('Pick', 'Text:*.txt;All files:*.*', true); vc.log([f.length, f[0].name, f[1].name]);");
+    assert!(pump_to_picker(&mut s).is_none());
+    let picker = s.script_picker().unwrap();
+    assert!(picker.multiple);
+    assert_eq!(picker.filters, f(&[("Text", &["txt"]), ("All files", &["*"])]));
+    let paths = ["a.txt", "b.txt"].iter().map(|n| base.join("picked").join(n).to_string_lossy().into_owned()).collect();
+    assert!(s.script_pick(crate::script::files::PickAnswer::Allow { paths, always: false }));
+    let r = pump_to_picker(&mut s).unwrap().unwrap();
+    assert_eq!(r["log"], json!([[2, "a.txt", "b.txt"]]));
     let _ = std::fs::remove_dir_all(base);
 }

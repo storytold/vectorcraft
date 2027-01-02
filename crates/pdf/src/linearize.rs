@@ -170,12 +170,8 @@ pub(crate) fn prepare(pdf: &[u8]) -> Result<(Vec<u8>, Plan), PdfError> {
         *users.entry(*n).or_default() += 1;
     }
     let own: Vec<Vec<u32>> = rest.iter().map(|u| u.iter().copied().filter(|n| users.get(n) == Some(&1)).collect()).collect();
-    let mut shared = vec![];
-    for &n in rest.iter().flatten() {
-        if users.get(&n).is_some_and(|c| *c > 1) && !shared.contains(&n) {
-            shared.push(n);
-        }
-    }
+    let mut listed = HashSet::new();
+    let shared: Vec<u32> = rest.iter().flatten().copied().filter(|n| users.get(n).is_some_and(|c| *c > 1) && listed.insert(*n)).collect();
     taken.extend(own.iter().flatten().chain(&shared));
     let other: Vec<u32> = entries.iter().map(|e| e.0).filter(|n| !taken.contains(n)).collect();
     if own.iter().any(|p| p.first().is_none_or(|n| !page_set.contains(n))) || first_page.first() != Some(&first_page_object) {

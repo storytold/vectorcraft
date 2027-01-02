@@ -9,16 +9,18 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms, CmykLut, lab};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientKind, Paint};
 use vectorcraft_doc::cmyk::oversized_tiff;
+use vectorcraft_doc::open_fills::is_open_row;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
-    TextKind, TextObject,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, ImageBlob, LineCap, LineJoin, Node, NodeId, NodeKind, Selection, StrokeLayer,
+    SymbolBoxes, TextKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect};
 
+use crate::gradients::GivenGradients;
 use crate::{Error, InputKind, Result};
 
 /// Coordinates a plug-in may return, in points (the document's own canvas limit).
@@ -38,6 +40,8 @@ pub const MITER_LIMIT: std::ops::RangeInclusive<f64> = 1.0..=500.0;
 pub const MAX_EFFECT_ID: usize = 128;
 /// Largest data a plug-in may keep with a document (`documentData`), in bytes of JSON.
 pub const MAX_DOCUMENT_DATA: usize = 1 << 20;
+/// Most characters of a filter's `notice` as the host shows it, its escapes counted.
+pub const MAX_NOTICE_CHARS: usize = 200;
 /// Most text a filter is given of one type object, in bytes of UTF-8 over all its runs: longer
 /// type comes with `truncated` and no runs or paragraphs.
 pub const MAX_INPUT_TEXT: usize = 256 * 1024;
@@ -50,6 +54,10 @@ pub const MAX_INPUT_PIXELS: usize = 1 << 20;
 /// image whose pixels don't fit what the images before it left comes with `pixelsOmitted`, and an
 /// image the host starts to decode takes its size from the total even when decoding fails.
 pub const MAX_INPUT_PIXELS_TOTAL: usize = 16 << 20;
+/// Most CMYK profiles that images embed the host reads for one input, ones that can't convert
+/// included: an image that would show through another one comes with `pixelsOmitted`. A table is made
+/// for each, however few pixels its images have.
+pub const MAX_INPUT_PROFILES: usize = 16;
 /// Most text a filter is given over all the type of one input, in bytes of the JSON of their runs
 /// and paragraphs: type that doesn't fit what the type before it left comes with `truncated`.
 pub const MAX_INPUT_TEXT_TOTAL: usize = 16 << 20;
@@ -80,6 +88,12 @@ pub struct OutObject {
     /// A read-only input object (type, an image or a symbol instance) returned as it was given:
     /// it stays as it is, and new objects listed after it go above it.
     pub kept: bool,
+    /// An explicit deletion of a typed input whose kind the manifest lets the filter delete.
+    delete: Option<InputKind>,
+    /// A type object, an image or a symbol instance of a kind the filter may change (`writes`)
+    /// returned with changes: the fields it changes, by their names in the input, checked when
+    /// they are applied ([`apply_output`]).
+    pub edit: Option<serde_json::Map<String, Value>>,
 }
 
 /// One stroke of an [`OutObject`]. `None` fields keep the stroke's value (a new stroke's
@@ -101,10 +115,11 @@ impl OutStroke {
 }
 
 /// How the host admits the effect records a filter returns for object `n` (written with the
-/// output, its effects still its own): the records to give it, or why they are refused. The
+/// output, its effects still its own), given the document the output is applied to, which has the
+/// symbols the records may name: the records to give it, or why they are refused. The
 /// plug-in crate checks their form; which effects exist and what parameters they take is the
 /// host's to say.
-pub type AdmitEffects<'a> = &'a dyn Fn(&[Effect], &Node) -> std::result::Result<Vec<Effect>, String>;
+pub type AdmitEffects<'a> = &'a dyn Fn(&Document, &[Effect], &Node) -> std::result::Result<Vec<Effect>, String>;
 
 /// The name plug-ins use for line join `j`, as SVG's `stroke-linejoin`.
 fn join_name(j: LineJoin) -> &'static str {
@@ -131,7 +146,8 @@ fn rule_name(r: FillRule) -> &'static str {
     }
 }
 
-fn rect_json(r: Option<Rect>) -> Value {
+/// Returns the box as `[left, top, right, bottom]`, or `null` when there is no box.
+pub(crate) fn rect_json(r: Option<Rect>) -> Value {
     r.map_or(Value::Null, |r| json!([r.x0, r.y0, r.x1, r.y1]))
 }
 
@@ -156,9 +172,10 @@ pub fn geometry(n: &Node) -> Option<(PathData, FillRule, bool)> {
 
 /// The fills and strokes of appearance `ap` as plug-ins see them, each in paint order: a fill is
 /// its paint, a stroke `{paint, width, join, cap, miterLimit}`. Filters and live effects are given
-/// the same.
+/// the same. A row that only holds open subpaths ([`is_open_row`]) is no fill of the object.
 pub(crate) fn paint_lists(ap: &Appearance) -> (Vec<Value>, Vec<Value>) {
-    let fills = ap.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(paint_json(&f.paint)) } else { None }).collect();
+    let fills = ap.items.iter().filter(|i| !is_open_row(i));
+    let fills = fills.filter_map(|i| if let AppearanceItem::Fill(f) = i { Some(paint_json(&f.paint)) } else { None }).collect();
     let stroke = |s: &StrokeLayer| json!({"paint": paint_json(&s.paint), "width": s.width, "join": join_name(s.join), "cap": cap_name(s.cap), "miterLimit": s.miter_limit});
     let strokes = ap.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(stroke(s)) } else { None }).collect();
     (fills, strokes)
@@ -179,6 +196,17 @@ pub fn encode(n: &Node) -> Option<Value> {
     Some(o)
 }
 
+/// [`encode`] with what `selection` has picked on the object with Direct Selection, if anything:
+/// `selected: {anchors: [[subpath, anchor], …], segments: [[subpath, segment], …]}`, numbered as in
+/// its `path`.
+pub(crate) fn encode_picked(n: &Node, selection: Option<&Selection>) -> Option<Value> {
+    let mut o = encode(n)?;
+    if let Some(picks) = selection.and_then(|s| picks::selected(n, s)) {
+        o["selected"] = picks;
+    }
+    Some(o)
+}
+
 /// The input document of a filter run: `{"objects": [...]}` for `ids` (paths and compound paths;
 /// others are left out).
 pub fn encode_input(doc: &Document, ids: &[NodeId]) -> Vec<u8> {
@@ -187,8 +215,8 @@ pub fn encode_input(doc: &Document, ids: &[NodeId]) -> Vec<u8> {
 
 /// [`encode_input`] for a filter that asks for `kinds` too: objects of those kinds among `ids` are
 /// in it as [`encode_read_only`] gives them, within [`MAX_INPUT_PIXELS_TOTAL`] and
-/// [`MAX_INPUT_TEXT_TOTAL`] over all of them in order, and within `capacity`, the most bytes the
-/// input may be. Every object counts toward `capacity` in order, ids, bounds, transforms and names
+/// [`MAX_INPUT_TEXT_TOTAL`] over all of them in order, through at most [`MAX_INPUT_PROFILES`]
+/// embedded CMYK profiles, and within `capacity`, the most bytes the input may be. Every object counts toward `capacity` in order, ids, bounds, transforms and names
 /// included: pixels or text that don't fit what is left are omitted (`pixelsOmitted`,
 /// `truncated`), a read-only object whose other fields alone don't fit is an [`Error::Limit`]
 /// naming it and its size, a path or compound path that doesn't fit is the limit the runtime gives
@@ -196,8 +224,53 @@ pub fn encode_input(doc: &Document, ids: &[NodeId]) -> Vec<u8> {
 /// may list, is an [`Error::Limit`] too. Also returns where those objects are in the input, which
 /// the filter must return as they were ([`decode_output_with`]).
 pub fn encode_input_with(doc: &Document, ids: &[NodeId], kinds: &[InputKind], capacity: usize) -> Result<(Vec<u8>, ReadOnlySpans)> {
-    encode_input_within(doc, ids, kinds, Allowance { input: capacity.saturating_sub(EMPTY_INPUT.len()), ..Allowance::FULL })
+    encode_input_picked(doc, ids, kinds, None, capacity)
 }
+
+/// [`encode_input_with`] with what `selection` has picked on each path and compound path with Direct
+/// Selection, if anything, as its `selected`: `{anchors: [[subpath, anchor], …], segments:
+/// [[subpath, segment], …]}`, numbered as in its `path`. The picks count toward `capacity`: an input
+/// that fits only without them, or that would leave out pixels or text for them, has none and ends
+/// with `"selectedOmitted": true`, which counts toward `capacity` too.
+pub fn encode_input_picked(
+    doc: &Document,
+    ids: &[NodeId],
+    kinds: &[InputKind],
+    selection: Option<&Selection>,
+    capacity: usize,
+) -> Result<(Vec<u8>, ReadOnlySpans)> {
+    let left = Allowance { input: capacity.saturating_sub(EMPTY_INPUT.len()), ..Allowance::FULL };
+    let encoded = encode_input_within(doc, ids, kinds, selection, left.clone());
+    let picked = selection.is_some_and(|s| !s.anchors.is_empty() || !s.segments.is_empty());
+    let short = match &encoded {
+        Ok((bytes, read_only)) => !read_only.is_empty() && lacks_content(bytes),
+        Err(e) => matches!(e, Error::Limit(_)),
+    };
+    if !picked || !short {
+        return encoded;
+    }
+    // Room to say so is kept: without the key, the plug-in would take the objects for whole ones.
+    let left = Allowance { input: left.input.saturating_sub(PICKS_OMITTED.len()), ..left };
+    let Ok((mut bytes, read_only)) = encode_input_within(doc, ids, kinds, None, left) else { return encoded };
+    // Pixels or text left out for another reason are no longer without the picks.
+    let content = |spans: &ReadOnlySpans| spans.values().map(ExactSizeIterator::len).sum::<usize>();
+    if encoded.as_ref().is_ok_and(|(_, with_picks)| content(&read_only) <= content(with_picks)) {
+        return encoded;
+    }
+    bytes.pop();
+    bytes.extend_from_slice(PICKS_OMITTED);
+    bytes.push(b'}');
+    Ok((bytes, read_only))
+}
+
+/// Is an object of input `bytes` without its pixels or some of its text ([`encode_read_only_within`])?
+/// A quote inside a string is escaped, so these keys are not found in one.
+fn lacks_content(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|s| s.contains(r#""pixelsOmitted":true"#) || s.contains(r#""truncated":true"#))
+}
+
+/// The last member of an input whose objects come without their picks, as they don't fit with them.
+const PICKS_OMITTED: &[u8] = b",\"selectedOmitted\":true";
 
 /// Where each read-only object of an input is in the input's bytes.
 pub type ReadOnlySpans = HashMap<NodeId, Range<usize>>;
@@ -207,21 +280,40 @@ const EMPTY_INPUT: &[u8] = b"{\"objects\":[]}";
 
 /// What an input's objects may still be given of its totals, as they are encoded in order:
 /// characters of base64 for pixels, bytes of JSON for runs and paragraphs, and bytes of the whole
-/// input.
-#[derive(Clone, Copy, Debug)]
+/// input. `profiles` are the embedded CMYK profiles its images show through so far, up to
+/// [`MAX_INPUT_PROFILES`].
+#[derive(Clone, Debug)]
 struct Allowance {
     pixels: usize,
     text: usize,
     input: usize,
+    profiles: Vec<ProfileId>,
+}
+
+/// An ICC profile's length and the hash of its bytes: a profile can be megabytes, too large to keep
+/// one for each image.
+type ProfileId = (usize, u64);
+
+fn profile_id(icc: &[u8]) -> ProfileId {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    icc.hash(&mut h);
+    (icc.len(), h.finish())
 }
 
 impl Allowance {
-    const FULL: Allowance = Allowance { pixels: MAX_INPUT_PIXELS_TOTAL, text: MAX_INPUT_TEXT_TOTAL, input: usize::MAX };
+    const FULL: Allowance = Allowance { pixels: MAX_INPUT_PIXELS_TOTAL, text: MAX_INPUT_TEXT_TOTAL, input: usize::MAX, profiles: Vec::new() };
 }
 
-/// [`encode_input_with`] within `left` of the totals. Each object is held only while it is written
+/// [`encode_input_picked`] within `left` of the totals. Each object is held only while it is written
 /// into the input.
-fn encode_input_within(doc: &Document, ids: &[NodeId], kinds: &[InputKind], mut left: Allowance) -> Result<(Vec<u8>, ReadOnlySpans)> {
+fn encode_input_within(
+    doc: &Document,
+    ids: &[NodeId],
+    kinds: &[InputKind],
+    selection: Option<&Selection>,
+    mut left: Allowance,
+) -> Result<(Vec<u8>, ReadOnlySpans)> {
     let mut read_only = HashMap::new();
     let symbols = doc.symbol_boxes();
     let mut out = b"{\"objects\":[".to_vec();
@@ -234,7 +326,7 @@ fn encode_input_within(doc: &Document, ids: &[NodeId], kinds: &[InputKind], mut 
                 Some(o) => (o, true),
                 None => continue,
             },
-            None => match encode(n) {
+            None => match encode_picked(n, selection) {
                 Some(o) => (o, false),
                 None => continue,
             },
@@ -293,11 +385,11 @@ fn affine_json(xf: Affine) -> Value {
 ///   paragraphs: [style]}` with the native character and paragraph attributes, one paragraph style
 ///   for each paragraph, and `truncated`: true, with no runs or paragraphs, past [`MAX_INPUT_TEXT`]
 ///   or [`MAX_INPUT_RUNS`];
-/// - an image (`"image"`): `pixelSize: [w, h]`, `colorMode: "rgb"|"cmyk"|"gray"|"unknown"`,
+/// - an image (`"image"`): `opacity` (0 to 1), `pixelSize: [w, h]`, `colorMode: "rgb"|"cmyk"|"gray"|"unknown"`,
 ///   `linked`, `pixelsOmitted`, and for an embedded image of at most [`MAX_INPUT_PIXELS`]
 ///   `pixelsBase64`: straight RGBA, 8 bits a channel, row by row from the top (a CMYK image's inks
-///   through the working CMYK profile, as sRGB). A linked image's file and path are never read or
-///   given;
+///   as sRGB, through the CMYK profile it embeds when the canvas shows them through it, else
+///   through the working one). A linked image's file and path are never read or given;
 /// - a symbol instance (`"symbolInstance"`): `symbolId` (the symbol's name), `missing: true` when
 ///   the document has no such symbol, and `overrides: {}`.
 pub fn encode_read_only(doc: &Document, n: &Node) -> Option<Value> {
@@ -325,7 +417,12 @@ fn encode_read_only_within(doc: &Document, n: &Node, symbols: &SymbolBoxes, left
             o["truncated"] = json!(false);
         }
         NodeKind::Image(im) => {
-            o["transform"] = affine_json(im.xf);
+            // A distorted image: its corners, and the affine placement nearest them at its middle.
+            o["transform"] = affine_json(vectorcraft_doc::image_quad::nearest_affine(n).unwrap_or(im.xf));
+            if let Some(q) = n.image_quad() {
+                o["corners"] = json!(q.map(|p| [p.x, p.y]));
+            }
+            o["opacity"] = json!(n.opacity);
             o["pixelSize"] = json!([im.width, im.height]);
             o["colorMode"] = json!(doc.image_blob(im).map_or("unknown", color_mode));
             o["linked"] = json!(im.link.is_some());
@@ -361,8 +458,11 @@ fn encode_read_only_within(doc: &Document, n: &Node, symbols: &SymbolBoxes, left
             let blob = doc.image_blob(im);
             let max = MAX_INPUT_PIXELS.min(left.pixels).min(room.saturating_sub(PIXELS_KEY));
             let mut charged = 0;
+            // A CMYK document shows every image's inks through its own profile.
+            let own = n.extras().embedded_profile && doc.color_mode != ColorMode::Cmyk;
+            let own = own.then_some(&mut left.profiles);
             // A linked image's pixels are its file's: never given (nor its path).
-            let pixels = blob.filter(|_| im.link.is_none()).and_then(|b| rgba_pixels(b, im.width, im.height, max, &mut charged));
+            let pixels = blob.filter(|_| im.link.is_none()).and_then(|b| rgba_pixels(b, (im.width, im.height), own, max, &mut charged));
             left.pixels = left.pixels.saturating_sub(charged);
             o["pixelsOmitted"] = json!(pixels.is_none());
             if let Some(p) = pixels {
@@ -459,9 +559,8 @@ fn color_mode(b: &ImageBlob) -> &'static str {
     if b.gray_source().is_some() {
         return "gray";
     }
-    let readable =
-        image::ImageReader::new(std::io::Cursor::new(b.bytes.as_slice())).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
-    if readable.is_some() { "rgb" } else { "unknown" }
+    let readable = vectorcraft_doc::header_size(&b.bytes).is_some() || b.header_size().is_some();
+    if readable { "rgb" } else { "unknown" }
 }
 
 #[cfg(test)]
@@ -470,60 +569,91 @@ thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The pixels of image `b` as straight RGBA, when it is `w` × `h` pixels and they fit `max`
-/// characters of base64; the size is checked, and read from the header, before anything is decoded.
+/// The pixels of image `b` as straight sRGB RGBA, converted from the gray or RGB profile it embeds,
+/// when it is `w` × `h` pixels and they fit `max` characters of base64; the size is checked, and read from the header, before anything is decoded.
 /// `charged` gets the characters of base64 an image that reaches the decoder takes from the total,
-/// which it takes even when decoding fails.
-fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -> Option<Vec<u8>> {
+/// which it takes even when decoding fails. The inks of a CMYK image show through the CMYK profile
+/// it embeds with `own`, the profiles used so far: it is added to them, and an image with one more
+/// than [`MAX_INPUT_PROFILES`] isn't decoded.
+fn rgba_pixels(b: &ImageBlob, (w, h): (u32, u32), own: Option<&mut Vec<ProfileId>>, max: usize, charged: &mut usize) -> Option<Vec<u8>> {
     let bytes = u64::from(w).checked_mul(u64::from(h))?.checked_mul(4)?;
     let cost = bytes.div_ceil(3).saturating_mul(4);
     if bytes == 0 || cost > max as u64 || oversized_tiff(&b.bytes).is_some() {
         return None;
     }
     let cmyk = b.is_cmyk();
-    let reader = || image::ImageReader::new(std::io::Cursor::new(b.bytes.as_slice())).with_guessed_format().ok();
-    let size = if cmyk { b.header_size()? } else { reader()?.into_dimensions().ok()? };
+    let size = if cmyk { b.header_size()? } else { vectorcraft_doc::header_size(&b.bytes).or_else(|| b.header_size())? };
     if size != (w, h) {
         return None;
+    }
+    let mut icc = None;
+    if let Some(used) = own.filter(|_| cmyk)
+        && let Some(profile) = b.cmyk_icc_profile()
+    {
+        let id = profile_id(&profile);
+        if !used.contains(&id) {
+            if used.len() >= MAX_INPUT_PROFILES {
+                return None;
+            }
+            used.push(id);
+        }
+        icc = Some(profile);
     }
     *charged = cost as usize;
     #[cfg(test)]
     DECODES.with(|n| n.set(n.get() + 1));
     if cmyk {
-        return cmyk_rgba(b, w, h);
+        return cmyk_rgba(b, w, h, icc);
     }
-    let mut r = reader()?;
-    let mut limits = image::Limits::default();
     // The decoder's own buffers besides the RGBA it gives.
-    limits.max_alloc = Some(64 << 20);
-    r.limits(limits);
-    let img = r.decode().ok()?.into_rgba8();
-    (img.dimensions() == (w, h)).then(|| img.into_raw())
+    let limits = craft_image_codecs::Limits { max_alloc: 64 << 20, ..Default::default() };
+    let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &limits).ok()?;
+    (img.dimensions() == (w, h)).then(|| vectorcraft_doc::source_icc::shown_rgba8(&img))
 }
 
-/// The inks → XYZ table of [`cmyk_rgba`] and the color settings it was built with.
-static CMYK_DISPLAY: Mutex<Option<(Arc<Cms>, Arc<CmykLut>)>> = Mutex::new(None);
+/// An inks → XYZ table of [`cmyk_rgba`], with the color settings it was built with and the embedded
+/// profile it converts from (`None`: the working one).
+type DisplayTable = (Arc<Cms>, Option<ProfileId>, Arc<CmykLut>);
 
-/// The pixels of CMYK image `b` as straight RGBA, when it is `w` × `h` pixels: its inks shown
-/// through the working CMYK profile, by a table built as `vectorcraft-render`'s `InkLut` builds its
-/// own and kept for the active color settings.
-fn cmyk_rgba(b: &ImageBlob, w: u32, h: u32) -> Option<Vec<u8>> {
-    let inks = b.cmyk().filter(|i| (i.width, i.height) == (w, h))?;
-    let lut = {
-        let cms = cms::active();
-        let mut slot = CMYK_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
-        match &*slot {
-            Some((owner, lut)) if Arc::ptr_eq(owner, &cms) => lut.clone(),
-            _ => {
-                let lut = Arc::new(CmykLut::build(|c| {
-                    let [x, y, z] = lab::lab_to_xyz(cms.cmyk_display_lab(c));
-                    [x, y, z, 0.0]
-                }));
-                *slot = Some((cms, lut.clone()));
-                lut
+/// How many tables [`CMYK_DISPLAY`] keeps: those of one input, with the working profile's, so images
+/// that embed different profiles don't build them again and again.
+const KEPT_TABLES: usize = MAX_INPUT_PROFILES + 1;
+
+/// The last tables [`cmyk_rgba`] used, the newest last ([`display_table`]).
+static CMYK_DISPLAY: Mutex<Vec<DisplayTable>> = Mutex::new(Vec::new());
+
+/// The table in `kept` for the color settings `active` and the embedded profile `icc`, built when
+/// none is kept for them. The one used longest ago goes when there are more than [`KEPT_TABLES`].
+fn display_table(kept: &mut Vec<DisplayTable>, active: &Arc<Cms>, icc: Option<Vec<u8>>) -> Arc<CmykLut> {
+    let id = icc.as_deref().map(profile_id);
+    let table = match kept.iter().position(|(owner, of, _)| Arc::ptr_eq(owner, active) && *of == id) {
+        Some(at) => kept.remove(at),
+        None => {
+            // A profile that can't convert leaves the working one in use, as on the canvas.
+            let through = icc.as_deref().and_then(|icc| active.with_cmyk_icc(icc).ok());
+            let cms = through.as_ref().unwrap_or(active);
+            let lut = CmykLut::build(|c| {
+                let [x, y, z] = lab::lab_to_xyz(cms.cmyk_display_lab(c));
+                [x, y, z, 0.0]
+            });
+            if kept.len() >= KEPT_TABLES {
+                kept.remove(0);
             }
+            (active.clone(), id, Arc::new(lut))
         }
     };
+    let lut = table.2.clone();
+    kept.push(table);
+    lut
+}
+
+/// The pixels of CMYK image `b` as straight RGBA, when it is `w` × `h` pixels: its inks shown
+/// through the working CMYK profile, or through `icc`, the one the image embeds, when that can
+/// convert, by a table built as `vectorcraft-render`'s `InkLut` builds its own and kept for the
+/// active color settings ([`display_table`]).
+fn cmyk_rgba(b: &ImageBlob, w: u32, h: u32, icc: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    let inks = b.cmyk().filter(|i| (i.width, i.height) == (w, h))?;
+    let lut = display_table(&mut CMYK_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()), &cms::active(), icc);
     let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let mut out = Vec::with_capacity(inks.data.len());
     // Runs of one color convert once.
@@ -595,8 +725,9 @@ pub(crate) fn clamp_color(c: Color) -> Color {
 }
 
 /// A paint from plug-in output (`null`: none), with colors, process plates, opacities and
-/// offsets clamped and gradient and pattern placements checked.
-fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
+/// offsets clamped and gradient and pattern placements checked. A gradient's aspect and contour
+/// distance stay as returned: [`GivenGradients::admit`] checks them against the input's.
+pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
     if v.is_null() {
         return Ok(Paint::None);
     }
@@ -625,9 +756,8 @@ fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
             stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
             g.angle = g.angle.rem_euclid(360.0);
             g.gradient.repeats = g.gradient.repeat_count();
-            let conic = g.gradient.kind == vectorcraft_color::GradientKind::Conic;
-            let no_focal = conic || g.gradient.kind == vectorcraft_color::GradientKind::Diamond;
-            if let Some(geom) = &mut g.geom {
+            let no_focal = matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond);
+            for geom in [g.geom.as_mut(), g.shape.as_mut()].into_iter().flatten() {
                 check_point(geom.start, at)?;
                 check_point(geom.end, at)?;
                 if let Some(f) = geom.focal {
@@ -637,13 +767,6 @@ fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
                 if no_focal {
                     geom.focal = None;
                 }
-                let a = geom.aspect;
-                // A conic's negative aspect mirrors its sweep, so its sign stays.
-                geom.aspect = match (a.is_finite(), conic) {
-                    (false, _) => 1.0,
-                    (true, true) => a.abs().clamp(0.01, 100.0).copysign(a),
-                    (true, false) => a.clamp(0.01, 100.0),
-                };
             }
             if let Some(ff) = &mut g.freeform {
                 if ff.points.len() > MAX_ITEMS || ff.lines.len() > MAX_ITEMS || ff.lines.iter().any(|l| l.len() > MAX_ITEMS) {
@@ -670,6 +793,15 @@ fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
     Ok(p)
 }
 
+/// An object's name from plug-in output (`null`: no name), without control characters and at most
+/// 256 of them.
+fn decode_name(n: &Value, at: &str) -> Result<String> {
+    Ok(match n {
+        Value::Null => String::new(),
+        n => n.as_str().ok_or_else(|| out_err(at, "`name` must be a string"))?.chars().filter(|c| !c.is_control()).take(256).collect(),
+    })
+}
+
 fn opt<'a>(o: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value> {
     o.get(key).filter(|v| !v.is_null())
 }
@@ -677,7 +809,7 @@ fn opt<'a>(o: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a Value
 /// Object `v` of a plug-in's output (`at` names it in errors), its anchors added to `anchors` and
 /// held to [`MAX_ANCHORS`]: each key it has checked, numbers clamped into range, as [`decode`] reads
 /// them.
-fn decode_object(v: &Value, at: &str, anchors: &mut usize) -> Result<OutObject> {
+pub(crate) fn decode_object(v: &Value, at: &str, anchors: &mut usize) -> Result<OutObject> {
     let o = v.as_object().ok_or_else(|| out_err(at, "an object must be a JSON object"))?;
     let mut out = OutObject::default();
     if let Some(id) = opt(o, "id") {
@@ -691,11 +823,7 @@ fn decode_object(v: &Value, at: &str, anchors: &mut usize) -> Result<OutObject> 
         });
     }
     if let Some(n) = o.get("name") {
-        let name = match n {
-            Value::Null => String::new(),
-            n => n.as_str().ok_or_else(|| out_err(at, "`name` must be a string"))?.chars().filter(|c| !c.is_control()).take(256).collect(),
-        };
-        out.name = Some(name);
+        out.name = Some(decode_name(n, at)?);
     }
     if let Some(p) = opt(o, "path") {
         out.path = Some(decode_path(p, &format!("{at}.path"), anchors)?);
@@ -769,7 +897,7 @@ fn decode_stroke(v: &Value, at: &str) -> Result<OutStroke> {
 /// An effect record from plug-in output: `{id, params?, visible?}`, in form only (the host says
 /// whether the effect exists and takes the parameters). `params` stays as given, so a record
 /// handed back unchanged equals the object's own.
-fn decode_effect(v: &Value, at: &str) -> Result<Effect> {
+pub(crate) fn decode_effect(v: &Value, at: &str) -> Result<Effect> {
     let e = v.as_object().ok_or_else(|| out_err(at, "an effect must be {\"id\", \"params\"?, \"visible\"?}"))?;
     let id = e.get("id").and_then(Value::as_str).filter(|id| (1..=MAX_EFFECT_ID).contains(&id.len()) && !id.chars().any(char::is_control));
     let id = id.ok_or_else(|| out_err(at, format!("`id` must be an effect id of 1-{MAX_EFFECT_ID} bytes")))?;
@@ -794,10 +922,12 @@ pub struct Output {
     /// (what the plug-in keeps stays as it is), `Some(None)` for `null` (it forgets it), else what
     /// it keeps from now on, at most [`MAX_DOCUMENT_DATA`] bytes of JSON.
     pub document_data: Option<Option<Value>>,
+    /// `notice`, the run's report for the status bar, as [`decode_notice`] reads it.
+    pub notice: Option<String>,
 }
 
-/// Parses a filter's output: `{"objects": [...], "documentData"?: …}`, or `{"error": "message"}`
-/// when the plug-in declined (the message reaches the user).
+/// Parses a filter's output: `{"objects": [...], "documentData"?: …, "notice"?: "…"}`, or
+/// `{"error": "message"}` when the plug-in declined (the message reaches the user).
 pub fn decode_output(bytes: &[u8]) -> Result<Output> {
     decode_output_with(bytes, &[], &HashMap::new())
 }
@@ -809,8 +939,30 @@ pub fn decode_output(bytes: &[u8]) -> Result<Output> {
 /// differs, before anything changes. Each object is parsed from `input` only to compare it, one at
 /// a time, and an object that can't be read from there is an error.
 pub fn decode_output_with(bytes: &[u8], input: &[u8], read_only: &ReadOnlySpans) -> Result<Output> {
+    decode_output_writing(bytes, input, read_only, &[])
+}
+
+/// [`decode_output_with`] for a filter that may change the objects of kinds `writes` among them
+/// (its manifest's `writes`): such an object is still listed exactly once, and an entry for it may
+/// leave fields out, which keep their values, and give its name, its transform, and type's
+/// `text.runs` and `text.paragraphs`, an image's `opacity` or an instance's `symbolId` changed.
+/// Such an entry is [`OutObject::edit`] with the fields it changes; one that changes nothing is
+/// [`OutObject::kept`]. Any other field must be as given, and the error names the first that isn't.
+pub fn decode_output_writing(bytes: &[u8], input: &[u8], read_only: &ReadOnlySpans, writes: &[InputKind]) -> Result<Output> {
+    decode_output_with_typed_edits(bytes, input, read_only, writes, &[])
+}
+
+/// Read typed changes and explicit deletions declared by a filter. Missing typed inputs are
+/// errors even when the filter may delete them.
+pub fn decode_output_with_typed_edits(
+    bytes: &[u8],
+    input: &[u8],
+    read_only: &ReadOnlySpans,
+    writes: &[InputKind],
+    deletes: &[InputKind],
+) -> Result<Output> {
     let mut v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
-    let objects = decode_objects(&v, input, read_only)?;
+    let objects = decode_objects(&v, input, read_only, writes, deletes)?;
     let document_data = match v.get_mut("documentData").map(Value::take) {
         None => None,
         Some(Value::Null) => Some(None),
@@ -822,19 +974,87 @@ pub fn decode_output_with(bytes: &[u8], input: &[u8], read_only: &ReadOnlySpans)
             Some(Some(data))
         }
     };
-    Ok(Output { objects, document_data })
+    let notice = decode_notice(&v)?;
+    Ok(Output { objects, document_data, notice })
+}
+
+/// The `notice` of output `v`: `None` when it has none (or `null`), else its text without the
+/// white space around it, as [`crate::permissions::display_text`] shows plug-in text (control,
+/// bidirectional formatting and separator characters escaped) and at most [`MAX_NOTICE_CHARS`]
+/// characters. A `notice` that is not a string, or whose shown part has no character besides white
+/// space, control characters and the default-ignorable characters the host does not escape, is an
+/// error.
+pub fn decode_notice(v: &Value) -> Result<Option<String>> {
+    match v.get("notice") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if shown_part_is_visible(s.trim()) => Ok(Some(crate::permissions::display_text(s.trim(), MAX_NOTICE_CHARS))),
+        Some(_) => Err(Error::Output("`notice` must be a string with visible text".into())),
+    }
+}
+
+/// Does the part of notice `s` that [`crate::permissions::display_text`] keeps within
+/// [`MAX_NOTICE_CHARS`], escapes counted and room left for the `…` when it cuts, hold a character
+/// that draws something?
+fn shown_part_is_visible(s: &str) -> bool {
+    let shows = |c: char| !c.is_whitespace() && !c.is_control() && !draws_nothing(c);
+    let width = |c: char| crate::permissions::display_text(c.encode_utf8(&mut [0; 4]), usize::MAX).chars().count();
+    // Characters written through the end of `c`, and through the first visible character.
+    let mut used = 0;
+    let mut visible_by = None;
+    for c in s.chars() {
+        used += width(c);
+        if visible_by.is_none() && shows(c) {
+            visible_by = Some(used);
+        }
+        if used > MAX_NOTICE_CHARS {
+            break;
+        }
+    }
+    visible_by.is_some_and(|end| used <= MAX_NOTICE_CHARS || end < MAX_NOTICE_CHARS)
+}
+
+/// Is `c` one of Unicode's default-ignorable characters (soft hyphen, zero-width and invisible
+/// characters, fillers, variation selectors, tags) that [`crate::permissions::display_text`] keeps
+/// as it is, so it draws nothing? The bidirectional ones it escapes are not among them.
+fn draws_nothing(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200D}'
+            | '\u{2060}'..='\u{2065}'
+            | '\u{206A}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFF8}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// Parses a plug-in's objects: `{"objects": [...]}`, or `{"error": "message"}` when the plug-in
 /// declined (the message reaches the user). A live effect's other keys don't matter.
 pub fn decode(bytes: &[u8]) -> Result<Vec<OutObject>> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
-    decode_objects(&v, &[], &HashMap::new())
+    decode_value(&v)
+}
+
+/// [`decode`] of output already read as JSON.
+pub(crate) fn decode_value(v: &Value) -> Result<Vec<OutObject>> {
+    decode_objects(v, &[], &HashMap::new(), &[], &[])
 }
 
 /// The objects of output `v`, or its decline; entries for `read_only` objects as
-/// [`decode_output_with`] reads them.
-fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans) -> Result<Vec<OutObject>> {
+/// [`decode_output_writing`] reads them, those of kinds `writes` changeable.
+fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans, writes: &[InputKind], deletes: &[InputKind]) -> Result<Vec<OutObject>> {
     if let Some(e) = declined(v) {
         return Err(e);
     }
@@ -843,6 +1063,8 @@ fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans) -> Result<
         return Err(Error::Output(format!("{} objects (limit {MAX_OBJECTS})", objects.len())));
     }
     let mut anchors = 0;
+    // Bytes of type text the output writes, over all its objects.
+    let mut text = 0;
     let mut returned: HashSet<NodeId> = HashSet::new();
     let out = objects
         .iter()
@@ -853,12 +1075,29 @@ fn decode_objects(v: &Value, input: &[u8], read_only: &ReadOnlySpans) -> Result<
                 if !returned.insert(id) {
                     return Err(out_err(&at, "is listed twice"));
                 }
+                let kept = OutObject { id: Some(id), kept: true, ..OutObject::default() };
                 // `{"id": …}` alone keeps the object, so there is nothing to compare it with.
-                if o.as_object().is_none_or(|m| m.len() != 1) {
-                    let given = serde_json::from_slice(input.get(span.clone()).unwrap_or_default()).map_err(|e| Error::Io(e.to_string()))?;
-                    check_unchanged(o, &given, &at)?;
+                let Some(entry) = o.as_object().filter(|m| m.len() != 1) else { return Ok(kept) };
+                let given: Value = serde_json::from_slice(input.get(span.clone()).unwrap_or_default()).map_err(|e| Error::Io(e.to_string()))?;
+                let kind = given.get("type").and_then(Value::as_str).and_then(InputKind::parse);
+                if let Some(delete) = entry.get("delete") {
+                    if delete != &Value::Bool(true) || entry.len() != 2 {
+                        return Err(out_err(&at, "a deletion must contain only `id` and `delete: true`"));
+                    }
+                    let kind = kind.filter(|kind| deletes.contains(kind)).ok_or_else(|| out_err(&at, "its kind is not listed in `deleteInputs`"))?;
+                    return Ok(OutObject { id: Some(id), delete: Some(kind), ..OutObject::default() });
                 }
-                Ok(OutObject { id: Some(id), kept: true, ..OutObject::default() })
+                let Some(kind) = kind.filter(|k| writes.contains(k)) else {
+                    check_unchanged(o, &given, &at)?;
+                    return Ok(kept);
+                };
+                Ok(match writes::changes(entry, &given, kind, &at, &mut text)? {
+                    Some(edit) => OutObject { id: Some(id), edit: Some(edit), ..OutObject::default() },
+                    None => kept,
+                })
+            }
+            None if o.get("delete").is_some() && !deletes.is_empty() => {
+                Err(out_err(&format!("objects[{i}]"), "a deletion needs the id of a typed input object"))
             }
             None => decode_object(o, &format!("objects[{i}]"), &mut anchors),
         })
@@ -884,26 +1123,38 @@ fn output_id(o: &Value) -> Option<NodeId> {
 /// numbers compared by value. Otherwise the error names the first field that differs
 /// (`text.runs[0].text`): a field the entry gives before one it leaves out, shown as
 /// [`crate::permissions::display_text`] shows a manifest string, since the entry's keys are the
-/// plug-in's.
+/// plug-in's. An image's `opacity`, which filters are given from plug-in API level 3, may be left
+/// out, so an entry that a filter built for level 2 writes as it was given there still matches.
 fn check_unchanged(o: &Value, given: &Value, at: &str) -> Result<()> {
     let changed = match (o, given) {
         (Value::Object(x), Value::Object(y)) => {
             let mut keys: Vec<&String> = x.keys().collect();
             keys.sort();
-            keys.into_iter().find_map(|k| match y.get(k) {
-                Some(q) => first_difference(&x[k], q, k),
-                None => Some(k.clone()),
-            })
+            keys.into_iter()
+                .find_map(|k| match y.get(k) {
+                    Some(q) => first_difference(&x[k], q, k),
+                    None => Some(k.clone()),
+                })
+                .or_else(|| {
+                    let image = y.get("type").and_then(Value::as_str) == Some(InputKind::Image.name());
+                    let mut missing: Vec<&String> = y.keys().filter(|k| !x.contains_key(*k) && !(image && *k == "opacity")).collect();
+                    missing.sort();
+                    missing.first().map(|k| (*k).clone())
+                })
         }
-        _ => None,
+        _ => first_difference(o, given, ""),
     };
-    match changed.or_else(|| first_difference(o, given, "")) {
+    match changed {
         None => Ok(()),
-        Some(field) => {
-            let field = crate::permissions::display_text(&field, crate::permissions::MAX_SHOWN_FIELD);
-            Err(out_err(at, format!("read-only field '{field}' changed")))
-        }
+        Some(field) => Err(read_only_changed(at, &field)),
     }
+}
+
+/// The error for an entry at `at` that changes read-only `field`, which is shown as
+/// [`crate::permissions::display_text`] shows a manifest string.
+fn read_only_changed(at: &str, field: &str) -> Error {
+    let field = crate::permissions::display_text(field, crate::permissions::MAX_SHOWN_FIELD);
+    out_err(at, format!("read-only field '{field}' changed"))
 }
 
 /// The path of the first place `a` and `b` differ (`""`: they differ as a whole), `None` when they
@@ -953,7 +1204,7 @@ fn paints(ap: &Appearance, fill: bool) -> Vec<&Paint> {
 /// `p` without swatch links: a plug-in's colours are its own, so only paints it returned
 /// unchanged keep theirs. A gradient stop also loses its process plates, which print only with
 /// a spot swatch.
-fn unlinked(mut p: Paint) -> Paint {
+pub(crate) fn unlinked(mut p: Paint) -> Paint {
     match &mut p {
         Paint::Solid { swatch, tint, .. } => {
             *swatch = None;
@@ -970,14 +1221,30 @@ fn unlinked(mut p: Paint) -> Paint {
     p
 }
 
+/// The paints of input object `n` that a plug-in is given: its fills and strokes, and those of its
+/// characters.
+pub(crate) fn given_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+    let runs = match &n.kind {
+        NodeKind::Text(t) => t.runs.as_slice(),
+        _ => &[],
+    };
+    n.appearance.items.iter().map(AppearanceItem::paint).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
+}
+
 /// `p` as it may enter `doc`: unchanged from `was` (the paint in the same slot before), or
-/// without swatch links; a pattern must exist in the document.
-fn admit_paint(doc: &Document, p: Paint, was: Option<&Paint>, at: &str) -> Result<Paint> {
+/// without swatch links; a pattern must exist in the document, and a gradient's aspect and contour
+/// distance are in range or as one of the input's was (`given`).
+fn admit_paint(doc: &Document, mut p: Paint, was: Option<&Paint>, given: &GivenGradients, at: &str) -> Result<Paint> {
     if let Paint::Pattern { pattern, .. } = &p
         && doc.pattern(pattern).is_none()
     {
         return Err(out_err(at, format!("the document has no pattern {pattern:?}")));
     }
+    // The document's own copy keeps the sign of a -0 aspect, which JavaScript drops.
+    if let Some(was) = was.filter(|was| **was == p) {
+        return Ok(was.clone());
+    }
+    given.admit(&mut p, at)?;
     Ok(if was == Some(&p) { p } else { unlinked(p) })
 }
 
@@ -1031,12 +1298,40 @@ fn members(doc: &mut Document, old: &[Arc<Node>], path: PathData) -> Vec<Arc<Nod
         .collect()
 }
 
+/// Whether `returned`, a path from plug-in output, is `current` as it was: output has its empty
+/// subpaths dropped, so `current`'s are left out of the comparison.
+fn same_geometry(returned: &PathData, current: &PathData) -> bool {
+    returned.subpaths.iter().eq(current.subpaths.iter().filter(|sp| !sp.anchors.is_empty()))
+}
+
+/// Refuses an output that replaces the members of compound path `n` while one of them isn't a path
+/// (plug-ins aren't given its geometry), or is hidden, locked or (unless the output sets `guide`) a
+/// guide.
+fn check_members_replaceable(n: &Node, children: &[Arc<Node>], sets_guide: bool, at: &str) -> Result<()> {
+    let id = n.id.0;
+    if children.iter().any(|c| c.path_data().is_none()) {
+        return Err(out_err(at, format!("compound path {id} has a member that isn't a path, so its members can't be replaced")));
+    }
+    if children.iter().any(|c| !c.visible || c.locked || (!sets_guide && is_guide(c))) {
+        return Err(out_err(at, format!("compound path {id} has a hidden, locked or guide member, so its members can't be replaced")));
+    }
+    Ok(())
+}
+
 /// Writes `o` into `n` (an input object, or a fresh node for a new one); its effect records once
-/// `admit` lets them in.
-fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitEffects) -> Result<()> {
+/// `admit` lets them in. `given` holds the gradient settings of the input.
+fn write(doc: &mut Document, n: &mut Node, o: OutObject, given: &GivenGradients, at: &str, admit: AdmitEffects) -> Result<()> {
     let (cur_path, cur_rule, cur_compound) = geometry(n).unwrap_or((PathData::default(), FillRule::NonZero, false));
     let compound = o.compound.unwrap_or(cur_compound);
     let rule = o.rule.unwrap_or(cur_rule);
+    // A compound path handed back with its path as it was keeps its members as they are.
+    let same_members = cur_compound && o.path.as_ref().is_none_or(|p| same_geometry(p, &cur_path));
+    if let NodeKind::Compound { children, .. } = &n.kind
+        && (!same_members || !compound)
+    {
+        let at = if compound { format!("{at}.path") } else { format!("{at}.type") };
+        check_members_replaceable(n, children, o.guide.is_some(), &at)?;
+    }
     match (&mut n.kind, compound) {
         (NodeKind::Path { path, rule: r, live, .. }, false) => {
             // A path handed back as it was stays the live shape it was.
@@ -1047,7 +1342,7 @@ fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitE
             *r = rule;
         }
         (NodeKind::Compound { children, rule: r }, true) => {
-            if let Some(p) = o.path {
+            if let Some(p) = o.path.filter(|_| !same_members) {
                 *children = members(doc, children, p);
             }
             *r = rule;
@@ -1065,8 +1360,8 @@ fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitE
             .into_iter()
             .enumerate()
             .map(|(i, s)| {
-                let at = format!("{at}.{}[{i}]", if fill { "fills" } else { "strokes" });
-                Ok(OutStroke { paint: admit_paint(doc, s.paint.clone(), was.get(i).copied(), &at)?, ..s })
+                let at = if fill { format!("{at}.fills[{i}]") } else { format!("{at}.strokes[{i}].paint") };
+                Ok(OutStroke { paint: admit_paint(doc, s.paint.clone(), was.get(i).copied(), given, &at)?, ..s })
             })
             .collect::<Result<Vec<_>>>()?;
         set_items(&mut n.appearance, fill, admitted);
@@ -1078,7 +1373,7 @@ fn write(doc: &mut Document, n: &mut Node, o: OutObject, at: &str, admit: AdmitE
         n.name = Some(name).filter(|s| !s.trim().is_empty());
     }
     if let Some(effects) = o.effects {
-        n.appearance.effects = admit(&effects, n).map_err(|why| out_err(&format!("{at}.effects"), why))?;
+        n.appearance.effects = admit(doc, &effects, n).map_err(|why| out_err(&format!("{at}.effects"), why))?;
     }
     if let Some(on) = o.guide {
         set_guide(n, on);
@@ -1132,28 +1427,80 @@ pub fn filter_targets(doc: &Document, selected: &[NodeId]) -> Vec<NodeId> {
 /// group are left out, inside a group that clips one too, and so is anything inside a symbol, a
 /// placed document or a live object).
 pub fn filter_targets_with(doc: &Document, selected: &[NodeId], kinds: &[InputKind]) -> Vec<NodeId> {
-    /// `source`: `list` is inside the clipping object of a clip group.
-    fn visit(list: &[Arc<Node>], sel: &HashSet<NodeId>, inside: bool, clips: bool, source: bool, kinds: &[InputKind], out: &mut Vec<NodeId>) {
-        for (i, n) in list.iter().enumerate() {
-            if !n.visible || n.locked {
-                continue;
+    let walk = FilterWalk { selected: selected.iter().copied().collect(), scoped: false, kinds };
+    let mut out = vec![];
+    walk.list(&doc.layers, false, false, false, &mut out);
+    out
+}
+
+/// [`filter_targets_with`] for a few complete roots, in paint order. Resolves their paths in one
+/// document pass, then filters only those roots. Template layers are left out as well.
+pub fn filter_targets_within(doc: &Document, roots: &[NodeId], kinds: &[InputKind]) -> Vec<NodeId> {
+    let walk = FilterWalk { selected: roots.iter().copied().collect(), scoped: true, kinds };
+    let mut paths: Vec<Vec<usize>> = doc.index_paths(walk.selected.iter().copied()).into_values().collect();
+    paths.sort_unstable();
+    let mut out = vec![];
+    'roots: for path in paths {
+        let Some((&last, above)) = path.split_last() else { continue };
+        let (mut list, mut clips, mut source) = (&doc.layers, false, false);
+        for &index in above {
+            let Some(node) = list.get(index) else { continue 'roots };
+            let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else { continue 'roots };
+            if walk.skips(node) || walk.selected.contains(&node.id) {
+                continue 'roots;
             }
-            let picked = inside || sel.contains(&n.id);
-            let clipping = source || (clips && i == 0);
-            match &n.kind {
-                NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } if picked && !clipping && !is_guide(n) => {
-                    out.push(n.id)
-                }
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => visit(children, sel, picked, n.clips(), clipping, kinds, out),
-                _ if picked && !clipping && input_kind(n).is_some_and(|k| kinds.contains(&k)) => out.push(n.id),
-                _ => {}
-            }
+            source = source || (clips && vectorcraft_doc::clipping_path_in(list) == Some(index));
+            clips = node.clips();
+            list = children;
+        }
+        if let Some(node) = list.get(last) {
+            let source = source || (clips && vectorcraft_doc::clipping_path_in(list) == Some(last));
+            walk.node(node, false, source, &mut out);
         }
     }
-    let sel: HashSet<NodeId> = selected.iter().copied().collect();
-    let mut out = vec![];
-    visit(&doc.layers, &sel, false, false, false, kinds, &mut out);
     out
+}
+
+/// The selection walk and its scoped variant share clipping and object-kind rules.
+struct FilterWalk<'a> {
+    selected: HashSet<NodeId>,
+    scoped: bool,
+    kinds: &'a [InputKind],
+}
+
+impl FilterWalk<'_> {
+    fn skips(&self, node: &Node) -> bool {
+        !node.visible
+            || node.locked
+            || (self.scoped
+                && (node.is_template()
+                    || matches!(&node.kind, NodeKind::Compound { children, .. }
+                        if children.iter().any(|child| self.skips(child) || is_guide(child) || child.is_clipping_path()))))
+    }
+
+    /// `source`: the list is inside the clipping object of a clip group.
+    fn list(&self, list: &[Arc<Node>], inside: bool, clips: bool, source: bool, out: &mut Vec<NodeId>) {
+        let clip = clips.then(|| vectorcraft_doc::clipping_path_in(list)).flatten();
+        for (index, node) in list.iter().enumerate() {
+            self.node(node, inside, source || clip == Some(index), out);
+        }
+    }
+
+    /// `clipping`: the node is, or is inside, the clipping object of a clip group.
+    fn node(&self, node: &Node, inside: bool, clipping: bool, out: &mut Vec<NodeId>) {
+        if self.skips(node) {
+            return;
+        }
+        let picked = inside || self.selected.contains(&node.id);
+        match &node.kind {
+            NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } if picked && !clipping && !is_guide(node) => {
+                out.push(node.id)
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => self.list(children, picked, node.clips(), clipping, out),
+            _ if picked && !clipping && input_kind(node).is_some_and(|kind| self.kinds.contains(&kind)) => out.push(node.id),
+            _ => {}
+        }
+    }
 }
 
 /// The tree edits of [`apply_output`], made in one pass over the document.
@@ -1189,10 +1536,7 @@ impl Plan {
             } else if let Some(r) = self.replace.remove(&c.id) {
                 emitted.push(Arc::new(r));
                 changed = true;
-            } else if let Some(ch) = match &c.kind {
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => self.list(Some(c.id), children),
-                _ => None,
-            } {
+            } else if let Some(ch) = c.children().and_then(|children| self.list(Some(c.id), children)) {
                 let mut m = (**c).clone();
                 if let Some(slot) = m.children_mut() {
                     *slot = ch;
@@ -1225,6 +1569,21 @@ impl Plan {
     }
 }
 
+/// New object `o` of a plug-in's output (`at` names it in errors) as a node of `doc`, not yet in it:
+/// a path or a compound path made as [`apply_output`] makes one, its effects admitted by `admit`.
+/// An object with an `id` or without a `path` is an error.
+pub fn new_object(doc: &mut Document, o: OutObject, at: &str, admit: AdmitEffects) -> Result<Node> {
+    if let Some(id) = o.id {
+        return Err(out_err(at, format!("{} is not the id of an input object", id.0)));
+    }
+    if o.path.is_none() {
+        return Err(out_err(at, "a new object needs a `path`"));
+    }
+    let mut n = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
+    write(doc, &mut n, o, &GivenGradients::default(), at, admit)?;
+    Ok(n)
+}
+
 /// Applies an object filter's output to `doc`.
 ///
 /// `inputs` are the objects the plug-in was given, in paint order ([`filter_targets`]). Output
@@ -1233,8 +1592,24 @@ impl Plan {
 /// input object, just below the first one listed after them (at the first input object's place
 /// when the output keeps none; on top of `parent` when there were no inputs). Input objects missing
 /// from the output are deleted. An object's effect records replace its own once `admit` lets them
-/// in. Returns the resulting objects in output order (to select).
+/// in. Type, images and symbol instances must be explicitly returned to keep, edit or delete. Returns the resulting objects in output order
+/// (to select).
 pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, parent: Option<NodeId>, admit: AdmitEffects) -> Result<Vec<NodeId>> {
+    let given = GivenGradients::of_objects(inputs.iter().filter_map(|id| doc.node(*id)));
+    apply_output_given(doc, inputs, &given, out, parent, admit)
+}
+
+/// [`apply_output`] for a plug-in whose given gradients, which its output may return, are not
+/// exactly those that `inputs` have in `doc`: it was given other objects too, or `doc` has changed
+/// since.
+pub fn apply_output_given(
+    doc: &mut Document,
+    inputs: &[NodeId],
+    given: &GivenGradients,
+    out: Vec<OutObject>,
+    parent: Option<NodeId>,
+    admit: AdmitEffects,
+) -> Result<Vec<NodeId>> {
     let wanted: HashSet<NodeId> = inputs.iter().copied().collect();
     let mut originals: HashMap<NodeId, Node> = HashMap::new();
     doc.walk(|n| {
@@ -1242,6 +1617,16 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
             originals.insert(n.id, n.clone());
         }
     });
+    if out.iter().any(|o| o.delete.is_some()) {
+        let editable = doc.editable();
+        for (i, o) in out.iter().enumerate() {
+            if let Some(kind) = o.delete
+                && !o.id.is_some_and(|id| editable(id) && originals.get(&id).and_then(input_kind) == Some(kind))
+            {
+                return Err(out_err(&format!("objects[{i}]"), "the typed input can no longer be deleted"));
+            }
+        }
+    }
     let mut plan = Plan::default();
     let mut result = Vec::with_capacity(out.len());
     // The run of new objects since the last input object listed, and that object.
@@ -1258,13 +1643,19 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                         out_err(&at, format!("{} is not the id of an input object", id.0))
                     }
                 })?;
-                // Type, images and symbol instances are only read: writing one would make it a path.
-                if input_kind(&n).is_some() && !o.kept {
-                    return Err(out_err(&at, format!("{} is read-only", id.0)));
-                }
+                // Type, images and symbol instances change only through the fields a filter that
+                // may write them returns: writing one as a path would make it a path.
                 let kept = o.kept;
-                if !kept {
-                    write(doc, &mut n, o, &at, admit)?;
+                let deleted = o.delete.is_some();
+                if deleted {
+                    plan.delete.insert(id);
+                } else if input_kind(&n).is_some() && !kept {
+                    let Some(edit) = &o.edit else { return Err(out_err(&at, format!("{} is read-only", id.0))) };
+                    writes::apply(doc, &mut n, edit, given, &format!("{at} (id {})", id.0))?;
+                } else if o.edit.is_some() {
+                    return Err(out_err(&at, format!("{} is not type, an image or a symbol instance", id.0)));
+                } else if !kept {
+                    write(doc, &mut n, o, given, &at, admit)?;
                 }
                 if !run.is_empty() {
                     let nodes = std::mem::take(&mut run);
@@ -1273,18 +1664,20 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                         None => plan.before.insert(id, nodes),
                     };
                 }
-                if !kept {
-                    plan.replace.insert(id, n);
+                if !deleted {
+                    if !kept {
+                        plan.replace.insert(id, n);
+                    }
+                    result.push(id);
                 }
                 prev = Some(id);
-                result.push(id);
             }
             None => {
                 if o.path.is_none() {
                     return Err(out_err(&at, "a new object needs a `path`"));
                 }
                 let mut n = Node::path(doc.alloc_id(), PathData::default(), Appearance::default());
-                write(doc, &mut n, o, &at, admit)?;
+                write(doc, &mut n, o, given, &at, admit)?;
                 result.push(n.id);
                 run.push(n);
             }
@@ -1305,7 +1698,7 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
     if let Some(n) = originals.values().filter(|n| input_kind(n).is_some()).min_by_key(|n| n.id) {
         return Err(out_err(&format!("objects (id {})", n.id.0), "a read-only object was left out"));
     }
-    plan.delete = originals.into_keys().collect();
+    plan.delete.extend(originals.into_keys());
     if let Some(list) = plan.list(None, &doc.layers) {
         doc.layers = list;
     }
@@ -1319,6 +1712,9 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
 pub fn output_geometry(objects: Vec<OutObject>) -> PathData {
     PathData::new(objects.into_iter().filter_map(|o| o.path).flat_map(|p| p.subpaths).collect())
 }
+
+mod picks;
+mod writes;
 
 #[cfg(test)]
 mod tests;

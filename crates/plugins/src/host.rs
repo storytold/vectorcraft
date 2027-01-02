@@ -3,10 +3,13 @@
 //! asked it to stop, and `vc_log` writes a log line (the `progress` permission); `vc_settings_*`
 //! read and write its settings (`settings`) and `vc_cache_*` its cache (`cache`, [`crate::storage`]);
 //! `vc_call` runs a command its manifest's `commandAllowlist` names and `vc_call_result` reads that
-//! command's result (`commands`, through the [`Bridge`] the run is given). A module may import one
-//! only when its manifest gives `api` 2 and lists the import's permission, and the host checks each import when the module is loaded ([`check_imports`], [`check_granted`]):
-//! one it doesn't offer, one with another signature and one the manifest doesn't allow are refused
-//! by name.
+//! command's result (`commands`, through the [`Bridge`] the run is given). From level 8 on,
+//! `vc_file_read` reads the files a person picked for the run (`files.read`, [`crate::picked`]), and
+//! from level 10 on `vc_import_read` reads a range of the file an importer opens (`import.read`). A
+//! module may import one only when its manifest gives at least the import's API level
+//! ([`Import::api`]) and lists its permission, and the host checks each import when the module is
+//! loaded ([`check_imports`], [`check_granted`]): one it doesn't offer, one with another signature
+//! and one the manifest doesn't allow are refused by name.
 //!
 //! Each call's arguments are checked: progress is clamped and passed on only when it changes (with
 //! a known total, to another tenth of a percent; past [`MAX_PROGRESS_REPORTS`], once per
@@ -15,7 +18,8 @@
 //! [`MAX_LOG_READ`]) are capped. Keys and values must lie inside the module's memory, keys must be
 //! [`crate::storage::valid_name`]s, values are capped, and so are each run's storage calls
 //! ([`MAX_STORAGE_CALLS`]) and the bytes they move ([`MAX_STORAGE_BYTES`]). Command calls are capped
-//! per call ([`MAX_CALL_DATA`]) and per run ([`MAX_CALLS`], [`MAX_CALL_BYTES`]). Nothing a module
+//! per call ([`MAX_CALL_DATA`]) and per run ([`MAX_CALLS`], [`MAX_CALL_BYTES`]), and so are file
+//! reads ([`crate::picked::MAX_FILE_READ`], [`crate::picked::MAX_FILE_BYTES`]). Nothing a module
 //! passes can panic the host.
 
 use std::sync::Arc;
@@ -23,7 +27,8 @@ use std::sync::Arc;
 use wasmi::{Caller, Engine, Extern, ExternType, Linker, Module, StoreLimits, ValType};
 
 use crate::manifest::Manifest;
-use crate::permissions::{self, PROGRESS_API, Permission};
+use crate::permissions::{self, FILES_API, IMPORT_PARTS_API, PROGRESS_API, Permission};
+use crate::picked::{FILE_SLICE, MAX_FILE_BYTES, MAX_FILE_READ, PickedFiles};
 use crate::storage::{self, Meter, Storage, StorageError};
 use crate::{Error, Result};
 
@@ -97,6 +102,10 @@ pub const MAX_STORAGE_CALLS: usize = 10_000;
 /// pass it returns [`STORAGE_BUDGET`].
 pub const MAX_STORAGE_BYTES: usize = 1 << 30;
 
+/// Bytes a storage call reads or writes for each instruction it costs the run, counted as for
+/// [`MAX_STORAGE_BYTES`]: the 1 GiB a run may move costs 16,777,216 instructions.
+pub const STORAGE_BYTES_PER_FUEL: u64 = 64;
+
 /// What `vc_call` returns: the command ran, and `vc_call_result` reads its result.
 pub const CALL_OK: i32 = 0;
 /// What `vc_call` or `vc_call_result` returns: the id, the arguments or the buffer doesn't lie
@@ -139,6 +148,22 @@ pub const MAX_CALL_BYTES: usize = 64 << 20;
 /// result: [`MAX_CALLS`] calls cost a fifth of a filter's usual budget.
 pub const CALL_FUEL: u64 = 10_000;
 
+/// What `vc_file_read` returns: the run was given no file with that handle, or the plug-in was
+/// removed or replaced since the run began. `vc_import_read` returns it outside `vc_run`.
+pub const FILE_BAD_HANDLE: i32 = -1;
+/// What `vc_file_read` and `vc_import_read` return: the buffer doesn't lie inside the module's memory.
+pub const FILE_OUTSIDE_MEMORY: i32 = -2;
+/// What `vc_file_read` and `vc_import_read` return: the buffer is larger than
+/// [`crate::picked::MAX_FILE_READ`].
+pub const FILE_TOO_LARGE: i32 = -3;
+/// What `vc_file_read` and `vc_import_read` return: the offset is negative.
+pub const FILE_BAD_OFFSET: i32 = -4;
+/// What `vc_file_read` returns: the read would take the run past
+/// [`crate::picked::MAX_FILE_BYTES`]; nothing was read.
+pub const FILE_BUDGET: i32 = -5;
+/// What `vc_file_read` returns: reading the file failed, or it no longer holds the bytes asked for.
+pub const FILE_FAILED: i32 = -6;
+
 /// Why a command a plug-in called with `vc_call` didn't run, or failed: the code `vc_call` returns
 /// and the reason, which the run's error gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,7 +188,45 @@ impl std::fmt::Display for CallPending {
 
 impl wasmi::errors::HostError for CallPending {}
 
-/// One host import: its name, its type and the permission it needs.
+/// What `vc_import_read` pauses the run with, for the host to read the range ([`Run::part`]) from the
+/// file, which the store doesn't hold.
+#[derive(Debug)]
+pub(crate) struct PartPending;
+
+impl std::fmt::Display for PartPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("vc_import_read")
+    }
+}
+
+impl wasmi::errors::HostError for PartPending {}
+
+/// A range of the file being opened that `vc_import_read` asked for, checked against the file's size
+/// and the module's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+    /// Where it starts in the file.
+    pub(crate) at: u64,
+    /// Where its bytes go in the module's memory.
+    pub(crate) out: usize,
+    /// Its bytes, at least 1 and at most [`MAX_FILE_READ`].
+    pub(crate) len: usize,
+}
+
+/// What a storage call or a file read ends the run with when the instructions it may take can't pay
+/// for its bytes ([`STORAGE_BYTES_PER_FUEL`]); the host reports why ([`Run::storage_stop`]).
+#[derive(Debug)]
+pub(crate) struct StorageStop;
+
+impl std::fmt::Display for StorageStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("storage call")
+    }
+}
+
+impl wasmi::errors::HostError for StorageStop {}
+
+/// One host import: its name, its type, and the permission and plug-in API level it needs.
 pub struct Import {
     pub name: &'static str,
     params: &'static [ValType],
@@ -171,16 +234,19 @@ pub struct Import {
     /// Its type as WebAssembly text writes it.
     pub signature: &'static str,
     pub permission: Permission,
+    /// The lowest plug-in API level whose modules may import it.
+    pub api: u32,
 }
 
 const I32: ValType = ValType::I32;
 
-/// An import that takes `params` i32 arguments and returns an i32.
+/// An import of API level 2 that takes `params` i32 arguments and returns an i32.
 const fn storage_import(name: &'static str, params: &'static [ValType], signature: &'static str, permission: Permission) -> Import {
-    Import { name, params, results: &[I32], signature, permission }
+    Import { name, params, results: &[I32], signature, permission, api: PROGRESS_API }
 }
 
-/// The host imports of API level 2, in module [`MODULE`]. With `progress`:
+/// The host imports, in module [`MODULE`]: all of API level 2 but `vc_file_read`, which is of level
+/// 8, and `vc_import_read`, which is of level 10. With `progress`:
 ///
 /// - `vc_progress(done: i64, total: i64)`: `done` of `total` steps are finished (`total` 0 or less:
 ///   not known). Negative values count as 0 and `done` is clamped to `total`;
@@ -212,21 +278,39 @@ const fn storage_import(name: &'static str, params: &'static [ValType], signatur
 /// - `vc_call_result(out, out_cap) -> i32`: the length of the last successful call's result (JSON),
 ///   copied to `out` when it fits in `out_cap` (nothing is copied otherwise), or
 ///   [`CALL_NO_RESULT`].
-pub const IMPORTS: [Import; 11] = [
+///
+/// With `files.read`, for a file a person picked for the run ([`crate::picked`]):
+///
+/// - `vc_file_read(handle: i32, offset: i64, out: i32, out_cap: i32) -> i32`: copies the file's
+///   bytes from `offset` on into the `out_cap` bytes at `out` → how many it copied: `out_cap`, or
+///   fewer at the end of the file (0 from its end on). A read that fails returns
+///   [`FILE_BAD_HANDLE`], [`FILE_OUTSIDE_MEMORY`], [`FILE_TOO_LARGE`], [`FILE_BAD_OFFSET`],
+///   [`FILE_BUDGET`] or [`FILE_FAILED`].
+///
+/// With `import.read`, for an importer whose manifest sets `readsParts`:
+///
+/// - `vc_import_read(offset: i64, out: i32, out_cap: i32) -> i32`: copies the bytes from `offset` on
+///   of the file being opened into the `out_cap` bytes at `out` → how many it copied, as
+///   `vc_file_read` does. A call with bad arguments returns [`FILE_BAD_HANDLE`],
+///   [`FILE_OUTSIDE_MEMORY`], [`FILE_TOO_LARGE`] or [`FILE_BAD_OFFSET`]. A file that can't be read any
+///   further ends the run.
+pub const IMPORTS: [Import; 13] = [
     Import {
         name: "vc_progress",
         params: &[ValType::I64, ValType::I64],
         results: &[],
         signature: "(param i64 i64)",
         permission: Permission::Progress,
+        api: PROGRESS_API,
     },
-    Import { name: "vc_cancelled", params: &[], results: &[I32], signature: "(result i32)", permission: Permission::Progress },
+    Import { name: "vc_cancelled", params: &[], results: &[I32], signature: "(result i32)", permission: Permission::Progress, api: PROGRESS_API },
     Import {
         name: "vc_log",
         params: &[I32, I32, I32],
         results: &[I32],
         signature: "(param i32 i32 i32) (result i32)",
         permission: Permission::Progress,
+        api: PROGRESS_API,
     },
     storage_import("vc_settings_get", &[I32, I32, I32, I32], "(param i32 i32 i32 i32) (result i32)", Permission::Settings),
     storage_import("vc_settings_set", &[I32, I32, I32, I32], "(param i32 i32 i32 i32) (result i32)", Permission::Settings),
@@ -236,7 +320,26 @@ pub const IMPORTS: [Import; 11] = [
     storage_import("vc_cache_clear", &[I32, I32], "(param i32 i32) (result i32)", Permission::Cache),
     storage_import("vc_call", &[I32, I32, I32, I32], "(param i32 i32 i32 i32) (result i32)", Permission::Commands),
     storage_import("vc_call_result", &[I32, I32], "(param i32 i32) (result i32)", Permission::Commands),
+    Import {
+        name: "vc_file_read",
+        params: &[I32, ValType::I64, I32, I32],
+        results: &[I32],
+        signature: "(param i32 i64 i32 i32) (result i32)",
+        permission: Permission::FilesRead,
+        api: FILES_API,
+    },
+    Import {
+        name: IMPORT_READ,
+        params: &[ValType::I64, I32, I32],
+        results: &[I32],
+        signature: "(param i64 i32 i32) (result i32)",
+        permission: Permission::ImportRead,
+        api: IMPORT_PARTS_API,
+    },
 ];
+
+/// The host import that reads a range of the file being opened.
+const IMPORT_READ: &str = "vc_import_read";
 
 /// Which of a plug-in's stores a storage import reads or writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +389,7 @@ impl LogLevel {
         }
     }
 
-    fn log_level(self) -> log::Level {
+    pub(crate) fn log_level(self) -> log::Level {
         match self {
             LogLevel::Error => log::Level::Error,
             LogLevel::Warn => log::Level::Warn,
@@ -319,7 +422,10 @@ pub struct Report {
 }
 
 /// The limit a run past its wall-clock deadline exceeded ([`Error::Limit`]).
-pub(crate) const TIME_BUDGET: &str = "time budget";
+pub const TIME_BUDGET: &str = "time budget";
+
+/// The limit a run that used up its instructions (fuel) exceeded ([`Error::Limit`]).
+pub const INSTRUCTION_BUDGET: &str = "instruction budget";
 
 /// When a run must stop: a deadline on the monotonic clock (`web_time::Instant`, the page's
 /// `performance.now()` in the web build).
@@ -333,8 +439,19 @@ impl Deadline {
         Self { at: web_time::Instant::now() + std::time::Duration::from_millis(wall_time_ms) }
     }
 
+    /// The deadline of one tool event or one event handler, `wall_time_ms` from now. In a test build a
+    /// budget above 0 lasts at least `steady::EVENT_WALL_TIME_MS`.
+    pub(crate) fn of_event(wall_time_ms: u64) -> Self {
+        #[cfg(any(test, feature = "test-steady"))]
+        let wall_time_ms = crate::steady::event_wall_time_ms(wall_time_ms);
+        Self::new(wall_time_ms)
+    }
+
     pub(crate) fn passed(&self) -> bool {
-        web_time::Instant::now() >= self.at
+        let now = web_time::Instant::now();
+        #[cfg(any(test, feature = "test-steady"))]
+        let now = now + crate::steady::time_passed();
+        now >= self.at
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -365,6 +482,27 @@ pub(crate) struct Run {
     storage: Option<Arc<dyn Storage>>,
     storage_calls: usize,
     storage_bytes: usize,
+    /// The instructions of the call's budget not yet handed to the store, which storage calls also
+    /// pay from; the host keeps it up to date around each slice.
+    pub(crate) fuel_left: u64,
+    /// Bytes storage reads copied into the module's memory beyond the bytes the storage counted for
+    /// them, such as a settings value answered from memory; they cost instructions at the same rate.
+    copied_bytes: u64,
+    /// Instructions the last storage call or file read cost ([`STORAGE_BYTES_PER_FUEL`]), still to
+    /// be taken.
+    fuel_owed: u64,
+    /// Why the call ends after a storage call or a file read: the instruction budget when it needed
+    /// more instructions than it could take, or the deadline or Cancel, checked before a storage call
+    /// takes from [`Run::fuel_left`], between the parts of a file read, and after every one of either.
+    pub(crate) storage_stop: Option<Error>,
+    /// The files a person picked for the run ([`Run::give_files`]), and the bytes it read of them.
+    files: Option<Arc<PickedFiles>>,
+    file_bytes: usize,
+    /// The size of the file `vc_import_read` reads, from `vc_run` on of an importer that reads its file
+    /// in parts ([`Run::give_import`]).
+    import_size: Option<u64>,
+    /// The range `vc_import_read` paused the run for.
+    pub(crate) part: Option<Part>,
     /// The commands `vc_call` may run (the manifest's `commandAllowlist`), once the module has
     /// loaded and when the run has something to run them ([`Run::allow_calls`]); `None` otherwise.
     allowed: Option<Vec<String>>,
@@ -395,6 +533,14 @@ impl Run {
             storage: None,
             storage_calls: 0,
             storage_bytes: 0,
+            fuel_left: 0,
+            copied_bytes: 0,
+            fuel_owed: 0,
+            storage_stop: None,
+            files: None,
+            file_bytes: 0,
+            import_size: None,
+            part: None,
             allowed: None,
             calls: 0,
             call_bytes: 0,
@@ -414,6 +560,79 @@ impl Run {
     /// From now on, `vc_call` runs the commands in `allowed`.
     pub(crate) fn allow_calls(&mut self, allowed: Vec<String>) {
         self.allowed = Some(allowed);
+    }
+
+    /// From now on, `vc_file_read` reads `files`.
+    pub(crate) fn give_files(&mut self, files: Arc<PickedFiles>) {
+        self.files = Some(files);
+    }
+
+    /// From now on, `vc_import_read` reads a file of `size` bytes.
+    pub(crate) fn give_import(&mut self, size: u64) {
+        self.import_size = Some(size);
+    }
+
+    /// `vc_import_read`: checks the read of the bytes from `offset` on of the file being opened into the
+    /// `out_cap` bytes at `out` of the module's memory, which holds `memory` bytes, and keeps it for the
+    /// host to make ([`Run::part`]) → what the import returns when there is nothing to read.
+    fn import_read(&mut self, memory: usize, offset: i64, out: (usize, usize)) -> std::result::Result<(), i32> {
+        let size = self.import_size.ok_or(FILE_BAD_HANDLE)?;
+        if out.1 > MAX_FILE_READ {
+            return Err(FILE_TOO_LARGE);
+        }
+        if out.0.checked_add(out.1).is_none_or(|end| end > memory) {
+            return Err(FILE_OUTSIDE_MEMORY);
+        }
+        let at = u64::try_from(offset).map_err(|_| FILE_BAD_OFFSET)?;
+        let len = usize::try_from(size.saturating_sub(at)).unwrap_or(usize::MAX).min(out.1);
+        if len == 0 {
+            return Err(0);
+        }
+        self.part = Some(Part { at, out: out.0, len });
+        Ok(())
+    }
+
+    /// `vc_file_read`: copies the bytes from `offset` on of the picked file with handle `handle` into
+    /// the `out_cap` bytes at `out` in `memory` → how many. Everything is checked before the file is
+    /// read, and the bytes cost one instruction for each whole [`STORAGE_BYTES_PER_FUEL`], counted
+    /// over the run. The store holds `held` instructions; a read they and [`Run::fuel_left`] can't
+    /// pay for, and one that meets the deadline or Cancel, sets [`Run::storage_stop`].
+    fn file_read(&mut self, memory: &mut [u8], handle: i32, offset: i64, out: (usize, usize), held: u64) -> i32 {
+        // A plug-in removed or replaced while it runs reads nothing more.
+        let installed = |files: &PickedFiles| crate::registry::get(&self.id).is_some_and(|p| p.serial() == files.serial());
+        let Some(files) = self.files.clone().filter(|f| installed(f)) else { return FILE_BAD_HANDLE };
+        let Some(file) = files.get(handle) else { return FILE_BAD_HANDLE };
+        if out.1 > MAX_FILE_READ {
+            return FILE_TOO_LARGE;
+        }
+        let Some(buffer) = out.0.checked_add(out.1).and_then(|end| memory.get_mut(out.0..end)) else { return FILE_OUTSIDE_MEMORY };
+        let Ok(offset) = u64::try_from(offset) else { return FILE_BAD_OFFSET };
+        let there = usize::try_from(file.size().saturating_sub(offset)).unwrap_or(usize::MAX);
+        let len = there.min(buffer.len());
+        if len > MAX_FILE_BYTES.saturating_sub(self.file_bytes) {
+            return FILE_BUDGET;
+        }
+        let before = self.file_bytes as u64 / STORAGE_BYTES_PER_FUEL;
+        let owed = (self.file_bytes + len) as u64 / STORAGE_BYTES_PER_FUEL - before;
+        if owed > held.saturating_add(self.fuel_left) {
+            self.storage_stop = Some(Error::Limit(INSTRUCTION_BUDGET.into()));
+            return FILE_BUDGET;
+        }
+        self.file_bytes += len;
+        self.fuel_owed = owed;
+        let mut at = offset;
+        for part in buffer.get_mut(..len).unwrap_or_default().chunks_mut(FILE_SLICE) {
+            // [`pay_storage`] ends the run with the same reasons after the last part.
+            if self.deadline.passed() || vectorcraft_doc::cancel::is_cancelled() {
+                return FILE_FAILED;
+            }
+            if file.read_at(at, part).is_err() {
+                return FILE_FAILED;
+            }
+            at += part.len() as u64;
+        }
+        // At most MAX_FILE_READ, which an i32 holds.
+        i32::try_from(len).unwrap_or(FILE_TOO_LARGE)
     }
 
     /// Records the run's first failed call, `e`, and returns `code`.
@@ -527,16 +746,48 @@ impl Run {
     /// Makes one storage call with `call`, on the plug-in's storage and a [`Meter`] holding the
     /// run's storage bytes left, and counts the call and the bytes it read and wrote → the code for
     /// a run that has used up its calls or has no storage, else what `call` returns.
-    fn metered<T>(&mut self, call: impl FnOnce(&dyn Storage, &mut Meter) -> std::result::Result<T, StorageError>) -> std::result::Result<T, i32> {
+    ///
+    /// The run's storage bytes cost one instruction for each whole [`STORAGE_BYTES_PER_FUEL`]
+    /// bytes, counted over the run, so splitting a transfer into calls costs the same. The meter
+    /// also holds no more bytes than the `held` instructions in the store pay for, with
+    /// [`Run::fuel_left`] too while the deadline and Cancel have not come ([`Meter::gated`]), so
+    /// the call stops before a read or write they can't pay for; one the storage bytes left would
+    /// allow sets [`Run::storage_stop`]. What the call costs goes to [`Run::fuel_owed`].
+    fn metered<T>(
+        &mut self,
+        held: u64,
+        call: impl FnOnce(&dyn Storage, &mut Meter) -> std::result::Result<T, StorageError>,
+    ) -> std::result::Result<T, i32> {
         if self.storage_calls >= MAX_STORAGE_CALLS {
             return Err(STORAGE_BUDGET);
         }
         self.storage_calls += 1;
         let Some(store) = self.storage.clone() else { return Err(STORAGE_UNAVAILABLE) };
-        let mut meter = Meter::new(MAX_STORAGE_BYTES.saturating_sub(self.storage_bytes) as u64);
+        let before = self.storage_bytes as u64;
+        let by_bytes = MAX_STORAGE_BYTES.saturating_sub(self.storage_bytes) as u64;
+        // Bytes up to the end of the last whole unit `fuel` instructions pay for.
+        let by_fuel = |fuel: u64| {
+            let units = (before / STORAGE_BYTES_PER_FUEL).saturating_add(fuel).saturating_add(1);
+            units.saturating_mul(STORAGE_BYTES_PER_FUEL).saturating_sub(before).saturating_sub(1)
+        };
+        // Bytes past what the store's fuel pays for are read or written only before the deadline
+        // and Cancel, as the host hands out the rest of the budget only then.
+        let left = by_bytes.min(by_fuel(held.saturating_add(self.fuel_left)));
+        let mut meter = Meter::gated(left, by_fuel(held), self.deadline.at);
         let done = call(store.as_ref(), &mut meter);
         // What the call read before it failed counts too.
         self.storage_bytes = self.storage_bytes.saturating_add(usize::try_from(meter.used()).unwrap_or(usize::MAX));
+        self.fuel_owed = (self.storage_bytes as u64 / STORAGE_BYTES_PER_FUEL).saturating_sub(before / STORAGE_BYTES_PER_FUEL);
+        // A read or write the run's storage bytes alone allow was refused for its instructions, or
+        // for the deadline or Cancel.
+        let refused = meter.refused();
+        if matches!(done, Err(StorageError::Budget)) && refused > 0 && refused <= by_bytes.saturating_sub(meter.used()) {
+            self.storage_stop = Some(match meter.stopped() {
+                Some(storage::Gate::Cancel) => Error::Cancelled,
+                Some(storage::Gate::Deadline) => Error::Limit(TIME_BUDGET.into()),
+                None => Error::Limit(INSTRUCTION_BUDGET.into()),
+            });
+        }
         done.map_err(|e| storage_code(&e))
     }
 
@@ -549,8 +800,8 @@ impl Run {
     }
 
     /// `vc_settings_get` and `vc_cache_read`: copies the value of the key at `name` into the
-    /// `out_cap` bytes at `out` when it fits → its length.
-    fn storage_read(&mut self, area: Area, memory: &mut [u8], name: (usize, usize), out: (usize, usize)) -> i32 {
+    /// `out_cap` bytes at `out` when it fits → its length. The store holds `held` instructions.
+    fn storage_read(&mut self, area: Area, memory: &mut [u8], name: (usize, usize), out: (usize, usize), held: u64) -> i32 {
         let key = match Self::storage_name(memory, name.0, name.1) {
             Ok(key) => key,
             Err(code) => return code,
@@ -559,7 +810,8 @@ impl Run {
             return STORAGE_OUTSIDE_MEMORY;
         }
         // The storage counts what it read whether or not the value fits the buffer.
-        let got = self.metered(|store, meter| match area {
+        let counted = self.storage_bytes;
+        let got = self.metered(held, |store, meter| match area {
             Area::Settings => store.setting(&key, meter),
             Area::Cache => store.cache_entry(&key, meter),
         });
@@ -573,12 +825,18 @@ impl Run {
             && let Some(dest) = memory.get_mut(out.0..out.0 + value.len())
         {
             dest.copy_from_slice(&value);
+            // Bytes copied that the storage didn't count, counted over the run like the others.
+            let uncounted = (value.len() as u64).saturating_sub(self.storage_bytes.saturating_sub(counted) as u64);
+            let before = self.copied_bytes / STORAGE_BYTES_PER_FUEL;
+            self.copied_bytes = self.copied_bytes.saturating_add(uncounted);
+            self.fuel_owed = self.fuel_owed.saturating_add(self.copied_bytes / STORAGE_BYTES_PER_FUEL - before);
         }
         len
     }
 
-    /// `vc_settings_set` and `vc_cache_write`: sets the key at `name` to the `value` bytes.
-    fn storage_write(&mut self, area: Area, memory: &[u8], name: (usize, usize), value: (usize, usize)) -> i32 {
+    /// `vc_settings_set` and `vc_cache_write`: sets the key at `name` to the `value` bytes. The
+    /// store holds `held` instructions.
+    fn storage_write(&mut self, area: Area, memory: &[u8], name: (usize, usize), value: (usize, usize), held: u64) -> i32 {
         let key = match Self::storage_name(memory, name.0, name.1) {
             Ok(key) => key,
             Err(code) => return code,
@@ -587,7 +845,7 @@ impl Run {
         if bytes.len() > area.max_value() {
             return STORAGE_FULL;
         }
-        let written = self.metered(|store, meter| match area {
+        let written = self.metered(held, |store, meter| match area {
             Area::Settings => store.set_setting(&key, bytes, meter),
             Area::Cache => store.set_cache_entry(&key, bytes, meter),
         });
@@ -595,8 +853,8 @@ impl Run {
     }
 
     /// `vc_settings_delete` and `vc_cache_clear`: removes the key at `name`, or with `vc_cache_clear`
-    /// and a `name` of no bytes, every cache entry.
-    fn storage_remove(&mut self, area: Area, memory: &[u8], name: (usize, usize)) -> i32 {
+    /// and a `name` of no bytes, every cache entry. The store holds `held` instructions.
+    fn storage_remove(&mut self, area: Area, memory: &[u8], name: (usize, usize), held: u64) -> i32 {
         let key = match (area, name.1) {
             (Area::Cache, 0) => None,
             _ => match Self::storage_name(memory, name.0, name.1) {
@@ -604,7 +862,7 @@ impl Run {
                 Err(code) => return code,
             },
         };
-        let removed = self.metered(|store, meter| match (area, key) {
+        let removed = self.metered(held, |store, meter| match (area, key) {
             (Area::Settings, Some(key)) => store.delete_setting(&key, meter),
             (Area::Cache, Some(key)) => store.remove_cache_entry(&key),
             (_, None) => store.clear_cache().map(|_| true),
@@ -616,7 +874,7 @@ impl Run {
         }
     }
 
-    fn progress(&mut self, done: i64, total: i64) {
+    pub(crate) fn progress(&mut self, done: i64, total: i64) {
         let total = u64::try_from(total).unwrap_or(0);
         let done = u64::try_from(done).unwrap_or(0);
         let done = if total > 0 { done.min(total) } else { done };
@@ -638,12 +896,12 @@ impl Run {
         vectorcraft_doc::cancel::progress(done, total, PROGRESS_STEP);
     }
 
-    fn cancelled(&self) -> i32 {
+    pub(crate) fn cancelled(&self) -> i32 {
         i32::from(vectorcraft_doc::cancel::is_cancelled() || self.deadline.passed())
     }
 
     /// Writes the `len` bytes at `ptr` in `memory` as a line of `level` → what `vc_log` returns.
-    fn log(&mut self, level: i32, memory: &[u8], ptr: usize, len: usize) -> i32 {
+    pub(crate) fn log(&mut self, level: i32, memory: &[u8], ptr: usize, len: usize) -> i32 {
         let Some(level) = LogLevel::from_code(level) else { return LOG_BAD_LEVEL };
         let Some(bytes) = ptr.checked_add(len).and_then(|end| memory.get(ptr..end)) else { return LOG_OUTSIDE_MEMORY };
         if self.report.truncated {
@@ -700,6 +958,35 @@ fn memory_and_host<'a>(caller: &'a mut Caller<'_, Host>) -> Option<(&'a mut [u8]
     Some(memory.data_and_store_mut(caller))
 }
 
+/// Takes what the last storage call or file read cost ([`Run::fuel_owed`]) from the `held` instructions in the
+/// store, then from [`Run::fuel_left`]. A call that needed more instructions than those, or that
+/// ended after the deadline or Cancel (checked in that order, as after a `vc_call`), ends the run
+/// with [`StorageStop`] and the reason in [`Run::storage_stop`].
+fn pay_storage(caller: &mut Caller<'_, Host>, held: u64) -> std::result::Result<(), wasmi::Error> {
+    let run = &mut caller.data_mut().run;
+    let owed = std::mem::take(&mut run.fuel_owed);
+    if run.storage_stop.is_none() {
+        run.storage_stop = if owed > held.saturating_add(run.fuel_left) {
+            Some(Error::Limit(INSTRUCTION_BUDGET.into()))
+        } else if run.deadline.passed() {
+            Some(Error::Limit(TIME_BUDGET.into()))
+        } else if vectorcraft_doc::cancel::is_cancelled() {
+            Some(Error::Cancelled)
+        } else {
+            None
+        };
+    }
+    if run.storage_stop.is_some() {
+        return Err(wasmi::Error::host(StorageStop));
+    }
+    let from_store = owed.min(held);
+    run.fuel_left = run.fuel_left.saturating_sub(owed - from_store);
+    if from_store > 0 {
+        caller.set_fuel(held - from_store)?;
+    }
+    Ok(())
+}
+
 /// An i32 argument as the unsigned offset or length it stands for.
 fn offset(v: i32) -> usize {
     v as u32 as usize
@@ -726,18 +1013,61 @@ pub(crate) fn linker(engine: &Engine, granted: &[Permission]) -> Linker<Host> {
         if !granted.contains(&permission) {
             continue;
         }
-        let _ = linker.func_wrap(MODULE, get, move |mut caller: Caller<'_, Host>, key: i32, key_len: i32, out: i32, out_cap: i32| -> i32 {
-            let Some((data, host)) = memory_and_host(&mut caller) else { return STORAGE_OUTSIDE_MEMORY };
-            host.run.storage_read(area, data, (offset(key), offset(key_len)), (offset(out), offset(out_cap)))
-        });
-        let _ = linker.func_wrap(MODULE, set, move |mut caller: Caller<'_, Host>, key: i32, key_len: i32, value: i32, value_len: i32| -> i32 {
-            let Some((data, host)) = memory_and_host(&mut caller) else { return STORAGE_OUTSIDE_MEMORY };
-            host.run.storage_write(area, data, (offset(key), offset(key_len)), (offset(value), offset(value_len)))
-        });
-        let _ = linker.func_wrap(MODULE, remove, move |mut caller: Caller<'_, Host>, key: i32, key_len: i32| -> i32 {
-            let Some((data, host)) = memory_and_host(&mut caller) else { return STORAGE_OUTSIDE_MEMORY };
-            host.run.storage_remove(area, data, (offset(key), offset(key_len)))
-        });
+        // A storage call pays for its bytes before it returns ([`pay_storage`]).
+        let _ = linker.func_wrap(
+            MODULE,
+            get,
+            move |mut caller: Caller<'_, Host>, key: i32, key_len: i32, out: i32, out_cap: i32| -> std::result::Result<i32, wasmi::Error> {
+                let held = caller.get_fuel().unwrap_or(0);
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(STORAGE_OUTSIDE_MEMORY) };
+                let code = host.run.storage_read(area, data, (offset(key), offset(key_len)), (offset(out), offset(out_cap)), held);
+                pay_storage(&mut caller, held).map(|()| code)
+            },
+        );
+        let _ = linker.func_wrap(
+            MODULE,
+            set,
+            move |mut caller: Caller<'_, Host>, key: i32, key_len: i32, value: i32, value_len: i32| -> std::result::Result<i32, wasmi::Error> {
+                let held = caller.get_fuel().unwrap_or(0);
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(STORAGE_OUTSIDE_MEMORY) };
+                let code = host.run.storage_write(area, data, (offset(key), offset(key_len)), (offset(value), offset(value_len)), held);
+                pay_storage(&mut caller, held).map(|()| code)
+            },
+        );
+        let _ =
+            linker.func_wrap(MODULE, remove, move |mut caller: Caller<'_, Host>, key: i32, key_len: i32| -> std::result::Result<i32, wasmi::Error> {
+                let held = caller.get_fuel().unwrap_or(0);
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(STORAGE_OUTSIDE_MEMORY) };
+                let code = host.run.storage_remove(area, data, (offset(key), offset(key_len)), held);
+                pay_storage(&mut caller, held).map(|()| code)
+            });
+    }
+    if granted.contains(&Permission::FilesRead) {
+        let _ = linker.func_wrap(
+            MODULE,
+            "vc_file_read",
+            |mut caller: Caller<'_, Host>, handle: i32, from: i64, out: i32, out_cap: i32| -> std::result::Result<i32, wasmi::Error> {
+                let held = caller.get_fuel().unwrap_or(0);
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(FILE_OUTSIDE_MEMORY) };
+                let code = host.run.file_read(data, handle, from, (offset(out), offset(out_cap)), held);
+                pay_storage(&mut caller, held).map(|()| code)
+            },
+        );
+    }
+    if granted.contains(&Permission::ImportRead) {
+        // A read of bytes that are there pauses the run: the host makes it from the file the run was
+        // given ([`crate::Plugin::run_parts`]), and resumes the run with the count.
+        let _ = linker.func_wrap(
+            MODULE,
+            IMPORT_READ,
+            |mut caller: Caller<'_, Host>, from: i64, out: i32, out_cap: i32| -> std::result::Result<i32, wasmi::Error> {
+                let Some((data, host)) = memory_and_host(&mut caller) else { return Ok(FILE_OUTSIDE_MEMORY) };
+                match host.run.import_read(data.len(), from, (offset(out), offset(out_cap))) {
+                    Ok(()) => Err(wasmi::Error::host(PartPending)),
+                    Err(code) => Ok(code),
+                }
+            },
+        );
     }
     if granted.contains(&Permission::Commands) {
         // A call that can be made pauses the run: the host makes it with what the run was given to
@@ -770,7 +1100,7 @@ pub(crate) fn check_imports(module: &Module) -> Result<Vec<&'static Import>> {
         let (from, name) = (permissions::display_text(imp.module(), 64), permissions::display_text(imp.name(), 64));
         let Some(host) = offered else {
             return Err(Error::Abi(format!(
-                "the module imports `{from}.{name}`, which the host doesn't offer: a plug-in may import only the `env.vc_*` functions that docs/plugins.md lists (plug-in API level 2), and no WASI, files or network"
+                "the module imports `{from}.{name}`, which the host doesn't offer: a plug-in may import only the `env.vc_*` functions that docs/plugins.md lists (from plug-in API level 2 on), and no WASI, file system or network"
             )));
         };
         match imp.ty() {
@@ -784,15 +1114,22 @@ pub(crate) fn check_imports(module: &Module) -> Result<Vec<&'static Import>> {
     Ok(found)
 }
 
-/// Checks that `manifest` allows the host imports `imports`: `api` 2 and each import's permission.
-/// The error names the first import it doesn't allow.
+/// Checks that `manifest` allows the host imports `imports`: each import's API level and permission.
+/// The error names the first import it doesn't allow. A module imports `vc_import_read` when its
+/// manifest sets `readsParts`, and only then: it would otherwise see nothing of its file, or be handed
+/// all of it as well.
 pub(crate) fn check_granted(manifest: &Manifest, imports: &[&Import]) -> Result<()> {
+    if manifest.reads_parts != imports.iter().any(|i| i.name == IMPORT_READ) {
+        return Err(Error::Abi(format!(
+            "an importer whose manifest sets `readsParts` imports `env.{IMPORT_READ}`, and only such an importer does (plug-in API level {IMPORT_PARTS_API})"
+        )));
+    }
     let granted = manifest.permissions();
-    match imports.iter().find(|i| manifest.api < PROGRESS_API || !granted.contains(&i.permission)) {
+    match imports.iter().find(|i| manifest.api < i.api || !granted.contains(&i.permission)) {
         Some(import) => {
-            let (name, permission) = (import.name, import.permission.name());
+            let (name, permission, api) = (import.name, import.permission.name(), import.api);
             Err(Error::Abi(format!(
-                "the module imports `env.{name}`, which a plug-in may use only at plug-in API level {PROGRESS_API} (`api` {PROGRESS_API}) and with the permission `{permission}`"
+                "the module imports `env.{name}`, which a plug-in may use only at plug-in API level {api} (`api` {api}) and with the permission `{permission}`"
             )))
         }
         None => Ok(()),

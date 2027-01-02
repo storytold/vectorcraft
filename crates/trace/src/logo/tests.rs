@@ -1,8 +1,8 @@
 //! End-to-end tests: synthetic logos made in code, with known geometry, traced and measured.
 
 use crate::{Method, Mode, Raster, TraceError, TraceParams, TraceResult, trace_within};
+use craft_geom::Point;
 use kurbo::{ParamCurve, Shape};
-use vectorcraft_geom::Point;
 
 /// A soft, anti-aliased render of `shade` (`Some(colour)` where the shape is), supersampled `ss × ss`
 /// and blurred by `blur` pixels, on a transparent background.
@@ -632,9 +632,12 @@ fn a_large_odd_sized_image_never_overshoots_its_edges() {
 fn a_hostile_palette_is_bounded_and_near_duplicates_merge() {
     let img = render(64, 64, 0.7, |x, y| ((x - 32.0).hypot(y - 32.0) <= 20.0).then_some(RED));
     let many: Vec<String> = std::iter::once("#d22832".to_string()).chain((1..200_000u32).map(|i| format!("#{:06x}", i * 37 % 0xfffff0))).collect();
-    let started = std::time::Instant::now();
+    let named = many.len();
+    super::pipeline::NAMED_COMPARISONS.with(|n| n.set(0));
     let res = trace_within(&img, &TraceParams { logo_colors: many, ..logo_params() }, 100_000);
-    assert!(started.elapsed().as_secs() < 20, "palette handling took {:?}", started.elapsed());
+    // Each named color is compared with the ten or fewer kept so far, not with every one before it.
+    let comparisons = super::pipeline::NAMED_COMPARISONS.with(|n| n.get());
+    assert!(comparisons <= 10 * named, "{comparisons} comparisons for {named} named colors");
     if let Ok(r) = res {
         assert!(r.palette.len() <= 11);
     }
@@ -660,6 +663,316 @@ fn a_small_accent_colour_is_not_lost() {
     let res = trace(&img, &logo_params());
     assert!(res.paths.iter().any(|p| near(p.color, RED, 12)), "palette {:?}", res.palette);
     assert!(res.paths.iter().any(|p| near(p.color, BLUE, 12)));
+}
+
+const YELLOW: [u8; 3] = [250, 215, 60];
+/// Halfway from [`RED`] to [`YELLOW`].
+const ORANGE: [u8; 3] = [230, 128, 55];
+const GREEN: [u8; 3] = [20, 140, 70];
+
+/// Two solid discs, red and yellow, and to their right three rings `wide` pixels wide, orange, green
+/// and blue, on `ground`.
+fn discs_and_thin_rings(ground: [u8; 3], wide: f64) -> Raster {
+    render(200, 130, 0.0, |x, y| {
+        let ring = |r: f64| ((x - 140.0).hypot(y - 65.0) - r).abs() <= wide / 2.0;
+        Some(if (x - 35.0).hypot(y - 35.0) <= 24.0 {
+            RED
+        } else if (x - 35.0).hypot(y - 95.0) <= 24.0 {
+            YELLOW
+        } else if ring(50.0) {
+            ORANGE
+        } else if ring(35.0) {
+            GREEN
+        } else if ring(20.0) {
+            BLUE
+        } else {
+            ground
+        })
+    })
+}
+
+/// How much of the ring of radius `r` in [`discs_and_thin_rings`] is painted within `tol` of `color`.
+fn ring_share(res: &TraceResult, r: f64, color: [u8; 3], tol: i32) -> f64 {
+    let on = |k: &i32| {
+        let a = f64::from(*k).to_radians();
+        top_color(res, Point::new(140.0 + r * a.cos(), 65.0 + r * a.sin())).is_some_and(|c| near(c, color, tol))
+    };
+    (0..360).filter(on).count() as f64 / 360.0
+}
+
+/// A ring under three pixels wide has no uniform 3 × 3 neighborhood, so its color gets no vote among
+/// the solid ones. It is painted in its own color, also when that is a blend of two solid colors
+/// elsewhere in the image.
+#[test]
+fn thin_rings_beside_solid_art_keep_their_colors() {
+    for ground in [[255, 255, 255], [24, 28, 48]] {
+        for wide in [1.6, 2.4] {
+            let res = trace(&discs_and_thin_rings(ground, wide), &crate::preset("Flat Logo").unwrap());
+            for (r, color) in [(50.0, ORANGE), (35.0, GREEN), (20.0, BLUE)] {
+                let share = ring_share(&res, r, color, 24);
+                // The faint pixels of a thinner ring go in part to the solid colors it blends.
+                let least = if wide < 2.0 { 0.5 } else { 0.9 };
+                assert!(share > least, "{color:?}, {wide} wide on {ground:?}: {share:.2} of the ring; palette {:?}", res.palette);
+            }
+        }
+    }
+}
+
+/// The same rings keep their colors through a JPEG, and add no others.
+#[test]
+fn thin_rings_in_a_jpeg_keep_their_colors() {
+    for quality in [90, 75] {
+        let img = crate::tests::through_jpeg(&discs_and_thin_rings([255, 255, 255], 2.4), quality);
+        let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+        for (r, color) in [(50.0, ORANGE), (35.0, GREEN), (20.0, BLUE)] {
+            let share = ring_share(&res, r, color, 60);
+            assert!(share > 0.5, "{color:?} at quality {quality}: {share:.2} of the ring; palette {:?}", res.palette);
+        }
+        assert!(res.palette.len() <= 6, "quality {quality}: palette {:?}", res.palette);
+    }
+}
+
+/// Soft edges between solid colors, thin strokes of a color that is also solid, faint where they are
+/// under a pixel wide, the rims that sharpening leaves, and the speckle of a JPEG are no colors of
+/// their own.
+#[test]
+fn edges_faint_strokes_and_jpeg_speckle_add_no_color() {
+    let art = |blur| {
+        render(200, 130, blur, |x, y| {
+            Some(if (x - 60.0).hypot(y - 65.0) <= 40.0 {
+                if x < 60.0 { RED } else { YELLOW }
+            } else if (x - 140.0).hypot(y - 65.0) <= 30.0 {
+                BLUE
+            } else if (y - 14.0 - 0.06 * x).abs() <= 0.35 || (y - 112.0 + 0.04 * x).abs() <= 0.8 {
+                RED
+            } else {
+                [255, 255, 255]
+            })
+        })
+    };
+    let jpeg = |quality| crate::tests::through_jpeg(&art(0.0), quality);
+    // Sharpening leaves a darker rim inside each edge.
+    let (soft, softer) = (art(0.8), art(2.0));
+    let sharpen = |(a, b): (&u8, &u8)| a.saturating_add(a.saturating_sub(*b) / 2).saturating_sub(b.saturating_sub(*a) / 2);
+    let sharp = Raster::new(200, 130, soft.rgba.iter().zip(&softer.rgba).map(sharpen).collect()).unwrap();
+    // Most JPEGs keep one hue for each two by two pixels.
+    let plain = art(0.0);
+    let luma = |p: &[u8]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
+    let smeared = Raster::from_fn(200, 130, |x, y| {
+        let at = |x: u32, y: u32| &plain.rgba[4 * (y * 200 + x) as usize..][..3];
+        let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| at(x / 2 * 2 + dx, y / 2 * 2 + dy));
+        let channel = |k: usize| luma(at(x, y)) + four.iter().map(|p| f64::from(p[k]) - luma(p)).sum::<f64>() / 4.0;
+        let [r, g, b] = [0, 1, 2].map(|k| channel(k).round().clamp(0.0, 255.0) as u8);
+        [r, g, b, 255]
+    });
+    let halved = |quality| crate::tests::through_jpeg(&smeared, quality);
+    let cases = [
+        ("clean", art(0.0)),
+        ("soft", soft),
+        ("sharpened", sharp),
+        ("quality 75", jpeg(75)),
+        ("quality 40", jpeg(40)),
+        ("half the hue, quality 90", halved(90)),
+        ("half the hue, quality 75", halved(75)),
+    ];
+    for (name, img) in cases {
+        let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+        let inks: Vec<[u8; 3]> = res.palette.iter().copied().filter(|c| c.iter().any(|&v| v < 245)).collect();
+        assert_eq!(inks.len(), 3, "{name}: palette {:?}", res.palette);
+    }
+}
+
+/// A hairline between two fills, a gap narrower than a pixel, close stripes, and stems smoothed for a
+/// screen's subpixels leave blends and tints of the solid colors, and no color of their own.
+#[test]
+fn hairlines_gaps_and_subpixel_stems_add_no_color() {
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    let outline = |wide: f64| {
+        render(200, 130, 0.0, |x, y| {
+            let d = (x - 60.0).hypot(y - 65.0) - 40.0;
+            Some(if d.abs() <= wide / 2.0 || (x > 150.0 && y < 60.0) {
+                BLACK
+            } else if d < 0.0 {
+                YELLOW
+            } else {
+                WHITE
+            })
+        })
+    };
+    let gap = render(200, 130, 0.0, |x, y| {
+        let d = x - 100.0 - 0.05 * y;
+        Some(if d.abs() <= 0.3 || x < 20.0 {
+            WHITE
+        } else if d < 0.0 {
+            RED
+        } else {
+            BLUE
+        })
+    });
+    let stripes = render(200, 130, 0.0, |x, y| {
+        let striped = x < 100.0 && (20.0..110.0).contains(&y);
+        Some(match x.rem_euclid(3.0) {
+            _ if x > 120.0 && y < 50.0 => RED,
+            _ if x > 120.0 && y > 80.0 => BLUE,
+            r if striped && r < 0.8 => RED,
+            r if striped && (1.5..2.3).contains(&r) => BLUE,
+            _ => WHITE,
+        })
+    });
+    // Each channel of a pixel sees the stems a third of a pixel from the next channel.
+    let stems = |shift: f64| {
+        render(200, 130, 0.0, move |x, y| {
+            let x = x + shift;
+            let stem = (10.0..140.0).contains(&x) && (20.0..110.0).contains(&y) && x.rem_euclid(7.33) < 1.5;
+            Some(if stem || (x > 150.0 && y > 40.0) { BLACK } else { WHITE })
+        })
+    };
+    let (r, g, b) = (stems(-1.0 / 3.0), stems(0.0), stems(1.0 / 3.0));
+    let subpixel = Raster::from_fn(200, 130, |x, y| {
+        let i = 4 * (y * 200 + x) as usize;
+        [r.rgba[i], g.rgba[i + 1], b.rgba[i + 2], 255]
+    });
+    let cases: [(&str, Raster, &[[u8; 3]]); 5] = [
+        ("half a pixel of outline", outline(0.5), &[BLACK, YELLOW]),
+        ("one pixel of outline", outline(1.0), &[BLACK, YELLOW]),
+        ("gap", gap, &[RED, BLUE]),
+        ("stripes", stripes, &[RED, BLUE]),
+        ("subpixel stems", subpixel, &[BLACK]),
+    ];
+    for (name, img, inks) in cases {
+        let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+        let strays: Vec<_> = res.palette.iter().filter(|c| **c != WHITE && !inks.iter().any(|k| near(**c, *k, 12))).collect();
+        assert!(strays.is_empty(), "{name}: {strays:?} in {:?}", res.palette);
+    }
+}
+
+/// Lines one pixel wide with hard edges are traced, in their color, along their whole length.
+#[test]
+fn hard_edged_lines_a_pixel_wide_keep_their_color() {
+    let img = Raster::from_fn(200, 200, |x, y| match (x, y) {
+        (20..90, 20..90) => [0, 0, 0, 255],
+        (20..140, 110 | 134 | 158 | 182) => [GREEN[0], GREEN[1], GREEN[2], 255],
+        _ => [255; 4],
+    });
+    let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+    for y in [110.5, 134.5, 158.5, 182.5] {
+        let on = (22..138).filter(|x| top_color(&res, Point::new(f64::from(*x) + 0.5, y)).is_some_and(|c| near(c, GREEN, 12))).count();
+        assert!(on > 110, "{on} of 116 pixels at {y}; palette {:?}", res.palette);
+    }
+}
+
+/// Two close oranges become one color between them. Thin red arcs beside the discs get their color, and
+/// the discs stay orange, although red and yellow mix to an orange that is nearer theirs.
+#[test]
+fn a_flat_area_is_no_mix_with_a_thin_color() {
+    const GROUND: [u8; 3] = [245, 176, 62];
+    const ORANGES: [[u8; 3]; 2] = [[237, 109, 48], [203, 108, 34]];
+    const ARC: [u8; 3] = [219, 13, 39];
+    let center = |i: usize| (32.0 + 45.0 * (i % 4) as f64, if i < 4 { 35.0 } else { 95.0 });
+    let img = render(200, 130, 0.0, |x, y| {
+        // The disc within `wider` pixels.
+        let on = |wider: f64| (0..8).find(|&i| (x - center(i).0).hypot(y - center(i).1) <= [15.0, 8.0][i % 2] + wider);
+        Some(on(0.0).map(|i| ORANGES[i % 2]).or(on(2.0).filter(|&i| y > center(i).1).map(|_| ARC)).unwrap_or(GROUND))
+    });
+    let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+    assert!(res.palette.len() == 3 && res.palette.iter().any(|c| near(*c, ARC, 24)), "palette {:?}", res.palette);
+    for i in 0..8 {
+        let (x, y) = center(i);
+        // The middle, and the last whole pixels of the disc on the side without an arc.
+        for up in [0.0, [15.0, 8.0][i % 2] - 1.2] {
+            let color = top_color(&res, Point::new(x, y - up)).unwrap();
+            assert!(near(color, ORANGES[i % 2], 40), "disc {i} is {color:?} {up} above its middle; palette {:?}", res.palette);
+        }
+    }
+}
+
+/// Thin dark red rings in an uneven image get their color, and a speckled disc well away from them stays
+/// one color, although white and the dark red mix to the lighter spot in its middle.
+#[test]
+fn a_speckled_area_away_from_a_thin_color_is_no_mix_with_it() {
+    const SKIN: [u8; 3] = [226, 186, 176];
+    const SPOT: [u8; 3] = [216, 193, 191];
+    const DARK: [u8; 3] = [98, 6, 0];
+    let plain = render(200, 130, 0.0, |x, y| {
+        let (disc, ring) = ((x - 45.0).hypot(y - 65.0), (x - 145.0).hypot(y - 65.0));
+        Some(match () {
+            () if disc <= 8.0 => SPOT,
+            () if disc <= 36.0 => SKIN,
+            () if [20.0, 32.0, 44.0].iter().any(|r| (ring - r).abs() <= 1.2) => DARK,
+            () => WHITE,
+        })
+    });
+    let img = Raster::from_fn(200, 130, |x, y| {
+        let at = 4 * (y * 200 + x) as usize;
+        let [r, g, b] = [0, 1, 2].map(|k| plain.rgba[at + k].saturating_sub(3 * ((x + y) % 2) as u8));
+        [r, g, b, 255]
+    });
+    let res = trace(&img, &crate::preset("Flat Logo").unwrap());
+    assert!(res.palette.iter().any(|c| near(*c, DARK, 24)), "palette {:?}", res.palette);
+    for (x, y) in [(45.5, 65.5), (41.5, 65.5), (45.5, 70.5), (45.5, 45.5), (20.5, 65.5)] {
+        let color = top_color(&res, Point::new(x, y)).unwrap();
+        assert!(near(color, SKIN, 12), "{color:?} at {x}, {y}; palette {:?}", res.palette);
+    }
+}
+
+/// Where a red area touches a yellow one in a JPEG, a thin orange ring elsewhere leaves no orange line
+/// between them, although the two mix to orange there.
+#[test]
+fn an_edge_between_solid_colors_gets_no_thin_color_in_a_jpeg() {
+    let art = render(200, 130, 0.0, |x, y| {
+        let ring = (x - 150.0).hypot(y - 65.0);
+        Some(match () {
+            () if (10.0..90.0).contains(&x) && (15.0..115.0).contains(&y) => [YELLOW, RED][usize::from(x + 0.2 * y < 63.0)],
+            () if [15.0, 25.0, 35.0].iter().any(|r| (ring - r).abs() <= 1.2) => ORANGE,
+            () => WHITE,
+        })
+    });
+    for quality in [90, 75] {
+        let res = trace(&crate::tests::through_jpeg(&art, quality), &crate::preset("Flat Logo").unwrap());
+        assert!(res.palette.iter().any(|c| near(*c, ORANGE, 24)), "quality {quality}: palette {:?}", res.palette);
+        let orange = |y: i32| {
+            let y = f64::from(y) + 0.5;
+            (-30..30).any(|k| top_color(&res, Point::new(63.0 - 0.2 * y + f64::from(k) / 10.0, y)).is_some_and(|c| near(c, ORANGE, 24)))
+        };
+        let rows = (20..110).filter(|y| orange(*y)).count();
+        assert!(rows < 9, "quality {quality}: orange in {rows} of 90 rows; palette {:?}", res.palette);
+    }
+}
+
+/// Thin colors fill the palette up to the number of colors asked for, and no further.
+#[test]
+fn thin_colors_stay_within_the_colors_setting() {
+    let img = discs_and_thin_rings([255, 255, 255], 2.4);
+    for (colors, inks) in [(3, 3), (8, 5)] {
+        let res = trace(&img, &TraceParams { colors, ..logo_params() });
+        assert_eq!(res.palette.iter().filter(|c| c.iter().any(|&v| v < 245)).count(), inks, "{colors} colors: {:?}", res.palette);
+    }
+}
+
+/// Without any blended pixels, a disc is as smooth beside small squares and a line a pixel wide, whose
+/// colors are both found after the solid ones, as it is alone.
+#[test]
+fn a_hard_edged_disc_stays_smooth_beside_small_colors_and_thin_lines() {
+    let disc = |small: bool, line: bool| {
+        let img = Raster::from_fn(300, 300, |x, y| {
+            let d = (f64::from(x) + 0.5 - 40.0).hypot(f64::from(y) + 0.5 - 50.0);
+            let c = match (x, y) {
+                _ if d <= 28.0 => RED,
+                (80..110, 20..25) if small && x % 10 < 5 => BLUE,
+                (75..115, 85) if line => GREEN,
+                _ => [255; 3],
+            };
+            [c[0], c[1], c[2], 255]
+        });
+        let res = trace(&img, &TraceParams { ignore_white: true, ..logo_params() });
+        let red = res.paths.iter().find(|p| near(p.color, RED, 12)).unwrap();
+        (red.path.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>(), res.palette)
+    };
+    let (alone, _) = disc(false, false);
+    let (beside, palette) = disc(true, true);
+    assert!(palette.iter().any(|p| near(*p, BLUE, 12)), "{palette:?}");
+    assert_eq!(beside, alone);
 }
 
 #[test]
@@ -966,6 +1279,248 @@ fn a_gray_between_black_and_white_is_one_shape() {
     }
 }
 
+/// Flat Logo with the black of the tests below, `gray` and white named exactly.
+fn black_gray_white(gray: [u8; 3]) -> TraceParams {
+    let logo_colors = vec!["#040403".into(), format!("#{:02X}{:02X}{:02X}", gray[0], gray[1], gray[2]), "#FFFFFF".into()];
+    TraceParams { logo_colors, ..logo_params() }
+}
+
+/// A black disc and a gray square on white, blurred by 1 to 3 pixels: the edge pixels around the
+/// disc as light as the gray read as blends of black and white, so the gray is one shape (the
+/// square) and no gray lines the disc, with the colors found or named. A light gray (230) blurred by
+/// 1.5 pixels leaves at most 4 slivers of up to 3 pixels, touching the disc's edge at no more than 4
+/// of 192 samples. At a blur of 3 pixels, with the colors named, a gray of 128 is still one shape, a
+/// gray of 200 leaves 4 slivers of no area, and a light gray leaves at most 8 slivers, touching the
+/// disc's edge at no more than 4 of 192 samples. (Without named colors, an image blurred by 3 pixels
+/// traces without its gray.)
+#[test]
+fn blurred_black_edges_beside_gray_leave_no_gray_slivers() {
+    const INK: [u8; 3] = [4, 4, 3];
+    for gray in [[230u8, 230, 230], [200, 200, 200], [128, 128, 128]] {
+        for blur in [1.0, 1.5, 2.0, 3.0] {
+            let img = render(120, 60, blur, |x, y| {
+                Some(if (x - 30.0).hypot(y - 30.0) <= 20.0 {
+                    INK
+                } else if (60.0..=110.0).contains(&x) && (10.0..=50.0).contains(&y) {
+                    gray
+                } else {
+                    WHITE
+                })
+            });
+            for by_name in [false, true] {
+                if !by_name && blur > 2.0 {
+                    continue;
+                }
+                let res = trace(&img, &if by_name { black_gray_white(gray) } else { logo_params() });
+                let what = format!("gray {}, blur {blur}, named {by_name}", gray[0]);
+                let paths: Vec<_> = res.paths.iter().map(|t| (t.color, t.pixels)).collect();
+                assert_eq!(top_color(&res, Point::new(85.0, 30.0)), Some(gray), "{what}: the square; {paths:?}");
+                let mut rim = 0;
+                for r in [19.0, 20.0, 21.0] {
+                    for k in 0..64 {
+                        let a = f64::from(k) * std::f64::consts::TAU / 64.0;
+                        if top_color(&res, Point::new(30.0 + r * a.cos(), 30.0 + r * a.sin())) == Some(gray) {
+                            rim += 1;
+                        }
+                    }
+                }
+                let mut grays: Vec<_> = res.paths.iter().filter(|t| t.color == gray).map(|t| t.pixels).collect();
+                grays.sort_unstable();
+                grays.pop();
+                match (gray[0], blur == 3.0) {
+                    (230, false) if blur == 1.5 => {
+                        assert!(grays.len() <= 4 && grays.iter().all(|&n| n <= 3), "{what}: slivers {grays:?}");
+                        assert!(rim <= 4, "{what}: {rim} of 192 samples along the disc's edge traced gray");
+                    }
+                    (230, true) => {
+                        assert!(grays.len() <= 8, "{what}: {} slivers; {paths:?}", grays.len());
+                        assert!(rim <= 4, "{what}: {rim} of 192 samples along the disc's edge traced gray");
+                    }
+                    (200, true) => {
+                        assert!(grays.len() <= 4 && grays.iter().all(|&n| n == 0), "{what}: slivers {grays:?}");
+                        assert_eq!(rim, 0, "{what}: samples along the disc's edge traced gray");
+                    }
+                    _ => {
+                        assert!(grays.is_empty(), "{what}: slivers {grays:?}; {paths:?}");
+                        assert_eq!(rim, 0, "{what}: samples along the disc's edge traced gray");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A soft-edged gray band lying along a black disc traces as black and white, with at most one of
+/// every 16 samples traced gray, when it is 2 to 4 pixels wide and blurred by 1.5 or 2 pixels, 2 or
+/// 3 pixels wide and blurred by 3 pixels, or 2 pixels wide and blurred by 1 pixel: its pixels are
+/// reached from the disc and from the white through pixels that keep getting darker and lighter, as
+/// across a blurred black-to-white edge. A band 8 pixels wide keeps at least half of its gray at
+/// blurs of 1 to 3 pixels. The bands 3 and 4 pixels wide of the three grays, blurred by 1 pixel,
+/// keep about 60 of their 336 samples gray, and those 4 pixels wide, blurred by 3 pixels, about 39
+/// of 192. With sharp edges every band stays gray, and with edges blurred by 0.6 pixels a band 3 to
+/// 8 pixels wide keeps at least 4 of every 5 samples gray, and the bands 2 to 4 pixels wide of the
+/// three grays keep about 306 of their 432 samples gray: beside a sharp edge, a path that comes to a
+/// pixel of the gray stops there.
+#[test]
+fn a_soft_gray_band_along_black_traces_as_black_and_white() {
+    const INK: [u8; 3] = [4, 4, 3];
+    // The samples traced gray over the three grays: of the bands 2 to 4 pixels wide blurred by 0.6
+    // pixels, of the bands 3 and 4 pixels wide blurred by 1 pixel, and of the bands 4 pixels wide
+    // blurred by 3 pixels.
+    let (mut nearly_sharp, mut blur_one, mut blur_three) = (0, 0, 0);
+    for gray in [[230u8, 230, 230], [200, 200, 200], [128, 128, 128]] {
+        for blur in [0.0, 0.6, 1.0, 1.5, 2.0, 3.0] {
+            for wide in [2u8, 3, 4, 8] {
+                let img = render(120, 60, blur, |x, y| {
+                    Some(if (x - 25.0).hypot(y - 28.0) <= 18.0 {
+                        INK
+                    } else if (40.0..43.0 + f64::from(wide)).contains(&x) && (20.0..36.0).contains(&y) {
+                        gray
+                    } else {
+                        WHITE
+                    })
+                });
+                let res = trace(&img, &black_gray_white(gray));
+                // The band's samples: 16 rows of its `wide` columns outside the disc.
+                let kept = (0..wide)
+                    .flat_map(|c| (20..36).map(move |y| Point::new(43.5 + f64::from(c), f64::from(y) + 0.5)))
+                    .filter(|&at| top_color(&res, at) == Some(gray))
+                    .count();
+                let all = 16 * usize::from(wide);
+                let what = format!("gray {}, blur {blur}, {wide} px band: {kept} of {all} samples traced gray", gray[0]);
+                let lost = if blur == 1.0 {
+                    wide <= 2
+                } else if blur == 3.0 {
+                    wide <= 3
+                } else {
+                    wide <= 4
+                };
+                if blur == 0.0 {
+                    assert_eq!(kept, all, "{what}");
+                } else if blur == 0.6 {
+                    if wide >= 3 {
+                        assert!(5 * kept >= 4 * all, "{what}");
+                    }
+                    if wide <= 4 {
+                        nearly_sharp += kept;
+                    }
+                } else if lost {
+                    assert!(16 * kept <= all, "{what}");
+                } else if wide == 8 {
+                    assert!(2 * kept >= all, "{what}");
+                } else if blur == 1.0 {
+                    blur_one += kept;
+                } else if blur == 3.0 {
+                    blur_three += kept;
+                }
+            }
+        }
+    }
+    assert!((300..=312).contains(&nearly_sharp), "bands 2 to 4 px wide blurred by 0.6 px: {nearly_sharp} of 432 samples traced gray");
+    assert!((56..=64).contains(&blur_one), "bands 3 and 4 px wide blurred by 1 px: {blur_one} of 336 samples traced gray");
+    assert!((36..=42).contains(&blur_three), "bands 4 px wide blurred by 3 px: {blur_three} of 192 samples traced gray");
+}
+
+/// A gray band 3 or 4 pixels wide along a black disc, with edges blurred by 0.6 pixels and a flat
+/// square of the same gray elsewhere, keeps at least 4 of every 5 samples gray when the gray is named
+/// 6 or 12 levels lighter or darker than the band's color, as it does when the gray is named exactly:
+/// the pixels of the square's color count as pixels of the gray.
+#[test]
+fn a_gray_band_along_black_keeps_its_gray_when_named_some_levels_off_its_flat_areas() {
+    const INK: [u8; 3] = [4, 4, 3];
+    for gray in [230u8, 200, 128] {
+        for off in [-12i16, -6, 6, 12] {
+            let Ok(named) = u8::try_from(i16::from(gray) + off) else { continue };
+            for wide in [3u8, 4] {
+                let img = render(120, 60, 0.6, |x, y| {
+                    let band = (40.0..43.0 + f64::from(wide)).contains(&x) && (20.0..36.0).contains(&y);
+                    let square = (80.0..110.0).contains(&x) && (15.0..45.0).contains(&y);
+                    Some(if (x - 25.0).hypot(y - 28.0) <= 18.0 {
+                        INK
+                    } else if band || square {
+                        [gray; 3]
+                    } else {
+                        WHITE
+                    })
+                });
+                let res = trace(&img, &black_gray_white([named; 3]));
+                let kept = (0..wide)
+                    .flat_map(|c| (20..36).map(move |y| Point::new(43.5 + f64::from(c), f64::from(y) + 0.5)))
+                    .filter(|&at| top_color(&res, at) == Some([named; 3]))
+                    .count();
+                let all = 16 * usize::from(wide);
+                assert!(5 * kept >= 4 * all, "gray {gray} named {named}, {wide} px band: {kept} of {all} samples traced gray");
+                assert_eq!(top_color(&res, Point::new(95.0, 30.0)), Some([named; 3]), "gray {gray} named {named}: the square");
+            }
+        }
+    }
+}
+
+/// A soft-edged gray spoke two or three pixels wide running straight out of a black disc, blurred
+/// by 1 or 1.5 pixels, loses 3 or 4 of its 16 samples nearest the disc and keeps the rest. Blurred
+/// by 2 pixels, a spoke three pixels wide loses 2 or 3 of them, and one two pixels wide traces as
+/// black and white along its whole length.
+#[test]
+fn a_soft_gray_spoke_loses_a_few_pixels_where_it_meets_black() {
+    const INK: [u8; 3] = [4, 4, 3];
+    for gray in [[230u8, 230, 230], [128, 128, 128]] {
+        for blur in [1.0, 1.5, 2.0] {
+            for wide in [2.0, 3.0] {
+                let img = render(120, 60, blur, |x, y| {
+                    Some(if (x - 25.0).hypot(y - 28.0) <= 18.0 {
+                        INK
+                    } else if (38.0..90.0).contains(&x) && (27.0..27.0 + wide).contains(&y) {
+                        gray
+                    } else {
+                        WHITE
+                    })
+                });
+                let res = trace(&img, &black_gray_white(gray));
+                let at = |x: i32| Point::new(f64::from(x) + 0.5, 27.0 + wide / 2.0);
+                let near = (44..60).filter(|&x| top_color(&res, at(x)) == Some(gray)).count();
+                let far = (60..86).filter(|&x| top_color(&res, at(x)) == Some(gray)).count();
+                let what = format!("gray {}, blur {blur}, {wide} px spoke", gray[0]);
+                if blur == 2.0 && wide == 2.0 {
+                    assert_eq!(near + far, 0, "{what}: {near} and {far} samples traced gray");
+                    continue;
+                }
+                let kept = if blur == 2.0 { 13..=14 } else { 12..=13 };
+                assert!(kept.contains(&near), "{what}: {near} of the 16 samples nearest the disc traced gray");
+                assert_eq!(far, 26, "{what}: the rest of the spoke");
+            }
+        }
+    }
+}
+
+/// A soft-edged light gray stroke 2 pixels wide beside a black disc, blurred by 1.5 pixels: 2
+/// pixels from the disc it keeps about 10 of its 34 samples gray, 4 pixels away about 25, and 6 or
+/// 8 pixels away all of them.
+#[test]
+fn a_soft_gray_stroke_near_black_loses_gray_by_its_distance() {
+    const INK: [u8; 3] = [4, 4, 3];
+    const GRAY: [u8; 3] = [230, 230, 230];
+    for gap in [2, 4, 6, 8] {
+        let x0 = 43.0 + f64::from(gap);
+        let img = render(120, 60, 1.5, |x, y| {
+            Some(if (x - 25.0).hypot(y - 28.0) <= 18.0 {
+                INK
+            } else if (x0..x0 + 2.0).contains(&x) && (8.0..50.0).contains(&y) {
+                GRAY
+            } else {
+                WHITE
+            })
+        });
+        let res = trace(&img, &black_gray_white(GRAY));
+        let kept = (12..46).filter(|&y| top_color(&res, Point::new(x0 + 1.0, f64::from(y) + 0.5)) == Some(GRAY)).count();
+        let what = format!("{gap} px from the disc: {kept} of 34 samples traced gray");
+        match gap {
+            2 => assert!((7..=13).contains(&kept), "{what}"),
+            4 => assert!((22..=28).contains(&kept), "{what}"),
+            _ => assert_eq!(kept, 34, "{what}"),
+        }
+    }
+}
+
 /// A one-pixel gray line between flat black and flat white, with the three colors named, stays a
 /// gray line along its whole length, beside a black disc whose edge pixels are as light as the gray.
 #[test]
@@ -1155,6 +1710,38 @@ fn a_noisy_hard_edged_gray_between_black_and_white_is_one_shape() {
             let a = f64::from(k) * std::f64::consts::TAU / 16.0;
             let at = Point::new(30.0 + 20.0 * a.cos(), 30.0 + 20.0 * a.sin());
             assert_ne!(top_color(&res, at), Some(GRAY), "named {named}: the disc's edge at {at:?}; {paths:?}");
+        }
+    }
+}
+
+#[test]
+fn a_disc_on_a_gray_panel_on_a_paler_ground_has_no_slivers_of_the_ground() {
+    // The panel's gray lies on the line from the ground's gray to the disc's charcoal, so the disc's
+    // edge pixels are also a mix of the ground and the disc.
+    let (ground, panel, disc) = ([240, 240, 240], [200, 200, 200], [60, 60, 60]);
+    for blur in [0.0, 0.7] {
+        let grays = render(150, 150, blur, move |x, y| {
+            let (cx, cy) = (x.clamp(35.0, 115.0), y.clamp(35.0, 115.0));
+            Some(if (x - 75.0).hypot(y - 75.0) < 30.0 {
+                disc
+            } else if (20.0..130.0).contains(&x) && (20.0..130.0).contains(&y) && (x - cx).hypot(y - cy) < 15.0 {
+                panel
+            } else {
+                ground
+            })
+        });
+        for named in [false, true] {
+            let logo_colors = if named { vec!["#F0F0F0".into(), "#C8C8C8".into(), "#3C3C3C".into()] } else { Vec::new() };
+            let res = trace(&grays, &TraceParams { logo_colors, ..logo_params() });
+            let paths: Vec<_> = res.paths.iter().map(|t| (t.color, t.pixels)).collect();
+            assert_eq!(res.paths.len(), 3, "blur {blur}, named {named}: one path per color; {paths:?}");
+            for k in 0..16 {
+                let a = f64::from(k) * std::f64::consts::TAU / 16.0;
+                let at = Point::new(75.0 + 31.0 * a.cos(), 75.0 + 31.0 * a.sin());
+                assert_eq!(top_color(&res, at), Some(panel), "blur {blur}, named {named}: beside the disc at {at:?}");
+            }
+            assert_eq!(top_color(&res, Point::new(8.0, 75.0)), Some(ground), "blur {blur}, named {named}: the ground");
+            assert_eq!(top_color(&res, Point::new(75.0, 75.0)), Some(disc), "blur {blur}, named {named}: the disc");
         }
     }
 }

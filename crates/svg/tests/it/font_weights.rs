@@ -1,8 +1,8 @@
 //! Font weights in SVG and CSS: every style is written with its numeric weight (Semibold 600,
 //! Light 300, Black 900…; Bold as `bold`), and SVG import reads the numbers back to the same face.
 
+use craft_geom::Point;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_svg::{CssOptions, ExportOptions, css_rules, export, import};
 use vectorcraft_text::FontDb;
 

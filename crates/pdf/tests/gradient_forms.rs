@@ -6,9 +6,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, ColorMode, Document, Knockout, Node, OpacityMask};
-use vectorcraft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_pdf::{PdfOptions, export, import};
 use vectorcraft_testkit::raster::{assert_similar, render_artboard};
 
@@ -102,11 +102,10 @@ fn gradients_in_forms_keep_their_position_when_read_back() {
     }
 }
 
-/// Layer form bounds stay page-sized after translation, without extra imported clipping groups.
+/// A layer's form keeps the bounds of its art on the page after translation, without extra imported
+/// clipping groups.
 #[test]
-fn translated_layer_forms_cover_the_paper_in_their_new_space() {
-    // The layer-box repair added upstream must move with the gradient fix's form transform.
-    // A local-space paper box would otherwise introduce a clipping group on import.
+fn translated_layer_forms_bound_their_art_in_page_space() {
     for origin in [Point::ORIGIN, Point::new(125.0, -80.0), Point::new(-250.0, 450.0)] {
         let (d, mut opts) = fixture(Form::Layer, GradientKind::Radial, ColorMode::Rgb, origin);
         opts.settings.compression.compress_text = false;
@@ -119,7 +118,7 @@ fn translated_layer_forms_cover_the_paper_in_their_new_space() {
                 form.split("/BBox[").nth(1).unwrap().split(']').next().unwrap().split_ascii_whitespace().map(|v| v.parse().unwrap()).collect()
             })
             .collect();
-        assert_eq!(boxes, [vec![0.0, 0.0, 120.0, 180.0]], "{origin:?}: the layer covers exactly the page");
+        assert_eq!(boxes, [vec![10.0, 110.0, 70.0, 170.0]], "{origin:?}: the box is the art's, y up from the page's bottom");
         let back = import(&bytes).unwrap();
         let children = back.layers[0].children().unwrap();
         assert_eq!(children.len(), 1);
@@ -159,6 +158,7 @@ mod quartz {
     }
 
     /// Quartz places RGB and CMYK radial centres, edges and masks with their translated art.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn quartz_keeps_off_centre_radials_in_transparency_and_layer_forms() {
         for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
@@ -179,6 +179,7 @@ mod quartz {
     }
 
     /// Quartz retains the linear ramp's direction inside forms on a translated artboard.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn quartz_keeps_linear_gradient_directions_in_forms() {
         for form in FORMS.into_iter().filter(|f| !matches!(f, Form::Mask | Form::Knockout)) {
@@ -190,6 +191,7 @@ mod quartz {
     }
 
     /// A gradient's stop-opacity mask remains aligned with its colour through nested forms.
+    // test-lint: allow never-run macOS only; CI runs tests on Linux and FreeBSD
     #[test]
     fn quartz_keeps_gradient_stop_opacity_aligned_inside_nested_forms() {
         let (mut d, opts) = fixture(Form::Nested, GradientKind::Radial, ColorMode::Rgb, Point::ORIGIN);

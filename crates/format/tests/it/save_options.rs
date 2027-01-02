@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use craft_geom::path::{Anchor, PathData, SubPath};
+use craft_geom::{Affine, Point};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::links::LinkInfo;
@@ -13,8 +15,6 @@ use vectorcraft_doc::{
 use vectorcraft_format::{
     ICC_MIME, MAX_PRECISION, PRETTY_MAX_BYTES, PRETTY_MAX_OBJECTS, SaveOptions, load, load_file, pdf_content, save_file, save_with,
 };
-use vectorcraft_geom::path::{Anchor, PathData, SubPath};
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 fn json_of(bytes: &[u8]) -> Value {
@@ -57,7 +57,9 @@ fn include_linked_files_keeps_the_files_bytes() {
     // Only the preview loaded (the file was never found): the preview is all there is to write.
     let mut missing = linked_doc();
     let preview = Arc::new(vec![9, 9]);
-    missing.images.insert("k".into(), ImageBlob { mime: "image/png".into(), bytes: preview.clone(), proxy: Some(preview) });
+    missing
+        .images
+        .insert("k".into(), ImageBlob { mime: "image/png".into(), bytes: preview.clone(), proxy: Some(preview), file_font: Default::default() });
     let out = save_with(&missing, &SaveOptions { include_linked: true, ..SaveOptions::default() }).unwrap();
     assert_eq!(json_of(&out)["images"]["k"]["proxy"], true);
 }
@@ -199,6 +201,14 @@ fn the_limit_is_on_the_version_written() {
 }
 
 #[test]
+fn compressed_files_never_choose_pretty_json() {
+    let d = paths_doc(1, 4);
+    assert!(SaveOptions::default().pretty_fits(&d));
+    let compressed = SaveOptions { compress: true, ..SaveOptions::default() };
+    assert!(!compressed.pretty_fits(&d));
+}
+
+#[test]
 fn art_outside_the_layers_counts_too() {
     // Generated art kept in a symbol: one instance-sized document, a symbol full of anchors.
     let mut d = paths_doc(1, 4);
@@ -291,7 +301,7 @@ fn precision_rounds_the_paths_objects_keep_besides_their_own() {
     d.insert(Some(layer), 1, Node::new(id, NodeKind::Blend { children: keys, spec: Box::new(blend) })).unwrap();
     let envelope = NodeKind::Envelope {
         content: vec![Arc::new(precise_path(&mut d, 1.0, 1.0))],
-        kind: Box::new(EnvelopeKind::TopObject { path: path(), corners: None }),
+        kind: Box::new(EnvelopeKind::TopObject { path: path(), corners: None, axes: None }),
         fidelity: 50.0,
         editing: false,
         options: Default::default(),

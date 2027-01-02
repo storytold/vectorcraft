@@ -17,7 +17,10 @@ runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 command: vectorcraft
 finish-args:
-  # The shared updater inspects and updates this installation via flatpak-spawn --host.
+  # Install language packs in the same font store as FontCraft.
+  - --filesystem=xdg-data/craft-fonts:create
+  # The shared updater inspects and updates this installation via flatpak-spawn --host, and
+  # `vectorcraft-cli mcp` opens the closed app through it.
   - --talk-name=org.freedesktop.Flatpak
   - --filesystem=xdg-data/ArtCraft/versions:ro
   # X11 shared memory (MIT-SHM). Without it the X11 fallback is slow or fails.
@@ -49,7 +52,7 @@ finish-args:
   # to a sandbox: it exposes /usr/share/fonts and ~/.local/share/fonts, and nothing else. Without
   # this the font list holds none of the activated families, while native apps see them.
   - --filesystem=~/.fonts:ro
-  # Deliberately not granted: home/host filesystem access beyond the read-only folders above.
+  # Deliberately not granted: home/host filesystem access beyond the folders above.
 # The release runner's flatpak-builder has no eu-strip (elfutils), which its debuginfo pass runs
 # on cups-client's unstripped tools, in whichever module comes first after they're installed. The
 # app's own binaries come from the release tarball, already stripped.
@@ -110,6 +113,9 @@ modules:
       # Already has the release's version and date substituted by package.sh.
       - install -Dm644 share/metainfo/ai.storyteller.vectorcraft.metainfo.xml /app/share/metainfo/ai.storyteller.vectorcraft.metainfo.xml
       - mkdir -p /app/share/icons /app/share/doc && cp -R share/icons/hicolor /app/share/icons/ && cp -R share/doc/vectorcraft /app/share/doc/
+      # The fonts the programs read from ../share/vectorcraft/fonts beside their folder (stable
+      # builds; nightly programs compile their fonts in).
+      - if [ -d share/vectorcraft/fonts ]; then mkdir -p /app/share/vectorcraft && cp -R share/vectorcraft/fonts /app/share/vectorcraft/; fi
     sources:
       - type: dir
         path: stage

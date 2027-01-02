@@ -1,50 +1,27 @@
-use super::{BezPath, Color32, Node, NodeKind, PathEl, Point, Pos2, Shape, Stroke, SymbolBoxes, VectorcraftApp, Xf, pos2};
+use craft_geom::{BezPath, Point};
+use egui::Color32;
+use vectorcraft_doc::{Node, NodeBoxes, NodeKind};
+pub(super) use vectorcraft_tools::marks::ViewHides;
+use vectorcraft_tools::marks::{is_linked, over_limit, overlay_points};
 
-pub(super) fn to_screen_path(bp: &BezPath, xf: &Xf) -> Vec<Vec<Pos2>> {
-    // Flatten for drawing: a polyline per subpath (tolerance ~0.25 screen px).
-    let mut out: Vec<Vec<Pos2>> = vec![];
-    let a = xf.affine();
-    let mut t = bp.clone();
-    t.apply_affine(a);
-    let mut cur: Vec<Pos2> = vec![];
-    kurbo_flatten(&t, 0.25, &mut |el| match el {
-        PathEl::MoveTo(p) => {
-            if cur.len() > 1 {
-                out.push(std::mem::take(&mut cur));
-            }
-            cur.clear();
-            cur.push(pos2(p.x as f32, p.y as f32));
-        }
-        PathEl::LineTo(p) => cur.push(pos2(p.x as f32, p.y as f32)),
-        PathEl::ClosePath => {
-            if let Some(f) = cur.first().copied() {
-                cur.push(f);
-            }
-        }
-        _ => {}
-    });
-    if cur.len() > 1 {
-        out.push(cur);
-    }
-    out
-}
-
-pub(super) fn stroke_path(p: &egui::Painter, bp: &BezPath, xf: &Xf, s: Stroke) {
-    for line in to_screen_path(bp, xf) {
-        p.add(Shape::line(line, s));
-    }
-}
+use super::VectorcraftApp;
 
 pub(super) fn c32(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
-/// Outline of a node for highlighting (paths, compound children, area type frames, other
-/// text/image bounds, symbol instances' bounds measured by their art from `symbols`; a clip
-/// group's clipping path only, as [`walk_drawn`] visits it).
-pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes) -> BezPath {
+/// What `app`'s view hides among a selected object's members.
+pub(super) fn view_hides(app: &VectorcraftApp) -> ViewHides {
+    ViewHides { templates: !app.ui.view.templates, guides: !app.ui.view.guides_shown() }
+}
+
+/// Outline of a node for highlighting (paths, compound children, area type frames, image bounds,
+/// the box as drawn of type in perspective and of symbol instances, whose art `boxes` measures
+/// ([`Node::drawn_corners`]); a clip group's clipping path only, as [`walk_drawn`] visits it,
+/// without the members `hides` leaves out).
+pub(super) fn node_outline(n: &Node, boxes: &NodeBoxes<'_>, hides: ViewHides) -> BezPath {
     let mut bp = BezPath::new();
-    walk_drawn(n, &mut |c| match &c.kind {
+    walk_drawn(n, hides, &mut |c| match &c.kind {
         NodeKind::Path { path, .. } => bp.extend(path.to_bezpath()),
         // Area type shows its frame: the type area Direct Selection reshapes; type on a path its
         // path, which the selection tools' brackets sit on; point type shows its baseline(s).
@@ -58,13 +35,20 @@ pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes) -> BezPath {
                         bp.line_to(t.xf * b);
                     }
                 }
-            } else if let Some(b) = c.geometric_bounds_with(symbols) {
-                bp.extend(vectorcraft_geom::shapes::rectangle(b).to_bezpath());
+            } else if let Some(q) = c.drawn_corners(boxes.of(c)) {
+                corners(&mut bp, q);
             }
         }
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => {
-            if let Some(b) = c.geometric_bounds_with(symbols) {
-                bp.extend(vectorcraft_geom::shapes::rectangle(b).to_bezpath());
+        // An image shows its frame, turned or distorted with it.
+        NodeKind::Image(_) => {
+            if let Some(frame) = c.image_frame() {
+                bp.extend(frame);
+            }
+        }
+        // A symbol instance shows its art's box, turned, skewed or in perspective with it.
+        NodeKind::SymbolInstance { .. } => {
+            if let Some(q) = c.drawn_corners(boxes.of(c)) {
+                corners(&mut bp, q);
             }
         }
         // A placed document shows its box, turned with it.
@@ -87,74 +71,126 @@ pub(super) fn node_outline(n: &Node, symbols: &SymbolBoxes) -> BezPath {
     bp
 }
 
-/// The width of the key object's outline (Align to Key Object), thicker than the selection's.
-pub(super) const KEY_OUTLINE: f32 = 2.5;
-
-/// The most points ([`overlay_points`]) the selection's outlines and anchors, and the hover
-/// highlight, are drawn for: an Image Trace of a photo selects hundreds of thousands of paths at
-/// once, and selecting all of an opened PDF can select as many type objects, images and gradient
-/// mesh pieces. Their outlines would make a mesh larger than the GPU takes in one buffer (#525,
-/// #2460).
-pub(super) const OVERLAY_MAX_ANCHORS: usize = 100_000;
-
-/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`overlay_points`];
-/// counting stops there).
-pub(super) fn too_many_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> bool {
-    fn over(n: &Node, left: &mut usize) -> bool {
-        match left.checked_sub(overlay_points(n)) {
-            Some(l) => *left = l,
-            None => return true,
-        }
-        // A clip group counts only its clipping path, the one child `walk_drawn` visits.
-        if n.clips() {
-            return n.children().and_then(|children| children.first()).is_some_and(|clip| over(clip, left));
-        }
-        !matches!(n.kind, NodeKind::Envelope { .. }) && n.editing_children().iter().any(|c| over(c, left))
+/// [`node_outline`] with the baselines when `n` is type
+/// ([`vectorcraft_doc::TextObject::baselines`], none for type on a path), in perspective as drawn:
+/// what the Type tools show of the type a click would edit. A baseline with an end the projection
+/// cannot place, such as one past the horizon, is left out, and so are the lines past
+/// [`OVERLAY_MAX_ANCHORS`] points in all.
+pub(super) fn node_outline_with_baselines(n: &Node, boxes: &NodeBoxes<'_>, hides: ViewHides) -> BezPath {
+    let mut bp = node_outline(n, boxes, hides);
+    let NodeKind::Text(t) = &n.kind else { return bp };
+    if matches!(t.kind, vectorcraft_doc::TextKind::Point) && n.extras().perspective.is_none() {
+        // The outline is the baselines.
+        return bp;
     }
-    let mut left = OVERLAY_MAX_ANCHORS;
-    nodes.into_iter().any(|n| over(n, &mut left))
+    let projection = n.projection();
+    let drawn = |p: Point| {
+        let p = t.xf * p;
+        projection.map_or(Some(p), |h| h.apply(p))
+    };
+    // A closed outline draws the line back to its first point too, which its anchors do not count.
+    let points = bp.elements().iter().filter(|el| !matches!(el, craft_geom::kurbo::PathEl::ClosePath)).count();
+    let room = OVERLAY_MAX_ANCHORS.saturating_sub(points.max(overlay_points(n))) / 2;
+    for (a, b) in t.baselines().filter_map(|(a, b)| drawn(a).zip(drawn(b))).take(room) {
+        bp.move_to(a);
+        bp.line_to(b);
+    }
+    bp
 }
 
-/// The points counted for `n` itself, without its children, toward [`OVERLAY_MAX_ANCHORS`]: a
-/// path's anchors; the anchors of area type's frame or of type on a path's path; the four corners
-/// of the box that area type or type on a path in perspective, images, symbol instances and
-/// placed documents show; six for point type, its box's corners and the ends of the baseline
-/// marker a selected one shows; and the points and the ends of the mesh lines of a gradient mesh
-/// or an envelope.
-fn overlay_points(n: &Node) -> usize {
+/// The lines that cross each linked image and placed document of `n` that [`walk_drawn`] visits,
+/// from corner to corner of its frame or box (#9080), without the members `hides` leaves out. The
+/// selection marks draw them; the hover highlight does not.
+pub(super) fn linked_crosses(n: &Node, hides: ViewHides) -> BezPath {
+    let mut bp = BezPath::new();
+    walk_drawn(n, hides, &mut |c| match &c.kind {
+        NodeKind::Image(_) if is_linked(c) => {
+            if let Some(cross) = c.image_cross() {
+                bp.extend(cross);
+            }
+        }
+        NodeKind::PlacedDocument(p) => {
+            let [tl, tr, br, bl] = p.corners();
+            bp.move_to(tl);
+            bp.line_to(br);
+            bp.move_to(tr);
+            bp.line_to(bl);
+        }
+        _ => {}
+    });
+    bp
+}
+
+/// Adds the closed outline through the four corners `q` to `bp`.
+fn corners(bp: &mut BezPath, q: [Point; 4]) {
+    let [a, b, c, d] = q;
+    bp.move_to(a);
+    [b, c, d].into_iter().for_each(|p| bp.line_to(p));
+    bp.close_path();
+}
+
+/// The most points ([`over_limit`]) the selection's outlines, and the hover highlight, are
+/// drawn for (its anchors have a lower limit, [`OVERLAY_MAX_EDIT_ANCHORS`]): an Image Trace of a
+/// photo selects hundreds of thousands of paths at once, and selecting all of an opened PDF can
+/// select as many type objects, images and gradient mesh pieces. Their outlines would make a mesh
+/// larger than the GPU takes in one buffer (#525, #2460).
+pub(super) const OVERLAY_MAX_ANCHORS: usize = 100_000;
+
+/// The most points ([`over_limit`]) for which every anchor square and handle of the selection is
+/// drawn; past it, only the anchors whose handles the tools drag are
+/// ([`vectorcraft_tools::direct::marked_anchors`], which has the same limit). An
+/// anchor's square and handles make a mesh many times larger than its stretch of outline: with the
+/// Direct Selection tool, ungrouping all of an opened PDF selected some 50,000 anchors whose marks
+/// were larger than the GPU takes in one buffer, which closed the app (#10697).
+pub(super) const OVERLAY_MAX_EDIT_ANCHORS: usize = vectorcraft_tools::direct::MAX_MARKED_ANCHORS;
+
+/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline ([`over_limit`] with
+/// [`more_baselines`], without the members `hides` leaves out).
+pub(super) fn too_many_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
+    over_limit(nodes, more_baselines, hides, OVERLAY_MAX_ANCHORS)
+}
+
+/// Whether `nodes` have more than [`OVERLAY_MAX_EDIT_ANCHORS`] points to mark with anchors
+/// ([`over_limit`], without the members `hides` leaves out).
+pub(super) fn too_many_to_mark_anchors<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
+    over_limit(nodes, |_| 0, hides, OVERLAY_MAX_EDIT_ANCHORS)
+}
+
+/// Whether `nodes` have more than [`OVERLAY_MAX_ANCHORS`] points to outline and to cross where they
+/// are linked images or placed documents ([`linked_crosses`]), as the selection marks draw them
+/// without the members `hides` leaves out.
+pub(super) fn too_many_marks<'a>(nodes: impl IntoIterator<Item = &'a Node>, hides: ViewHides) -> bool {
+    over_limit(nodes, |n| more_baselines(n) + if is_linked(n) { 4 } else { 0 }, hides, OVERLAY_MAX_ANCHORS)
+}
+
+/// The ends of the baselines of point type after the first, which [`overlay_points`] counts: its
+/// outline has them all ([`node_outline`]).
+fn more_baselines(n: &Node) -> usize {
     match &n.kind {
-        NodeKind::Path { path, .. } => path.anchor_count(),
-        NodeKind::Text(t) => match &t.kind {
-            vectorcraft_doc::TextKind::Point => 6,
-            _ if n.extras().perspective.is_some() => 4,
-            vectorcraft_doc::TextKind::Area { frame } => frame.anchor_count(),
-            vectorcraft_doc::TextKind::OnPath { path, .. } => path.anchor_count(),
-        },
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => 4,
-        NodeKind::Mesh(m) => m.lines().anchor_count() + m.points.len(),
-        NodeKind::Envelope { .. } => {
-            vectorcraft_doc::live::envelope_overlay(n).map_or(0, |(lines, grid)| lines.anchor_count() + grid.map_or(0, |g| g.points.len()))
+        NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Point) && n.extras().perspective.is_none() => {
+            2 * t.cached_baselines.len().saturating_sub(1)
         }
         _ => 0,
     }
 }
 
 /// [`Node::walk`] over what a selection highlight shows: an envelope's content is left out (the
-/// envelope shows its mesh instead), and a clip group or clipping layer shows only its clipping
-/// path, its first child, not the art the path clips (#2422).
-pub(super) fn walk_drawn<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
+/// envelope shows its mesh instead), a clip group or clipping layer shows only its clipping path,
+/// omitting the art it clips (#2422), and hidden members
+/// ([`Node::drawn_children`]) and the members `hides` leaves out are left out.
+pub(super) fn walk_drawn<'a>(n: &'a Node, hides: ViewHides, f: &mut impl FnMut(&'a Node)) {
     f(n);
     if matches!(n.kind, NodeKind::Envelope { .. }) {
         return;
     }
     if n.clips() {
-        if let Some(clip) = n.children().and_then(|children| children.first()) {
-            walk_drawn(clip, f);
+        if let Some(clip) = n.clipping_path() {
+            walk_drawn(clip, hides, f);
         }
         return;
     }
-    for c in n.editing_children().iter() {
-        walk_drawn(c, f);
+    for c in hides.children(n) {
+        walk_drawn(c, hides, f);
     }
 }
 
@@ -166,10 +202,20 @@ pub(super) fn hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vector
 
 /// The topmost editable object under document point `p` at `zoom`, as the selection tools pick
 /// it: [`hit_at`], and a clipping path on its outline before the art it clips
-/// ([`vectorcraft_doc::hit::HitOptions::clip_outlines`]). Object Highlighting and a right-click's
-/// selection show and take what a click of those tools would.
+/// ([`vectorcraft_doc::hit::HitOptions::clip_outlines`]), and with Select Inside Unfilled Shapes on,
+/// an unfilled closed path inside where nothing else is hit
+/// ([`vectorcraft_doc::hit::HitOptions::unfilled_interiors`]). Object Highlighting and a
+/// right-click's selection show and take what a click of those tools would, so a locked guide is
+/// passed over. The session keeps the last hit, which the Selection tool's hover shares
+/// ([`vectorcraft_engine::Session::selection_hit`]).
 pub(super) fn selection_hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vectorcraft_doc::hit::Hit> {
-    hit_with(app, p, zoom, |doc, p, opt| vectorcraft_doc::hit::hit_test(doc, p, vectorcraft_doc::hit::HitOptions { clip_outlines: true, ..opt }))
+    let unfilled_interiors = app.session.prefs.select_inside_unfilled_shapes;
+    let painted_live_art_only = app.session.prefs.select_blends_and_envelopes_by_art;
+    hit_with(app, p, zoom, |_, p, opt| {
+        let skip_guides = opt.skip_guides || app.session.guides_locked();
+        let opt = vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, painted_live_art_only, skip_guides, ..opt };
+        app.session.selection_hit(p, opt, app.ui.view.smart_guides)
+    })
 }
 
 /// `test` on the active document at document point `p`, with the options the selection tools hit
@@ -188,14 +234,8 @@ pub(super) fn hit_with<T>(
         path_only: prefs.object_selection_by_path_only,
         type_path_only: prefs.type_selection_by_path_only,
         scope: app.session.active().and_then(|st| st.isolation),
-        skip_guides: !app.ui.view.guides,
+        skip_guides: !app.ui.view.guides_shown(),
         ..Default::default()
     };
     test(&app.session.active()?.doc, p, opt)
-}
-
-fn kurbo_flatten(p: &BezPath, tol: f64, f: &mut impl FnMut(PathEl)) {
-    // Bounded per curve: a document's far-out handles, zoomed onto the screen, made kurbo
-    // reserve gigabytes for the selection outline.
-    vectorcraft_geom::flatten(p.elements().iter().copied(), tol, f);
 }

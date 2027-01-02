@@ -2,9 +2,9 @@
 //! where the last stop meets the first, and follow the model's parameter when the extent ellipse
 //! is squashed, turned or mirrored, or holds numbers out of range.
 
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document};
-use vectorcraft_geom::{Point, Rect, shapes};
 use vectorcraft_testkit::fixtures::DocBuilder;
 use vectorcraft_testkit::raster::{Image, render_view};
 
@@ -92,6 +92,7 @@ fn stop_colors_and_opacity_follow_the_ramp() {
     // Just past the start: opaque red. Just before the seam: nearly clear, the paper showing.
     let start = img.over_white(90, 52);
     assert!(start[0] > 235 && start[1] < 30 && start[2] < 30, "{start:?}");
+    // test-lint: allow all-unguarded a pixel over white is always three channels
     assert!(img.over_white(90, 47).iter().all(|&c| c > 200), "{:?}", img.over_white(90, 47));
 }
 

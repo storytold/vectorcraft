@@ -5,11 +5,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Point, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, ImageBlob, ImageObject, Knockout, Node, NodeKind, StrokeLayer};
-use vectorcraft_geom::{Point, shapes};
 
 use crate::*;
 
@@ -100,6 +100,83 @@ fn a_group_fill_paints_the_underline_of_its_type() {
     assert!(bar.len() > 50 && bar.iter().all(|p| p[1] > p[0] + 20 && p[1] > p[2] + 20), "{bar:?}");
 }
 
+/// The box of a clip group reaches down to a lowered underline that a stroke of its clipping type
+/// paints, and no farther up, left or right than without the underline. An underline no stroke paints
+/// adds nothing.
+#[test]
+fn a_clip_groups_box_reaches_a_lowered_underline_on_its_side_only() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let db = vectorcraft_text::FontDb::global();
+    for stroked in [false, true] {
+        let stroke = if stroked { Paint::solid(Color::BLACK) } else { Paint::None };
+        // The stroke reaches half a point, and the bar is more than 2 pt below the letters.
+        let stroked_by = CharStyle { stroke, stroke_width: 1.0, stroke_miter_limit: 1.0, ..Default::default() };
+        let style = CharStyle { size: 100.0, underline: true, baseline_shift: -80.0, ..stroked_by };
+        let mut t = TextObject::point(Point::new(10.0, 150.0), "nnn", style);
+        let (laid, ink) = vectorcraft_text::layout_and_ink(db, &t);
+        let bars = vectorcraft_text::decorations(&laid, db, &t);
+        assert_eq!(bars.len(), 1);
+        let bar = t.xf.transform_rect_bbox(bars[0].1.bounding_box());
+        (t.cached_bounds, t.cached_ink) = (Some(laid.bounds), Some((laid.bounds, ink)));
+        let mut d = Document::new(300.0, 300.0);
+        let mut boxed = |t: TextObject| {
+            let art = rect(&mut d, Rect::new(0.0, 0.0, 300.0, 300.0), solid(1.0, 0.0, 0.0));
+            let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+            let mut g = Node::group(d.alloc_id(), vec![clip, art]);
+            g.set_clips(true);
+            crate::fx::cull_bounds(&d.symbol_boxes(), &g).unwrap()
+        };
+        let with_bar = boxed(t.clone());
+        t.runs[0].style.underline = false;
+        let without = boxed(t);
+        for (side, a, b) in [("left", with_bar.x0, without.x0), ("top", with_bar.y0, without.y0), ("right", with_bar.x1, without.x1)] {
+            assert!((a - b).abs() < 1.0, "{side}, stroked: {stroked}: {with_bar:?}, {without:?} without the underline");
+        }
+        assert!(without.y1 < bar.y0, "{without:?} is above the bar {bar:?}");
+        assert!(if stroked { with_bar.y1 >= bar.y1 } else { with_bar.y1 == without.y1 }, "stroked: {stroked}: {with_bar:?}, bar {bar:?}");
+    }
+}
+
+/// The underline of letters shifted down stands below the type's lines: a view that holds only the
+/// bar draws it, of type on its own, in a group and in a symbol instance, whether or not the
+/// type's ink was measured with its bounds.
+#[test]
+fn a_view_of_only_a_lowered_underline_draws_it() {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let db = vectorcraft_text::FontDb::global();
+    let style = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), underline: true, baseline_shift: -80.0, ..Default::default() };
+    let mut t = TextObject::point(Point::new(10.0, 100.0), "nnn", style);
+    let (laid, ink) = vectorcraft_text::layout_and_ink(db, &t);
+    let bars = vectorcraft_text::decorations(&laid, db, &t);
+    assert_eq!(bars.len(), 1);
+    let bar = t.xf.transform_rect_bbox(bars[0].1.bounding_box());
+    let below = t.xf.transform_rect_bbox(laid.bounds).y1;
+    assert!(bar.y0 > below + 2.0 && bar.height() > 2.0, "the bar {bar:?} is below the lines' {below}");
+    t.cached_bounds = Some(laid.bounds);
+    // The bar's top left part at 400%, more than 8 pixels below the lines.
+    let view = Affine::scale(4.0) * Affine::translate((-bar.x0, -bar.y0));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for cached in [None, Some((laid.bounds, ink))] {
+        t.cached_ink = cached;
+        for what in ["type", "group", "symbol instance"] {
+            let mut d = Document::new(300.0, 300.0);
+            let text = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone()))));
+            let n = match what {
+                "type" => (*text).clone(),
+                "group" => Node::group(d.alloc_id(), vec![text]),
+                _ => {
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: text });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })
+                }
+            };
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let img = Renderer::new().render(&d, 40, 8, view, &opts);
+            assert_eq!(img.pixel(20, 4), [0, 0, 0, 255], "{what}, ink kept: {}", cached.is_some());
+        }
+    }
+}
+
 #[test]
 fn a_group_fill_with_opacity_composites_as_one_layer() {
     // Two overlapping members under a 50 % group fill: the overlap is as light as the rest.
@@ -155,7 +232,41 @@ fn group_geometry_effects_move_the_members_as_one_piece() {
 fn group_geometry_effects_move_and_copy_images_too() {
     let mut d = Document::new(100.0, 100.0);
     let mut png = Vec::new();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = (image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))).into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     d.images.insert("red".into(), ImageBlob::new("image/png", png));
     let b = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), solid(0.0, 0.0, 1.0));
     let im = ImageObject {

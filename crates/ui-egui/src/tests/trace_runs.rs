@@ -5,178 +5,77 @@
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use vectorcraft_engine::{EngineError, Session};
+use vectorcraft_engine::Session;
 
+use crate::export_progress::{self, DELAY};
 use crate::{VectorcraftApp, trace_runs};
 
-/// An app with a 100 × 100 pt document and a 40 × 40 px image placed in it, selected; traces run
-/// off the UI thread.
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    let img = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba(if x < 20 && y < 30 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
-    let mut png = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-    let data = vectorcraft_format::base64_encode(&png);
-    app.run("file.place", json!({"name": "half.png", "dataBase64": data, "link": false})).unwrap();
-    app.trace_runs.off_the_ui_thread = true;
-    app
-}
-
-/// Applies the traces' results as the frames would, until none is left (at most 30 s).
-fn wait(app: &mut VectorcraftApp) {
-    let t0 = Instant::now();
-    while !app.trace_runs.running.is_empty() && t0.elapsed() < Duration::from_secs(30) {
-        trace_runs::poll(app);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(app.trace_runs.running.is_empty(), "still running");
-}
-
-/// Undo steps of the active document.
-fn undos(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().history.undo.len()
-}
+include!("../tests/support/tests/trace_runs.rs");
 
 /// Draws the progress window at `time` seconds → the texts it drew.
 fn progress(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> String {
-    let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| trace_runs::show(app, ui.ctx()));
+    let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| export_progress::show(app, ui));
     out.textures_delta.clear();
-    let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
+    crate::tests_labels::shapes_text(&out)
+}
+
+/// The status bar goes on to say that the image is traced when a trace that a newer one replaced ends first.
+#[test]
+fn a_replaced_trace_leaves_the_message_of_the_one_that_runs() {
+    let mut app = app();
+    for _ in 0..2 {
+        crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
     }
-    texts
-}
-
-/// Object › Image Trace › Make traces in the background, the status bar saying so, and its result is
-/// one undo step, the Image Trace object selected.
-#[test]
-fn make_traces_off_the_ui_thread_as_one_undo_step() {
-    let mut app = app();
-    let before = undos(&app);
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    assert_eq!(app.trace_runs.running.len(), 1);
-    assert_eq!(app.ui.status, "Tracing the image…");
-    assert_eq!(undos(&app), before, "nothing yet");
-    wait(&mut app);
-    let st = app.session.doc().unwrap();
-    assert_eq!(st.history.undo.len(), before + 1, "one undo step");
-    assert_eq!(st.history.undo.last().unwrap().label, "Image Trace");
-    let [id] = st.selection.objects[..] else { panic!("{:?}", st.selection.objects) };
-    assert_eq!(st.doc.node(id).unwrap().name.as_deref(), Some("Image Trace"));
-    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
-    // Make and Expand too.
-    crate::menus::invoke(&mut app, "imageTrace.makeAndExpand", json!({"preset": "Default"}));
-    assert_eq!(app.trace_runs.running.len(), 1);
-    wait(&mut app);
-    assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Image Trace (Make and Expand)");
-}
-
-/// Starting a trace asks for a frame, so its result is picked up without input: the frame that
-/// started it may have asked for its next one before it did (#4617 review).
-#[test]
-fn starting_a_trace_asks_for_a_frame() {
-    let mut app = app();
-    let ctx = egui::Context::default();
-    app.adopt_context(&ctx);
-    for _ in 0..5 {
-        if !ctx.has_requested_repaint() {
-            break;
-        }
-        let mut out = ctx.run_ui(Default::default(), |_| {});
-        out.textures_delta.clear();
-    }
-    assert!(!ctx.has_requested_repaint(), "the context settled");
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    assert_eq!(app.trace_runs.running.len(), 1);
-    assert!(ctx.has_requested_repaint());
-    wait(&mut app);
-}
-
-/// Without threads (the web, `VECTORCRAFT_SYNC_OPEN`, unit tests that don't ask), Make traces at once.
-#[test]
-fn without_threads_make_traces_at_once() {
-    let mut app = app();
-    app.trace_runs.off_the_ui_thread = false;
-    let before = undos(&app);
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    assert!(app.trace_runs.running.is_empty());
-    assert_eq!(undos(&app), before + 1);
-}
-
-/// Nothing to trace fails at once, before anything runs.
-#[test]
-fn nothing_to_trace_fails_at_once() {
-    let mut app = app();
-    app.run("select.none", json!({})).unwrap();
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    assert!(app.trace_runs.running.is_empty());
-    assert!(!app.ui.status.is_empty(), "the status bar says why");
-}
-
-/// A second trace of the same object replaces the one running: only it is applied, and the first
-/// ends without a word.
-#[test]
-fn a_new_trace_of_the_same_object_replaces_the_one_running() {
-    let mut app = app();
-    let before = undos(&app);
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Black and White Logo"}));
     assert_eq!(app.trace_runs.running.len(), 2);
-    wait(&mut app);
-    let st = app.session.doc().unwrap();
-    assert_eq!(st.history.undo.len(), before + 1, "the newer trace alone");
-    let [id] = st.selection.objects[..] else { panic!() };
-    let stored = st.doc.node(id).unwrap().extras().trace.as_deref().cloned().unwrap();
-    assert_eq!(stored["preset"], "Black and White Logo");
-    assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+    assert!(trace_runs::finish_first(&mut app));
+    assert_eq!((app.trace_runs.running.len(), app.ui.status.as_str()), (1, "Tracing the image…"));
+    assert!(trace_runs::finish_first(&mut app));
+    assert_eq!((app.trace_runs.running.len(), app.ui.status.as_str()), (0, ""));
+
+    // A newer trace that was canceled has no message to keep.
+    for _ in 0..2 {
+        crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
+    }
+    trace_runs::cancel_all(&mut app);
+    assert!(trace_runs::finish_first(&mut app));
+    assert_eq!((app.trace_runs.running.len(), app.ui.status.as_str()), (1, ""));
 }
 
-/// Cancel (the progress window's, `imageTrace.cancelRuns`) changes nothing, even when the trace
-/// had ended just before it.
+/// The hover notes of a message that the trace's own message replaced go once the trace ends, but not those that a
+/// script's failed print still counts in.
 #[test]
-fn cancel_changes_nothing() {
-    let mut app = app();
-    let before = undos(&app);
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    assert_eq!(app.run("imageTrace.cancelRuns", json!({})).unwrap(), json!({"cancelled": 1}));
-    wait(&mut app);
-    assert_eq!(undos(&app), before);
-    assert_eq!(app.ui.status, EngineError::Cancelled.to_string());
+fn a_trace_that_ends_drops_the_notes_of_a_replaced_message() {
+    for failed_prints in [vec![], vec![(1, 0)]] {
+        let mut app = app();
+        app.status("Traced with 1 note: a note");
+        app.ui.status_notes = Some((app.ui.status.clone(), vec!["a note".to_string()]));
+        app.ui.script_print_failure_notes = failed_prints.clone();
+        crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
+        assert!(trace_runs::finish_first(&mut app));
+        assert_eq!(app.ui.status_notes.is_some(), !failed_prints.is_empty(), "{failed_prints:?}");
+    }
 }
 
-/// An image moved while it is traced doesn't take the trace: nothing changes, and the status bar
-/// says to trace it again.
+/// A trace without notes clears the message an earlier trace's notes left, with its hover notes,
+/// and leaves any other message, one with the same text set since included.
 #[test]
-fn a_trace_needs_its_image_as_it_was() {
+fn a_trace_without_notes_clears_an_earlier_traces_notes() {
     let mut app = app();
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
-    let before = undos(&app);
-    wait(&mut app);
-    assert_eq!(undos(&app), before, "nothing changes");
-    assert!(app.ui.status.contains("changed meanwhile: trace it again"), "{}", app.ui.status);
-}
-
-/// A trace started before File › Revert doesn't apply after it, even when the document was
-/// reverted to the same image: nothing changes, and the status bar says why.
-#[test]
-fn a_trace_started_before_a_revert_does_not_apply() {
-    let mut app = app();
-    let i = app.session.active_index().unwrap();
-    let copy = (*app.session.doc().unwrap().doc).clone();
-    let [img] = app.session.doc().unwrap().selection.objects[..] else { panic!("the image is selected") };
-    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
-    assert!(app.session.replace_document(i, copy));
-    wait(&mut app);
-    assert_eq!(undos(&app), 0, "nothing changes");
-    let st = app.session.doc().unwrap();
-    assert!(matches!(st.doc.node(img).unwrap().kind, vectorcraft_doc::NodeKind::Image(_)), "the image is not traced");
-    assert_eq!(app.ui.status, "Image Trace finished, but its document was reverted: trace it again");
+    let earlier = "Traced with 2 notes: a note";
+    for (then, kept) in [(None, ""), (Some("Ready"), "Ready"), (Some(earlier), earlier)] {
+        app.status(earlier);
+        app.trace_runs.notes_status = Some((earlier.to_string(), app.ui.status_sets));
+        if let Some(then) = then {
+            app.status(then);
+        }
+        app.ui.status_notes = Some((app.ui.status.clone(), vec!["a note".to_string(), "another".to_string()]));
+        let v = app.run("imageTrace.make", json!({"preset": "Default"})).unwrap();
+        assert_eq!(v["warnings"], json!([]), "{then:?}");
+        assert_eq!(app.ui.status, kept, "{then:?}");
+        assert_eq!(app.ui.status_notes.is_none(), kept.is_empty(), "{then:?}");
+        assert_eq!(app.trace_runs.notes_status, None, "{then:?}");
+        app.run("edit.undo", json!({})).unwrap();
+    }
 }
 
 /// The progress window opens after its delay with Cancel and Continue in Background; Continue in
@@ -184,16 +83,42 @@ fn a_trace_started_before_a_revert_does_not_apply() {
 #[test]
 fn the_progress_window_shows_a_trace() {
     let mut app = app();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
+    // The app's clock stands still: the trace is only old enough for its window when made so.
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
     crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
     assert!(!progress(&mut app, &ctx, 0.0).contains("Tracing the image"), "not before the delay");
-    progress(&mut app, &ctx, 1.0); // a new window measures itself unseen first
-    let shown = progress(&mut app, &ctx, 1.1);
+    // The delay counts on the app's clock: the trace started that long ago.
+    app.trace_runs.running[0].started -= DELAY;
+    progress(&mut app, &ctx, DELAY + 0.05); // a new window measures itself unseen first
+    let shown = progress(&mut app, &ctx, DELAY + 0.1);
     assert!(shown.contains("Tracing the image…") && shown.contains("Cancel") && shown.contains("Continue in Background"), "{shown}");
     assert_eq!(app.run("imageTrace.hideRuns", json!({})).unwrap(), json!({"hidden": 1}));
-    assert!(!progress(&mut app, &ctx, 2.0).contains("Tracing the image"));
+    assert!(!progress(&mut app, &ctx, DELAY + 1.0).contains("Tracing the image"));
     let before = undos(&app);
     wait(&mut app);
     assert_eq!(undos(&app), before + 1, "it went on");
+}
+
+/// A trace that ended waits for an edit under way to end, and its progress window stays away
+/// meanwhile, so the edit can end.
+#[test]
+fn the_progress_window_of_a_trace_waits_for_an_edit() {
+    let mut app = app();
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    let before = undos(&app);
+    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
+    app.trace_runs.running[0].started -= DELAY;
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
+    app.session.begin_interaction("Preview").unwrap();
+    trace_runs::poll(&mut app);
+    assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the edit is under way");
+    progress(&mut app, &ctx, 0.0); // a new window measures itself unseen first
+    assert_eq!(progress(&mut app, &ctx, 0.05), "", "the window would block the input that ends the edit");
+    app.session.cancel_interaction().unwrap();
+    progress(&mut app, &ctx, 0.1);
+    assert!(progress(&mut app, &ctx, 0.15).contains("Tracing the image…"), "shown once the edit ended");
+    wait(&mut app);
+    assert_eq!(undos(&app), before + 1);
 }

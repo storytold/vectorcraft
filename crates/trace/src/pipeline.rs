@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::layers::{Layers, parallel_map_at_most};
@@ -17,6 +18,10 @@ pub struct TracedPath {
     /// Create Strokes: the path is stroked this wide (px), not filled (centre lines, or the
     /// outlines of wider areas without Fills).
     pub stroke: Option<f64>,
+    /// Variable Width: how the stroke's width changes along `path`, which is one subpath, as
+    /// (position 0..1 along it, factor of `stroke`), in order from 0 to 1. On a closed path both
+    /// have the same factor. Empty for a stroke of one width.
+    pub widths: Vec<(f64, f64)>,
     /// Shapes: the shape the path is, exactly (`path` is that shape's outline).
     pub shape: Option<TracedShape>,
     /// Gradients: the linear gradient the path is filled with (`color` is its middle colour).
@@ -35,6 +40,8 @@ pub struct TraceResult {
     /// Auto Grouping: for each of `paths`, the path it lies inside, if any (empty without the
     /// option). Each path drawn together with those inside it, in the order they have here, paints
     /// what `paths` paints in its order.
+    /// With more than 20,000 paths, none has a parent. When the order checks of a deeply nested
+    /// trace reach their shared limit, the paths not yet checked have no parent.
     pub parents: Vec<Option<usize>>,
     /// Keep Colors: the colors listed in [`TraceParams::keep_colors`] (as written) that no color
     /// the trace found matches, so that nothing of them is traced. (Flat Logo mode: empty.)
@@ -177,21 +184,279 @@ pub fn trace_watched(
     max_anchors: usize,
     steps: &(dyn Fn(u64, u64) -> bool + Sync),
 ) -> Result<TraceResult, TraceError> {
-    let (w, h) = (img.width as usize, img.height as usize);
-    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(img.rgba.len()) {
+    if !traceable(img) {
         return Ok(TraceResult::default());
     }
-    let mut out = trace_paths(img, params, max_anchors, steps)?;
+    let out = trace_paths(img, params, max_anchors, steps)?;
+    Ok(grouped(out, img, params))
+}
+
+/// Whether `img` has pixels, as many as its size says.
+fn traceable(img: &Raster) -> bool {
+    let (w, h) = (img.width as usize, img.height as usize);
+    w > 0 && h > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(4)) == Some(img.rgba.len())
+}
+
+/// `out` with Auto Grouping's parents (see [`TraceResult::parents`]) when `params` asks for them.
+fn grouped(mut out: TraceResult, img: &Raster, params: &TraceParams) -> TraceResult {
     if params.auto_grouping {
         // Abutting areas cannot overlap; stacked layers, Logo's shapes and stroked lines can.
         let stacked = params.method == Method::Overlapping || params.mode == Mode::Logo || params.strokes;
         out.parents = group::parents(&out.paths, img.width as usize, img.height as usize, stacked);
     }
-    Ok(out)
+    out
 }
 
-fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(dyn Fn(u64, u64) -> bool + Sync)) -> Result<TraceResult, TraceError> {
-    let (w, h) = (img.width as usize, img.height as usize);
+/// How far a trace has got: see [`trace_watched`].
+type Steps<'s> = &'s (dyn Fn(u64, u64) -> bool + Sync);
+
+fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: Steps) -> Result<TraceResult, TraceError> {
+    let p = match prepare(Source::Borrowed(img), params, max_anchors, steps)? {
+        Begun::Done(out) => return Ok(out),
+        Begun::Layers(p) => p,
+    };
+    if p.stacks() {
+        let paths = p.job(0).stacked(&p.layers, p.largest(), steps)?;
+        return Ok((*p).finish_stacked(paths));
+    }
+    let traced = {
+        let job = p.job(0);
+        // As many layers at a time as fit in half a gigabyte, so that a large image is not traced at
+        // the cost of gigabytes.
+        let at_a_time = ((512 << 20) / p.layer_bytes()).max(1);
+        let total = p.layers.len() as u64;
+        if !steps(0, total) {
+            return Err(TraceError::Cancelled);
+        }
+        // Once stopped, the layers not started yet are skipped.
+        let (done, stopped) = (AtomicU64::new(0), AtomicBool::new(false));
+        let traced = parallel_map_at_most(at_a_time, &p.layers, |&(r, ci)| {
+            if stopped.load(Ordering::Relaxed) {
+                return None;
+            }
+            let paths = job.layer(r, ci);
+            if !steps(done.fetch_add(1, Ordering::Relaxed) + 1, total) {
+                stopped.store(true, Ordering::Relaxed);
+            }
+            paths
+        });
+        if stopped.load(Ordering::Relaxed) {
+            return Err(TraceError::Cancelled);
+        }
+        traced
+    };
+    (*p).finish(traced)
+}
+
+/// The image a trace works from: borrowed for the length of one call, or shared, for a trace
+/// made a part at a time ([`TraceSteps`]).
+enum Source<'a> {
+    Borrowed(&'a Raster),
+    Shared(Arc<Raster>),
+}
+
+impl std::ops::Deref for Source<'_> {
+    type Target = Raster;
+    fn deref(&self) -> &Raster {
+        match self {
+            Source::Borrowed(img) => img,
+            Source::Shared(img) => img,
+        }
+    }
+}
+
+/// A trace with its color layers found and ordered, none of them traced yet.
+struct Prepared<'a> {
+    src: Source<'a>,
+    /// A copy with a JPEG's block edges (see `deblock`) or a photo's noise (see `smooth`) smoothed
+    /// away, traced in its place.
+    smoothed: Option<Raster>,
+    params: TraceParams,
+    q: Quantized,
+    /// Ignore Color, background only: `q.labels` with the background [`TRANSPARENT`].
+    cleared: Option<Vec<u16>>,
+    rank: Vec<usize>,
+    left_out: Vec<bool>,
+    boxes: Vec<Option<PixelBox>>,
+    gradients: Vec<Option<TracedGradient>>,
+    bw_tones: [f64; 2],
+    /// The layers to trace, bottom first: `(rank, palette entry)`.
+    layers: Vec<(usize, usize)>,
+    keep_unmatched: Vec<String>,
+    keep_ignored: bool,
+    max_anchors: usize,
+}
+
+/// What preparing a trace gives: the whole result (Logo mode), or its layers to trace.
+enum Begun<'a> {
+    Done(TraceResult),
+    Layers(Box<Prepared<'a>>),
+}
+
+impl Prepared<'_> {
+    /// What tracing one of the layers needs, with `anchors` anchor points made so far.
+    fn job(&self, anchors: usize) -> Layers<'_> {
+        Layers {
+            q: &self.q,
+            traced: self.cleared.as_deref().unwrap_or(&self.q.labels),
+            rank: &self.rank,
+            params: &self.params,
+            img: self.smoothed.as_ref().unwrap_or(&*self.src),
+            left_out: self.left_out.clone(),
+            boxes: self.boxes.clone(),
+            gradients: &self.gradients,
+            bw_tones: self.bw_tones,
+            style: self.params.outline_style(),
+            w: self.src.width as usize,
+            h: self.src.height as usize,
+            anchors: AtomicUsize::new(anchors),
+            max_anchors: self.max_anchors,
+        }
+    }
+
+    /// Whether the layers are traced together: Overlapping with Fills fills each shape whole and
+    /// traces what it encloses again above it (see `Layers::stacked`). Lines (Create Strokes) and
+    /// outlines (no Fills) are traced a layer at a time.
+    fn stacks(&self) -> bool {
+        self.params.method == Method::Overlapping && self.params.fills && !self.params.strokes
+    }
+
+    /// The pixel count of the largest layer's box (at least 1).
+    ///
+    /// Overlapping traces each layer together with every color above it (`Layers::contours`), so the
+    /// bottom layer's box is the one around all the colors that are not left out, however small and
+    /// far apart they are.
+    fn largest(&self) -> usize {
+        let area = |b: PixelBox| b.2.saturating_sub(b.0).saturating_mul(b.3.saturating_sub(b.1));
+        let boxes = self.boxes.iter().zip(&self.left_out).filter(|&(_, &out)| !out).filter_map(|(b, _)| *b);
+        let largest = if self.params.method == Method::Overlapping {
+            boxes.reduce(|u, b| (u.0.min(b.0), u.1.min(b.1), u.2.max(b.2), u.3.max(b.3))).map(area)
+        } else {
+            boxes.map(area).max()
+        };
+        largest.unwrap_or(1).max(1)
+    }
+
+    /// Estimated bytes to trace one layer (`Layers::layer`). Contours use ten bytes per box pixel
+    /// for the mask, component labels, flood stack, and edges. Create Strokes adds two bytes per
+    /// image pixel for the line and visited masks. Its component buffers are freed before contouring,
+    /// so only the larger per-box estimate counts.
+    fn layer_bytes(&self) -> usize {
+        const CONTOUR_BYTES: usize = 10;
+        // Pixel list (8), crop mask (1), first distance result (4), seed mask (1),
+        // second distance grid (8), and second distance result (4).
+        const STROKE_BYTES: usize = 26;
+        let (box_bytes, image_bytes) =
+            if self.params.strokes { (CONTOUR_BYTES.max(STROKE_BYTES), self.q.labels.len().saturating_mul(2)) } else { (CONTOUR_BYTES, 0) };
+        self.largest().saturating_mul(box_bytes).saturating_add(image_bytes)
+    }
+
+    /// The result of `paths`, the layers traced together ([`Prepared::stacks`]).
+    fn finish_stacked(self, paths: Vec<TracedPath>) -> TraceResult {
+        let mut out = TraceResult { paths, keep_unmatched: self.keep_unmatched, keep_ignored: self.keep_ignored, ..TraceResult::default() };
+        // The colors used, bottom layer first.
+        for &(_, ci) in &self.layers {
+            if let Some(&color) = self.q.palette.get(ci)
+                && !out.palette.contains(&color)
+                && out.paths.iter().any(|p| p.color == color)
+            {
+                out.palette.push(color);
+            }
+        }
+        out
+    }
+
+    /// The result of `traced`, the paths of each of [`Prepared::layers`] in order (`None` for a
+    /// layer that passed the anchor maximum).
+    fn finish(self, traced: Vec<Option<Vec<TracedPath>>>) -> Result<TraceResult, TraceError> {
+        let mut out = TraceResult { keep_unmatched: self.keep_unmatched, keep_ignored: self.keep_ignored, ..TraceResult::default() };
+        for (paths, &(_, ci)) in traced.into_iter().zip(&self.layers) {
+            let paths = paths.ok_or(TraceError::TooComplex { max: self.max_anchors })?;
+            // A layer with no paths adds no color to the palette.
+            if paths.is_empty() {
+                continue;
+            }
+            out.paths.extend(paths);
+            let color = self.q.palette[ci];
+            if !out.palette.contains(&color) {
+                out.palette.push(color);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A trace made a part at a time, for a caller with no thread to trace on that must let other
+/// work run between the parts (the web build). The first [`TraceSteps::step`] finds the color
+/// layers and each later one traces one layer, bottom first, one at a time (Overlapping with
+/// Fills, without Create Strokes, traces all of them in the second step, as its layers are traced
+/// together); the result is the one [`trace_within`] gives.
+pub struct TraceSteps {
+    img: Arc<Raster>,
+    params: TraceParams,
+    max_anchors: usize,
+    state: StepState,
+}
+
+enum StepState {
+    Start,
+    /// The layers found, the paths of those traced so far, and their anchor points.
+    Layers(Box<Prepared<'static>>, Vec<Option<Vec<TracedPath>>>, usize),
+    Finished,
+}
+
+impl TraceSteps {
+    /// A trace of `img` with `params` that gives up with [`TraceError::TooComplex`] once the paths
+    /// have more than `max_anchors` anchor points; nothing is done until [`TraceSteps::step`].
+    pub fn new(img: Arc<Raster>, params: TraceParams, max_anchors: usize) -> Self {
+        Self { img, params, max_anchors, state: StepState::Start }
+    }
+
+    /// Does the next part → the result once the last part is done, `None` before it. After the
+    /// result or an error, each call gives `None`.
+    pub fn step(&mut self) -> Result<Option<TraceResult>, TraceError> {
+        let (prepared, mut traced, anchors) = match std::mem::replace(&mut self.state, StepState::Finished) {
+            StepState::Finished => return Ok(None),
+            StepState::Start => {
+                if !traceable(&self.img) {
+                    return Ok(Some(TraceResult::default()));
+                }
+                match prepare(Source::Shared(Arc::clone(&self.img)), &self.params, self.max_anchors, &|_, _| true)? {
+                    Begun::Done(out) => return Ok(Some(grouped(out, &self.img, &self.params))),
+                    Begun::Layers(p) if p.layers.is_empty() => return (*p).finish(vec![]).map(|out| Some(grouped(out, &self.img, &self.params))),
+                    Begun::Layers(p) => {
+                        let traced = Vec::with_capacity(p.layers.len());
+                        self.state = StepState::Layers(p, traced, 0);
+                        return Ok(None);
+                    }
+                }
+            }
+            StepState::Layers(p, traced, anchors) => (p, traced, anchors),
+        };
+        if prepared.stacks() {
+            let paths = prepared.job(0).stacked(&prepared.layers, prepared.largest(), &|_, _| true)?;
+            return Ok(Some(grouped((*prepared).finish_stacked(paths), &self.img, &self.params)));
+        }
+        // With every layer traced already the result is finished below.
+        let mut anchors = anchors;
+        if let Some(&(r, ci)) = prepared.layers.get(traced.len()) {
+            let job = prepared.job(anchors);
+            let paths = job.layer(r, ci);
+            anchors = job.anchors.load(Ordering::Relaxed);
+            traced.push(Some(paths.ok_or(TraceError::TooComplex { max: self.max_anchors })?));
+        }
+        if traced.len() < prepared.layers.len() {
+            self.state = StepState::Layers(prepared, traced, anchors);
+            return Ok(None);
+        }
+        (*prepared).finish(traced).map(|out| Some(grouped(out, &self.img, &self.params)))
+    }
+}
+
+/// Finds the color layers of `src` traced with `params` and the order they stack in, telling
+/// `steps(0, 0)` after each stage; Logo mode traces the whole image at once.
+fn prepare<'a>(src: Source<'a>, params: &TraceParams, max_anchors: usize, steps: Steps) -> Result<Begun<'a>, TraceError> {
+    let (w, h) = (src.width as usize, src.height as usize);
     // The colors Keep Colors traces (checked in every mode).
     let listed = params
         .keep_colors
@@ -202,7 +467,7 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
     let go_on = || if steps(0, 0) { Ok(()) } else { Err(TraceError::Cancelled) };
     if params.mode == Mode::Logo {
         go_on()?;
-        return logo::trace_logo(img, params, max_anchors);
+        return logo::trace_logo(&src, params, max_anchors).map(Begun::Done);
     }
     // The colour Ignore Color leaves out, if not white.
     let ignore = match &params.ignore_color {
@@ -218,12 +483,12 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
     // A photo is traced from a copy with its noise smoothed away (see `smooth`); the deblocked copy is
     // dropped once it is smoothed.
     let photo = |img: &Raster| params.mode != Mode::BlackAndWhite && quantize::continuous_tone(img);
-    let prepared = match deblock::deblocked(img, strength) {
+    let smoothed = match deblock::deblocked(&src, strength) {
         Some(deblocked) if photo(&deblocked) => Some(smooth::smoothed(&deblocked)),
         Some(deblocked) => Some(deblocked),
-        None => photo(img).then(|| smooth::smoothed(img)),
+        None => photo(&src).then(|| smooth::smoothed(&src)),
     };
-    let img = prepared.as_ref().unwrap_or(img);
+    let img = smoothed.as_ref().unwrap_or(&*src);
     go_on()?;
     // Gradients are found first and kept out of the palette: no colour is spent on bands of them.
     // Grayscale finds them in the image's grays (as its flat colours are), so their stops are gray.
@@ -250,9 +515,11 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
     let (mut q, rare) = quantize::quantize_keeping(without.as_ref().unwrap_or(img), params);
     go_on()?;
     // The semi-transparent edge of a cut-out image traces as the color beside it.
-    if matches!(params.mode, Mode::Color | Mode::Grayscale) {
-        quantize::settle_cut_edges(&mut q, img, params.mode == Mode::Grayscale);
-    }
+    let blended = if matches!(params.mode, Mode::Color | Mode::Grayscale) {
+        quantize::settle_cut_edges(&mut q, img, params.mode == Mode::Grayscale)
+    } else {
+        Vec::new()
+    };
     drop(without);
     // Each gradient is a palette entry of its own (its colour: the gradient's middle).
     let mut gradients: Vec<Option<TracedGradient>> = vec![None; q.palette.len()];
@@ -270,7 +537,12 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
     drop(grays);
     // Noise clears specks, not the regions of a rare colour Automatic kept on purpose.
     let keep: Vec<bool> = q.palette.iter().map(|c| rare.contains(c)).collect();
-    quantize::denoise_keeping(&mut q.labels, w, h, params.noise as usize, &keep);
+    // A speck far from the color around it joins the color beside it nearest its own pixels.
+    let labs = quantize::palette_labs(&q.palette);
+    let source =
+        quantize::Source { labs: &labs, rgba: &img.rgba, blended: &blended, gray: matches!(params.mode, Mode::Grayscale | Mode::BlackAndWhite) };
+    quantize::denoise_nearest(&mut q.labels, w, h, params.noise as usize, &keep, Some(&source));
+    drop(blended);
     go_on()?;
     // Ignore Color, background only: the labels traced, with the ignored color's areas that reach
     // the edge left out. Its other areas are traced with the rest. Edges are still placed by
@@ -330,75 +602,24 @@ fn trace_paths(img: &Raster, params: &TraceParams, max_anchors: usize, steps: &(
         .collect();
     // Every layer is left out although a listed color matches one: Ignore Color left those out.
     let keep_ignored = !listed.is_empty() && layers.is_empty() && order.iter().any(|&ci| is_kept(q.palette[ci], &listed));
-    let job = Layers {
-        q: &q,
-        traced: cleared.as_deref().unwrap_or(&q.labels),
-        rank: &rank,
+    let tones = bw_tones(img, &q);
+    let params = params.clone();
+    Ok(Begun::Layers(Box::new(Prepared {
+        src,
+        smoothed,
         params,
-        img,
+        q,
+        cleared,
+        rank,
         left_out,
         boxes,
-        gradients: &gradients,
-        bw_tones: bw_tones(img, &q),
-        style: params.outline_style(),
-        w,
-        h,
-        anchors: AtomicUsize::new(0),
+        gradients,
+        bw_tones: tones,
+        layers,
+        keep_unmatched,
+        keep_ignored,
         max_anchors,
-    };
-    let mut out = TraceResult { keep_unmatched, keep_ignored, ..TraceResult::default() };
-    // A layer takes about ten bytes a pixel of its box while it is traced (its mask, the labels
-    // of its components, the stack that fills them, its edges): as many layers at a time as fit
-    // in half a gigabyte, so that a large image is not traced at the cost of gigabytes.
-    let largest = job.boxes.iter().flatten().map(|b| (b.2 - b.0) * (b.3 - b.1)).max().unwrap_or(1).max(1);
-    let at_a_time = ((512 << 20) / (largest * 10)).max(1);
-    // Overlapping with Fills: each shape is filled whole, and what it encloses is traced again above it (see
-    // `Layers::stacked`). Lines (Create Strokes) and outlines (no Fills) are stacked as they always were.
-    if params.method == Method::Overlapping && params.fills && !params.strokes {
-        out.paths = job.stacked(&layers, largest, steps)?;
-        // The colors used, bottom layer first.
-        for &(_, ci) in &layers {
-            if let Some(&color) = q.palette.get(ci)
-                && !out.palette.contains(&color)
-                && out.paths.iter().any(|p| p.color == color)
-            {
-                out.palette.push(color);
-            }
-        }
-        return Ok(out);
-    }
-    let total = layers.len() as u64;
-    if !steps(0, total) {
-        return Err(TraceError::Cancelled);
-    }
-    // Once stopped, the layers not started yet are skipped.
-    let (done, stopped) = (AtomicU64::new(0), AtomicBool::new(false));
-    let traced = parallel_map_at_most(at_a_time, &layers, |&(r, ci)| {
-        if stopped.load(Ordering::Relaxed) {
-            return None;
-        }
-        let paths = job.layer(r, ci);
-        if !steps(done.fetch_add(1, Ordering::Relaxed) + 1, total) {
-            stopped.store(true, Ordering::Relaxed);
-        }
-        paths
-    });
-    if stopped.load(Ordering::Relaxed) {
-        return Err(TraceError::Cancelled);
-    }
-    for (paths, &(_, ci)) in traced.into_iter().zip(&layers) {
-        let paths = paths.ok_or(TraceError::TooComplex { max: max_anchors })?;
-        // A layer with no paths adds no color to the palette.
-        if paths.is_empty() {
-            continue;
-        }
-        out.paths.extend(paths);
-        let color = q.palette[ci];
-        if !out.palette.contains(&color) {
-            out.palette.push(color);
-        }
-    }
-    Ok(out)
+    })))
 }
 
 /// The luminance of white and of black in a Black and White quantisation: what its lightest
@@ -427,4 +648,67 @@ pub(crate) fn bw_tones(img: &Raster, q: &Quantized) -> [f64; 2] {
         none
     };
     [percentile(&hist[0], 0.98, 255.0), percentile(&hist[1], 0.02, 0.0)]
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+    use crate::Palette;
+
+    /// A 200 × 200 image with black and red patches in opposite corners, and its trace settings.
+    fn patches(params: TraceParams) -> (Raster, TraceParams) {
+        let img = Raster::from_fn(200, 200, |x, y| {
+            if x < 10 && y < 10 {
+                [0, 0, 0, 255]
+            } else if x >= 190 && y >= 190 {
+                [220, 30, 30, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        let params = TraceParams { mode: Mode::Color, palette: Palette::Limited, colors: 2, ..params };
+        (img, params)
+    }
+
+    /// [`Prepared::largest`] and [`Prepared::layer_bytes`] for the two patches.
+    fn sizes(params: TraceParams) -> (usize, usize) {
+        let (img, params) = patches(params);
+        match prepare(Source::Borrowed(&img), &params, usize::MAX, &|_, _| true).unwrap() {
+            Begun::Layers(p) => (p.largest(), p.layer_bytes()),
+            Begun::Done(_) => panic!("layers expected"),
+        }
+    }
+
+    /// Create Strokes looks for lines in the whole image, however small the layers are.
+    #[test]
+    fn a_layer_with_strokes_counts_the_whole_image() {
+        let with_strokes = |strokes| sizes(TraceParams { strokes, ..TraceParams::default() });
+        let (pixels, bytes) = with_strokes(false);
+        assert_eq!(bytes, 10 * pixels);
+        assert_eq!(with_strokes(true), (pixels, 26 * pixels + 2 * 200 * 200));
+    }
+
+    /// Overlapping traces a layer over all the colors above it, so the memory a layer takes follows
+    /// the box round every color, not the box of its own.
+    #[test]
+    fn overlapping_sizes_a_layer_by_the_box_round_all_colors() {
+        let largest = |method, keep: &[&str]| {
+            let keep_colors = keep.iter().map(|k| k.to_string()).collect();
+            sizes(TraceParams { method, keep_colors, ..TraceParams::default() }).0
+        };
+        assert!(largest(Method::Overlapping, &[]) >= 190 * 190, "the union of the colors' boxes counts");
+        assert!(largest(Method::Abutting, &[]) < 190 * 190, "abutting layers are each their own color's");
+        // No layer reaches under a color that is left out.
+        assert!(largest(Method::Overlapping, &["#000000"]) < 190 * 190, "a color left out does not count");
+    }
+
+    #[test]
+    fn keep_colors_that_match_no_patch_trace_no_paths() {
+        let params = TraceParams { keep_colors: vec!["#00ff00".into()], ..TraceParams::default() };
+        assert_eq!(sizes(params.clone()), (1, 10));
+        let (img, params) = patches(params);
+        let result = trace_within(&img, &params, usize::MAX).unwrap();
+        assert!(result.paths.is_empty());
+        assert_eq!(result.keep_unmatched, params.keep_colors);
+    }
 }

@@ -7,11 +7,11 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
-use vectorcraft_geom::PathData;
 
 use crate::ImageBlob;
-use crate::cmyk::{Inks, MAX_CMYK_PIXELS};
+use crate::cmyk::{Inks, TooLarge};
 
 /// Most plates a separated image holds.
 pub const MAX_PLATES: usize = 64;
@@ -21,11 +21,25 @@ const MAX_DIRECTORIES: usize = MAX_PLATES + 1;
 pub const MAX_NAME: usize = 255;
 /// Most ink amounts the plates of one image hold together (512 MB).
 pub const MAX_SAMPLES: u64 = 1 << 29;
+/// Most pixels a separated image has: its composite takes four bytes a pixel (256 MB) besides
+/// its plates.
+pub const MAX_PIXELS: u64 = 1 << 26;
 /// How a plate's ImageDescription starts.
 const MARK: &str = "VectorCraft plate ";
+/// One plate name in hex, four decimal equivalents and the marker fit in this ASCII tag.
+const MAX_PLATE_DESCRIPTION: usize = 1024;
 
 /// How the composite's ImageDescription starts when plates were read from files of their own.
 const FILES_MARK: &str = "VectorCraft plate files";
+const PSD_MARK: &str = "VectorCraft PSD spot channels";
+const PSD_INK_MARK: &str = "VectorCraft PSD spot equivalents";
+
+/// An optional separate line so older readers still find the original plate-file stamps.
+const HASHES_MARK: &str = "VectorCraft plate hashes";
+
+fn valid_plate_hash(hash: &str) -> bool {
+    hash.strip_prefix("img").is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// A plate file of its own that a separated image was read from, as it was then: a change to it
 /// changes the image as a change to the DCS file does.
@@ -37,6 +51,8 @@ pub struct PlateFile {
     pub size: u64,
     /// Its modification time (ms since the Unix epoch; 0 when the file system keeps none).
     pub modified: u64,
+    /// The hash of the plate bytes, when recorded by the reader.
+    pub hash: Option<String>,
 }
 
 /// `text` in hexadecimal (TIFF text is ASCII).
@@ -78,13 +94,15 @@ pub struct Separated {
     pub width: u32,
     pub height: u32,
     pub plates: Vec<InkPlate>,
+    /// Spot equivalents in the PSD's embedded CMYK profile, when it could be used.
+    psd_equivalents: Vec<(String, [f32; 4])>,
 }
 
 impl Separated {
     /// `plates` as a `width` × `height` image; `None` when there are none or more than
     /// [`MAX_PLATES`], two have the same name, a name is empty or longer than [`MAX_NAME`], a plate
     /// doesn't hold that many pixels, an equivalent isn't within 0..1, or the image is empty, has
-    /// more than [`MAX_CMYK_PIXELS`], or its plates together hold more than [`MAX_SAMPLES`]
+    /// more than [`MAX_PIXELS`], or its plates together hold more than [`MAX_SAMPLES`]
     /// ([`Self::fits`]). A process plate's equivalent is its own ink.
     pub fn new(width: u32, height: u32, mut plates: Vec<InkPlate>) -> Option<Self> {
         let n = u64::from(width) * u64::from(height);
@@ -107,15 +125,15 @@ impl Separated {
         if !plates.iter().all(|p| names.insert(p.name.as_str())) {
             return None;
         }
-        Some(Self { width, height, plates })
+        Some(Self { width, height, plates, psd_equivalents: vec![] })
     }
 
     /// May an image of `width` × `height` pixels hold `plates` plates? Not when it is empty, has
-    /// more than [`MAX_CMYK_PIXELS`], has no plate or more than [`MAX_PLATES`], or the plates
+    /// more than [`MAX_PIXELS`], has no plate or more than [`MAX_PLATES`], or the plates
     /// together would hold more than [`MAX_SAMPLES`].
     pub fn fits(width: u32, height: u32, plates: usize) -> bool {
         let n = u64::from(width) * u64::from(height);
-        n > 0 && n <= MAX_CMYK_PIXELS && (1..=MAX_PLATES).contains(&plates) && n * plates as u64 <= MAX_SAMPLES
+        n > 0 && n <= MAX_PIXELS && (1..=MAX_PLATES).contains(&plates) && n * plates as u64 <= MAX_SAMPLES
     }
 
     /// The plates of spot inks.
@@ -123,16 +141,37 @@ impl Separated {
         self.plates.iter().filter(|p| p.spot())
     }
 
+    /// Keep the PSD's profile-specific fallback equivalents alongside the display swatches.
+    pub fn with_psd_equivalents(mut self, equivalents: Vec<(String, [f32; 4])>) -> Self {
+        for (name, inks) in equivalents {
+            if inks.iter().all(|v| (0.0..=1.0).contains(v)) && self.spots().any(|p| p.name == name) && self.psd_equivalent(&name).is_none() {
+                self.psd_equivalents.push((name, inks));
+            }
+        }
+        self
+    }
+
+    /// Whether the importer recorded the equivalents in the image's embedded CMYK space.
+    pub fn has_psd_equivalents(&self) -> bool {
+        !self.psd_equivalents.is_empty()
+    }
+
+    /// The fallback process inks in the embedded PSD profile, when recorded by the importer.
+    pub fn psd_equivalent(&self, name: &str) -> Option<[f32; 4]> {
+        self.psd_equivalents.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
+    }
+
     /// The plates mixed into process inks: each plate's ink amount times its equivalent, the
     /// plates over one another as inks print (`1 − (1 − a)(1 − b)` for each process ink).
     pub fn composite(&self) -> Inks {
         let n = self.data_len();
         let mut data = vec![0u8; n * 4];
+        let equivalents = self.plates.iter().map(|p| self.psd_equivalent(&p.name).unwrap_or(p.cmyk)).collect::<Vec<_>>();
         for (i, px) in data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let mut clear = [1.0f32; 4];
-            for p in &self.plates {
+            for (p, inks) in self.plates.iter().zip(&equivalents) {
                 let t = f32::from(p.data[i]) / 255.0;
-                for (c, e) in clear.iter_mut().zip(p.cmyk) {
+                for (c, e) in clear.iter_mut().zip(inks) {
                     *c *= 1.0 - t * e;
                 }
             }
@@ -177,11 +216,30 @@ impl Separated {
         }
     }
 
+    /// Interleave the four process plates, including spots that are printed as process inks.
+    pub fn process_inks(&self, own: &dyn Fn(&str) -> bool, equivalent: &dyn Fn(&InkPlate) -> [f32; 4]) -> Inks {
+        let mut data = vec![0; self.data_len() * 4];
+        for (index, plate) in PROCESS_PLATES.into_iter().enumerate() {
+            let channel = self.coverage_as(plate, own, equivalent);
+            for (pixel, amount) in data.as_chunks_mut::<4>().0.iter_mut().zip(channel) {
+                pixel[index] = amount;
+            }
+        }
+        Inks { width: self.width, height: self.height, data }
+    }
+
     /// [`Self::coverage_as`] as a grayscale PNG, black for solid ink and white for none, as a plate
     /// prints; `None` when it can't be written.
     pub fn plate_png(&self, plate: &str, own: &dyn Fn(&str) -> bool, equivalent: &dyn Fn(&InkPlate) -> [f32; 4]) -> Option<ImageBlob> {
-        let gray: Vec<u8> = self.coverage_as(plate, own, equivalent).into_iter().map(|v| 255 - v).collect();
-        let img = image::GrayImage::from_raw(self.width, self.height, gray)?;
+        self.coverage_png(self.coverage_as(plate, own, equivalent))
+    }
+
+    /// Encode one plate's coverage as grayscale, with black for solid ink.
+    pub fn coverage_png(&self, mut coverage: Vec<u8>) -> Option<ImageBlob> {
+        for v in &mut coverage {
+            *v = 255 - *v;
+        }
+        let img = image::GrayImage::from_raw(self.width, self.height, coverage)?;
         let mut png = Vec::new();
         img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         Some(ImageBlob::png(png))
@@ -192,17 +250,44 @@ impl Separated {
     }
 }
 
+/// How far a tint transform may show a process ink from what the inks it stands for give together
+/// ([`mixes_inks`]): two steps of an 8-bit sample.
+const MIX_TOLERANCE: f32 = 2.0 / 255.0;
+
+/// Does a file's tint transform show the ink amounts `amounts` as the inks printed together? It
+/// gives the process inks `shown` for them, and each ink alone at 100 % the process inks
+/// `equivalents` holds for it (all 0..1). Each process ink must lie between the inks mixed as
+/// [`Separated::composite`] mixes them and their sum, at most 1: files use either, and both show
+/// one ink alone the same. `false` when there isn't one equivalent per amount.
+pub fn mixes_inks(amounts: &[f32], equivalents: &[[f32; 4]], shown: [f32; 4]) -> bool {
+    let (mut clear, mut sum) = ([1.0f32; 4], [0.0f32; 4]);
+    for (t, equivalent) in amounts.iter().zip(equivalents) {
+        for ((c, s), e) in clear.iter_mut().zip(&mut sum).zip(equivalent) {
+            *c *= 1.0 - t * e;
+            *s += t * e;
+        }
+    }
+    amounts.len() == equivalents.len()
+        && shown.iter().zip(clear).zip(sum).all(|((v, c), s)| (1.0 - c - MIX_TOLERANCE..=s.min(1.0) + MIX_TOLERANCE).contains(v))
+}
+
 /// A plate's ImageDescription: the mark, its equivalent and its name in hexadecimal (TIFF text is
 /// ASCII).
 fn description(p: &InkPlate) -> String {
-    let [c, m, y, k] = p.cmyk;
-    format!("{MARK}{c} {m} {y} {k} {}", hex(&p.name))
+    format!("{MARK}{}", ink_description(&p.name, p.cmyk))
+}
+
+fn ink_description(name: &str, [c, m, y, k]: [f32; 4]) -> String {
+    format!("{c} {m} {y} {k} {}", hex(name))
 }
 
 /// A plate's name and equivalent from its ImageDescription; `None` when it isn't one.
 fn parse_description(s: &str) -> Option<(String, [f32; 4])> {
-    let rest = s.strip_prefix(MARK)?;
-    let mut words = rest.split(' ');
+    parse_ink(s.strip_prefix(MARK)?)
+}
+
+fn parse_ink(s: &str) -> Option<(String, [f32; 4])> {
+    let mut words = s.split(' ');
     let mut cmyk = [0.0f32; 4];
     for v in &mut cmyk {
         *v = words.next()?.parse().ok().filter(|v: &f32| v.is_finite())?;
@@ -221,6 +306,14 @@ fn files_description(files: &[PlateFile]) -> String {
     for f in files.iter().take(MAX_PLATES) {
         out.push_str(&format!(" {} {} {}", hex(&f.name), f.size, f.modified));
     }
+    if files.iter().take(MAX_PLATES).any(|f| f.hash.as_deref().is_some_and(valid_plate_hash)) {
+        out.push('\n');
+        out.push_str(HASHES_MARK);
+        for f in files.iter().take(MAX_PLATES) {
+            out.push(' ');
+            out.push_str(f.hash.as_deref().filter(|hash| valid_plate_hash(hash)).unwrap_or("-"));
+        }
+    }
     out
 }
 
@@ -229,6 +322,25 @@ const CLIP_MARK: &str = "VectorCraft clip ";
 
 /// Longest clipping path kept (bytes of its JSON).
 const MAX_CLIP: usize = 16 << 20;
+
+/// The maximum first-directory description, including the path, ink and linked plate metadata.
+pub(crate) const MAX_DESCRIPTION: usize = MAX_CLIP * 2 + MAX_PLATES * (MAX_FILE_NAME * 2 + 48) + 128 * 1024;
+
+fn composite_description(d: &mut crate::cmyk::ShownDecoder<'_>) -> Option<String> {
+    use tiff::tags::{Tag, Type};
+
+    let mut ifd = d.image_ifd();
+    let entry = ifd.find_entry(Tag::ImageDescription)?;
+    if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+        return None;
+    }
+    let mut bytes = vec![0; entry.count() as usize];
+    ifd.find_tag_bytes(Tag::ImageDescription, &mut bytes, 0).ok()??;
+    if bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    String::from_utf8(bytes).ok()
+}
 
 /// The composite's ImageDescription line for clipping path `clip`: the mark, then the path's JSON
 /// in hexadecimal; `None` when it is longer than [`MAX_CLIP`].
@@ -240,10 +352,21 @@ fn clip_description(clip: &PathData) -> Option<String> {
 /// The plate files of a composite's ImageDescription; none when it isn't one.
 fn parse_files(s: &str) -> Vec<PlateFile> {
     let Some(rest) = s.lines().find_map(|l| l.strip_prefix(FILES_MARK)) else { return vec![] };
-    let words: Vec<&str> = rest.split(' ').filter(|w| !w.is_empty()).collect();
-    let file =
-        |w: &[&str]| Some(PlateFile { name: unhex(w.first()?, MAX_FILE_NAME)?, size: w.get(1)?.parse().ok()?, modified: w.get(2)?.parse().ok()? });
-    words.chunks(3).take(MAX_PLATES).filter_map(file).collect()
+    let words: Vec<&str> = rest.split_ascii_whitespace().take(MAX_PLATES * 3).collect();
+    let mut hashes = s.lines().find_map(|l| l.strip_prefix(HASHES_MARK)).unwrap_or_default().split_ascii_whitespace();
+    words
+        .chunks(3)
+        .filter_map(|w| {
+            // Each token belongs to one stamp even when a malformed stamp is discarded.
+            let hash = hashes.next().filter(|word| valid_plate_hash(word));
+            Some(PlateFile {
+                name: unhex(w.first()?, MAX_FILE_NAME)?,
+                size: w.get(1)?.parse().ok()?,
+                modified: w.get(2)?.parse().ok()?,
+                hash: hash.map(str::to_owned),
+            })
+        })
+        .collect()
 }
 
 impl ImageBlob {
@@ -258,6 +381,22 @@ impl ImageBlob {
     /// [`Self::separated_tiff`], noting `clip` too, the clipping path its file draws it through, in
     /// its pixel space ([`Self::separated_clip`]).
     pub fn separated_tiff_clipped(s: &Separated, ppi: Option<(f64, f64)>, files: &[PlateFile], clip: Option<&PathData>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, files, clip, false, None)
+    }
+
+    /// A separated image read from a PSD, which can be embedded and whose clip uses even-odd fill.
+    pub fn psd_separated_tiff(s: &Separated, ppi: Option<(f64, f64)>, clip: Option<&PathData>, icc: Option<&[u8]>) -> Option<Self> {
+        Self::write_separated_tiff(s, ppi, &[], clip, true, icc)
+    }
+
+    fn write_separated_tiff(
+        s: &Separated,
+        ppi: Option<(f64, f64)>,
+        files: &[PlateFile],
+        clip: Option<&PathData>,
+        psd: bool,
+        icc: Option<&[u8]>,
+    ) -> Option<Self> {
         use tiff::encoder::{Compression, Rational, TiffEncoder, colortype, compression::DeflateLevel};
         use tiff::tags::{ResolutionUnit, Tag};
         let ppi = ppi.filter(|(x, y)| [x, y].iter().all(|v| v.is_finite() && **v > 0.0));
@@ -266,14 +405,22 @@ impl ImageBlob {
         let mut out = Cursor::new(Vec::new());
         let mut enc = TiffEncoder::new(&mut out).ok()?.with_compression(Compression::Deflate(DeflateLevel::Balanced));
         let mut img = enc.new_image::<colortype::CMYK8>(s.width, s.height).ok()?;
+        if let Some(icc) = icc.filter(|icc| icc.len() <= crate::cmyk::MAX_ICC) {
+            img.encoder().write_tag(Tag::IccProfile, icc).ok()?;
+        }
         if let Some((x, y)) = ppi {
             img.encoder().write_tag(Tag::XResolution, r(x)).ok()?;
             img.encoder().write_tag(Tag::YResolution, r(y)).ok()?;
             img.encoder().write_tag(Tag::ResolutionUnit, ResolutionUnit::Inch).ok()?;
         }
-        // One line for the plate files, one for the clipping path.
+        // Put the PSD marker first so it can be read without loading the clipping path.
+        // Separate lines keep the file stamps, optional fingerprints and clipping path compatible with older readers.
         let lines: Vec<String> =
-            [(!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)].into_iter().flatten().collect();
+            [psd.then(|| PSD_MARK.to_string()), (!files.is_empty()).then(|| files_description(files)), clip.and_then(clip_description)]
+                .into_iter()
+                .flatten()
+                .chain(s.psd_equivalents.iter().map(|(name, inks)| format!("{PSD_INK_MARK} {}", ink_description(name, *inks))))
+                .collect();
         if !lines.is_empty() {
             img.encoder().write_tag(Tag::ImageDescription, lines.join("\n").as_str()).ok()?;
         }
@@ -281,11 +428,20 @@ impl ImageBlob {
         for p in &s.plates {
             // White is no ink, so a viewer that shows a plate shows it as it prints.
             let mut img = enc.new_image::<colortype::Gray8>(s.width, s.height).ok()?;
-            img.encoder().write_tag(Tag::ImageDescription, description(p).as_str()).ok()?;
+            let desc = description(p);
+            if desc.len() >= MAX_PLATE_DESCRIPTION {
+                return None;
+            }
+            img.encoder().write_tag(Tag::ImageDescription, desc.as_str()).ok()?;
             let inverted: Vec<u8> = p.data.iter().map(|v| 255 - v).collect();
             img.write_data(&inverted).ok()?;
         }
         Some(Self::new("image/tiff", out.into_inner()))
+    }
+
+    /// Whether the image stores named spot channels read from a PSD or PSB file.
+    pub fn is_psd_separated(&self) -> bool {
+        self.mime == "image/tiff" && is_psd_separated_tiff(&self.bytes)
     }
 
     /// Does the image hold plates ([`ImageBlob::separated_tiff`]), at most [`MAX_PLATES`] of them?
@@ -314,7 +470,7 @@ impl ImageBlob {
     /// other images. Reads only the TIFF's first directory.
     pub fn plate_files(&self) -> Vec<PlateFile> {
         let Some((_, mut d)) = crate::cmyk::tiff(&self.bytes) else { return vec![] };
-        d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().map(parse_files).unwrap_or_default()
+        composite_description(&mut d).as_deref().map(parse_files).unwrap_or_default()
     }
 
     /// The clipping path a separated image's file draws it through, in its pixel space, as
@@ -322,7 +478,7 @@ impl ImageBlob {
     /// first directory.
     pub fn separated_clip(&self) -> Option<PathData> {
         let (_, mut d) = crate::cmyk::tiff(&self.bytes)?;
-        let text = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok()?;
+        let text = composite_description(&mut d)?;
         let json = unhex(text.lines().find_map(|l| l.strip_prefix(CLIP_MARK))?, MAX_CLIP)?;
         serde_json::from_str(&json).ok()
     }
@@ -330,6 +486,12 @@ impl ImageBlob {
     /// The spot inks a separated image has plates for, each with its CMYK equivalent; none for
     /// other images. Reads only the TIFF's directories.
     pub fn spot_plates(&self) -> Vec<(String, [f32; 4])> {
+        self.ink_plates().into_iter().filter(|(name, _)| !PROCESS_PLATES.contains(&name.as_str())).collect()
+    }
+
+    /// The process and spot inks a separated image has plates for, in the order of its plates, each
+    /// with its CMYK equivalent; none for other images. Reads only the TIFF's directories.
+    pub fn ink_plates(&self) -> Vec<(String, [f32; 4])> {
         if !self.is_separated() {
             return vec![];
         }
@@ -339,44 +501,108 @@ impl ImageBlob {
             if d.next_image().is_err() {
                 break;
             }
-            let plate = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description);
-            inks.extend(plate.filter(|(name, _)| !PROCESS_PLATES.contains(&name.as_str())));
+            inks.extend(d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description));
         }
         inks
     }
 
     /// The plates of a separated image; `None` for other images, and ones whose plates can't be
-    /// read. The plates of the last image read are kept for the next call (print separates one
-    /// image plate after plate).
+    /// read or are larger than the free memory. The plates of the last image read are kept for the
+    /// next call (print separates one image plate after plate).
     pub fn separated(&self) -> Option<Arc<Separated>> {
+        self.try_separated().ok().flatten()
+    }
+
+    /// [`Self::separated`], with an error when there isn't enough memory for the plates: for callers
+    /// that would otherwise show or write the image's composite in their place.
+    pub fn try_separated(&self) -> Result<Option<Arc<Separated>>, TooLarge> {
+        self.read_separated(false)
+    }
+
+    /// [`Self::separated`], stopping between planes if the current job is canceled, with an error
+    /// when it was and when there isn't enough memory for the plates.
+    pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, PlatesStopped> {
+        crate::cancel::check().map_err(|_| PlatesStopped::Cancelled)?;
+        let plates = self.read_separated(true);
+        crate::cancel::check().map_err(|_| PlatesStopped::Cancelled)?;
+        plates.map_err(|TooLarge| PlatesStopped::TooLarge)
+    }
+
+    fn read_separated(&self, cancellable: bool) -> Result<Option<Arc<Separated>>, TooLarge> {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
         }
         if !self.is_separated() {
-            return None;
+            return Ok(None);
         }
         let key = self.content_key();
-        LAST.with_borrow_mut(|last| match last {
-            Some((k, s)) if *k == key => Some(s.clone()),
-            _ => {
-                let s = Arc::new(read_plates(&self.bytes)?);
-                *last = Some((key, s.clone()));
-                Some(s)
-            }
-        })
+        if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
+            return Ok(Some(cached));
+        }
+        let Some(plates) = read_plates(&self.bytes, cancellable).transpose()?.map(Arc::new) else { return Ok(None) };
+        LAST.with_borrow_mut(|last| *last = Some((key, plates.clone())));
+        Ok(Some(plates))
     }
 }
 
-/// The plates of TIFF `bytes`, each the size of its first image.
-fn read_plates(bytes: &[u8]) -> Option<Separated> {
+/// Why [`ImageBlob::separated_cancellable`] stopped before it had every plate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatesStopped {
+    /// The job that reads them was canceled.
+    Cancelled,
+    /// There isn't enough memory for them ([`TooLarge`]).
+    TooLarge,
+}
+
+/// Whether these bytes of an ImageDescription contain the marker of a stored spot PSD.
+pub(crate) fn psd_description(bytes: &[u8]) -> bool {
+    let marker = PSD_MARK.as_bytes();
+    let mut lines = bytes.split(|&b| b == b'\n' || b == 0);
+    match lines.next() {
+        Some(line) if line == marker => true,
+        // Older PSDs with a clipping path put the marker after the path.
+        Some(line) if line.starts_with(CLIP_MARK.as_bytes()) => lines.any(|line| line == marker),
+        _ => false,
+    }
+}
+
+/// Whether the first directory identifies a TIFF as a stored PSD with spot channels.
+fn is_psd_separated_tiff(bytes: &[u8]) -> bool {
+    use tiff::tags::{Tag, Type};
+
+    let Some((_, mut d)) = crate::cmyk::tiff(bytes) else { return false };
+    let mut ifd = d.image_ifd();
+    let Some(entry) = ifd.find_entry(Tag::ImageDescription) else { return false };
+    if entry.field_type() != Type::ASCII || entry.count() > MAX_DESCRIPTION as u64 {
+        return false;
+    }
+    let mut head = [0; PSD_MARK.len() + 1];
+    let Ok(Some(n)) = ifd.find_tag_bytes(Tag::ImageDescription, &mut head, 0) else { return false };
+    let header = &head[..n];
+    if header.strip_prefix(PSD_MARK.as_bytes()).is_some_and(|ending| matches!(ending, b"\0" | b"\n")) {
+        return true;
+    }
+    // Older PSDs with a clipping path put the marker after the path.
+    header.starts_with(CLIP_MARK.as_bytes()) && composite_description(&mut d).is_some_and(|s| s.lines().any(|line| line == PSD_MARK))
+}
+
+/// The plates of TIFF `bytes`, each the size of its first image. An error when there isn't enough
+/// memory for one.
+fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Result<Separated, TooLarge>> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
+    let description = composite_description(&mut d).unwrap_or_default();
+    let equivalents =
+        description.lines().filter_map(|line| parse_ink(line.strip_prefix(PSD_INK_MARK)?.strip_prefix(' ')?)).take(MAX_PLATES).collect();
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
     let mut plates = vec![];
     // Every plate is read: a file with more than [`MAX_PLATES`] is refused ([`Separated::fits`]),
     // not cut short, and so is one with more than [`MAX_DIRECTORIES`] directories.
     let mut directories = 1usize;
     while d.more_images() {
+        if cancellable {
+            crate::cancel::check().ok()?;
+        }
         directories += 1;
         if directories > MAX_DIRECTORIES {
             return None;
@@ -389,10 +615,20 @@ fn read_plates(bytes: &[u8]) -> Option<Separated> {
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
         }
-        let data = crate::cmyk::read_samples(&mut d, n, 1)?.into_iter().map(|v| 255 - v).collect();
+        let mut data = match crate::cmyk::gray_samples(&mut d, n)? {
+            Ok(data) => data,
+            Err(e) => return Some(Err(e)),
+        };
+        data.iter_mut().for_each(|v| *v = 255 - *v);
         plates.push(InkPlate { name, cmyk, data });
+        if cancellable {
+            crate::cancel::progress_step("Reading image plates");
+        }
     }
-    Separated::new(w, h, plates)
+    if cancellable {
+        crate::cancel::check().ok()?;
+    }
+    Some(Ok(Separated::new(w, h, plates)?.with_psd_equivalents(equivalents)))
 }
 
 #[cfg(test)]
@@ -410,6 +646,62 @@ mod tests {
     }
 
     #[test]
+    fn a_canceled_plate_read_stops_before_the_next_plane_and_can_be_retried() {
+        let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink: crate::cancel::ProgressSink = {
+            let token = token.clone();
+            let seen = seen.clone();
+            std::rc::Rc::new(move |done, _, _| {
+                seen.borrow_mut().push(done);
+                token.cancel();
+            })
+        };
+        let result = crate::cancel::scope(&token, Some(sink), || blob.separated_cancellable());
+        assert_eq!(result, Err(PlatesStopped::Cancelled));
+        assert_eq!(*seen.borrow(), [1]);
+        assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    /// Plates without the memory for one of them are refused, and read once there is enough.
+    #[test]
+    fn plates_without_the_memory_for_one_are_refused() {
+        use crate::cmyk::with_image_room;
+        let mut own = two();
+        own.plates[0].data = vec![9, 90];
+        let blob = ImageBlob::separated_tiff(&own, None, &[]).unwrap();
+        assert_eq!(with_image_room(1, || blob.separated_cancellable()), Err(PlatesStopped::TooLarge));
+        assert_eq!(with_image_room(1, || blob.try_separated()), Err(TooLarge));
+        assert_eq!(with_image_room(2, || blob.separated_cancellable()).unwrap().as_deref(), Some(&own));
+    }
+
+    #[test]
+    fn a_canceled_scope_keeps_default_plate_queries_available() {
+        let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        let result = crate::cancel::scope(&token, None, || blob.separated());
+        assert_eq!(result.as_deref(), Some(&two()));
+    }
+
+    #[test]
+    fn plate_progress_counts_more_than_one_image_in_the_same_scope() {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let counts = seen.clone();
+        let sink: crate::cancel::ProgressSink = std::rc::Rc::new(move |done, _, _| counts.borrow_mut().push(done));
+        let mut other = two();
+        other.plates[0].data.reverse();
+        let images = [ImageBlob::separated_tiff(&two(), None, &[]).unwrap(), ImageBlob::separated_tiff(&other, None, &[]).unwrap()];
+        crate::cancel::scope(&crate::cancel::CancelToken::new(), Some(sink), || {
+            for image in &images {
+                assert!(image.separated_cancellable().unwrap().is_some());
+            }
+        });
+        assert_eq!(*seen.borrow(), [1, 2, 3, 4]);
+    }
+
+    #[test]
     fn plates_mix_into_the_composite_as_inks_print() {
         let s = two();
         assert_eq!(s.plates[0].cmyk, [1.0, 0.0, 0.0, 0.0], "a process plate stands for its own ink");
@@ -417,6 +709,23 @@ mod tests {
         // Magenta: 0.6 × 128/255; yellow: 128/255.
         assert_eq!(&c.data[..4], &[255, 77, 128, 0]);
         assert_eq!(&c.data[4..], &[0, 0, 0, 0]);
+    }
+
+    /// Half of cyan and half of an ink of 60 % cyan and 100 % yellow: 65 % cyan mixed as the
+    /// composite mixes them, 80 % added up. A transform within that range shows both inks.
+    #[test]
+    fn a_tint_transform_shows_the_inks_mixed_or_added_up() {
+        let equivalents = [[1.0, 0.0, 0.0, 0.0], [0.6, 0.0, 1.0, 0.0]];
+        let shows = |cyan: f32, yellow: f32| mixes_inks(&[0.5, 0.5], &equivalents, [cyan, 0.0, yellow, 0.0]);
+        assert!(shows(0.65, 0.5), "mixed as the composite");
+        assert!(shows(0.8, 0.5), "added up");
+        assert!(!shows(0.5, 0.5), "the second ink left out of the cyan");
+        assert!(!shows(0.9, 0.5), "more than the inks hold");
+        assert!(!shows(0.65, 0.25), "a tint that isn't proportional");
+        assert!(!mixes_inks(&[0.5, 0.5], &equivalents, [0.65, 0.2, 0.5, 0.0]), "an ink neither holds");
+        assert!(!mixes_inks(&[0.5], &equivalents, [0.5, 0.0, 0.0, 0.0]), "an equivalent without an amount");
+        // Three quarters of each add up past 1: the sum stops there.
+        assert!(mixes_inks(&[0.75, 0.75], &equivalents, [1.0, 0.0, 0.75, 0.0]));
     }
 
     #[test]
@@ -437,8 +746,10 @@ mod tests {
     #[test]
     fn the_tiff_keeps_every_plate_and_shows_the_composite() {
         let s = two();
-        let files =
-            [PlateFile { name: "pic (1).C".into(), size: 1234, modified: 1_700_000_000_000 }, PlateFile { name: "ü.K".into(), size: 0, modified: 0 }];
+        let files = [
+            PlateFile { name: "pic (1).C".into(), size: 1234, modified: 1_700_000_000_000, hash: Some(crate::links::hash_bytes(b"plate")) },
+            PlateFile { name: "ü.K".into(), size: 0, modified: 0, hash: None },
+        ];
         let b = ImageBlob::separated_tiff(&s, Some((300.0, 300.0)), &files).unwrap();
         assert_eq!(b.plate_files(), files);
         assert!(ImageBlob::separated_tiff(&s, None, &[]).unwrap().plate_files().is_empty());
@@ -447,6 +758,8 @@ mod tests {
         assert_eq!(b.cmyk(), Some(s.composite()));
         assert_eq!(*b.separated().unwrap(), s);
         assert_eq!(b.spot_plates(), [("Spot Orange".to_string(), [0.0, 0.6, 1.0, 0.0])]);
+        assert_eq!(b.ink_plates(), [("Cyan".to_string(), [1.0, 0.0, 0.0, 0.0]), ("Spot Orange".to_string(), [0.0, 0.6, 1.0, 0.0])]);
+        assert!(ImageBlob::cmyk_tiff(&s.composite()).unwrap().ink_plates().is_empty());
         assert!(ImageBlob::cmyk_tiff(&s.composite()).unwrap().spot_plates().is_empty());
         assert!(!ImageBlob::cmyk_tiff(&s.composite()).unwrap().is_separated());
     }
@@ -454,8 +767,8 @@ mod tests {
     #[test]
     fn the_tiff_keeps_the_clipping_path_beside_the_plate_files() {
         let s = two();
-        let clip = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
-        let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2 }];
+        let clip = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
+        let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2, hash: None }];
         let b = ImageBlob::separated_tiff_clipped(&s, None, &files, Some(&clip)).unwrap();
         assert_eq!(b.separated_clip(), Some(clip.clone()));
         assert_eq!(b.plate_files(), files);
@@ -506,7 +819,7 @@ mod tests {
         assert!(most.is_separated() && most.separated().is_some());
         let over = tiff(MAX_PLATES);
         assert!(!over.is_separated() && over.separated().is_none() && over.spot_plates().is_empty());
-        assert!(read_plates(&over.bytes).is_none(), "read_plates stops at the limit too");
+        assert!(read_plates(&over.bytes, false).is_none(), "read_plates stops at the limit too");
     }
 
     #[test]
@@ -528,6 +841,6 @@ mod tests {
         assert!(Separated::new(1, 1, many).is_none(), "too many plates");
         assert!(Separated::fits(1 << 13, 1 << 13, 8), "512 MB of ink amounts");
         assert!(!Separated::fits(1 << 13, 1 << 13, 9), "more than 512 MB together");
-        assert!(!Separated::fits(1 << 14, 1 << 13, 1), "more pixels than a CMYK image is decoded with");
+        assert!(!Separated::fits(1 << 14, 1 << 13, 1), "more pixels than a separated image has");
     }
 }

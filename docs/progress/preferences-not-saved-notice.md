@@ -1,0 +1,1 @@
+When the preferences file cannot take changes (a newer version of VectorCraft saved it, its folder is read-only, or a save fails), the status bar says that changes to the preferences are not saved. It says so at the start, when a save begins to fail and each time a preference changes. A rejected edit keeps its own notice while earlier accepted changes retry or save on exit.

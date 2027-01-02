@@ -1,7 +1,7 @@
 //! What the tool in use gives the Info panel to show ([`crate::Tool::readout`]).
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Point, Vec2};
 
 /// The Info panel's values for the tool in use. Lengths and points are in document units, and
 /// angles are in degrees as the matching command takes them: counter-clockwise for
@@ -19,7 +19,8 @@ pub enum Readout {
     /// the axis.
     Reflect { center: Point, angle: f64 },
     /// A Shear tool drag: where the center of the selection's bounding box is, the angle of the
-    /// shear axis (0 horizontal, 90 vertical) and the shear angle.
+    /// shear axis on the page (0 horizontal, 90 vertical, plus the angle of a turned bounding box)
+    /// and the shear angle.
     Shear { center: Point, axis: f64, angle: f64 },
     /// The Paintbrush: the brush it paints with, if any.
     Brush { name: Option<String> },

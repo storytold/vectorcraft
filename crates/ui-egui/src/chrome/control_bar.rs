@@ -1,4 +1,92 @@
-use super::{NodeKind, Sense, Stroke, Tokens, Ui, VectorcraftApp, json, stroke_panel, theme, vec2, widgets};
+use craft::behavior::IconId;
+use craft::draw::ui::transform::TransformGroups;
+use craft::ui::bars::{Bar, BarKind};
+use craft::ui::buttons::{Button, IconButton, PopupMark, ToggleButton};
+use craft::ui::contract::{Bind, Gap, LeastWidth, MemoProps, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::display::{Divider, Elide, Shade, Text};
+use craft::ui::form::Field;
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::popover::Popover;
+use craft::ui::runtime::env::Label;
+use craft::ui::shell::{BarGrip, OptionsBarPlace};
+use craft::ui::style::SurfaceKind;
+use craft::ui::text::NumberField;
+use egui::Ui;
+use serde_json::{Value, json};
+use vectorcraft_doc::NodeKind;
+
+use crate::VectorcraftApp;
+use crate::edits::keep_events;
+use crate::menus::smart_guides::{self, Group};
+use crate::panels::stroke as stroke_panel;
+
+/// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
+/// member that comes last; a row with no rank never leaves by rank.
+pub(crate) mod rank {
+    /// The other fields of the selected live shapes with the Selection tool (arc, roundness, Reset), the last field
+    /// first. They leave before every other member; the shape's own tool shows them too.
+    pub const SHAPE_DETAIL: u8 = 0;
+    /// Keep Bounding Box Square to the Page, which leaves after [`SHAPE_DETAIL`] and before every other member: the
+    /// Transform link's panel and the View menu also have it.
+    pub const SQUARE_BOX: u8 = 1;
+    /// The Select Similar button and its menu: the first to leave after [`SQUARE_BOX`].
+    pub const SELECT_SIMILAR: u8 = 2;
+    /// The Artboard tool's Include Locked and Hidden, the first to leave with that tool, which never shows Select
+    /// Similar.
+    pub const LOCKED_ART: u8 = 2;
+    /// The Smart Guides menu, which leaves before the Snapping menu.
+    pub const SMART_GUIDES: u8 = 3;
+    /// The Snapping menu.
+    pub const SNAPPING: u8 = 4;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while the type groups
+    /// show: they leave after Select Similar, Smart Guides and Snapping and before the tool's options menu and the type
+    /// groups, the reference point first.
+    pub const TYPE_FIELDS: [u8; 3] = [5, 6, 7];
+    /// The active tool's options menu (Selection Options or New Type Options), or its main settings and the button that
+    /// opens them all: they leave after Select Similar, Smart Guides and Snapping, and take no room from the controls of
+    /// the selected objects, except the X/Y/W/H fields while the type groups show ([`TYPE_FIELDS`]), which leave first.
+    pub const TOOL_MENU: u8 = 8;
+    /// The type groups (Character, Paragraph and area type's vertical alignment) and the Align buttons after them:
+    /// they leave after Select Similar, Smart Guides, Snapping, the X/Y/W/H fields that show with them
+    /// ([`TYPE_FIELDS`]) and the tool's options menu, and before every other member, so Opacity, the Style chip and
+    /// Recolor Artwork show while type is selected.
+    pub const TYPE: u8 = 9;
+    /// The parts of a group that its other members work without: the width profile, Recolor Artwork, Global Edit
+    /// Options, Document Setup, an image's Edit Original, the label of the selected anchor points' Interpolate switch.
+    pub const DETAIL: u8 = 10;
+    /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
+    /// can show without them.
+    pub const OPACITY: u8 = 11;
+    /// The main fields of the selected live shapes with the Selection tool: corner radii, points or sides with the
+    /// star's ratio, a spiral's segments and a 3D box's angles. They leave before the reference point, the Align buttons
+    /// and the X/Y and Width/Height fields.
+    pub const SHAPE: u8 = 12;
+    /// The inline reference point for an object, or the full set of artboard fields.
+    pub const FIELDS: u8 = 13;
+    /// The object's inline reference point, X/Y fields and Width/Height fields, in that order, while a shape tool's
+    /// fields show, which have the rank of the ordinary groups: the object's fields leave after Opacity and before those
+    /// groups, the reference point first.
+    pub const SHAPE_TOOL_FIELDS: [u8; 3] = [13, 14, 15];
+    /// The ordinary control groups, including the object's X/Y fields and the fields of a shape tool.
+    pub const GROUP: u8 = 16;
+    /// The object's Width, Height and aspect ratio lock.
+    pub const SIZE: u8 = 17;
+    /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
+    pub const EDIT_MODE: u8 = 18;
+}
+
+/// The ranks of the object's inline reference point, X/Y fields and Width/Height fields. They leave a narrow bar before
+/// the type groups while those show (`type_groups`), and before the fields of the shape tool in use.
+fn transform_ranks(app: &VectorcraftApp, type_groups: bool) -> [u8; 3] {
+    if type_groups {
+        rank::TYPE_FIELDS
+    } else if group_on(app, "toolOptions") && crate::addons::shapes::has_tool_fields(app.session.tool_id()) {
+        rank::SHAPE_TOOL_FIELDS
+    } else {
+        [rank::FIELDS, rank::GROUP, rank::SIZE]
+    }
+}
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
 type AnchorButton<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
@@ -28,12 +116,23 @@ pub fn anchor_controls(app: &VectorcraftApp) -> AnchorControls {
     if paths && vectorcraft_tools::catalog::edits_anchors(app.session.tool_id()) { AnchorControls::Convert } else { AnchorControls::None }
 }
 
-/// What the Control bar and the Properties panel offer for selected anchors ([`anchor_controls`]):
-/// "Convert:" corner or smooth, then "Anchors:" remove, connect (Join) and cut. Each group is a
-/// row of its own: inline in the Control bar, one under the other in a panel. In the Control bar's
-/// row, a group shows only while the row has room for its label and all its buttons.
+/// A row of the bar that leaves it whole when the bar is too narrow, by `rank`.
+fn ranked(ui: &mut Ui, rank: u8, mut members: impl FnMut(&mut Ui)) {
+    Row::new().fit_rank(rank).show(ui, |ui, _| members(ui));
+}
+
+/// A [`ranked`] row that starts with its own rule, so the rule leaves with the group.
+fn group(ui: &mut Ui, rank: u8, mut members: impl FnMut(&mut Ui)) {
+    ranked(ui, rank, |ui| {
+        Divider::vertical().show(ui);
+        members(ui);
+    });
+}
+
+/// What the Control bar's and the Properties panel's anchor buttons offer for selected anchors
+/// ([`anchor_controls`]): "Convert:" corner or smooth, then "Anchors:" remove, connect (Join) and cut.
+/// Each group is a row of its own: side by side in the Control bar's row, one under the other in a panel.
 pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorControls) {
-    let t = Tokens::get(ui.ctx());
     let mut run = None;
     let groups: [(&str, &[AnchorButton]); 2] = [
         (
@@ -46,7 +145,7 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         (
             tl!("Anchors:"),
             &[
-                ("pen-tool-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
+                ("dc-pen-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
                 ("dc-join", tl!("Connect Selected End Points"), "path.join", None),
                 ("scissors", tl!("Cut Path at Selected Anchor Points"), "path.cutAtAnchors", None),
             ],
@@ -57,17 +156,12 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         AnchorControls::Convert => 1,
         AnchorControls::All => groups.len(),
     };
-    let in_row = ui.layout().main_dir() == egui::Direction::LeftToRight;
     for (label, buttons) in groups.into_iter().take(shown) {
-        let text = egui::RichText::new(label).size(12.0).color(t.text);
-        if in_row && ui.available_width() < row_width(ui, &[widgets::text_width(ui, text.clone())]) + buttons_width(ui, buttons.len()) {
-            left_out(ui);
-            break;
-        }
-        ui.horizontal(|ui| {
-            ui.label(text);
+        Row::new().show(ui, |ui, _| {
+            Text::new(label).show(ui);
             for &(icon, tip, id, to) in buttons {
-                if widgets::icon_button(ui, icon, tip, false, 24.0).clicked() {
+                let enabled = id != "path.join" || crate::menus::enabled(app, id);
+                if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
                     run = Some((id, to.map_or_else(|| json!({}), |to| json!({ "to": to }))));
                 }
             }
@@ -78,437 +172,620 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
     }
 }
 
-/// The id of the Control bar's isolation button.
-pub(super) const ISOLATION_BUTTON: &str = "cb-isolation";
-
-/// The room the Control bar needs for the Snapping menu next to the Artboard tool's controls; with
-/// less, the menu is left out so those controls still fit the narrowest window.
-const ARTBOARD_SNAPPING_WIDTH: f32 = 900.0;
-
-/// The width of [`snapping_menu`]'s button: its label, as a button draws it, and the button's padding.
-fn snapping_width(ui: &Ui) -> f32 {
-    let label = egui::WidgetText::from(tl!("Snapping")).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
-    label.size().x + 2.0 * ui.spacing().button_padding.x
+/// Shows `switch` at `on`, the value of the on/off preference `key`; a click saves the other one.
+pub(crate) fn preference_switch(app: &mut VectorcraftApp, ui: &mut Ui, key: &str, on: bool, switch: ToggleButton<'_>) {
+    let picked = switch.show(ui).events.committed().copied();
+    if let Some(value) = picked.filter(|value| *value != on)
+        && let Err(e) = crate::prefs_dialog::save_switch(app, key, value)
+    {
+        app.status(e);
+    }
 }
 
-/// The Control bar's snapping quick access; every change uses its existing command, and Pixel
-/// Snapping Options… opens the dialog of `view.snapToPixel.options`.
-fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
-    ui.menu_button(tl!("Snapping"), |ui| {
-        for (label, cmd, on) in [
-            (tl!("Smart Guides"), "view.smartGuides", app.ui.view.smart_guides),
-            (tl!("Snap to Point"), "view.snapToPoint", app.ui.view.snap_to_point),
-            (tl!("Snap to Grid"), "view.snapToGrid", app.ui.view.snap_to_grid),
-            (tl!("Snap to Pixel"), "view.snapToPixel", app.ui.view.snap_to_pixel),
-            (tl!("Snap to Glyph"), "view.snapToGlyph", app.ui.view.snap_to_glyph),
-        ] {
-            if widgets::check(ui, label, on, true) {
-                crate::menus::invoke(app, cmd, json!({}));
-            }
-        }
-        if ui.button(tl!("Pixel Snapping Options…")).clicked() {
-            ui.close();
-            crate::menus::invoke(app, "view.snapToPixel.options", json!({}));
-        }
-        ui.separator();
-        for (key, label, on) in [
-            ("alignmentGuides", tl!("Alignment Guides"), app.session.prefs.alignment_guides),
-            ("snapTangent", tl!("Snap to Tangent"), app.session.prefs.snap_tangent),
-            ("snapPerpendicular", tl!("Snap to Perpendicular"), app.session.prefs.snap_perpendicular),
-        ] {
-            if widgets::check(ui, label, on, true) {
-                crate::menus::invoke(app, "prefs.set", json!({"key": key, "value": !on}));
-            }
-        }
+/// Interpolate Control Points When Moving Anchors, after the anchor buttons while anchor points are selected: a label
+/// that leaves a narrow bar before the switch does.
+fn interpolate_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    const KEY: &str = "interpolateControlPoints";
+    let on = app.session.prefs.interpolate_control_points;
+    let name = tl!("Interpolate Control Points When Moving Anchors");
+    let chords = crate::menus::command_chords(app)(&crate::shortcuts::switches::toggle_command(KEY));
+    let tip = crate::keymap::with_keys(name, &chords);
+    ranked(ui, rank::GROUP, |ui| {
+        ranked(ui, rank::DETAIL, |ui| {
+            Text::new(tl!("Interpolate:")).show(ui);
+        });
+        let switch = ToggleButton::new(name, Bind::given(on)).icon(IconId::new("dc-handles-interpolate")).icon_only().tooltip(tip.clone());
+        preference_switch(app, ui, KEY, on, switch);
     });
 }
 
-/// The Control bar's isolation button. In isolation mode it is Exit Isolation Mode, except while a
-/// pattern is edited (the isolation bar's Done and Cancel end that), and Exit Symbol Editing Mode
-/// while a symbol's art is the isolated layer. Otherwise, with one object selected that
-/// [`vectorcraft_tools::select::isolates`], it is Isolate Selected Object, which also isolates a
-/// path inside a group that Direct Selection selected. An envelope's contents get no button: the
-/// envelope's Edit Envelope and Edit Contents buttons show instead. It is left out when the bar has
-/// no room left for it.
-fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some(st) = app.session.active().filter(|_| ui.available_width() >= BUTTON) else { return };
-    let (icon, tip, id) = if st.isolation.is_some() {
-        if st.doc.pattern_edit.is_some() {
-            return;
-        }
-        if st.doc.symbol_edit.as_ref().is_some_and(|e| st.isolation == Some(e.layer)) {
-            ("chevron-left", tl!("Exit Symbol Editing Mode"), "symbol.exitEditing")
-        } else {
-            ("chevron-left", tl!("Exit Isolation Mode"), "object.exitIsolation")
-        }
-    } else if let [one] = st.selection.objects[..]
-        && st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind))
-        && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none()
-    {
-        ("square-dashed", tl!("Isolate Selected Object"), "object.isolate")
-    } else {
-        return;
-    };
-    let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-    let resp = ui.interact(rect, egui::Id::unique(ISOLATION_BUTTON), Sense::click());
-    if widgets::paint_icon_button(ui, resp, icon, tip, false).clicked() {
+/// The Direct Selection tool's Point Options menu, whose check rows run the commands of [`crate::menus::point_options`].
+fn point_options_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
+    use crate::menus::point_options::{OPTIONS, states};
+    let name = tl!("Point Options");
+    let on = states(&app.session.prefs);
+    let icon = crate::icons::ToolIcons::of(&app.session.prefs).of_tool("directSelection");
+    let mut ran = None;
+    group(ui, rank::GROUP, |ui| {
+        let button = IconButton::new(IconId::new(icon)).label(name).tooltip(name).popup(PopupKind::Menu).popup_mark(PopupMark::Beside).show(ui);
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            for (option, on) in OPTIONS.iter().zip(on) {
+                if MenuItem::new(tl!(option.label)).check(on).tooltip(tl!(option.tip)).show(ui).ran {
+                    ran = Some(option.id);
+                }
+            }
+        });
+    });
+    if let Some(id) = ran {
         crate::menus::invoke(app, id, json!({}));
     }
 }
 
-/// The size of the Control bar's Global Edit Options button.
-const GLOBAL_EDIT_OPTIONS_WIDTH: f32 = 24.0;
+/// The Corners link and the radius of the selected paths' picked corners
+/// ([`crate::panels::picked_corners`]), beside the anchor controls. The link opens the Corners
+/// pop-up for those corners; a narrow bar leaves out the link and the field together.
+fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(picked) = crate::panels::picked_corners(app) else { return };
+    let label = tl!("Corner Radius:");
+    let lengths = crate::canvas::general_lengths(app);
+    let target = crate::panels::corner_target(app, &picked.corners);
+    let (mut edit, mut draft) = (None, None);
+    group(ui, rank::GROUP, |ui| {
+        crate::panels::corners_link(app, ui);
+        let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
+        draft = Some((number.edit.response.id, number.invalid));
+        keep_events(&mut edit, number.edit);
+    });
+    if let Some(edit) = edit {
+        crate::panels::apply_picked_radius(app, &picked, &edit);
+    }
+    if let Some((field, unreadable)) = draft {
+        crate::panels::note_radius_draft(app, field, unreadable);
+    }
+}
+
+/// One row of a menu that runs a command: its label, its check (`None`: no mark), whether it takes a click, the
+/// command and its params.
+struct CommandRow {
+    label: &'static str,
+    check: Option<bool>,
+    enabled: bool,
+    id: &'static str,
+    params: Value,
+}
+
+/// Shows `rows` in the menu being built; returns the command of the one that ran.
+fn command_rows(ui: &mut Ui, rows: &[CommandRow]) -> Option<(&'static str, Value)> {
+    let mut ran = None;
+    for row in rows {
+        let item = MenuItem::new(row.label).enabled(row.enabled);
+        let item = match row.check {
+            Some(on) => item.check(on),
+            None => item,
+        };
+        if with_shortcut(item, row.id, &row.params, ui).show(ui).ran {
+            ran = Some((row.id, row.params.clone()));
+        }
+    }
+    ran
+}
+
+/// The Control bar's Smart Guides and Snapping menus; every change uses its existing command. Pixel Snapping
+/// Options… and Snap to Glyph Options… open the dialogs of `view.snapToPixel.options` and
+/// `view.snapToGlyph.options`.
+fn snapping_menus(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let checks = SnapChecks::of(app);
+    for (menu, rank) in [(SnapMenu::SmartGuides, rank::SMART_GUIDES), (SnapMenu::Snapping, rank::SNAPPING)] {
+        let mut ran = None;
+        ranked(ui, rank, |ui| ran = menu.show(checks, ui));
+        if let Some((id, params)) = ran {
+            crate::menus::invoke(app, id, params);
+        }
+    }
+}
+
+/// A menu of snapping commands in the Control and status bars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SnapMenu {
+    /// The Smart Guides switch and what the guides show.
+    SmartGuides,
+    /// The snapping modes and their limits.
+    Snapping,
+}
+
+impl SnapMenu {
+    /// Shows the menu and the button that opens it, with the rows checked as `checks` has them. Returns the command
+    /// and params of the row chosen.
+    pub(super) fn show(self, checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+        // The status bar also has a Smart Guides switch, so the menu's button has a name of its own, which starts with
+        // the label it paints in every language.
+        let (name, label, icon) = match self {
+            SnapMenu::SmartGuides => {
+                let label = tl!("Smart Guides");
+                (format!("{label} {}", tl!("Options")), label, IconId::new("dc-smart-guides"))
+            }
+            SnapMenu::Snapping => (tl!("Snapping").to_string(), tl!("Snapping"), IconId::new("dc-snapping")),
+        };
+        let button = Button::new(name.clone()).painted(label).icon(icon).trailing_icon(IconId::new("chevron-down")).show(ui);
+        let mut ran = None;
+        Menu::new(name).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+            ran = match self {
+                SnapMenu::SmartGuides => smart_guides_menu_contents(checks, ui),
+                SnapMenu::Snapping => snapping_menu_contents(checks, ui),
+            };
+        });
+        ran
+    }
+}
+
+/// What the Smart Guides and Snapping menus' rows show: the View menu's snapping toggles, the snapping preferences and
+/// whether resizes snap to a marked size.
+#[derive(Clone, Copy, PartialEq, MemoProps)]
+pub(super) struct SnapChecks {
+    /// Whether each of [`smart_guides::OPTIONS`] is on.
+    options: smart_guides::States,
+    /// The place in [`smart_guides::ANGLE_SETS`] of the construction guides' angles.
+    angle_set: usize,
+    /// The rotation steps in use ([`smart_guides::steps`]).
+    steps: [f64; 2],
+    /// The current document has a marked size and the snap to it is on, so Clear Size Reference has something to turn
+    /// off. A reset or an import of the preferences can turn the snap off and leave the mark.
+    snaps_to_marked_size: bool,
+    /// View › Smart Guides.
+    pub(super) smart_guides: bool,
+    /// View › Snap to Point.
+    pub(super) snap_to_point: bool,
+    /// View › Snap to Grid.
+    pub(super) snap_to_grid: bool,
+    /// View › Snap to Pixel.
+    snap_to_pixel: bool,
+    /// View › Snap to Glyph.
+    snap_to_glyph: bool,
+    /// The Snap Moved Objects by Nearest Point preference.
+    snap_moved_nearest: bool,
+    /// The Snap to Tangent preference.
+    snap_tangent: bool,
+    /// The Snap Moved Objects Tangent to Paths preference.
+    snap_moved_tangent: bool,
+    /// The Snap to Perpendicular preference.
+    snap_perpendicular: bool,
+    /// The Snap to Slices preference.
+    snap_to_slices: bool,
+}
+
+impl SnapChecks {
+    /// The checks as `app` has them.
+    pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
+        let (view, prefs) = (&app.ui.view, &app.session.prefs);
+        SnapChecks {
+            options: smart_guides::states(prefs),
+            angle_set: smart_guides::angle_set(prefs),
+            steps: smart_guides::steps(prefs),
+            snaps_to_marked_size: prefs.snap_to_size_reference && app.session.active().is_some_and(|st| st.has_size_reference()),
+            smart_guides: view.smart_guides,
+            snap_to_point: view.snap_to_point,
+            snap_to_grid: view.snap_to_grid,
+            snap_to_pixel: view.snap_to_pixel,
+            snap_to_glyph: view.snap_to_glyph,
+            snap_moved_nearest: prefs.snap_moved_nearest,
+            snap_tangent: prefs.snap_tangent,
+            snap_moved_tangent: prefs.snap_moved_tangent,
+            snap_perpendicular: prefs.snap_perpendicular,
+            snap_to_slices: prefs.snap_to_slices,
+        }
+    }
+}
+
+/// `item` with `icon` before its label, when it has one.
+fn with_icon(item: MenuItem<'_>, icon: Option<IconId>) -> MenuItem<'_> {
+    match icon {
+        Some(icon) => item.icon(icon),
+        None => item,
+    }
+}
+
+/// Adds the current shortcut of command `id` with `params` to the end of the row.
+pub(crate) fn with_shortcut<'a>(item: MenuItem<'a>, id: &str, params: &Value, ui: &Ui) -> MenuItem<'a> {
+    let command = craft::keymap::CommandRef::with_params(id, params.clone());
+    match craft::ui::runtime::commands::chord(ui.ctx(), &command) {
+        Some(chord) => item.shortcut(chord.display(crate::keymap::platform())),
+        None => item,
+    }
+}
+
+/// Shows the rows of the options of `group`, with their icons while `icons`, the angles under Construction Guides and the
+/// rotation steps ([`smart_guides::step_under`]); returns the command and params of the one that ran.
+fn option_rows(group: Group, icons: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let mut ran = None;
+    for (i, option) in smart_guides::of_group(group) {
+        let item = MenuItem::new(tl!(option.label)).check(checks.options[i]).tooltip(option.tip(checks.smart_guides));
+        let icon = smart_guides::icon(option.id).filter(|_| icons);
+        if with_shortcut(with_icon(item, icon), option.id, &json!({}), ui).show(ui).ran {
+            ran = Some((option.id, json!({})));
+        }
+        if option.id == smart_guides::CONSTRUCTION {
+            ran = angle_rows(checks.options[i], checks, ui).or(ran);
+        }
+        if let Some(step) = smart_guides::step_under(option.id) {
+            // The ticks' step has nothing to space while the ticks are off.
+            let enabled = step.id != smart_guides::TICK_STEP || checks.options[i];
+            ran = step_rows(step, enabled, checks, ui).or(ran);
+        }
+    }
+    ran
+}
+
+/// Shows the submenu of `step`: the ready steps, the one in use checked, and the row that asks for another. Its row is
+/// dimmed unless `enabled`. Returns the command and params of the row chosen.
+fn step_rows(step: &'static smart_guides::StepOption, enabled: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let label = tl!(step.label);
+    let in_use = smart_guides::STEPS.iter().position(|s| s.id == step.id).map(|i| checks.steps[i]);
+    let head = MenuItem::submenu(label).enabled(enabled).tooltip(step.tip(checks.smart_guides)).show(ui);
+    let mut ran = None;
+    Menu::show_submenu_for(ui, label, head, |ui, _| {
+        for (name, degrees) in smart_guides::STEP_CHOICES {
+            let on = in_use.is_some_and(|step| smart_guides::same_step(step, f64::from(degrees)));
+            // The rows dim too when the ticks go off while the submenu is open.
+            let row = MenuItem::new(tl!(name)).check(on).enabled(enabled);
+            let params = json!({ "angle": degrees });
+            if with_shortcut(row, step.id, &params, ui).show(ui).ran {
+                ran = Some((step.id, params));
+            }
+        }
+        Divider::horizontal().show(ui);
+        let other = MenuItem::new(tl!(step.other)).enabled(enabled);
+        if with_shortcut(other, step.id, &json!({}), ui).show(ui).ran {
+            ran = Some((step.id, json!({})));
+        }
+    });
+    ran
+}
+
+/// Shows the submenu of the angles the construction guides follow, the set in use checked. Its row is dimmed while
+/// Construction Guides (`construction`) is off. Returns the command and params of the set chosen.
+fn angle_rows(construction: bool, checks: &SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let label = tl!(smart_guides::ANGLES_LABEL);
+    let head = MenuItem::submenu(label).enabled(construction).tooltip(smart_guides::angles_tip(checks.smart_guides));
+    let head = with_icon(head, smart_guides::icon(smart_guides::ANGLES)).show(ui);
+    let mut ran = None;
+    Menu::show_submenu_for(ui, label, head, |ui, _| {
+        for (i, (set, name)) in smart_guides::ANGLE_SETS.iter().enumerate() {
+            // A single `&` in a row's label marks its letter key.
+            // The rows dim too when Construction Guides goes off while the submenu is open.
+            let row = MenuItem::new(tl!(name).replace('&', "&&")).check(i == checks.angle_set).enabled(construction);
+            let params = json!({ "angles": set });
+            if with_shortcut(row, smart_guides::ANGLES, &params, ui).show(ui).ran {
+                ran = Some((smart_guides::ANGLES, params));
+            }
+        }
+    });
+    ran
+}
+
+/// The rows of the Smart Guides menu: the switch, the choices of [`smart_guides::SECTIONS`] and the way to their
+/// Preferences page.
+fn smart_guides_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let switch = MenuItem::new(tl!("Smart Guides")).check(checks.smart_guides);
+    let switch = with_icon(switch, smart_guides::icon(smart_guides::SMART_GUIDES));
+    let switch = with_shortcut(switch, smart_guides::SMART_GUIDES, &json!({}), ui).show(ui);
+    let mut ran = switch.ran.then(|| (smart_guides::SMART_GUIDES, json!({})));
+    for (group, title) in smart_guides::SECTIONS {
+        Divider::horizontal().show(ui);
+        MenuItem::heading(tl!(title)).show(ui);
+        ran = option_rows(group, true, &checks, ui).or(ran);
+    }
+    Divider::horizontal().show(ui);
+    let preferences = with_icon(MenuItem::new(tl!(smart_guides::PREFERENCES_LABEL)), smart_guides::icon(smart_guides::PREFERENCES));
+    if with_shortcut(preferences, smart_guides::PREFERENCES, &json!({}), ui).show(ui).ran {
+        ran = Some((smart_guides::PREFERENCES, json!({})));
+    }
+    ran
+}
+
+/// The rows of the Snapping menu.
+fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<(&'static str, Value)> {
+    let toggle = |label, id, on| CommandRow { label, check: Some(on), enabled: true, id, params: json!({}) };
+    let preference = |label, key: &'static str, on: bool| CommandRow {
+        label,
+        check: Some(on),
+        enabled: true,
+        id: "prefs.set",
+        params: json!({"key": key, "value": !on}),
+    };
+    let action = |label, id, enabled| CommandRow { label, check: None, enabled, id, params: json!({}) };
+    let mut ran = option_rows(Group::Allow, false, &checks, ui);
+    let modes = [
+        vec![
+            toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),
+            toggle(tl!("Snap to Grid"), "view.snapToGrid", checks.snap_to_grid),
+            toggle(tl!("Snap to Pixel"), "view.snapToPixel", checks.snap_to_pixel),
+            toggle(tl!("Snap to Glyph"), "view.snapToGlyph", checks.snap_to_glyph),
+            action(tl!("Pixel Snapping Options…"), "view.snapToPixel.options", true),
+            action(tl!("Snap to Glyph Options…"), "view.snapToGlyph.options", true),
+        ],
+        vec![
+            preference(tl!("Snap Moved Objects by Nearest Point"), "snapMovedNearest", checks.snap_moved_nearest),
+            preference(tl!("Snap to Tangent"), "snapTangent", checks.snap_tangent),
+            preference(tl!("Snap Moved Objects Tangent to Paths"), "snapMovedTangent", checks.snap_moved_tangent),
+            preference(tl!("Snap to Perpendicular"), "snapPerpendicular", checks.snap_perpendicular),
+            preference(tl!("Snap to Slices"), "snapToSlices", checks.snap_to_slices),
+        ],
+    ];
+    for rows in &modes {
+        Divider::horizontal().show(ui);
+        ran = command_rows(ui, rows).or(ran);
+    }
+    Divider::horizontal().show(ui);
+    MenuItem::heading(tl!(smart_guides::SCOPE_HEADING)).show(ui);
+    ran = option_rows(Group::Scope, false, &checks, ui).or(ran);
+    Divider::horizontal().show(ui);
+    let size = [
+        action(tl!("Mark Size Reference"), "select.markSizeReference", true),
+        action(tl!("Clear Size Reference"), "select.clearSizeReference", checks.snaps_to_marked_size),
+    ];
+    command_rows(ui, &size).or(ran)
+}
+
+/// The Control bar's isolation action: icon, name and command. In isolation mode it is Exit Isolation Mode,
+/// except while a pattern is edited (the isolation bar's Done and Cancel end that), and Exit Symbol Editing Mode
+/// while a symbol's art is the isolated layer. Otherwise, with one object selected that
+/// [`vectorcraft_tools::select::isolates`], it is Isolate Selected Object, which also isolates a
+/// path inside a group that Direct Selection selected. An envelope's contents get no button: the
+/// envelope's Edit Envelope and Edit Contents buttons show instead.
+fn isolation_action(app: &VectorcraftApp) -> Option<(&'static str, &'static str, &'static str)> {
+    let st = app.session.active()?;
+    if st.isolation.is_some() {
+        if st.doc.pattern_edit.is_some() {
+            return None;
+        }
+        return Some(if st.doc.symbol_edit.as_ref().is_some_and(|e| st.isolation == Some(e.layer)) {
+            ("chevron-left", tl!("Exit Symbol Editing Mode"), "symbol.exitEditing")
+        } else {
+            ("chevron-left", tl!("Exit Isolation Mode"), "object.exitIsolation")
+        });
+    }
+    let [one] = st.selection.objects[..] else { return None };
+    let isolates =
+        st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind)) && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none();
+    isolates.then_some(("dc-isolate", tl!("Isolate Selected Object"), "object.isolate"))
+}
+
+/// The Control bar's isolation button ([`isolation_action`]).
+fn isolation_button(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some((icon, name, id)) = isolation_action(app) else { return };
+    let mut clicked = false;
+    group(ui, rank::GROUP, |ui| clicked |= IconButton::new(IconId::new(icon)).label(name).show(ui).clicked());
+    if clicked {
+        crate::menus::invoke(app, id, json!({}));
+    }
+}
+
+/// The Control bar's Transform Each switch (`object.transformEachByKey`), shown while a key object is set that the
+/// transform drags can measure by ([`VectorcraftApp::key_object_box`]). It looks pressed while it is on.
+fn transform_each_switch(app: &mut VectorcraftApp, ui: &mut Ui) {
+    if app.key_object_box().is_none() {
+        return;
+    }
+    let on = app.session.prefs.transform_key_object_each;
+    group(ui, rank::GROUP, |ui| {
+        IconButton::command(IconId::new("dc-transform-each"), TRANSFORM_EACH_BY_KEY).label(tl!("Transform Each")).selected(on).show(ui);
+    });
+}
+
+/// The command of [`transform_each_switch`].
+const TRANSFORM_EACH_BY_KEY: &str = "object.transformEachByKey";
 
 /// The Control bar's Global Edit Options dropdown, shown while `select.globalEdit` can run. The help
 /// page places the options in the Control panel as well as in Properties
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-similar-objects.html>).
 /// It opens the Properties panel's Global Edit Options, which set the same session options, and is
-/// off and closed while Global Edit is on, as that panel's dropdown is. It sits after Recolor
-/// Artwork, ahead of the X/Y/W/H fields that the bar leaves out when it runs short of room, and is
-/// left out when the room left, less `reserve` ([`transform_reserve`]), cannot hold it ([`left_out`]).
-fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui, reserve: f32) {
+/// off and closed while Global Edit is on, as that panel's dropdown is.
+fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !crate::menus::enabled(app, "select.globalEdit") {
         return;
     }
-    if ui.available_width() < row_width(ui, &[GLOBAL_EDIT_OPTIONS_WIDTH]) + reserve {
-        left_out(ui);
-        return;
-    }
     let on = app.session.active().is_some_and(|d| d.global_edit.is_some());
-    let options = widgets::icon_button_enabled(ui, "chevron-down", tl!("Global Edit Options"), false, !on, GLOBAL_EDIT_OPTIONS_WIDTH);
-    egui::Popup::menu(&options)
-        .open_memory(crate::panels::properties::global_edit_options_open(&options, on))
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| crate::panels::properties::global_edit_options(app, ui));
-}
-
-/// The width of each of the Control bar's inline X/Y/W/H fields.
-const INLINE_FIELD_WIDTH: f32 = 80.0;
-
-/// The keys and labels of the Control bar's inline X/Y/W/H fields, in their order.
-const INLINE_FIELDS: [(&str, &str); 4] = [("x", "X:"), ("y", "Y:"), ("width", "W:"), ("height", "H:")];
-
-/// The label of an inline X/Y/W/H field.
-fn inline_label(t: &Tokens, lbl: &str) -> egui::RichText {
-    egui::RichText::new(tl!(lbl)).size(12.0).color(t.text_dim)
-}
-
-/// The room the Control bar's inline X/Y/W/H fields take: their labels as drawn in the current
-/// language, the four fields, the W/H link and the item spacing ahead of each of them. With less,
-/// only the Transform link shows.
-fn inline_transform_width(ui: &Ui, t: &Tokens) -> f32 {
-    let labels: f32 = INLINE_FIELDS.iter().map(|(_, lbl)| widgets::text_width(ui, inline_label(t, lbl))).sum();
-    let fields = INLINE_FIELD_WIDTH * INLINE_FIELDS.len() as f32;
-    let items = 2 * INLINE_FIELDS.len() + 1;
-    labels + fields + crate::panels::transform::CONSTRAIN_LINK_SIZE + ui.spacing().item_spacing.x * items as f32
-}
-
-/// The size of the Control bar's Align, Distribute and area type vertical alignment buttons, and
-/// the height of its Align To menu.
-const BUTTON: f32 = 24.0;
-
-/// The space ahead of the separator that ends a group of the Control bar's controls.
-const GROUP_GAP: f32 = 4.0;
-
-/// The width of the separators of the Control bar's [`group_end`] and ahead of the Transform link.
-const SEPARATOR: f32 = 6.0;
-
-/// The widths of the Document Setup and Preferences buttons, shown with nothing selected.
-const DOCUMENT_SETUP_WIDTH: f32 = 112.0;
-const PREFERENCES_WIDTH: f32 = 90.0;
-
-/// The room `n` of the bar's buttons take, with the spacing after each.
-fn buttons_width(ui: &Ui, n: usize) -> f32 {
-    (BUTTON + ui.spacing().item_spacing.x) * n as f32
-}
-
-/// The room controls `widths` wide take side by side in the bar's row, with the spacing after each.
-fn row_width(ui: &Ui, widths: &[f32]) -> f32 {
-    widths.iter().map(|w| w + ui.spacing().item_spacing.x).sum()
-}
-
-/// The room left in the Control bar's row for a group that another module draws in it (a tool's
-/// options, an image's, an Image Trace object's, an envelope's or symbol instances' controls, or the
-/// Artboard tool's), so that none of its controls runs into the panel menu button. The group asks
-/// [`Fit::room`] before each control, or each label with its field, and draws it only on a yes. Once
-/// one has no room, the rest of the group is left out too, so the group loses controls from its
-/// right end.
-pub(crate) struct Fit {
-    reserve: f32,
-    full: bool,
-}
-
-impl Fit {
-    /// A fit that leaves `reserve` after the group's controls: the Transform link's room
-    /// ([`transform_reserve`]), or none.
-    pub(crate) fn new(reserve: f32) -> Self {
-        Self { reserve, full: false }
-    }
-
-    /// Whether the row `ui` has room for controls `widths` wide side by side, with the spacing after
-    /// each and the reserve after them, and no control before them in the group was left out. A
-    /// control left out is noted with [`left_out`].
-    pub(crate) fn room(&mut self, ui: &Ui, widths: &[f32]) -> bool {
-        self.fits(ui, row_width(ui, widths))
-    }
-
-    /// [`Fit::room`] for controls that end the row, with no spacing after the last of them.
-    pub(crate) fn room_at_end(&mut self, ui: &Ui, widths: &[f32]) -> bool {
-        self.fits(ui, row_width(ui, widths) - ui.spacing().item_spacing.x)
-    }
-
-    fn fits(&mut self, ui: &Ui, width: f32) -> bool {
-        self.full = self.full || ui.available_width() < width + self.reserve;
-        if self.full {
-            left_out(ui);
-        }
-        !self.full
-    }
-
-    /// Leaves `reserve` after the group's controls still to come, in place of the reserve before.
-    pub(crate) fn set_reserve(&mut self, reserve: f32) {
-        self.reserve = reserve;
-    }
-
-    /// A separator between two parts of the group ([`group_separator`]), while no control before it
-    /// was left out. It stays only while a control follows it.
-    pub(crate) fn separator(&self, ui: &mut Ui) {
-        if !self.full {
-            group_separator(ui);
-        }
-    }
-}
-
-/// The room the Transform link takes with the separator ahead of it, which the Artboard tool's
-/// controls ahead of the link leave for it.
-pub(crate) fn link_reserve(ui: &Ui) -> f32 {
-    separator_width(ui) + crate::panels::transform::link_width(ui)
-}
-
-/// The size of the Control bar's Fill, Stroke and Graphic Style chips.
-const PAINT_CHIP: f32 = 22.0;
-
-/// The width each of those chips takes with the chevron after it.
-const CHIP_WIDTH: f32 = PAINT_CHIP + 16.0;
-
-/// The widths of the Control bar's stroke weight and Opacity fields.
-const WEIGHT_FIELD_WIDTH: f32 = 100.0;
-const OPACITY_FIELD_WIDTH: f32 = 56.0;
-
-/// The separator that ends a group of the Control bar's controls, as [`group_end_width`] measures it.
-/// It is left out when the bar has no room left for it.
-fn group_end(ui: &mut Ui) {
-    if ui.available_width() < group_end_width(ui) {
-        return;
-    }
-    ui.add_space(GROUP_GAP);
-    boundary(ui, separator);
-}
-
-fn group_end_width(ui: &Ui) -> f32 {
-    GROUP_GAP + separator_width(ui)
-}
-
-/// A separator [`SEPARATOR`] wide.
-fn separator(ui: &mut Ui) {
-    ui.add(egui::Separator::default().spacing(SEPARATOR));
-}
-
-fn separator_width(ui: &Ui) -> f32 {
-    SEPARATOR + ui.spacing().item_spacing.x
-}
-
-/// A separator between two groups of the Control bar's controls, drawn in the bar's row `ui`: the
-/// pass that drew it, the range of the paint list that holds it (between two empty shapes), the
-/// row's next widget id just after it, and whether it reaches the end of the row, leaving no room
-/// for a control after it.
-#[derive(Clone, Copy)]
-struct Boundary {
-    pass: u64,
-    shapes: (usize, usize),
-    after: egui::Id,
-    at_end: bool,
-}
-
-/// The key of the row `ui`'s last [`Boundary`].
-fn boundary_key(ui: &Ui) -> egui::Id {
-    ui.unique_id().with("cb-group-boundary")
-}
-
-/// A separator between two groups of the Control bar's controls, drawn with `draw`. It stays only
-/// while a control follows it in the row: [`erase_trailing`] erases it at the end of the row when no
-/// control does or none has room, and the next separator erases it when no control comes between
-/// them. The separator keeps its room either way.
-fn boundary(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
-    erase_trailing(ui);
-    let start = ui.painter().add(egui::Shape::Noop);
-    draw(ui);
-    let end = ui.painter().add(egui::Shape::Noop);
-    let at_end = ui.cursor().min.x >= ui.max_rect().right();
-    let b = Boundary { pass: ui.ctx().cumulative_pass_nr(), shapes: (start.0, end.0), after: ui.next_auto_id(), at_end };
-    let key = boundary_key(ui);
-    ui.data_mut(|d| d.insert_temp(key, b));
-}
-
-/// The key of the pass in which a control of the row `ui` was last left out for room.
-fn left_out_key(ui: &Ui) -> egui::Id {
-    ui.unique_id().with("cb-left-out")
-}
-
-/// Notes that a control of the Control bar's row `ui` was left out in this pass for want of room,
-/// so the controls the bar leaves out first stay out too ([`any_left_out`]).
-pub(crate) fn left_out(ui: &Ui) {
-    let (key, pass) = (left_out_key(ui), ui.ctx().cumulative_pass_nr());
-    ui.data_mut(|d| d.insert_temp(key, pass));
-}
-
-/// Whether a control of the row `ui` was left out in this pass for want of room ([`left_out`]).
-fn any_left_out(ui: &Ui) -> bool {
-    let (key, pass) = (left_out_key(ui), ui.ctx().cumulative_pass_nr());
-    ui.data(|d| d.get_temp::<u64>(key)) == Some(pass)
-}
-
-/// The separator that ends a group of the Control bar's controls, drawn as `ui.separator()` draws
-/// one, and left out when no control follows it ([`boundary`]) or the row has no room left for it.
-pub(crate) fn group_separator(ui: &mut Ui) {
-    if ui.layout().main_dir() == egui::Direction::LeftToRight && ui.available_width() < separator_width(ui) {
-        return;
-    }
-    boundary(ui, |ui| {
-        ui.separator();
+    let label = tl!("Global Edit Options");
+    ranked(ui, rank::DETAIL, |ui| {
+        let options = IconButton::new(IconId::new("chevron-down")).label(label).enabled(!on).show(ui);
+        // Properties' popover with the bar's own flag: closed while Global Edit is on, and it stays closed after.
+        let mut open = app.ui.bar_popovers.global_edit;
+        crate::panels::properties::global_edit_popover(app, ui, &options.response, &mut open);
+        app.ui.bar_popovers.global_edit = open;
+        note_popover_opener(app, ui, BarOpener::GlobalEdit);
     });
 }
 
-/// Erases the row `ui`'s last group separator when no control was drawn after it in this pass, or
-/// none had room in the row. The end of the Control bar's controls row calls it too.
-fn erase_trailing(ui: &mut Ui) {
-    let key = boundary_key(ui);
-    let Some(b) = ui.data_mut(|d| {
-        let b = d.get_temp::<Boundary>(key);
-        d.remove::<Boundary>(key);
-        b
-    }) else {
+/// A control of the Control bar whose popover's open state the app keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarOpener {
+    /// The Fill or Stroke chip with this response id, the one its open palette keeps.
+    PaintChip(egui::Id),
+    /// The "Stroke:" link.
+    Stroke,
+    /// The "Opacity:" link.
+    Opacity,
+    /// The Global Edit Options dropdown.
+    GlobalEdit,
+    /// The Transform link.
+    Transform,
+}
+
+/// The open popovers of the Control bar, and which of the controls that open them the bar drew in this pass.
+/// `UiState::paint_popover` holds the Fill and Stroke chips' popover, and the Transform panel's state the Transform
+/// link's.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BarPopovers {
+    /// The Stroke panel is open under the "Stroke:" link.
+    pub(crate) stroke: bool,
+    /// The Transparency panel is open under the "Opacity:" link.
+    pub(crate) transparency: bool,
+    /// The Global Edit Options are open.
+    pub(crate) global_edit: bool,
+    /// Whether the bar last ran floating.
+    floating: bool,
+    /// The controls drawn in this pass.
+    drawn: Vec<BarOpener>,
+    /// The bar ran in this pass to be drawn.
+    ran: bool,
+    /// The bar ran in this pass to be measured.
+    measured: bool,
+}
+
+impl BarPopovers {
+    /// Whether a popover kept here is open.
+    fn any_open(&self) -> bool {
+        self.stroke || self.transparency || self.global_edit
+    }
+}
+
+/// Notes that the Control bar draws `opener` in this pass. A run that only measures the bar notes nothing: it also runs
+/// the members that a narrow bar leaves out.
+pub(crate) fn note_popover_opener(app: &mut VectorcraftApp, ui: &Ui, opener: BarOpener) {
+    let drawn = &mut app.ui.bar_popovers.drawn;
+    if !crate::panels::measuring(ui) && !drawn.contains(&opener) {
+        drawn.push(opener);
+    }
+}
+
+/// Closes each popover of the Control bar whose control the bar did not draw in this pass: the bar is hidden or too
+/// narrow for the control, or the selection, the tool or the bar's panel menu took the control away. A popover left
+/// open would open again with its control. Runs after the shell's pass. A pass that only measured the bar closes
+/// nothing here. While one of these popovers is open the bar's slot runs in every pass ([`control_version`]), so a bar on
+/// screen always notes its controls.
+pub(crate) fn close_hidden_bar_popovers(app: &mut VectorcraftApp) {
+    let popovers = &mut app.ui.bar_popovers;
+    let drawn = std::mem::take(&mut popovers.drawn);
+    let (ran, measured) = (std::mem::take(&mut popovers.ran), std::mem::take(&mut popovers.measured));
+    if measured && !ran {
         return;
-    };
-    if b.pass != ui.ctx().cumulative_pass_nr() || (b.after != ui.next_auto_id() && !b.at_end) {
+    }
+    let shows = |opener| drawn.contains(&opener);
+    popovers.stroke &= shows(BarOpener::Stroke);
+    popovers.transparency &= shows(BarOpener::Opacity);
+    popovers.global_edit &= shows(BarOpener::GlobalEdit);
+    app.ui.transform_panel.popover &= shows(BarOpener::Transform);
+    crate::panels::close_hidden_bar_palette(app, |chip| shows(BarOpener::PaintChip(chip)));
+}
+
+/// The Control bar's Fill and Stroke group: the fill and stroke chips, the Stroke link with the weight, and
+/// the width profile. A narrow bar leaves out the width profile first, then the Stroke link with the weight,
+/// then the two chips.
+fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let shown_stroke = crate::panels::current_stroke(app);
+    let mixed = crate::panels::stroke_mixed(app, ui.ctx());
+    let weight = stroke_panel::shown_weight(app, shown_stroke.as_ref(), &mixed);
+    group(ui, rank::GROUP, |ui| {
+        crate::panels::paint_chip(app, ui, false);
+        crate::panels::paint_chip(app, ui, true);
+    });
+    ranked(ui, rank::GROUP, |ui| {
+        stroke_panel::link_field(app, ui, tl!("Stroke:"), weight);
+    });
+    ranked(ui, rank::DETAIL, |ui| stroke_panel::profile_select(app, ui));
+}
+
+/// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
+/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
+/// dock column wide, as the docked panel is.
+fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
+    let label = tl!("Opacity:");
+    let (mut link, mut edit) = (false, None);
+    let target = crate::panels::transparency_target(app);
+    group(ui, rank::OPACITY, |ui| {
+        let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
+            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
+                .enabled(selected)
+                .range(0.0..=100.0)
+                .unit("%")
+                .scrub_by_label()
+                .edit_target(&target)
+                .show(ui);
+            link |= number.link;
+            keep_events(&mut edit, number.edit);
+        });
+        let mut open = app.ui.bar_popovers.transparency;
+        if link {
+            open = !open;
+        }
+        Popover::new(tl!("Transparency"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::popup_view::show(app, ui, crate::panels::transparency::show));
+        });
+        app.ui.bar_popovers.transparency = open;
+        note_popover_opener(app, ui, BarOpener::Opacity);
+    });
+    if let Some(edit) = edit {
+        crate::panels::transparency::apply_opacity(app, &edit, selected);
+    }
+}
+
+/// The Control bar's Graphic Style group for a selection: the Style link and chip, then Recolor Artwork and
+/// Global Edit Options. A narrow bar leaves out Global Edit Options first, then Recolor Artwork, then the Style
+/// link with its chip.
+fn style_group(app: &mut VectorcraftApp, ui: &mut Ui) {
+    ranked(ui, rank::GROUP, |ui| crate::panels::graphic_styles::style_control(app, ui));
+    // Recolor Artwork, when the selection has colours to recolour.
+    let colored = app.session.active().is_some_and(|st| crate::canvas::has_colors(&st.doc, &st.selection.objects));
+    if colored {
+        let mut recolor = false;
+        ranked(ui, rank::DETAIL, |ui| recolor |= IconButton::new(IconId::new("palette")).label(tl!("Recolor Artwork")).show(ui).clicked());
+        if recolor {
+            crate::menus::invoke(app, "ui.recolorDialog", json!({}));
+        }
+    }
+    global_edit_options(app, ui);
+}
+
+/// The label of each attribute of [`vectorcraft_engine::cmd::SIMILAR`] in the Select Similar Options
+/// menu, translated.
+fn similar_label(by: &str) -> &'static str {
+    match by {
+        "all" => tl!("All"),
+        "fillColor" => tl!("Fill Color"),
+        "fillAndStroke" => tl!("Fill & Stroke"),
+        "strokeColor" => tl!("Stroke Color"),
+        "strokeWeight" => tl!("Stroke Weight"),
+        "opacity" => tl!("Opacity"),
+        "blendingMode" => tl!("Blending Mode"),
+        "appearance" => tl!("Appearance"),
+        "graphicStyle" => tl!("Graphic Style"),
+        "shapeType" => tl!("Shape"),
+        _ => tl!("Symbol Instance"),
+    }
+}
+
+/// The Control bar's Select Similar Objects button and, beside it, the Select Similar Options menu
+/// (<https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165>). The
+/// button runs `select.similar`, which selects the objects like the first selected one by the
+/// attribute kept for the session; a menu item runs it by that item's attribute, which is kept from
+/// then on, and the kept one is checked. Both are off while `select.similar` cannot run. They show
+/// together at the right end of the bar while something is selected and the panel menu has Object
+/// Options on, and are the first members a narrow bar leaves out.
+fn trailing_select_similar(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let selected = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
+    if !selected || !group_on(app, "objectOptions") {
         return;
     }
-    let painter = ui.painter();
-    for i in b.shapes.0 + 1..b.shapes.1 {
-        painter.set(egui::layers::ShapeIdx(i), egui::Shape::Noop);
-    }
-}
-
-/// The room the controls at the end of the Control bar need: the Transform link, or Document Setup
-/// and Preferences with nothing selected, or none while the panel menu has that group off. The
-/// groups ahead of them (the Paragraph section, area type's vertical alignment, the Align buttons,
-/// the Align To menu and the Distribute buttons) show only while it is left, so the bar trims them
-/// from its right end (#5372), after the inline X/Y/W/H fields.
-fn end_width(app: &VectorcraftApp, ui: &Ui, nothing_selected: bool) -> f32 {
-    if nothing_selected {
-        if group_on(app, "documentOptions") { DOCUMENT_SETUP_WIDTH + ui.spacing().item_spacing.x + PREFERENCES_WIDTH } else { 0.0 }
-    } else if group_on(app, "transform") {
-        crate::panels::transform::link_width(ui)
-    } else {
-        0.0
-    }
-}
-
-/// The room the Control bar's Fill and Stroke, Opacity, Graphic Style and Character groups leave
-/// for the Transform link: the link and the gap and separator ahead of it, while something is
-/// `selected` and the panel menu has the Transform group on, or none. Those groups show each control
-/// only while this room is left after it, so the bar leaves them out before the link.
-fn transform_reserve(app: &VectorcraftApp, ui: &Ui, selected: bool) -> f32 {
-    if selected && group_on(app, "transform") { group_end_width(ui) + crate::panels::transform::link_width(ui) } else { 0.0 }
-}
-
-/// Draws the Control bar's groups between its Character controls and the Transform link, and
-/// returns whether the Transform link and X/Y/W/H follow (false: nothing is selected, and Document
-/// Setup and Preferences, drawn here, end the bar, or the Transform group is off). The groups are
-/// the Paragraph section and area type's vertical alignment (#3759), then the Align buttons, the
-/// Align To menu and, for two or more objects, the Distribute buttons (a single object keeps the bar
-/// as it was); each shows only while the end of the bar keeps its room. Groups the panel menu has
-/// off are left out, and take no room. Without `room` (the Character group had none), all of these
-/// groups are left out, so the bar trims them from its right end before the Character group. The
-/// Character group without its room, and a control left out for room here, are noted with
-/// [`left_out`].
-fn groups_before_transform(app: &mut VectorcraftApp, ui: &mut Ui, objects: usize, room: bool) -> bool {
-    if !room {
-        left_out(ui);
-    }
-    let nothing = objects == 0;
-    let end = end_width(app, ui, nothing);
-    if room && group_on(app, "paragraph") && crate::panels::paragraph::control_bar(app, ui, BUTTON, |ui| group_end_width(ui) + end) {
-        group_end(ui);
-    }
-    if room && group_on(app, "verticalAlignment") && crate::panels::properties::vertical_align::shown(app).is_some() {
-        if ui.available_width() >= buttons_width(ui, 4) + group_end_width(ui) + end {
-            if crate::panels::properties::vertical_align::buttons(app, ui, BUTTON) {
-                group_end(ui);
-            }
-        } else {
-            left_out(ui);
+    let enabled = crate::menus::enabled(app, "select.similar");
+    let kept: Vec<(&str, bool)> = vectorcraft_engine::cmd::SIMILAR.iter().map(|entry| (entry.0, app.session.select_similar == entry.0)).collect();
+    let mut params = None;
+    group(ui, rank::SELECT_SIMILAR, |ui| {
+        if IconButton::new(IconId::new("copy")).label(tl!("Select Similar Objects")).enabled(enabled).show(ui).clicked() {
+            params = Some(json!({}));
         }
-    }
-    if nothing {
-        // Each button shows only while the bar has room left for it, so Preferences can show
-        // when Document Setup did not fit.
-        if group_on(app, "documentOptions") {
-            if ui.available_width() >= DOCUMENT_SETUP_WIDTH && widgets::flat_button(ui, tl!("Document Setup"), DOCUMENT_SETUP_WIDTH).clicked() {
-                app.run("file.documentSetup", json!({})).ok();
-            }
-            if ui.available_width() >= PREFERENCES_WIDTH && widgets::flat_button(ui, tl!("Preferences"), PREFERENCES_WIDTH).clicked() {
-                app.run("edit.preferences", json!({})).ok();
-            }
-        }
-        return false;
-    }
-    let transform = group_on(app, "transform");
-    let end = if transform { separator_width(ui) + end } else { 0.0 };
-    if room && group_on(app, "alignDistribute") {
-        if ui.available_width() < buttons_width(ui, 7) + end {
-            left_out(ui);
-            return transform;
-        }
-        crate::panels::align::align_buttons(app, ui, BUTTON);
-        if ui.available_width() >= crate::panels::align::align_to_menu_width(BUTTON) + ui.spacing().item_spacing.x + end {
-            crate::panels::align::align_to_menu(app, ui, BUTTON);
-            if objects > 1 {
-                if ui.available_width() >= GROUP_GAP + buttons_width(ui, 6) + end {
-                    ui.add_space(GROUP_GAP);
-                    crate::panels::align::distribute_buttons(app, ui, BUTTON);
-                } else {
-                    left_out(ui);
+        let label = tl!("Select Similar Options");
+        let options = IconButton::new(IconId::new("chevron-down")).label(label).enabled(enabled).popup(PopupKind::Menu).show(ui);
+        Menu::new(label).opened_by(&options, Trigger::Click).show(ui, |ui, _| {
+            for &(by, on) in &kept {
+                // A menu row reads `&` as its mnemonic marker: `&&` is the character.
+                if MenuItem::new(similar_label(by).replace('&', "&&")).check(on).show(ui).ran {
+                    params = Some(json!({ "by": by }));
                 }
             }
-        } else {
-            left_out(ui);
-        }
-        if transform {
-            boundary(ui, separator);
-        }
-    }
-    transform
-}
-
-/// Draws the Control bar's Align group after the artboard controls, with the Artboard tool in use:
-/// the Align buttons, the Align To menu and, while they can space the selected artboards
-/// ([`crate::panels::align::artboards_distribute`]), the Distribute buttons. They align and
-/// distribute the selected artboards
-/// ([`crate::panels::align::run_button`]). Each shows only while the bar has room for it, and none
-/// while the panel menu has the group off.
-fn artboard_align_group(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if !group_on(app, "alignDistribute") || app.session.active().is_none() || ui.available_width() < separator_width(ui) + buttons_width(ui, 7) {
-        return;
-    }
-    boundary(ui, separator);
-    crate::panels::align::align_buttons(app, ui, BUTTON);
-    if ui.available_width() >= crate::panels::align::align_to_menu_width(BUTTON) + ui.spacing().item_spacing.x {
-        crate::panels::align::align_to_menu(app, ui, BUTTON);
-        if crate::panels::align::artboards_distribute(app) && ui.available_width() >= GROUP_GAP + buttons_width(ui, 6) {
-            ui.add_space(GROUP_GAP);
-            crate::panels::align::distribute_buttons(app, ui, BUTTON);
-        }
+        });
+    });
+    if let Some(params) = params {
+        crate::menus::invoke(app, "select.similar", params);
     }
 }
 
@@ -516,13 +793,29 @@ fn artboard_align_group(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// bottom of the window, or floating over it.
 pub const CONTROL_BAR_EDGES: [&str; 3] = ["top", "bottom", "float"];
 
-/// Where `window.control.dock {edge: "float"}` floats the Control bar the first time: its top-left
-/// corner in window points.
-pub const CONTROL_BAR_FLOAT_AT: [f32; 2] = [60.0, 80.0];
-
 /// The entry of [`CONTROL_BAR_EDGES`] the Control bar is at in `ui`.
 pub fn control_bar_placement(ui: &crate::state::UiState) -> &'static str {
     CONTROL_BAR_EDGES[if ui.control_bar_floating { 2 } else { usize::from(ui.control_bar_bottom) }]
+}
+
+/// Where the Control bar sits, as the shell's options slot takes it.
+pub(crate) fn control_bar_place(ui: &crate::state::UiState) -> OptionsBarPlace {
+    OptionsBarPlace::new(ui.control_bar_bottom, ui.control_bar_floating, ui.control_bar_float_pos)
+}
+
+/// Keeps the place the shell moved the Control bar to in the pass it drew at `drawn`; `place` equal to `drawn` is no move,
+/// and leaves a place that a command set during the pass (`window.control.dock`, a workspace) as it is. Floating keeps
+/// the edge and docking keeps the floating corner, as `window.control.dock` does; a corner that is not finite counts as
+/// unset. A bar that moved during the pass shows at its new place in the next one, which this asks for.
+pub(crate) fn keep_control_bar_place(ui: &mut crate::state::UiState, ctx: &egui::Context, drawn: OptionsBarPlace, place: OptionsBarPlace) {
+    if place != drawn {
+        ui.control_bar_bottom = place.bottom;
+        ui.control_bar_floating = place.floating;
+        ui.control_bar_float_pos = place.at.filter(|at| at.iter().all(|v| v.is_finite()));
+    }
+    if control_bar_place(ui) != drawn {
+        ctx.request_repaint();
+    }
 }
 
 /// The groups of the Control bar's options that its panel menu turns on or off
@@ -560,7 +853,7 @@ fn group_label(group: &str) -> &'static str {
         "graphicStyle" => tl!("Graphic Style"),
         "character" => tl!("Character"),
         "paragraph" => tl!("Paragraph"),
-        "verticalAlignment" => tl!("Vertical Alignment"),
+        "verticalAlignment" => tl!("Vertical Text Alignment"),
         "alignDistribute" => tl!("Align and Distribute"),
         "transform" => tl!("Transform"),
         "artboardOptions" => tl!("Artboard Options"),
@@ -582,500 +875,378 @@ pub fn read_hidden_groups<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std:
     Ok(ids.filter(|id| CONTROL_BAR_GROUPS.contains(id)).map(str::to_string).collect())
 }
 
-/// The side of the Control bar's panel menu button, at the bar's right end.
-const MENU_BUTTON: f32 = 16.0;
-
-/// The height of the band drawn along the edge of the window that a gripper drag docks the bar to.
-const DOCK_BAND: f32 = 4.0;
-
-/// The Control bar's height, docked or floating.
-const HEIGHT: f32 = 34.0;
-
-/// The Control bar's inner margin left and right, around its gripper and its panel menu button.
-const MARGIN: f32 = 10.0;
-
-/// The width the floating Control bar takes in a window wide enough for it.
-const FLOAT_WIDTH: f32 = 800.0;
-
-/// How near the edge the bar docks to a gripper drag is released for the bar to dock there; a
-/// release farther from both edges floats the bar.
-const DOCK_ZONE: f32 = 24.0;
-
-/// The key of a gripper drag in progress: where the pointer holds the bar from its top-left
-/// corner, and the gripper's widget id.
-fn move_id() -> egui::Id {
-    egui::Id::unique("control_bar_gripper_move")
+/// The rows of the panel menu: an item for each group of [`CONTROL_BAR_GROUPS`], checked while the group is
+/// on, then Dock to Top and Dock to Bottom, the edge the bar is docked to checked, and neither while it floats.
+fn panel_menu_rows(app: &VectorcraftApp) -> [Vec<CommandRow>; 2] {
+    let groups = CONTROL_BAR_GROUPS
+        .iter()
+        .map(|&group| CommandRow {
+            label: group_label(group),
+            check: Some(group_on(app, group)),
+            enabled: true,
+            id: "window.control.options",
+            params: json!({ "group": group }),
+        })
+        .collect();
+    let placed = control_bar_placement(&app.ui);
+    let docks = [tl!("Dock to Top"), tl!("Dock to Bottom")]
+        .into_iter()
+        .zip(CONTROL_BAR_EDGES)
+        .map(|(label, edge)| CommandRow {
+            label,
+            check: Some(placed == edge),
+            enabled: true,
+            id: "window.control.dock",
+            params: json!({ "edge": edge }),
+        })
+        .collect();
+    [groups, docks]
 }
 
-/// Is the Control bar's gripper being dragged, the frame that releases it included? An Escape then
-/// cancels the drag, and nothing else. A drag left over from a bar hidden while the button was held
-/// ends with the button.
-pub fn control_bar_moving(ctx: &egui::Context) -> bool {
-    let Some((_, gripper)) = ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Id)>(move_id())) else { return false };
-    ctx.input(|i| i.pointer.primary_down()) || ctx.drag_stopped_id() == Some(gripper)
+/// The ≡ button at the bar's reading end and its menu; `picked` takes the command of the row that ran.
+fn panel_menu(ui: &mut Ui, rows: &[Vec<CommandRow>; 2], picked: &mut Option<(&'static str, Value)>) {
+    let button = IconButton::new(IconId::new("menu")).label(tl!("Panel menu")).popup(PopupKind::Menu).show(ui);
+    Menu::new(tl!("Control")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
+        for (i, section) in rows.iter().enumerate() {
+            if i > 0 {
+                Divider::horizontal().show(ui);
+            }
+            if let Some(ran) = command_rows(ui, section) {
+                *picked = Some(ran);
+            }
+        }
+    });
 }
 
-/// Where a gripper release puts the Control bar.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Release {
-    /// Docked to the bottom (true) or the top (false).
-    Edge(bool),
-    /// Floating, its top-left corner here.
-    Float(egui::Pos2),
+/// The Control bar's name for the selection when it is not the appearance summary's: the Artboard tool's, the
+/// anchor point's, an image's (the flag is true: its label is a link) or an Image Trace object's.
+fn object_name(app: &VectorcraftApp, anchors: AnchorControls) -> Option<(&'static str, bool)> {
+    if app.session.tool_id() == "artboard" {
+        return Some((tl!("Artboard"), false));
+    }
+    let st = app.session.active()?;
+    let [one] = st.selection.objects[..] else { return None };
+    let node = st.doc.node(one)?;
+    if anchors != AnchorControls::None {
+        return Some((tl!("Anchor Point"), false));
+    }
+    match &node.kind {
+        NodeKind::Image(im) => Some(if im.link.is_some() { (tl!("Linked File"), true) } else { (tl!("Embedded"), true) }),
+        _ if crate::panels::image_trace::is_trace(node) => Some((tl!("Image Tracing"), false)),
+        _ => None,
+    }
 }
 
-/// The width of the floating Control bar in a window whose room below the menu bar is `room`.
-fn float_width(room: egui::Rect) -> f32 {
-    FLOAT_WIDTH.min(room.width()).max(2.0 * MARGIN + MENU_BUTTON + 6.0)
+/// Hover tooltip listing the selection's anchor point, closed path, and open path counts
+/// (omitting any zero count), or `None` when the selection contains no paths (#15449).
+fn selection_counts_tooltip(counts: crate::panels::appearance::PathCounts) -> Option<String> {
+    let mut lines = Vec::with_capacity(3);
+    if counts.anchors > 0 {
+        let count = counts.anchors.to_string();
+        lines.push(crate::i18n::fmt(tl!("Anchor Points: {count}"), &[("count", &count)]));
+    }
+    if counts.closed_paths > 0 {
+        let count = counts.closed_paths.to_string();
+        lines.push(crate::i18n::fmt(tl!("Closed Paths: {count}"), &[("count", &count)]));
+    }
+    if counts.open_paths > 0 {
+        let count = counts.open_paths.to_string();
+        lines.push(crate::i18n::fmt(tl!("Open Paths: {count}"), &[("count", &count)]));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// The floating Control bar's rect for its saved corner `pos`, kept inside `room`, the window below
-/// the menu bar, so its gripper and panel menu stay in reach.
-fn float_rect(pos: Option<[f32; 2]>, room: egui::Rect) -> egui::Rect {
-    let size = vec2(float_width(room), HEIGHT);
-    egui::Rect::from_min_size(crate::tools_float::clamp(pos.unwrap_or(CONTROL_BAR_FLOAT_AT), size, room), size)
+/// The Control bar's object label, `label`. For one selected image (`image`: Linked File or Embedded) it is a
+/// link, and a click opens the Links panel on the image with its Link Info.
+fn object_label(app: &mut VectorcraftApp, ui: &mut Ui, label: Label, tooltip: Option<String>, image: bool) {
+    if !image {
+        let mut text = Text::new(label).elide(Elide::End);
+        if let Some(tip) = tooltip {
+            text = text.tooltip(tip);
+        }
+        text.show(ui);
+    } else {
+        let mut link = crate::panels::option_link(label);
+        if let Some(tip) = tooltip {
+            link = link.tooltip(tip);
+        }
+        if link.show(ui).clicked() {
+            crate::panels::links::show_selected_image(app, ui.ctx());
+        }
+    }
 }
 
-/// Where a gripper drag released at `at` puts the bar, held at `grab` from its top-left corner:
-/// within [`DOCK_ZONE`] of the top or the bottom of `room` (the window below the menu bar) docked
-/// there, farther from both floating under the pointer. In a window too short for the two zones
-/// and a floating bar between them, it docks at the nearer edge. A release outside `window` puts
-/// it nowhere, and the bar stays where it was.
-fn release_at(at: egui::Pos2, grab: egui::Vec2, room: egui::Rect, window: egui::Rect) -> Option<Release> {
-    if !window.contains(at) || !at.x.is_finite() || !at.y.is_finite() {
+/// The Control bar's members, after its grip, in the order of the bar.
+fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
+    BarGrip::new().show(ui);
+    let Some(st) = app.session.active() else {
+        Text::new(tl!("No Document")).shade(Shade::Muted).show(ui);
+        return;
+    };
+    let count = st.selection.objects.len();
+    let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
+    if group_on(app, "snapping") {
+        snapping_menus(app, ui);
+    }
+    let anchors = anchor_controls(app);
+    let summary = crate::panels::appearance::summary(app);
+    let tooltip = if show_count && app.session.tool_id() != "artboard" {
+        summary.as_deref().and_then(|s| selection_counts_tooltip(s.path_counts(app)))
+    } else {
+        None
+    };
+    let (label, image): (Label, bool) = match object_name(app, anchors) {
+        Some((name, image)) => (name.into(), image),
+        None => {
+            let name = tl!(summary.as_deref().map_or("No Selection", |s| s.label));
+            let selected = summary.as_deref().map_or(0, |s| s.count);
+            if show_count && selected > 1 {
+                let count = selected.to_string();
+                (crate::i18n::fmt(tl!("({count}) {name}"), &[("count", &count), ("name", name)]).into(), false)
+            } else {
+                (name.into(), false)
+            }
+        }
+    };
+    object_label(app, ui, label, tooltip, image);
+    // With the Artboard tool in use, the bar shows the active artboard's controls in place
+    // of the object controls.
+    let (artboard_options, transform) = (group_on(app, "artboardOptions"), group_on(app, "transform"));
+    if crate::panels::artboards::control_bar(app, ui, artboard_options, transform) {
+        if group_on(app, "alignDistribute") {
+            group(ui, rank::GROUP, |ui| crate::panels::align::control_bar_strip(app, ui));
+        }
+        return;
+    }
+    let anchor_group = anchors != AnchorControls::None && group_on(app, "anchors");
+    if anchor_group {
+        group(ui, rank::GROUP, |ui| {
+            anchor_buttons(app, ui, anchors);
+            if anchors == AnchorControls::All {
+                interpolate_switch(app, ui);
+            }
+        });
+    }
+    if app.session.tool_id() == "directSelection" && group_on(app, "toolOptions") {
+        point_options_menu(app, ui);
+    }
+    if anchor_group {
+        corner_radius(app, ui);
+    }
+    let object_options = group_on(app, "objectOptions");
+    if object_options {
+        isolation_button(app, ui);
+    }
+    // An image, a placed document or an Image Trace object shows its own controls in place of
+    // Fill and Stroke, and leaves Fill and Stroke out while the Image Options group is off too.
+    let image = if group_on(app, "imageOptions") {
+        crate::place::control_bar_details(app, ui) || crate::panels::image_trace::control_bar(app, ui)
+    } else {
+        crate::place::selected_file(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
+    };
+    if group_on(app, "toolOptions") {
+        crate::toolbar::control_bar_options(app, ui);
+    }
+    if object_options {
+        crate::dialogs::envelope::control_bar(app, ui);
+        crate::panels::symbols::control_bar(app, ui);
+    }
+    if !image && group_on(app, "fillStroke") {
+        fill_and_stroke(app, ui);
+    }
+    if group_on(app, "opacity") {
+        let transparency = has_first.then(|| crate::panels::bar_transparency(app, ui.ctx())).flatten();
+        let opacity = transparency.map_or(1.0, |t| t.0);
+        opacity_field(app, ui, opacity, count > 0 && transparency.is_some());
+    }
+    if group_on(app, "graphicStyle") && count > 0 {
+        style_group(app, ui);
+    }
+    let (character, paragraph) = (group_on(app, "character"), group_on(app, "paragraph"));
+    let typed = (character || paragraph) && crate::panels::character::text_style(app).is_some();
+    // With a Type tool and no type selected, the Character group shows the settings new type gets.
+    let type_tool = crate::canvas::task_bar::TYPE_TOOLS.contains(&app.session.tool_id());
+    let new_type = character && !typed && type_tool && crate::panels::character::sets_new_type(app);
+    if (typed && character) || new_type {
+        ranked(ui, rank::TYPE, |ui| {
+            crate::panels::character::control_bar(app, ui);
+        });
+    }
+    if typed && paragraph {
+        // The Paragraph group ranks its link and its Align buttons as two members, so the buttons leave first.
+        crate::panels::paragraph::control_bar(app, ui);
+    }
+    let vertical = group_on(app, "verticalAlignment") && crate::panels::properties::vertical_align::shown(app).is_some();
+    if vertical {
+        group(ui, rank::TYPE, |ui| {
+            crate::panels::properties::vertical_align::buttons(app, ui);
+        });
+    }
+    if count == 0 {
+        if group_on(app, "documentOptions") {
+            document_buttons(app, ui);
+        }
+        return;
+    }
+    let type_groups = typed || new_type || vertical;
+    if group_on(app, "alignDistribute") {
+        // After the type groups, the Align buttons take their rank and, coming last, leave first.
+        let rank = if type_groups { rank::TYPE } else { rank::GROUP };
+        group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
+    }
+    // After Align To, which sets the key object.
+    if object_options {
+        transform_each_switch(app, ui);
+    }
+    if transform {
+        // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.
+        Divider::vertical().show(ui);
+        crate::panels::transform::link(app, ui);
+        if app.selection_box().is_some() {
+            let [mut reference, mut position, mut size] = [TransformGroups::NONE; 3];
+            reference.reference = true;
+            position.position = true;
+            size.size = true;
+            let [reference_rank, position_rank, size_rank] = transform_ranks(app, type_groups);
+            let groups = [
+                ("transform-reference", reference_rank, reference),
+                ("transform-position", position_rank, position),
+                ("transform-size", size_rank, size),
+            ];
+            for (id, rank, group) in groups {
+                Row::new().id_salt(id).fit_rank(rank).show(ui, |ui, _| {
+                    crate::panels::transform::object_bar_fields(app, ui, group);
+                });
+            }
+            // The tools that show the box as one to scale and turn the selection by.
+            if matches!(app.session.tool_id(), "selection" | "freeTransform") {
+                Row::new().id_salt("transform-square-box").fit_rank(rank::SQUARE_BOX).show(ui, |ui, _| {
+                    crate::panels::transform::square_box_button(app, ui);
+                });
+            }
+        }
+    }
+    // Select Similar Objects comes last: only Keep Bounding Box Square to the Page leaves a narrow bar before it.
+    trailing_select_similar(app, ui);
+}
+
+/// The Document Setup and Preferences buttons, shown with nothing selected: a narrow bar leaves Document
+/// Setup out first.
+fn document_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let (mut setup, mut preferences) = (false, false);
+    group(ui, rank::DETAIL, |ui| setup |= Button::new(tl!("Document Setup")).show(ui).clicked());
+    ranked(ui, rank::GROUP, |ui| preferences |= Button::new(tl!("Preferences")).show(ui).clicked());
+    if setup {
+        crate::panels::run_or_report(app, "file.documentSetup", json!({}));
+    }
+    if preferences {
+        crate::panels::run_or_report(app, "edit.preferences", json!({}));
+    }
+}
+
+/// The Control slot's current inputs for ordinary path and document controls. Delegated
+/// image, text, add-on and special editing controls can own state outside these inputs.
+pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
+    use crate::dock::inputs;
+
+    let placement = control_bar_placement(&app.ui);
+    let groups = &app.ui.control_bar_hidden_groups;
+    let show_count = app.session.prefs.show_selection_count_in_control_bar;
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let Some(st) = app.session.active() else {
+        return Some(inputs::generation(ctx, "control-empty-slot", (placement, groups.clone(), rules, crate::i18n::current())));
+    };
+    let session = &app.session;
+    let tool = session.tool_id();
+    if !matches!(tool, "selection" | "directSelection" | vectorcraft_tools::shared::ID | "circle" | "selectByPath")
+        || session.tool_editing()
+        || session.tool_waiting()
+        || !app.placing.pending.is_empty()
+        || st.doc.pattern_edit.is_some()
+        || st.doc.mask_edit.is_some()
+        || st.doc.symbol_edit.is_some()
+        || st.isolation.is_some()
+    {
         return None;
     }
-    if room.height() < 2.0 * DOCK_ZONE + HEIGHT {
-        return Some(Release::Edge(at.y > room.center().y));
+    match st.selection.objects.as_slice() {
+        [] => {}
+        [id] if st.doc.node(*id).is_some_and(|node| matches!(node.kind, NodeKind::Path { .. }) && !crate::panels::image_trace::is_trace(node)) => {}
+        _ => return None,
     }
-    Some(if at.y < room.top() + DOCK_ZONE {
-        Release::Edge(false)
-    } else if at.y > room.bottom() - DOCK_ZONE {
-        Release::Edge(true)
-    } else {
-        let corner = at - grab;
-        Release::Float(float_rect(Some([corner.x, corner.y]), room).min)
-    })
+    // Keep the slot's scope while an ordinary field is editing. A fresh version on each
+    // active pass lets it continue processing the gesture and its preview in that scope.
+    let editing = session.in_interaction()
+        || session.tool_busy()
+        || st.undo_group.is_some()
+        || !app.edit_scopes.is_empty()
+        || !app.edit_previews.is_empty()
+        || app.ui.paint_popover.is_some()
+        || app.ui.bar_popovers.any_open()
+        || app.ui.properties_panel.bar_tool_draft.is_some()
+        || crate::panels::transform::memo_pending(app, ctx);
+    let live = editing.then(|| ctx.cumulative_pass_nr());
+    // This group owns a pass-scoped style popover and reads a private thumbnail preview
+    // choice. Keep it live along with its Global Edit Options close handling.
+    if !st.selection.objects.is_empty() && group_on(app, "graphicStyle") {
+        return None;
+    }
+    Some(inputs::generation(
+        ctx,
+        "control-slot",
+        (
+            (st.uid, st.revision, st.reverts),
+            (placement, groups.clone(), show_count, rules, ctx.input(|input| input.modifiers)),
+            (tool, inputs::tool_options(app, ctx), session.select_similar, session.prefs.interpolate_control_points),
+            inputs::editing(app, ctx),
+            inputs::alignment(app),
+            inputs::transform(app),
+            (
+                SnapChecks::of(app),
+                crate::menus::point_options::states(&session.prefs),
+                crate::menus::selection_options::states(&session.prefs),
+                session.prefs.single_corner_radius,
+                crate::icons::ToolIcons::of(&session.prefs),
+                crate::i18n::current(),
+            ),
+            inputs::selection(app, ctx),
+            (inputs::stroke_profiles(app, ctx), session.fill_active),
+            (crate::panels::picture_key(), vectorcraft_text::layout_inputs()),
+            (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
+        ),
+    ))
 }
 
-/// Docks the Control bar to `edge` of [`CONTROL_BAR_EDGES`], through its command.
-fn dock(app: &mut VectorcraftApp, edge: &str) {
-    crate::menus::invoke(app, "window.control.dock", json!({ "edge": edge }));
-}
-
-/// The Control bar's panel menu: an item for each group of [`CONTROL_BAR_GROUPS`], checked while
-/// the group is on, which turns it on or off; then Dock to Top and Dock to Bottom, the edge the bar
-/// is docked to checked, and neither while it floats. In a window too short for every item, the
-/// list scrolls.
-fn panel_menu(app: &mut VectorcraftApp, ui: &mut Ui, rect: egui::Rect) {
-    let resp = crate::panels::menu_button(ui, "control", rect);
-    egui::Popup::menu(&resp).show(|ui| {
-        widgets::menu_min_width(ui, 160.0);
-        widgets::menu_scroll(ui, |ui| {
-            for group in CONTROL_BAR_GROUPS {
-                if widgets::menu_item(ui, group_label(group), true, group_on(app, group)) {
-                    crate::menus::invoke(app, "window.control.options", json!({ "group": group }));
-                }
-            }
-            ui.separator();
-            for (i, label) in [tl!("Dock to Top"), tl!("Dock to Bottom")].into_iter().enumerate() {
-                if widgets::menu_item(ui, label, true, control_bar_placement(&app.ui) == CONTROL_BAR_EDGES[i]) {
-                    dock(app, CONTROL_BAR_EDGES[i]);
-                }
-            }
-        });
-    });
-}
-
-/// The Control bar's Fill and Stroke group: the fill and stroke chips, the Stroke link, the weight
-/// and the width profile, and the separator after them while a control follows ([`group_separator`]).
-/// Short of room, the bar leaves out the width profile first, then the Stroke link with the weight,
-/// then the two chips; each shows only while the bar has room for all of it and `reserve` after it
-/// ([`transform_reserve`]), and a control left out is noted with [`left_out`].
-fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui, reserve: f32) {
-    if ui.available_width() < row_width(ui, &[CHIP_WIDTH, CHIP_WIDTH]) + reserve {
-        left_out(ui);
-        return;
-    }
-    let shown_stroke = crate::panels::current_stroke(app);
-    let mixed = crate::panels::stroke_mixed(app, ui.ctx());
-    let weight = stroke_panel::shown_weight(app, shown_stroke.as_ref(), &mixed);
-    crate::panels::paint_chip(app, ui, false, PAINT_CHIP, true);
-    crate::panels::paint_chip(app, ui, true, PAINT_CHIP, true);
-    // The link opens the Stroke panel as a popover under it; then the weight spinner
-    // (with presets) and the width profile.
-    let link = widgets::text_width(ui, stroke_panel::link_text(ui, tl!("Stroke:")));
-    if ui.available_width() >= row_width(ui, &[link, WEIGHT_FIELD_WIDTH]) + reserve {
-        stroke_panel::link(app, ui, tl!("Stroke:"));
-        stroke_panel::weight_field(app, ui, "cb-stroke", weight, WEIGHT_FIELD_WIDTH);
-        if ui.available_width() < row_width(ui, &[stroke_panel::PROFILE_DROPDOWN_WIDTH]) + reserve {
-            left_out(ui);
-        } else if let Some(id) = stroke_panel::profile_dropdown(app, ui, shown_stroke.as_ref().and_then(|s| s.profile.as_ref())) {
-            app.run("stroke.set", json!({"profile": id})).ok();
-        }
-    } else {
-        left_out(ui);
-    }
-    group_end(ui);
-}
-
-/// The Control bar's Opacity group (its link and field, showing `opacity`) and, with something
-/// `selected`, its Graphic Style group (Style, Recolor Artwork and Global Edit Options), each while
-/// the panel menu has it on, and the separator after them while a control follows. Short of room,
-/// the bar leaves out Global Edit Options first, then Recolor Artwork, then the Style link with its
-/// chip. The Opacity link with its field and the Style link with its chip each show only while the
-/// bar has room for all of it and `reserve` after it ([`transform_reserve`]), so the narrower Style
-/// part can show without the Opacity part. A control left out is noted with [`left_out`].
-fn opacity_and_style(app: &mut VectorcraftApp, ui: &mut Ui, t: &Tokens, opacity: f32, selected: bool, reserve: f32) {
-    let (opacity_on, style_on) = (group_on(app, "opacity"), group_on(app, "graphicStyle") && selected);
-    let mut drawn = false;
-    if opacity_on {
-        let text = egui::RichText::new(tl!("Opacity:")).size(12.0).color(t.text).underline();
-        if ui.available_width() >= row_width(ui, &[widgets::text_width(ui, text.clone()), OPACITY_FIELD_WIDTH]) + reserve {
-            // A click opens the Transparency panel; a drag scrubs the field (#4088).
-            if crate::scrub::link_label(ui, text).clicked() {
-                app.ui.open_panel = Some("transparency".into());
-            }
-            if let Some(o) = widgets::plain_field(ui, "cb-opacity", opacity as f64 * 100.0, "%", 0, OPACITY_FIELD_WIDTH)
-                && selected
-            {
-                app.run("transparency.set", json!({"opacity": o.clamp(0.0, 100.0)})).ok();
-            }
-            drawn = true;
-        } else {
-            left_out(ui);
-        }
-    }
-    let text = egui::RichText::new(tl!("Style:")).size(12.0).color(t.text).underline();
-    let style_room = GROUP_GAP + row_width(ui, &[widgets::text_width(ui, text.clone()), CHIP_WIDTH]) + reserve;
-    if style_on && ui.available_width() < style_room {
-        left_out(ui);
-    } else if style_on {
-        // Style picker: the selection's graphic style; its menu applies another.
-        ui.add_space(GROUP_GAP);
-        if ui.link(text).clicked() {
-            app.ui.open_panel = Some("graphicStyles".into());
-        }
-        let resp =
-            widgets::chip_button_named(ui, PAINT_CHIP, true, tl!("Graphic Style"), |ui, r| crate::panels::graphic_styles::paint_linked(app, ui, r));
-        egui::Popup::menu(&resp).show(|ui| crate::panels::graphic_styles::picker(app, ui));
-        // Recolor Artwork, when the selection has colours to recolour.
-        let colored = app.session.active().is_some_and(|st| crate::canvas::has_colors(&st.doc, &st.selection.objects));
-        if colored && ui.available_width() < buttons_width(ui, 1) + reserve {
-            left_out(ui);
-        } else if colored && widgets::icon_button(ui, "palette", tl!("Recolor Artwork"), false, BUTTON).clicked() {
-            crate::menus::invoke(app, "ui.recolorDialog", json!({}));
-        }
-        global_edit_options(app, ui, reserve);
-        drawn = true;
-    }
-    if drawn {
-        group_separator(ui);
-    }
-}
-
-/// The width of the chevron that opens the Select Similar Options menu.
-const SELECT_SIMILAR_MENU_WIDTH: f32 = 16.0;
-
-/// The label of each attribute of [`vectorcraft_engine::cmd::SIMILAR`] in the Select Similar Options
-/// menu, translated.
-fn similar_label(by: &str) -> &'static str {
-    match by {
-        "all" => tl!("All"),
-        "fillColor" => tl!("Fill Color"),
-        "fillAndStroke" => tl!("Fill & Stroke"),
-        "strokeColor" => tl!("Stroke Color"),
-        "strokeWeight" => tl!("Stroke Weight"),
-        "opacity" => tl!("Opacity"),
-        "blendingMode" => tl!("Blending Mode"),
-        "appearance" => tl!("Appearance"),
-        "graphicStyle" => tl!("Graphic Style"),
-        "shapeType" => tl!("Shape"),
-        _ => tl!("Symbol Instance"),
-    }
-}
-
-/// The Control bar's Select Similar Objects button and, beside it, the Select Similar Options menu
-/// (<https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=165>). The
-/// button runs `select.similar`, which selects the objects like the first selected one by the
-/// attribute kept for the session; a menu item runs it by that item's attribute, which is kept from
-/// then on, and the kept one is checked. Both are off while `select.similar` cannot run. They show
-/// together at the right end of the bar, after a separator, while something is selected and the
-/// panel menu has Object Options on, and only in the room every control ahead of them left
-/// ([`contents`]): the bar leaves them out before any other control, and while a control ahead of
-/// them was left out for room ([`any_left_out`]). Groups the panel menu has off take no room.
-fn trailing_select_similar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let selected = app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
-    let width = separator_width(ui) + row_width(ui, &[BUTTON, SELECT_SIMILAR_MENU_WIDTH]);
-    if any_left_out(ui) || !selected || !group_on(app, "objectOptions") || ui.available_width() < width {
-        return;
-    }
-    boundary(ui, separator);
-    let enabled = crate::menus::enabled(app, "select.similar");
-    if widgets::icon_button_enabled(ui, "copy", tl!("Select Similar Objects"), false, enabled, BUTTON).clicked() {
-        crate::menus::invoke(app, "select.similar", json!({}));
-    }
-    let options = widgets::icon_button_enabled(ui, "chevron-down", tl!("Select Similar Options"), false, enabled, SELECT_SIMILAR_MENU_WIDTH);
-    egui::Popup::menu(&options).show(|ui| {
-        ui.set_min_width(140.0);
-        for (by, _) in vectorcraft_engine::cmd::SIMILAR {
-            if widgets::menu_item(ui, similar_label(by), true, app.session.select_similar == by) {
-                crate::menus::invoke(app, "select.similar", json!({ "by": by }));
-            }
-        }
-    });
-}
-
-/// The Control bar's gripper, at the left end of the bar `bar`. Dragging it shows where a release
-/// puts the bar ([`release_at`] in `dock_room`, the window below the menu bar): a band along the
-/// edge it docks to, or the outline of the bar floating under the pointer. The bar stays where it is
-/// until the release. Escape, or the window losing the focus, cancels the drag, and a release
-/// outside the window leaves the bar where it was.
-fn gripper(app: &mut VectorcraftApp, ui: &mut Ui, t: &Tokens, bar: egui::Rect, dock_room: egui::Rect) {
-    let (g, resp) = ui.allocate_exact_size(vec2(6.0, 20.0), Sense::drag());
-    for i in 0..5 {
-        ui.painter().circle_filled(g.center_top() + vec2(0.0, 2.0 + i as f32 * 4.0), 0.9, t.text_disabled);
-    }
-    let resp = resp.on_hover_cursor(egui::CursorIcon::Grab);
-    let ctx = ui.ctx().clone();
-    if resp.drag_started()
-        && let Some(press) = ctx.input(|i| i.pointer.press_origin())
-    {
-        ctx.data_mut(|d| d.insert_temp(move_id(), (press - bar.min, resp.id)));
-    }
-    let Some((grab, _)) = ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Id)>(move_id())) else { return };
-    let canceled = ctx.input(|i| i.key_pressed(egui::Key::Escape) || !i.focused);
-    if canceled || !(resp.dragged() || resp.drag_stopped()) {
-        ctx.data_mut(|d| d.remove::<(egui::Vec2, egui::Id)>(move_id()));
-        return;
-    }
-    let window = ctx.content_rect();
-    let target = ctx.input(|i| i.pointer.latest_pos()).and_then(|at| release_at(at, grab, dock_room, window));
-    if resp.drag_stopped() {
-        ctx.data_mut(|d| d.remove::<(egui::Vec2, egui::Id)>(move_id()));
-        match target {
-            Some(Release::Edge(bottom)) if app.ui.control_bar_floating || bottom != app.ui.control_bar_bottom => {
-                dock(app, CONTROL_BAR_EDGES[usize::from(bottom)]);
-            }
-            Some(Release::Float(at)) => {
-                app.ui.control_bar_float_pos = Some([at.x, at.y]);
-                if !app.ui.control_bar_floating {
-                    dock(app, CONTROL_BAR_EDGES[2]);
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("control_bar_dock_band")));
-    match target {
-        Some(Release::Edge(bottom)) => {
-            let band = if bottom {
-                egui::Rect::from_min_max(egui::pos2(dock_room.left(), dock_room.bottom() - DOCK_BAND), dock_room.max)
-            } else {
-                egui::Rect::from_min_max(dock_room.min, egui::pos2(dock_room.right(), dock_room.top() + DOCK_BAND))
-            };
-            painter.rect_filled(band, 0.0, t.accent);
-        }
-        Some(Release::Float(at)) => {
-            let outline = egui::Rect::from_min_size(at, vec2(float_width(dock_room), HEIGHT));
-            painter.rect_stroke(outline, 0.0, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
-        }
-        None => {}
-    }
-}
-
-/// The Control bar (Window → Control), context-sensitive like Illustrator's, docked to the top or
-/// the bottom of the window, or floating over the window below the menu bar, where it takes no room
-/// from the canvas. A floating bar is [`FLOAT_WIDTH`] wide, or as wide as the window when that is
-/// narrower, and is kept inside the window when the window shrinks.
+/// The Control bar (Window → Control), context-sensitive: the shell's options slot shows it docked to the top
+/// or the bottom of the window, or floating over the body ([`control_bar_place`]). It starts with the grip that
+/// moves it and ends with the panel menu; a bar too narrow for its members leaves them out by their [`rank`].
 pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    // The window below the menu bar: where the bar docks at the top, and where it floats.
-    let dock_room = ui.available_rect_before_wrap();
-    let frame = egui::Frame::NONE.fill(t.panel).inner_margin(egui::Margin::symmetric(10, 0)).stroke(Stroke::new(1.0, t.border));
-    if app.ui.control_bar_floating {
-        let bar = float_rect(app.ui.control_bar_float_pos, dock_room);
-        let ctx = ui.ctx().clone();
-        let area = egui::Area::new(egui::Id::unique("control_bar_floating")).order(egui::Order::Middle).fixed_pos(bar.min).constrain(false);
-        area.show(&ctx, |ui| {
-            frame.show(ui, |ui| {
-                // Inside the frame's margins and its 1-point border.
-                ui.set_width(bar.width() - 2.0 * MARGIN - 2.0);
-                ui.set_height(HEIGHT - 2.0);
-                contents(app, ui, &t, bar, dock_room, true);
-            });
-        });
-        return;
+    if crate::panels::measuring(ui) {
+        app.ui.bar_popovers.measured = true;
+    } else {
+        app.ui.bar_popovers.ran = true;
     }
-    let bottom = app.ui.control_bar_bottom;
-    let panel = if bottom { egui::Panel::bottom("control_bar") } else { egui::Panel::top("control_bar") };
-    let bar = panel.exact_size(HEIGHT).frame(frame).show(ui, |ui| {
-        // Out to the frame's 1-point border.
-        let outer = ui.max_rect().expand2(vec2(MARGIN + 1.0, 1.0));
-        contents(app, ui, &t, outer, dock_room, false);
-    });
-    // Docked at the bottom, the bar is a bottom bar that menus stop above.
-    if bottom {
-        widgets::set_menu_floor(ui.ctx(), bar.response.rect.top());
+    let floating = control_bar_place(&app.ui).floating;
+    if app.ui.bar_popovers.floating != floating {
+        // The bar left the window's edge or docked: the popovers opened from it before close, as when it is hidden.
+        let popovers = &mut app.ui.bar_popovers;
+        popovers.floating = floating;
+        (popovers.stroke, popovers.transparency, popovers.global_edit) = (false, false, false);
+        app.ui.transform_panel.popover = false;
+        crate::panels::close_hidden_bar_palette(app, |_| false);
     }
-}
-
-/// The Control bar's gripper, controls and panel menu, in the bar `bar`. A `floating` bar clips its
-/// controls to the room left of the panel menu button, and always shows the button.
-fn contents(app: &mut VectorcraftApp, ui: &mut Ui, t: &Tokens, bar: egui::Rect, dock_room: egui::Rect, floating: bool) {
-    // The panel menu button takes the right end, and the controls trim to the room left of it:
-    // they are laid out in that room, so every room check below leaves the button's width.
-    let full = ui.max_rect();
-    let menu = egui::Rect::from_center_size(egui::pos2(full.right() - MENU_BUTTON / 2.0, full.center().y), vec2(MENU_BUTTON, MENU_BUTTON));
-    let room = egui::Rect::from_min_max(full.min, egui::pos2(menu.left() - ui.spacing().item_spacing.x, full.bottom()));
-    let layout = egui::Layout::left_to_right(egui::Align::Center);
-    let controls = ui.scope_builder(egui::UiBuilder::new().max_rect(room).layout(layout), |ui| {
-        if floating {
-            ui.set_clip_rect(room.intersect(ui.clip_rect()));
-        }
-        gripper(app, ui, t, bar, dock_room);
-        if app.session.active().is_none() {
-            let text = egui::RichText::new(tl!("No Document")).color(t.text_dim);
-            if ui.available_width() >= widgets::text_width(ui, text.clone()) {
-                ui.label(text);
-            }
-            return;
-        }
-        // The Artboard tool's controls fill the narrowest window, so they keep it to themselves there.
-        // Any other tool's bar shows the menu while it has room for it.
-        let snapping_room = if app.session.tool_id() == "artboard" { ARTBOARD_SNAPPING_WIDTH } else { snapping_width(ui) };
-        if group_on(app, "snapping") && ui.available_width() >= snapping_room {
-            snapping_menu(app, ui);
-        }
-        let Some(st) = app.session.active() else { return };
-        let sel = st.selection.objects.clone();
-        let units = app.session.general_unit();
-        let first = sel.first().and_then(|id| st.doc.node(*id));
-        let anchors = anchor_controls(app);
-        let label = match first {
-            _ if app.session.tool_id() == "artboard" => tl!("Artboard"),
-            Some(_) if sel.len() == 1 && anchors != AnchorControls::None => {
-                tl!("Anchor Point")
-            }
-            Some(vectorcraft_doc::Node { kind: NodeKind::Image(im), .. }) if sel.len() == 1 => {
-                if im.link.is_some() {
-                    tl!("Linked File")
-                } else {
-                    tl!("Embedded")
-                }
-            }
-            Some(n) if sel.len() == 1 && crate::panels::image_trace::is_trace(n) => {
-                tl!("Image Tracing")
-            }
-            _ => tl!(crate::panels::appearance::object_label(app)),
-        };
-        let has_first = first.is_some();
-        let label = egui::RichText::new(label).font(theme::semibold(12.0)).color(t.text);
-        if ui.available_width() >= widgets::text_width(ui, label.clone()) {
-            ui.label(label);
-        } else {
-            left_out(ui);
-        }
-        // With the Artboard tool in use, the bar shows the active artboard's controls in place
-        // of the object controls.
-        let (artboard_options, transform) = (group_on(app, "artboardOptions"), group_on(app, "transform"));
-        if crate::panels::artboards::control_bar(app, ui, artboard_options, transform) {
-            artboard_align_group(app, ui);
-            erase_trailing(ui);
-            return;
-        }
-        if anchors != AnchorControls::None && group_on(app, "anchors") {
-            anchor_buttons(app, ui, anchors);
-        }
-        let object_options = group_on(app, "objectOptions");
-        if object_options {
-            isolation_button(app, ui);
-        }
-        if ui.available_width() >= 6.0 {
-            ui.add_space(6.0);
-        }
-        let reserve = transform_reserve(app, ui, !sel.is_empty());
-        // An image or an Image Trace object shows its own controls in place of Fill and Stroke,
-        // and leaves Fill and Stroke out while the Image Options group is off too. These groups,
-        // the tool options, the envelope's and the symbol instances' each show a control only while
-        // the Transform link's room is left after it.
-        let image = if group_on(app, "imageOptions") {
-            crate::place::control_bar_details(app, ui, reserve) || crate::panels::image_trace::control_bar(app, ui, reserve)
-        } else {
-            crate::place::selected_image_info(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
-        };
-        if group_on(app, "toolOptions") {
-            crate::toolbar::control_bar_options(app, ui, reserve);
-        }
-        if object_options {
-            crate::dialogs::envelope::control_bar(app, ui, reserve);
-            crate::panels::symbols::control_bar(app, ui, reserve);
-        }
-        let opacity = if has_first { crate::panels::current_transparency(app).map_or(1.0, |t| t.0) } else { 1.0 };
-        if !image && group_on(app, "fillStroke") {
-            fill_and_stroke(app, ui, reserve);
-        }
-        opacity_and_style(app, ui, t, opacity, !sel.is_empty(), reserve);
-        // The Character group shows whole, with the Transform link's room left after it, or not at
-        // all; left out, it leaves out the groups between it and the link too.
-        let room = !group_on(app, "character") || crate::panels::character::control_bar(app, ui, reserve);
-        if !groups_before_transform(app, ui, sel.len(), room) {
-            // With the Transform group off, its link and X/Y/W/H fields take no room.
-            trailing_select_similar(app, ui);
-            erase_trailing(ui);
-            return;
-        }
-        // The Transform link opens the whole Transform panel (reference point, rotate,
-        // shear, options) in a popover; X/Y/W/H follow inline while the bar has room. The
-        // groups after the object's name keep its room, but the name and the anchor and
-        // isolation buttons ahead of them can still take it.
-        if ui.available_width() < crate::panels::transform::link_width(ui) {
-            erase_trailing(ui);
-            return;
-        }
-        crate::panels::transform::link(app, ui);
-        // The bounding box, rotated with rotated objects: its centre and its own sides.
-        let selection_box = app.selection_box();
-        if selection_box.is_some() && ui.available_width() < inline_transform_width(ui, t) {
-            left_out(ui);
-        } else if let Some(b) = selection_box {
-            let c = b.center();
-            let origin = app.ruler_origin();
-            let link = crate::panels::transform::proportional(app, ui);
-            let copy = crate::panels::transform::alt_enter_copies(app, ui);
-            let values = [(c.x, origin.x), (c.y, origin.y), (b.rect.width(), 0.0), (b.rect.height(), 0.0)];
-            // The W/H link sits between W and H, but is made after H so Tab goes from W
-            // straight to H and finds the link after it.
-            let mut link_room = None;
-            for ((k, lbl), (v, offset)) in INLINE_FIELDS.into_iter().zip(values) {
-                if k == "height" {
-                    link_room = Some(crate::panels::transform::constrain_link_room(ui));
-                }
-                widgets::field_label(ui, inline_label(t, lbl));
-                let (id, shown) = (("cb", k), Some(v - offset));
-                let set = if matches!(k, "width" | "height") {
-                    widgets::size_field(ui, id, shown, units, INLINE_FIELD_WIDTH)
-                } else {
-                    widgets::num_field(ui, id, shown, units, INLINE_FIELD_WIDTH)
-                };
-                if let Some(nv) = set {
-                    app.run("object.setBounds", json!({k: nv + offset, "reference": 4, "proportional": link, "copy": copy})).ok();
-                }
-            }
-            if let Some(room) = link_room {
-                let id = ui.scope_id().with("cb-constrain-link");
-                crate::panels::transform::constrain_link_at(app, ui, ui.interact(room, id, Sense::click()));
-            }
-        }
-        // Select Similar Objects comes last: it takes only the room every control ahead of it left.
-        trailing_select_similar(app, ui);
-        erase_trailing(ui);
-    });
-    // Controls that keep their size can still run into the button's room in a narrow window;
-    // the button is left out then. A floating bar clips them, so its button always shows.
-    if floating || controls.response.rect.right() <= menu.left() {
-        panel_menu(app, ui, menu);
+    let menu_rows = panel_menu_rows(app);
+    let mut picked = None;
+    // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
+    // takes no bar to put them on; chrome-w10 draws them as members.
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).rules(rules).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    if floating {
+        bar = bar.surface(SurfaceKind::Floating);
+    }
+    bar.show(ui, |ui, _| members(app, ui));
+    if let Some((id, params)) = picked {
+        crate::menus::invoke(app, id, params);
     }
 }

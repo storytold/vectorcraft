@@ -1,0 +1,97 @@
+//! The Color Wheel panel's Show Harmony drawn headless through the `Fixture`: the markers of a
+//! rule's other colors, `ui.colorWheel`'s `harmony` and `harmonyRule`, and the saved settings.
+
+use serde_json::json;
+use vectorcraft_color::Color;
+use vectorcraft_color::cms;
+use vectorcraft_color::harmony::Harmony;
+use vectorcraft_engine::Session;
+
+use super::color_wheel::{Settings, View, display_hsb};
+use super::tests_color_wheel::Panel;
+use crate::VectorcraftApp;
+use crate::i18n::LangExt as _;
+
+include!("../tests/support/panels/tests_color_wheel_harmony.rs");
+
+#[test]
+fn the_harmony_rule_menu_uses_translated_names_and_keeps_the_rule_identity() {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Show as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::{Menu, PanelMenu};
+
+    let lang = crate::i18n::Lang::from_code("fr").expect("French is available");
+    let mut app = app(json!("#ff0000"), "triad");
+    app.session.prefs.interface_language = "fr".into();
+    crate::i18n::set_current(lang);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        let opener = Button::new("Open Color Wheel options").show(ui);
+        Menu::new("Color Wheel options").opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
+            PanelMenu::new(super::color_wheel::menu_rows(app), Vec::new()).show(ui);
+        });
+    });
+    panel.click("Open Color Wheel options");
+    panel.click(crate::i18n::tr(lang, "Harmony Rule"));
+    let complement = crate::i18n::tr(lang, "Complementary");
+    let shown = panel.shows(complement);
+    let english_shown = panel.shows("Complementary");
+    if shown {
+        panel.click(complement);
+    }
+    let chosen = panel.app().ui.color_wheel.harmony_rule;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+
+    assert!(shown, "the Harmony Rule submenu shows {complement}, English caption visible: {english_shown}");
+    assert_eq!(chosen, Harmony::Complementary);
+}
+
+fn hsb(c: &Color) -> [f32; 3] {
+    display_hsb(&cms::active(), c)
+}
+
+/// Picking a High Contrast marker applies the rule's color, whose brightness differs from the
+/// current one, and not the hue under the marker at the current brightness.
+#[test]
+fn a_press_held_on_a_marker_applies_the_rules_color() {
+    let mut p = Panel::new(app(json!([0.9, 0.8, 0.2]), "highContrast"));
+    let base = hsb(&fill(&p.app()));
+    let undo = undo_len(&p.app());
+    p.click("Harmony color");
+    let want = Harmony::HighContrast.apply_hsb(base)[1];
+    let got = hsb(&fill(&p.app()));
+    assert!((got[2] - want[2]).abs() < 0.01 && got[2] < 0.5 && (got[0] - want[0]).abs() < 1.0, "{got:?} {want:?}");
+    assert_eq!(undo_len(&p.app()), undo + 1);
+}
+
+/// A gray still shows its rule's markers, as the hue it was picked at turns them around the ring.
+#[test]
+fn a_gray_markers_turn_from_its_hue() {
+    let mut p = Panel::new(app(json!([0.3, 0.6, 0.9]), "tetrad2"));
+    for _ in 0..200 {
+        if hsb(&fill(&p.app()))[1] == 0.0 {
+            break;
+        }
+        p.key("Saturation and brightness", egui::Key::ArrowLeft, egui::Modifiers::NONE);
+    }
+    assert_eq!(hsb(&fill(&p.app()))[1], 0.0, "a gray");
+    assert!(p.fx.by_label("Harmony color").is_some(), "the markers stay");
+}
+
+/// The settings survive a JSON round trip of the preferences, and a saved value this build does
+/// not know, or a rule the wheel leaves out, reads as the key's default.
+#[test]
+fn the_harmony_settings_are_kept_and_read_leniently() {
+    let set = Settings { view: View::Wheel, harmony: true, harmony_rule: Harmony::Pentagram, ..Default::default() };
+    let ui = crate::UiState { color_wheel: set.clone(), ..Default::default() };
+    let mut saved = serde_json::to_value(&ui).unwrap();
+    saved["color_panel"] = json!({"rgbPercent": true});
+    assert_eq!(saved["color_wheel"]["harmonyRule"], json!("pentagram"));
+    let back: crate::UiState = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(back.color_wheel, set);
+    let mut odd = saved;
+    odd["color_wheel"]["harmony"] = json!("yes");
+    odd["color_wheel"]["harmonyRule"] = json!("monochromatic");
+    let back: crate::UiState = serde_json::from_value(odd).unwrap();
+    assert_eq!((back.color_wheel.harmony, back.color_wheel.harmony_rule), (false, Harmony::Complementary));
+    assert!(back.color_panel.rgb_percent, "the other preferences are kept");
+}

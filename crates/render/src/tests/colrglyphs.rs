@@ -1,10 +1,10 @@
 //! COLR colour glyphs: drawn as their layers (or, for paints documents have no form for, their
 //! image), which the type's fill doesn't paint, except in the layers in the foreground colour.
 
+use craft_geom::Point;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_text::test_fonts::{COLOUR_CHAR, COLR_SWEEP_CHAR, colr_family, colr_font};
 
 use crate::*;
@@ -49,6 +49,217 @@ fn colr_layers_draw_their_colours_not_the_fill() {
     let bluish = ink(&img, |p| p[2] > 180 && p[0] < 90 && p[1] < 60).expect("blue at its end");
     assert!(reddish.0 < bluish.0, "red left of blue: {reddish:?} {bluish:?}");
     assert!(ink(&img, magenta).is_none(), "the fill doesn't paint the glyph");
+}
+
+#[test]
+fn colr_glyphs_knock_out_after_an_overprinting_run_on_a_plate() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut d = Document::new(200.0, 160.0);
+    d.brush_plate = Some(vectorcraft_doc::BrushPlate::new(|_| {}, None));
+    let black = Paint::solid(Color::BLACK);
+    let background = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 160.0)),
+        vectorcraft_doc::Appearance::basic(black.clone(), Paint::None, 0.0),
+    );
+    d.insert(d.default_layer(), 0, background).unwrap();
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: black, ..Default::default() };
+    let mut t = TextObject::point(Point::new(20.0, 120.0), "A", style.clone());
+    t.runs[0].style.overprint_fill = true;
+    t.runs.push(vectorcraft_doc::TextRun::new(COLOUR_CHAR.to_string(), style));
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(d.default_layer(), 1, n).unwrap();
+    let img = Renderer::new().render(&d, 200, 160, Affine::IDENTITY, &RenderOptions::default());
+    assert!(ink(&img, |p| p[0] > 180 && p[1] < 60).is_some(), "the color glyph is visible over black ink");
+}
+
+#[test]
+fn separations_preview_converts_colr_palette_colors() {
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), color_single_plate: true, ..Default::default() };
+    let img = render(true, COLOUR_CHAR, 0.0, opts);
+    assert!(ink(&img, |p| p[0].saturating_sub(p[1]) > 40 && p[0].saturating_sub(p[2]) > 40).is_none(), "original red is absent on Cyan");
+    assert!(ink(&img, |p| p[1].saturating_sub(p[0]) > 30 && p[2].saturating_sub(p[0]) > 30).is_some(), "the glyph contains Cyan coverage");
+}
+
+#[test]
+fn separations_preview_keeps_colr_inks_with_a_raster_effect_on_the_types_own_fill() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let gold = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+    let fill = Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 };
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill, ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    let id = node.id;
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+    let draw = |d: &Document, plate: &str| {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+        Renderer::new().render(d, 160, 160, Affine::IDENTITY, &opts)
+    };
+    let plain = doc.clone();
+    let node = doc.node_mut(id).unwrap();
+    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 2}), visible: true });
+    node.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+    node.appearance.set_contents_at(1);
+
+    let red = |[r, g, b, _]: [u8; 4]| r > g.saturating_add(40) && r > b.saturating_add(40);
+    assert!(ink(&draw(&plain, "Cyan"), red).is_none());
+    assert!(ink(&draw(&doc, "Cyan"), red).is_none(), "the red palette layer must separate on Cyan");
+    let gold = |[r, _, b, _]: [u8; 4]| r > b.saturating_add(30);
+    let live = ink(&draw(&plain, "Gold"), gold).expect("live type prints the spot foreground");
+    let outlined = ink(&draw(&doc, "Gold"), gold).expect("outlined type prints the spot foreground");
+    let edges = [live.0.abs_diff(outlined.0), live.1.abs_diff(outlined.1), live.2.abs_diff(outlined.2), live.3.abs_diff(outlined.3)];
+    assert!(edges.iter().copied().max().unwrap() <= 1, "the same spot foreground prints: {live:?} and {outlined:?}");
+}
+
+#[test]
+fn separations_preview_keeps_the_spot_foreground_in_a_color_glyph_symbol() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let color = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
+    let foreground = Paint::Solid { color, swatch: Some("Gold".into()), tint: 1.0 };
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: foreground, ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Gold glyph".into(), art: Arc::new(text), dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Gold glyph".into(), xf: Affine::IDENTITY });
+    doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Gold".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert!(ink(&image, |[r, _, b, _]| r.saturating_sub(b) > 30).is_some(), "the symbol's foreground prints on Gold");
+}
+
+/// The foreground of a color glyph in brush art is separated once: solid black ink stays solid on the
+/// Black plate.
+#[test]
+fn separations_preview_keeps_the_black_foreground_of_a_color_glyph_in_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::Appearance;
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let style =
+        CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    // An unpainted square gives the brush art its size.
+    let square = craft_geom::shapes::rectangle(Rect::new(20.0, 40.0, 100.0, 120.0));
+    let size = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(size), Arc::new(text)]);
+    vectorcraft_brush::store(&mut doc, &[Brush { name: "Glyphs".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let line = craft_geom::shapes::line((20.0, 80.0).into(), (110.0, 80.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Glyphs".into());
+    doc.insert(doc.default_layer(), 0, line).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), background: Some([255; 4]), ..Default::default() };
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert!(ink(&image, |p| p[0] < 5).is_some(), "the foreground is solid black ink");
+}
+
+#[test]
+fn separations_preview_keeps_the_fill_override_of_a_color_glyph_in_brush_art() {
+    check_brush_glyph_fill_override(false);
+}
+
+#[test]
+fn separations_preview_uses_the_brush_glyph_override_when_the_page_instance_has_the_same_id() {
+    check_brush_glyph_fill_override(true);
+}
+
+fn check_brush_glyph_fill_override(page_instance: bool) {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{Appearance, Symbol, SymbolOverride};
+
+    // In the fixture, magenta marks the foreground layer, an I over the palette's red O.
+    let reference = render(false, COLOUR_CHAR, 0.0, RenderOptions::default());
+    let (x0, y0, x1, y1) = ink(&reference, magenta).unwrap();
+    let (x, y) = ((x0 + x1) / 2, (y0 + y1) / 2);
+    assert_eq!(reference.pixel(x, y), [255, 0, 255, 255]);
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(320.0, 160.0);
+    let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = TextObject::point(Point::new(-40.0, 40.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    doc.symbols.push(Symbol { name: "Glyph".into(), art: Arc::new(text), dynamic: true });
+    let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Glyph".into(), xf: Affine::translate((60.0, 80.0)) });
+    instance.extras_mut().symbol_overrides.push(SymbolOverride { fill: Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), ..Default::default() });
+    if page_instance {
+        let mut page = instance.clone();
+        page.transform(Affine::translate((160.0, 0.0)), vectorcraft_doc::Scaling::default());
+        page.extras_mut().symbol_overrides[0].fill = Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+        doc.insert(doc.default_layer(), 0, page).unwrap();
+    }
+    // The unpainted square centers the single scatter copy at (60, 80), matching the reference baseline.
+    let square = craft_geom::shapes::rectangle(Rect::new(20.0, 40.0, 100.0, 120.0));
+    let size = Node::path(doc.alloc_id(), square, Appearance::basic(Paint::None, Paint::None, 0.0));
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(size), Arc::new(instance)]);
+    vectorcraft_brush::store(&mut doc, &[Brush { name: "Glyphs".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let line = craft_geom::shapes::line((20.0, 80.0).into(), (110.0, 80.0).into());
+    let mut line = Node::path(doc.alloc_id(), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    line.appearance.stroke_mut().unwrap().brush = Some("Glyphs".into());
+    doc.insert(doc.default_layer(), 0, line).unwrap();
+
+    // A solo plate renders 100% ink as black and 0% ink as white.
+    let render_plate = |plate: &str| {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { proof: Some(proof), background: Some([255; 4]), ..Default::default() };
+        Renderer::new().render(&doc, 320, 160, Affine::IDENTITY, &opts)
+    };
+    assert!(render_plate("Cyan").pixel(x, y)[0] < 5, "the foreground prints solid Cyan");
+    assert!(render_plate("Black").pixel(x, y)[0] > 250, "the foreground has no Black ink");
+    if page_instance {
+        let magenta = render_plate("Magenta");
+        assert!(magenta.pixel(x, y)[0] > 250, "the brush foreground has no Magenta ink");
+        assert!(magenta.pixel(x + 160, y)[0] < 5, "the page foreground prints solid Magenta");
+    }
+}
+
+/// The foreground of a color glyph beside a 3D object is separated once in a blend's step, whose art
+/// the document does not hold.
+#[test]
+fn separations_preview_keeps_the_black_foreground_of_a_color_glyph_beside_3d_art_in_a_blend_step() {
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Effect, Scaling};
+
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    let mut doc = Document::new(160.0, 160.0);
+    let style =
+        CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), ..Default::default() };
+    let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+    let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+    let square = craft_geom::shapes::rectangle(Rect::new(125.0, 20.0, 145.0, 40.0));
+    let yellow = Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    let mut solid = Node::path(doc.alloc_id(), square, Appearance::basic(yellow, Paint::None, 0.0));
+    let params = serde_json::json!({"depth": 2});
+    solid.appearance.effects.push(Effect { id: "threeD.extrude".into(), params, visible: true });
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(solid), Arc::new(text)]);
+    // The keys are outside the image, one on each side, and the step is where `group` is.
+    let keys = [-300.0, 300.0].map(|x| {
+        let mut key = group.clone();
+        key.transform(Affine::translate((x, 0.0)), Scaling::default());
+        Arc::new(key)
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+    doc.insert(doc.default_layer(), 0, blend).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), background: Some([255; 4]), ..Default::default() };
+    let image = Renderer::new().render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    let glyph = ink(&image, |p| p[0] < 5).expect("the foreground is solid black ink");
+    assert!(glyph.0 < 100, "it is in the glyph: {glyph:?}");
 }
 
 #[test]
@@ -120,4 +331,90 @@ fn outlined_colour_glyphs_stay_under_their_runs_fill() {
     let outlined = vectorcraft_effects::outline_text(&n).unwrap();
     let kinds: Vec<bool> = outlined.children().unwrap().iter().map(|c| matches!(c.kind, NodeKind::Group { .. })).collect();
     assert_eq!(kinds, [true, false], "the colour glyph's group, then the run's path");
+}
+
+#[test]
+fn solo_plate_color_glyphs_keep_dynamic_instance_paints() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    for overridden in [false, true] {
+        let mut doc = Document::new(160.0, 160.0);
+        let color = Color::cmyk(0.0, 0.6, 1.0, 0.0);
+        doc.swatches.push(vectorcraft_color::Swatch { name: "Gold".into(), paint: Paint::solid(color), global: true, spot: true });
+        let foreground = Paint::Solid { color, swatch: Some("Gold".into()), tint: 1.0 };
+        let style = CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: foreground, ..Default::default() };
+        let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+        let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Glyph".into(), art: Arc::new(text), dynamic: true });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Glyph".into(), xf: Affine::IDENTITY });
+        if overridden {
+            instance
+                .extras_mut()
+                .symbol_overrides
+                .push(SymbolOverride { fill: Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), ..Default::default() });
+        }
+        doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+        let mut renderer = Renderer::new();
+        for plate in ["Gold", "Cyan", "Gold"] {
+            let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+            let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+            let image = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+            // This font's palette layer is red. Only the foreground layer carries Cyan or Gold.
+            let marked = ink(&image, |p| p[..3].iter().any(|c| *c < 220)).is_some();
+            assert_eq!(marked, if overridden { plate == "Cyan" } else { plate == "Gold" }, "override {overridden}, plate {plate}");
+        }
+    }
+}
+
+#[test]
+fn solo_plate_colr_foregrounds_keep_live_adjustments() {
+    let _adding = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).unwrap());
+    for scope in ["text", "group", "symbol", "missing-symbol"] {
+        let mut doc = Document::new(160.0, 160.0);
+        let style =
+            CharStyle { font_family: colr_family(false).into(), size: 100.0, fill: Paint::solid(Color::rgb(0.0, 1.0, 1.0)), ..Default::default() };
+        let text = TextObject::point(Point::new(20.0, 120.0), &COLOUR_CHAR.to_string(), style);
+        let node = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+        let mut node = match scope {
+            "group" => Node::group(doc.alloc_id(), vec![Arc::new(node)]),
+            "symbol" | "missing-symbol" => {
+                if scope == "symbol" {
+                    doc.symbols.push(vectorcraft_doc::Symbol { name: "Adjusted".into(), art: Arc::new(node), dynamic: true });
+                }
+                Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Adjusted".into(), xf: Affine::IDENTITY })
+            }
+            _ => node,
+        };
+        node.appearance.effects.push(vectorcraft_doc::Effect { id: "addon.color.invert".into(), params: serde_json::json!({}), visible: true });
+        let id = node.id;
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+        let opts = RenderOptions { proof: Some(proof), color_single_plate: true, background: Some([255; 4]), ..Default::default() };
+        let mut renderer = Renderer::new();
+        let adjusted = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+        doc.node_mut(id).unwrap().appearance.effects[0].visible = false;
+        let plain = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+        // Plain palette red has no Cyan. Sample the solid foreground, since a group
+        // adjustment can also invert the palette art underneath it.
+        let darkest = plain.pixels.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap_or(255);
+        let foreground: Vec<usize> = plain
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p[0] == darkest && p[1].saturating_sub(p[0]) > 30 && p[2].saturating_sub(p[0]) > 30)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(foreground.is_empty(), scope == "missing-symbol", "available foreground art prints: {scope}");
+        assert!(foreground.iter().all(|i| adjusted.pixels[i * 4] > 200), "the inverted red foreground has no Cyan: {scope}");
+        doc.node_mut(id).unwrap().appearance.effects[0].visible = true;
+        assert_eq!(
+            renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts).pixels,
+            adjusted.pixels,
+            "restoring the effect invalidates cached foregrounds"
+        );
+    }
 }

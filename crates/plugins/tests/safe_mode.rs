@@ -5,10 +5,10 @@
 
 use std::sync::Mutex;
 
+use craft_geom::{FillRule, PathData, Rect};
 use serde_json::json;
-use vectorcraft_geom::{FillRule, PathData, Rect};
 use vectorcraft_plugins::safe_mode::{self, Item, Source};
-use vectorcraft_plugins::{Error, Limits, Plugin, effect, registry, wat as tpl};
+use vectorcraft_plugins::{Error, Limits, Plugin, effect, import, registry, wat as tpl};
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -84,6 +84,27 @@ fn in_safe_mode_nothing_loads_or_runs() {
     registry::remove("test.safe.effect");
     registry::remove("test.safe.folder");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn safe_mode_refuses_an_importer_that_reads_in_parts() {
+    let _f = fresh();
+    let manifest = r#"{"id":"test.safe.parts","name":"Parts","version":"1","kind":"importer","api":10,"extensions":["bin"],"readsParts":true}"#;
+    let output = br#"{"objects":[{"type":"path","path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,5]},{"p":[50,5]}]}]}}]}"#;
+    let wasm = build(&tpl::returning_part(manifest, "", 0, output.len()));
+    let before = Plugin::load(&wasm, Limits::default()).unwrap();
+    let run = || {
+        import::run_file(
+            &before,
+            vectorcraft_doc::source::Source::Borrowed(output),
+            &json!({}),
+            import::Source { extension: "bin", name: "art" },
+            import::Mode::Import,
+        )
+    };
+    assert!(run().is_ok());
+    safe_mode::set_active(Some(Source::Flag));
+    assert_eq!(run().err(), Some(Error::SafeMode));
 }
 
 #[test]

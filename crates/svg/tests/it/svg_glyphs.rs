@@ -56,9 +56,72 @@ fn current_color_and_context_colours_are_the_texts() {
     let (art, _) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
     let mut strokes = vec![];
     art.walk(&mut |c| strokes.push(c.appearance.stroke_paint()));
+    assert_eq!(strokes.len(), seen.len(), "the same art without the text's stroke: {strokes:?}");
     assert!(strokes.iter().all(|p| *p == Paint::None), "no stroke without the text's: {strokes:?}");
     let plain = r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph1"><path fill="#f00" d="M0 0h5v-5z"/></g></svg>"##;
     assert!(!glyph_art(plain.as_bytes(), 1, 1000.0, BLUE, None).unwrap().1, "a document in its own colours");
+    for keyword in ["CURRENTCOLOR", "Context-Fill"] {
+        // Only a value is the keyword, not an attribute's name.
+        let doc = plain.replace(
+            "fill=\"#f00\"",
+            &format!(r#"data-CONTEXT-FILL="x" Context-Fill = "y" xmlns:CONTEXT-FILL="urn:x" CONTEXT-FILL:a="z" fill="{keyword}""#),
+        );
+        let (art, coloured) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
+        assert!(coloured && fills(&art).contains(&Paint::solid(BLUE)), "{keyword}: {:?}", fills(&art));
+    }
+    // Nor is an element's name.
+    for element in [
+        "<CONTEXT-FILL/>",
+        "<context-fill></context-fill>",
+        r#"<m:CONTEXT-FILL xmlns:m="urn:m"/>"#,
+        r#"<m:context-stroke xmlns:m="urn:m"></m:context-stroke>"#,
+        r#"<m.context-fill.x/>"#,
+    ] {
+        let doc = plain.replace("fill=\"#f00\"", "style=\"fill:context-fill\"").replace("</g>", &format!("{element}</g>"));
+        let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
+        assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{element}: {art:?}");
+    }
+    // Nor is a class or an id, which a style sheet selects.
+    for name in ["context-fill", "Context-Fill"] {
+        for (selector, attribute) in [
+            (format!(".{name}"), "class"),
+            (format!("#{name}"), "id"),
+            (format!("[class='{name}']"), "class"),
+            (format!("[stroke=\"{name}\"]"), "stroke"),
+        ] {
+            let doc = plain
+                .replace("fill=\"#f00\"", &format!(r#"{attribute}="{name}""#))
+                .replace("<g id", &format!("<style>{selector}{{fill:{name}}}</style><g id"));
+            let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
+            assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{doc}: {art:?}");
+        }
+    }
+    // A selector's value changes only with the attribute it selects, wherever the keyword is in it.
+    for (attribute, value) in
+        [("class", "x CONTEXT-FILL"), ("class", "x context-stroke y"), ("data-k", "fill: context-fill"), ("style", "stroke:context-stroke")]
+    {
+        let sheet = format!("<style>/* [it's] */[{attribute}=\"{value}\"]{{fill:#0f0}}.b{{fill:context-fill}}</style>");
+        let doc = plain.replace("fill=\"#f00\"", &format!(r#"{attribute}="{value}""#)).replace("<g id", &format!("{sheet}<g id"));
+        let doc = doc.replace("</g>", r#"<path class="b" d="M0 0h5v-5z"/></g>"#);
+        let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art)).unwrap();
+        assert!(art.contains(&Paint::solid(Color::rgb8(0, 255, 0))), "{doc}: {art:?}");
+        assert!(art.contains(&Paint::solid(BLUE)), "a value after the selector: {doc}: {art:?}");
+    }
+    // Written with character references.
+    for keyword in ["current&#67;olor", "context&#45;fill"] {
+        for (fill, sheet) in [(format!(r#"fill="{keyword}""#), String::new()), (String::new(), format!("<style>path{{fill:{keyword}}}</style>"))] {
+            let doc = plain.replace("fill=\"#f00\"", &fill).replace("<g id", &format!("{sheet}<g id"));
+            let (art, coloured) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
+            assert!(coloured && fills(&art).contains(&Paint::solid(BLUE)), "{doc}: {coloured} {:?}", fills(&art));
+        }
+    }
+    // An entity's text and an attribute with a prefix are values too.
+    for (fill, sheet) in [("class=\"a\"", "<style>.a{fill:&c;}</style>"), ("fill=\"&c;\"", ""), ("s:fill=\"context-fill\"", "")] {
+        let doc = plain.replace("fill=\"#f00\"", fill).replace("<g id", &format!("{sheet}<g id"));
+        let doc = doc.replace("<svg ", r#"<!DOCTYPE svg [<!ENTITY c "context-fill">]><svg xmlns:s="http://www.w3.org/2000/svg" "#);
+        let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
+        assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{doc}: {art:?}");
+    }
 }
 
 #[test]
@@ -105,6 +168,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// A font's glyph documents are untrusted: whatever they hold, reading one doesn't panic.
+    // test-lint: allow no-assertion a fuzz test: any document may hold a glyph or not; it only must not panic
     #[test]
     fn any_document_reads_without_panicking(body in "[<>/=\"a-z0-9 #:.()-]{0,200}", bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
         let doc = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><g id=\"glyph1\">{body}</g></svg>");
@@ -241,13 +305,10 @@ fn an_images_plain_href_decides_whether_it_is_an_svg_image() {
     let svg = vectorcraft_svg::base64_encode(
         br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#f00"/></svg>"##,
     );
-    let image = |href: &str, xlink: &str| {
-        format!(
-            r##"<image width="500" height="500" href="data:image/{href};base64,{}" xlink:href="data:image/{xlink};base64,{}"/>"##,
-            if href == "png" { &png } else { &svg },
-            if xlink == "png" { &png } else { &svg }
-        )
-    };
+    let data = |kind: &str| format!("data:image/{kind};base64,{}", if kind == "png" { &png } else { &svg });
+    let image = |href: &str, xlink: &str| format!(r##"<image width="500" height="500" href="{}" xlink:href="{}"/>"##, data(href), data(xlink));
+    // The same, `xlink:href` written first.
+    let xlink_first = |href: &str, xlink: &str| format!(r##"<image width="500" height="500" xlink:href="{}" href="{}"/>"##, data(xlink), data(href));
     let images = |inner: String| {
         let doc = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><g id="glyph1"><path d="M0 0h1v-1z"/>{inner}</g></svg>"##
@@ -258,6 +319,38 @@ fn an_images_plain_href_decides_whether_it_is_an_svg_image() {
     };
     assert_eq!(images(image("png", "svg+xml")), 1, "the PNG stays");
     assert_eq!(images(image("svg+xml", "png")), 0, "the document goes");
+    assert_eq!(images(xlink_first("png", "svg+xml")), 1, "the PNG stays, its link written last");
+    assert_eq!(images(xlink_first("svg+xml", "png")), 0, "the document goes, its link written last");
+}
+
+/// A glyph draws what it refers to wherever its document defines it: here a sheet's `url()` to a
+/// gradient inside another glyph's element, which takes its stops from one in `defs`. The other
+/// glyph's own art is not drawn.
+#[test]
+fn a_glyph_draws_what_it_refers_to_from_anywhere_in_its_document() {
+    let doc = r##"<svg xmlns="http://www.w3.org/2000/svg"><style>.p { fill: url(#g) }</style>
+      <defs><linearGradient id="stops"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient></defs>
+      <g id="glyph2"><linearGradient id="g" href="#stops"/><path fill="#0f0" d="M0 0h10v-10z"/></g>
+      <g id="glyph5"><path class="p" d="M0 0h500v-500z"/></g>
+    </svg>"##;
+    let fills = fills(&art(doc, 5).unwrap());
+    let stops = fills.iter().find_map(|p| match p {
+        Paint::Gradient(g) => Some(g.gradient.stops.iter().map(|s| s.color).collect::<Vec<_>>()),
+        _ => None,
+    });
+    assert_eq!(stops, Some(vec![Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255)]), "{fills:?}");
+    assert!(!fills.contains(&Paint::solid(Color::rgb8(0, 255, 0))), "not the other glyph's art: {fills:?}");
+}
+
+/// A glyph in colors of its own doesn't use the text's because another glyph of its document does.
+#[test]
+fn another_glyphs_current_color_does_not_color_a_glyph() {
+    let doc = r##"<svg xmlns="http://www.w3.org/2000/svg">
+      <g id="glyph1"><path fill="#f00" d="M0 0h500v-500z"/></g>
+      <g id="glyph2"><path fill="currentColor" d="M0 0h500v-500z"/></g>
+    </svg>"##;
+    assert!(!glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap().1);
+    assert!(glyph_art(doc.as_bytes(), 2, 1000.0, BLUE, None).unwrap().1);
 }
 
 /// A glyph's `<a>` draws its art but keeps no link: outlined text must not export a
