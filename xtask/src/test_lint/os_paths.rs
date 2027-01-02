@@ -5,12 +5,12 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, after_let, angle_end, annotation_start, assignment_reaches, async_move_copy_end, blank,
-    block_close, block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start, closure_call_sites,
-    closure_params_end, conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count, ident_char, in_regions,
-    inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, let_pattern_end, macro_calls, matching,
-    move_closure_copy_end, name_at, norm, norm_words, parenthesized_closure_binding_head, pattern_names, runs_with_assertion_within, skip_turbofish,
-    skip_ws, split_args, statement_end, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
+    BindingFlow, File, Hit, Rule, Target, TupleBinding, WINDOWS_TARGET, after_let, angle_end, annotation_start, assignment_reaches,
+    async_move_copy_end, blank, block_close, block_tail, calls_at, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end, closure_body_start,
+    closure_call_sites, closure_params_end, conditional_body, contains, enclosing_open, exits_before, expression_call, find, guard_arg_count,
+    ident_char, in_regions, inner_binding, is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, let_pattern_end,
+    macro_calls, matching, move_closure_copy_end, name_at, norm, norm_words, parenthesized_closure_binding_head, pattern_names,
+    runs_with_assertion_within, skip_turbofish, skip_ws, split_args, strip_closure_keywords, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -95,6 +95,8 @@ struct Value {
     text: bool,
     /// One name of a path.
     name: bool,
+    /// An `OsString` or an `OsStr`. The `push` of an `OsString` adds the text as it is, without a separator.
+    os: bool,
     /// The bindings the value comes from.
     bound: Vec<(usize, usize)>,
 }
@@ -107,6 +109,7 @@ impl Value {
         self.raw |= other.raw;
         self.text |= other.text;
         self.name &= other.name;
+        self.os &= other.os;
         self.bound.extend(other.bound);
         self.bound.sort_unstable();
         self.bound.dedup();
@@ -390,7 +393,7 @@ impl Source<'_> {
     /// name too.
     fn local(&self, name: &[u8], at: usize, locals: &[Local]) -> Value {
         let Some(l) = locals.iter().rev().find(|l| l.name.as_bytes() == name && l.from <= at && at < l.to) else { return Value::default() };
-        if !(l.value.path || l.value.slash || l.value.raw || l.value.text || l.value.name) {
+        if !(l.value.path || l.value.slash || l.value.raw || l.value.text || l.value.name || l.value.os) {
             return Value::default();
         }
         let body = &self.m[l.body.0..=l.body.1];
@@ -449,7 +452,7 @@ impl Source<'_> {
                     if name == b"canonicalize" {
                         value.raw = true;
                     } else if built {
-                        value = Value { path: true, text: false, name: false, ..argument() };
+                        value = Value { path: true, text: false, name: false, os: false, ..argument() };
                     } else if [b"OsStr::new".as_slice(), b"OsString::from"]
                         .iter()
                         .any(|&ctor| m[start..i].strip_suffix(ctor).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(b"::")))
@@ -457,6 +460,7 @@ impl Source<'_> {
                     {
                         value = argument();
                     }
+                    value.os |= [b"OsString::".as_slice(), b"OsStr::"].iter().any(|ty| m[start..last].ends_with(ty));
                     i = close + 1;
                 }
                 Some(b'!') if matches!(m.get(i + 1), Some(b'(' | b'[' | b'{')) => i = matching(m, i + 1).map_or(m.len(), |close| close + 1),
@@ -528,6 +532,7 @@ impl Source<'_> {
                         _ if KEPT.contains(&name) => {}
                         _ => value = Value::default(),
                     }
+                    value.os = is_os_text(name, value.os);
                     i = matching(m, open).map_or(m.len(), |close| close + 1);
                 }
                 _ => break,
@@ -567,7 +572,7 @@ impl Source<'_> {
         if skip_ws(&self.m[..to], chain.end) >= to { chain.value } else { Value::default() }
     }
 
-    /// The path parameters of the function at `at` whose body is `open..=close`.
+    /// The parameters of the function at `at` with a path or an `OsString`. Its body is `open..=close`.
     fn path_parameters(&self, at: usize, open: usize, close: usize) -> Vec<Local> {
         let signature = &self.m[..open];
         let name = skip_ws(signature, at + "fn".len());
@@ -584,11 +589,13 @@ impl Source<'_> {
                 let colon = find(&signature[..to], b":", start)?;
                 let name = norm_words(&signature[start..colon]);
                 let name = name.strip_prefix("mut ").unwrap_or(&name);
-                if name.is_empty() || !name.bytes().all(|c| is_ident(c) || c >= 0x80) || !path_parameter_type(&signature[colon + 1..to]) {
+                let ty = &signature[colon + 1..to];
+                let (path, os) = (path_parameter_type(ty), os_text_type(ty));
+                if name.is_empty() || !name.bytes().all(|c| is_ident(c) || c >= 0x80) || !(path || os) {
                     return None;
                 }
                 let last = start + signature[start..to].trim_ascii_end().len() - 1;
-                let value = Value { path: true, bound: vec![(start, last)], ..Value::default() };
+                let value = Value { path, os, bound: vec![(start, last)], ..Value::default() };
                 Some(Local { name: name.to_owned(), body: (open, close), decl: open, from: open, to: close, value })
             })
             .collect()
@@ -784,6 +791,9 @@ impl Source<'_> {
                 let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((from, end));
                 let previous = out.iter().rev().find(|l| l.name == name && l.from <= at && at < l.to);
                 let mut value = if active(at) { self.value(from, to, &out) } else { previous.map(|l| l.value.clone()).unwrap_or_default() };
+                // An assignment does not change the type of the local.
+                let assigned = at != decl && previous.is_some_and(|l| l.decl == decl && l.value.os);
+                value.os = self.annotated_os_text(decl, pos).unwrap_or(value.os || assigned);
                 // An enclosing gated block cannot leave an older declaration visible inside
                 // its shadow's scope. Only a gate on the declaration itself can omit that shadow.
                 // Without a prior binding, omission supplies no alternative value.
@@ -836,7 +846,7 @@ impl Source<'_> {
         let seen = |at: usize| locals.iter().rposition(|own| own.name == push.name && own.from <= at && at < own.to);
         let (Some(pushed), Some(own)) = (seen(push.span.0), seen(push.call)) else { return };
         // At the call of a closure, the name can be that of another local.
-        if locals[pushed].decl != locals[own].decl || self.makes_os_string(locals[own].decl) {
+        if locals[pushed].decl != locals[own].decl || locals[pushed].value.os {
             return;
         }
         let (mut value, own) = (locals[pushed].value.clone(), locals[own].clone());
@@ -847,23 +857,24 @@ impl Source<'_> {
         locals.push(Local { from: push.done, to: own.to.min(push.scope), value, ..own });
     }
 
-    /// Whether the `let` at `decl` makes an `OsString`: its `push` adds the text as it is, without a separator.
-    fn makes_os_string(&self, decl: usize) -> bool {
+    /// Whether the type that the `let` at `decl` writes for a name is an `OsString`. In a tuple pattern the name is the
+    /// one at `pos`. `None` when it writes no type for it.
+    fn annotated_os_text(&self, decl: usize, pos: Option<TupleBinding>) -> Option<bool> {
         let m = &self.m;
-        // A parameter has the `{` of the body, and is a path.
+        // A parameter has the `{` of the body.
         if !m[decl..].starts_with(b"let") {
-            return false;
+            return None;
         }
         let pattern = decl + "let".len();
-        let end = statement_end(m, decl);
-        let eq = let_pattern_end(m, pattern).min(end);
-        let annotation = annotation_start(m, pattern, eq);
-        if annotation < eq {
-            return norm(&m[annotation..eq]).ends_with("OsString");
+        let eq = let_pattern_end(m, pattern);
+        let colon = annotation_start(m, pattern, eq);
+        if colon >= eq {
+            return None;
         }
-        let made = norm(&m[(eq + 1).min(end)..end]);
-        made.split('(').next().is_some_and(|call| call.contains("OsString::"))
-            || ["into_os_string()", "to_os_string()", "as_os_str().to_owned()"].iter().any(|call| made.ends_with(call))
+        let types = if pos.is_some() { tuple_elements(m, colon + 1, eq) } else { vec![] };
+        let (from, to) = pos.and_then(|pos| pos.element(types.len())).and_then(|i| types.get(i).copied()).unwrap_or((colon + 1, eq));
+        let ty = &m[from..to];
+        (norm(ty) != "_").then(|| os_text_type(ty))
     }
 
     /// The innermost function that holds `at`.
@@ -1124,6 +1135,24 @@ fn closure_spans(m: &[u8], mut from: usize) -> Vec<(usize, usize, usize)> {
     out
 }
 
+/// Whether the type is an `OsString` or an `OsStr`, or a reference to one.
+fn os_text_type(ty: &[u8]) -> bool {
+    let ty = norm(ty);
+    ty.ends_with("OsString") || ty.ends_with("OsStr")
+}
+
+/// Whether the method `name` gives an `OsString` or an `OsStr`. `kept` is the answer for a method that keeps the type
+/// of what it is called on.
+fn is_os_text(name: &[u8], kept: bool) -> bool {
+    match name {
+        b"as_os_str" | b"into_os_string" | b"to_os_string" => true,
+        // `into` gives the type that its place asks for.
+        b"into" | b"join" => false,
+        _ if ONE_NAME.contains(&name) => true,
+        _ => kept && !TO_TEXT.contains(&name),
+    }
+}
+
 /// Whether the type names a path or uses `impl AsRef<Path>`.
 fn path_parameter_type(ty: &[u8]) -> bool {
     let ty = norm_words(ty);
@@ -1360,6 +1389,41 @@ mod tests {
         ] {
             assert_eq!(pushed(made), [(5, "path-text")], "{made}");
         }
+        // The value comes through other bindings.
+        let text = "q.push(\"main/b.png\");\n    assert_eq!(link(&s), q.to_string_lossy());";
+        for made in [
+            "let p = OsString::new();\n    let mut q = p;",
+            "let p: OsString = start();\n    let mut q = p.clone();",
+            "let (p, n) = (OsString::new(), 1);\n    let mut q = p;",
+            "let p = OsString::new();\n    let (n, mut q) = (1, p);",
+            "let (n, mut q): (u8, OsString) = start();",
+            "let p = root.as_os_str();\n    let mut q = p.to_owned();",
+            "let mut q = root.file_name().unwrap().to_owned();",
+            "let mut p = OsString::new();\n    let q = &mut p;",
+            "let p = OsString::new();\n    let mut q;\n    q = p;",
+            "let p = OsString::new();\n    let mut q = p;\n    q = start();",
+        ] {
+            assert_eq!(in_test(&format!("{made}\n    {text}")), [], "{made}");
+        }
+        for made in [
+            "let p = OsString::new();\n    let mut q = PathBuf::from(p);",
+            "let p = OsString::new();\n    let mut q: PathBuf = p.into();",
+            "let p = OsString::new();\n    let mut q = root.join(p);",
+            "let (p, mut q) = (OsString::new(), root.clone());",
+            "let (p, mut q): (OsString, PathBuf) = start();",
+            "let p = OsString::new();\n    let p = root.clone();\n    let mut q = p;",
+        ] {
+            let found = in_test(&format!("{made}\n    {text}"));
+            assert_eq!(found.iter().map(|(_, rule)| *rule).collect::<Vec<_>>(), ["path-text"], "{made}");
+        }
+        let given = |ty: &str| {
+            hits_in(
+                "crates/x/src/tests.rs",
+                &format!("fn check(p: {ty}) {{\n    let mut q = p;\n    {text}\n}}\n#[test]\nfn t() {{\n    check(start());\n}}\n"),
+            )
+        };
+        assert_eq!(given("OsString"), []);
+        assert_eq!(given("PathBuf"), [(4, "path-text")]);
     }
 
     #[test]

@@ -231,7 +231,7 @@ struct Run {
 impl Run {
     /// Whether the function makes only one of the two runs.
     fn runs_instead_of(&self, other: &Self, file: &File, all: &[Callable]) -> bool {
-        runs_instead(file, all[self.callee].body.0, self.call.at, other.call.at, true)
+        runs_instead(file, all, all[self.callee].body.0, self.call.at, other.call.at, true)
     }
 }
 
@@ -785,8 +785,8 @@ impl<'a> Walk<'a> {
 
     /// The keys of a run that no other run of the functions on its way takes, and no other call that
     /// gets the same local. A function can give the parameters to the command that takes them:
-    /// `match kind { … }`. For a run whose refusal is dropped, only a run that the function makes instead of it
-    /// counts.
+    /// `match kind { … }`. For a run whose refusal is dropped, only a run or a call that the function makes instead
+    /// of it counts.
     fn untaken(&self, known: &Known, ready: &Ready) -> Keys {
         let mut keys = ready.keys.clone();
         for (place, step) in ready.call.way.iter().enumerate() {
@@ -807,14 +807,18 @@ impl<'a> Walk<'a> {
                 keys.retain(|(_, key)| listed.is_some_and(|listed| !listed.contains(key)));
             }
         }
-        if ready.call.drops {
-            return keys;
-        }
         // The call that the keys are written for.
         let first = ready.call.way.iter().map(|step| &self.runs[step.run]).find(|run| matches!(run.keys, Given::Written(_)));
         let given = first.map_or(ready.call.at, |run| run.call.at);
+        // Whether the function around both calls makes only one of them.
+        let is_instead = |other: usize| {
+            let holds = |own: &&Callable| [given, other].iter().all(|at| (own.body.0..=own.body.1).contains(at));
+            let around = self.all.iter().filter(holds).max_by_key(|own| own.body.0);
+            around.is_some_and(|own| runs_instead(self.file, self.all, own.body.0, given, other, true))
+        };
         keys.retain(|(at, key)| {
-            let mut others = self.taken.get(at).into_iter().flatten().filter(|(other, ..)| *other != given);
+            let others = self.taken.get(at).into_iter().flatten().filter(|(other, ..)| *other != given);
+            let mut others = others.filter(|(other, ..)| !ready.call.drops || is_instead(*other));
             others.all(|(_, of, id)| id.as_ref().and_then(|id| known.keys(*of, id)).is_some_and(|listed| !listed.contains(key)))
         });
         keys
@@ -1043,18 +1047,25 @@ fn is_value(m: &[u8], all: &[Callable], own: usize, mut from: usize, mut next: u
         if !arm && !(m[next] == b'}' && matches!(head.last(), Some(b'{' | b';' | b'}'))) {
             return false;
         }
-        let Some(open) = enclosing_open(m, from).filter(|&open| m[open] == b'{') else { return false };
-        let (Some(end), Some(start)) = (matching(m, open), block_start(m, open)) else { return false };
-        (from, next) = (start, skip_ws(m, end + 1));
-        while words(m, b"else", next, m.len().min(next + "else".len())) == [next] {
-            let mut open = next;
-            while !matches!(m.get(open), None | Some(b'{')) {
-                open = if matches!(m[open], b'(' | b'[') { matching(m, open).map_or(m.len(), |close| close + 1) } else { open + 1 };
-            }
-            let Some(end) = matching(m, open) else { return false };
-            next = skip_ws(m, end + 1);
-        }
+        let Some(around) = with_value_at(m, from) else { return false };
+        (from, next) = around;
     }
+}
+
+/// Where the `if`, the `match` or the plain block starts whose value is the one at `from` in its braces, and where
+/// the code after it and its `else` starts.
+pub(super) fn with_value_at(m: &[u8], from: usize) -> Option<(usize, usize)> {
+    let open = enclosing_open(m, from).filter(|&open| m[open] == b'{')?;
+    let start = block_start(m, open)?;
+    let mut next = skip_ws(m, matching(m, open)? + 1);
+    while words(m, b"else", next, m.len().min(next + "else".len())) == [next] {
+        let mut open = next;
+        while !matches!(m.get(open), None | Some(b'{')) {
+            open = if matches!(m[open], b'(' | b'[') { matching(m, open).map_or(m.len(), |close| close + 1) } else { open + 1 };
+        }
+        next = skip_ws(m, matching(m, open)? + 1);
+    }
+    Some((start, next))
 }
 
 /// Where the `if`, the `match` or the plain block with the `{` at `open` starts, the first `if` for an
@@ -1453,7 +1464,13 @@ pub fn specs() -> Vec<CommandSpec> {
         ] {
             assert_eq!(notes(&body), [DROPPED], "{body}");
         }
-        for body in [conditional, repeated, repeated_return, repeated_continue.as_str(), closure_return, closure_if, cfg_return] {
+        // A closure needs no braces around its `return`.
+        let closure_only = "    if s.has_type() {\n        let _ = s.execute(\"text.setStyle\", &p);\n        let _done = || return;\n    }\n    \
+                            let _ = s.execute(\"text.setFormat\", &p);";
+        let closure_match = "    kinds().for_each(|kind| match kind {\n        0 => {\n            let _ = s.execute(\"text.setStyle\", &p);\n            \
+                             return;\n        }\n        _ => {}\n    });\n    let _ = s.execute(\"text.setFormat\", &p);";
+        let conditional_runs = [conditional, repeated, repeated_return, repeated_continue.as_str(), closure_return, closure_if, cfg_return];
+        for body in conditional_runs.into_iter().chain([closure_only, closure_match]) {
             let src = format!("let both = |s: &mut Session, p: Value| {{\n{body}\n}};\nboth(&mut s, json!({{\"tracking\": 1}}));");
             assert_eq!(notes(&src), [DROPPED], "{src}");
         }
@@ -1630,6 +1647,32 @@ pub fn specs() -> Vec<CommandSpec> {
         let exec = "let exec = |s: &mut Session, id: &str, p: &Value| s.execute(id, p).unwrap();\nlet p = json!({\"tracking\": 1});\n";
         let body = format!("{exec}exec(&mut s, \"text.setStyle\", &p);\nexec(&mut s, \"text.setFormat\", &p);");
         assert_eq!(notes(&body), [""; 0], "two calls of one function: {body}");
+    }
+
+    /// The refusal of a call that drops it is lost, so only a call that runs instead of it can take the key.
+    #[test]
+    fn a_key_of_a_local_that_a_call_takes_instead_of_a_dropped_one_is_not_reported() {
+        let style = "let _ = s.execute(\"text.setStyle\", &p);";
+        let format = "let _ = s.execute(\"text.setFormat\", &p);";
+        let object = "let p = json!({\"tracking\": 1});\n";
+        for body in [
+            format!("match kind {{\n    0 => {{ {style} }}\n    _ => {{ {format} }}\n}}"),
+            format!("if s.has_type() {{\n    {format}\n}} else {{\n    {style}\n}}"),
+            format!("if s.has_type() {{\n    {style}\n    return;\n}}\n{format}"),
+            format!("let run = |s: &mut Session| {{\n    if s.has_type() {{ {style} }} else {{ {format} }}\n}};\nrun(&mut s);"),
+        ] {
+            assert_eq!(notes(&format!("{object}{body}")), [""; 0], "{body}");
+        }
+        for body in [
+            format!("{style}\n{format}"),
+            format!("if s.has_type() {{\n    {style}\n}}\n{format}"),
+            format!("if s.has_type() {{\n    {style}\n    let _done = || return;\n}}\n{format}"),
+            format!("for kind in kinds() {{\n    if kind == 0 {{ {style} }} else {{ {format} }}\n}}"),
+            format!("if s.has_type() {{ {} }} else {{ {format} }}", style.replace("text.setStyle", "text.setFormat")),
+        ] {
+            let found = notes(&format!("{object}{body}"));
+            assert_eq!(found.first().map(String::as_str), Some(DROPPED), "{body}");
+        }
     }
 
     #[test]

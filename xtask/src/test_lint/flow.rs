@@ -772,7 +772,7 @@ pub(super) fn can_run(m: &[u8], all: &[Callable], at: usize, pos: usize, idle: &
 
 /// Whether the expression `m[from..to]` is what a call of the standard library's `drop` takes. A `drop` without a path is
 /// another function in a file that has one of that name or uses the name for something else than a call, as an import does.
-fn is_dropped(m: &[u8], all: &[Callable], (from, to): Span) -> bool {
+pub(super) fn is_dropped(m: &[u8], all: &[Callable], (from, to): Span) -> bool {
     let called = m[..from].trim_ascii_end().strip_suffix(b"(").and_then(|head| head.trim_ascii_end().strip_suffix(b"drop"));
     let is_std = |path: &[u8]| {
         let bare = !path.last().is_some_and(|&c| is_ident(c) || matches!(c, b'.' | b':'));

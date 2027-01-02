@@ -10714,9 +10714,10 @@ fn exclusive_execution(m: &[u8], open: usize, left: &[usize], right: &[usize], m
 /// Whether a function runs only one of the places `a` and `b`: they are in two branches of an `if` or a `match`, or
 /// the block of the first one leaves before the second one. It leaves with a `return`, or with a `break` or a
 /// `continue` of a loop that has the second place in it too. An exit that some builds with the first place do not
-/// have, as in `#[cfg(unix)] return;`, does not count. With `may_repeat`, a loop around the two places can run both.
-/// The function's body opens at `open`, for a closure the `|` after its parameters.
-fn runs_instead(file: &File, open: usize, a: usize, b: usize, may_repeat: bool) -> bool {
+/// have, as in `#[cfg(unix)] return;`, does not count, and neither does a `return` of a closure that does not have
+/// the second place in it. With `may_repeat`, a loop around the two places can run both. `all` are the
+/// [`flow::callables`] of the file. The function's body opens at `open`, for a closure the `|` after its parameters.
+fn runs_instead(file: &File, all: &[flow::Callable], open: usize, a: usize, b: usize, may_repeat: bool) -> bool {
     let m = &file.m;
     let (first, second) = (a.min(b), a.max(b));
     if first <= open || first == second || second >= m.len() {
@@ -10726,8 +10727,13 @@ fn runs_instead(file: &File, open: usize, a: usize, b: usize, may_repeat: bool) 
     if exclusive_execution(m, body, &[first], &[second], may_repeat) {
         return true;
     }
-    let all = OnceCell::new();
-    let skips_second = |exit| loops::left_by(m, exit, all.get_or_init(|| loops::loops(m))).is_some_and(|left| second < left.close);
+    let found = OnceCell::new();
+    let skips_second = |exit| loops::left_by(m, exit, found.get_or_init(|| loops::loops(m))).is_some_and(|left| second < left.close);
+    // The body of a closure needs no braces, as in `let done = || return;`.
+    let ends_closure = |exit| {
+        let mut around = std::iter::successors(flow::closure_around(m, all, exit), |(span, _)| flow::closure_around(m, all, span.0));
+        around.any(|(span, _)| second < span.0 || span.1 < second)
+    };
     let leaves = |block: usize, close: usize| {
         [b"return".as_slice(), b"break", b"continue"].into_iter().any(|word| {
             words(m, word, block + 1, close).into_iter().any(|exit| {
@@ -10735,7 +10741,7 @@ fn runs_instead(file: &File, open: usize, a: usize, b: usize, may_repeat: bool) 
                     && !m[..exit].ends_with(b"r#")
                     && counted_rows::is_there(file, exit, first)
                     && !exclusive_execution(m, body, &[first], &[exit], false)
-                    && (word == b"return" || skips_second(exit))
+                    && if word == b"return" { !ends_closure(exit) } else { skips_second(exit) }
             })
         })
     };

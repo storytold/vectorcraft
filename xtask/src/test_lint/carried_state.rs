@@ -26,8 +26,8 @@ use super::counted_rows::{file_modules, impl_head, leads_to};
 use super::flow::{Callable, Span, callables, path_start, type_path};
 use super::loops::shipped;
 use super::{
-    File, MAX_FILE, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, inline_modules, is_ident,
-    is_test_file, matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
+    File, MAX_FILE, Overrides, blank, calls_at, cfg_expr_value, cfg_spans_of, crate_of, discover_path_overrides, enclosing_open, inline_modules,
+    is_ident, is_test_file, matching, module_cfgs, parallel, read_small, skip_ws, with_root_routes, words,
 };
 
 /// The file with [`CARRIERS`].
@@ -108,12 +108,19 @@ pub(super) fn check(root: &Path, files: &[String]) -> Result<(), String> {
             texts.push((path.clone(), text));
         }
     }
-    let paths: Vec<String> = texts.iter().map(|(path, _)| path.clone()).collect();
-    let cfgs = module_cfgs(&paths, &read, &with_root_routes(discover_path_overrides(root, None, &read)?, files));
-    texts.retain(|(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| for_tests(pred))));
-    let mut found = unlisted(files, &read);
+    let overrides = with_root_routes(discover_path_overrides(root, None, &read)?, files);
+    leave_out_test_modules(&mut texts, &read, &overrides);
+    let mut found = unlisted(files, &read, &overrides);
     found.extend(problems(&texts, CARRIERS));
     if found.is_empty() { Ok(()) } else { Err(found.join("\n")) }
+}
+
+/// Removes the files whose module only test builds have, by a `cfg` on its `mod` or on one above it. `texts` are
+/// files with their source.
+fn leave_out_test_modules(texts: &mut Vec<(String, String)>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) {
+    let paths: Vec<String> = texts.iter().map(|(path, _)| path.clone()).collect();
+    let cfgs = module_cfgs(&paths, read, overrides);
+    texts.retain(|(path, _)| !cfgs.get(path).is_some_and(|preds| preds.iter().any(|pred| for_tests(pred))));
 }
 
 /// The name of the crate in `crates` that has the file, when it is Rust source and no test file.
@@ -128,15 +135,15 @@ fn is_read(path: &str) -> bool {
 }
 
 /// A line for each crate that has a static in a `thread_local!` that ships and is in neither list.
-fn unlisted(files: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+fn unlisted(files: &[String], read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> Vec<String> {
+    let is_new = |path: &&String| crate_name(path).is_some_and(|name| !CRATES.contains(&name) && !WITHOUT_EXPORTS.contains(&name));
+    let with_text = files.iter().filter(is_new).filter_map(|path| Some((path.clone(), read(path)?)));
+    let mut texts: Vec<(String, String)> = with_text.filter(|(_, text)| text.contains("thread_local")).collect();
+    leave_out_test_modules(&mut texts, read, overrides);
     let mut found = BTreeMap::new();
-    for path in files {
+    for (path, text) in &texts {
         let Some(name) = crate_name(path) else { continue };
-        if CRATES.contains(&name) || WITHOUT_EXPORTS.contains(&name) || found.contains_key(name) {
-            continue;
-        }
-        let text = read(path).unwrap_or_default();
-        if text.contains("thread_local") && !Source::of(path, &text).statics.is_empty() {
+        if !found.contains_key(name) && !Source::of(path, text).statics.is_empty() {
             found.insert(name, path);
         }
     }
@@ -326,12 +333,26 @@ fn by_name<'a>(sources: &'a [Source]) -> HashMap<&'a str, Vec<Place>> {
     all
 }
 
-/// The functions that a call with the path `path` in the function `from` can name. The same file comes before
-/// the other files of its crate, and those before the other crates. Among these it is the function declared
-/// nearest around a call without a path, and the one in the module that a path names. An import can bring a
-/// function from elsewhere, so without such a one it is each of them.
+/// Where the modules `parts` of a path lead to from a function in the `modules` of the crate `own`: the crate, the
+/// modules from its root, and the `parts` without the crate, the `self` and the `super` in front.
+fn led<'a, 'p>(own: &str, modules: &[String], parts: &'a [&'p str]) -> (String, Vec<String>, &'a [&'p str]) {
+    let other = parts.first().and_then(|first| first.strip_prefix("vectorcraft_"));
+    let ups = parts.iter().filter(|&&part| part == "super").count();
+    let leading = if other.is_some() { 1 } else { parts.iter().take_while(|part| matches!(**part, "self" | "super" | "crate")).count() };
+    let rest = &parts[leading..];
+    let from_root = other.is_some() || parts.first() == Some(&"crate");
+    let base: &[String] = if from_root { &[] } else { &modules[..modules.len().saturating_sub(ups)] };
+    let of_crate = other.map_or_else(|| own.to_owned(), |other| format!("crates/{}", other.replace('_', "-")));
+    (of_crate, base.iter().cloned().chain(rest.iter().map(|&part| part.to_owned())).collect(), rest)
+}
+
+/// The functions that a call with the path `path` in the function `from` can name. A call without a path names
+/// the function declared nearest around it, in its file before the other files of its crate. A path names the
+/// function in the module that all of it leads to. An import can give a module or a function another path. So
+/// without such a function it is each one in the modules that the path ends with, then each one in a module with
+/// the last name of the path, and then each one of the name, in the crate of the call before the others.
 fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, path: &str) -> Vec<Place> {
-    let (owner, name) = path.rsplit_once("::").unwrap_or(("", path));
+    let (before, name) = path.rsplit_once("::").unwrap_or(("", path));
     let own = &sources[from.0];
     let caller = &own.functions[from.1];
     let function = |&(file, at): &Place| &sources[file].functions[at];
@@ -347,30 +368,36 @@ fn called(sources: &[Source], named: &HashMap<&str, Vec<Place>>, from: Place, pa
         let near = in_files(&|source| same(source) && is(source), name);
         if near.is_empty() { in_files(&|source| !same(source) && is(source), name) } else { near }
     };
-    let owner = owner.rsplit("::").next().unwrap_or_default();
-    match owner {
-        "" => {
+    let parts: Vec<&str> = before.split("::").filter(|part| !part.is_empty()).collect();
+    let (modules, kind) = match parts.as_slice() {
+        [] => {
             let here = in_files(&|source| source.path == own.path, name);
             let around = here.iter().map(|place| function(place).scope).filter(|&scope| holds(scope, caller.body)).max_by_key(|scope| scope.0);
-            if here.is_empty() { in_files(&same, name) } else { first(here, &|other| Some(other.scope) == around) }
+            return if here.is_empty() { in_files(&same, name) } else { first(here, &|other| Some(other.scope) == around) };
         }
-        "Self" => {
+        ["Self"] => {
             let of_type = caller.name.rsplit_once("::").map_or("", |(of_type, _)| of_type);
-            in_files(&|source| source.path == own.path, &format!("{of_type}::{name}"))
+            let here = in_files(&|source| source.path == own.path, &format!("{of_type}::{name}"));
+            return first(here, &|other| other.modules == caller.modules);
         }
-        "self" | "super" => {
-            let module = &caller.modules[..caller.modules.len().saturating_sub(path.matches("super::").count())];
-            first(in_files(&same, name), &|other| other.modules == module)
+        [modules @ .., kind] if kind.starts_with(|c: char| c.is_ascii_uppercase()) => (modules, Some(*kind)),
+        modules => (modules, None),
+    };
+    let name = kind.map_or_else(|| name.to_owned(), |kind| format!("{kind}::{name}"));
+    let (of_crate, whole, rest) = led(&crate_of(own.path), &caller.modules, modules);
+    let there = in_files(&|source| crate_of(source.path) == of_crate, &name);
+    let exact: Vec<Place> = there.iter().copied().filter(|place| function(place).modules == whole).collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let ends_with = |other: &Function| other.modules.len() >= rest.len() && other.modules.iter().rev().zip(rest.iter().rev()).all(|(a, b)| a == b);
+    match (kind, rest.last()) {
+        (Some(_), _) => first(nearest(&|_| true, &name), &ends_with),
+        (None, None) => there,
+        (None, Some(&last)) => {
+            let found = first(nearest(&|source| source.is_in(last), &name), &ends_with);
+            first(found, &|other| other.modules.last().is_some_and(|module| module == last))
         }
-        "crate" => first(in_files(&same, name), &|other| other.modules.is_empty()),
-        _ if owner.starts_with(|c: char| c.is_ascii_uppercase()) => nearest(&|_| true, &format!("{owner}::{name}")),
-        _ => match owner.strip_prefix("vectorcraft_") {
-            Some(other) => {
-                let there = in_files(&|source| crate_of(source.path) == format!("crates/{}", other.replace('_', "-")), name);
-                first(there, &|other| other.modules.is_empty())
-            }
-            None => first(nearest(&|source| source.is_in(owner), name), &|other| other.modules.last().is_some_and(|last| last == owner)),
-        },
     }
 }
 
@@ -558,7 +585,22 @@ mod tests {
             here.replace("fn set(&self) {\n", &format!("fn set(&self) {{\n        {write}write(1);\n"))
         };
         let other = module("other", &missed);
+        // Two modules, or two types, have the same last name in the path.
+        let sides = |kept: &str, missed: &str| module("left", kept) + &module("right", missed);
+        let inner = sides(&module("inner", &kept), &module("inner", &missed));
+        let method = |kind: &str, flag: &str| {
+            state(flag) + &format!("impl {kind} {{\n    fn read() -> u8 {{ {flag}.get() }}\n    fn write(n: u8) {{ {flag}.set(n) }}\n}}\n")
+        };
+        let kinds = sides(&method("Kind", "KEPT"), &method("Kind", "MISSED"));
         let cases = [
+            vec![(FILE, calls("left::inner::", "self::left::inner::") + &inner)],
+            vec![(FILE, calls("crate::depth::left::inner::", "crate::depth::left::inner::") + &inner)],
+            vec![(FILE, module("far", &calls("super::left::inner::", "super::left::inner::")) + &inner)],
+            vec![(FILE, module("far", &format!("use super::left;\n{}", calls("left::inner::", "left::inner::"))) + &inner)],
+            vec![(FILE, calls("inner::", "inner::") + &module("inner", &kept) + &module("right", &module("inner", &missed)))],
+            vec![(FILE, calls("left::Kind::", "self::left::Kind::") + &kinds)],
+            vec![(FILE, calls("Self::", "Self::") + &method("Carried", "KEPT") + &module("other", &method("Carried", "MISSED")))],
+            vec![(FILE, calls("vectorcraft_color::left::inner::", "vectorcraft_color::left::inner::")), ("crates/color/src/lib.rs", inner.clone())],
             vec![(FILE, calls("", "") + &kept + &other)],
             vec![(FILE, calls("self::", "crate::depth::") + &kept + &other)],
             vec![(FILE, module("inner", &calls("super::", "super::")) + &kept + &other)],
@@ -707,11 +749,15 @@ mod tests {
             ("crates/fresh/src/more.rs", LOST),
             ("crates/checked/src/tests.rs", LOST),
             ("crates/counted/src/lib.rs", "#[cfg(test)]\nthread_local!(static CALLS: Cell<u8> = const { Cell::new(0) });\n"),
+            // Only test builds have the module of the file, or the one above it.
+            ("crates/gated/src/lib.rs", "#[cfg(test)]\nmod support;\n#[cfg(test)]\nmod kit {\n    mod count;\n}\n"),
+            ("crates/gated/src/support.rs", LOST),
+            ("crates/gated/src/kit/count.rs", LOST),
             ("apps/vectorcraft/src/main.rs", LOST),
         ];
         let read = |path: &str| files.iter().find(|(own, _)| *own == path).map(|(_, text)| (*text).to_owned());
         let paths: Vec<String> = files.iter().map(|(path, _)| (*path).to_owned()).collect();
-        let found = unlisted(&paths, &read);
+        let found = unlisted(&paths, &read, &Default::default());
         let [line] = found.as_slice() else { panic!("{found:?}") };
         assert!(line.starts_with("crates/fresh/src/lost.rs: [carried-state] crates/fresh has state of a thread"), "{line}");
         assert!(WITHOUT_EXPORTS.iter().all(|name| !CRATES.contains(name)), "a crate is in both lists");

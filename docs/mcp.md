@@ -7922,12 +7922,13 @@ through `$`:
   `clipping` is whether the path is the clipping path of the group or layer it is in. Assigning `true` to a path in a
   group clips the group by it with `layer.clippingMask.toggle`: the path goes to the top of the group, loses its fill
   and stroke as any clipping path does, and replaces a path that clipped the group before. On a path directly in a
-  layer, `true` changes no art. The script keeps the value until the path clips a group or a layer. Once the path is in
-  a group, `clipped = true` on the group clips by it. Assigning `false` to the path that clips a group or a layer
-  releases that clipping mask, and the value the path already has runs no command. `true` throws an error on a guide,
-  on a path inside a compound path (where changing clipping is not available yet), on a path directly inside any
-  other object that a path cannot clip, such as a graph or a live trace, or on a path in a group that refuses
-  `clipped = true`. A path that is hidden, locked or on a
+  layer, `true` changes no art. The script keeps the value until the path clips a group or a layer, or until this run of
+  the script ends. The next run starts without it. Once the path is in a group, `clipped = true` on the group clips by
+  it, and so does assigning `true` to the path again, although `clipping` already reads `true`. Assigning `false` to the
+  path that clips a group or a layer releases that clipping mask. In every other case, assigning the value that the path
+  already has runs no command. `true` throws an error on a guide, on a path inside a compound path (where changing
+  clipping is not available yet), on a path directly inside any other object that a path cannot clip, such as a graph
+  or a live trace, or on a path in a group that refuses `clipped = true`. A path that is hidden, locked or on a
   locked artboard throws `Cannot edit`. The page documents the property alone. VectorCraft defines how each value
   affects the group.
   `PathPoint.selected` reads `PathPointSelection.ANCHORPOINT` for a selected anchor point and
