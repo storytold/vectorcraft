@@ -1829,8 +1829,12 @@ itself differs. The same bytes with another modification time then count as chan
 the size and the modification time is not noticed.
 The last comparison is right before the file is replaced: what another program writes between the two is written over.
 A save or an export that writes several files compares them before it writes the first one.
-Write to another file to keep both versions. Export for Screens, font exports, `css.export` and `cut.export` do not make
-this check. VectorCraft looks for links to the document's file beside the path before it encodes the files: a file that
+Write to another file to keep both versions. The engine's `document.exportForScreens`, `assets.export` and
+`file.package` and the commands that write something else than the drawing, such as a library, presets, settings,
+`ui.render` or `ui.screenshot`, make this check for the file of every open document. The saves and exports above make it
+for the file of the document they write. The files that the window writes for Export for Screens and the Asset Export panel,
+`assets.export3D`, `css.export` and `cut.export` are not compared. Font exports do not replace the file of an open document
+at all. VectorCraft looks for links to the document's file beside the path before it encodes the files: a file that
 another program puts in the place of such a link while they are encoded is kept too. In a folder that it cannot list,
 VectorCraft finds no links, and such a file is written over.
 

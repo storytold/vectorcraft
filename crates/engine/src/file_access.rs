@@ -15,8 +15,8 @@ pub(crate) use vectorcraft_engine_base::file_access::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use vectorcraft_engine_base::file_access::{
-    WriteGuard, WriteRecord, forget_overwritten, is_writing_again, note_contents, note_written, same_folder, same_path, with_write_record,
-    with_written_contents, writes_checked, writing_again, wrote_contents,
+    WriteGuard, WriteRecord, forget_name, forget_overwritten, is_writing_again, note_contents, note_written, same_folder, same_path,
+    with_write_record, with_written_contents, writes_checked, writing_again, wrote_contents,
 };
 #[cfg(any(unix, windows))]
 pub(crate) use vectorcraft_engine_base::file_access::{check_read_real, check_read_unnamed};

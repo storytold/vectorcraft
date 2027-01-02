@@ -42,6 +42,8 @@ mod docx_theme_fills;
 mod dynamic_text;
 mod emptytype;
 mod file;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_sets;
 mod fileinfo;
 mod fitted_text;
 mod flatpresets;
@@ -68,6 +70,8 @@ mod nested_symbol_images;
 mod newdoc;
 mod newtype;
 mod overprint;
+#[cfg(not(target_arch = "wasm32"))]
+mod own_file_writes;
 mod package;
 mod paragraphs;
 mod pathtype;

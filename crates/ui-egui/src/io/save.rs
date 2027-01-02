@@ -1841,6 +1841,11 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
     // document, or one saved in another format, keeps the file it was read from (#11305).
     let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
+    // A data file that the app wrote over the drawing is no change by another app for a save in place that the person
+    // asks for. An automatic save asks before it replaces that file. The watcher goes on with the drawing's version,
+    // so a close does not take the data file for the drawing.
+    let in_place = target == SaveTarget::InPlace && !crate::autosave::is_starting(app);
+    let saved = if in_place { st.data_file_contents().map(Arc::new) } else { None };
     let document = SaveDocument {
         key: save_key(uid),
         name: s.name.clone(),
@@ -1848,7 +1853,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         extension: first.format.extensions.first().map_or_else(String::new, |e| (*e).to_string()),
         filters: file_asks::filters(&if template { fileio::template_filters(id) } else { fileio::save_filters(id) }),
         purpose: if template { "template" } else { "document" }.into(),
-        saved: None,
+        saved,
         directory: s.directory,
     };
     // A scope that may not read the file gets no comparison of its bytes.
@@ -2017,12 +2022,13 @@ pub(crate) fn write_to(services: &mut Services, path: &str, bytes: &[u8]) -> Res
 }
 
 /// [`write_to`] for a file that holds something else than the drawing: a set of shortcuts or actions, a
-/// library, a report. It does not replace the file of an open document ([`fileio::check_data_file`]).
+/// library, a report. It keeps the files of the open documents as the engine's commands keep them
+/// ([`fileio::write_data_file_with`]).
 pub(crate) fn write_data_to(app: &mut VectorcraftApp, path: &str, bytes: &[u8]) -> Result<(), String> {
-    if !is_web(app) {
-        fileio::check_data_file(&app.session, path)?;
+    if is_web(app) {
+        return write_to(&mut app.services, path, bytes);
     }
-    write_to(&mut app.services, path, bytes)
+    fileio::write_data_file_with(&app.session, path, || write_to(&mut app.services, path, bytes))
 }
 
 /// Runs `write` to write the file `path`, then `then` with what it returned. When the writer finds that

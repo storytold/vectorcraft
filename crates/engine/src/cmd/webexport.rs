@@ -1423,30 +1423,6 @@ fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)
 }
 
-/// The folder an export writes its images into. When the export made the folder and no file went
-/// into it, as when the page could not be written, dropping this removes the folder again.
-struct ImagesFolder {
-    path: String,
-    made: bool,
-}
-
-impl ImagesFolder {
-    /// The folder at `path`, made when nothing is there.
-    fn make(path: String) -> Result<Self> {
-        let made = super::fileio::create_dir_noted(&path)?;
-        Ok(Self { path, made })
-    }
-}
-
-impl Drop for ImagesFolder {
-    fn drop(&mut self) {
-        if self.made && crate::file_access::check_write(&self.path).is_ok() {
-            // Fails, as it should, for a folder that holds a file.
-            let _ = std::fs::remove_dir(&self.path);
-        }
-    }
-}
-
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     super::fileio::over_own_file_at(s, p, |s| export_document(s, p))
 }
@@ -1514,17 +1490,16 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     // Another program can write a file while the replacement is asked about.
     super::fileio::check_replaceable(targets.iter().map(String::as_str))?;
-    let folder = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
-    let _images = folder.map(ImagesFolder::make).transpose()?;
-    let mut written = vec![];
-    for (f, target) in files.iter().zip(targets) {
+    let images = files.iter().find_map(|f| f.name.split_once('/')).map(|(folder, _)| format!("{dir}{folder}"));
+    let ready = super::fileio::ReadyFiles::new(files.iter().zip(&targets).map(|(f, target)| (target.as_str(), f.bytes.as_slice(), f)));
+    let taken = ready.write(images.as_deref().as_slice(), |target, bytes, f| {
         let source = source_for(f);
-        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), source.as_ref().map(|source| (source, C)))? {
-            return Ok(super::fileio::replaces_reply(&[target]));
-        }
-        written.push(target);
+        super::fileio::write_export_file(target, bytes, s.replace_check.as_ref(), source.as_ref().map(|source| (source, C)))
+    })?;
+    if let Some(taken) = taken {
+        return Ok(super::fileio::replaces_reply(&[taken.to_string()]));
     }
-    Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
+    Ok(json!({ "path": targets.first(), "files": targets, "bytes": total, "width": width, "height": height, "warnings": warnings }))
 }
 
 /// The warning for white strokes left in halftone dots since the count was `before`, in the

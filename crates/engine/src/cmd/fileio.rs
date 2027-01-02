@@ -235,11 +235,14 @@ mod access;
 mod commands;
 mod data_file;
 mod export_names;
+mod file_set;
 mod formats;
 mod new_names;
 
-pub use data_file::check_data_file;
-pub(crate) use data_file::{DataFiles, write_data_file};
+pub use data_file::write_data_file_with;
+pub(crate) use data_file::{DataFiles, OwnFiles, write_data_file};
+use file_set::FileSet;
+pub(crate) use file_set::ReadyFiles;
 
 pub use new_names::{NewNames, asking_if_taken, asks_about_taken, expect_new, expects_new, settle_new};
 
@@ -270,8 +273,8 @@ pub(crate) use access::naming_refused;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{FOLDERS_SILENT, WRITES_LEAVE};
 pub(crate) use access::{
-    Left, UNNAMED, WriteFailed, absolute_path, create_dir, create_dir_noted, document_path, file_created, file_stamp, folder_flushed, hash_file,
-    naming_as, naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
+    Left, UNNAMED, WriteFailed, absolute_path, create_dir, document_path, file_created, file_stamp, folder_flushed, hash_file, naming_as,
+    naming_in_error, read_document_file, read_file, read_file_head, shown_link, shown_path, source_stamp, write_file, write_file_leaving,
     write_new_file,
 };
 #[cfg(not(target_arch = "wasm32"))]
