@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use craft::font_catalog::FaceData;
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::kern::{Subtable0Pair, SubtableKind};
 
@@ -24,12 +25,13 @@ const PAIR_LEN: usize = size_of::<Subtable0Pair>();
 pub(super) struct SortedKern {
     /// The file copied. Held so that its address names this file alone while the copy is in use.
     file: FontBytes,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
 }
 
 impl SortedKern {
-    pub(super) fn data(&self) -> &[u8] {
-        &self.data
+    /// Face `index` of the copy, which shares its bytes.
+    pub(super) fn face_data(&self, index: u32) -> FaceData {
+        FaceData::from_owned(self.data.clone(), index)
     }
 }
 
@@ -53,7 +55,7 @@ pub(super) fn for_shaping(bytes: &FontBytes, font: &skrifa::FontRef<'_>) -> Opti
     // Made without the lock held: other threads keep loading fonts meanwhile.
     let mut data = with_sorted_pairs(bytes.as_slice());
     table_order::sort(&mut data, bytes.as_slice());
-    let copy = Arc::new(SortedKern { file: bytes.clone(), data });
+    let copy = Arc::new(SortedKern { file: bytes.clone(), data: Arc::new(data) });
     let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(made) = kept(&copies) {
         return Some(made);

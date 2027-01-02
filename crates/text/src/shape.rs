@@ -11,8 +11,8 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 use unicode_segmentation::UnicodeSegmentation;
 
+use craft::font_catalog::{RunDirection, RunFeature, RunInput, RunLanguage};
 use craft_font_cmap::CharacterMap;
-use harfrust::{Direction, Feature, Tag};
 use kurbo::Shape;
 use skrifa::MetadataProvider;
 use skrifa::instance::Size;
@@ -2012,14 +2012,17 @@ fn cluster_face(db: &FontDb, primary: &Arc<FontFace>, pmap: Option<&CharacterMap
 
 /// The glyphs of `text` without shaping: each character's own, in numeral system `digits` and in
 /// capitals when `upper`, with its advance (glyph id, cluster, x advance, x and y offset). A letter
-/// and its marks are drawn composed when only the composed letter has a glyph. `start` is the first
-/// byte of `text` in the whole text.
-fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upper: bool) -> Vec<(u32, u32, i32, i32, i32)> {
+/// and its marks are drawn composed when only the composed letter has a glyph. Where the text is
+/// `mirrored`, a bracket takes the glyph of the one that mirrors it when the font has that glyph.
+/// `start` is the first byte of `text` in the whole text.
+fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upper: bool, mirrored: bool) -> Vec<(u32, u32, i32, i32, i32)> {
     let Some(font) = face.skrifa() else { return vec![] };
     let map = CharacterMap::new(&font);
     let metrics = font.glyph_metrics(Size::unscaled(), face.location());
     let has = |c| map.map(c).is_some();
+    let mirror = |c: char| mirrored.then(|| crate::mirrored_char(c)).flatten().filter(|&m| has(m));
     let glyph = |c: char, at: usize| {
+        let c = mirror(c).unwrap_or(c);
         // Format characters (joiners, direction marks) have no glyph of their own in most
         // fonts, and the shaper hides them: draw the space's glyph with no advance.
         let (gid, advance) = if crate::justify::is_format_control(c) {
@@ -2033,7 +2036,7 @@ fn nominal_glyphs(face: &FontFace, text: &str, start: usize, digits: Digits, upp
     let mut glyphs = vec![];
     for (at, cluster) in text.grapheme_indices(true) {
         let drawn = cased_text(cluster, digits, upper);
-        if !drawn_chars(&drawn, Digits::Default).all(has)
+        if !drawn_chars(&drawn, Digits::Default).all(|c| has(c) || mirror(c).is_some())
             && let Some(composed) = crate::coverage::composed(&drawn, ShaperRules::of(face, &drawn), has)
         {
             // A format character would show as a glyph of the letter, so it is left out.
@@ -2212,29 +2215,22 @@ struct Shaped {
 /// after `base` so that they win there: each feature of `own` that `base` lacks or has with
 /// another value, and each of `base` that `own` leaves out, back at the value the shaper has
 /// without it (on for the default features, off for the rest).
-fn ranged_features(base: &[Feature], own: &[Feature], range: Range<usize>, out: &mut Vec<Feature>) {
+fn ranged_features(base: &[RunFeature], own: &[RunFeature], range: Range<usize>, out: &mut Vec<RunFeature>) {
     const ON_BY_DEFAULT: [&[u8; 4]; 10] = [b"kern", b"liga", b"clig", b"rlig", b"calt", b"apkn", b"vkrn", b"vapk", b"ccmp", b"locl"];
     for f in own.iter().filter(|f| !base.iter().any(|b| b.tag == f.tag && b.value == f.value)) {
-        out.push(feature_over(f.tag, f.value, &range));
+        out.push(RunFeature::new(f.tag, f.value).over(range.clone()));
     }
     for b in base.iter().filter(|b| !own.iter().any(|f| f.tag == b.tag)) {
-        let default = ON_BY_DEFAULT.iter().any(|t| Tag::new(t) == b.tag);
-        out.push(feature_over(b.tag, u32::from(default), &range));
+        let default = ON_BY_DEFAULT.contains(&&b.tag);
+        out.push(RunFeature::new(b.tag, u32::from(default)).over(range.clone()));
     }
-}
-
-/// The feature `tag` at `value` over the clusters `range`, its end left out. harfrust's
-/// `Feature::new` stores an exclusive end one cluster short and then applies it as exclusive, so
-/// a range that ends in a one-byte character would miss it: it is given an inclusive end.
-fn feature_over(tag: Tag, value: u32, range: &Range<usize>) -> Feature {
-    Feature::new(tag, value, range.start..=range.end)
 }
 
 /// The font's pair kerning, along the line and down the column, turned off over the clusters
 /// `range`; no features for an empty range.
-fn pair_kerning_off(range: &Range<usize>) -> Vec<Feature> {
+fn pair_kerning_off(range: &Range<usize>) -> Vec<RunFeature> {
     let tags: &[&[u8; 4]] = if range.is_empty() { &[] } else { &[b"kern", b"apkn", b"vkrn", b"vapk"] };
-    tags.iter().map(|t| feature_over(Tag::new(t), 0, range)).collect()
+    tags.iter().map(|t| RunFeature::new(**t, 0).over(range.clone())).collect()
 }
 
 /// Is `c` a combining mark, a variation selector or a joiner: a part of the character before it?
@@ -2391,7 +2387,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     // (`salt=2`) on one letter of an Arabic word leaves the joining, ligatures and kerning of the
     // whole word to the shaper, as the same text without it.
     // `variant` makes a style's features and `base` is what it makes for `base_style`.
-    let run_features = |variant: &dyn Fn(&CharStyle) -> Vec<Feature>, base_style: &CharStyle, base: &[Feature]| {
+    let run_features = |variant: &dyn Fn(&CharStyle) -> Vec<RunFeature>, base_style: &CharStyle, base: &[RunFeature]| {
         let mut ranged = Vec::new();
         let same_features = |s: &CharStyle| {
             s.features == base_style.features
@@ -2415,21 +2411,19 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     let needs_own_widths = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| s.tsume > 0.0 || turns(s));
     let has_turn_cells = runs.get(source_runs.clone()).unwrap_or_default().iter().any(|(_, s)| uses_turn_cell(s));
     // Shape the segment as if all of it were in `st`, with the features `more` on top.
-    let shape_in = |st: &CharStyle, more: &[Feature]| {
+    let shape_in = |st: &CharStyle, more: &[RunFeature]| {
         // A BCP 47 tag is short ASCII; anything else (a file may hold anything) is shaped without one.
         let language = st
             .language
             .as_deref()
             .filter(|l| l.len() <= 35 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-            .and_then(|l| l.parse::<harfrust::Language>().ok());
+            .and_then(|l| l.parse::<RunLanguage>().ok());
         let mut shaped = Shaped::default();
         let Shaped { raw, proportional, vpal, chars, unkerned } = &mut shaped;
-        let shaping = (!unshaped).then(|| face.hb().zip(face.shaping())).flatten();
-        let hb_shaped = shaping.map(|(hb, shaping)| {
-            let shaper = shaping.shaper.shaper(&hb).instance(shaping.instance.as_ref()).build();
+        let mut shape_font = || {
             // The baseline and character-level pass use exactly the same resolved features.
             // Alternate positioning passes still resolve their own features, with `more` last.
-            let with_more = |variant: &dyn Fn(&CharStyle) -> Vec<Feature>| {
+            let with_more = |variant: &dyn Fn(&CharStyle) -> Vec<RunFeature>| {
                 let mut resolved = variant(st);
                 resolved.extend(run_features(variant, st, &resolved));
                 resolved.extend(more.iter().cloned());
@@ -2437,8 +2431,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             };
             let along_features = with_more(&|s| feats.resolve(s));
             // gid, cluster, x and y advance, x and y offset.
-            let shape = |feats: &[Feature], direction: Direction| {
-                let input = craft::font_catalog::RunInput {
+            let shape = |feats: &[RunFeature], direction: RunDirection| {
+                let input = RunInput {
                     text: text_seg,
                     source_start: range.start,
                     pre_context: text.get(context.start..range.start).unwrap_or_default(),
@@ -2449,23 +2443,17 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                     character_clusters: char_level.get(),
                     uppercase: upper,
                 };
-                let mut glyphs = craft::font_catalog::shape_run(
-                    &shaper,
-                    &input,
-                    |c| st.digits.map(c),
-                    |shaper, direction, script, language, features| face.shape_plan(shaper, direction, script, language, features),
-                )
-                // HarfRust clusters are u32; a run beyond that source offset cannot be represented.
-                .unwrap_or_default()
-                .into_iter()
-                .map(|g| (g.glyph_id, g.cluster, g.x_advance, g.y_advance, g.x_offset, g.y_offset))
-                .collect::<Vec<_>>();
-                keep_soft_hyphens(&mut glyphs, face, text_seg, range.start, direction == Direction::RightToLeft);
-                glyphs
+                let shaped = face.shape_run(&input, |c| st.digits.map(c))?;
+                let mut glyphs: Vec<_> =
+                    shaped.into_iter().map(|g| (g.glyph_id, g.cluster, g.x_advance, g.y_advance, g.x_offset, g.y_offset)).collect();
+                keep_soft_hyphens(&mut glyphs, face, text_seg, range.start, direction == RunDirection::RightToLeft);
+                Some(glyphs)
             };
-            let along = if level.is_rtl() { Direction::RightToLeft } else { Direction::LeftToRight };
-            *raw = shape(&along_features, along).into_iter().map(|(g, c, xa, _, xo, yo)| (g, c, xa, xo, yo)).collect();
+            let along = if level.is_rtl() { RunDirection::RightToLeft } else { RunDirection::LeftToRight };
+            *raw = shape(&along_features, along)?.into_iter().map(|(g, c, xa, _, xo, yo)| (g, c, xa, xo, yo)).collect();
             let raw = &*raw;
+            // No glyphs when the shaper gives up on a pass: the pass then changes nothing.
+            let shape = |feats: &[RunFeature], direction: RunDirection| shape(feats, direction).unwrap_or_default();
             let same_glyphs = |v: &[(u32, u32, i32, i32, i32, i32)]| v.len() == raw.len() && v.iter().zip(raw).all(|(a, b)| a.0 == b.0);
             // The same shaping at character level names each glyph's own character (kept only when
             // it sets the same glyphs alike, each character in its glyph's cluster).
@@ -2492,7 +2480,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             if needs_own_widths || (has_turn_cells && centers_need_own_widths(face, raw, features_on)) {
                 // Shape without pair kerning to get the glyphs' own advances and offsets.
                 let mut bare = along_features.clone();
-                bare.extend([b"kern", b"apkn"].map(|t| feature_over(Tag::new(t), 0, &range)));
+                bare.extend([b"kern", b"apkn"].map(|t| RunFeature::new(*t, 0).over(range.clone())));
                 let bare = shape(&bare, along);
                 if same_glyphs(&bare) {
                     *unkerned = bare.iter().map(|g| (g.2, g.4, g.5)).collect();
@@ -2504,7 +2492,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                 // and without either tell how it moves each and changes its advance down the column
                 // (y up, advances negative). Which advances `vpal` itself changed comes from setting
                 // them with it alone.
-                let ttb = |proportional, kerning| shape(&with_more(&|s| feats.resolve_vertical(s, proportional, kerning)), Direction::TopToBottom);
+                let ttb = |proportional, kerning| shape(&with_more(&|s| feats.resolve_vertical(s, proportional, kerning)), RunDirection::TopToBottom);
                 let (with, without, alone) = (ttb(true, true), ttb(false, false), ttb(true, false));
                 if same_glyphs(&with) && same_glyphs(&without) && same_glyphs(&alone) {
                     *vpal = with
@@ -2523,11 +2511,13 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
                         .collect();
                 }
             }
-        });
-        if hb_shaped.is_none() {
+            Some(())
+        };
+        if unshaped || shape_font().is_none() {
             // Fallback: nominal glyphs and hmtx advances, no shaping (also a complex script under a
-            // Standard composer).
-            raw.extend(nominal_glyphs(face, text_seg, range.start, st.digits, upper));
+            // Standard composer, and text past the shaper's limits). The brackets of a complex script
+            // under a Standard composer stay as typed, as [`crate::MirroredBytes`] has them.
+            raw.extend(nominal_glyphs(face, text_seg, range.start, st.digits, upper, level.is_rtl() && !unshaped));
         }
         shaped
     };
@@ -2535,7 +2525,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     // its characters, so the text is taken in pieces that end where turned characters do, each with
     // the pairs up to its first turned character. Two neighbors would pair with each other: every
     // second piece has its pairs in a shaping of its own, and what kerning moves is added up.
-    let shape_pairs = |st: &CharStyle, more: &[Feature]| {
+    let shape_pairs = |st: &CharStyle, more: &[RunFeature]| {
         let ends: Vec<usize> = turn_ends().chain([range.end]).collect();
         let starts = || std::iter::once(range.start).chain(boundaries());
         let mut pieces = Vec::with_capacity(ends.len());

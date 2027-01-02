@@ -669,9 +669,7 @@ fn add_variation_cmap(
             VariationSelector::new(Uint24::new(u32::from(record.selector)), defaults, alternatives)
         })
         .collect();
-    let mut table = Cmap14::new(0, selectors.len() as u32, selectors);
-    table.length = u32::try_from(write_fonts::dump_table(&table).map_err(|error| error.to_string())?.len())
-        .map_err(|_| "Variation sequences exceed the cmap table size limit.")?;
+    let table = Cmap14::new(selectors);
     let index = cmap.encoding_records.partition_point(|record| record.platform_id == PlatformId::Unicode);
     cmap.encoding_records.insert(index, EncodingRecord::new(PlatformId::Unicode, 5, CmapSubtable::Format14(table)));
     Ok(())

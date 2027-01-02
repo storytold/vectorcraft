@@ -502,7 +502,6 @@ impl FontDb {
                 || crate::bitmap::has_colour_bitmaps(&font);
             let version = name(&font, &[StringId::VERSION_STRING]).unwrap_or_default();
             supported
-                && harfrust::FontRef::from_index(&bytes, *index).is_ok()
                 && !faces.iter().any(|face| {
                     face.family.eq_ignore_ascii_case(&spec.family) && face.style.eq_ignore_ascii_case(&spec.style) && face.version == version
                 })

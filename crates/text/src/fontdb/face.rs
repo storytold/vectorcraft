@@ -1,4 +1,4 @@
-use craft::font_catalog::LocalizedName;
+use craft::font_catalog::{FaceData, LocalizedName, RunGlyph, RunInput, ShapingFace};
 use craft_font_cmap::CharacterMap;
 
 use super::build::base_values;
@@ -128,9 +128,6 @@ pub(super) const MAX_AXES: usize = 64;
 
 pub(super) const MAX_INSTANCES: usize = 512;
 
-/// The most shaping plans a face keeps ([`FontFace::shape_plan`]); past it the oldest is dropped.
-const MAX_PLANS: usize = 32;
-
 /// One axis of a variable font's design space, as its `fvar` table lists it: the tag (`wght`), its
 /// name in the font's name table (`Weight`; the tag when it has none) and its range and default,
 /// in the axis's own units.
@@ -211,13 +208,18 @@ impl FontBytes {
     /// stored data is damaged.
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Static(font) => font.bytes().unwrap_or_else(|error| {
-                static LOGGED: std::sync::Once = std::sync::Once::new();
-                LOGGED.call_once(|| log::error!("a built-in font is unavailable: {error}"));
-                &[]
-            }),
+            Self::Static(font) => static_bytes(*font),
             Self::Owned(v) => v.as_slice(),
             Self::Shared(b) => b,
+        }
+    }
+
+    /// Face `index` of the file for the shaper, which shares the bytes.
+    fn face_data(&self, index: u32) -> FaceData {
+        match self {
+            Self::Static(font) => FaceData::from_static(static_bytes(*font), index),
+            Self::Owned(v) => FaceData::from_owned(v.clone(), index),
+            Self::Shared(b) => FaceData::from_shared(b.clone(), index),
         }
     }
 
@@ -236,15 +238,28 @@ impl FontBytes {
     }
 }
 
+/// The bytes of a built-in font, unpacked now if they have not been, and none when its stored data is
+/// damaged.
+fn static_bytes(font: StaticFont) -> &'static [u8] {
+    font.bytes().unwrap_or_else(|error| {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| log::error!("a built-in font is unavailable: {error}"));
+        &[]
+    })
+}
+
 /// What shapes text in a face, made from its whole font file.
 pub(crate) struct Shaping {
-    /// The shaper's data, read from the bytes [`FontFace::hb`] gives (`sorted_kern`'s when there is one).
-    pub(crate) shaper: harfrust::ShaperData,
-    /// [`FontFace::variations`] for the shaper (advances, kerning, feature variations).
-    pub(crate) instance: Option<harfrust::ShaperInstance>,
+    /// The face at its [`FontFace::variations`] (advances, kerning, feature variations), with its
+    /// parsed layout tables and the shaping plans of its latest runs.
+    face: ShapingFace,
+    /// The file [`Self::face`] was made from.
+    #[cfg(any(test, feature = "test-fonts"))]
+    source: FaceData,
     /// The copy of the font file the face is shaped from when its tables or its `kern` table's pairs
-    /// are out of order. Everything else (outlines, embedding, packaging) reads the font's own bytes.
-    sorted_kern: Option<Arc<super::kern_order::SortedKern>>,
+    /// are out of order, held so that the file's other faces share it. Everything else (outlines,
+    /// embedding, packaging) reads the font's own bytes.
+    _sorted_kern: Option<Arc<super::kern_order::SortedKern>>,
 }
 
 impl Shaping {
@@ -253,14 +268,16 @@ impl Shaping {
     pub(super) fn of(bytes: &FontBytes, index: u32, variations: &[Variation]) -> Option<Self> {
         let data = bytes.as_slice();
         let sorted_kern = super::kern_order::for_shaping(bytes, &skrifa::FontRef::from_index(data, index).ok()?);
-        let shaped = sorted_kern.as_ref().map_or(data, |copy| copy.data());
-        if !super::mark_sets::mark_sets_within_limit(&skrifa::FontRef::from_index(shaped, index).ok()?) {
+        let source = sorted_kern.as_ref().map_or_else(|| bytes.face_data(index), |copy| copy.face_data(index));
+        if !super::mark_sets::mark_sets_within_limit(&source.skrifa()?) {
             return None;
         }
-        let hb = harfrust::FontRef::from_index(shaped, index).ok()?;
-        let settings = variations.iter().map(|(t, v)| (harfrust::Tag::new(t), *v));
-        let instance = (!variations.is_empty()).then(|| harfrust::ShaperInstance::from_variations(&hb, settings));
-        Some(Self { shaper: harfrust::ShaperData::new(&hb), instance, sorted_kern })
+        Some(Self {
+            face: ShapingFace::new(&source, variations.iter().copied())?,
+            #[cfg(any(test, feature = "test-fonts"))]
+            source,
+            _sorted_kern: sorted_kern,
+        })
     }
 }
 
@@ -324,8 +341,6 @@ pub struct FontFace {
     pub(super) variations: Vec<Variation>,
     /// [`Self::variations`] in the font's normalized design space (outlines and metrics).
     pub(super) location: Location,
-    /// The shaping plans made for this face, newest last ([`Self::shape_plan`]).
-    pub(super) plans: std::sync::Mutex<Vec<Arc<harfrust::ShapePlan>>>,
     /// [`Self::ideographic_centre`], read once: layout asks for it per glyph.
     pub(super) ideographic_centre: std::sync::OnceLock<f64>,
     /// [`Self::icf_margins`], read once.
@@ -444,54 +459,30 @@ impl FontFace {
         skrifa::FontRef::from_index(self.bytes.metadata(), self.index).ok()
     }
     /// What shapes text in the face; `None` when its font can't be read.
-    pub(crate) fn shaping(&self) -> Option<&Shaping> {
+    fn shaping(&self) -> Option<&Shaping> {
         self.shaping.get_or_init(|| Shaping::of(&self.bytes, self.index, &self.variations)).as_ref()
     }
-    /// The face as the shaper reads it: from the sorted copy ([`Shaping`]) when it has one, as
-    /// [`Self::shaping`] and the shaping plans were made.
-    pub(crate) fn hb(&self) -> Option<harfrust::FontRef<'_>> {
-        let sorted_kern = self.shaping()?.sorted_kern.as_ref();
-        harfrust::FontRef::from_index(sorted_kern.map_or_else(|| self.data(), |copy| copy.data()), self.index).ok()
-    }
-    /// The shaping plan for a buffer of `direction`, `script` and `language` shaped with
-    /// `features` by `shaper` (made from this face's [`Self::shaping`]): the plan made earlier for
-    /// the same properties, else a new one, which the face keeps for later (at most [`MAX_PLANS`]).
-    /// A plan depends on these properties alone, so text shaped with it comes out as with a plan
-    /// made for it.
-    pub(crate) fn shape_plan(
-        &self,
-        shaper: &harfrust::Shaper<'_>,
-        direction: harfrust::Direction,
-        script: Option<harfrust::Script>,
-        language: Option<&harfrust::Language>,
-        features: &[harfrust::Feature],
-    ) -> Arc<harfrust::ShapePlan> {
+    /// The glyphs of the run `input` in the face, each character first mapped by `map_character`. The
+    /// face keeps the shaping plans of its latest runs for the next ones of the same direction,
+    /// script, language and features. `None` when the font can't be read or the shaper gives up on the
+    /// run ([`craft::font_catalog::ShapeRunError`]).
+    pub(crate) fn shape_run(&self, input: &RunInput<'_>, map_character: impl FnMut(char) -> char) -> Option<Vec<RunGlyph>> {
+        let shaping = self.shaping()?;
         #[cfg(any(test, feature = "test-fonts"))]
         if !crate::test_fonts::keeps_shape_plans() {
-            return Arc::new(harfrust::ShapePlan::new(shaper, direction, script, language, features));
+            return ShapingFace::new(&shaping.source, self.variations.iter().copied())?.shape_run(input, map_character).ok();
         }
-        let instance = self.shaping().and_then(|shaping| shaping.instance.as_ref());
-        let key = harfrust::ShapePlanKey::new(script, direction).language(language).instance(instance).features(features);
-        let kept = |plans: &[Arc<harfrust::ShapePlan>]| plans.iter().rev().find(|p| key.matches(p)).cloned();
-        if let Some(plan) = kept(&self.plans.lock().unwrap_or_else(|e| e.into_inner())) {
-            return plan;
-        }
-        // Made without the lock held: other threads keep shaping with this face meanwhile.
-        let plan = Arc::new(harfrust::ShapePlan::new(shaper, direction, script, language, features));
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(made) = kept(&plans) {
-            return made;
-        }
-        if plans.len() >= MAX_PLANS {
-            plans.remove(0);
-        }
-        plans.push(plan.clone());
-        plan
+        shaping.face.shape_run(input, map_character).ok()
     }
     /// Tests: how many shaping plans the face holds.
     #[cfg(test)]
     pub(crate) fn plans_kept(&self) -> usize {
-        self.plans.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.shaping().map_or(0, |shaping| shaping.face.kept_plans())
+    }
+    /// Tests: the font file the face is shaped from, the sorted copy ([`Shaping`]) when it has one.
+    #[cfg(test)]
+    pub(crate) fn shaped_from(&self) -> Option<&[u8]> {
+        self.shaping().map(|shaping| shaping.source.bytes())
     }
     /// The face's index in its font file (collections hold several).
     pub(crate) fn index(&self) -> u32 {

@@ -123,7 +123,7 @@ fn pairs_out_of_order_kern_when_a_binary_search_finds_them() {
 fn a_font_with_its_pairs_in_order_is_shaped_from_its_own_bytes() {
     let db = db(kerned(Header::OpenType, &PAIRS));
     let face = face(&db, FAMILY);
-    assert!(std::ptr::eq(face.hb().unwrap().data().as_bytes(), face.file_data()));
+    assert!(std::ptr::eq(face.shaped_from().unwrap(), face.file_data()));
 }
 
 #[test]
@@ -172,9 +172,9 @@ fn instances_of_a_variable_font_share_one_sorted_copy() {
     let db = db(with_tables(&font, [(b"kern", kern)]));
     let [regular, bold] = ["Regular", "Bold"].map(|style| db.face(VARIABLE_FAMILY, style).unwrap());
     assert_ne!(regular.id(), bold.id());
-    let shaped_from = regular.hb().unwrap().data().as_bytes();
+    let shaped_from = regular.shaped_from().unwrap();
     assert!(!std::ptr::eq(shaped_from, regular.file_data()));
-    assert!(std::ptr::eq(shaped_from, bold.hb().unwrap().data().as_bytes()));
+    assert!(std::ptr::eq(shaped_from, bold.shaped_from().unwrap()));
 }
 
 #[test]
@@ -189,5 +189,5 @@ fn faces_of_a_collection_share_one_sorted_copy() {
         assert_eq!(width(&db, family, "LTVA", None), expected, "{family}");
     }
     let (second, third) = (face(&db, "Kern Second"), face(&db, "Kern Third"));
-    assert!(std::ptr::eq(second.hb().unwrap().data().as_bytes(), third.hb().unwrap().data().as_bytes()));
+    assert!(std::ptr::eq(second.shaped_from().unwrap(), third.shaped_from().unwrap()));
 }

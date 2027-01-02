@@ -3172,7 +3172,7 @@ fn proportional_metrics_set_upright_glyphs_on_their_proportional_heights() {
 /// here).
 #[test]
 fn proportional_metrics_kern_the_glyphs_they_respace() {
-    let tags = |v: Vec<harfrust::Feature>| v.iter().map(|f| (f.tag.to_be_bytes(), f.value)).collect::<Vec<_>>();
+    let tags = |v: Vec<craft::font_catalog::RunFeature>| v.iter().map(|f| (f.tag, f.value)).collect::<Vec<_>>();
     let st = |pm: bool, kerning: Option<f64>| CharStyle { size: 20.0, proportional_metrics: pm, kerning, ..CharStyle::default() };
     let h = crate::OtFeatures::default();
     assert!(tags(h.resolve(&st(true, None))).contains(&(*b"apkn", 1)));

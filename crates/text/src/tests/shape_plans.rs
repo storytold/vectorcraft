@@ -1,11 +1,12 @@
 //! The shaping plans a face keeps: text shaped with a kept plan is laid out as text shaped with a
 //! plan of its own, and text in one style makes one plan however many objects hold it.
 
-use harfrust::{Feature, ShapeOptions, Tag, UnicodeBuffer};
+use craft::font_catalog::{RunDirection, RunFeature, RunInput};
 use kurbo::Point;
+use skrifa::MetadataProvider;
 use vectorcraft_doc::{CharStyle, TextObject, TextRun};
 
-use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
+use crate::test_fonts::{VARIABLE_FAMILY, limited_font, variable_font, with_tables};
 use crate::*;
 
 /// A database of the bundled fonts and the test variable font, whose faces hold no plans yet.
@@ -124,27 +125,67 @@ fn a_face_keeps_a_limited_number_of_plans() {
 fn a_kept_plan_takes_the_ranges_of_the_features_it_shapes_with() {
     let db = db();
     let face = db.style_face(&style()).unwrap();
-    let hb = face.hb().unwrap();
-    let shaping = face.shaping().unwrap();
-    let shaper = shaping.shaper.shaper(&hb).instance(shaping.instance.as_ref()).build();
-    let buffer = || {
-        let mut buf = UnicodeBuffer::new();
-        buf.push_str("AVAVAV");
-        buf.guess_segment_properties();
-        buf
+    let shape = |face: &FontFace, from: usize| {
+        let input = RunInput {
+            text: "AVAVAV",
+            source_start: 0,
+            pre_context: "",
+            post_context: "",
+            direction: RunDirection::LeftToRight,
+            language: None,
+            features: &[RunFeature::new(*b"kern", 0).over(from..usize::MAX)],
+            character_clusters: false,
+            uppercase: false,
+        };
+        face.shape_run(&input, |c| c).unwrap()
     };
-    let positions = |gb: harfrust::GlyphBuffer| gb.glyph_positions().iter().map(|p| (p.x_advance, p.x_offset)).collect::<Vec<_>>();
-    let kern_off = |from: usize| [Feature::new(Tag::new(b"kern"), 0, from..)];
     let mut seen = vec![];
     for from in [1, 3] {
-        let features = kern_off(from);
-        let buf = buffer();
-        let plan = face.shape_plan(&shaper, buf.direction(), Some(buf.script()), None, &features);
-        let kept = positions(shaper.shape(buf, ShapeOptions::new().features(&features).plan(Some(&plan))));
-        let own = positions(shaper.shape(buffer(), ShapeOptions::new().features(&features)));
+        let kept = shape(&face, from);
+        // A face of a new database holds no plans yet.
+        let own = shape(&self::db().style_face(&style()).unwrap(), from);
         assert_eq!(kept, own, "kerning off from {from}");
         seen.push(kept);
     }
     assert_eq!(face.plans_kept(), 1, "the two ranges share a plan");
     assert_ne!(seen[0], seen[1], "the two ranges space the text differently");
+}
+
+/// A font of a, b and ( whose `ccmp` feature puts two a in the place of each one, `times` times.
+fn doubling_font(times: u16) -> Vec<u8> {
+    use write_fonts::tables::gsub::{Gsub, MultipleSubstFormat1, Sequence, SubstitutionLookup, SubstitutionLookupList};
+    use write_fonts::tables::layout::{CoverageFormat1, Feature, FeatureList, FeatureRecord, LangSys, Lookup, Script, ScriptList, ScriptRecord};
+    use write_fonts::types::{GlyphId16, Tag};
+
+    let font = limited_font("Doubling Test", "DoublingTest-Regular", "ab(").expect("the test font builds");
+    let charmap = skrifa::FontRef::new(&font).unwrap().charmap();
+    let a = GlyphId16::new(u16::try_from(charmap.map('a').unwrap().to_u32()).unwrap());
+    let double = || MultipleSubstFormat1::new(CoverageFormat1::new(vec![a]).into(), vec![Sequence::new(vec![a, a])]);
+    let lookups = (0..times).map(|_| SubstitutionLookup::Multiple(Lookup::new(Default::default(), vec![double().into()]))).collect();
+    let features = FeatureList::new(vec![FeatureRecord::new(Tag::new(b"ccmp"), Feature::new(None, (0..times).collect()))]);
+    let scripts = ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), Script::new(Some(LangSys::new(vec![0])), vec![]))]);
+    let gsub = write_fonts::dump_table(&Gsub::new(scripts, features, SubstitutionLookupList::new(lookups))).unwrap();
+    with_tables(&font, &[(b"GSUB", Some(gsub))]).expect("the test font builds")
+}
+
+/// The shaper gives up on a run that grows past its limit. The text then has the glyph of each
+/// character, as in a font without layout tables. Right to left, a bracket has the glyph of the one
+/// that mirrors it on both sides of the limit, here the only one of the pair in the font.
+#[test]
+fn text_past_the_limits_of_the_shaper_keeps_its_letters() {
+    let right_to_left = "\u{202E}a)";
+    for (times, typed, drawn) in [(3, "ab", "aaaaaaaab"), (17, "ab", "ab"), (3, right_to_left, "aaaaaaaa("), (17, right_to_left, "a(")] {
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(doubling_font(times)), 1);
+        let face = db.face("Doubling Test", "Regular").unwrap();
+        let text = point(typed, CharStyle { font_family: "Doubling Test".into(), ..style() });
+        // In the order of the text, without the character that sets its direction.
+        let first = typed.find('a').unwrap();
+        let mut glyphs: Vec<_> = layout(&db, &text).glyphs.iter().filter(|g| g.byte >= first).map(|g| (g.byte, g.gid)).collect();
+        glyphs.sort_by_key(|&(byte, _)| byte);
+        let glyphs: Vec<u32> = glyphs.into_iter().map(|(_, gid)| gid).collect();
+        let expected: Vec<u32> = drawn.chars().map(|c| face.glyph_for(c)).collect();
+        assert!(!expected.contains(&0), "the font has each glyph of {drawn}");
+        assert_eq!(glyphs, expected, "{typed:?}, {times} doublings");
+    }
 }
