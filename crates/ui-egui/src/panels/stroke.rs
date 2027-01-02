@@ -85,8 +85,8 @@ pub(crate) struct StrokePanel {
     pub scale_linked: bool,
     /// The cache of [`brush_keeps_size`], keyed by (document uid, revision, active Appearance row).
     pub brushed: Option<(BrushedKey, Option<bool>)>,
-    /// The cache of [`can_flip`], with the same key.
-    flips: Option<(BrushedKey, bool)>,
+    /// The cache of [`selected_strokes_flip`], with the same key.
+    flips: Option<(BrushedKey, Option<bool>)>,
     /// The running gesture of a Stroke panel control that edits the strokes in an undo scope.
     pub control_gesture: Option<ControlGesture>,
     /// A Profile list gesture runs that no document's edit scope holds: the last document closed under it, or it began
@@ -1059,16 +1059,17 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, m
 }
 
 /// Can Flip Along and Flip Across flip the width profile of an edited stroke? A profile that the stroke's brush does not
-/// take does not count. With nothing selected, and while the Live Paint Bucket is active, the edited stroke is the next
-/// object's, which is `shown` (the stroke the panel shows). It is also `shown` while the Type tool edits text and while an
-/// object inside a symbol instance is selected. Otherwise the selection's strokes answer
-/// ([`vectorcraft_engine::Session::can_flip_profile`], cached in [`StrokePanel::flips`]).
+/// take does not count. The selection's strokes answer ([`selected_strokes_flip`]). Without one that a flip edits, and while
+/// the panel shows one stroke ([`super::one_stroke_shown`]), the shown stroke `shown` answers, such as the next object's.
 fn can_flip(app: &mut VectorcraftApp, shown: Option<&StrokeLayer>) -> bool {
-    let Some(st) = app.session.active() else { return false };
-    let none_selected = st.selection.objects.is_empty() && st.selection.subjects().is_empty();
-    if none_selected || st.selection.symbol_part.is_some() || super::one_stroke_shown(app).is_some() {
-        return shown.is_some_and(|s| WidthProfile::id_of(s.profile.as_ref()) != "uniform" && !ignores_profile(app, s));
-    }
+    let selected = if super::one_stroke_shown(app).is_some() { None } else { selected_strokes_flip(app) };
+    selected.unwrap_or_else(|| shown.is_some_and(|s| WidthProfile::id_of(s.profile.as_ref()) != "uniform" && !ignores_profile(app, s)))
+}
+
+/// [`vectorcraft_engine::Session::can_flip_profile`], cached per document revision and active Appearance row in
+/// [`StrokePanel::flips`]. Ask only while no tool paints with the stroke for new art: the key leaves the tool out.
+fn selected_strokes_flip(app: &mut VectorcraftApp) -> Option<bool> {
+    let st = app.session.active()?;
     let key = (st.uid, st.revision, app.session.appearance_item());
     if let Some((k, v)) = app.ui.stroke_panel.flips
         && k == key

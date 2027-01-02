@@ -172,7 +172,7 @@ fn a_flip_needs_a_stroke_with_a_width_profile_that_its_brush_takes() {
     let can_flip = |s: &mut Session| {
         [[plain, other], [other, plain]].map(|ids| {
             select(s, &ids);
-            s.can_flip_profile()
+            s.can_flip_profile().unwrap()
         })
     };
     assert_eq!(can_flip(&mut s), [false; 2], "two new lines");
@@ -189,11 +189,11 @@ fn a_flip_needs_a_stroke_with_a_width_profile_that_its_brush_takes() {
     run(&mut s, "appearance.removeItem", json!({"ids": [plain.0], "index": row}));
     assert_eq!(can_flip(&mut s), [true; 2], "the other line has no stroke");
     select(&mut s, &[]);
-    assert!(!s.can_flip_profile(), "nothing selected");
+    assert_eq!(s.can_flip_profile(), None, "nothing selected");
 }
 
-/// The rows that a flip edits are the ones that count: the active stroke row in place of the top one, and a group's own
-/// stroke in place of its members'.
+/// The rows that a flip edits are the ones that count: the active stroke row in place of the top one, a group's own
+/// stroke in place of its members', and the active stroke row of an empty layer.
 #[test]
 fn a_flip_looks_for_a_profile_on_the_rows_it_edits() {
     let mut s = session();
@@ -204,18 +204,27 @@ fn a_flip_looks_for_a_profile_on_the_rows_it_edits() {
     select(&mut s, &[b]);
     for (row, expected) in [(json!(null), false), (json!(1), true), (json!(2), false)] {
         run(&mut s, "appearance.setActiveItem", json!({ "index": row }));
-        assert_eq!(s.can_flip_profile(), expected, "active row {row}");
+        assert_eq!(s.can_flip_profile(), Some(expected), "active row {row}");
     }
 
     run(&mut s, "appearance.setActiveItem", json!({"index": null}));
     run(&mut s, "stroke.set", json!({"ids": [b.0], "item": 2, "profile": "taperStart"}));
     let group = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
     select(&mut s, &[group]);
-    assert!(s.can_flip_profile(), "a group without a stroke of its own");
+    assert_eq!(s.can_flip_profile(), Some(true), "a group without a stroke of its own");
     run(&mut s, "appearance.addStroke", json!({"ids": [group.0]}));
     select(&mut s, &[group]);
     run(&mut s, "appearance.setActiveItem", json!({"index": null}));
-    assert!(!s.can_flip_profile(), "the group's own stroke has no profile");
+    assert_eq!(s.can_flip_profile(), Some(false), "the group's own stroke has no profile");
+
+    let layer = run(&mut s, "layer.new", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.addStroke", json!({"ids": [layer]}));
+    run(&mut s, "stroke.set", json!({"ids": [layer], "item": 0, "profile": "taperStart"}));
+    run(&mut s, "layer.target", json!({"id": layer}));
+    for (row, expected) in [(json!(null), None), (json!(0), Some(true))] {
+        run(&mut s, "appearance.setActiveItem", json!({ "index": row }));
+        assert_eq!(s.can_flip_profile(), expected, "active row {row} of an empty layer");
+    }
 }
 
 #[test]

@@ -783,23 +783,33 @@ impl Session {
     /// Does any of the strokes that `stroke.setAdvanced {flipProfile}` edits without `ids` or `item` have a width profile
     /// that it can draw with? The width points of Uniform do not count, and neither does a profile on a stroke with a brush
     /// that takes none ([`vectorcraft_brush::keeps_brush_size`]). The art of graph designs is left out, as the command
-    /// leaves it out. False with nothing selected and with an object inside a symbol instance selected.
-    pub fn can_flip_profile(&self) -> bool {
+    /// leaves it out.
+    ///
+    /// `None` when the command edits no stroke in the document: without a document, while the Live Paint Bucket is active
+    /// or no object is selected (the command then edits the next object's stroke), and with an object inside a symbol
+    /// instance selected. An empty layer targeted in the Layers panel counts only with an active stroke row.
+    pub fn can_flip_profile(&self) -> Option<bool> {
         const C: &str = "stroke.setAdvanced";
-        let Some(st) = self.active().filter(|st| st.selected_symbol_part().is_none()) else { return false };
+        let st = self.active().filter(|st| st.selected_symbol_part().is_none() && !self.tool_paints(true))?;
         let strokes: Vec<Cow<'_, StrokeLayer>> = if st.selection.is_type_paths() {
             self.edited_strokes(true).into_iter().flatten().flatten().collect()
         } else {
             let p = json!({});
-            let targets = item_target(self, &p, C).ok().and_then(|item| {
+            let targets = item_target(self, &p, C).and_then(|item| {
                 let item = item.of_kind(self, false);
-                self.stroke_rows(stroke_targets(self, &p, item).ok()?.0, item, C)
+                Ok((item, stroke_targets(self, &p, item)?))
             });
-            targets.into_iter().flatten().filter_map(|(n, row)| n.appearance.stroke_at(row)).map(Cow::Borrowed).collect()
+            // The command refuses the edit.
+            let Ok((item, (ids, skipped))) = targets else { return Some(false) };
+            if no_targets(&ids, &p) && !skipped {
+                return None;
+            }
+            let rows = self.stroke_rows(ids, item, C).into_iter().flatten();
+            rows.filter_map(|(n, row)| n.appearance.stroke_at(row)).map(Cow::Borrowed).collect()
         };
         // The library is read once, and only for a stroke that has both a profile and a brush.
         let lib = std::cell::LazyCell::new(|| vectorcraft_brush::library(&st.doc));
-        strokes.iter().any(|s| varied_profile(s).is_some() && (s.brush.is_none() || !vectorcraft_brush::keeps_brush_size(&lib, s)))
+        Some(strokes.iter().any(|s| varied_profile(s).is_some() && (s.brush.is_none() || !vectorcraft_brush::keeps_brush_size(&lib, s))))
     }
 
     /// Returns which values the strokes that `stroke.set` edits do not share and whether they can align.

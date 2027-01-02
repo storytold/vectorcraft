@@ -639,7 +639,7 @@ fn the_width_profile_of_a_graph_designs_art_is_not_one_to_flip() {
         doc.node_mut(id).unwrap().appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
         let can_flip = [vec![art.0], vec![art.0, mark.0]].map(|ids| {
             s.execute("select.set", &json!({ "ids": ids })).unwrap();
-            s.can_flip_profile()
+            s.can_flip_profile().unwrap()
         });
         assert_eq!(can_flip, expected, "a profile on {id:?}");
     }

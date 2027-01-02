@@ -1310,7 +1310,8 @@ fn flips(p: &Panel) -> [bool; 2] {
 }
 
 /// Flip Along and Flip Across are on while any selected stroke has a width profile, and flip the strokes that have one.
-/// With nothing selected, they are on while the next object's stroke has one.
+/// With nothing selected, and with an empty layer targeted in the Layers panel, they are on while the next object's stroke
+/// has one.
 #[test]
 fn flip_buttons_count_the_profile_of_every_selected_stroke() {
     let (mut app, a, b) = two_lines();
@@ -1330,6 +1331,14 @@ fn flip_buttons_count_the_profile_of_every_selected_stroke() {
         p.app().run("stroke.set", json!({ "profile": profile })).unwrap();
         p.frame();
         assert_eq!(flips(&p), [on; 2], "{profile} for the next object");
+    }
+
+    let layer = p.app().run("layer.new", json!({})).unwrap()["id"].as_u64().unwrap();
+    p.app().run("layer.target", json!({"id": layer})).unwrap();
+    for (profile, on) in [("uniform", false), ("taperStart", true)] {
+        p.app().run("stroke.set", json!({ "profile": profile })).unwrap();
+        p.frame();
+        assert_eq!(flips(&p), [on; 2], "{profile} for the next object, an empty layer targeted");
     }
 }
 
