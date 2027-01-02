@@ -496,7 +496,7 @@ impl ConditionOp {
             Self::StartsWith => "starts with",
             Self::Regex => "regex",
             Self::Is => "is",
-            Self::IsNot => "isn't",
+            Self::IsNot => "is not",
             Self::Near => "near",
             Self::Eq => "=",
             Self::Ne => "!=",

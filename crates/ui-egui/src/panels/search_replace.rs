@@ -1153,15 +1153,11 @@ fn show_field_and_operator(ui: &mut Ui, row: &mut ConditionRow) -> Option<Condit
 
 /// A compact operator dropdown in the style of the `and` / `or` pills: a `Mark`
 /// select with no minimum width, so it auto-sizes to its content with no blank
-/// space. `is` uses the `and` green, `isn't` the bad status red, and `near`
-/// the `or` amber; other operators keep the plain `Mark` face.
+/// space. `is` uses `#41a650` (`and` green), `is not` the bad status red, and
+/// `near` the warning amber; other operators keep the plain `Mark` face.
 fn show_operator_pill(ui: &mut Ui, row: &mut ConditionRow, op_entries: &[Entry<ConditionOp>]) {
     let background = ui.painter().add(egui::Shape::Noop);
-    let out = Select::new(tl!("Operator"), Bind::bound(&mut row.op), op_entries)
-        .look(SelectLook::Mark)
-        .id_salt(("sr-op", row.id))
-        .show(ui);
-    let rect = out.response.rect;
+    let out = Select::new(tl!("Operator"), Bind::bound(&mut row.op), op_entries).look(SelectLook::Mark).id_salt(("sr-op", row.id)).show(ui);
     let env = Env::of(ui);
     let tokens = env.tokens.tokens();
     let styled = match row.op {
@@ -1176,12 +1172,7 @@ fn show_operator_pill(ui: &mut Ui, row: &mut ConditionRow, op_entries: &[Entry<C
         }
         _ => None,
     };
-    if let Some((tint, border, amount)) = styled {
-        let radius = tokens.shape.radius.control;
-        let panel = token_color(tokens.color.surface.panel);
-        ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
-        ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
-    }
+    paint_pill_chrome(ui, background, &out.response, tokens, styled);
 }
 
 /// The value a condition compares with, and the button that removes the condition.
@@ -1425,14 +1416,39 @@ fn tint_color(base: egui::Color32, tint: egui::Color32, amount: f32) -> egui::Co
     egui::Color32::from_rgb(mix(base.r(), tint.r()), mix(base.g(), tint.g()), mix(base.b(), tint.b()))
 }
 
-/// A compact `and` / `or` dropdown with a tinted pill behind it. `and` uses the good status colour,
-/// `or` the warning colour. The border always stays the tone colour so the `or` pill matches the
-/// divider segments drawn in the warning solid; keyboard focus is shown by the `Mark` face itself.
+/// Paints the optional tinted fill and tone border for a `Mark` pill dropdown, plus an inner
+/// keyboard-focus ring in `tokens.color.line.focus` (`SelectLook::Mark` does not draw one itself).
+fn paint_pill_chrome(
+    ui: &Ui,
+    background: egui::layers::ShapeIdx,
+    response: &egui::Response,
+    tokens: &craft::theme::Tokens,
+    styled: Option<(egui::Color32, egui::Color32, f32)>,
+) {
+    let rect = response.rect;
+    let radius = tokens.shape.radius.control;
+    if let Some((tint, border, amount)) = styled {
+        let panel = token_color(tokens.color.surface.panel);
+        ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
+        ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(tokens.stroke.medium),
+            (radius - tokens.stroke.medium).max(0.0),
+            Stroke::new(tokens.stroke.focus, token_color(tokens.color.line.focus)),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// A compact `and` / `or` dropdown with a tinted pill behind it. `and` uses `#41a650`, `or` the
+/// warning solid colour. The border always stays the tone colour so the `or` pill matches the
+/// divider segments drawn in the warning solid; keyboard focus paints an inner ring.
 fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
     let entries = [Entry::new(LogicOp::And, tl!("and")), Entry::new(LogicOp::Or, tl!("or"))];
     let background = ui.painter().add(egui::Shape::Noop);
     let out = Select::new(tl!("Logic"), Bind::bound(op), &entries).look(SelectLook::Mark).id_salt(("sr-join-pill", idx)).show(ui);
-    let rect = out.response.rect;
     let env = Env::of(ui);
     let tokens = env.tokens.tokens();
     let (tint, border, amount) = match *op {
@@ -1442,11 +1458,8 @@ fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
             (amber, amber, 0.18)
         }
     };
-    let radius = tokens.shape.radius.control;
-    let panel = token_color(tokens.color.surface.panel);
-    ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tint_color(panel, tint, amount)));
-    ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
-    rect
+    paint_pill_chrome(ui, background, &out.response, tokens, Some((tint, border, amount)));
+    out.response.rect
 }
 
 /// Renders an `OR` boundary divider line with the centered `or ▾` pill sitting on it.
@@ -2233,7 +2246,7 @@ mod tests {
     fn operator_pills_use_green_red_and_or_amber() {
         use crate::tests::panel_harness::Panel;
 
-        assert_eq!(ConditionOp::IsNot.label(), "isn't", "the negated operator reads `isn't`");
+        assert_eq!(ConditionOp::IsNot.label(), "is not", "the negated operator keeps `is not`");
 
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
@@ -2266,9 +2279,7 @@ mod tests {
         );
 
         let is_amber = |c: egui::Color32| c.r() > c.g().saturating_add(20) && c.g() > c.b().saturating_add(10);
-        let is_red = |c: egui::Color32| {
-            c.r() > 200 && (c.g() as i16 - c.b() as i16).abs() < 40 && c.g() < c.r().saturating_sub(40)
-        };
+        let is_red = |c: egui::Color32| c.r() > 200 && (c.g() as i16 - c.b() as i16).abs() < 40 && c.g() < c.r().saturating_sub(40);
         let (shapes, _) = panel.paint_at(1.0);
         let mut pills = Vec::new();
         for shape in &shapes {
@@ -2281,8 +2292,54 @@ mod tests {
         }
         assert_eq!(pills.len(), 3, "each operator pill has a border: {pills:?}");
         assert_eq!(pills.iter().filter(|p| p.stroke.color == and_green()).count(), 1, "`is` is green: {pills:?}");
-        assert_eq!(pills.iter().filter(|p| is_red(p.stroke.color)).count(), 1, "`isn't` is red: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| is_red(p.stroke.color)).count(), 1, "`is not` is red: {pills:?}");
         assert_eq!(pills.iter().filter(|p| is_amber(p.stroke.color)).count(), 1, "`near` is the `or` amber: {pills:?}");
+    }
+
+    #[test]
+    fn focused_logic_and_operator_pills_paint_an_inner_focus_ring() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.conditions[0].field = ConditionField::Text;
+            state.conditions[0].op = ConditionOp::Contains;
+            state.joiners = vec![LogicOp::And];
+        }
+        let focus_color = std::sync::Arc::new(std::sync::Mutex::new(egui::Color32::TRANSPARENT));
+        let focus_slot = focus_color.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            *focus_slot.lock().unwrap() = token_color(Env::of(ui).tokens.tokens().color.line.focus);
+            show(app, ui);
+        });
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let expected = *focus_color.lock().unwrap();
+        let logic_rect = panel.rects("Logic")[0];
+        let op_rect = panel.rects("Operator").into_iter().min_by(|a, b| a.center().y.total_cmp(&b.center().y)).unwrap();
+
+        for (name, target) in [("Logic", logic_rect), ("Operator", op_rect)] {
+            panel.focus(name);
+            panel.frame();
+            let (shapes, _) = panel.paint_at(1.0);
+            let has_inner = shapes.iter().any(|shape| {
+                matches!(
+                    shape,
+                    egui::Shape::Rect(r)
+                        if r.stroke.color == expected
+                            && r.stroke.width > 0.0
+                            && target.contains(r.rect.center())
+                            && r.rect.width() < target.width()
+                )
+            });
+            assert!(has_inner, "{name} pill must paint an inner focus ring in {expected:?} when focused");
+        }
     }
 
     /// In a right-to-left interface the gutter stands at the right edge, so every `and` pill
