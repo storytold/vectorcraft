@@ -362,6 +362,30 @@ fn the_importer_is_given_its_parameters_and_the_file_s_name() {
     assert_eq!(s.documents().len(), before);
 }
 
+/// A parameter that the importer doesn't declare is refused with the nearest one it declares, and
+/// no document opens. A replayed `document.open` opens the file without that parameter.
+#[test]
+fn a_parameter_the_importer_does_not_declare_opens_nothing() {
+    let mut s = Session::new();
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    install(&mut s, &tpl::returning(&tpl::importer("test.undeclared", r#"["tsu"]"#, params), RECT));
+    open(&mut s, "Kept.tsu", b"?", json!({"params": {"density": 2}})).unwrap();
+    let before = state(&mut s);
+    for (given, why) in [
+        (json!({"density": 2, "densty": 3}), "unknown parameter `params.densty`; did you mean `params.density`?"),
+        (json!({"zzzzzzzz": null}), "unknown parameter `params.zzzzzzzz`; `params` takes: density"),
+    ] {
+        let e = open(&mut s, "Shapes.tsu", b"?", json!({"params": given})).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{given}: {e}");
+        assert!(e.to_string().contains(why), "{given}: {e}");
+        assert_eq!(state(&mut s), before, "{given}");
+    }
+    let file = json!({"name": "Shapes.tsu", "dataBase64": vectorcraft_format::base64_encode(b"?"), "params": {"densty": 3}});
+    let r = s.replay("document.open", &file).unwrap();
+    assert_eq!(r["format"], "plugin.test.undeclared");
+    assert_eq!(s.documents().len(), before.0 + 1);
+}
+
 #[test]
 fn failures_open_nothing() {
     let mut s = Session::new();

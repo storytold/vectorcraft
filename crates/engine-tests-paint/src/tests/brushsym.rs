@@ -513,6 +513,57 @@ fn new_brushes_from_params_and_selection() {
     assert!(s.execute("brush.new", &json!({"type": "nope"})).is_err());
 }
 
+/// The `params` of a brush take the fields of its type, in `colorization` and an Art brush's `scale` too, and an
+/// unknown one changes nothing. What `brush.get` gives can be given back. A saved step with an unknown field plays.
+#[test]
+fn an_unknown_field_of_a_brush_is_refused() {
+    let mut s = session();
+    let l = line(&mut s);
+    s.execute("brush.apply", &json!({"name": "Arrow", "ids": [l.0]})).unwrap();
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), undo_steps(s));
+    let before = state(&s);
+    let calligraphic = json!({"type": "calligraphic", "name": "Nib", "params": {"size": 8, "sizee": 9}});
+    for (command, call, why) in [
+        ("brush.new", calligraphic.clone(), "unknown parameter `params.sizee`; did you mean `params.size`?"),
+        ("brush.new", json!({"type": "calligraphic", "params": {"spacing": 9}}), "the params of a calligraphic brush are: angle, roundness, size"),
+        ("brush.new", json!({"type": "pattern", "params": {"side_tile": "none"}}), "`params.side_tile`"),
+        ("brush.options", json!({"name": "Arrow", "params": {"widht": 50}}), "unknown parameter `params.widht`; did you mean `params.width`?"),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "params": {"colorization": {"method": "tints", "kye": "#ff0000"}}}),
+            "unknown parameter `params.colorization.kye`; did you mean `params.colorization.key`?",
+        ),
+        (
+            "brush.options",
+            json!({"name": "Arrow", "params": {"scale": {"mode": "betweenGuides", "start": 0.1, "ende": 0.9}}}),
+            "unknown parameter `params.scale.ende`; did you mean `params.scale.end`?",
+        ),
+        ("brush.options", json!({"name": "Arrow", "params": {"side_tile": "original"}}), "`params.side_tile`"),
+        (
+            "brush.objectOptions",
+            json!({"ids": [l.0], "params": {"colorization": {"method": "tints", "kye": "#ff0000"}}}),
+            "unknown parameter `params.colorization.kye`; did you mean `params.colorization.key`?",
+        ),
+    ] {
+        let e = s.execute(command, &call).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{command} {call}: {e}");
+        assert!(e.to_string().contains(why), "{command} {call}: {e}");
+        assert_eq!(state(&s), before, "{command} {call}");
+    }
+    for name in ["3 pt. Round", "Arrow", "Dots", "Chain", "Bristle Round"] {
+        let def = s.execute("brush.get", &json!({ "name": name })).unwrap();
+        s.execute("brush.options", &json!({"name": name, "params": def})).unwrap_or_else(|e| panic!("{name}: {e}"));
+        s.execute("brush.new", &json!({"type": def["type"], "name": format!("{name} copy"), "params": def}))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    s.execute("brush.options", &json!({"name": "Chain", "params": {"side_tile": "original"}})).unwrap();
+
+    s.replay("brush.new", &calligraphic).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
+    s.replay("brush.options", &json!({"name": "Nib", "params": {"size": 7, "sizee": 9}})).unwrap();
+    assert_eq!(s.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(7.0));
+}
+
 /// Expanding a brush stroke whose art stops at the limit of a stroke says so, and expanding one that is
 /// made whole does not.
 #[test]

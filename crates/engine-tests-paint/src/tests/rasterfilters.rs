@@ -132,8 +132,8 @@ fn listed_applied_edited_and_undone() {
     }
     assert!(list["catalog"].as_array().unwrap().iter().all(|e| e["id"] != "blur.notAnEffect"));
     assert!(s.execute("effect.apply", &json!({"effect": "blur.notAnEffect", "ids": [g]})).is_err());
-    // Numbers far out of range are stored as given and read clamped; the canvas still draws.
-    // Radial Blur's Blur Center is refused outside 0 to 1 instead.
+    // Numbers far out of range are refused. A saved step that holds them plays: they are stored as given and read
+    // clamped, and the canvas still draws. Radial Blur's Blur Center is refused outside 0 to 1 there too.
     let center = |id: &str, k: &str| id == "blur.radial" && matches!(k, "centerX" | "centerY");
     for id in ["blur.radial", "sharpen.unsharpMask"] {
         let defaults = vectorcraft_render::effects::default_params(id).unwrap();
@@ -146,9 +146,12 @@ fn listed_applied_edited_and_undone() {
             .map(|(i, (k, _))| (k.clone(), json!(if i % 2 == 0 { 1e308 } else { -1e308 })))
             .collect();
         assert!(!junk.is_empty(), "{id}");
-        s.execute("effect.apply", &json!({"effect": id, "ids": [g], "params": junk})).unwrap();
+        let apply = json!({"effect": id, "ids": [g], "params": junk});
+        let refused = s.execute("effect.apply", &apply).unwrap_err().to_string();
+        assert!(refused.contains("` must be from "), "{id}: {refused}");
+        s.replay("effect.apply", &apply).unwrap();
     }
-    assert!(s.execute("effect.apply", &json!({"effect": "blur.radial", "ids": [g], "params": {"centerX": 1e308}})).is_err());
+    assert!(s.replay("effect.apply", &json!({"effect": "blur.radial", "ids": [g], "params": {"centerX": 1e308}})).is_err());
     let _ = render(&s);
     let n = s.doc().unwrap().doc.node(NodeId(g)).unwrap().clone();
     assert_eq!(n.appearance.effects.len(), 2);

@@ -343,6 +343,38 @@ fn the_importer_is_told_it_places() {
     assert_eq!(state(&mut s), before);
 }
 
+/// A parameter that the importer doesn't declare is refused with the nearest one it declares when a
+/// file is placed, described or queued, and the document stays as it is. `file.place.queue` keeps
+/// the files that another reader takes and names the error for this one. A replayed `file.place`
+/// places the file without that parameter.
+#[test]
+fn a_parameter_the_importer_does_not_declare_places_nothing() {
+    let mut s = with_document();
+    let params = r#"{"density":{"type":"number","min":0,"max":10,"default":4}}"#;
+    let manifest = placing("test.place.undeclared", r#"["tpu"]"#).replace(r#""place":true"#, &format!(r#""place":true,"params":{params}"#));
+    install(&mut s, &tpl::returning(&manifest, ART));
+    let why = "unknown parameter `params.densty`; did you mean `params.density`?";
+    let shapes = json!({"name": "Shapes.tpu", "dataBase64": vectorcraft_format::base64_encode(b"?")});
+    let mut call = shapes.clone();
+    call["params"] = json!({"density": 2, "densty": 3});
+    let before = state(&mut s);
+    for (cmd, p) in [("file.place", &call), ("file.place.info", &call), ("file.place.queue", &json!({"files": [shapes], "params": {"densty": 3}}))] {
+        let e = s.execute(cmd, p).unwrap_err();
+        assert!(e.to_string().contains(why), "{cmd}: {e}");
+        assert_eq!(state(&mut s), before, "{cmd}");
+    }
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="40"><rect width="10" height="10"/></svg>"#;
+    let art = json!({"name": "a.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let q = s.execute("file.place.queue", &json!({"files": [art, shapes], "params": {"densty": 3}})).unwrap();
+    assert_eq!(q["files"].as_array().map(Vec::len), Some(1), "{q}");
+    assert!(q["skipped"][0].to_string().contains(why), "{q}");
+    s.execute("file.place.info", &json!({"name": "Shapes.tpu", "dataBase64": shapes["dataBase64"], "params": {"density": 2}})).unwrap();
+
+    let r = s.replay("file.place", &call).unwrap();
+    assert_eq!(r["format"], "plugin.test.place.undeclared");
+    assert_eq!(state(&mut s).0, before.0 + 1);
+}
+
 /// Built-in formats keep their files: an importer that lists `svg` places an `.svg` only when
 /// `importer` names it. An importer whose manifest doesn't set `place` opens its files and places
 /// none: File › Place doesn't read them, and naming it is an error, as is naming it for a file of an

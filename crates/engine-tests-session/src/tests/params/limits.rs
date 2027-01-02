@@ -4,7 +4,7 @@ use super::*;
 use crate::NodeId;
 
 /// What a test compares to tell that a command changed nothing: the document and its undo steps.
-fn state(s: &Session) -> (std::sync::Arc<crate::Document>, usize) {
+pub(super) fn state(s: &Session) -> (std::sync::Arc<crate::Document>, usize) {
     let st = s.doc().unwrap();
     (st.doc.clone(), st.history.undo.len())
 }

@@ -41,3 +41,23 @@ fn export_as_lists_exporters_and_writes_their_file_whole() {
     assert!(app.ui.status.contains("a note"), "{}", app.ui.status);
     app.run("plugin.remove", json!({"id": "test.ui.whole"})).unwrap();
 }
+
+/// An exporter replaced while its parameters are asked for, by a version without one of them, writes the file with the
+/// parameters it still takes.
+#[test]
+fn export_as_gives_a_replaced_exporter_the_parameters_it_takes() {
+    let (mut app, written) = app(1);
+    let density = r#""density":{"type":"number","min":0,"max":10,"default":4}"#;
+    let exporter = |params: &str| tpl::returning(&tpl::exporter("test.ui.exportreplaced", r#"["tuy"]"#, params), r#"{"dataBase64":"SGk="}"#);
+    install(&mut app, &exporter(&format!(r#"{{{density},"old":{{"type":"bool"}}}}"#)));
+    app.run("file.exportAs", json!({"format": "plugin.test.ui.exportreplaced"})).unwrap();
+    frame(&mut app);
+    try_confirm(&mut app).unwrap();
+    assert_eq!(kind(&app).as_deref(), Some(plugin::EXPORT_KIND));
+    frame(&mut app);
+    let wasm = wat::parse_str(exporter(&format!("{{{density}}}"))).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+    try_confirm(&mut app).unwrap();
+    assert_eq!(names(&written), ["/out/Untitled-1.tuy"], "{}", app.ui.status);
+    app.run("plugin.remove", json!({"id": "test.ui.exportreplaced"})).unwrap();
+}

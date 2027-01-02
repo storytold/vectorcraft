@@ -47,6 +47,29 @@ fn a_script_file_rejects_the_stroke_weight_that_a_saved_action_limits() {
     assert_eq!(stroke, 1000.0);
 }
 
+/// A script's own call with an effect number outside its range, or with an unknown key in the params of a brush, is
+/// refused. A saved action with the same steps plays.
+#[test]
+fn a_saved_action_plays_the_effect_numbers_and_brush_keys_that_a_script_may_not_give() {
+    let mut s = doc();
+    let id = s.execute("shape.rectangle", &rect(0)["params"]).unwrap()["id"].as_u64().unwrap();
+    let steps = [
+        ("effect.apply", json!({"ids": [id], "effect": "path.offsetPath", "params": {"miterLimit": 0.5}}), "`miterLimit` must be from 1 to 500"),
+        ("brush.new", json!({"type": "calligraphic", "name": "Nib", "params": {"size": 8, "sizee": 9}}), "`params.sizee`"),
+    ];
+    let before = s.doc().unwrap().doc.clone();
+    for (command, params, why) in &steps {
+        let error = run_with(&mut s, &format!("vc.run('{command}', {params});"), &json!([])).unwrap_err().to_string();
+        assert!(error.contains(why), "{command}: {error}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+    let actions = set(&[("Old", steps.iter().map(|(command, params, _)| json!({"command": command, "params": params})).collect())]);
+    run_with(&mut s, "app.doScript('Old', 'Set');", &actions).unwrap();
+    let effects = s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance.effects.clone();
+    assert_eq!(effects.iter().map(|e| e.params["miterLimit"].clone()).collect::<Vec<_>>(), [json!(0.5)]);
+    assert_eq!(s.execute("brush.get", &json!({"name": "Nib"})).unwrap()["size"], json!(8.0));
+}
+
 #[test]
 fn do_script_plays_every_step_as_one_undo_step_with_the_script() {
     let mut s = doc();

@@ -1179,6 +1179,32 @@ mod tests {
         );
     }
 
+    /// Apply Last Effect and Last Effect give an effect plug-in the values it was last applied with that its installed
+    /// version declares, also when the version they come from declared one more.
+    #[test]
+    fn last_effect_leaves_out_a_value_the_installed_plugin_no_longer_takes() {
+        use vectorcraft_plugins::wat as tpl;
+
+        let id = "test.ui.last_effect.updated";
+        let effect = vectorcraft_plugins::effect::effect_id(id);
+        let manifest = tpl::manifest(id, "effect", r#"{"size":{"type":"number","min":0,"max":10,"default":3}}"#);
+        let wasm = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+        for command in ["effect.applyLast", "effect.last"] {
+            let mut app = app();
+            app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "replace": true})).unwrap();
+            let node = rect(&mut app, 10);
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            app.last_effect = Some((effect.clone(), json!({"size": 4, "old": 1})));
+            app.run(command, json!({})).unwrap();
+            if command == "effect.last" {
+                ok(&mut app);
+            }
+            let stored = params(&app, node);
+            assert_eq!((stored["size"].as_f64(), stored.get("old")), (Some(4.0), None), "{command}");
+        }
+        app().run("plugin.remove", json!({"id": id})).unwrap();
+    }
+
     /// The rows show the numbers and switches that the effect draws with, whichever way a file stores them.
     /// Opening the dialog and its OK without an edit keep the stored values and record no undo step.
     #[test]

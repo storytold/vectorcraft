@@ -1604,8 +1604,10 @@ or the document's contents.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
 - `params`: in dialog order. Names are `[A-Za-z0-9_]`, not starting with `_`, and not `id`, `ids`, `params` or
   `preview`. The host validates the user's values before calling: missing values take the default, numbers are
-  clamped to `min..max` (ints rounded), a wrong type or an unknown choice is an error. `plugin.run` and a plug-in's own
-  commands refuse a name that `params` does not declare. Numeric defaults are also clamped
+  clamped to `min..max` (ints rounded), a wrong type or an unknown choice is an error. `plugin.run`, a plug-in's own
+  commands, the effect commands, and the commands that export, open or place a file with the plug-in refuse a name that
+  `params` does not declare and give the nearest one. Saved steps, saved presets and the effects that a document holds
+  still work with such a name, and the plug-in is not given it. Numeric defaults are also clamped
   to their range, including the implicit zero default of an `int` parameter. Besides `number`, `int`, `bool` and
   `choice` there are `string` (`{"type": "string", "default": "", "maxLength": 256}`: a text field; longer text is cut
   to `maxLength`, at most 4,096 characters) and `numberList` (`{"type": "numberList", "min": 0, "max": 360, "default":

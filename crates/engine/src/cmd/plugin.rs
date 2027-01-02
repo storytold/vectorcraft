@@ -409,7 +409,7 @@ impl FilterRun {
         let m = plugin.manifest();
         let own = command.as_ref().map(|cmd| m.for_command(cmd));
         let own = own.as_ref().unwrap_or(m);
-        // A saved step may hold a parameter the plug-in no longer declares.
+        // A saved step may hold a parameter of another version of the plug-in.
         if !s.replaying() {
             check_run_keys(c, &own.params, p)?;
         }

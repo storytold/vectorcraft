@@ -1349,8 +1349,8 @@ fn confirm_with_files(app: &mut VectorcraftApp, kind: &mut Opened, mut values: M
 }
 
 /// The answers `values` of a generator's, exporter's, importer's or tool's dialog, opened for the
-/// installation `serial` of plug-in `id`, as it takes them now. When it was installed again since, they are the
-/// parameters its manifest still declares, brought into range, and the default for a value it no longer takes.
+/// installation `serial` of plug-in `id`, as the installed plug-in takes them. When that is another installation,
+/// they are the parameters its manifest declares, brought into range, and the default for a value it does not take.
 /// The `saved` parameters of the generated art object being edited are answers too, for those the
 /// dialog has no row for.
 fn still_taken(id: &str, serial: u64, saved: Map<String, Value>, values: Map<String, Value>) -> Map<String, Value> {
