@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_engine_test_support::made_id as made;
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
@@ -130,11 +131,6 @@ fn placed_file_refuses_bad_values_without_changing_the_document() {
 
 /// An SVG of two filled rectangles whose art spans 40 × 20 pt.
 const TWO_RECTS: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="10" height="20" fill="#0000ff"/><rect x="30" width="10" height="20" fill="#ff0000"/></svg>"##;
-
-/// The id a command's result gives under `id`.
-fn made(s: &mut Session, id: &str, params: Value) -> NodeId {
-    NodeId(s.execute(id, &params).unwrap()["id"].as_u64().unwrap())
-}
 
 fn rect(s: &mut Session, x: f64) -> NodeId {
     made(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))

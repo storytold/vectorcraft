@@ -39,7 +39,7 @@ pub fn regions_made() -> u64 {
 pub fn kept_region(outline: &BezPath) -> PathData {
     let key = key_of(outline);
     match AHEAD.with_borrow(Clone::clone) {
-        Some(Ahead { regions, adding_threads }) => regions.region(key, outline, adding_threads.is_some()),
+        Some(Ahead { regions, adds }) => regions.region(key, outline, adds),
         None => stored_region(key, outline),
     }
 }
@@ -65,6 +65,8 @@ pub struct RegionsAhead {
     budget: usize,
     /// How many areas its threads made that [`RegionsAhead::count_made`] has not counted yet.
     made: AtomicU64,
+    /// How many [`RegionAdder`]s there are.
+    adders: AtomicUsize,
 }
 
 impl RegionsAhead {
@@ -74,22 +76,29 @@ impl RegionsAhead {
     /// No areas yet. It is full with `budget` bytes of outlines and areas.
     #[must_use]
     pub fn new(budget: usize) -> Arc<Self> {
-        Arc::new(Self { slots: Mutex::default(), bytes: AtomicUsize::new(0), budget, made: AtomicU64::new(0) })
+        Arc::new(Self { slots: Mutex::default(), bytes: AtomicUsize::new(0), budget, made: AtomicU64::new(0), adders: AtomicUsize::new(0) })
+    }
+
+    /// Lets one thread add areas ([`RegionAdder::adding`]) until it drops what this returns. To share the
+    /// processors from the start, the adders of all threads are made before the first thread adds.
+    #[must_use]
+    pub fn adder(self: &Arc<Self>) -> RegionAdder {
+        self.adders.fetch_add(1, Ordering::Relaxed);
+        RegionAdder(self.clone())
     }
 
     /// Runs `f`, in which [`kept_region`] adds the areas it gives on this thread to these until they are full.
-    /// `threads` is how many threads add at once, which share the processors for work that they divide further.
     /// Of several threads that ask for the same area at once, one makes it and the others wait for it.
-    pub fn adding<T>(self: &Arc<Self>, threads: usize, f: impl FnOnce() -> T) -> T {
+    fn adding<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
         let before = regions_made();
-        let result = Ahead { regions: self.clone(), adding_threads: Some(threads.max(1)) }.during(f);
+        let result = Ahead { regions: self.clone(), adds: true }.during(f);
         self.made.fetch_add(regions_made() - before, Ordering::Relaxed);
         result
     }
 
     /// Runs `f`, in which [`kept_region`] looks for areas in these first on this thread, and adds none.
     pub fn reading<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
-        Ahead { regions: self.clone(), adding_threads: None }.during(f)
+        Ahead { regions: self.clone(), adds: false }.during(f)
     }
 
     /// Whether the areas take all the bytes they may. Each thread that was making one then may have gone past
@@ -105,7 +114,7 @@ impl RegionsAhead {
         self.bytes.store(0, Ordering::Relaxed);
     }
 
-    /// Counts the areas that other threads made in [`RegionsAhead::adding`] as made on this thread
+    /// Counts the areas that other threads made in [`RegionAdder::adding`] as made on this thread
     /// ([`regions_made`]), each once.
     pub fn count_made(&self) {
         REGIONS_MADE.set(REGIONS_MADE.get() + self.made.swap(0, Ordering::Relaxed));
@@ -128,12 +137,31 @@ impl RegionsAhead {
     }
 }
 
+/// One of the threads that add areas to a [`RegionsAhead`]. They share the processors for work that they
+/// divide further. When one is dropped, the others get its share.
+#[derive(Debug)]
+pub struct RegionAdder(Arc<RegionsAhead>);
+
+impl RegionAdder {
+    /// Runs `f`, in which [`kept_region`] adds the areas it gives on this thread until they are full. Of
+    /// several threads that ask for the same area at once, one makes it and the others wait for it.
+    pub fn adding<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.0.adding(f)
+    }
+}
+
+impl Drop for RegionAdder {
+    fn drop(&mut self) {
+        self.0.adders.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// The areas that a thread looks in first.
 #[derive(Clone)]
 struct Ahead {
     regions: Arc<RegionsAhead>,
-    /// The number of threads adding areas, if this thread adds them.
-    adding_threads: Option<usize>,
+    /// Whether this thread adds areas.
+    adds: bool,
 }
 
 impl Ahead {
@@ -153,26 +181,45 @@ impl Ahead {
 
 /// The areas that [`kept_region`] looks in first on one thread, for the threads that work for it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) struct RegionLookup(Option<Ahead>);
+pub(super) struct RegionLookup {
+    ahead: Option<Ahead>,
+    /// How many areas the other threads made that [`RegionLookup::count_made`] has not counted yet.
+    made: AtomicU64,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RegionLookup {
     pub(super) fn capture() -> Self {
-        Self(AHEAD.with_borrow(Clone::clone))
+        Self { ahead: AHEAD.with_borrow(Clone::clone), made: AtomicU64::new(0) }
     }
 
-    /// How many of the `available` threads the thread may use. Threads that add areas at once share them.
+    /// How many of the `available` threads the thread may use now. Threads that add areas at once share
+    /// them, so the number grows when one of them ends.
     pub(super) fn threads(&self, available: usize) -> usize {
-        self.0.as_ref().and_then(|ahead| ahead.adding_threads).map_or(available, |threads| (available / threads).max(1))
+        match &self.ahead {
+            Some(Ahead { regions, adds: true }) => (available / regions.adders.load(Ordering::Relaxed).max(1)).max(1),
+            _ => available,
+        }
     }
 
-    /// Runs `f` on another thread with the same areas to look in. Those that it adds are counted.
+    /// Runs `f` on another thread with the same areas to look in. The areas that it makes are counted.
     pub(super) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        match &self.0 {
-            Some(Ahead { regions, adding_threads: Some(threads) }) => regions.adding(*threads, f),
-            Some(Ahead { regions, adding_threads: None }) => regions.reading(f),
-            None => f(),
+        if let Some(Ahead { regions, adds: true }) = &self.ahead {
+            return regions.adding(f);
         }
+        let before = regions_made();
+        let result = match &self.ahead {
+            Some(ahead) => ahead.clone().during(f),
+            None => f(),
+        };
+        self.made.fetch_add(regions_made() - before, Ordering::Relaxed);
+        result
+    }
+
+    /// Counts the areas that other threads made in [`RegionLookup::run`] as made on this thread
+    /// ([`regions_made`]). [`RegionsAhead::count_made`] counts those of a thread that adds areas.
+    pub(super) fn count_made(&self) {
+        REGIONS_MADE.set(REGIONS_MADE.get() + self.made.swap(0, Ordering::Relaxed));
     }
 }
 
@@ -255,7 +302,7 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    ahead.adding(4, || {
+                    ahead.adder().adding(|| {
                         barrier.wait();
                         kept_region(&shape)
                     })
@@ -288,7 +335,7 @@ mod tests {
         let made = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    let region = ahead.adding(1, || united(pieces.to_vec())).unwrap();
+                    let region = ahead.adder().adding(|| united(pieces.to_vec())).unwrap();
                     // Each replacement takes the place of a piece in the shared store.
                     for piece in &pieces {
                         stored_region(key_of(piece), &replacement);
@@ -314,10 +361,48 @@ mod tests {
     #[test]
     fn adding_threads_share_the_available_threads() {
         let ahead = RegionsAhead::new(usize::MAX);
-        assert_eq!(ahead.adding(3, || RegionLookup::capture().threads(8)), 2);
-        assert_eq!(ahead.adding(8, || RegionLookup::capture().threads(2)), 1);
+        let mut adders: Vec<RegionAdder> = (0..3).map(|_| ahead.adder()).collect();
+        let share = |adder: &RegionAdder, available| adder.adding(|| RegionLookup::capture().threads(available));
+        assert_eq!([share(&adders[0], 8), share(&adders[0], 2)], [2, 1]);
         assert_eq!(ahead.reading(|| RegionLookup::capture().threads(8)), 8);
         assert_eq!(RegionLookup::capture().threads(8), 8);
+        adders.pop();
+        assert_eq!(share(&adders[0], 8), 4, "one thread ended");
+        adders.pop();
+        assert_eq!(share(&adders[0], 8), 8, "one thread is left");
+    }
+
+    /// A thread that adds areas starts on a list of work alone, because another one adds too. When the other
+    /// ends, the rest of the list is worked on by two threads: its last two items wait for each other.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn work_in_progress_takes_the_processors_that_another_thread_leaves() {
+        use super::super::outline::each_shared;
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        let ahead = RegionsAhead::new(usize::MAX);
+        let (adder, other) = (ahead.adder(), Mutex::new(Some(ahead.adder())));
+        let (arrived, signal) = (Mutex::new(0), Condvar::new());
+        let meet = || {
+            let mut count = arrived.lock().unwrap();
+            *count += 1;
+            signal.notify_all();
+            !signal.wait_timeout_while(count, Duration::from_secs(60), |count| *count < 2).unwrap().1.timed_out()
+        };
+        let work = |item: &usize| {
+            if *item == 0 {
+                drop(other.lock().unwrap().take());
+                return Ok((0, true));
+            }
+            Ok((*item, meet()))
+        };
+        let done = adder.adding(|| {
+            let lookup = RegionLookup::capture();
+            assert_eq!(lookup.threads(2), 1);
+            each_shared(&[0, 1, 2], &work, &lookup, || lookup.threads(2))
+        });
+        assert_eq!(done, Ok(vec![(0, true), (1, true), (2, true)]));
     }
 
     /// The areas stay until they are cleared, and none is added once they are full. A thread that only reads
@@ -328,7 +413,7 @@ mod tests {
         let shapes = ["M0 10H42V14H0ZM18 0H22V30H18Z", "M0 10H43V14H0ZM18 0H22V30H18Z"].map(outline);
         assert_eq!(ahead.reading(|| kept_region(&shapes[0])), kept_region(&shapes[0]));
         assert!(ahead.locked().is_empty() && !ahead.is_full());
-        ahead.adding(1, || shapes.iter().for_each(|shape| assert!(!kept_region(shape).is_empty())));
+        ahead.adder().adding(|| shapes.iter().for_each(|shape| assert!(!kept_region(shape).is_empty())));
         assert_eq!(ahead.locked().keys().copied().collect::<Vec<_>>(), [key_of(&shapes[0])]);
         assert!(ahead.is_full());
         ahead.clear();
@@ -348,8 +433,9 @@ mod tests {
     #[test]
     fn a_panic_ends_the_use_of_areas_made_ahead() {
         let ahead = RegionsAhead::new(usize::MAX);
-        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead.adding::<()>(1, || panic!("stop"))));
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ahead.adder().adding::<()>(|| panic!("stop"))));
         assert!(stopped.is_err());
+        assert_eq!(ahead.adders.load(Ordering::Relaxed), 0, "the thread no longer has a share");
         assert!(AHEAD.with_borrow(Option::is_none));
     }
 

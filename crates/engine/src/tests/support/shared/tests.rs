@@ -9,6 +9,16 @@ pub fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64) -> NodeId {
     NodeId(r["id"].as_u64().unwrap())
 }
 
+/// The object whose ID the reply to `command` gives under `id`.
+pub fn made_id(s: &mut Session, command: &str, params: serde_json::Value) -> NodeId {
+    NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap())
+}
+
+/// A copy of the open document, to change or to compare with.
+pub fn document_copy(s: &Session) -> vectorcraft_doc::Document {
+    vectorcraft_doc::Document::clone(&s.doc().unwrap().doc)
+}
+
 /// Takes the typing in progress back out of the document, leaving its edit to be applied when it is kept.
 pub fn unapply_typing(s: &mut Session) {
     let st = s.active_mut().unwrap();

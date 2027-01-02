@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vectorcraft_brush::Brush;
 use vectorcraft_doc::appearance::AppearanceItem;
-use vectorcraft_doc::stroke_geometry::RegionsAhead;
+use vectorcraft_doc::stroke_geometry::{RegionAdder, RegionsAhead};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_render::effects::{has_geometry, try_whole_effects};
 
@@ -28,6 +28,12 @@ const MIN_ANCHORS: usize = 256;
 
 /// The stack of a thread that makes areas: the art of an object's effects nests.
 const STACK: usize = 16 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: for how many objects the edits of this thread had areas made ahead.
+    static MADE_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// How much work is done ahead.
 struct Limits {
@@ -118,34 +124,36 @@ impl<'a> Ahead<'a> {
     /// cannot be outlined, which the edit reports. Returns how many objects that are.
     fn make(&self, d: &Document, at: usize) -> usize {
         let objects = self.objects.get(at..).unwrap_or_default();
-        let threads = self.threads.min(objects.len());
+        // A thread that finds no more objects drops its adder, and the others get its share of the processors.
+        let adders: Vec<RegionAdder> = (0..self.threads.min(objects.len())).map(|_| self.regions.adder()).collect();
         let (next, failed) = (AtomicUsize::new(0), AtomicUsize::new(objects.len()));
-        let work = || {
+        let work = |adder: RegionAdder| {
             let mut d = d.clone();
             while !self.regions.is_full() {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(object) = objects.get(i).filter(|_| i < failed.load(Ordering::Relaxed)) else { break };
                 // The edit meets the same panic when it outlines the object.
-                let outlined = crate::guard::catch_panic(|| {
-                    self.regions.adding(threads, || try_whole_effects(|| try_outline_strokes(&mut d, self.brushes, object)))
-                });
+                let outlined = crate::guard::catch_panic(|| adder.adding(|| try_whole_effects(|| try_outline_strokes(&mut d, self.brushes, object))));
                 if !matches!(outlined, Ok(Ok(Ok(_)))) {
                     failed.fetch_min(i, Ordering::Relaxed);
                 }
             }
         };
         std::thread::scope(|scope| {
-            for _ in 0..threads {
+            for adder in adders {
                 let around = self.around.clone();
                 let thread = std::thread::Builder::new().name("vectorcraft-outlines".into()).stack_size(STACK);
                 // Where no more threads start, the ones that did make the rest.
-                if thread.spawn_scoped(scope, move || around.run(work)).is_err() {
+                if thread.spawn_scoped(scope, move || around.run(|| work(adder))).is_err() {
                     break;
                 }
             }
         });
         self.regions.count_made();
-        next.into_inner().min(failed.into_inner().saturating_add(1)).min(objects.len())
+        let made = next.into_inner().min(failed.into_inner().saturating_add(1)).min(objects.len());
+        #[cfg(test)]
+        MADE_AHEAD.set(MADE_AHEAD.get() + made);
+        made
     }
 }
 
@@ -193,12 +201,13 @@ fn anchor_count(n: &Node) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
     use vectorcraft_doc::stroke_geometry::regions_made;
 
     use super::*;
     use crate::Session;
     use crate::cmd::pathops::OUTLINE_TOO_COMPLEX;
+    use crate::tests::{document_copy as document, made_id as made};
 
     /// A session with a stroked zigzag for each of `heights`. Strokes of different heights have different
     /// outlines. The tests share the kept areas, so each uses heights of its own.
@@ -209,15 +218,6 @@ mod tests {
         s.execute("select.all", &json!({})).unwrap();
         s.execute("stroke.set", &json!({"weight": 4})).unwrap();
         (s, ids)
-    }
-
-    /// The object that `command` makes.
-    fn made(s: &mut Session, command: &str, params: Value) -> NodeId {
-        NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap())
-    }
-
-    fn document(s: &Session) -> Document {
-        Document::clone(&s.doc().unwrap().doc)
     }
 
     /// `doc` with the strokes of `ids` outlined by `threads` threads whose areas may take `budget` bytes,
@@ -393,7 +393,8 @@ mod tests {
         }
     }
 
-    /// The command outlines a selection with enough anchors for several threads in one undo step.
+    /// The command outlines a selection with enough anchors for several threads in one undo step. Where the
+    /// process may use several processors, the areas of all its objects are made ahead.
     #[test]
     fn a_selection_is_outlined_in_one_undo_step() {
         let heights: Vec<f64> = (0..MIN_ANCHORS / 4).map(|i| 160.0 + i as f64 / 128.0).collect();
@@ -402,6 +403,8 @@ mod tests {
         let reply = s.execute("object.path.outlineStroke", &json!({})).unwrap();
         assert_eq!(reply["ids"].as_array().map(Vec::len), Some(ids.len()));
         assert!(regions_made() - areas >= ids.len() as u64);
+        let ahead = if vectorcraft_render::usable_threads() < 2 { 0 } else { ids.len() };
+        assert_eq!(MADE_AHEAD.get(), ahead);
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(document(&s).layers, before.layers);

@@ -3018,7 +3018,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         };
         // The offsets are worked out together; the nodes are made here, in selection order, so
         // the ids, the stacking and the first error are those of one path after another.
-        let (offsets, _) = ordered_map(&sources, offset_threads(), offset, std::result::Result::is_err);
+        let (offsets, _) = ordered_map(&sources, vectorcraft_render::usable_threads(), offset, std::result::Result::is_err);
         let mut offsets = offsets.into_iter();
         let (mut out, mut above) = (vec![], vec![]);
         for (target, plan) in plans {
@@ -3042,18 +3042,6 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(out)
     })?;
     Ok(ids_json(&ids))
-}
-
-/// The threads [`offset_path`] works on: the logical CPUs, or one on the web.
-fn offset_threads() -> usize {
-    #[cfg(target_arch = "wasm32")]
-    {
-        1
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    }
 }
 
 /// `f` of each of `items`, in their order. The items are split into runs whose sizes differ by
