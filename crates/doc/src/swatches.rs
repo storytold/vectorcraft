@@ -977,17 +977,10 @@ mod tests {
         assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
     }
 
-    /// A group of two objects that share an opacity mask, whose art is such a group too, and so on through `levels`
-    /// masks. The art of the innermost mask is an empty group.
+    /// Shared masks in one another through `levels` levels, with an empty group in the innermost mask.
     fn nested_shared_masks(doc: &mut Document, levels: usize) -> Node {
-        let mut art = Node::group(doc.alloc_id(), vec![]);
-        for _ in 0..levels {
-            let mask = OpacityMask::new(art, true);
-            let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
-            let pair = vec![masked(), masked()];
-            art = Node::group(doc.alloc_id(), pair);
-        }
-        art
+        let innermost = Node::group(doc.alloc_id(), vec![]);
+        crate::tests::shared_masks::nested(doc, innermost, levels)
     }
 
     /// An edit of a document changes each object of a shared mask once, and the objects that share the mask share

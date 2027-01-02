@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize};
 use vectorcraft_color::cms::Intent;
 
-use crate::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
+use crate::{ChangedMasks, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
 /// The longest side of a linked image's preview (pixels). Smaller images keep no preview: their
 /// full pixels are saved instead.
@@ -396,20 +396,10 @@ fn proxy_of(img: &image::DynamicImage) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// `n` and every descendant, opacity-mask art included.
-fn walk_all<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
-    f(n);
-    if let Some(m) = &n.extras().mask {
-        walk_all(&m.art, f);
-    }
-    for c in n.children().into_iter().flatten() {
-        walk_all(c, f);
-    }
-}
-
 impl Document {
     /// Visit every image object: in the layers, then in symbol definitions and pattern swatches,
-    /// then in [`Document::mounted_art`], opacity-mask art included.
+    /// then in [`Document::mounted_art`], opacity-mask art included. An image in a mask that objects share
+    /// is visited once.
     pub fn visit_images<'a>(&'a self, mut f: impl FnMut(&'a Node, &'a ImageObject)) {
         let roots = self
             .layers
@@ -418,8 +408,9 @@ impl Document {
             .chain(self.graph_designs.iter().map(|g| &g.art))
             .chain(self.patterns.iter().flat_map(|p| &p.art))
             .chain(self.mounted_art.iter().map(|(n, _)| n));
+        let mut seen = HashSet::new();
         for root in roots {
-            walk_all(root, &mut |n| {
+            crate::swatches::walk_with_masks_once(root, &mut seen, &mut |n| {
                 if let NodeKind::Image(im) = &n.kind {
                     f(n, im);
                 }
@@ -553,7 +544,8 @@ impl Align {
 impl Document {
     /// Rewrite linked file locations in both raster images and placed VectorCraft documents,
     /// including those inside symbols, patterns, opacity masks and [`Document::mounted_art`]. Used to
-    /// make packages portable.
+    /// make packages portable. A link in an opacity mask that objects share is given to `f` once, and the
+    /// objects share the changed mask.
     pub fn update_links(&mut self, mut f: impl FnMut(&mut LinkInfo)) {
         self.update_links_with_keys(|_, link| f(link));
     }
@@ -561,7 +553,7 @@ impl Document {
     /// [`Self::update_links`], which also gives `f` the key in [`Document::images`] of the content each
     /// linked object shows.
     pub fn update_links_with_keys(&mut self, mut f: impl FnMut(&str, &mut LinkInfo)) {
-        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&str, &mut LinkInfo)) {
+        fn walk(n: &mut Arc<Node>, f: &mut dyn FnMut(&str, &mut LinkInfo), masks: &mut ChangedMasks) {
             let n = Arc::make_mut(n);
             match &mut n.kind {
                 NodeKind::Image(image) => {
@@ -573,10 +565,17 @@ impl Document {
                 _ => {}
             }
             if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                walk(&mut mask.art, f);
+                let art = masks.changed(&mask.art, |art, masks| {
+                    let mut new = Arc::clone(art);
+                    walk(&mut new, f, masks);
+                    Some(new)
+                });
+                if let Some(art) = art {
+                    mask.art = art;
+                }
             }
             for child in n.children_mut().into_iter().flatten() {
-                walk(child, f);
+                walk(child, f, masks);
             }
         }
         let roots = self
@@ -586,8 +585,9 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
             .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
+        let mut masks = ChangedMasks::default();
         for root in roots {
-            walk(root, &mut f);
+            walk(root, &mut f, &mut masks);
         }
     }
 
@@ -602,18 +602,20 @@ impl Document {
             }
         }
         /// `n` updated in place, a copy of it when shared; left as it is when it holds no picked link.
-        fn update(n: &mut Arc<Node>, pick: &dyn Fn(&LinkInfo) -> bool, f: &mut dyn FnMut(&mut LinkInfo)) {
+        fn update(n: &mut Arc<Node>, pick: &dyn Fn(&LinkInfo) -> bool, f: &mut dyn FnMut(&mut LinkInfo), masks: &mut ChangedMasks) {
             // Each child is updated through a second handle, so an updated child is a new node and a new
             // pointer marks a change.
             let mask = n.extras().mask.as_ref().and_then(|m| {
-                let mut art = Arc::clone(&m.art);
-                update(&mut art, pick, f);
-                (!Arc::ptr_eq(&art, &m.art)).then_some(art)
+                masks.changed(&m.art, |art, masks| {
+                    let mut new = Arc::clone(art);
+                    update(&mut new, pick, f, masks);
+                    (!Arc::ptr_eq(&new, art)).then_some(new)
+                })
             });
             let mut children = vec![];
             for (i, c) in n.children().into_iter().flatten().enumerate() {
                 let mut new = Arc::clone(c);
-                update(&mut new, pick, f);
+                update(&mut new, pick, f, masks);
                 if !Arc::ptr_eq(&new, c) {
                     children.push((i, new));
                 }
@@ -649,8 +651,9 @@ impl Document {
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
             .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
             .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
+        let mut masks = ChangedMasks::default();
         for root in roots {
-            update(root, &pick, &mut f);
+            update(root, &pick, &mut f, &mut masks);
         }
     }
 
@@ -658,39 +661,14 @@ impl Document {
     /// mounted art, including their opacity masks and the original pattern during pattern editing.
     /// Copy only subtrees that contain a matching image.
     pub fn update_images(&mut self, pick: impl Fn(&ImageObject) -> bool, mut f: impl FnMut(&mut ImageObject)) {
-        fn holds(n: &Node, pick: &dyn Fn(&ImageObject) -> bool) -> bool {
-            let mut hit = false;
-            walk_all(n, &mut |c| hit |= matches!(&c.kind, NodeKind::Image(im) if pick(im)));
-            hit
-        }
-        fn update(n: &mut Arc<Node>, pick: &dyn Fn(&ImageObject) -> bool, f: &mut dyn FnMut(&mut ImageObject)) {
-            if !holds(n, pick) {
-                return;
-            }
-            let n = Arc::make_mut(n);
-            if let NodeKind::Image(im) = &mut n.kind
-                && pick(im)
-            {
-                f(im);
-            }
-            if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, pick, f);
-            }
-            for c in n.children_mut().into_iter().flatten() {
-                update(c, pick, f);
-            }
-        }
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
-            .chain(self.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()).flat_map(|p| &mut p.art))
-            .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
-        for root in roots {
-            update(root, &pick, &mut f);
-        }
+        self.edit_nodes_where(
+            |n| matches!(&n.kind, NodeKind::Image(im) if pick(im)),
+            |n| {
+                if let NodeKind::Image(im) = &mut n.kind {
+                    f(im);
+                }
+            },
+        );
     }
 }
 

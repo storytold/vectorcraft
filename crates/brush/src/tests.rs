@@ -6,6 +6,7 @@ use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, O
 use super::*;
 
 mod placed_libraries;
+mod shared_masks;
 mod stored_entries;
 
 fn line(x0: f64, y0: f64, x1: f64, y1: f64) -> BezPath {

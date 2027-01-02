@@ -888,7 +888,7 @@ impl Document {
 
     /// Every root of stored art: the layers, then the art of symbols, graph designs and patterns,
     /// then [`Document::mounted_art`].
-    fn stored_roots(&self) -> impl Iterator<Item = (&Arc<Node>, StoredRoot)> {
+    pub(crate) fn stored_roots(&self) -> impl Iterator<Item = (&Arc<Node>, StoredRoot)> {
         self.layers.iter().enumerate().map(|(i, l)| (l, StoredRoot::Layer(i))).chain(self.definition_roots())
     }
 
