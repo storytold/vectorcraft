@@ -7,6 +7,7 @@ use vectorcraft_ui_egui::VectorcraftApp;
 
 pub(crate) use vectorcraft_ui_egui::panels::actions::*;
 
+mod actions_automatic_align;
 pub(crate) mod model;
 
 mod tests {

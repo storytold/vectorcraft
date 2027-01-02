@@ -1,8 +1,4 @@
 //! Numeric selected-corner radii in the actual Control bar.
-// Tests may unwrap/panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use std::sync::{Mutex, MutexGuard};
 
 use craft::ui::runtime::frame::take_output;
 use craft::ui::shell::embed;
@@ -13,18 +9,14 @@ use vectorcraft_engine::{Session, ViewInfo};
 use vectorcraft_tools::{PointerEvent, PointerKind};
 use vectorcraft_ui_egui::{VectorcraftApp, chrome, i18n, ui_fonts};
 
-static CASE: Mutex<()> = Mutex::new(());
-
 struct Language {
-    _lock: MutexGuard<'static, ()>,
     previous: i18n::Lang,
 }
 impl Language {
     fn english() -> Self {
-        let lock = CASE.lock().unwrap_or_else(|e| e.into_inner());
         let previous = i18n::current();
         i18n::set_current(i18n::Lang::EN);
-        Self { _lock: lock, previous }
+        Self { previous }
     }
 }
 impl Drop for Language {

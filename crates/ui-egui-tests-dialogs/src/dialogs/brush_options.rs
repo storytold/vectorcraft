@@ -6,6 +6,7 @@ use vectorcraft_ui_egui::VectorcraftApp;
 
 pub(crate) use vectorcraft_ui_egui::dialogs::brush_options::*;
 
+mod brush_keycolor_modal_repro;
 mod document_tests {
     use super::*;
     use crate::dialogs::tests_export;

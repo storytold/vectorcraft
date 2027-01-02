@@ -1,8 +1,4 @@
 //! Optional compact main Tools layout preserves the tools while using less room.
-// Tests may unwrap/panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use std::sync::Mutex;
 
 use craft::ui::shell::embed;
 use egui::{Pos2, Rect, vec2};
@@ -10,8 +6,6 @@ use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::i18n::LangExt;
 use vectorcraft_ui_egui::{UiState, VectorcraftApp, i18n, workspaces};
-
-static CASE: Mutex<()> = Mutex::new(());
 
 struct Language(i18n::Lang);
 impl Language {
@@ -174,7 +168,6 @@ impl ToolbarFrames {
 /// survive the saved preferences.
 #[test]
 fn compact_tools_toggle_roundtrip_and_columns_keep_the_selected_tool() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let _language = Language::english();
     let regular = ToolbarFrames::new(main_toolbar_app(true, Some(false)), 1600.0).settled();
     let mut app = main_toolbar_app(false, None);
@@ -199,7 +192,6 @@ fn compact_tools_toggle_roundtrip_and_columns_keep_the_selected_tool() {
 
 #[test]
 fn compact_tools_advanced_and_edited_layouts_keep_their_tool_sets() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let _language = Language::english();
     for advanced in [true, false] {
         let mut observations = vec![];
@@ -229,7 +221,6 @@ fn compact_tools_advanced_and_edited_layouts_keep_their_tool_sets() {
 /// The density covers the Tools rail alone: a toolbar made with New Toolbar and a torn-off strip keep their buttons.
 #[test]
 fn compact_tools_do_not_resize_named_toolbars_or_torn_off_strips() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let _language = Language::english();
     let mut app = main_toolbar_app(false, Some(false));
     app.run("window.toolbar.new", json!({"name": "Named"})).unwrap();
@@ -252,7 +243,6 @@ fn compact_tools_do_not_resize_named_toolbars_or_torn_off_strips() {
 /// command's icon, and a torn-off strip grow together, each button inside its toolbar.
 #[test]
 fn tool_icon_size_enlarges_named_toolbars_and_torn_off_strips() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let _language = Language::english();
     let mut app = main_toolbar_app(false, Some(false));
     app.run("window.toolbar.new", json!({"name": "Named"})).unwrap();
@@ -299,7 +289,6 @@ fn strip_key(value: &mut Value, key: &str) {
 /// workspace already current would keep its changes, as production's switch did.)
 #[test]
 fn compact_tools_workspace_roundtrip_restores_density_and_legacy_defaults() {
-    let _case = CASE.lock().unwrap_or_else(|e| e.into_inner());
     let _language = Language::english();
     let regular = ToolbarFrames::new(main_toolbar_app(true, Some(false)), 1600.0).settled();
     let mut app = main_toolbar_app(true, Some(true));

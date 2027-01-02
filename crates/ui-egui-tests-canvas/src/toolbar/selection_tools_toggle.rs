@@ -1,8 +1,4 @@
 //! User-configurable persistent Selection / Direct Selection switching.
-// Tests may unwrap/panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use std::sync::{Mutex, MutexGuard};
 
 use craft::ui::runtime::frame::take_output;
 use craft::ui::shell::embed;
@@ -14,20 +10,16 @@ use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::{UiState, VectorcraftApp, i18n};
 
 const SWITCH: &str = "tool.switchSelectionTools";
-static CASE: Mutex<()> = Mutex::new(());
 
-// Integration binaries use a process-wide locale. Every case owns the guard and restores the
-// language even if an assertion fails.
+/// English on this thread until this is dropped.
 struct Globals {
-    _lock: MutexGuard<'static, ()>,
     language: i18n::Lang,
 }
 impl Globals {
     fn new() -> Self {
-        let lock = CASE.lock().unwrap_or_else(|e| e.into_inner());
         let language = i18n::current();
         i18n::set_current(i18n::Lang::EN);
-        Self { _lock: lock, language }
+        Self { language }
     }
 }
 impl Drop for Globals {

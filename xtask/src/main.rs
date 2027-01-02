@@ -1397,7 +1397,7 @@ mod tests {
         let ui = "vectorcraft-ui-egui";
         let whole = r#"{"rust-binaries":{"vectorcraft-ui-egui":{},"vectorcraft-ui-egui-tests-panels":{}}}"#;
         assert_eq!(lists_binary(whole, ui), Ok(true));
-        assert_eq!(lists_binary(r#"{"rust-binaries":{"vectorcraft-ui-egui-tests-panels":{},"vectorcraft-ui-egui::safe_mode":{}}}"#, ui), Ok(false));
+        assert_eq!(lists_binary(r#"{"rust-binaries":{"vectorcraft-ui-egui-tests-panels":{},"vectorcraft-ui-egui::it":{}}}"#, ui), Ok(false));
         assert!(lists_binary("{}", ui).is_err());
         assert!(lists_binary("invalid JSON", ui).is_err());
     }

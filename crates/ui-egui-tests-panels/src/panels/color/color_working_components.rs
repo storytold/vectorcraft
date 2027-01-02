@@ -1,8 +1,4 @@
 //! Numeric color controls edit the working RGB channels, including colors outside display sRGB.
-// Integration tests may unwrap and panic (AGENTS.md, Robustness).
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use std::sync::{Mutex, MutexGuard};
 
 use craft::ui::shell::embed;
 use egui_kittest::Harness;
@@ -12,23 +8,20 @@ use vectorcraft_color::cms::{self, ColorSettings, DISPLAY_P3, PROPHOTO_RGB, SRGB
 use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::VectorcraftApp;
 use vectorcraft_ui_egui::panels::color::{color_of_values, model_values, show};
+use vectorcraft_ui_egui::testing::in_own_process;
 
-// This integration binary contains only these tests; its app-wide CMS is independent of other
-// test binaries. Serialize its cases and restore settings even when an assertion fails.
-static CMS: Mutex<()> = Mutex::new(());
-
+/// A working space in the Color Settings until this is dropped. The settings are the whole process's, so each test
+/// that makes one runs in a process of its own.
 struct WorkingSpace {
     previous: ColorSettings,
-    _lock: MutexGuard<'static, ()>,
 }
 
 impl WorkingSpace {
     /// Select a working profile for one case without retaining it after a panic.
     fn new(rgb: &str) -> Self {
-        let lock = CMS.lock().unwrap_or_else(|e| e.into_inner());
         let previous = cms::active_settings();
         cms::set_active(&ColorSettings { rgb: rgb.into(), ..ColorSettings::default() }).unwrap();
-        Self { previous, _lock: lock }
+        Self { previous }
     }
 }
 
@@ -50,6 +43,9 @@ fn native(color: Color, expected: [f32; 3]) {
 /// ones, in every working profile, in RGB and HSB and for colors outside the display gamut.
 #[test]
 fn rgb_edits_preserve_untouched_working_channels() {
+    if !in_own_process("panels::color::color_working_components::rgb_edits_preserve_untouched_working_channels") {
+        return;
+    }
     for profile in [SRGB, DISPLAY_P3, WIDE_GAMUT_RGB, PROPHOTO_RGB] {
         let _space = WorkingSpace::new(profile);
         let mut values = model_values(&Color::rgb(0.5, 0.3, 0.2));
@@ -109,6 +105,9 @@ fn frames(harness: &mut Harness<'static, VectorcraftApp>, n: usize) {
 /// The picker's R, G and B fields show the stored RGB components in every working profile.
 #[test]
 fn picker_rgb_fields_show_working_values() {
+    if !in_own_process("panels::color::color_working_components::picker_rgb_fields_show_working_values") {
+        return;
+    }
     use egui_kittest::kittest::Queryable;
 
     for profile in [SRGB, DISPLAY_P3, WIDE_GAMUT_RGB, PROPHOTO_RGB] {
@@ -134,6 +133,9 @@ fn picker_rgb_fields_show_working_values() {
 /// thumb of a red of 0.5 would sit and move nothing, so the red starts elsewhere.
 #[test]
 fn color_panel_slider_preserves_native_channels_and_undo() {
+    if !in_own_process("panels::color::color_working_components::color_panel_slider_preserves_native_channels_and_undo") {
+        return;
+    }
     use egui_kittest::kittest::Queryable;
 
     let _space = WorkingSpace::new(DISPLAY_P3);
@@ -157,6 +159,9 @@ fn color_panel_slider_preserves_native_channels_and_undo() {
 /// space's components and shows as the typed value, not as the same numbers read in the wider space.
 #[test]
 fn color_panel_hex_pick_shows_the_typed_color_in_a_wide_working_space() {
+    if !in_own_process("panels::color::color_working_components::color_panel_hex_pick_shows_the_typed_color_in_a_wide_working_space") {
+        return;
+    }
     use egui::{Key, Modifiers};
     use egui_kittest::kittest::Queryable;
 

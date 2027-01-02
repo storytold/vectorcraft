@@ -1,6 +1,5 @@
 //! Brush Options' Key Color pick through the whole app frame: a real canvas click samples the art
 //! while the dialog stays open, the release starts no stroke, and OK saves the sampled key.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog};
 use craft::ui::runtime::env::WindowKey;

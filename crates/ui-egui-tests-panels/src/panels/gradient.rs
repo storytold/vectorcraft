@@ -14,4 +14,5 @@ use vectorcraft_ui_egui::{
 
 pub(crate) use vectorcraft_ui_egui::panels::gradient::*;
 
+mod gradient_stop_color_mode_menu;
 mod tests;

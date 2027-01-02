@@ -59,6 +59,7 @@ pub(crate) mod relink;
 pub(crate) mod repeater_options;
 pub(crate) mod revolve;
 pub(crate) mod revolve_gizmo;
+mod safe_mode;
 pub(crate) mod saturate;
 pub(crate) mod save_for_web;
 pub(crate) mod save_options;

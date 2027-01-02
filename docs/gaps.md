@@ -241,7 +241,7 @@ and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock wit
 
 ## G1 Interaction fidelity
 
-- **Done (#7918):** The gradient stop editor’s Color tab offers the Color panel’s five color modes without Shift-clicking the spectrum, sharing its saved mode, conversions and tint unlinking. Mode selection keeps the editor open, with the menu taking Escape first. Evidence: `crates/ui-egui/tests/gradient_stop_color_mode_menu.rs`. Broader G1 scope and estimates unchanged.
+- **Done (#7918):** The gradient stop editor’s Color tab offers the Color panel’s five color modes without Shift-clicking the spectrum, sharing its saved mode, conversions and tint unlinking. Mode selection keeps the editor open, with the menu taking Escape first. Evidence: `crates/ui-egui-tests-panels/src/panels/gradient/gradient_stop_color_mode_menu.rs`. Broader G1 scope and estimates unchanged.
 
 - **Done (#6618):** with Double Click To Isolate enabled, the Selection tool enters isolation on a live blend from a key or intermediate step. Entry and selection preserve an existing curved spine. Key movement and Undo/Redo are covered for the default straight spine; source movement after Replace Spine was fixed separately in #6809. Broader G1 estimates unchanged.
 

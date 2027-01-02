@@ -1,6 +1,4 @@
 //! Image Trace Ignore Color's real panel button, tool callback and canvas presentation.
-//! All APIs used here exist on the pre-fix base; the first regression fails on the missing button.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,6 +131,7 @@ fn fixture(live_trace: bool, rgb: [u8; 3], preview: bool) -> (VectorcraftApp, eg
 fn fixture_with_transparent_edge(live_trace: bool, rgb: [u8; 3], preview: bool, transparent: bool) -> (VectorcraftApp, egui::Context) {
     vectorcraft_ui_egui::i18n::set_current(vectorcraft_ui_egui::i18n::Lang::EN);
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.set_trace_off_the_ui_thread(true);
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     let pixels: Vec<u8> = (0..400)
         .flat_map(|i| {

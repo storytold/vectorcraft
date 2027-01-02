@@ -51,4 +51,5 @@ wat = { workspace = true }
 reads = [
     "crates/ui-egui/src/tests/support",
     "docs/control-protocol.md",
+    "packaging/linux/flatpak",
 ]

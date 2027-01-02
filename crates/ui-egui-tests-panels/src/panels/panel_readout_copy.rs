@@ -1,10 +1,9 @@
 //! Copy actual information-panel readouts without replacing them with artwork SVG.
 //! These frames prove host clipboard intent; they do not access the OS clipboard.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use craft::platform::clipboard::{Clipboard, ClipboardBackend, ClipboardError, ClipboardImage, Flavor};
 use craft::ui::runtime::frame::take_output;
@@ -17,20 +16,15 @@ use vectorcraft_ui_egui::{Services, VectorcraftApp, background, i18n};
 const COPIED: &str = "Copied the value";
 const LENGTH: &str = "234 pt";
 
-static CASE: Mutex<()> = Mutex::new(());
-
-// Integration binaries use a process-wide locale, and the Location case draws in French and
-// German. Each app holds the guard, so cases run one at a time, and restores the language.
+/// English on this thread until this is dropped. The Location case draws in French and German after it.
 struct Language {
-    _lock: MutexGuard<'static, ()>,
     previous: i18n::Lang,
 }
 impl Language {
     fn english() -> Self {
-        let lock = CASE.lock().unwrap_or_else(|e| e.into_inner());
         let previous = i18n::current();
         i18n::set_current(i18n::Lang::EN);
-        Self { _lock: lock, previous }
+        Self { previous }
     }
 }
 impl Drop for Language {

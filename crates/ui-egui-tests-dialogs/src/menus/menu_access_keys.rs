@@ -2,9 +2,6 @@
 //! holds the keys, through the real App input. The bar's own key rules (mnemonics, Alt and F10)
 //! are the framework's and have trials there.
 #![cfg(not(target_os = "macos"))]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-use std::sync::{Mutex, MutexGuard};
 
 use craft::behavior::MotionMode;
 use craft::ui::menu::bar::{is_focused, is_open};
@@ -15,25 +12,20 @@ use serde_json::json;
 use vectorcraft_engine::Session;
 use vectorcraft_ui_egui::{VectorcraftApp, i18n};
 
-// These cases share the library's process-global locale. A failing case must not poison the
-// others, and Drop restores the previous locale even after an assertion.
-static UI_STATE: Mutex<()> = Mutex::new(());
-
-struct GlobalState {
+/// English on this thread until this is dropped.
+struct English {
     language: i18n::Lang,
-    _lock: MutexGuard<'static, ()>,
 }
 
-impl GlobalState {
+impl English {
     fn new() -> Self {
-        let lock = UI_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let language = i18n::current();
         i18n::set_current(i18n::Lang::EN);
-        Self { language, _lock: lock }
+        Self { language }
     }
 }
 
-impl Drop for GlobalState {
+impl Drop for English {
     fn drop(&mut self) {
         i18n::set_current(self.language);
     }
@@ -129,7 +121,7 @@ impl Scene {
 
 #[test]
 fn menu_access_custom_shortcut_typing_tool_altgr_and_cancel_ownership() {
-    let _global = GlobalState::new();
+    let _english = English::new();
     let mut s = Scene::new();
     let outside = Pos2::new(1000.0, 850.0);
 
