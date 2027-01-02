@@ -1088,8 +1088,8 @@ fn flatten_images(
     mut fonts: Option<&mut BTreeSet<UsedFont>>,
     budget: &mut FlattenBudget,
 ) -> Result<()> {
-    let mut nodes = 0usize;
-    d.walk(|_| nodes = nodes.saturating_add(1));
+    // Rendering each prefix visits opacity-mask art as well as the layer tree.
+    let nodes = d.layers.iter().fold(0usize, |total, layer| total.saturating_add(layer.count_with_masks()));
     FlattenBudget::check_flatten_work(cmd, &mut budget.work, images.len(), nodes, "object work")?;
     let src = d.clone();
     for &(at, id) in images {
@@ -1334,6 +1334,69 @@ mod flatten_budget_tests {
     use super::*;
     use serde_json::json;
 
+    fn partial_image(d: &mut Document, x: f64) -> Node {
+        if !d.images.contains_key("partial") {
+            let png = craft_image_codecs::Image::from_raw(
+                10,
+                10,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                [255, 0, 0, 127].repeat(100),
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&png, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            d.images.insert("partial".into(), ImageBlob::new("image/png", png));
+        }
+        Node::new(
+            d.alloc_id(),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "partial".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::translate((x, 10.)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        )
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_opacity_mask_art() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, OpacityMask};
+
+        let mut d = Document::new(50., 50.);
+        let parent = d.layers[0].id;
+        let image = partial_image(&mut d, 10.);
+        let image_id = image.id;
+        let group = d.alloc_id();
+        d.insert(Some(parent), 0, Node::group(group, vec![Arc::new(image)])).unwrap();
+
+        let flatten = |doc: &mut Document, work| {
+            let images = see_through_images(doc, SeeThrough::Flatten);
+            assert_eq!(images.len(), 1);
+            flatten_images("document.save", doc, &images, None, &mut FlattenBudget::new(work, 10_000))
+        };
+        // Layer + group + image fit without mask art.
+        flatten(&mut d.clone(), 3).unwrap();
+
+        let path = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10., 10., 20., 20.)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+        );
+        let mask = Node::group(d.alloc_id(), vec![Arc::new(path)]);
+        d.node_mut(group).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+
+        let error = flatten(&mut d, 3).unwrap_err().to_string();
+        assert!(error.contains("object work"), "{error}");
+        assert!(d.node(image_id).is_some(), "budget rejection precedes removal");
+        // The two additional nodes form the mask root and its drawn path.
+        flatten(&mut d, 5).unwrap();
+    }
+
     #[test]
     fn legacy_ai_flattening_shares_work_and_pixel_limits_across_artboards() {
         let mut d = Document::new(50., 50.);
@@ -1343,28 +1406,9 @@ mod flatten_budget_tests {
         board.name = "Second".into();
         board.rect = Rect::new(100., 0., 150., 50.);
         d.artboards.push(board);
-        let png = craft_image_codecs::Image::from_raw(
-            10,
-            10,
-            craft_image_codecs::ChannelLayout::Rgba,
-            craft_image_codecs::SampleType::U8,
-            [255, 0, 0, 127].repeat(100),
-        )
-        .unwrap();
-        let png = craft_image_codecs::encode(&png, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
-        d.images.insert("partial".into(), ImageBlob::new("image/png", png));
         for x in [10., 110.] {
-            let id = d.alloc_id();
-            let image = ImageObject {
-                key: "partial".into(),
-                width: 10,
-                height: 10,
-                xf: Affine::translate((x, 10.)),
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            };
-            d.insert(Some(parent), 0, Node::new(id, NodeKind::Image(Box::new(image)))).unwrap();
+            let image = partial_image(&mut d, x);
+            d.insert(Some(parent), 0, image).unwrap();
         }
         let run = |p: Value, work, pixels| {
             encode_with_budget("document.save", super::super::format("ai").unwrap(), &d, &p, LinkBase::file(None), FlattenBudget::new(work, pixels))

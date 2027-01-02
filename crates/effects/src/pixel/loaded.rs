@@ -243,7 +243,7 @@ fn texture_decodes_share_the_pixel_allowance() {
     let pixels = std::cell::Cell::new((KEEP + 1) * 24);
     for i in 0..=KEEP {
         let png = LoadedTexture::new(6, 4, vec![31 + i as u8; 24]).to_stored().unwrap();
-        assert!(texture_within(&png, &pixels).is_ok());
+        texture_within(&png, &pixels).unwrap();
     }
     let png = LoadedTexture::new(6, 4, vec![31; 24]).to_stored().unwrap();
     assert_eq!(pixels.get(), 0);
