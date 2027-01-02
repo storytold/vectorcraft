@@ -1093,8 +1093,12 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         Parts(&'static str, &'static str, Of, bool),
         /// Anchors in mode set, with none named.
         NoAnchors(Of),
+        /// The first anchor, in the replace mode of `select.anchorsMany`.
+        First(Of),
         /// Moves the object without a change of the selection.
         Move(Of),
+        /// Adds an anchor to the path.
+        Insert(Of),
     }
     #[derive(Clone, Copy, Debug)]
     enum Of {
@@ -1106,7 +1110,7 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         Seed,
     }
     use Of::{Group, Seed, Sibling, Stroke};
-    use Pick::{Add, Move, NoAnchors, Parts, Set};
+    use Pick::{Add, First, Insert, Move, NoAnchors, Parts, Set};
     const ANCHORS: &str = "select.anchors";
     const SEGMENTS: &str = "select.segments";
     // What is picked before the batch, the steps that pick, whether a move after them links, and whether a merge does.
@@ -1140,6 +1144,9 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         (&[], &[Set(&[Stroke]), NoAnchors(Stroke), Add(Seed)], false, false),
         // After an edit of another object, a path selected whole still starts from all its anchors.
         (&[], &[Move(Seed), Set(&[Stroke]), Parts(ANCHORS, "toggle", Stroke, false), Parts(ANCHORS, "toggle", Stroke, false)], true, true),
+        // The path keeps an anchor that the toggle does not name: all but the first, and the one that a step added.
+        (&[], &[Set(&[Stroke]), First(Stroke), Parts(ANCHORS, "toggle", Stroke, true)], true, true),
+        (&[], &[Insert(Sibling), Set(&[Stroke, Sibling]), Parts(ANCHORS, "toggle", Sibling, true)], true, false),
         // The picked anchors stay picked after an edit.
         (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], false, false),
     ];
@@ -1177,7 +1184,9 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
                     (command, json!({"id": id(of), key: refs, "mode": mode}))
                 }
                 NoAnchors(of) => (ANCHORS, json!({"id": id(of), "anchors": []})),
+                First(of) => ("select.anchorsMany", json!({"items": [{"id": id(of), "anchors": [[0, 0]]}], "mode": "replace"})),
                 Move(of) => ("object.move", json!({"ids": [id(of)], "dx": 0, "dy": 50})),
+                Insert(of) => ("path.insertAnchor", json!({"id": id(of), "subpath": 0, "segment": 0, "t": 0.5})),
             };
             for (command, params) in before.iter().map(command) {
                 s.execute(command, &params).unwrap();

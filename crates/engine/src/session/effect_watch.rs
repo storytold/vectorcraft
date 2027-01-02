@@ -209,7 +209,8 @@ impl Session {
     fn made_step(&self, uid: u64, steps: &[(u64, Option<u64>)]) -> bool {
         let Some(st) = self.docs.iter().find(|st| st.uid == uid) else { return false };
         let before = steps.iter().find(|(doc, _)| *doc == uid).and_then(|(_, step)| *step);
-        st.history.undo.last().map(HistoryEntry::serial) != before || st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history))
+        // Each step made gets a higher number, while Undo leaves an older step as the newest one.
+        st.history.undo.last().map(HistoryEntry::serial) > before || st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history))
     }
 
     /// Notes the effects that the command which just ran replaced, watched or not, and stops watching them when it

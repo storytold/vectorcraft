@@ -434,6 +434,9 @@ struct StrokePick {
     carried: bool,
     /// Whether a step other than a selection command ran, which may have changed what is in the stroke's groups.
     edited: bool,
+    /// Whether a selection command that is not followed here, such as `select.anchorsMany`, ran since the selection was
+    /// last replaced. The selected anchors may then be others than those in `selection`.
+    unfollowed: bool,
     /// [`StrokeSelectionSnapshot::saved`] now.
     saved: HashMap<String, StrokeSelection>,
 }
@@ -443,6 +446,7 @@ impl StrokePick {
     fn replace(&mut self, selection: StrokeSelection) {
         self.selection = selection;
         self.carried = false;
+        self.unfollowed = false;
     }
 }
 
@@ -491,7 +495,8 @@ impl StrokeSelectionSnapshot {
     /// `defaultsOnly` ran on none.
     fn targeted_by(&self, command: &str, params: &Value) -> bool {
         if command == "command.batch" {
-            let mut pick = StrokePick { selection: self.selection.clone(), carried: true, edited: false, saved: self.saved.clone() };
+            let (selection, saved) = (self.selection.clone(), self.saved.clone());
+            let mut pick = StrokePick { selection, carried: true, edited: false, unfollowed: false, saved };
             self.batch_runs_on(params, &mut pick)
         } else {
             self.runs_on(params, self.is_held(&self.selection))
@@ -542,29 +547,37 @@ impl StrokeSelectionSnapshot {
     }
 
     /// Follows `select.anchors` or `select.segments` (`command`) of the object `id` in the selection of `pick`. An
-    /// object left without a selected anchor is no longer selected.
+    /// object left without a selected anchor is no longer selected, unless a step before it may have left other anchors
+    /// selected than those known here or, for one selected whole, may have changed its path.
     fn pick_parts(&self, command: &str, params: &Value, pick: &mut StrokePick, id: NodeId) {
         let toggle = params["mode"] == "toggle";
         if !toggle && params["mode"] != "add" {
             pick.replace(StrokeSelection::default());
         }
-        let refs = |key: &str| super::select::checked_refs(params.get(key), command).unwrap_or_default();
-        if command == "select.segments" {
-            self.pick_segments(&mut pick.selection, id, refs("segments").into_iter().collect(), toggle);
-            return;
-        }
+        let segments = command == "select.segments";
+        let key = if segments { "segments" } else { "anchors" };
+        let refs: BTreeSet<AnchorRef> = super::select::checked_refs(params.get(key), command).unwrap_or_default().into_iter().collect();
         // A toggle of the anchors of an object in a selected group opens the group.
-        if toggle {
+        if toggle && !segments {
             self.open_around(pick, id);
         }
-        self.pick_anchors(&mut pick.selection, id, refs("anchors"), toggle);
+        let selection = &mut pick.selection;
+        let unsure = pick.unfollowed || (pick.edited && selection.objects.contains(&id) && !selection.is_partial(id));
+        if segments {
+            self.pick_segments(selection, id, refs.clone(), toggle);
+        } else {
+            self.pick_anchors(selection, id, &refs, toggle);
+        }
+        if unsure && !selection.objects.contains(&id) {
+            selection.put_anchors(id, refs);
+        }
     }
 
     /// Adds the anchors `refs` of `id` to `selection`, or turns each of them over with `toggle`, as `select.anchors`
     /// does. All the anchors of an object selected whole are selected, when nothing else is selected or, for a toggle,
     /// when the object is in a group. Paths and groups are known here as they were before the batch. An object that a
     /// step made stays selected whole.
-    fn pick_anchors(&self, selection: &mut StrokeSelection, id: NodeId, refs: Vec<AnchorRef>, toggle: bool) {
+    fn pick_anchors(&self, selection: &mut StrokeSelection, id: NodeId, refs: &BTreeSet<AnchorRef>, toggle: bool) {
         let own = selection.objects.contains(&id) && !selection.is_partial(id);
         let doc = self.doc.as_deref();
         let node = doc.and_then(|d| d.node(id));
@@ -587,8 +600,8 @@ impl StrokeSelectionSnapshot {
             anchors.extend(path.anchors().map(|(subpath, anchor, _)| (subpath, anchor)));
         }
         for anchor in refs {
-            if !(toggle && anchors.remove(&anchor)) {
-                anchors.insert(anchor);
+            if !(toggle && anchors.remove(anchor)) {
+                anchors.insert(*anchor);
             }
         }
         selection.put_anchors(id, anchors);
@@ -697,7 +710,10 @@ impl StrokeSelectionSnapshot {
                 }
                 pick.selection.objects.extend(named);
             }
-            _ => return false,
+            _ => {
+                pick.unfollowed |= command.starts_with("select.");
+                return false;
+            }
         }
         true
     }
