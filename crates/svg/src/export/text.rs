@@ -400,6 +400,7 @@ impl Writer<'_> {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
             let inst = Node::new(NodeId(u64::MAX), NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
+            self.inline_reach = self.inline_reach.max(self.inline_nest);
             let inline = self.inline_graphic.replace(placement.stroke_scale);
             self.node(&inst);
             self.inline_graphic = inline;

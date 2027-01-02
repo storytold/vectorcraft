@@ -74,13 +74,17 @@ struct WrittenSymbol {
     cut_at: Option<(u32, u32)>,
     /// How many levels of instances are in the def, in one another and through the defs they share.
     symbol_levels: u32,
+    /// How many levels of inline graphics are in the def, counted in the same way.
+    inline_levels: u32,
 }
 
 impl WrittenSymbol {
-    /// Whether an instance in `symbols` symbols and `inlines` inline graphics could not show more of the
-    /// symbol's art than the definition holds.
-    fn holds_art(&self, symbols: u32, inlines: u32) -> bool {
-        self.cut_at.is_none_or(|(s, i)| symbols >= s && inlines >= i)
+    /// Whether the definition holds what an instance in `symbols` symbols and `inlines` inline graphics
+    /// shows of the symbol's art, where at most `most` symbols may be in one another.
+    fn holds_art(&self, symbols: u32, inlines: u32, most: u32) -> bool {
+        symbols + self.symbol_levels <= most
+            && inlines + self.inline_levels <= MAX_INLINE_NEST
+            && self.cut_at.is_none_or(|(s, i)| symbols >= s && inlines >= i)
     }
 
     /// Returns whether the definition serves the instance's pattern nesting, link context, and mask context.
@@ -4632,13 +4636,13 @@ impl Writer<'_> {
         let (symbols, inlines) = (self.symbol_nest, self.inline_nest);
         let most = self.max_symbol_nest;
         let any_art = self.cut_symbols >= MAX_CUT_SYMBOLS || !text_left;
-        let holds_art = |w: &WrittenSymbol| symbols + w.symbol_levels <= most && w.holds_art(symbols, inlines);
-        let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask) && (any_art || holds_art(w));
+        let serves = |w: &WrittenSymbol| w.serves(nest, in_link, in_mask) && (any_art || w.holds_art(symbols, inlines, most));
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
         if let Some(written) = written_symbol(defs, variant, &sizes, text_left, serves) {
             self.art_cut |= written.cut_at.is_some();
             self.symbol_reach = self.symbol_reach.max(symbols + written.symbol_levels);
+            self.inline_reach = self.inline_reach.max(inlines + written.inline_levels);
             self.canvas_space.images.count(&written.sampled);
             let other_size = !written.sampled.serves(&sizes);
             let nodes = written.nodes;
@@ -4718,13 +4722,15 @@ impl Writer<'_> {
         let reach = std::mem::replace(&mut self.pattern_reach, self.pattern_nest);
         let enclosing_links = self.links.found.take();
         let enclosing_cut = std::mem::take(&mut self.art_cut);
-        let enclosing_reach = std::mem::replace(&mut self.symbol_reach, symbols);
+        let enclosing_reach = (self.symbol_reach, self.inline_reach);
+        (self.symbol_reach, self.inline_reach) = (symbols, inlines);
         let art = self.shared_art(&id, isolated, |w| w.detached(3, |w| w.node(painted.as_ref().unwrap_or(&base))));
         let cut_at = self.art_cut.then_some((symbols, inlines));
         self.cut_symbols += u32::from(self.art_cut);
         self.art_cut |= enclosing_cut;
-        let symbol_levels = self.symbol_reach - symbols;
-        self.symbol_reach = self.symbol_reach.max(enclosing_reach);
+        let (symbol_levels, inline_levels) = (self.symbol_reach - symbols, self.inline_reach - inlines);
+        self.symbol_reach = self.symbol_reach.max(enclosing_reach.0);
+        self.inline_reach = self.inline_reach.max(enclosing_reach.1);
         let nesting = PatternNesting { at: self.pattern_nest, levels: self.pattern_reach - self.pattern_nest };
         self.pattern_reach = self.pattern_reach.max(reach);
         let links = std::mem::replace(&mut self.links.found, enclosing_links);
@@ -4776,6 +4782,7 @@ impl Writer<'_> {
                 masks,
                 cut_at,
                 symbol_levels,
+                inline_levels,
             });
         }
         Some((id, own_placement))
@@ -5183,6 +5190,44 @@ mod path_format_tests {
             let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
             assert_eq!(svg.contains("#12ab34"), on_page, "{svg}");
             assert_eq!(warnings, [NESTED_SYMBOLS]);
+        }
+    }
+
+    /// Inline graphics nested past their limit stay left out where a symbol in them was written before for
+    /// type on the page, in which it is not that deep.
+    #[test]
+    fn inline_graphics_past_the_limit_stay_left_out_when_a_symbol_is_shared() {
+        use craft_svg::tree::usvg::roxmltree::{Document as Xml, Node as Element, ParsingOptions};
+
+        /// How many shapes `e` shows in the color of the innermost graphic, references followed.
+        fn shown<'a, 'i>(xml: &'a Xml<'i>, e: Element<'a, 'i>) -> usize {
+            let own = usize::from(e.attribute("fill") == Some("#12ab34"));
+            let target = e.attribute(("http://www.w3.org/1999/xlink", "href")).and_then(|href| href.strip_prefix('#'));
+            let used = target.filter(|_| e.has_tag_name("use")).and_then(|id| xml.descendants().find(|d| d.attribute("id") == Some(id)));
+            let inside =
+                e.children().filter(|c| !c.has_tag_name("defs") && !c.has_tag_name("symbol")).chain(used.into_iter().flat_map(|u| u.children()));
+            own + inside.map(|c| shown(xml, c)).sum::<usize>()
+        }
+
+        for (on_page, want) in [(vec!["5"], 1), (vec!["12"], 0), (vec!["5", "12"], 1)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::None, 0.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for level in 0..=12 {
+                let name = level.to_string();
+                doc.symbols.push(vectorcraft_doc::Symbol { name: name.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                art = inline_refs(&[name.as_str()]);
+                art.id = doc.alloc_id();
+            }
+            let layer = doc.layers[0].id;
+            for name in &on_page {
+                let mut text = inline_refs(&[*name]);
+                text.id = doc.alloc_id();
+                doc.insert(Some(layer), usize::MAX, text).unwrap();
+            }
+            let svg = vectorcraft_doc::depth::with_deep_stack(|| crate::export(&doc, &crate::ExportOptions::default()));
+            let xml = Xml::parse_with_options(&svg, ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+            assert_eq!(shown(&xml, xml.root_element()), want, "{on_page:?}: {svg}");
         }
     }
 

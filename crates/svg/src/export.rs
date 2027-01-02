@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::shapes::KAPPA;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
+use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
@@ -125,16 +126,17 @@ fn export_scoped(
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
     let id_prefix = if unique { UNIQUE_PLACEHOLDER } else { "" };
     let (observe, verified) = images;
-    let uncut_before = uncut_strokes();
+    let (uncut_before, cut_before) = (uncut_strokes(), strokes_cut());
     let written = |symbols| {
         restore_uncut_strokes(uncut_before);
+        restore_strokes_cut(cut_before);
         let seen = std::cell::RefCell::new(vec![]);
         let note = |_: &Document, key: &str, image: ImageSource<'_>| seen.borrow_mut().push(SeenImage::of(key, image));
         let noted = observe.map(|_| &note as &ImageSourceObserver<'_>);
         let limits = Limits { bytes: limit, symbols };
         let ((out, ids, end), kept_lobes) =
             without_lobe_fallback(|| with_lobe_fallback(|| write(doc, source, opts, native, id_prefix, (noted, verified), limits)));
-        Attempt { out, ids, end, seen: seen.take(), kept_lobes, uncut_strokes: uncut_strokes() }
+        Attempt { out, ids, end, seen: seen.take(), kept_lobes, uncut: uncut_strokes(), cut: strokes_cut() }
     };
     let mut attempt = written(MAX_SYMBOL_NEST);
     // Many nested symbols can take a file past the depth or the number of elements that import reads, with
@@ -146,8 +148,9 @@ fn export_scoped(
             attempt = shallow;
         }
     }
-    let Attempt { mut out, ids, end, seen, kept_lobes, uncut_strokes } = attempt;
-    restore_uncut_strokes(uncut_strokes);
+    let Attempt { mut out, ids, end, seen, kept_lobes, uncut, cut } = attempt;
+    restore_uncut_strokes(uncut);
+    restore_strokes_cut(cut);
     if kept_lobes {
         note_lobe_fallback();
     }
@@ -269,7 +272,9 @@ struct Attempt {
     /// Whether an outline in it kept its lobes ([`note_lobe_fallback`]).
     kept_lobes: bool,
     /// The count of [`uncut_strokes`] after it.
-    uncut_strokes: u64,
+    uncut: u64,
+    /// The count of [`strokes_cut`] after it.
+    cut: u64,
 }
 
 /// An image that [`write`] put in a file, for the [`ImageSourceObserver`].
@@ -426,6 +431,7 @@ fn write(
         symbol_objects: 0,
         inline_graphic: None,
         inline_nest: 0,
+        inline_reach: 0,
         fonts: Vec::new(),
         font_places: HashMap::new(),
         layout_fonts: Default::default(),
@@ -1071,6 +1077,9 @@ struct Writer<'a> {
     /// Inline graphics being written in the type of one another's art, at most
     /// [`nodes::MAX_INLINE_NEST`].
     inline_nest: u32,
+    /// The most inline graphics that one written so far is in, itself included, as [`Self::symbol_reach`]
+    /// counts symbols.
+    inline_reach: u32,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
     /// Where each face and description is in [`Self::fonts`].
