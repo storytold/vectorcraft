@@ -1656,6 +1656,7 @@ mod tests {
             source: Some(DimensionSource::Circle { node: NodeId(node) }),
             orientation: Default::default(),
             moved: None,
+            relink: None,
             inks: Default::default(),
         }));
         Arc::new(n)

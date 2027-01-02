@@ -109,6 +109,7 @@ fn recipe(s: &Session, p: &Value) -> Result<Dimension> {
         source,
         orientation,
         moved: None,
+        relink: None,
         inks: Default::default(),
     };
     if mode == DimensionMode::Linear {
@@ -472,6 +473,17 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
     for (id, old) in dimensions {
         let mut next = old.clone();
         let moved = next.moved.take();
+        if let Some(link) = next.relink.take() {
+            // Copied in this edit with the art it measures, and placed by the copy's transform: it
+            // measures the copied art, or stays where the transform put it, unlinked, when that art
+            // cannot be measured.
+            if let Some(linked) = next.relinked(link, doc) {
+                next = linked;
+            }
+            replace(doc, id, next)?;
+            changed = true;
+            continue;
+        }
         // Whether the path a dimension of a whole path measures changed: when it did not, the
         // dimension keeps its points without reading the path again, and is only checked.
         let whole_changed = match &next.source {
@@ -490,23 +502,6 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document) -> Result<bool> {
                 n.extras_mut().dimension = None;
             }
             changed = true;
-            continue;
-        }
-        // Copied in this edit with the art it measures: `before` has neither, so its line goes where the
-        // copy took it.
-        let copied = before.node(id).is_none() && next.source.as_ref().is_some_and(|s| s.nodes().iter().all(|id| before.node(*id).is_none()));
-        if copied {
-            if let Some(v) = moved {
-                let mut placed = next.clone();
-                placed.place_copy(&old, old.handle() + v, doc);
-                if placed.resolve(doc).is_ok() {
-                    next = placed;
-                }
-            }
-            if next != old {
-                replace(doc, id, next)?;
-                changed = true;
-            }
             continue;
         }
         next.keep_gap(&old, (whole_changed == Some(true)).then_some((before, doc)));

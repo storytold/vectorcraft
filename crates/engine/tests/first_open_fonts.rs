@@ -90,6 +90,7 @@ fn dimension_file() -> Vec<u8> {
         source: None,
         orientation: Default::default(),
         moved: None,
+        relink: None,
         inks: Default::default(),
     }));
     doc.insert(Some(layer), usize::MAX, group).unwrap();

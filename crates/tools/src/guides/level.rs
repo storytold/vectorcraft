@@ -416,6 +416,7 @@ mod tests {
             source: Some(DimensionSource::Segment { edge: SegmentRef { node: art, subpath: 0, segment: 0 } }),
             orientation: Orientation::Horizontal,
             moved: None,
+            relink: None,
             inks: Default::default(),
         };
         recipe.resolve(&d).unwrap();

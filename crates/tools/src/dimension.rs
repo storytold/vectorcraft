@@ -1122,6 +1122,7 @@ impl DimensionTool {
             source,
             orientation: Orientation::Aligned,
             moved: None,
+            relink: None,
             inks: Default::default(),
         }
     }

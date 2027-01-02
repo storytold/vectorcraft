@@ -789,6 +789,11 @@ pub struct Dimension {
     /// it into a new placement unless the measured art moved too.
     #[serde(skip)]
     pub moved: Option<Vec2>,
+    /// For a copy made in this edit with everything it measures, the link to those copies. It stays
+    /// unlinked until the refresh at the end of the edit ([`Self::relinked`]), so that the transform
+    /// that places the copy moves all its points, as it does a dimension that is not linked.
+    #[serde(skip)]
+    pub relink: Option<DimensionSource>,
     /// In a CMYK document, the saved separations of the line, extension and label option colors.
     /// Redraws reuse them while the option colors stay the same. Profile conversions update them.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -923,10 +928,7 @@ impl Dimension {
     /// or, for a dimension of a whole path read from `doc`, the whole path ([`reach`]), so that
     /// the whole path is on one side of a line outside the span.
     fn span(&self, doc: Option<&Document>) -> (f64, f64) {
-        self.span_along(self.normal(), doc)
-    }
-    /// [`Self::span`] along the unit vector `n`.
-    fn span_along(&self, n: Vec2, doc: Option<&Document>) -> (f64, f64) {
+        let n = self.normal();
         let (a, b) = (self.a.to_vec2().dot(n), self.b.to_vec2().dot(n));
         let (low, high) = (a.min(b), a.max(b));
         match (doc, &self.source) {
@@ -1027,33 +1029,22 @@ impl Dimension {
             }
         }
     }
-    /// Puts the line of this copied dimension, whose points were read from the copied art in `doc`, through
-    /// `image`, where the copy took the handle of `old`, the dimension as it was copied. When that puts the
-    /// line of a linear dimension across the art (a quarter turn), the line goes as far outside the art as
-    /// `image` is, on the side it was on.
-    pub fn place_copy(&mut self, old: &Dimension, image: Point, doc: &Document) {
-        let first = self.offset;
-        self.place(image);
-        if self.mode != DimensionMode::Linear || old.line_between_points() {
-            return;
+    /// This dimension, placed by the transform of a copy made in this edit as if it were not linked,
+    /// linked to `link`, the copies of what it measured, in `doc`. The points `link` reads are read
+    /// again, the others stay where the transform put them, and the line keeps where the transform
+    /// put it (a dimension of a whole path keeps its distance from the path). None when the copied
+    /// art cannot be measured (a circle scaled into an ellipse): the copy then stays unlinked.
+    pub fn relinked(&self, link: DimensionSource, doc: &Document) -> Option<Dimension> {
+        let mut placed = self.clone();
+        placed.source = Some(link);
+        let mut next = placed.clone();
+        next.resolve(doc).ok()?;
+        if next.mode == DimensionMode::Linear {
+            next.place(placed.handle());
+            next.keep_gap(&placed, Some((doc, doc)));
         }
-        let (u, n) = (self.direction(), self.normal());
-        let base = self.a.to_vec2().dot(n);
-        let (low, high) = self.span_along(n, Some(doc));
-        if !(low < base + self.offset && base + self.offset < high) {
-            return;
-        }
-        let (start, end) = self.span_along(u, Some(doc));
-        let at = image.to_vec2().dot(u);
-        let gap = (start - at).max(at - end);
-        self.offset = if gap < 0.0 {
-            // The line lay across the art before too.
-            first
-        } else if first < 0.0 {
-            low - gap - base
-        } else {
-            high + gap - base
-        };
+        next.validate().ok()?;
+        Some(next)
     }
     pub fn transform(&mut self, xf: Affine) {
         if self.source.is_some() {

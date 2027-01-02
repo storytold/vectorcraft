@@ -3349,3 +3349,81 @@ fn a_dimension_copied_with_its_art_keeps_its_line_beside_it() {
         }
     }
 }
+
+/// A dimension copied with only some segments of the path it measures, whose piece keeps the path's
+/// id but not its segments, keeps its geometry and label, unlinked.
+#[test]
+fn a_dimension_copied_with_part_of_its_path_keeps_its_geometry() {
+    let mut s = session();
+    let path = run(&mut s, "path.create", json!({"d":"M100 100 L172 100 L172 244","closed":false}))["id"].as_u64().unwrap();
+    let source = json!({"kind":"segment","edge":{"node":path,"subpath":0,"segment":0}});
+    let id = run(&mut s, "dimension.create", json!({"source":source,"options":{"units":"pt","precision":0}}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids":[id]}));
+    run(&mut s, "select.segments", json!({"id":path,"segments":[[0,1]],"mode":"add"}));
+    run(&mut s, "edit.copy", json!({}));
+    run(&mut s, "edit.paste", json!({}));
+    let (copy, measured) = copied_dimension(&s, id);
+    assert_eq!(measured, [0u64; 0]);
+    let (old, new) = (recipe(&s, id), recipe(&s, copy));
+    assert_eq!(text(&s, copy), text(&s, id));
+    assert!(((new.b - new.a) - (old.b - old.a)).hypot() < 1e-6, "{old:?} {new:?}");
+}
+
+/// A copied dimension with one end on an anchor and the other at a fixed point moves both ends with
+/// the copy, and stays linked.
+#[test]
+fn a_dimension_copied_with_one_linked_end_moves_both_ends() {
+    let mut s = session();
+    let line = edge(&mut s);
+    let source = json!({"kind":"points","a":{"node":line,"subpath":0,"anchor":0}});
+    let id = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[172,100],"source":source,"options":{"units":"pt","precision":0}}))["id"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "select.set", json!({"ids":[line, id]}));
+    run(&mut s, "edit.duplicate", json!({"dx":0,"dy":150}));
+    let (copy, measured) = copied_dimension(&s, id);
+    assert!(measured.len() == 1 && measured[0] != line, "{measured:?}");
+    let (old, new) = (recipe(&s, id), recipe(&s, copy));
+    let by = craft_geom::Vec2::new(0.0, 150.0);
+    assert!((new.a - old.a - by).hypot() < 1e-6 && (new.b - old.b - by).hypot() < 1e-6, "{old:?} {new:?}");
+    assert_eq!(text(&s, copy), text(&s, id));
+}
+
+/// A copy turned a little keeps its line off the art, where turning the art without a copy puts it.
+#[test]
+fn a_dimension_copied_with_a_small_turn_keeps_its_line_off_the_art() {
+    for angle in [30.0, -30.0] {
+        let line_at = |copy: bool| {
+            let mut s = session();
+            let line = run(&mut s, "shape.line", json!({"x1":200,"y1":200,"x2":300,"y2":200}))["id"].as_u64().unwrap();
+            let source = json!({"kind":"segment","edge":{"node":line,"subpath":0,"segment":0}});
+            let id = run(&mut s, "dimension.create", json!({"source":source,"orientation":"horizontal","offset":-10}))["id"].as_u64().unwrap();
+            run(&mut s, "select.set", json!({"ids":[line, id]}));
+            run(&mut s, "object.rotate", json!({"angle":angle,"origin":[250,200],"copy":copy}));
+            let d = recipe(&s, if copy { copied_dimension(&s, id).0 } else { id });
+            (d.a.y + d.offset, d.a.y.min(d.b.y), d.a.y.max(d.b.y))
+        };
+        let (y, low, high) = line_at(true);
+        assert!(y < low || y > high, "{angle}: {y} across {low}..{high}");
+        assert!((y - line_at(false).0).abs() < 1e-6, "{angle}: {y} {:?}", line_at(false));
+    }
+}
+
+/// A copy whose art can no longer be measured (a circle scaled into an ellipse) keeps the geometry
+/// the copy's transform gave it, unlinked.
+#[test]
+fn a_dimension_copied_with_art_it_cannot_measure_keeps_its_transformed_geometry() {
+    let mut s = session();
+    let circle = run(&mut s, "shape.ellipse", json!({"x":50,"y":50,"width":100,"height":100}))["id"].as_u64().unwrap();
+    let id = run(&mut s, "dimension.create", json!({"mode":"radius","source":{"kind":"circle","node":circle},"a":[100,100],"b":[150,100]}))["id"]
+        .as_u64()
+        .unwrap();
+    let old = recipe(&s, id);
+    run(&mut s, "select.set", json!({"ids":[circle, id]}));
+    run(&mut s, "object.scale", json!({"sx":200,"sy":100,"origin":[old.a.x,old.a.y],"copy":true}));
+    let (copy, measured) = copied_dimension(&s, id);
+    assert_eq!(measured, [0u64; 0]);
+    let new = recipe(&s, copy);
+    assert!(new.a.distance(new.b) > 1.5 * old.a.distance(old.b), "{old:?} {new:?}");
+    assert_ne!(text(&s, copy), text(&s, id));
+}

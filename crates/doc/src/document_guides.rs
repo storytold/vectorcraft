@@ -164,8 +164,9 @@ fn copied_ids(parts: &[Arc<Node>], copies: &[Node]) -> HashMap<NodeId, Option<No
     renamed
 }
 
-/// Links the dimensions in `copy` to the copies of what those in `source` measure. One that measures
-/// anything `renamed` has no copy of stays unlinked.
+/// Sets the dimensions in `copy` to be linked to the copies of what those in `source` measure, once the
+/// copy is placed ([`Dimension::relink`](crate::dimension::Dimension::relink)). One that measures anything
+/// `renamed` has no copy of stays unlinked.
 fn restore_measured(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) {
     let copied = |id: NodeId| renamed.get(&id).copied().flatten();
     if let Some(mut measured) = source.extras().dimension.as_ref().and_then(|d| d.source.clone())
@@ -173,7 +174,7 @@ fn restore_measured(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Op
         && let Some(dimension) = copy.extras_if_any().and_then(|e| e.dimension.as_mut())
     {
         measured.map_nodes(|id| copied(id).unwrap_or(id));
-        dimension.source = Some(measured);
+        dimension.relink = Some(measured);
     }
     if let (Some(a), Some(b)) = (source.children(), copy.children_mut()) {
         for (source, copy) in a.iter().zip(b) {
@@ -1518,8 +1519,8 @@ impl Document {
     }
 
     /// [`Self::reid_connector_parts`] for objects that are copied onto a layer: a dimension also keeps its
-    /// link when everything it measures is copied with it, and measures the copies. The refresh at the end
-    /// of the edit draws it where the copies then are.
+    /// link when everything it measures is copied with it, and measures the copies. It takes up the link in
+    /// the refresh at the end of the edit, after the copy is placed.
     pub fn reid_linked_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
         let mut copies = self.reid_connector_parts(parts);
         let mut measured = false;
