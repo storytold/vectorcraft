@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Props as _, Show as _};
+use craft::ui::contract::{Politeness, Props as _, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::runtime::toast::MAX_CARDS;
 use egui::{Align2, Context, Id, Order, Pos2, Rect, Ui, pos2};
@@ -91,7 +91,12 @@ pub(crate) fn show(ui: &mut Ui, area: Option<Rect>, incoming: Vec<(String, Tone,
             ui.set_max_width((bounds.width() - 24.0).clamp(160.0, 560.0));
             ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                 for card in &cards {
-                    let out = Notice::new(card.tone, card.message.clone()).layout(NoticeLayout::Toast).dismiss().id_salt(card.id).show(ui);
+                    let out = Notice::new(card.tone, card.message.clone())
+                        .layout(NoticeLayout::Toast)
+                        .announce(Politeness::Polite)
+                        .dismiss()
+                        .id_salt(card.id)
+                        .show(ui);
                     let held = out.response.contains_pointer();
                     updates.push((card.id, held, out.dismissed));
                 }
