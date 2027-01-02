@@ -730,12 +730,19 @@ fn check_mapped_graphics(symbols: &mut SymbolArt<'_>, n: &Node, id: &str, p: &Va
 /// the fill's; for Extrude & Bevel and Inflate the profile of a shape with no fill, whose solids
 /// are its strokes' outlines or none. A filled shape's profile is its fill's solid, which
 /// [`check_solids`] builds once, about the bounds the effect draws it about. All are built as the
-/// shaded faces are ([`material::face_params`]).
+/// drawn faces are ([`built_params`]).
 fn check_profiles(id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<(), String> {
     let cast = casts_shadow(id, p);
-    let p = &*material::face_params(id, p);
+    let p = &*built_params(id, p);
     let fill = |s: &Profile| s.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && (!is_plane(id) || visible(i, s.opacity)));
     shapes.iter().filter(|s| if is_plane(id) { !(cast && fill(s)) } else { !fill(s) }).try_for_each(|s| facets(id, &s.path, s.rule, b, p).map(|_| ()))
+}
+
+/// The merged parameters `p` of 3D effect `id` as its drawn faces are built with them: in wireframe mode those
+/// of the edges ([`wireframe::edge_params`]), which no material changes, and otherwise those of the shaded
+/// faces ([`material::face_params`]).
+fn built_params<'a>(id: &str, p: &'a Value) -> Cow<'a, Value> {
+    if wireframe::wireframe_params(id, p) { Cow::Owned(wireframe::edge_params(p.clone())) } else { material::face_params(id, p) }
 }
 
 /// Do the solids 3D effect `id` with parameters `p` builds from the fills and strokes of `shapes`
@@ -744,7 +751,8 @@ fn check_profiles(id: &str, p: &Value, shapes: &[Profile], b: Rect) -> Result<()
 /// [`art_for`] casts it: Extrude & Bevel and Inflate build each solid once, and Rotate builds the
 /// plane of each visible fill and stroke once. Rotate's planes are not counted, and without its
 /// shadow Rotate builds no plane here. The solids of Extrude & Bevel and Inflate are those of the
-/// shaded faces ([`material::faces`], with the textures of `doc`). Faces built without Shading keep
+/// drawn faces ([`built_params`]): the shaded ones show the library surface ([`material::painted`], with
+/// the textures of `doc`), and the edges of wireframe mode do not. Faces built without Shading keep
 /// nothing to cast a shadow from, so the shadow of an unlit library surface is built on its own, as in
 /// [`shaded_art`].
 fn check_solids(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile]) -> Result<(), String> {
@@ -769,11 +777,10 @@ fn check_solids(doc: Option<&Document>, id: &str, p: &Value, shapes: &[Profile])
         }
         return cast_built(id, p, shapes, built).map(|_| ());
     }
-    let fx = Effect { id: id.into(), params: p.clone(), visible: true };
-    let faces = material::faces(doc, &fx, p, shapes);
-    let drawn = &faces.fx.params;
-    let (parts, bounds) = beveled_parts(id, drawn, &faces.shapes, b);
-    if !cast || faces.unlit {
+    let (painted, unlit) = if wireframe::wireframe_params(id, p) { (Cow::Borrowed(shapes), false) } else { material::painted(doc, id, p, shapes) };
+    let drawn = &*built_params(id, p);
+    let (parts, bounds) = beveled_parts(id, drawn, &painted, b);
+    if !cast || unlit {
         built_solids(id, drawn, &parts, bounds, object_face_limit()).try_for_each(|r| r.map(|_| ()))?;
         return if cast { cast_shadow(id, p, shapes).map(|_| ()) } else { Ok(()) };
     }

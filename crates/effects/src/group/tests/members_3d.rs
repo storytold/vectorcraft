@@ -835,6 +835,42 @@ fn a_rendered_object_gives_the_warning_with_the_paint_that_an_instance_gives_it(
     }
 }
 
+/// A group with a fill takes the geometry of its members and does not show their faces, also when the fill is a gradient
+/// that is clear from end to end. An instance can give the group in its art such a fill or none at all. Each instance in
+/// the art of another symbol counts for itself, in any order.
+#[test]
+fn a_rendered_member_gives_the_warning_with_the_paint_that_an_instance_gives_its_group() {
+    let params =
+        serde_json::json!({"depth": 60, "rotationX": 45, "rotationY": -35.264, "rotationZ": 30, "render": {"mode": "rendered", "quality": "low"}});
+    let clear = || {
+        let stop = |offset: f32| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]);
+        Some(Paint::Gradient(Box::new(GradientPaint::new(gradient))))
+    };
+    for (what, fills, warns) in [
+        ("no change", vec![None], true),
+        ("no paint", vec![Some(Paint::None)], true),
+        ("a clear gradient", vec![clear()], false),
+        ("a clear gradient below no paint", vec![clear(), Some(Paint::None)], true),
+        ("a clear gradient above no paint", vec![Some(Paint::None), clear()], true),
+    ] {
+        let solid = square_with(1, vec![effect(crate::solids::EXTRUDE, params.clone())]);
+        let art = Node::group(NodeId(2), vec![Arc::new(solid)]);
+        let instances = fills.into_iter().zip(5..).map(|(fill, id)| {
+            let mut n = instance_of(id, "grouped");
+            n.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { opacity: Some(0.5), fill, ..Default::default() });
+            Arc::new(n)
+        });
+        let holder = Node::group(NodeId(21), instances.collect());
+        let mut d = doc_with_symbols(vec![("grouped", art), ("holder", holder)]);
+        let group = Node::group(NodeId(10), vec![Arc::new(instance_of(9, "holder"))]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, with_effect(group, offset_10())).unwrap();
+        let warning = crate::members_rendered_warning(&d, d.node(NodeId(10)).unwrap());
+        assert_eq!(warning.as_deref(), warns.then_some(crate::rendered::PATHS_ONLY), "{what}");
+    }
+}
+
 /// A rendered object at 0% opacity in a symbol, and the art of a symbol at 0%, give a group the warning when an
 /// instance of that symbol in it changes an opacity, which can show them. An instance without changes gives none,
 /// also inside an instance of another symbol that has a change. Here the group places them in a second symbol.
