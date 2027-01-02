@@ -84,9 +84,12 @@ impl<'a, 's, 'd> Before<'a, 's, 'd> {
 }
 
 /// The routes that [`Targets::moved_routes`] finds in stored art.
+#[derive(Default)]
 pub struct MovedRoutes {
     /// The new paths of connectors, by id.
     pub routes: HashMap<NodeId, PathData>,
+    /// The waypoints of those that went along with both ends of their connector, to store with its new path.
+    pub waypoints: HashMap<NodeId, Vec<Point>>,
     /// Connectors to route again because of a turn that are on a guide with a new route. They are routed after they
     /// are placed on it.
     late: HashSet<NodeId>,
@@ -164,30 +167,38 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
         let deferred: Vec<_> = found.keys().copied().filter(follows).collect();
         let mut late = HashSet::new();
         for id in deferred {
-            if found.remove(&id).is_some_and(|(_, turned)| turned) {
+            if found.remove(&id).is_some_and(|(_, turned, _)| turned) {
                 late.insert(id);
             }
         }
-        let routes: HashMap<_, _> = found.into_iter().map(|(id, (route, _))| (id, route)).collect();
+        let mut waypoints = HashMap::new();
+        let routes: HashMap<_, _> = found
+            .into_iter()
+            .map(|(id, (route, _, moved))| {
+                waypoints.extend(moved.map(|moved| (id, moved)));
+                (id, route)
+            })
+            .collect();
         let guides = self.guided.0.values().flatten().any(|guide| routes.contains_key(guide));
-        MovedRoutes { routes, late, guides, wires: self.wires.len() }
+        MovedRoutes { routes, waypoints, late, guides, wires: self.wires.len() }
     }
 
     /// The route of the connector `id` with the path `path` when a port that it is attached to on one of the
     /// moving objects is not at its end, or any port when the connector itself moves along a guide. An end
     /// without a target here, or on a held one, stays where it is.
     pub fn moved_route(&self, id: NodeId, connector: Connector, path: &PathData) -> Option<PathData> {
-        self.route(id, connector, path, None).map(|(route, _)| route)
+        self.route(id, connector, path, None).map(|(route, ..)| route)
     }
 
     /// [`Self::moved_route`], or with `before` the route of a connector when it or a port that can move was turned
     /// since then, unless [`Connector::keep_copied_route`] is set, as on the layers. Positions wait for the next
-    /// pass without `before`, which measures the symbol boxes again. Returns the route and whether a turn
-    /// prompted it.
+    /// pass without `before`, which measures the symbol boxes again. Returns the route, whether a turn
+    /// prompted it, and the waypoints to store with it where they moved: they go along when both ends move
+    /// alike, as on the layers.
     ///
     /// A path that differs from its route is no reason by itself: opacity masks and tiles that were turned as a
     /// whole hold connectors that are drawn turned without that mark.
-    fn route(&self, id: NodeId, connector: Connector, path: &PathData, before: Option<&Before>) -> Option<(PathData, bool)> {
+    fn route(&self, id: NodeId, connector: Connector, path: &PathData, before: Option<&Before>) -> Option<(PathData, bool, Option<Vec<Point>>)> {
         if self.circular.contains(&id) || (connector.keep_copied_route && before.is_some()) {
             return None;
         }
@@ -200,14 +211,22 @@ impl<'a, 's, 'd> Targets<'a, 's, 'd> {
         if !away && !turned {
             return None;
         }
-        let mut route = between(connector, at, &attached, &self.waypoints(id));
+        let mut waypoints = self.waypoints(id);
+        let by = |i: usize| attached[i].as_ref().map_or(Vec2::ZERO, |end| end.port - at[i]);
+        let shift = by(0);
+        let moved = away && !waypoints.is_empty() && shift != Vec2::ZERO && shift.is_finite() && (by(1) - shift).hypot() < 1e-6;
+        if moved {
+            waypoints.iter_mut().for_each(|waypoint| *waypoint += shift);
+        }
+        let mut route = between(connector, at, &attached, &waypoints);
         if !away && same_path(&route, &path.transformed(actual)) {
             return None;
         }
         if actual != Affine::IDENTITY {
             route.transform(actual.inverse());
         }
-        Some((route, turned))
+        let back = actual.inverse();
+        Some((route, turned, moved.then(|| waypoints.into_iter().map(|waypoint| back * waypoint).collect())))
     }
 
     /// [`Self::moved_route`], or the route of a connector that is placed along another one, or attached to an

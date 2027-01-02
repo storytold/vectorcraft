@@ -132,11 +132,17 @@ connector has one label; double-clicking a connector that has one selects it.
 - It is deleted with its connector, and Duplicate, Copy and Paste take it along with its connector. So do Group, New
   Symbol, Redefine Symbol and Duplicate Linked, and Hide and Lock hide and lock it with its connector. It counts
   as selected with its connector for Lock and Hide of the art that is not selected or of the art above. Make
-  Clipping Mask and Make
-  Opacity Mask clip and mask it with its connector, and a Repeat, a Repeater or an Envelope made of the connector
+  Clipping Mask and Make Opacity Mask clip and mask it with its connector, and a Repeat, a Repeater or an Envelope made of the connector
   has it too. So do the copies Step and Repeat makes, and the copy of a connector's row that Duplicate makes in the
   Layers panel. A Cut or a Delete with the Direct Selection tool removes it with its connector, and the copies
-  Replace with Top Object makes of a connector have it.
+  Replace with Top Object makes of a connector have it. A connector that Replace with Top Object replaces with a
+  labeled one takes its own label with it, and Replace with Shape copies the label of a connector in the shape.
+- In the art of a symbol, a pattern, a brush or an opacity mask, the label stays at its place on the route when
+  the route changes because a symbol in that art changed its size, and the waypoints go along when both ends move
+  alike, as on the layers.
+- The steps of a blend made with a label are ordinary type. The connector in an expanded step of a blend between
+  two groups keeps waypoints: between those of the two connectors when they have as many, otherwise those of the
+  nearer one.
 - It stays directly above its connector when the connector is arranged (Bring to Front, Bring Forward, Send
   Backward, Send to Back, Send to Current Layer), and Collect in New Layer moves it with its connector.
 - A command that puts other art in the place of the connector, such as Outline Stroke or Expand, leaves the label

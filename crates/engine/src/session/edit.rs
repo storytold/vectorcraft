@@ -149,6 +149,10 @@ pub(super) fn refresh_repeater_dependents(
         let rerouted = reroute_connectors_after_art(doc, selection)?;
         snapped |= rerouted.as_ref().is_some_and(|(_, snap)| *snap);
         let route_changed = rerouted.is_some();
+        if route_changed && doc.connectors {
+            // The labels of the connectors routed again here go with them in the same step.
+            cmd::connector::refresh_labels(None, doc, selection);
+        }
         let current = Arc::make_mut(doc);
         cmd::maskedit::discard_invalid_editor(current);
         wrap.refresh_layers(&laid_out, current)?;

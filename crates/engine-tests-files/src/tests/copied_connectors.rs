@@ -440,6 +440,36 @@ fn a_connector_between_two_matching_keys_is_attached_in_the_step() {
     assert_each_has_its_own(&found);
 }
 
+/// The connector in a step between two matching groups has its waypoint between those of the keys, so its
+/// route keeps its detour when it is found again.
+#[test]
+fn a_connector_in_a_step_has_its_waypoint_between_those_of_the_keys() {
+    let mut s = session();
+    let first = linked_objects(&mut s);
+    let (a, b) = (square(&mut s, 40.0, 340.0), square(&mut s, 240.0, 480.0));
+    let second = [a, b, connect(&mut s, a, b, "elbow")];
+    for (wire, y) in [(&first[2], 100), (&second[2], 400)] {
+        s.execute("connector.set", &json!({"id": wire, "route": "elbow", "waypoints": [[150, y]]})).unwrap();
+    }
+    let keys = [first, second].map(|ids| {
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].clone()
+    });
+    s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap();
+    let expanded = ids_of(&s.execute("object.blend.expand", &json!({})).unwrap());
+    let mut waypoints = vec![];
+    s.doc().unwrap().doc.node(expanded[0]).unwrap().walk(&mut |n| {
+        if n.extras().connector.is_some() {
+            waypoints.push(n.extras().connector_waypoints.clone());
+        }
+    });
+    assert_eq!(waypoints.len(), 3, "one connector in each key and one in the step: {waypoints:?}");
+    assert!(waypoints.iter().all(|kept| kept.len() == 1), "each keeps one waypoint: {waypoints:?}");
+    let mut ys: Vec<f64> = waypoints.iter().map(|kept| kept[0].y).collect();
+    ys.sort_by(f64::total_cmp);
+    assert!(ys[0] < ys[1] && ys[1] < ys[2], "that of the step lies between those of the keys: {ys:?}");
+}
+
 /// A blend between a clip group and a plain group copies the plain group into the step. Each
 /// connector stays attached to the squares in its own group.
 #[test]

@@ -674,7 +674,8 @@ pub fn nudge_with(cx: &ToolContext, key: u64, direction: Vec2, larger: bool, mod
     let (to, free) = (at + direction * step, Mods { alt: true, ..Mods::default() });
     let ended = matches!(drag.part, Part::End(_));
     let mut actions = drag.drag(cx, to, if ended { Mods::default() } else { free });
-    if ended && drag.target.is_some_and(|end| end.binding.is_some() && end.at.distance(to) >= end.at.distance(at)) {
+    // Without a place to go, as beside the shape its other end is attached to as a whole, it moves freely too.
+    if ended && drag.target.is_none_or(|end| end.binding.is_some() && end.at.distance(to) >= end.at.distance(at)) {
         drag.drag(cx, to, free);
     }
     let focus = match (drag.part, &drag.legs) {
@@ -1132,6 +1133,27 @@ mod tests {
         };
         assert_eq!(keyed(true).unwrap()["object"], json!(boxes[1]));
         assert!(keyed(false).unwrap().is_array(), "off, the moved end is a free point");
+    }
+
+    /// A free end a few points outside the shape that the other end is attached to as a whole moves by an arrow
+    /// key, as a free point: it is not held where it is because it may not attach to that shape.
+    #[test]
+    fn an_arrow_key_moves_a_free_end_beside_the_shape_the_other_end_is_attached_to() {
+        let (mut doc, selection, id, boxes) = joined();
+        let node = doc.node_mut(id).unwrap();
+        let start = Some(Binding { object: boxes[0], port: Port::Auto });
+        node.extras_mut().connector = Some(Connector { route: Route::Elbow, start, end: None, keep_copied_route: false, radius: None });
+        let beside = Point::new(163.0, 130.0);
+        node.path_data_mut().unwrap().subpaths[0].anchors.last_mut().unwrap().p = beside;
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let keyed = nudge(&ctx, part_key(0, Part::End(true)), Vec2::new(1.0, 0.0), false, Mods::default());
+        let end = keyed.actions.iter().find_map(|action| match action {
+            Action::Exec(_, params) => Some(params["end"].clone()),
+            _ => None,
+        });
+        let end = end.expect("the key moves the end");
+        assert!(end[0].as_f64().is_some_and(|x| x > beside.x) && end[1].as_f64() == Some(beside.y), "a free point further right: {end}");
     }
 
     /// The widget of a corner with a short leg stands nearer the corner than the radius the connector keeps, and

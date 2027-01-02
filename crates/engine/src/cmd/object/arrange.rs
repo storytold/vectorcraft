@@ -443,7 +443,7 @@ pub(super) fn lock(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     // A smart connector's label is locked with it. Ruler guides are not objects in paint order.
     let (objects, guides): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| d.node(*id).is_some());
-    let mut ids = crate::cmd::connector::with_labels_once(d, &objects);
+    let mut ids = crate::cmd::connector::with_labels_after(d, &objects);
     ids.extend(guides);
     // With every selected object already locked, the document and its undo history stay as they
     // are, and the objects are deselected.
@@ -577,7 +577,7 @@ pub(super) fn hide(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     // A smart connector's label is hidden with it. Ruler guides are not objects in paint order.
     let (objects, guides): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| d.node(*id).is_some());
-    let mut ids = crate::cmd::connector::with_labels_once(d, &objects);
+    let mut ids = crate::cmd::connector::with_labels_after(d, &objects);
     ids.extend(guides);
     // With every selected object already hidden, the document and its undo history stay as they
     // are, and the objects are deselected.

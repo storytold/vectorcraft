@@ -415,7 +415,7 @@ fn above(s: &mut Session, lock: bool) -> Result<Value> {
         None => selected_roots(s)?,
     };
     // The label of a selected smart connector counts as selected with it.
-    let roots = super::connector::with_labels_once(d, &roots);
+    let roots = super::connector::with_labels_after(d, &roots);
     let symbols = d.symbol_boxes();
     // `selected` holds each selected object's visual bounds, by layer (the isolated object in
     // isolation mode), with the index there of its ancestor directly inside it. Symbol instances
@@ -457,7 +457,7 @@ fn above(s: &mut Session, lock: bool) -> Result<Value> {
         }
     }
     // The label of a smart connector above is locked or hidden with it.
-    let hits: BTreeSet<NodeId> = super::connector::with_labels_once(d, &hits.iter().copied().collect::<Vec<_>>())
+    let hits: BTreeSet<NodeId> = super::connector::with_labels_after(d, &hits.iter().copied().collect::<Vec<_>>())
         .into_iter()
         .filter(|id| isolation.is_some() || !roots.contains(id))
         .collect();
@@ -583,7 +583,7 @@ fn unselected_art(s: &mut Session, lock: bool) -> Result<Value> {
     let guides_locked = s.menu.guides_locked;
     let st = s.doc()?;
     // The label of a selected smart connector counts as selected with it.
-    let roots = super::connector::with_labels_once(&st.doc, &roots);
+    let roots = super::connector::with_labels_after(&st.doc, &roots);
     let selection: Vec<NodeId> = match iso {
         Some(root) => st.selection.objects.iter().copied().filter(|id| super::inside_isolation(&st.doc, root, *id)).collect(),
         None => st.selection.objects.to_vec(),

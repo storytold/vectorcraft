@@ -149,6 +149,11 @@ fn restore_connector(source: &Node, copy: &mut Node, target: impl Fn(NodeId) -> 
         _ => connector.keep_copied_route || was_fully_bound,
     };
     copy.extras_mut().connector = Some(connector);
+    // A copy that was laid out without the connector, as a step of a blend is, takes its waypoints too.
+    let waypoints = &source.extras().connector_waypoints;
+    if copy.extras().connector_waypoints.is_empty() && !waypoints.is_empty() {
+        copy.extras_mut().connector_waypoints = waypoints.clone();
+    }
     true
 }
 

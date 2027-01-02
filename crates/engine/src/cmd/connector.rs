@@ -6,8 +6,8 @@ use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::connector::{
-    Attachment, Before, Binding, Connector, Label, MAX_WAYPOINTS, PLACED_ROUNDING, Route, Space, Targets, attach, elbow_through, ends, same_path,
-    waypoints_around, waypoints_reattached,
+    Attachment, Before, Binding, Connector, Label, MAX_WAYPOINTS, MovedRoutes, PLACED_ROUNDING, Route, Space, Targets, attach, elbow_through, ends,
+    same_path, waypoints_around, waypoints_reattached,
 };
 use vectorcraft_doc::dependencies::dependency_order;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
@@ -379,6 +379,20 @@ pub(crate) fn with_labels_read(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> 
     labels_once(doc, roots, false)
 }
 
+/// `roots` as they are and, after them, the editable label of each connector among them or inside one of them,
+/// each label once: for a command that locks or hides the objects one by one, or counts them as selected, where
+/// their order does not matter and a path of a compound path stays the object it is.
+pub(crate) fn with_labels_after(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    let mut all = with_labels(doc, roots);
+    let mut seen = std::collections::HashSet::new();
+    let mut at = 0;
+    all.retain(|id| {
+        at += 1;
+        at <= roots.len() || (seen.insert(*id) && doc.is_editable(*id))
+    });
+    all
+}
+
 fn labels_once(doc: &Document, roots: &[NodeId], editable: bool) -> Vec<NodeId> {
     let mut all = with_labels(doc, roots);
     let mut seen = std::collections::HashSet::new();
@@ -498,6 +512,37 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(label_id)
     })?;
     Ok(json!({"id": made, "created": true}))
+}
+
+/// Puts the labels in the stored art `nodes` of the connectors that have the new paths `routes` at their places
+/// on those, as [`refresh_labels`] keeps the labels on the layers. Stored art is not edited by hand, and a label
+/// does not keep where its text was put when it goes into a symbol, so each label takes the place along the
+/// route that it has kept.
+fn place_stored_labels(nodes: &mut [Arc<Node>], routes: &HashMap<NodeId, PathData>) {
+    fn place(slot: &mut Arc<Node>, routes: &HashMap<NodeId, PathData>) {
+        let mut any = false;
+        slot.walk(&mut |node| any |= node.extras().connector_label.is_some_and(|label| routes.contains_key(&label.connector)));
+        if !any {
+            return;
+        }
+        let node = Arc::make_mut(slot);
+        if let Some(label) = node.extras().connector_label
+            && let Some(route) = routes.get(&label.connector)
+            && let (Some(center), Some(position)) = (node.geometric_bounds().map(|bounds| bounds.center()), Label::position(node))
+        {
+            let by = label.center(route) - center;
+            node.extras_mut().connector_label = Some(Label { placed: position + by, ..label });
+            if let vectorcraft_doc::NodeKind::Text(t) = &mut node.kind {
+                t.xf = craft_geom::Affine::translate(by) * t.xf;
+            }
+        }
+        if let Some(children) = node.children_mut() {
+            children.iter_mut().for_each(|child| place(child, routes));
+        }
+    }
+    if !routes.is_empty() {
+        nodes.iter_mut().for_each(|node| place(node, routes));
+    }
 }
 
 /// Keeps each connector label at its place on its connector's route, in the same history step as the edit that
@@ -872,7 +917,7 @@ fn with_stored_routes(doc: &Document, wrap: &mut WrapRefreshBudget) -> Result<Op
         }
     }
     // [`refresh`] routes the connectors on the layers.
-    if let Some(layers) = with_routes(&next.layers, &HashMap::new(), pass, Some(&mut masks)) {
+    if let Some(layers) = with_routes(&next.layers, &MovedRoutes::default(), pass, Some(&mut masks)) {
         next.layers = layers;
         changed = true;
     }
@@ -938,7 +983,8 @@ fn rerouted_tree(art: &Arc<Node>, pass: Pass, masks: &mut ChangedMasks) -> Optio
 fn rerouted(roots: &[Arc<Node>], pass: Pass, masks: &mut ChangedMasks) -> Option<Vec<Arc<Node>>> {
     let space = pass.space;
     let mut found = Targets::new(&nodes_of(roots), space).moved_routes(None);
-    let mut next = with_routes(roots, &found.routes, pass, Some(masks))?;
+    let mut next = with_routes(roots, &found, pass, Some(masks))?;
+    place_stored_labels(&mut next, &found.routes);
     let mut was = roots.to_vec();
     // An object that was placed along a new route can turn about its port, which changes the routes there. When
     // one of those is a guide too, the objects on it are placed again.
@@ -947,7 +993,8 @@ fn rerouted(roots: &[Arc<Node>], pass: Pass, masks: &mut ChangedMasks) -> Option
             break;
         }
         let turned = Targets::new(&nodes_of(&next), space).moved_routes(Some(&Before::new(&nodes_of(&was), space, &found)));
-        let Some(routed) = with_routes(&next, &turned.routes, pass, None) else { break };
+        let Some(mut routed) = with_routes(&next, &turned, pass, None) else { break };
+        place_stored_labels(&mut routed, &turned.routes);
         was = std::mem::replace(&mut next, routed);
         found = turned;
     }
@@ -958,12 +1005,13 @@ fn nodes_of(roots: &[Arc<Node>]) -> Vec<&Node> {
     roots.iter().map(|root| &**root).collect()
 }
 
-/// `nodes` with the paths `routes` for the connectors of those ids, and with the connectors in their opacity
+/// `nodes` with the paths `moved.routes` for the connectors of those ids and the waypoints that went along, and with the connectors in their opacity
 /// masks routed again ([`rerouted`]), or left as they are without `masks`. The objects of an Objects on Path
 /// group whose path is one of those connectors follow it, and the result of a Shaper Group with one of them
 /// among its originals is made again. `None` when nothing changes.
-fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, pass: Pass, mut masks: Option<&mut ChangedMasks>) -> Option<Vec<Arc<Node>>> {
+fn with_routes(nodes: &[Arc<Node>], moved: &MovedRoutes, pass: Pass, mut masks: Option<&mut ChangedMasks>) -> Option<Vec<Arc<Node>>> {
     let space = pass.space;
+    let routes = &moved.routes;
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, node) in nodes.iter().enumerate() {
         let mut copy: Option<Node> = None;
@@ -973,6 +1021,9 @@ fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, pass: Pa
             let copy = copy.get_or_insert_with(|| (**node).clone());
             if let Some(connector) = copy.extras_mut().connector.as_mut() {
                 connector.keep_copied_route = false;
+            }
+            if let Some(waypoints) = moved.waypoints.get(&node.id) {
+                copy.extras_mut().connector_waypoints = waypoints.clone();
             }
             set_route(copy, route.clone());
         }
@@ -984,7 +1035,7 @@ fn with_routes(nodes: &[Arc<Node>], routes: &HashMap<NodeId, PathData>, pass: Pa
             mask.art = art;
         }
         if let Some(children) = node.children()
-            && let Some(children) = with_routes(children, routes, pass, masks.as_deref_mut())
+            && let Some(children) = with_routes(children, moved, pass, masks.as_deref_mut())
             && let Some(own) = copy.get_or_insert_with(|| (**node).clone()).children_mut()
         {
             *own = children;
@@ -2194,6 +2245,66 @@ mod tests {
         });
         assert!(wires.len() > 1, "the connector and its copy");
         assert!(wires.iter().all(|wire| labeled.contains(wire)), "each has a label: {wires:?} {labeled:?}");
+
+        // A labeled connector that is replaced with a copy of another takes its own label with it.
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (lower, old) = labeled_connector(&mut session);
+        let upper = session.execute("connector.create", &json!({"start": [20, 240], "end": [220, 300]})).unwrap()["id"].clone();
+        session.execute("connector.label", &json!({"id": upper, "text": "no"})).unwrap();
+        session.execute("select.set", &json!({"ids": [lower.0, upper]})).unwrap();
+        session.execute("addon.arrange.replace", &json!({})).unwrap();
+        let doc = &session.active().unwrap().doc;
+        let (mut wires, mut type_objects) = (0, 0);
+        doc.walk(|node| {
+            wires += usize::from(node.extras().connector.is_some());
+            type_objects += usize::from(matches!(node.kind, vectorcraft_doc::NodeKind::Text(_)));
+        });
+        assert!(doc.node(lower).is_none() && doc.node(old).is_none(), "the replaced connector and its label are gone");
+        assert_eq!(type_objects, wires, "each connector has one label and no other type is left");
+    }
+
+    /// Lock and Hide of the art that is not selected take a path of a compound path as the object it is when a
+    /// labeled connector is selected with it: the other path of the compound path is locked or hidden.
+    #[test]
+    fn a_path_of_a_compound_path_stays_selected_alone_beside_a_labeled_connector() {
+        for (command, labeled) in [("object.lock.unselected", true), ("object.lock.unselected", false)] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+            let [first, second] = [300, 400]
+                .map(|x| session.execute("shape.rectangle", &json!({"x": x, "y": 200, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap());
+            session.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+            session.execute("object.compoundPath.make", &json!({})).unwrap();
+            let wire = session.execute("connector.create", &json!({"start": [20, 40], "end": [220, 40]})).unwrap()["id"].clone();
+            if labeled {
+                session.execute("connector.label", &json!({"id": wire, "text": "yes"})).unwrap();
+            }
+            session.execute("select.set", &json!({"ids": [first, wire]})).unwrap();
+            session.execute(command, &json!({})).unwrap();
+            let doc = &session.active().unwrap().doc;
+            assert!(!doc.node(NodeId(first)).unwrap().locked, "labeled {labeled}: the selected path stays");
+            assert!(doc.node(NodeId(second)).unwrap().locked, "labeled {labeled}: the other path of the compound path is locked");
+        }
+    }
+
+    /// The steps of a blend between a connector's label and other type are type like any other: the connector
+    /// keeps the one label it has when the blend is expanded.
+    #[test]
+    fn the_steps_of_a_blend_with_a_label_are_no_labels() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let (wire, label) = labeled_connector(&mut session);
+        let other = session.execute("text.create", &json!({"x": 100, "y": 300, "text": "no", "size": 12})).unwrap()["id"].clone();
+        session.execute("select.set", &json!({"ids": [label.0, other]})).unwrap();
+        session.execute("object.blend.make", &json!({"steps": 3})).unwrap();
+        session.execute("object.blend.expand", &json!({})).unwrap();
+        let (mut labels, mut type_objects) = (0, 0);
+        session.active().unwrap().doc.walk(|node| {
+            labels += usize::from(node.extras().connector_label.is_some_and(|label| label.connector == wire));
+            type_objects += usize::from(matches!(node.kind, vectorcraft_doc::NodeKind::Text(_)));
+        });
+        assert!(type_objects > 2, "the blend is expanded to its steps: {type_objects}");
+        assert!(labels <= 1, "the steps are not labels of the connector: {labels}");
     }
 
     /// Outline Stroke and Expand put other art in the place of a connector: its label stays, as ordinary type.

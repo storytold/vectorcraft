@@ -492,7 +492,16 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The copies of the top object are the result; their labels are not selected with them.
         let out: Vec<NodeId> = items.iter().filter_map(|(_, c)| c.first().map(|n| n.id)).collect();
+        // A replaced connector's label goes with it where its copy brings a label of its own.
+        let replaced: Vec<NodeId> = xfs.iter().map(|(id, _)| *id).collect();
+        let old_labels: Vec<NodeId> =
+            if !keep && parts.len() > 1 { crate::cmd::connector::with_labels(d, &replaced).split_off(replaced.len()) } else { vec![] };
         d.insert_beside(items, !keep)?;
+        for label in old_labels {
+            if d.node(label).is_some() {
+                d.remove(label)?;
+            }
+        }
         refresh_bounds_of(d, &out);
         sel.set(out.iter().copied());
         Ok(out)

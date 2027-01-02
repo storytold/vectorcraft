@@ -674,7 +674,12 @@ pub(crate) fn sync_text_layout(
             } else {
                 text.transform_type_path_paint(inv, &false.into());
             }
-            text.xf = stored_text.xf;
+            // A connector's label that went to its place on a new route moves as far in the symbol.
+            text.xf = if edited.extras().connector_label.is_some() && old_text.xf != text.xf {
+                inv * text.xf * old_text.xf.inverse() * inv.inverse() * stored_text.xf
+            } else {
+                stored_text.xf
+            };
             if text.wrap != stored_text.wrap {
                 text.wrap.clone_from(&stored_text.wrap);
                 super::typecmd::refresh_bounds(&mut text);
@@ -684,6 +689,15 @@ pub(crate) fn sync_text_layout(
                 node.kind = NodeKind::Text(text);
                 copy = Some(node);
             }
+        }
+        if let (Some(kept), Some(was), Some(label)) = (stored.extras().connector_label, old.extras().connector_label, edited.extras().connector_label)
+            && was != label
+        {
+            // The editor's copy names the editor's copy of the connector: the label in the symbol keeps its own.
+            let node = copy.get_or_insert_with(|| (**stored).clone());
+            let offset = inv * (craft_geom::Point::ZERO + label.offset) - inv * craft_geom::Point::ZERO;
+            let placed = vectorcraft_doc::connector::Label::position(node).unwrap_or(kept.placed);
+            node.extras_mut().connector_label = Some(vectorcraft_doc::connector::Label { connector: kept.connector, at: label.at, offset, placed });
         }
         if old.extras().connector.is_some()
             && let (Some(old_path), Some(path)) = (old.path_data(), edited.path_data())
