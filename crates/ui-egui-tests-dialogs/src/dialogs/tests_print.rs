@@ -1888,20 +1888,21 @@ impl PrintService for CopiesAtSetup {
 }
 
 /// Unsaved changes have their recovery copy before a driver's dialog opens that holds the app until it is closed. Without
-/// changes, or when Setup… does not hold the app, no copy is written.
+/// changes, with Data Recovery turned off, or when Setup… does not hold the app, no copy is written.
 #[test]
 fn setup_that_holds_the_app_opens_after_the_recovery_copies_are_written() {
-    for (holds_the_app, edited, copies) in [(true, true, 1), (true, false, 0), (false, true, 0)] {
+    for (holds_the_app, edited, recovers, copies) in [(true, true, true, 1), (true, false, true, 0), (true, true, false, 0), (false, true, true, 0)] {
         let (store, seen) = (std::sync::Arc::default(), Rc::new(Cell::new(None)));
         let service = CopiesAtSetup { store: std::sync::Arc::clone(&store), holds_the_app, seen: seen.clone() };
         let mut app = VectorcraftApp::new(Session::new(), Services { print: Some(Box::new(service)), ..Default::default() });
         app.session.recovery.set_store(store);
+        app.session.prefs.autosave_recovery = recovers;
         app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
         if edited {
             app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
         }
         app.run("print.printerSetup", json!({})).unwrap();
-        assert_eq!(seen.get(), Some(copies), "holds the app: {holds_the_app}, edited: {edited}");
+        assert_eq!(seen.get(), Some(copies), "holds the app: {holds_the_app}, edited: {edited}, recovers: {recovers}");
     }
 }
 

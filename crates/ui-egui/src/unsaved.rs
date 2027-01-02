@@ -624,9 +624,10 @@ fn copy_with_drafts(app: &mut VectorcraftApp, one_limit: bool) {
 
 /// Writes recovery copies of the unsaved changes before a system dialog opens that holds the app until it is closed. No
 /// frame runs meanwhile, so [`VectorcraftApp::session_ends`] can't write them when the session ends then. SVG Source
-/// drafts stay as they are and are not in the copies.
+/// drafts stay as they are and are not in the copies. With Data Recovery turned off in the preferences it writes none, as
+/// periodic saving does.
 pub(crate) fn copy_before_dialog(app: &mut VectorcraftApp) {
-    if any_dirty(app) {
+    if app.session.prefs.autosave_recovery && any_dirty(app) {
         copy_changes(app, &mut copy_wait());
     }
 }

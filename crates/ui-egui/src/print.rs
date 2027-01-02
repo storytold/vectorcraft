@@ -284,7 +284,8 @@ pub trait PrintService {
         Err("there are no printer settings to open here".into())
     }
     /// Whether [`PrintService::setup`] can show a dialog that holds the app until it is closed (a Windows driver's own
-    /// dialog). Recovery copies of the unsaved changes are then written before it opens.
+    /// dialog). Recovery copies of the unsaved changes are then written before it opens, unless Data Recovery is turned
+    /// off in the preferences.
     fn setup_holds_the_app(&self) -> bool {
         false
     }

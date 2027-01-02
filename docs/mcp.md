@@ -26097,7 +26097,7 @@ next start offers the last earlier copy, if there is one. When an installer asks
 the app writes the copies in the same way, which makes a valid SVG Source draft an undo step, and asks as usual when its
 window is closed. In both cases a plug-in that is changing the documents through commands is canceled first, and what it
 changed is taken back. On Windows the app can't write copies while the printer driver's dialog (`print.printerSetup`) is
-open, so it writes them before the dialog opens, without SVG Source drafts. On macOS and Linux, when the folder of a saved file
+open, so while `autosaveRecovery` is on it writes them before the dialog opens, without SVG Source drafts. On macOS and Linux, when the folder of a saved file
 does not answer within two seconds, the save succeeds and the copy that the document has stays until that folder has been
 flushed to the disk, also after the document is closed or the app quits. The save does not make a copy: a document that was saved before the app started its
 first copy has none to keep. Changes made after such a save go into another copy beside the kept one. That copy goes when
