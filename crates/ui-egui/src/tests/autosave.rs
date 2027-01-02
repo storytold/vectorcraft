@@ -468,6 +468,28 @@ fn an_automatic_save_asks_before_it_replaces_a_data_file() {
     assert_eq!((questions, replaced, dirty(&app)), (0, true, false), "File › Save: (questions, file replaced, unsaved)");
 }
 
+/// The timer also asks when a command writes the data file while the automatic save compares the drawing.
+#[test]
+fn an_automatic_save_asks_about_a_data_file_written_while_it_compares() {
+    let d = dir("data-file-meanwhile");
+    let (path, mut app) = saved_then_changed(&d, "a.vectorcraft");
+    app.session.prefs.save_to_file_automatically = true;
+    app.session.prefs.save_to_file_interval = 1;
+    tick(&mut app, 0.0);
+    app.saves.hold_answers = true;
+    autosave::frame(&mut app, 60.0);
+    let comparing = io::save::checks_pending(&app);
+    app.run("prefs.export", json!({"path": path})).unwrap();
+    let data = std::fs::read(&path).unwrap();
+    io::save::wait_for_checks(&mut app);
+    background::wait_all(&mut app);
+    let questions = super::picks::open_dialogs(&app).len();
+    let kept = std::fs::read(&path).unwrap() == data;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(comparing, "the automatic save compares the file");
+    assert_eq!((questions, kept, dirty(&app)), (1, true, true), "(questions, data file kept, unsaved)");
+}
+
 #[test]
 fn a_question_canceled_on_file_save_is_not_asked_again_by_the_timer() {
     let d = dir("changed-canceled-save");

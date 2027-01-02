@@ -1555,6 +1555,33 @@ fn runs_that_merge_leave_the_picked_stop_of_the_others_as_it_was() {
     assert!(merges(&at(3), &removed), "the run has no stop at that index now");
 }
 
+/// A run whose picked stop takes the color that the run before it has becomes part of that run in a preview, also when no
+/// stop of the run before it goes with the picker's. Another opacity of that stop, another look or offset of another
+/// stop, and an edit beside the picker are no such merge.
+#[test]
+fn a_recolored_run_merges_into_a_run_before_it_without_a_picked_stop() {
+    let look = |offset, hex: &str| StopLook { offset, paint: (Color::from_hex(hex).unwrap(), 1.0, None, 1.0, None), recolors: false };
+    let before = [look(0.0, "#ffffff"), look(0.5, "#00ffff"), look(1.0, "#000000")];
+    let recolored = [look(0.0, "#ffffff"), look(0.5, "#ff0000"), look(1.0, "#000000")];
+    let changed = |change: fn(&mut [StopLook])| {
+        let mut stops = recolored.clone();
+        change(&mut stops);
+        stops
+    };
+    for (what, opened, previewed, replaced) in [
+        ("the picked stop takes the color", recolored.clone(), true, false),
+        ("an edit beside the picker", recolored.clone(), false, true),
+        ("the picked stop has another opacity", changed(|stops| stops[1].paint.1 = 0.5), true, true),
+        ("another stop has another color", changed(|stops| stops[2].paint.0 = Color::WHITE), true, true),
+        ("another stop has another offset", changed(|stops| stops[2].offset = 0.75), true, true),
+    ] {
+        let run = |start| (NodeId(7), start);
+        let then = BTreeMap::from([(run(0), before.to_vec()), (run(2), flag_stop(&opened, 1))]);
+        let now = BTreeMap::from([(run(0), before.to_vec())]);
+        assert_eq!(stop_runs_replaced(&then, &now, previewed), replaced, "{what}");
+    }
+}
+
 #[test]
 fn a_gradient_picker_opened_on_characters_recolors_only_them() {
     let (mut app, ctx) = app();

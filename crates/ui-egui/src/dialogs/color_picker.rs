@@ -1999,7 +1999,7 @@ fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook
         opened = with_flags_of(then, now);
         &opened
     };
-    let kept = then.iter().filter(|(start, before)| now.contains_key(*start) || !merged_by_color(before, run_at(now, **start)));
+    let kept = then.iter().filter(|(start, before)| now.contains_key(*start) || !merged_by_color(before, run_at(now, **start), previewed));
     runs_replaced(&kept.map(|(start, before)| (*start, before.clone())).collect(), now, stop_replaced)
 }
 
@@ -2014,13 +2014,15 @@ fn with_flags_of(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) ->
 }
 
 /// Whether a run with the stops `then` looks like `now`, the run that it is now part of, once its flagged stop takes the color
-/// of the flagged stop of `now`. The two flagged stops can have different indices.
-fn merged_by_color(then: &[StopLook], now: &[StopLook]) -> bool {
+/// of the flagged stop of `now`. The two flagged stops can have different indices. In a run `now` without a flagged stop,
+/// the stop at the index of the one that `then` flags has the picker's color when the runs are `previewed`
+/// ([`stop_runs_replaced`]).
+fn merged_by_color(then: &[StopLook], now: &[StopLook], previewed: bool) -> bool {
     let picked = now.iter().find(|stop| stop.recolors).map(|stop| &stop.paint);
     then.len() == now.len()
         && then.iter().zip(now).all(|(old, new)| {
             let mut paint = old.paint.clone();
-            if let Some(picked) = picked.filter(|_| old.recolors) {
+            if let Some(picked) = picked.or(previewed.then_some(&new.paint)).filter(|_| old.recolors) {
                 paint = picked.clone();
                 // The edit of the color keeps the opacity of each stop.
                 paint.1 = old.paint.1;

@@ -1861,6 +1861,70 @@ mod tests {
         }
     }
 
+    /// A Repeat is measured without the steps that a blend in it moves along a spine, and an envelope by its
+    /// surface, past which it draws content outside the box that it maps from. An image in such an object, or
+    /// under a clipping path of one, shows in a clip that meets only what is drawn past the box. In an object
+    /// that draws inside its box it does not show there.
+    #[test]
+    fn an_image_shows_where_a_live_object_draws_past_its_measured_box() {
+        // Two keys on the ends of a spine that goes to x = 200 and back, with one step at its far point.
+        let blend = |key: &Node, on_spine: bool| {
+            let ends = [Point::new(1.0, 1.0), Point::new(200.0, 1.0), Point::new(1.0, 1.0)];
+            let spine = on_spine.then(|| PathData::single(SubPath::polyline(&ends, false)));
+            let spec = crate::BlendSpec { spine, spacing: crate::BlendSpacing::Steps(1), ..Default::default() };
+            let drawn = crate::blend::blend_expand(&[Arc::new(key.clone()), Arc::new(key.clone())], &spec);
+            let end = drawn.iter().filter_map(Node::geometric_bounds).map(|b| b.x1).fold(0.0, f64::max);
+            assert_eq!(end > 200.5, on_spine, "the step ends at {end}");
+            Node::new(NodeId(41), NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key.clone())], spec: Box::new(spec) })
+        };
+        let repeat = |art: Node| {
+            let mut one = crate::RepeatSpec::grid(vec![Arc::new(art)], 20.0, 20.0);
+            let crate::RepeatKind::Grid { rows, cols, .. } = &mut one.kind else { panic!("expected a grid") };
+            (*rows, *cols) = (1, 1);
+            Node::new(NodeId(42), NodeKind::Repeat(one))
+        };
+        // The envelope puts the left half of its content on its surface, which ends at x = 200, when half the
+        // width of the content is taken from the box that it maps from, and the right half past it.
+        let d = Document::new(400.0, 400.0);
+        let envelope = |art: Node, right: f64| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 0.0, 200.0, 50.0));
+            let options = crate::live::EnvelopeOptions { bounds_shift: [0.0, 0.0, 0.0, right], ..Default::default() };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(art)],
+                kind: Box::new(crate::EnvelopeKind::top_object(shape)),
+                fidelity: 50.0,
+                editing: false,
+                options,
+                frame: Box::new(Affine::IDENTITY),
+            };
+            let n = Node::new(NodeId(43), kind);
+            let end = n.reach_bounds_with(&d.symbol_boxes()).unwrap().x1;
+            assert_eq!(end > 250.0, right < 0.0, "the envelope draws to {end}");
+            n
+        };
+        // The clip begins at 200.5, and the image under each of the clipping paths lies in it.
+        let under = |area: Node| {
+            let mut image = picture(44);
+            image.transform(Affine::translate((201.5, 0.0)), true);
+            Node::new(NodeId(45), NodeKind::Group { children: vec![Arc::new(area), Arc::new(image)], clip: true })
+        };
+        let shape = Node::path(NodeId(40), PathData::new(vec![triangle(0.0, true)]), filled());
+        for (past, right) in [(true, -0.5), (false, 0.0)] {
+            for (what, art) in [
+                ("a blend in a Repeat", repeat(blend(&picture(40), past))),
+                ("a blend in a group in a Repeat", repeat(Node::group(NodeId(46), vec![Arc::new(blend(&picture(40), past))]))),
+                ("an envelope", envelope(picture(40), right)),
+                ("an envelope in a Repeat", repeat(envelope(picture(40), right))),
+                ("a clipping path of a blend in a Repeat", under(repeat(blend(&shape, past)))),
+                ("a clipping path of an envelope", under(envelope(shape.clone(), right))),
+            ] {
+                let bounds = art.clipping_path().map_or_else(|| art.geometric_bounds(), |path| path.geometric_bounds());
+                assert!(bounds.is_some_and(|b| b.x1 <= 200.0 + 1e-6), "{what}: {bounds:?}");
+                assert_eq!(clipped(50, 200.5, art).shows_image_in(Some(&d)).shows, past, "{what}, drawn past its box: {past}");
+            }
+        }
+    }
+
     /// Effects can move the region of a clipping path in a live object past the box of that object, and the
     /// letters of type can lie past theirs. An image under such a path counts as shown in a clip beside the box,
     /// and not in two clips that do not meet. Under a path without visible effects it does not show there.

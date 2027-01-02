@@ -10568,6 +10568,12 @@ pub fn blend_layout_line(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<PathDat
     layout_spine(keys, spec).map(|(path, _)| path)
 }
 
+/// Can a blend of `spec` move its keys and steps along a spine or turn them to it, past the box of its keys
+/// and its spine ([`rail_reach`])?
+pub(crate) fn moves_keys(spec: &BlendSpec) -> bool {
+    stored_spine(spec).is_some() || spec.orientation == BlendOrientation::AlignToPath
+}
+
 /// The spine `spec` stores, unless the blend was made without one.
 fn stored_spine(spec: &BlendSpec) -> Option<&PathData> {
     spec.spine.as_ref().filter(|_| !spec.no_spine)
@@ -11448,7 +11454,7 @@ pub fn blend_key_transforms(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<Affine>
 /// spine it is moved to, and so does its own centre, which it turns about. `None` when nothing
 /// moves.
 pub(crate) fn rail_reach(keys: &[Arc<Node>], spec: &BlendSpec, symbols: Option<&crate::SymbolBoxes>) -> Option<Rect> {
-    if stored_spine(spec).is_none() && spec.orientation != BlendOrientation::AlignToPath {
+    if !moves_keys(spec) {
         return None;
     }
     let spine = layout_spine(keys, spec)?.0.bounds()?;

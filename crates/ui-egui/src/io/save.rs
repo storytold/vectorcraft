@@ -1473,12 +1473,19 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 /// `step`, the answer of document `uid`'s comparison `check`, or the step of a new comparison when the answer is about an
-/// older version of the file: the app wrote a copy over it meanwhile, or the save would write over a file that changed
-/// since the comparison started.
+/// older version of the file: the app wrote a copy over it meanwhile, the save would write over a file that changed since
+/// the comparison started, or the app wrote a data file since then that the save replaces without a question
+/// ([`replaceable_data_file`]).
 fn settled(app: &mut VectorcraftApp, uid: u64, check: Option<Checking>, step: SaveStep<SaveKey>) -> SaveStep<SaveKey> {
     let Some(check) = check else { return step };
-    let changed = matches!(&step, SaveStep::Write { path, .. }
-        if app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path)));
+    let since = |path: &Path| app.saves.done.get(&uid).is_some_and(|done| changed_since_compared(&done.compared, path));
+    let changed = match &step {
+        SaveStep::Write { path, .. } => since(path),
+        SaveStep::AskChangedOnDisk { path, .. } => {
+            since(path) && replaceable_data_file(app, uid, SaveTarget::InPlace, crate::autosave::saving(app, uid)).is_some()
+        }
+        _ => false,
+    };
     if !check.copied && !changed {
         return step;
     }
@@ -1496,16 +1503,28 @@ fn changed_since_compared(compared: &OwnVersion, path: &Path) -> bool {
     compared.stamp != FileStamp::at(path)
 }
 
+/// What the file of document `uid` holds when that is a data file that the app wrote over the drawing and a save to
+/// `target` replaces it without a question. A save in place that the person asks for does. An `automatic` save asks
+/// before it replaces that file.
+#[cfg(not(target_arch = "wasm32"))]
+fn replaceable_data_file(app: &VectorcraftApp, uid: u64, target: SaveTarget, automatic: bool) -> Option<Arc<Vec<u8>>> {
+    if target != SaveTarget::InPlace || automatic {
+        return None;
+    }
+    app.session.documents().iter().find(|d| d.uid == uid)?.data_file_contents().map(Arc::new)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 /// Compares document `uid`'s file again before `write`, a [`SaveStep::Write`] of it that has not started, with the version
-/// the app last read or wrote now → the step that comparison gives. Any other step is given back. `started` is when the
-/// save's first comparison started.
+/// the app last read or wrote now, a data file included ([`replaceable_data_file`]) → the step that comparison gives.
+/// Any other step is given back. `started` is when the save's first comparison started.
 fn compare_again(app: &mut VectorcraftApp, uid: u64, write: SaveStep<SaveKey>, started: f64) -> SaveStep<SaveKey> {
     let SaveStep::Write { path, target, file_type, .. } = &write else { return write };
     let Some(done) = app.saves.done.get_mut(&uid) else { return write };
     let (path, target) = (path.clone(), *target);
-    let document = done.document.clone();
+    let mut document = done.document.clone();
     done.compared = OwnVersion::at(&path);
+    document.saved = replaceable_data_file(app, uid, target, crate::autosave::saving(app, uid));
     let compare = compare_for(Some(&path.to_string_lossy()));
     // A file named in the save panel is given to the flow as that panel's answer, so no panel opens.
     let picked = ScriptedFiles::answering([Picked::Saved { path: path.clone(), file_type: *file_type }]);
@@ -1841,11 +1860,8 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     // A Save whose plan names no file asks where to save, as Save As does: a converted or recovered
     // document, or one saved in another format, keeps the file it was read from (#11305).
     let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
-    // A data file that the app wrote over the drawing is no change by another app for a save in place that the person
-    // asks for. An automatic save asks before it replaces that file. The watcher goes on with the drawing's version,
-    // so a close does not take the data file for the drawing.
-    let in_place = target == SaveTarget::InPlace && !crate::autosave::is_starting(app);
-    let saved = if in_place { st.data_file_contents().map(Arc::new) } else { None };
+    // The watcher goes on with the drawing's version, so a close does not take the data file for the drawing.
+    let saved = replaceable_data_file(app, uid, target, crate::autosave::is_starting(app));
     let document = SaveDocument {
         key: save_key(uid),
         name: s.name.clone(),

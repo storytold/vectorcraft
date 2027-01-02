@@ -1784,27 +1784,70 @@ fn outline_overlap(piece: &Node) -> Option<ImageCell> {
     Some(ImageCell { overlap, corners: corners.map(|corner| (corner, im.xf * size * corner)) })
 }
 
+/// The two corners that a side of a cell joins, each as its place in the image in millionths of the image's size.
+type CellSide = [[i64; 2]; 2];
+
+/// Where the image of a piece puts the two ends of a side of its cell.
+type SideEnds = [craft_geom::Point; 2];
+
+impl ImageCell {
+    /// The three sides of the cell. The ends of each have the order of its corners.
+    fn sides(&self) -> [(CellSide, SideEnds); 3] {
+        let key = |corner: craft_geom::Point| [corner.x, corner.y].map(|v| (v * 1e6).round() as i64);
+        [(0, 1), (1, 2), (2, 0)].map(|(from, to)| {
+            let mut side = [self.corners[from], self.corners[to]];
+            side.sort_unstable_by_key(|(corner, _)| key(*corner));
+            (side.map(|(corner, _)| key(corner)), side.map(|(_, place)| place))
+        })
+    }
+}
+
+/// Sides of cells in squares by the places of both of their ends.
+struct PlacedSides {
+    /// The width of a square, in points: more than twice as far as two sides that meet are apart.
+    width: f64,
+    squares: HashMap<(CellSide, [i64; 4]), Vec<SideEnds>>,
+}
+
+impl PlacedSides {
+    /// For sides that meet when they are at most `apart` points from each other.
+    fn new(apart: f64) -> Self {
+        /// The least width of a square, in points.
+        const LEAST: f64 = 1e-6;
+        Self { width: (3.0 * apart).max(LEAST), squares: HashMap::new() }
+    }
+
+    /// The square of `ends`, and the step to the next square on the nearer side in each direction.
+    fn square(&self, ends: SideEnds) -> ([i64; 4], [i64; 4]) {
+        let at = [ends[0].x, ends[0].y, ends[1].x, ends[1].y].map(|v| v / self.width);
+        (at.map(|v| v.floor() as i64), at.map(|v| if v - v.floor() < 0.5 { -1 } else { 1 }))
+    }
+
+    fn add(&mut self, side: CellSide, ends: SideEnds) {
+        self.squares.entry((side, self.square(ends).0)).or_default().push(ends);
+    }
+
+    /// The places of `side` in the squares that hold all those that meet `ends`.
+    fn near(&self, side: CellSide, ends: SideEnds) -> impl Iterator<Item = &SideEnds> {
+        let (own, step) = self.square(ends);
+        (0..16_u32).flat_map(move |next| {
+            let square = std::array::from_fn(|i| if (next >> i) & 1 == 1 { own[i].saturating_add(step[i]) } else { own[i] });
+            self.squares.get(&(side, square)).into_iter().flatten()
+        })
+    }
+}
+
 /// Do two of `cells`, those of pieces of one image, have a side in common that their images put in one place,
 /// at most `apart` points from each other? Copies of a mesh have the same sides in other places.
 fn cells_meet<'a>(cells: impl Iterator<Item = &'a ImageCell>, apart: f64) -> bool {
-    /// The place of a corner in the image, in millionths of its size.
-    fn key(corner: craft_geom::Point) -> [i64; 2] {
-        [corner.x, corner.y].map(|v| (v * 1e6).round() as i64)
-    }
-    let mut sides: Vec<([[i64; 2]; 2], [craft_geom::Point; 2])> = vec![];
-    for cell in cells {
-        for (from, to) in [(0, 1), (1, 2), (2, 0)] {
-            let mut side = [cell.corners[from], cell.corners[to]];
-            side.sort_unstable_by_key(|(corner, _)| key(*corner));
-            sides.push((side.map(|(corner, _)| key(corner)), side.map(|(_, place)| place)));
+    let mut placed = PlacedSides::new(apart);
+    for (side, ends) in cells.flat_map(ImageCell::sides).filter(|(_, ends)| ends.iter().all(|end| end.is_finite())) {
+        if placed.near(side, ends).any(|other| ends.iter().zip(other).all(|(a, b)| a.distance(*b) <= apart)) {
+            return true;
         }
+        placed.add(side, ends);
     }
-    // The places of one side follow one another from left to right.
-    sides.sort_unstable_by(|(a, at), (b, bt)| a.cmp(b).then(at[0].x.total_cmp(&bt[0].x)).then(at[0].y.total_cmp(&bt[0].y)));
-    sides.iter().enumerate().any(|(i, (side, at))| {
-        let mut next = sides[i + 1..].iter().take_while(|(other, to)| other == side && to[0].x - at[0].x <= apart);
-        next.any(|(_, to)| at.iter().zip(to).all(|(a, b)| a.distance(*b) <= apart))
-    })
+    false
 }
 
 /// Whether the object has a visible effect of its own or on a fill or stroke.
@@ -2858,6 +2901,38 @@ mod warp_tests {
             let mut want = vec![true; group.len()];
             (want[0], want[at]) = (false, false);
             assert_eq!(images_reach_outlines(&group.iter().collect::<Vec<_>>()), want, "{narrow} and {wide} copies");
+        }
+    }
+
+    /// A side of a cell is compared only with the places of that side close to it, also among copies that lie
+    /// above one another or turn about one corner. Two cells meet up to the given distance, wherever the squares
+    /// that the sides are found by begin.
+    #[test]
+    fn sides_of_cells_are_compared_with_those_close_to_them() {
+        const APART: f64 = 0.05;
+        let cell = |xf: Affine| {
+            let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)].map(Point::from);
+            ImageCell { overlap: 5.0, corners: corners.map(|corner| (corner, xf * (corner.to_vec2() * 100.0).to_point())) }
+        };
+        let above: Vec<ImageCell> = (0..300).map(|i| cell(Affine::translate((0.0, 200.0 * f64::from(i))))).collect();
+        let turned: Vec<ImageCell> = (0..300).map(|i| cell(Affine::rotate(0.02 * f64::from(i)))).collect();
+        for (what, cells) in [("above one another", above), ("turned about a corner", turned)] {
+            let mut placed = PlacedSides::new(APART);
+            let mut compared = 0;
+            for (side, ends) in cells.iter().flat_map(ImageCell::sides) {
+                compared += placed.near(side, ends).count();
+                placed.add(side, ends);
+            }
+            assert_eq!(compared, 0, "{what}");
+            assert!(!cells_meet(cells.iter(), APART), "{what}");
+        }
+        for start in [-0.15, -0.07, 0.0, 0.01, 0.07, 0.08, 0.14] {
+            for (moved, meet) in [(0.0, true), (0.049, true), (-0.049, true), (0.051, false), (-0.051, false)] {
+                for along in [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)] {
+                    let cells = [start, start + moved].map(|by| cell(Affine::translate(along * by)));
+                    assert_eq!(cells_meet(cells.iter(), APART), meet, "from {start} by {moved} along {along:?}");
+                }
+            }
         }
     }
 
