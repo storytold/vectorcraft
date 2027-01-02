@@ -820,11 +820,14 @@ fn copies_of_a_closed_path_that_an_effect_opens_each_have_the_arrowhead() {
     let n = arrow_with_own_effects(true, vec![copying(), split_at("corner"), copying()]);
     let found = vectorcraft_doc::live::with_placement_work_limiting_copies(&mut 1, || (has_transform_art(&n), 0));
     assert_eq!(found, Some((true, 0)));
-    // Outline Stroke outlines the stroke it is on. Only round joins have smooth anchors to cut at.
+    // Outline Stroke outlines the stroke it is on. Only round joins have smooth anchors to cut at, and only on
+    // the outer contour of the outline: the inner one stays closed. An end arrowhead goes on the last contour
+    // and a start arrowhead on the first, so the stroke has both.
     let outline = Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true };
     for (join, opens) in [(LineJoin::Round, true), (LineJoin::Miter, false)] {
         let mut n = arrow_with_own_effects(true, vec![outline.clone(), split_at("smooth"), copying()]);
-        n.appearance.stroke_mut().unwrap().join = join;
+        let s = n.appearance.stroke_mut().unwrap();
+        (s.join, s.start_arrow) = (join, Some(Arrowhead::Triangle));
         n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)));
         assert_eq!(has_transform_art(&n), opens, "{join:?} under a stroke with miter joins");
     }
