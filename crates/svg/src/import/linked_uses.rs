@@ -1041,7 +1041,8 @@ impl<'o> Art<'o> {
             return None;
         }
         let unpacked = self.before.read.unpacked.load(Ordering::Relaxed);
-        let text = if is_own { Cow::Borrowed(self.text) } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
+        let crate::SvgText { text, warning } =
+            if is_own { Cow::Borrowed(self.text).into() } else { crate::text_within(&bytes, &self.before.read.unpacked).ok()? };
         let unpacked = self.before.read.unpacked.load(Ordering::Relaxed).saturating_sub(unpacked);
         if is_unpacked_first {
             chunks::add_unpacked(&text);
@@ -1078,7 +1079,7 @@ impl<'o> Art<'o> {
         self.before.read.text = self.before.read.text.saturating_add(more);
         let checked = self.before.read.text.max(peak.min(chunks::most(MAX_NESTED_SVG_TEXT)));
         chunks::fits(checked, MAX_NESTED_SVG_TEXT, growth).ok()?;
-        let new: Vec<String> = warnings.into_iter().filter(|w| !self.before.warnings.contains(w)).collect();
+        let new: Vec<String> = warnings.into_iter().chain(warning).filter(|w| !self.before.warnings.contains(w)).collect();
         self.before.warnings.extend(new);
         self.before.unread.extend(&unread);
         // When the path of the imported SVG isn't known, only its folder and text are.

@@ -11,6 +11,7 @@ pub(super) const APPROXIMATED_FILTER: &str = "approximated: the document draws i
 /// changed. Writing the document over the file loses that.
 const LOSSES: &[&str] = &[
     "left out",
+    crate::read::REPLACED_BYTES,
     "a placeholder keeps its place until it is relinked",
     "images can't be shown: ",
     files::EXTRA_CHANNELS,
@@ -61,7 +62,7 @@ pub(super) fn loses(note: &str) -> Option<bool> {
     if note.ends_with(SPLIT_TEXT_END) && (note.starts_with("a text: imported as ") || note.starts_with("text '")) {
         return Some(false);
     }
-    LOSSES.iter().any(|part| note.contains(part)).then_some(true)
+    (vectorcraft_doc::BeyondCanvas::is_removal(note) || LOSSES.iter().any(|part| note.contains(part))).then_some(true)
 }
 
 /// Does the import warning `note` say that the SVG has something the document doesn't, so that
@@ -94,6 +95,21 @@ mod tests {
         }
         assert!(is_loss(&vectorcraft_doc::depth::merged_note()));
         assert!(is_loss(&vectorcraft_doc::depth::symbols_note()));
+    }
+
+    #[test]
+    fn a_page_or_guide_removed_beyond_the_canvas_is_a_loss() {
+        let page = r#"<i:page xmlns:i="http://www.inkscape.org/namespaces/inkscape" x="3000000000" width="100" height="100"/>"#;
+        let guide = concat!(
+            r#"<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">"#,
+            r#"<vc:guide orientation="vertical" position="3000000000"/>"#,
+            "</vc:settings></metadata>",
+        );
+        for (body, kind) in [(page, "artboard"), (guide, "guide")] {
+            let notes = warnings(body);
+            let note = notes.iter().find(|n| n.contains(kind) && vectorcraft_doc::BeyondCanvas::is_removal(n));
+            assert!(note.is_some_and(|n| is_loss(n)), "{kind}: {notes:?}");
+        }
     }
 
     #[test]

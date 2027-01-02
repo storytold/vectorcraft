@@ -67,6 +67,7 @@ mod selection_commands;
 mod several_handles;
 mod shared_points;
 mod stroke_visibility;
+mod svg_encoding;
 mod text_stroke_scale;
 mod three_d_light_color;
 mod type_over_artboard_edge;

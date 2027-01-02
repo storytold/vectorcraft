@@ -513,7 +513,9 @@ fn ask_import(app: &mut VectorcraftApp, source: Option<Arc<Opening>>) -> Value {
             };
             let r = app.run("svgFilter.import", params)?;
             let added = r["added"].as_array().map_or(0, Vec::len);
-            app.status(crate::i18n::msg_n(added as u64, "Imported {n} SVG filter", "Imported {n} SVG filters", &[]));
+            let imported = crate::i18n::msg_n(added as u64, "Imported {n} SVG filter", "Imported {n} SVG filters", &[]);
+            let warnings = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            app.status_with_command_warnings(&std::iter::once(imported.as_str()).chain(warnings).collect::<Vec<_>>());
             if let Some(first) = r["added"].get(0)
                 && dialog.is_some_and(|dialog| dialog.check(app).is_ok() && opening(app).is_some_and(|current| Arc::ptr_eq(&current, &dialog)))
             {
@@ -550,6 +552,27 @@ mod tests {
             assert_eq!(app.session.active().unwrap().doc.svg_filters[0].name, "café");
             assert_eq!(fields(&app)[SELECTED], "café");
             assert_eq!(app.session.active().unwrap().history.undo.len(), 1);
+        }
+    }
+
+    /// The status bar tells how many filters came in, and then that a byte of the file was replaced.
+    #[test]
+    fn a_filter_import_shows_the_warning_about_replaced_bytes() {
+        let svg = |name: &[u8]| {
+            let start = b"<?xml version='1.0' encoding='windows-1253'?><svg xmlns='http://www.w3.org/2000/svg'><filter id='";
+            [start.as_slice(), name, b"'><feOffset dx='3'/></filter></svg>"].concat()
+        };
+        for (name, text, warned) in [(b"\xc1\xe1", "\u{391}\u{3b1}", false), (b"\xc1\xaa", "\u{391}\u{fffd}", true)] {
+            let mut app = app();
+            let picker = scripted(&mut app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            import_file(&mut app).unwrap();
+            picker.answer_contents(&[("filter.svg", &svg(name))]);
+            poll(&mut app, &ctx);
+            assert_eq!(app.session.active().unwrap().doc.svg_filters[0].name, text);
+            let parts = app.status_parts();
+            let told: Vec<bool> = parts.iter().map(|part| part.contains("U+FFFD")).collect();
+            assert_eq!(told, if warned { vec![false, true] } else { vec![false] }, "{parts:?}");
         }
     }
 

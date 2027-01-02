@@ -49,6 +49,7 @@
 mod adopt_tests;
 pub(crate) mod dcs;
 pub(crate) mod document;
+pub(crate) mod fitting;
 #[cfg(test)]
 mod live_art_tests;
 mod pictures;
@@ -85,6 +86,7 @@ use super::{
     switch_or,
 };
 use crate::{EngineError, Interaction};
+use fitting::{ArtFrame, ArtPlacement, Destination, FramedArt, PlacedBy};
 
 const PLACE: &str = "file.place";
 const QUEUE: &str = "file.place.queue";
@@ -220,7 +222,7 @@ pub fn head_is_dcs(head: &[u8], size: u64) -> Option<bool> {
 
 /// [`load_sliced`] without the slices.
 fn load(p: &Value, cmd: &str, board: Option<Rect>, link_pdf: bool, limit: f64) -> Result<Loaded> {
-    load_into(p, cmd, board, link_pdf, None, &mut PsdPlaceInfo::default(), (None, limit, None))
+    load_into(p, cmd, board, link_pdf, None, &mut PsdPlaceInfo::default(), (None, Destination::canvas(limit), None))
 }
 
 #[derive(Default)]
@@ -236,11 +238,11 @@ fn load_sliced(
     board: Option<Rect>,
     link_pdf: bool,
     given: Option<Given<'_>>,
-    limit: f64,
+    destination: Destination,
     xrefs: Option<&KeptXrefs>,
 ) -> Result<(Loaded, PsdPlaceInfo)> {
     let mut psd = PsdPlaceInfo::default();
-    let l = load_into(p, cmd, board, link_pdf, given, &mut psd, (None, limit, xrefs))?;
+    let l = load_into(p, cmd, board, link_pdf, given, &mut psd, (None, destination, xrefs))?;
     Ok((l, psd))
 }
 
@@ -647,8 +649,8 @@ fn psd_art(
 }
 
 /// Where [`load_into`] is told that vector art goes: the transform of an HP-GL plot when `apply` knows it, the
-/// document's coordinate limit, and the external references kept of a drawing.
-type PlacedAt<'a> = (Option<Affine>, f64, Option<&'a KeptXrefs>);
+/// canvas and the object replaced, and the external references kept of a drawing.
+type PlacedAt<'a> = (Option<Affine>, Destination, Option<&'a KeptXrefs>);
 
 /// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
@@ -694,14 +696,14 @@ fn load_into(
 fn read_placed_vector(
     p: &Value,
     of: &VectorFile<'_>,
-    dxf: vectorcraft_cad::ImportOptions,
+    opts: LoadOptions,
     board: Option<Rect>,
-    (placed, limit, xrefs): PlacedAt<'_>,
+    (placed, destination, xrefs): PlacedAt<'_>,
     cmd: &str,
 ) -> Result<VectorRead> {
     if of.format.id != "hpgl" {
-        let anchored = fileio::importer::is_drawing(of.format.id) && (dxf.fit || !dxf.center);
-        return read_vector(of, dxf, anchored, xrefs, cmd);
+        let anchored = is_anchored(of.format, &opts);
+        return read_vector(of, opts, anchored, xrefs, cmd);
     }
     // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
     // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
@@ -710,7 +712,7 @@ fn read_placed_vector(
         Some(m) => Some(m),
         None => hpgl_placed(p, board, cmd)?,
     };
-    let read = vectorcraft_cad::hpgl::import_to_place_with_limit(of.file, placed, limit);
+    let read = vectorcraft_cad::hpgl::import_to_place_with_limit(of.file, placed, destination.limit);
     // A file that changed meanwhile can look like something else.
     of.file.finish()?;
     let i = read.map_err(|e| match e {
@@ -718,6 +720,22 @@ fn read_placed_vector(
         vectorcraft_cad::hpgl::ReadError::Plot(why) => bad(cmd, why),
     })?;
     Ok(VectorRead { doc: i.document, warnings: i.warnings, format: of.format, images: None, inks: BTreeMap::new(), left: BTreeSet::new() })
+}
+
+/// Whether a file of the format `format` is a drawing that lands where the artboard it is laid out on does.
+fn is_anchored(format: &Format, opts: &LoadOptions) -> bool {
+    fileio::importer::is_drawing(format.id) && (opts.dxf.fit || !opts.dxf.center)
+}
+
+/// How [`apply`] places vector art that takes the scale and rotation `replaced` of an object or fits `rect`.
+/// `anchored`: a drawing laid out on an artboard goes to that artboard when it does neither.
+fn placed_by(replaced: Option<Affine>, rect: Option<Rect>, anchored: bool) -> PlacedBy {
+    match (replaced, rect) {
+        (Some(xf), _) => PlacedBy::Replaced(xf),
+        (None, Some(rect)) => PlacedBy::Box(rect.size()),
+        (None, None) if anchored => PlacedBy::Corner,
+        (None, None) => PlacedBy::Center,
+    }
 }
 
 /// The options that `file.place`'s params `p` give the reader of a file. A drawing is fitted to the
@@ -867,13 +885,16 @@ fn load_file(
         return Err(bad(cmd, format!("can't place `{name}`: not a format VectorCraft reads (see document.formats)")));
     };
     let page = page_param(p, cmd)?;
-    let opts = place_options(p, cmd, board)?;
+    let mut opts = place_options(p, cmd, board)?;
     // PostScript .ai files are read like EPS.
     let pdf = matches!(format.id, "pdf" | "ai" | "ait") && !vectorcraft_pdf::is_postscript(file.head());
     if !pdf {
         check_crop(opts.crop, cmd)?;
     }
     let crop = opts.crop != CropTo::Bounding;
+    let frame = ArtFrame::of(format.id, page, crop, p.get("crop").is_some());
+    let by = placed_by(layout.1.replaced, rect_param(p)?, board.is_some() && is_anchored(format, &opts));
+    opts.placement = Some(ArtPlacement::Canvas { frame, by, limit: layout.1.limit });
     // A DCS file stays linked to its file, which its plates print from; its parameters are checked
     // as an EPS file's are.
     if dcs::file_is_dcs(file)? {
@@ -890,7 +911,7 @@ fn load_file(
         _ if pdf => pdf_page(name, format, src, page, opts, cmd),
         _ => {
             let of = VectorFile { name: src.name, path: src.path, file, format };
-            let read = read_placed_vector(p, &of, opts.dxf, board, layout, cmd)?;
+            let read = read_placed_vector(p, &of, opts, board, layout, cmd)?;
             place_vector(p, cmd, name, read, page, crop)
         }
     }
@@ -1033,14 +1054,15 @@ struct VectorRead {
     left: BTreeSet<String>,
 }
 
-/// Reads the vector art of `of` for command `cmd`. Of the open options, only those of a DXF or DWG drawing
-/// (`dxf`) apply: the color mode stays the file's. `anchored`: a drawing that lands where the artboard it is
-/// laid out on does, whose external references `xrefs` keeps.
-fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchored: bool, xrefs: Option<&KeptXrefs>, cmd: &str) -> Result<VectorRead> {
+/// Reads the vector art of `of` for command `cmd`. Of the open options `opts`, only those of a DXF or DWG
+/// drawing (`dxf`) and the `placement` apply: the color mode stays the file's. `anchored`: a drawing that
+/// lands where the artboard it is laid out on does, whose external references `xrefs` keeps.
+fn read_vector(of: &VectorFile<'_>, opts: LoadOptions, anchored: bool, xrefs: Option<&KeptXrefs>, cmd: &str) -> Result<VectorRead> {
     let &VectorFile { name, path, file, format } = of;
     // Its path finds the files it links to (a DXF drawing's external references, an SVG's images).
     let xrefs = xrefs.filter(|_| anchored);
-    let o = fileio::LoadOptions { dxf, path: path.map(str::to_string), xrefs: xrefs.cloned(), ..Default::default() };
+    let LoadOptions { dxf, placement, .. } = opts;
+    let o = LoadOptions { dxf, placement, path: path.map(str::to_string), xrefs: xrefs.cloned(), ..Default::default() };
     let mut l = fileio::load_source_with(name, file, &o)?;
     if xrefs.is_some_and(KeptXrefs::take_used) {
         l.warnings.push(KEPT_FILES.to_owned());
@@ -1075,47 +1097,17 @@ fn read_vector(of: &VectorFile<'_>, dxf: vectorcraft_cad::ImportOptions, anchore
 /// within its artboard.
 fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usize, crop: bool) -> Result<Loaded> {
     let VectorRead { mut doc, mut warnings, format, images, inks, left } = read;
-    let drawing = fileio::importer::is_drawing(format.id);
+    let frame = ArtFrame::of(format.id, page, crop, p.get("crop").is_some());
     doc.drop_edit_modes();
-    // Native editing data stores the page fill as metadata, rather than a layer object.
-    if !matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl")
-        && !fileio::reads_as_dwg(format.id)
-        && let Some(filled) = doc.with_artboard_fills([page - 1])
-    {
-        doc = filled;
-    }
+    frame.prepare(&mut doc, &mut warnings);
     let board = doc.artboards.first().zip(images).map(|(a, images)| LaidOut { rect: a.rect, images, inks, left });
-    if matches!(format.id, "svg" | "svgz") {
-        group_styled_layers(&mut doc, true, &mut warnings);
-    }
     let layers = std::mem::take(&mut doc.layers);
-    let drawn = doc.without_template_sublayers();
-    let symbols = drawn.symbol_boxes();
-    let (nodes, clip, bounds) = if matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl") || fileio::reads_as_dwg(format.id) {
-        // An SVG with `crop: "crop"` asked for is framed and clipped by its viewBox (its artboard),
-        // as a PDF by its page: art drawn on a shared canvas keeps its place and scale (#788). By
-        // default, as Illustrator places one, it is its art's bounds.
-        let framed = matches!(format.id, "svg" | "svgz") && crop && p.get("crop").is_some();
-        let frame = doc.artboards.first().map(|a| a.rect).filter(|_| framed);
-        let mut nodes: Vec<Node> = layers.iter().flat_map(|l| layer_objects(l, false)).collect();
-        if drawing {
-            // With merged layers, the objects of a drawing hold the states of its layers. Hidden
-            // layers are left out, and the objects of locked ones arrive unlocked, as without it.
-            nodes.retain(|n| n.visible);
-            nodes.iter_mut().for_each(|n| n.locked = false);
-        }
-        let bounds = if frame.is_none() { placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")) } else { None };
-        (nodes, frame, bounds)
-    } else {
-        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
-        // An EPS file's art is whatever lies on the artboard.
-        let (nodes, bounds, approximated) = on_artboard(&symbols, &layers, board, crop);
-        if approximated {
-            warnings.push(OPENED_CLIP_BOUNDS.into());
-        }
-        (nodes, crop.then_some(board), bounds)
-    };
-    let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
+    let art = frame.art(&doc, &layers).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
+    if art.approximated {
+        warnings.push(OPENED_CLIP_BOUNDS.into());
+    }
+    let natural = art.natural().ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
+    let FramedArt { nodes, clip, .. } = art;
     let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
     if flows_between_layers {
         warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
@@ -1437,7 +1429,8 @@ fn pdf_art(
 ) -> Result<document::DocumentArt> {
     let name = fileio::file_name(src);
     let index = page.checked_sub(1).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))?;
-    let mut o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, ..opts };
+    let placement = opts.placement.unwrap_or(ArtPlacement::Linked);
+    let mut o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, placement: Some(placement), ..opts };
     let bytes = file.bytes();
     // Reuse the parsed PDF for the page, the editing attachment check, and text size recovery.
     vectorcraft_doc::cancel::check()?;
@@ -2209,8 +2202,8 @@ pub struct PlaceJob {
     /// With `parent`, what its id depended on when Place started.
     parent_state: Option<ParentState>,
     target: Option<Rect>,
-    /// The destination coordinate limit when the file is read.
-    limit: f64,
+    /// The canvas and the object replaced, as they are when the file is read.
+    destination: Destination,
     /// Color Settings' policies for the image it embeds in the document, with the document's color
     /// settings, which inks that can't be kept become RGB in.
     policies: fileio::ImagePolicies,
@@ -2314,7 +2307,7 @@ impl PlaceJob {
     /// settings, and reading the file again gives the same art.
     fn decode(&self) -> Result<(Loaded, PsdPlaceInfo, Option<fileio::InkColors>)> {
         let given = self.file.as_ref().map(KeptFile::given);
-        let read = || load_sliced(&self.params, PLACE, self.target, true, given, self.limit, Some(&self.xrefs));
+        let read = || load_sliced(&self.params, PLACE, self.target, true, given, self.destination, Some(&self.xrefs));
         let (read, inks) = fileio::with_ink_colors(self.policies.color_settings(), read);
         let (mut loaded, psd) = read?;
         if let Some(link) = &mut loaded.link {
@@ -2342,12 +2335,13 @@ impl PlaceJob {
     }
 
     /// The file `first` was read from, read again: a DXF or DWG drawing laid out on `target`, or an HP-GL
-    /// plot for the transform `placed`, for the document's coordinate `limit`. Of the files that can't be
+    /// plot for the transform `placed`, for `doc` and the object replaced as they are now. Of the files that can't be
     /// read this time (the file itself, the drawings of external references and the linked images), what
     /// was read of them first is used, with a note ([`KEPT_FILES`]). An error when the work is canceled,
     /// when the file can be read but its art can't be placed, and when what was kept of it can't either.
-    fn read_again(&self, first: Loaded, doc: &Document, target: Option<Rect>, placed: Option<Affine>, limit: f64) -> Result<Loaded> {
+    fn read_again(&self, first: Loaded, doc: &Document, target: Option<Rect>, placed: Option<Affine>) -> Result<Loaded> {
         crate::cancel::check()?;
+        let destination = Destination::of(doc, self.old.and_then(|id| doc.node(id)));
         let given = self.file.as_ref().filter(|_| !self.reads_path);
         let fresh = if given.is_none() { KeptFile::at_path(&self.params) } else { Ok(None) };
         if given.is_some() {
@@ -2357,7 +2351,7 @@ impl PlaceJob {
         let read = |file: Option<&KeptFile>| {
             let read = cms::with_active(Arc::clone(&through), || {
                 let given = file.map(KeptFile::given);
-                load_into(&self.params, PLACE, target, true, given, &mut PsdPlaceInfo::default(), (placed, limit, Some(&self.xrefs)))
+                load_into(&self.params, PLACE, target, true, given, &mut PsdPlaceInfo::default(), (placed, destination, Some(&self.xrefs)))
             });
             crate::cancel::check()?;
             read
@@ -2795,6 +2789,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         (true, _) => return Err(bad(PLACE, "replace: select the one object to replace")),
     };
     let replaced = old.and_then(|id| st.doc.node(id)).cloned();
+    let destination = Destination::of(&st.doc, replaced.as_ref());
     let policies = fileio::ImagePolicies::of(&st.doc);
     Ok(PlaceJob {
         doc: st.uid,
@@ -2804,7 +2799,7 @@ fn prepare(s: &Session, p: &Value) -> Result<PlaceJob> {
         replaced,
         parent_state: parent.map(|parent| ParentState::new(st, parent)),
         target: board_at(&st.doc, at),
-        limit,
+        destination,
         policies,
         file: None,
         reads_path: false,
@@ -2890,7 +2885,7 @@ fn placed_in(
 /// Place the file `read` holds in the active document.
 fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let PlaceRead { job, mut loaded, slices: read_slices, .. } = read;
-    let (p, old, read_for, read_limit) = (&job.params, job.old, job.target, job.limit);
+    let (p, old, read_for, read_limit) = (&job.params, job.old, job.target, job.destination.limit);
     let template = bool_or(p, "template", false);
     let at = at_param(p)?;
     let rect = rect_param(p)?;
@@ -2905,7 +2900,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     let target = board_at(&st.doc, at);
     let limit = st.doc.coord_limit();
     if loaded.board.is_some() && target != read_for {
-        loaded = job.read_again(loaded, &st.doc, target, None, limit)?;
+        loaded = job.read_again(loaded, &st.doc, target, None)?;
     }
     // An HP-GL plot at its size keeps the pages that stay on the canvas where it is placed: it is
     // read again when Replace places it elsewhere (maybe scaled or turned with the image it
@@ -2918,7 +2913,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             None => Affine::translate(at.or_else(|| st.doc.artboards.first().map(|a| a.rect.center())).unwrap_or_default().to_vec2()),
         };
         if read_limit != limit || hpgl_placed(p, read_for, PLACE)?.is_none_or(|m| m.as_coeffs() != placed.as_coeffs()) {
-            loaded = job.read_again(loaded, &st.doc, target, Some(placed), limit)?;
+            loaded = job.read_again(loaded, &st.doc, target, Some(placed))?;
         }
     }
     // Type reflows rather than scales: its frame takes the size it is placed at.
@@ -3401,7 +3396,7 @@ pub fn read_info_with_limit(p: &Value, limit: f64) -> Result<Value> {
     check_switches(p, &["link"], "file.place.info")?;
     check_numbers(p, &["thumbnail"], "file.place.info")?;
     // A PDF/.ai page linked or not has the same size and art.
-    let (mut l, psd) = load_sliced(p, "file.place.info", None, false, None, limit, None)?;
+    let (mut l, psd) = load_sliced(p, "file.place.info", None, false, None, Destination::canvas(limit), None)?;
     let slices = psd.slices;
     let natural = l.natural;
     let mut warnings = std::mem::take(&mut l.warnings);

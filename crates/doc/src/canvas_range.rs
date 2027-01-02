@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 
 use crate::read_notes::CountedNote;
 use crate::{CanvasKind, Document, Node, NodeId, NodeKind, clipping_path_in};
@@ -29,6 +29,20 @@ pub struct BeyondCanvas {
     pub canvas_center: bool,
     /// The canvas whose coordinate limit was applied. The warnings give the limit.
     pub canvas: CanvasKind,
+}
+
+/// The art of a document as the placement in another document measures it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacementExtent {
+    /// The scale and rotation of the placement, which also moves the art so that the point it is placed by lies
+    /// at the origin.
+    pub xf: Affine,
+    /// The box around the objects that are placed and around their frame, in the document's coordinates.
+    pub placed: Rect,
+    /// That box grown to the objects beside the artboard, which the placement leaves out.
+    pub all: Rect,
+    /// The coordinate limit of the destination canvas.
+    pub limit: f64,
 }
 
 /// The templates of the warnings for what was removed. `{limit}` is the canvas's coordinate limit.
@@ -55,6 +69,11 @@ impl BeyondCanvas {
         let removed = [OBJECTS.fill(self.objects), ARTBOARDS.fill(self.artboards), GUIDES.fill(self.guides)];
         let reset = [(self.ruler_origin, RULER_ORIGIN), (self.canvas_center, CANVAS_CENTER)].map(|(was, note)| was.then(|| note.to_string()));
         removed.into_iter().chain(reset).flatten().map(|note| note.replace("{limit}", &limit)).collect()
+    }
+
+    /// Whether `note` is one of [`Self::notes`] about something that was removed.
+    pub fn is_removal(note: &str) -> bool {
+        note.contains(" beyond the canvas (more than ") && [" was removed", " were removed"].iter().any(|end| note.ends_with(end))
     }
 
     /// The templates of [`Self::notes`] (see [`crate::read_notes::templates`]).
@@ -265,7 +284,11 @@ impl Document {
     /// bindings then forget the objects removed. Run after [`Document::limit_depth`]. A document
     /// whose artboards were all removed has none left.
     pub fn drop_beyond_canvas(&mut self) -> BeyondCanvas {
-        let limit = self.coord_limit();
+        self.drop_beyond(self.coord_limit())
+    }
+
+    /// [`Document::drop_beyond_canvas`] with the coordinate limit `limit`.
+    fn drop_beyond(&mut self, limit: f64) -> BeyondCanvas {
         let mut gone = BeyondCanvas { canvas: self.canvas, ..BeyondCanvas::default() };
         let mut layers = BTreeSet::new();
         let far = |n: &Node| beyond(n, limit);
@@ -320,6 +343,59 @@ impl Document {
             gone.canvas_center = true;
         }
         gone
+    }
+
+    /// Bring a document imported from another format within a canvas. One that reaches beyond the standard
+    /// canvas gets an infinite canvas. What lies beyond that one too, or is not finite, is removed
+    /// ([`Document::drop_beyond_canvas`]), and a document that fits the canvas it had after that keeps it.
+    /// A document that loses all its artboards gets one around its art. → the warnings for what was removed or
+    /// reset. Run after [`Document::limit_depth`].
+    pub fn bring_within_a_canvas(&mut self) -> Vec<String> {
+        self.bring_within(CanvasKind::Infinite.coord_limit())
+    }
+
+    /// [`Document::bring_within_a_canvas`] for a document whose art is placed in another one. `measure` gets a
+    /// copy without the coordinates that are not finite, and returns the extent of its art, or `None` when no
+    /// extent limits it. This keeps all finite coordinates when there is no such limit, when the art fits the
+    /// destination canvas, or when the placed part fits and lies beyond the infinite canvas in this document.
+    /// Otherwise, it removes anything beyond the infinite canvas.
+    pub fn bring_within_a_canvas_to_place(&mut self, measure: impl FnOnce(Self) -> Option<PlacementExtent>) -> Vec<String> {
+        if !self.has_beyond_canvas(CanvasKind::Infinite) {
+            return self.bring_within_a_canvas();
+        }
+        let mut finite = self.clone();
+        finite.drop_beyond(f64::MAX);
+        let canvas = CanvasKind::Infinite.coord_limit();
+        let keeps = measure(finite).is_none_or(|art| {
+            let fits = |r: Rect| rect_in_range(art.xf.transform_rect_bbox(r), art.limit);
+            fits(art.all) || (fits(art.placed) && !rect_in_range(art.placed, canvas))
+        });
+        self.bring_within(if keeps { f64::MAX } else { canvas })
+    }
+
+    /// [`Document::bring_within_a_canvas`], which removes what lies beyond `limit`.
+    fn bring_within(&mut self, limit: f64) -> Vec<String> {
+        if !self.has_beyond_canvas(CanvasKind::Standard) {
+            return Vec::new();
+        }
+        let canvas = std::mem::replace(&mut self.canvas, CanvasKind::Infinite);
+        let first = self.artboards.first().cloned();
+        let gone = self.drop_beyond(limit);
+        if let Some(first) = first.filter(|_| self.artboards.is_empty()) {
+            // An artboard is at least 1 pt wide and tall, also around a thinner line.
+            let last = limit - 1.0;
+            let art = self.art_bounds().filter(|r| rect_in_range(*r, limit)).map(|r| {
+                let (x, y) = (r.x0.min(last), r.y0.min(last));
+                Rect::new(x, y, r.x1.max(x + 1.0), r.y1.max(y + 1.0))
+            });
+            let rect = art.unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+            self.artboards.push(crate::Artboard { id: self.next_artboard_id(), rect, ..first });
+            self.recenter_canvas();
+        }
+        if !self.has_beyond_canvas(CanvasKind::Standard) {
+            self.canvas = canvas;
+        }
+        gone.notes()
     }
 }
 
@@ -386,6 +462,143 @@ mod tests {
         let gone = d.drop_beyond_canvas();
         assert_eq!((gone.objects, gone.artboards, gone.guides, gone.ruler_origin), (1, 1, 2, true));
         assert_eq!(ids(&d), [layer, 10]);
+    }
+
+    #[test]
+    fn an_imported_document_gets_the_canvas_that_holds_it() {
+        let removed = |n: usize| OBJECTS.fill(n).map(|note| note.replace("{limit}", &MAX_COORD_INFINITE.to_string()));
+        let rows: [(&str, Vec<f64>, CanvasKind, usize); _] = [
+            ("within the standard canvas", vec![0.0, MAX_COORD - 10.0], CanvasKind::Standard, 2),
+            ("past the standard canvas", vec![0.0, MAX_COORD], CanvasKind::Infinite, 2),
+            ("at the limit of the infinite canvas", vec![0.0, MAX_COORD_INFINITE - 10.0], CanvasKind::Infinite, 2),
+            ("past the infinite canvas", vec![0.0, MAX_COORD_INFINITE], CanvasKind::Standard, 1),
+            ("not finite", vec![f64::NAN, 0.0, f64::INFINITY], CanvasKind::Standard, 1),
+            ("past both", vec![0.0, 9e6, 1e17], CanvasKind::Infinite, 2),
+        ];
+        for (what, tops, canvas, kept) in rows {
+            let mut d = doc((10..).zip(&tops).map(|(id, y)| rect(id, *y)).collect());
+            let mut same = d.clone();
+            same.canvas = canvas;
+            let notes = d.bring_within_a_canvas();
+            assert_eq!(notes, Vec::from_iter(removed(tops.len() - kept)), "{what}");
+            assert_eq!(notes.iter().filter(|note| BeyondCanvas::is_removal(note)).count(), notes.len(), "{what}");
+            assert_eq!((ids(&d).len(), d.canvas), (kept + 1, canvas), "{what}: the layer and its objects");
+            if kept == tops.len() {
+                assert_eq!(d, same, "{what}: nothing else changes");
+            }
+            assert!(!d.has_beyond_canvas(d.canvas), "{what}");
+        }
+    }
+
+    /// The box around the objects of `d`.
+    fn extent(d: &Document) -> Rect {
+        let objects = d.layers[0].children().unwrap();
+        objects.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap()
+    }
+
+    /// The transform that scales by `scale` and puts the center of `frame` at the origin.
+    fn centered(frame: Rect, scale: (f64, f64)) -> Affine {
+        Affine::scale_non_uniform(scale.0, scale.1) * Affine::translate(-frame.center().to_vec2())
+    }
+
+    #[test]
+    fn a_document_to_place_keeps_far_art_that_can_fit() {
+        /// What is placed, the tops of its objects, whether the artboard goes with them, the scale, the artboard, and how
+        /// many objects and artboards are removed.
+        type Row = (&'static str, Vec<f64>, bool, (f64, f64), Option<Rect>, (usize, usize));
+
+        let (same, small) = ((1.0, 1.0), (1e-7, 1e-7));
+        let wide = Some(Rect::new(0.0, 3e9, 3e9, 3e9 + 100.0));
+        let rows: [Row; _] = [
+            ("far art", vec![3e9], false, same, None, (0, 0)),
+            ("far art with the artboard", vec![3e9], true, same, None, (1, 0)),
+            ("art too far apart", vec![0.0, 3e9], false, same, None, (1, 0)),
+            ("art too far apart, scaled", vec![0.0, 3e9], false, small, None, (0, 0)),
+            ("art too far apart, scaled down in that direction", vec![0.0, 3e9], false, (1000.0, 1e-7), None, (0, 0)),
+            ("art too far apart, scaled down in the other direction", vec![0.0, 3e9], false, (1e-7, 1.0), None, (1, 0)),
+            ("art that is not finite", vec![3e9, f64::INFINITY], false, small, None, (1, 0)),
+            ("wide artboard and its art, scaled", vec![3e9 + 10.0], true, small, wide, (0, 0)),
+            ("wide artboard and its art", vec![3e9 + 10.0], true, same, wide, (1, 1)),
+        ];
+        for (what, tops, framed, scale, board, (objects, artboards)) in rows {
+            let mut d = doc((10..).zip(&tops).map(|(id, y)| rect(id, *y)).collect());
+            if let Some(board) = board {
+                d.artboards[0].rect = board;
+            }
+            let notes = d.bring_within_a_canvas_to_place(|d| {
+                let art = extent(&d);
+                let frame = if framed { d.artboards[0].rect } else { art };
+                let all = art.union(frame);
+                Some(PlacementExtent { xf: centered(frame, scale), placed: all, all, limit: MAX_COORD })
+            });
+            assert_eq!(notes, BeyondCanvas { objects, artboards, canvas: CanvasKind::Infinite, ..Default::default() }.notes(), "{what}");
+            assert_eq!(ids(&d).len(), 1 + tops.len() - objects, "{what}: the layer and its objects");
+            if let Some(board) = board.filter(|_| artboards == 0) {
+                assert_eq!(d.artboards[0].rect, board, "{what}");
+            }
+        }
+    }
+
+    /// The visible art alone sets the scale, which puts the hidden object past the limit.
+    #[test]
+    fn hidden_far_art_is_removed_from_a_document_to_place() {
+        let mut hidden = rect(11, 3e9);
+        Arc::make_mut(&mut hidden).visible = false;
+        let mut d = doc(vec![rect(10, 0.0), hidden]);
+        let notes = d.bring_within_a_canvas_to_place(|d| {
+            let all = extent(&d);
+            Some(PlacementExtent { xf: centered(Rect::new(0.0, 0.0, 10.0, 10.0), (10.0, 10.0)), placed: all, all, limit: MAX_COORD })
+        });
+        assert_eq!(notes, BeyondCanvas { objects: 1, canvas: CanvasKind::Infinite, ..Default::default() }.notes());
+        assert_eq!(ids(&d).len(), 2, "the layer and the visible object");
+    }
+
+    /// An object beside the placed art that does not fit with it is removed, unless the placed art lies beyond
+    /// the infinite canvas too. Without an extent, all finite coordinates stay.
+    #[test]
+    fn far_art_beside_the_placed_art_goes_only_when_the_placed_art_stays() {
+        let rows: [(&str, Option<f64>, usize); _] = [("near", Some(0.0), 1), ("far", Some(3e9), 0), ("no extent", None, 0)];
+        for (what, placed, objects) in rows {
+            let mut d = doc(vec![rect(10, 0.0), rect(11, 3e9)]);
+            let notes = d.bring_within_a_canvas_to_place(|d| {
+                let placed = Rect::new(0.0, placed?, 10.0, placed? + 10.0);
+                Some(PlacementExtent { xf: centered(placed, (1.0, 1.0)), placed, all: extent(&d), limit: MAX_COORD })
+            });
+            assert_eq!(notes, BeyondCanvas { objects, canvas: CanvasKind::Infinite, ..Default::default() }.notes(), "{what}");
+            assert_eq!(ids(&d).len(), 3 - objects, "{what}: the layer and its objects");
+        }
+    }
+
+    #[test]
+    fn an_imported_document_keeps_an_artboard() {
+        let far = Rect::new(0.0, 1e17, 100.0, 1e17 + 100.0);
+        let mut d = doc(vec![rect(10, 50.0)]);
+        d.artboards[0].rect = far;
+        d.artboards[0].name = "Plan".into();
+        let removed = d.artboards[0].id;
+        assert_eq!(d.bring_within_a_canvas(), [ARTBOARDS.one.replace("{n}", "1").replace("{limit}", &MAX_COORD_INFINITE.to_string())]);
+        let [board] = d.artboards.as_slice() else { panic!("one artboard") };
+        assert!(board.rect.contains(Point::new(5.0, 55.0)) && board.rect.height() < 100.0, "around the art: {:?}", board.rect);
+        assert_eq!((board.name.as_str(), board.id == removed, d.canvas), ("Plan", false, CanvasKind::Standard));
+
+        // Around art thinner than an artboard can be.
+        let mut look = Appearance::default_art();
+        look.items.retain(|item| matches!(item, crate::AppearanceItem::Fill(_)));
+        let thin = Node::path(NodeId(10), shapes::rectangle(Rect::new(20.0, 50.0, 60.0, 50.25)), look);
+        let mut d = doc(vec![Arc::new(thin)]);
+        d.artboards[0].rect = far;
+        assert_eq!(d.bring_within_a_canvas().len(), 1);
+        assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(20.0, 50.0, 60.0, 51.0)]);
+
+        // An artboard that an infinite canvas holds stays, and so does the one of an empty document.
+        let mut d = doc(vec![]);
+        d.artboards[0].rect = Rect::new(0.0, 0.0, 5e6, 100.0);
+        assert_eq!(d.bring_within_a_canvas(), Vec::<String>::new());
+        assert_eq!((d.artboards[0].rect.width(), d.canvas), (5e6, CanvasKind::Infinite));
+        let mut d = doc(vec![]);
+        d.artboards[0].rect = far;
+        assert_eq!(d.bring_within_a_canvas().len(), 1);
+        assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(0.0, 0.0, 612.0, 792.0)]);
     }
 
     #[test]

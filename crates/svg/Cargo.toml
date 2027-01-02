@@ -33,6 +33,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # SVGZ (gzip, pure-Rust backend: builds for wasm).
 flate2 = { workspace = true }
+# The encodings an XML declaration can name besides UTF-8, UTF-16 and ISO 8859-1.
+encoding_rs = { workspace = true }
 image = { workspace = true }
 craft-image-codecs = { workspace = true }
 # Image data URLs decoded as usvg decodes them, within a byte limit (MIT OR Apache-2.0; already used by usvg).

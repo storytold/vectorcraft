@@ -17987,6 +17987,35 @@ fn editing_data_past_the_limit_is_refused() {
     assert!(Codec::Zlib.decode(raw.get(20..).unwrap(), 2).is_ok());
 }
 
+/// A large buffer grows by half of what it holds, so it takes at most half as much memory again as the
+/// data. The data is whole where the buffer starts to grow that way, and where the room for it ends.
+#[test]
+fn a_large_buffer_for_the_editing_data_grows_by_half() {
+    let whole: Vec<u8> = (0..=u8::MAX).cycle().take((64 << 10) + 1).collect();
+    for len in [0, 1, 1023, 1024, 1025, 1536, 1537, whole.len()] {
+        let body = whole.get(..len).unwrap();
+        for max in [len as u64, 1 << 20] {
+            let mut room = Room { max, ceiling: max, doubled: 1 << 10 };
+            let mut out = Vec::new();
+            room.fill(&mut out, Trickle(body, 7), |_| 0, String::new).unwrap();
+            assert!(out == body, "{} of {len} bytes, room for {max}", out.len());
+            assert!(out.capacity() <= (len + len / 2).max(2 << 10), "{} bytes for {len}, room for {max}", out.capacity());
+        }
+    }
+    // A buffer that the data fills to the last byte stays as large as it is.
+    for len in [1024, 1536, whole.len()] {
+        let mut out = Vec::with_capacity(len);
+        let space = out.capacity();
+        let body = whole.get(..space.min(whole.len())).unwrap();
+        let mut room = Room { max: 1 << 20, ceiling: 1 << 20, doubled: 1 << 10 };
+        room.fill(&mut out, Trickle(body, 7), |_| 0, String::new).unwrap();
+        assert_eq!((out.len(), out.capacity()), (body.len(), space), "{len} bytes");
+    }
+    let mut short = Room { max: 1536, ceiling: 1536, doubled: 1 << 10 };
+    let refused = short.fill(&mut Vec::new(), Trickle(&whole, 7), |_| 0, String::new);
+    assert_eq!(refused, Err(too_large_at(1536)));
+}
+
 #[test]
 fn large_private_streams_keep_area_type_only_with_room_and_enough_input() {
     // Exercise the same growth boundaries as a multi-GiB file with a small synthetic frame.

@@ -254,7 +254,7 @@ mod units;
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
-pub use canvas_range::BeyondCanvas;
+pub use canvas_range::{BeyondCanvas, PlacementExtent};
 pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 pub use document_ext::edit_branches_where;
 #[cfg(test)]

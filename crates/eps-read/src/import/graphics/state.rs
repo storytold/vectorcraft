@@ -9,6 +9,8 @@ use super::{
 };
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::coarse_images::SampleSizes;
+use vectorcraft_doc::geom::path::MAX_READ_ANCHORS;
+use vectorcraft_doc::node::MAX_READ_NODES;
 use vectorcraft_doc::source::{Chunks, Room};
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
 
@@ -283,6 +285,13 @@ pub(crate) struct Out {
     pub(in super::super) elements: usize,
     /// How many of them are in the cells of the pattern swatches.
     in_swatches: usize,
+    /// What a saved document holds of what is drawn so far.
+    pub(in super::super) saved: SavedSize,
+    /// How much of it is in the cells of the pattern swatches.
+    saved_in_swatches: SavedSize,
+    /// An object was left out for lack of room ([`Self::past_room`]), and so would be all that follow: the
+    /// program ends.
+    pub(in super::super) full: bool,
     /// Path elements of the outlines made of lines so far (see [`MAX_OUTLINED`](super::MAX_OUTLINED)).
     pub(in super::super) outlined: usize,
     /// How many times larger than it is drawn what is drawn is shown: more than 1 in the cell of a
@@ -341,11 +350,62 @@ pub(crate) struct Out {
     room: [Room; 3],
 }
 
+/// The objects and path anchors a saved document holds, which the reader of native files limits
+/// ([`MAX_READ_NODES`], [`MAX_READ_ANCHORS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SavedSize {
+    pub objects: usize,
+    pub anchors: usize,
+}
+
+impl SavedSize {
+    /// The most a file of one chunk may draw: what a native file may hold, with room for the layers.
+    pub const MOST: Self = Self { objects: MAX_READ_NODES - (1 << 10), anchors: MAX_READ_ANCHORS };
+
+    /// The groups and clipping paths around an object in the clips and groups `chain`, drawn after one in those of
+    /// `before`. Each clip or group that the two don't share makes a group, and a clip adds its path.
+    fn of_chain(chain: &[Arc<Clip>], before: &[Arc<Clip>]) -> Self {
+        let shared = chain.iter().zip(before).take_while(|(a, b)| a.id == b.id).count();
+        chain.iter().skip(shared).fold(Self::default(), |size, clip| {
+            let path = clip.region.as_ref().map_or(Self::default(), |(path, _)| Self { objects: 1, anchors: path.elements().len() });
+            size.plus(Self { objects: 1, anchors: 0 }).plus(path)
+        })
+    }
+
+    /// The art of the opacity mask of `node`.
+    fn of_mask(node: &Node) -> Self {
+        let mut size = Self::default();
+        if let Some(mask) = node.extras().mask.as_deref() {
+            vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+                let anchors = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum());
+                size = size.plus(Self { objects: 1, anchors });
+            });
+        }
+        size
+    }
+
+    fn plus(self, more: Self) -> Self {
+        Self { objects: self.objects.saturating_add(more.objects), anchors: self.anchors.saturating_add(more.anchors) }
+    }
+
+    /// This with what was added from `from` to `to`.
+    fn plus_since(self, from: Self, to: Self) -> Self {
+        self.plus(Self { objects: to.objects.saturating_sub(from.objects), anchors: to.anchors.saturating_sub(from.anchors) })
+    }
+
+    /// Is this more than a file of `chunks` may draw?
+    fn is_past(self, chunks: Chunks) -> bool {
+        self.objects > chunks.count(Self::MOST.objects) || self.anchors > chunks.count(Self::MOST.anchors)
+    }
+}
+
 /// How much was drawn and listed at one time ([`Out::mark`]).
 #[derive(Clone, Copy)]
 pub(super) struct OutMark {
     elements: usize,
     in_swatches: usize,
+    saved: SavedSize,
+    saved_in_swatches: SavedSize,
     colors: ColorCounts,
     swatch_colors: ColorCounts,
     patterns: usize,
@@ -561,6 +621,9 @@ impl Out {
             too_deep: 0,
             elements: 0,
             in_swatches: 0,
+            saved: SavedSize::default(),
+            saved_in_swatches: SavedSize::default(),
+            full: false,
             outlined: 0,
             enlarged: 1.0,
             sized: false,
@@ -595,7 +658,7 @@ impl Out {
 
     /// The note for an object that is past what the file may draw, or that there is no memory for.
     fn past_room(&mut self) -> Option<&'static str> {
-        if self.drawn.len() >= self.chunks.count(MAX_NODES) || self.elements > self.chunks.count(MAX_DRAWN) {
+        if self.drawn.len() >= self.chunks.count(MAX_NODES) || self.elements > self.chunks.count(MAX_DRAWN) || self.saved.is_past(self.chunks) {
             return Some(TOO_MUCH);
         }
         let [nodes, elements, _] = &mut self.room;
@@ -626,6 +689,8 @@ impl Out {
         OutMark {
             elements: self.elements,
             in_swatches: self.in_swatches,
+            saved: self.saved,
+            saved_in_swatches: self.saved_in_swatches,
             colors: self.colors,
             swatch_colors: self.swatch_colors,
             patterns: self.doc.patterns.len(),
@@ -661,6 +726,7 @@ impl Out {
     pub(super) fn add_pattern(&mut self, def: PatternDef, mark: OutMark, warned: &Warned) {
         // With what the swatches made for the cell itself have: it was drawn since then too.
         self.in_swatches = mark.in_swatches + self.elements.saturating_sub(mark.elements);
+        self.saved_in_swatches = mark.saved_in_swatches.plus_since(mark.saved, self.saved);
         self.swatch_colors = mark.swatch_colors.plus_since(mark.colors, self.colors);
         self.warn_in_swatches(&warned.all);
         self.doc.patterns.push(def);
@@ -681,6 +747,7 @@ impl Out {
         let unnamed = self.gstates_made == mark.gstates_made;
         if unnamed {
             self.in_swatches = mark.in_swatches;
+            self.saved_in_swatches = mark.saved_in_swatches;
             self.swatch_colors = mark.swatch_colors;
             self.doc.patterns.truncate(mark.patterns);
             self.untracked_clips = mark.untracked_clips;
@@ -691,6 +758,9 @@ impl Out {
         }
         self.count_colors_once(mark);
         self.elements = mark.elements + self.in_swatches.saturating_sub(mark.in_swatches);
+        self.saved = mark.saved.plus_since(mark.saved_in_swatches, self.saved_in_swatches);
+        // The room the cell took is free again.
+        self.full = false;
         if unnamed {
             // The last one listed under a hash is the last in its list.
             for hash in self.listed.drain(mark.listed..).rev() {
@@ -706,7 +776,7 @@ impl Out {
 
     /// Is more than half of what the file may draw drawn?
     pub(super) fn half_drawn(&self) -> bool {
-        self.elements > self.chunks.count(MAX_DRAWN) / 2
+        self.elements > self.chunks.count(MAX_DRAWN) / 2 || self.saved.plus(self.saved).is_past(self.chunks)
     }
 
     /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
@@ -815,19 +885,46 @@ impl Out {
     }
 
     /// Add `node` under `clips` (in the groups open); `None` when it was left out.
-    pub fn push(&mut self, mut node: Node, clips: &[Arc<Clip>]) -> Option<NodeId> {
+    pub fn push(&mut self, node: Node, clips: &[Arc<Clip>]) -> Option<NodeId> {
         self.merge = None;
         let chain = self.chain(clips);
-        let size = node.path_data().map_or(1, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum()) + chain.len();
-        self.elements = self.elements.saturating_add(size);
+        let anchors = node.path_data().map(|p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
+        self.elements = self.elements.saturating_add(anchors.unwrap_or(1) + chain.len());
+        // The document doesn't hold an object that is too far away.
+        let is_near = node.visual_bounds().is_none_or(sane);
+        if is_near {
+            let before = self.drawn.last().map(|(chain, _)| chain.as_slice()).unwrap_or_default();
+            let object = SavedSize { objects: 1, anchors: anchors.unwrap_or(0) };
+            self.saved = self.saved.plus(object).plus(SavedSize::of_chain(&chain, before)).plus(SavedSize::of_mask(&node));
+        }
         if let Some(note) = self.past_room() {
+            self.full = true;
             self.warn(note);
             return None;
         }
-        if !node.visual_bounds().is_none_or(sane) {
+        if !is_near {
             self.warn(FAR_AWAY);
             return None;
         }
+        Some(self.place(node, chain))
+    }
+
+    /// Add `group`, which holds objects taken out of those drawn, under `clips` (in the groups open). It counts
+    /// toward what the file may draw, and is added also past that: its objects had room.
+    pub fn push_group_of_drawn(&mut self, group: Node, clips: &[Arc<Clip>]) {
+        self.merge = None;
+        let chain = self.chain(clips);
+        self.elements = self.elements.saturating_add(1);
+        if !group.visual_bounds().is_none_or(sane) {
+            self.warn(FAR_AWAY);
+            return;
+        }
+        self.saved = self.saved.plus(SavedSize { objects: 1, anchors: 0 });
+        self.place(group, chain);
+    }
+
+    /// Add `node` under `chain`.
+    fn place(&mut self, mut node: Node, chain: Vec<Arc<Clip>>) -> NodeId {
         node.id = self.doc.alloc_id();
         let id = node.id;
         if !self.unsure_clips.is_empty() {
@@ -835,7 +932,7 @@ impl Out {
             self.warn_unsure(Unsure::together(&each));
         }
         self.drawn.push((chain, node));
-        Some(id)
+        id
     }
 
     /// [`Self::push`] for an object in the colors `colors`, which count toward the color mode the document
@@ -870,6 +967,24 @@ impl Out {
             })
         });
         taken.collect()
+    }
+
+    /// The groups and clipping paths around the objects drawn since `start`, in the order they are in.
+    pub(in super::super) fn chains_since(&self, start: usize) -> SavedSize {
+        let mut before = start.checked_sub(1).and_then(|i| self.drawn.get(i)).map(|(chain, _)| chain.as_slice()).unwrap_or_default();
+        let mut size = SavedSize::default();
+        for (chain, _) in self.drawn.iter().skip(start) {
+            size = size.plus(SavedSize::of_chain(chain, before));
+            before = chain;
+        }
+        size
+    }
+
+    /// Count the groups and clipping paths around the objects drawn since `start`, which are now in another order,
+    /// in place of the ones they had before ([`Self::chains_since`]).
+    pub(in super::super) fn recount_chains(&mut self, start: usize, had: SavedSize) {
+        let others = SavedSize::default().plus_since(had, self.saved);
+        self.saved = others.plus(self.chains_since(start));
     }
 
     /// The objects drawn, `before` of them, were put in groups or in another order: a clip made

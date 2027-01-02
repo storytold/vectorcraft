@@ -485,8 +485,16 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// Run the program to its end, its first `showpage` or `quit`.
+    /// Run the program to its end, its first `showpage` or `quit`, or the first object there is no room for
+    /// ([`Out::full`]).
     pub fn run(&mut self) -> Res {
+        match self.run_tokens() {
+            Err(PsError::Quit) => Ok(()),
+            end => end,
+        }
+    }
+
+    fn run_tokens(&mut self) -> Res {
         loop {
             // The end counts as an operation, so a limit that the last one went past, or that an image
             // left out hid, ends the program with its error.
@@ -505,10 +513,7 @@ impl<'a> Interp<'a> {
             if group == Some(true) {
                 self.out.begin_group();
             }
-            match self.exec_token(o) {
-                Err(PsError::Quit) => return Ok(()),
-                r => r?,
-            }
+            self.exec_token(o)?;
             if group == Some(false) {
                 self.out.end_group();
             }
@@ -873,8 +878,11 @@ impl<'a> Interp<'a> {
 
     /// Count one operation, and check what the program holds by then: the entries and elements made
     /// from operands are counted where they are held ([`super::obj::live_bytes`]), not by
-    /// [`Self::alloc`].
+    /// [`Self::alloc`]. The program ends once there is no room for more art ([`Out::full`]).
     pub(super) fn tick(&mut self) -> Res {
+        if self.out.full {
+            return Err(PsError::Quit);
+        }
         if self.holds_too_much() {
             // Names the program dropped can still count. A program near the limit can sweep them
             // over and over, so the work is charged.
@@ -1315,6 +1323,11 @@ impl<'a> Interp<'a> {
         self.nested_ops += counted;
         let done = self.op_inner(op);
         self.nested_ops -= counted;
+        // What follows is not read either: it could fail, and a file whose program failed shows its preview. The
+        // operator itself can fail too after the object that had no room.
+        if self.out.full {
+            return Err(PsError::Quit);
+        }
         done.map_err(|e| match e {
             PsError::Ps(name, at) => {
                 // The innermost operator raised it (`exec` running a procedure doesn't).

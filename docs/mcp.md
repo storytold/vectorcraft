@@ -2277,7 +2277,14 @@ art up to 1,000,000,000 pt from the origin, where a standard one holds it up to 
 10,000,000%. A standard canvas zooms from 3.13% to 64,000%. The minimum is 0.313% if the document is marked
 as a Large Canvas, as when its artboards together span more than 16,383 pt at creation, or if any artboard
 is wider or taller than 16,383 pt. An infinite canvas keeps its artboards, whose sizes have the same limits
-on both canvases. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
+on both canvases. A file of another format, such as SVG or PDF, opens on an infinite canvas when something in it
+lies past 4,000,000 pt. A DXF or DWG drawing that is too large for a standard canvas at its scale is refused with an
+error; `dxf: {"fit": true}` opens it scaled to the artboard. Objects, artboards and guides past 1,000,000,000 pt are removed from an opened, placed or pasted file,
+with a warning that gives their number. For embedded art, `file.place` keeps finite coordinates when the art and its frame
+fit the destination canvas after centering and any scaling from `rect` or `replace`. Hidden and template layers, which are not placed, do not count, and a scale
+from `replace` that differs between the axes applies to each axis on its own. It reads linked files with all finite coordinates
+and refuses a placement whose resulting frame lies outside the canvas. `clipboard.importSvg` or `clipboard.importPdf` of a file
+with all its objects past 1,000,000,000 pt is an error that gives their number. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
 change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin
 or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
 in the same call count: type they take past the limit refuses the change too. Saving writes an infinite canvas only in files of version 6 and later, and a
@@ -3861,7 +3868,10 @@ An import has limits of its own: 999,999 elements, 2,000,000 objects, 64 MB of c
 images, 256 MB of filters copied into the objects' effects, and 512 MB each for the text of its SVG images, for its data URLs and for what its SVGZ images unpack to. They hold for each chunk:
 64 MB of the SVG's text or 999,999 start and end tags in it, whichever gives the higher limit. SVG files linked by `<image>` or `<use>`,
 and the files that a linked SVG image shows, count once toward that length. Files linked by `<image>` are read only
-once the SVG's own elements and styles fit the limits without them. An SVGZ file may unpack to 512 MB
+once the SVG's own elements and styles fit the limits without them. An SVG file, packed or not, is read in UTF-8, in
+UTF-16 after a byte order mark, or in the encoding that its XML declaration names, such as ISO 8859-1, windows-1251, KOI8-R or
+Shift_JIS. An encoding name that isn't read is an error that gives the name, unless the file is valid UTF-8. A
+byte that is no character of the encoding is read as U+FFFD, with a warning. An SVGZ file may unpack to 512 MB
 for each 4 MB of it. SVGZ images can unpack to 512 MB for
 each chunk, together. The text that linked SVGZ files unpack to does not raise that limit. Each 4 MB of their bytes, or part of
 it, past the first 4 MB raises it by 512 MB. In the web app the limits hold for the whole file, with 500,000 elements and objects. The style
@@ -17954,8 +17964,9 @@ what they hold, and `desc` and `title`: no scripts, no event attributes, and ima
 holds at most 64. `svgFilter.define {xml, replace?}` adds
 a filter after the others, or with `replace` replaces the filter of that name, which keeps its name; a name another
 filter has is refused, and the same filter again records no undo step. `svgFilter.delete {name}` removes one, and `svgFilter.import
-{path?|svg?}` adds the `<filter>` elements of an SVG file (at most 16 MB, not SVGZ, the first 256 filters) or of SVG text, leaving out the names the
-document already has and the filters `svgFilter.define` would refuse (`{added, skipped}`). Each change is one undo
+{path?|svg?|dataBase64?}` adds the `<filter>` elements of an SVG file (at most 16 MB, not SVGZ, the first 256 filters) or of SVG text, leaving out the names the
+document already has and the filters `svgFilter.define` would refuse (`{added, skipped, filters, warnings}`). A file is read in the
+encoding that it names, as `document.open` reads it, with the same warning about bytes that are no character of it. Each change is one undo
 step. `svgFilter.apply {name, ids?|id?, item?, index?, aligned?}` applies one as the live effect `svg.filter`, as `effect.apply` does,
 in one undo step; with `index` it puts the filter in the place of the applied `svg.filter` effect at that index of
 `item`, as `effect.setParams` does, and an index that is not an applied SVG filter is an error. With `aligned: true`,

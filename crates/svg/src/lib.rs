@@ -138,7 +138,7 @@ const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, WITHOUT_PICTURE, css_rules, css_rules_with};
 pub use path_data::parse_svg_path;
-pub use read::{ReadError, read_text};
+pub use read::{ReadError, SvgText, read_text};
 
 use serde::{Deserialize, Serialize};
 
@@ -681,20 +681,21 @@ pub fn compress_bytes(svg: &[u8]) -> Vec<u8> {
 /// in ([`chunks::Room::unpacked`]).
 pub(crate) const MAX_SVGZ: u64 = 512 << 20;
 
-/// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or, when the XML
-/// declaration says so, ISO 8859-1.
+/// SVG text from SVG or SVGZ bytes: UTF-8, UTF-16 (after a byte order mark) or the encoding that the XML
+/// declaration names, which is ISO 8859-1 or one of the Encoding Standard. [`read_text`] also gives the
+/// warning about bytes that are not characters of that encoding.
 ///
 /// An SVGZ file may unpack to `MAX_SVGZ` (512 MiB) for each 4 MiB of compressed input. In the web app
 /// the total limit is `MAX_SVGZ`. Bytes beyond the first `MAX_SVGZ` require free memory
 /// ([`SvgError::NoMemory`]).
 pub fn text_of(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, SvgError> {
-    text_in(bytes, read::room_of(bytes.len() as u64), |_| ())
+    text_in(bytes, read::room_of(bytes.len() as u64), |_| ()).map(|read| read.text)
 }
 
 /// [`text_of`], SVGZ bytes unpacking within what `unpacked`, the bytes SVGZ data unpacked to so
 /// far, leaves of [`chunks::Room::unpacked`] in the SVG being imported. What they unpack to is added to
 /// it, whether or not it decodes.
-pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::AtomicU64) -> Result<std::borrow::Cow<'a, str>, SvgError> {
+pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::AtomicU64) -> Result<SvgText<'a>, SvgError> {
     use std::sync::atomic::Ordering;
     let room = chunks::Room::unpacked().after(unpacked.load(Ordering::Relaxed));
     text_in(bytes, room, |len| {
@@ -703,7 +704,7 @@ pub(crate) fn text_within<'a>(bytes: &'a [u8], unpacked: &std::sync::atomic::Ato
 }
 
 /// [`text_of`], SVGZ bytes unpacking within `room`. `count` gets the number of bytes they unpack to.
-fn text_in(bytes: &[u8], room: chunks::Room, count: impl FnOnce(u64)) -> Result<std::borrow::Cow<'_, str>, SvgError> {
+fn text_in(bytes: &[u8], room: chunks::Room, count: impl FnOnce(u64)) -> Result<SvgText<'_>, SvgError> {
     if !is_svgz(bytes) {
         return read::decoded(bytes);
     }
@@ -711,7 +712,7 @@ fn text_in(bytes: &[u8], room: chunks::Room, count: impl FnOnce(u64)) -> Result<
     match read::unpacked(vectorcraft_doc::source::Source::Borrowed(bytes), room, || Ok(())) {
         Ok(raw) => {
             count(raw.len() as u64);
-            read::owned_text(raw).map(std::borrow::Cow::Owned)
+            read::owned_text(raw)
         }
         Err(ReadError::Svg(e)) => Err(e),
         // There isn't the memory for it: bytes in memory give no other error.

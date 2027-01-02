@@ -11,9 +11,11 @@
 use std::borrow::Cow;
 
 use serde_json::{Value, json};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{Appearance, Document, SvgFilter};
 use vectorcraft_render::effects::svg_filter::defaults::{DEFAULT_FILTERS, default_filter};
 use vectorcraft_render::effects::{self, svg_filter};
+use vectorcraft_svg::SvgText;
 
 use super::fileio::{absolute_path, read_file_head};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, text_param};
@@ -55,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import SVG Filter…",
             [],
             None,
-            "{path?|svg?|dataBase64?} add the <filter> elements of an SVG file (at most 16 MB; not SVGZ; its first 256 filters), SVG text or base64-encoded file bytes to the document's SVG filters, as one undo step; file bytes keep their UTF-8, BOM-marked UTF-16 or declared ISO 8859-1 encoding. A filter whose name the document already has, and one svgFilter.define would refuse, is left out; objects whose effect names an added filter draw with it → {added: [names…], skipped: count, filters}",
+            "{path?|svg?|dataBase64?} add the <filter> elements of an SVG file (at most 16 MB; not SVGZ; its first 256 filters), SVG text or base64-encoded file bytes to the document's SVG filters, as one undo step; files and file bytes are read in UTF-8, BOM-marked UTF-16 or the encoding their XML declaration names, a byte that is no character of it as U+FFFD with a warning. A filter whose name the document already has, and one svgFilter.define would refuse, is left out; objects whose effect names an added filter draw with it → {added: [names…], skipped: count, filters, warnings}",
             has_doc,
             import
         ),
@@ -199,34 +201,47 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "filters": filters_json(&s.doc()?.doc) }))
 }
 
-/// The bytes of `p`'s `path`, `svg` text or `dataBase64`, up to [`MAX_IMPORT_BYTES`]. Inline SVG borrows its UTF-8 bytes.
-fn import_bytes<'a>(p: &'a Value, cmd: &str) -> Result<Cow<'a, [u8]>> {
-    let bytes = match (text_param(p, "path", cmd)?, text_param(p, "svg", cmd)?, text_param(p, "dataBase64", cmd)?) {
+/// The SVG that `svgFilter.import` is given.
+enum Given<'a> {
+    /// Text, whatever encoding its XML declaration names.
+    Text(&'a str),
+    /// The bytes of a file, in the encoding its XML declaration names.
+    File(Vec<u8>),
+}
+
+/// `p`'s `path`, `svg` text or `dataBase64`, up to [`MAX_IMPORT_BYTES`].
+fn given<'a>(p: &'a Value, cmd: &str) -> Result<Given<'a>> {
+    let given = match (text_param(p, "path", cmd)?, text_param(p, "svg", cmd)?, text_param(p, "dataBase64", cmd)?) {
         // One byte past the cap is enough to refuse the file below.
-        (Some(path), _, _) => Cow::Owned(read_file_head(&absolute_path(path), MAX_IMPORT_BYTES + 1)?),
-        (None, Some(svg), _) => Cow::Borrowed(svg.as_bytes()),
+        (Some(path), _, _) => Given::File(read_file_head(&absolute_path(path), MAX_IMPORT_BYTES + 1)?),
+        (None, Some(svg), _) => Given::Text(svg),
         (None, None, Some(encoded)) => {
             if vectorcraft_format::base64_decoded_len(encoded) > MAX_IMPORT_BYTES as u64 {
                 return Err(bad(cmd, format!("the SVG file is larger than {MAX_IMPORT_BYTES} bytes")));
             }
-            Cow::Owned(vectorcraft_format::base64_decode(encoded).ok_or_else(|| bad(cmd, "bad dataBase64"))?)
+            Given::File(vectorcraft_format::base64_decode(encoded).ok_or_else(|| bad(cmd, "bad dataBase64"))?)
         }
         _ => return Err(bad(cmd, "give `path`, an SVG file, `svg`, SVG text, or `dataBase64`, file bytes")),
     };
-    if bytes.len() > MAX_IMPORT_BYTES {
+    let len = match &given {
+        Given::Text(svg) => svg.len(),
+        Given::File(bytes) => bytes.len(),
+    };
+    if len > MAX_IMPORT_BYTES {
         return Err(bad(cmd, format!("the SVG file is larger than {MAX_IMPORT_BYTES} bytes")));
     }
-    Ok(bytes)
+    Ok(given)
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "svgFilter.import";
-    let bytes = import_bytes(p, C)?;
-    // SVGZ would unpack past the size read above.
-    if vectorcraft_svg::is_svgz(&bytes) {
-        return Err(bad(C, "Import SVG Filter reads SVG files, not SVGZ"));
-    }
-    let text = vectorcraft_svg::text_of(&bytes).map_err(|e| bad(C, format!("the file isn't valid SVG: {e}")))?;
+    let given = given(p, C)?;
+    let SvgText { text, warning } = match &given {
+        Given::Text(svg) => SvgText::from(Cow::Borrowed(svg.strip_prefix('\u{feff}').unwrap_or(svg))),
+        // SVGZ would unpack past the size read above.
+        Given::File(bytes) if vectorcraft_svg::is_svgz(bytes) => return Err(bad(C, "Import SVG Filter reads SVG files, not SVGZ")),
+        Given::File(bytes) => vectorcraft_svg::read_text(Source::Borrowed(bytes)).map_err(|e| bad(C, format!("the file isn't valid SVG: {e}")))?,
+    };
     let held = s.doc()?.doc.svg_filters.clone();
     let room = SvgFilter::MAX.saturating_sub(held.len());
     // Filters past the room left and names the document has are left out unchecked.
@@ -243,7 +258,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             Ok(())
         })?;
     }
-    Ok(json!({ "added": names, "skipped": skipped, "filters": filters_json(&s.doc()?.doc) }))
+    let warnings: Vec<String> = warning.into_iter().collect();
+    Ok(json!({ "added": names, "skipped": skipped, "filters": filters_json(&s.doc()?.doc), "warnings": warnings }))
 }
 
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {

@@ -50,6 +50,31 @@ fn byte_import_keeps_svg_encodings_and_uses_one_undo_step() {
     }
 }
 
+/// The encoding an XML declaration names is that of a file's bytes. SVG given as text stays as it is.
+#[test]
+fn import_reads_bytes_in_the_named_encoding_and_keeps_text() {
+    let svg = |name: &str| {
+        format!(
+            "<?xml version='1.0' encoding='windows-1253'?><svg xmlns='http://www.w3.org/2000/svg'><filter id='{name}'><feOffset dx='3'/></filter></svg>"
+        )
+    };
+    let file = |name: &[u8]| {
+        let (start, end) = svg("@").split_once('@').map(|(start, end)| (start.to_owned(), end.to_owned())).unwrap();
+        json!({"dataBase64": vectorcraft_format::base64_encode(&[start.as_bytes(), name, end.as_bytes()].concat())})
+    };
+    for (given, name, warned) in [
+        (json!({"svg": svg("caf\u{e9}")}), "caf\u{e9}", 0),
+        (json!({"svg": format!("\u{feff}{}", svg("caf\u{e9}"))}), "caf\u{e9}", 0),
+        (file(b"\xc1\xe1"), "\u{391}\u{3b1}", 0),
+        (file(b"\xc1\xaa"), "\u{391}\u{fffd}", 1),
+    ] {
+        let out = run(&mut session(), "svgFilter.import", given);
+        assert_eq!(out["added"], json!([name]));
+        let warnings = out["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("U+FFFD")).count(), warned, "{warnings:?}");
+    }
+}
+
 #[test]
 fn byte_import_refuses_invalid_oversized_and_compressed_files_without_an_edit() {
     let mut s = session();

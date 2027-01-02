@@ -22,7 +22,7 @@ use crate::cmd::rasterfx::LostImages;
 /// document it carries, or the art it draws.
 pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> crate::Result<Read> {
     let opts = reading.options;
-    let text = vectorcraft_svg::read_text(source).map_err(|e| match e {
+    let vectorcraft_svg::SvgText { text, warning } = vectorcraft_svg::read_text(source).map_err(|e| match e {
         vectorcraft_svg::ReadError::Source(e) => e.into(),
         vectorcraft_svg::ReadError::Svg(e) => err(e),
     })?;
@@ -45,7 +45,9 @@ pub(super) fn read(source: Source<'_>, reading: &Reading<'_>) -> crate::Result<R
         let open = || open_svg(&text, folder.as_deref(), file.as_deref(), opts.svg_sizing);
         let read = importing_drawing(&mut inks, reading.through, open)?;
         placeholders = read.placeholders;
-        Ok((read.document, read.warnings))
+        // An SVG in it can give the same warning.
+        let warning = warning.filter(|warning| !read.warnings.contains(warning));
+        Ok((read.document, warning.into_iter().chain(read.warnings).collect()))
     })?;
     // A point-sized root also establishes provenance for older embedded documents.
     // Responsive roots have no size, so retain the provenance the document carries.

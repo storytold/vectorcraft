@@ -190,14 +190,29 @@ const PAST_ROOM: usize = 2 * READ_BUFFER;
 /// The buffer that the streams of the editing data are read through (bytes).
 const READ_BUFFER: usize = 64 << 10;
 
+/// How much of the editing data is held in a buffer that doubles as it fills (bytes). A larger buffer grows by
+/// half, as the data is in memory twice while it moves to the next one.
+const DOUBLED: usize = 64 << 20;
+
 /// The room for the editing data being read (bytes).
 struct Room {
     max: u64,
     /// The most that `max` may become.
     ceiling: u64,
+    /// [`DOUBLED`], or what a test takes in its place.
+    doubled: usize,
 }
 
 impl Room {
+    fn new(max: u64, ceiling: u64) -> Self {
+        Self { max, ceiling, doubled: DOUBLED }
+    }
+
+    /// The space (bytes) that a full buffer with `len` bytes of the data grows by.
+    fn step(&self, len: usize) -> usize {
+        if len < self.doubled { len } else { len / 2 }
+    }
+
     /// Makes room for more of the data, of which `out` holds all that has room now, read from `stored` bytes
     /// of the file. Fails when that is more than 16 times those bytes, at the ceiling, and when the free
     /// memory has no room.
@@ -217,13 +232,13 @@ impl Room {
     }
 
     /// Reserves space in `out` for `more` bytes, at most [`PAST_ROOM`], which may go past the room there is.
-    /// Doubling the space stops there too.
+    /// A larger step ([`Self::step`]) stops there too.
     fn reserve(&self, out: &mut Vec<u8>, more: usize) -> Result<(), String> {
         if out.capacity().saturating_sub(out.len()) >= more {
             return Ok(());
         }
         let most = usize::try_from(self.max).unwrap_or(usize::MAX).saturating_add(PAST_ROOM);
-        let space = out.len().min(most.saturating_sub(out.len())).max(more);
+        let space = self.step(out.len()).min(most.saturating_sub(out.len())).max(more);
         out.try_reserve_exact(space).map_err(|_| no_memory())
     }
 
@@ -246,13 +261,27 @@ impl Room {
     ) -> Result<(), String> {
         loop {
             let left = self.max.saturating_sub(out.len() as u64);
-            src.by_ref().take(left).read_to_end(out).map_err(|_| damaged())?;
-            // Probe separately so refusing one extra byte doesn't double a GiB-sized buffer.
-            let mut probe = [0];
-            if (out.len() as u64) < self.max || src.read(&mut probe).map_err(|_| damaged())? == 0 {
+            // `read_to_end` doubles a full buffer, so past `doubled` bytes it gets no more than there is space for.
+            let space = match self.doubled.checked_sub(out.len()) {
+                Some(small @ 1..) => small,
+                _ => out.capacity().saturating_sub(out.len()),
+            };
+            let part = left.min(space as u64);
+            if (src.by_ref().take(part).read_to_end(out).map_err(|_| damaged())? as u64) < part {
                 return Ok(());
             }
-            self.grow(out, stored(&src))?;
+            // Probe separately so refusing one extra byte doesn't double a GiB-sized buffer.
+            let mut probe = [0];
+            if src.read(&mut probe).map_err(|_| damaged())? == 0 {
+                return Ok(());
+            }
+            let left = self.max.saturating_sub(out.len() as u64);
+            if left == 0 {
+                self.grow(out, stored(&src))?;
+            } else if out.capacity() == out.len() {
+                let step = usize::try_from(left).unwrap_or(usize::MAX).min(self.step(out.len()).max(1));
+                out.try_reserve_exact(step).map_err(|_| no_memory())?;
+            }
             out.push(probe[0]);
         }
     }
@@ -337,7 +366,7 @@ fn eps_section(section: &[u8]) -> Result<Vec<u8>, String> {
     }
     let packed = eps_ascii85(&text)?;
     drop(text);
-    let mut room = Room { max: max_data(), ceiling };
+    let mut room = Room::new(max_data(), ceiling);
     let len = header.len();
     room.hold(&mut header, len)?;
     codec.decode_with_room(packed.as_slice(), header, room.max, ceiling)
@@ -416,7 +445,7 @@ fn max_encoded() -> u64 {
 /// [`decode_private_from`] of `raw`, with no limit on what it reads of `raw`.
 fn private_from(raw: impl std::io::Read, ordinary: u64, ceiling: u64) -> Result<Vec<u8>, String> {
     use std::io::BufRead as _;
-    let mut room = Room { max: ordinary, ceiling };
+    let mut room = Room::new(ordinary, ceiling);
     let longest = PRIVATE_MARKERS.iter().map(|(m, _)| m.len()).max().unwrap_or(0);
     let mut src = std::io::BufReader::with_capacity(READ_BUFFER, raw);
     let mut data = Vec::new();
@@ -477,7 +506,7 @@ impl Codec {
         if out.len() as u64 > max {
             return Err(too_large_at(max));
         }
-        let mut room = Room { max, ceiling };
+        let mut room = Room::new(max, ceiling);
         match self {
             Codec::Zlib => {
                 room.fill(&mut out, flate2::read::ZlibDecoder::new(data), |d| d.total_in(), || damaged("its zlib compression"))?;

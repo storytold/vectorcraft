@@ -46,6 +46,7 @@ use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
 use super::PdfArtUse;
+use super::fitting::ArtPlacement;
 use crate::file_access::ScopeHandle;
 
 /// The largest file placed without a look at the free memory, and the largest in the web app (bytes)
@@ -221,7 +222,8 @@ fn opened_document_art(
     // what its PostScript draws.
     // Reading an EPS file can draw the placed documents in it, each read here in turn: what is read
     // is kept on the heap, and shown by a function of its own, so that a level takes little stack.
-    let l = Box::new(fileio::load(name, bytes)?);
+    let o = fileio::LoadOptions { placement: Some(ArtPlacement::Linked), ..Default::default() };
+    let l = Box::new(fileio::load_with(name, bytes, &o)?);
     loaded_art(l, &file, base.map(|base| (base, hash_bytes(bytes))), page, bounding, cmd)
 }
 

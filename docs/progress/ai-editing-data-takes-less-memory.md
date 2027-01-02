@@ -1,0 +1,1 @@
+The buffer for the decompressed editing data of an `.ai` or EPS file grows by half once it holds 64 MB, so moving it takes less memory at its largest. The layers, the artboards and the variables of that data are found with a faster search. Tests: `a_large_buffer_for_the_editing_data_grows_by_half` in `crates/eps-read/src/import/ai/tests.rs`.

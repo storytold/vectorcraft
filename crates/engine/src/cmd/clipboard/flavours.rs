@@ -19,11 +19,11 @@ use crate::EngineError;
 
 use super::super::place::{adopt::leave_planes, group_styled_layers, pt_per_px};
 use super::super::{fileio, links};
-use super::nothing_left;
 use super::private::PRIVATE;
 use super::{
     Clipboard, CommandSpec, ImportStamp, Result, Session, always, bad, cmd, has_doc, looks_like_svg, optional_point, recorded_number_or, str_param,
 };
+use super::{empty_import, nothing_left};
 
 /// Plain text: a type-only copy's text, else the SVG markup (Include SVG Code).
 pub const TEXT: &str = "text/plain";
@@ -1378,7 +1378,7 @@ fn objects_of(loaded: &mut fileio::Loaded, cmd: &str, fonts: u64) -> Result<Clip
     loaded.warnings.extend(crate::cmd::typecmd::hidden_text_warning(&loaded.doc, loaded.doc.layers.iter().map(|l| &**l), false));
     let mut clip = Clipboard::from_document(&loaded.doc);
     leave_planes(&mut clip.nodes);
-    if clip.is_empty() {
+    if empty_import(&clip, &loaded.warnings) {
         if let Some(error) = nothing_left(cmd, &loaded.warnings) {
             return Err(error);
         }
@@ -1440,8 +1440,8 @@ fn import_pdf(s: &mut Session, p: &Value) -> Result<Value> {
     doc.type_measured.set(fonts);
     doc.drop_edit_modes();
     let mut clip = Clipboard::from_document(&doc);
-    if clip.is_empty() {
-        return Err(bad(C, format!("page {page} of the PDF has no objects")));
+    if empty_import(&clip, &warnings) {
+        return Err(nothing_left(C, &warnings).unwrap_or_else(|| bad(C, format!("page {page} of the PDF has no objects"))));
     }
     clip.read_warnings.clone_from(&warnings);
     let count = s.load_clipboard(clip, p, C)?;
