@@ -913,7 +913,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
                 match before.iter().find(|(uid, ..)| *uid == st.uid) {
                     Some((_, d, ids)) if !Arc::ptr_eq(d, &st.doc) => {
                         objects += st.doc.peek_next_id().saturating_sub(*ids);
-                        bytes += d.retained_bytes_each(&st.doc).1 as u64;
+                        bytes += d.added_bytes(&st.doc) as u64;
                     }
                     Some(_) => {}
                     // A document the command opened or made counts whole.

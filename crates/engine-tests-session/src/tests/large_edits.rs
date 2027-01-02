@@ -105,6 +105,38 @@ fn delete_selection_of_100000_rows_takes_few_tree_walks() {
     undo_gives_back(&mut s, &before);
 }
 
+/// Delete Symbol with every instance selected looks for the removed instances together. Undo and Redo
+/// give the instances back and take them out again, and each lookup follows.
+#[test]
+fn delete_symbol_of_2000_selected_instances_walks_the_tree_less_than_once_for_each() {
+    const INSTANCES: usize = 2_000;
+    for expand in [false, true] {
+        let mut s = session(INSTANCES, |d, k| {
+            if k == 0 {
+                let art = Arc::new(square(d, 0));
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Dot".into(), dynamic: false, art });
+            }
+            let xf = craft_geom::Affine::translate((k as f64, 0.0));
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf })
+        });
+        let (before, ids) = (s.doc().unwrap().doc.clone(), layer(&s, 0));
+        let found = |s: &Session| ids.iter().filter(|id| s.doc().unwrap().doc.node(**id).is_some()).count();
+        assert_eq!(found(&s), INSTANCES);
+        let walks = vectorcraft_doc::tree_walks();
+        s.execute("symbol.delete", &json!({"name": "Dot", "expandInstances": expand})).unwrap();
+        let walks = vectorcraft_doc::tree_walks() - walks;
+        assert_eq!(layer(&s, 0).len(), if expand { INSTANCES } else { 0 }, "expand {expand}");
+        assert!(walks < INSTANCES as u64 / 2, "expand {expand}: {walks} walks of the tree");
+        let after = s.doc().unwrap().doc.clone();
+        let left = found(&s);
+        undo_gives_back(&mut s, &before);
+        assert_eq!(found(&s), INSTANCES, "expand {expand}: undone");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(*s.doc().unwrap().doc == *after, "Redo deletes the symbol again");
+        assert_eq!(found(&s), left, "expand {expand}: redone");
+    }
+}
+
 #[test]
 fn clean_up_of_100000_unpainted_paths_takes_few_tree_walks() {
     let s = session(100_000, |d, k| Node::path(d.alloc_id(), shapes::rectangle(square_at(k)), Appearance::default()));

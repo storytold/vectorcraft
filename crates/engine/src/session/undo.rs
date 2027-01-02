@@ -70,8 +70,8 @@ impl Session {
             st.undo_group = Some(UndoGroup {
                 id: Arc::new(()),
                 first: None,
-                redo: vec![],
-                earlier_redo: vec![],
+                redo: Default::default(),
+                earlier_redo: Default::default(),
                 symbol_edit_return: st.history.symbol_edit_return.clone(),
                 undone_target: None,
                 reselect_changed: false,
@@ -109,8 +109,8 @@ impl Session {
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
                     first: None,
-                    redo: vec![],
-                    earlier_redo: vec![],
+                    redo: Default::default(),
+                    earlier_redo: Default::default(),
                     symbol_edit_return: st.history.symbol_edit_return.clone(),
                     undone_target: None,
                     reselect_changed: false,
@@ -216,8 +216,8 @@ impl Session {
         st.undo_group = Some(UndoGroup {
             id: Arc::new(()),
             first: Some(newest.doc.clone()),
-            redo: vec![],
-            earlier_redo: vec![],
+            redo: Default::default(),
+            earlier_redo: Default::default(),
             symbol_edit_return: st.history.symbol_edit_return.clone(),
             undone_target: None,
             reselect_changed: false,

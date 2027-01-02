@@ -4,6 +4,12 @@ use vectorcraft_doc::{Node, NodeKind, RepeatSpec};
 
 use super::{Arc, Document, NodeId, Selection};
 
+mod steps;
+
+pub use steps::HistorySteps;
+#[cfg(test)]
+pub(crate) use steps::STEPS_COUNTED;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: how many undo steps were copied on this thread.
@@ -875,8 +881,8 @@ pub(crate) struct StepCosts {
 /// History States) and by the memory the steps keep ([`History::byte_budget`]).
 #[derive(Clone, Debug)]
 pub struct History {
-    pub undo: Vec<HistoryEntry>,
-    pub redo: Vec<HistoryEntry>,
+    pub undo: HistorySteps,
+    pub redo: HistorySteps,
     /// Maximum undo depth (Illustrator has no hard limit; snapshots are cheap here).
     pub limit: usize,
     /// About the most memory the steps may keep ([`HistoryEntry::bytes`]): past it the oldest
@@ -891,7 +897,7 @@ pub struct History {
     /// Between [`History::mark`] and [`History::release`] or [`History::put_back`].
     pub(crate) held: bool,
     /// The redo steps a new step cleared while held ([`History::clear_redo`]).
-    pub(crate) set_aside: Option<Vec<HistoryEntry>>,
+    pub(crate) set_aside: Option<HistorySteps>,
     /// The history to restore when leaving symbol editing without a change.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
@@ -968,8 +974,8 @@ impl SwatchPrefix {
 impl Default for History {
     fn default() -> Self {
         History {
-            undo: vec![],
-            redo: vec![],
+            undo: Default::default(),
+            redo: Default::default(),
             limit: 0,
             byte_budget: default_history_budget(),
             rewrites: 0,
@@ -1023,7 +1029,7 @@ impl StackMark {
     }
 
     /// Puts `steps` back as they were. → `false` when a step under the newest one was removed since.
-    fn put_back(self, steps: &mut Vec<HistoryEntry>) -> bool {
+    fn put_back(self, steps: &mut HistorySteps) -> bool {
         let kept = self.len.saturating_sub(1);
         let intact = steps.len() >= kept && kept.checked_sub(1).is_none_or(|i| steps.get(i).is_some_and(|e| e.serial == self.below));
         steps.truncate(kept);
@@ -1061,8 +1067,8 @@ impl History {
     pub fn bytes(&self) -> usize {
         let prefix = self.swatch_prefix.as_ref().map_or(0, SwatchPrefix::bytes);
         let bookmarks = self.bookmarks.iter().map(Bookmark::bytes).sum::<usize>();
-        let parked = self.symbol_edit_return.chain().skip(self.first_parked_return()).flat_map(|back| back.redo.iter());
-        self.undo.iter().chain(&self.redo).chain(parked).map(|e| e.bytes).sum::<usize>().saturating_add(prefix).saturating_add(bookmarks)
+        let parked = self.symbol_edit_return.chain().skip(self.first_parked_return()).map(|back| back.redo.bytes()).sum::<usize>();
+        (self.undo.bytes() + self.redo.bytes() + parked).saturating_add(prefix).saturating_add(bookmarks)
     }
 
     /// Where the parked returns start in the chain of the symbol editing return: 0 once the step
@@ -1417,7 +1423,7 @@ impl History {
             return;
         }
         self.note_kept(n);
-        let mut dropped: Vec<HistoryEntry> = self.undo.drain(..n).collect();
+        let mut dropped: Vec<HistoryEntry> = self.undo.take_first(n).collect();
         if let Some(seen) = &mut self.seen_now {
             // A zero limit can remove even the newest step of the tracked state.
             if self.undo.is_empty() && seen.undo == n && seen.last == dropped.last().map(|e| e.serial) {
@@ -1440,7 +1446,7 @@ impl History {
         if n == 0 {
             return;
         }
-        self.redo.drain(..n);
+        drop(self.redo.take_first(n));
         if let Some(seen) = &mut self.seen_now {
             seen.redo = seen.redo.saturating_sub(n);
         }
@@ -1495,7 +1501,7 @@ impl History {
     /// Clears the redo steps, saving them for a cancelable group when given. A held checkpoint
     /// ([`History::mark`]) also keeps its first cleared stack for [`History::put_back`]. The caller
     /// prunes the bookmarks.
-    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut Vec<HistoryEntry>>) {
+    pub(crate) fn clear_redo(&mut self, group_redo: Option<&mut HistorySteps>) {
         if let Some(group_redo) = group_redo {
             *group_redo = std::mem::take(&mut self.redo);
             if self.held && self.set_aside.is_none() {
