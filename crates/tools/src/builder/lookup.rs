@@ -2,8 +2,9 @@ use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
 use vectorcraft_doc::hit::HitOptions;
 
 use super::clipped::{lines_of, shown, shows_an_outline};
-use super::fill_area::Masks;
+use super::fill_area::{Masks, clip_to, mask_of};
 use super::live_paint_masks::masks_around;
+use super::mask::Area;
 use super::*;
 
 pub use vectorcraft_doc::live_paint::{EDGE_NAME, FACE_NAME, LIVE_PAINT_NAME, SOURCES_NAME};
@@ -627,18 +628,18 @@ enum Take<'d> {
     Areas,
     /// The Shape Builder's inputs in a document: as [`Take::Areas`], with a clip group that paints an
     /// area as one member ([`is_clip_input`]).
-    Builder(&'d Document),
+    Builder(&'d Document, bool),
 }
 
 impl Take<'_> {
     /// Is `n` a clip group that is one member?
     fn whole_clip(self, n: &Node) -> bool {
-        matches!(self, Take::Builder(doc) if is_clip_input(doc, n))
+        matches!(self, Take::Builder(doc, _) if is_clip_input(doc, n))
     }
 
     /// Does member `n` give its outline?
     fn uses(self, n: &Node) -> bool {
-        if let Take::Builder(doc) = self { builder_takes(doc, n) } else { n.visible && !n.locked }
+        if let Take::Builder(doc, _) = self { builder_takes(doc, n) } else { n.visible && !n.locked }
     }
 }
 
@@ -646,7 +647,7 @@ impl Take<'_> {
 /// it skips because it is hidden or locked ([`builder_takes`]) in its place.
 pub fn builder_members<'a>(doc: &Document, n: &'a Node) -> Vec<&'a Node> {
     let mut out = vec![];
-    collect_members(n, Take::Builder(doc), &mut out);
+    collect_members(n, Take::Builder(doc, false), &mut out);
     out
 }
 
@@ -663,7 +664,7 @@ fn collect_members<'a>(n: &'a Node, take: Take<'_>, out: &mut Vec<&'a Node>) {
     match &n.kind {
         NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
         NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(n),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if matches!(take, Take::Builder(_)) && n.clips() => {
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if matches!(take, Take::Builder(..)) && n.clips() => {
             let mask = n.clipping_path().map(|m| m.id);
             children.iter().filter(|c| Some(c.id) != mask).for_each(|c| collect_members(c, take, out));
         }
@@ -676,6 +677,10 @@ fn collect_members<'a>(n: &'a Node, take: Take<'_>, out: &mut Vec<&'a Node>) {
             );
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| collect_members(c, take, out)),
+        // A live Blend reaches shapes_of, which reads it as its evaluated steps; other takes
+        // (Fill Area) still drop it. Hidden and locked Blends already returned above and are
+        // filtered by take.uses().
+        NodeKind::Blend { .. } if matches!(take, Take::Builder(_, true)) => out.push(n),
         _ => {}
     }
 }
@@ -736,7 +741,7 @@ pub fn shapes_for<'a>(doc: &'a Document, roots: &[NodeId]) -> (Vec<po::Shape>, V
 /// The outlines of the members `take` picks from the given roots, keyed by leaf index, with the
 /// members they came from. Hidden and locked members give nothing, and neither does a root in a
 /// locked or hidden group or layer.
-fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Shape>, Vec<&'a Node>) {
+fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take, open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<&'a Node>) {
     let mut lv = vec![];
     for id in roots {
         if let Some(n) = doc.node(*id)
@@ -748,8 +753,34 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Sh
     let mut shapes = vec![];
     let mut used = vec![];
     for l in lv {
-        if take.uses(l)
-            && let Some((p, r)) = if take.whole_clip(l) { clip_area(doc, l) } else { node_outline(l) }
+        if !take.uses(l) {
+            continue;
+        }
+        // A live Blend is an input as its evaluated steps, without expanding it: each step
+        // contributes its path or compound leaves, keyed by the Blend itself. Only the Shape
+        // Builder reads a Blend this way; Fill Area keeps the member collector's behaviour.
+        if matches!(take, Take::Builder(_, true)) && matches!(l.kind, NodeKind::Blend { .. }) {
+            let mut steps = vec![];
+            blend_leaves(doc, l, &mut vec![], &mut steps);
+            for step in &steps {
+                if let Some((mut p, r)) =
+                    if is_clip_input(doc, step) || evaluated_clip_input(doc, step) { clip_area(doc, step) } else { node_outline(step) }
+                    && mappable(&p)
+                {
+                    if open_filled_as_closed && step.appearance.has_drawn_fill() && !doc.hides_open_fill_of(l.id) {
+                        for sp in p.subpaths.iter_mut().filter(|sp| !sp.closed) {
+                            if po::encloses_area(sp) {
+                                *sp = sp.closed_for_fill();
+                            }
+                        }
+                    }
+                    shapes.push(po::Shape::new(p, r, used.len() as u64));
+                    used.push(l);
+                }
+            }
+            continue;
+        }
+        if let Some((p, r)) = if take.whole_clip(l) { clip_area(doc, l) } else { node_outline(l) }
             && mappable(&p)
         {
             shapes.push(po::Shape::new(p, r, used.len() as u64));
@@ -757,6 +788,145 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Sh
         }
     }
     (shapes, used)
+}
+
+fn holds_locked(n: &Node) -> bool {
+    n.locked || n.children().into_iter().flatten().any(|c| holds_locked(c))
+}
+
+/// The path and compound leaves of `n` as it is drawn, evaluating a live Blend (and any Blend in
+/// its steps) into its keys and generated steps. Hidden and locked art gives nothing, as with
+/// [`collect_members`].
+fn blend_leaves(doc: &Document, n: &Node, masks: &mut Vec<Area>, out: &mut Vec<Node>) {
+    if !n.visible || n.locked {
+        return;
+    }
+    if n.extras().shaper.is_some() {
+        n.children().into_iter().flatten().skip(1).for_each(|c| blend_leaves(doc, c, masks, out));
+        return;
+    }
+    match &n.kind {
+        NodeKind::Blend { .. } => vectorcraft_doc::live::expand_live(n).iter().for_each(|step| blend_leaves(doc, step, masks, out)),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            if masks.is_empty() {
+                out.push(n.clone());
+            } else if let Some(cut) = cut_step(n, masks) {
+                out.push(cut);
+            }
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } if n.clips() => {
+            // A clip group that paints an area is one input, its clipping path's area, as in the
+            // expanded document; other clipping groups give their members cut to the mask.
+            if is_clip_input(doc, n) || evaluated_clip_input(doc, n) {
+                if holds_locked(n) {
+                    return;
+                }
+                if masks.is_empty() {
+                    out.push(n.clone());
+                } else if let Some(cut) = cut_clip_group(doc, n, masks) {
+                    out.push(cut);
+                }
+                return;
+            }
+            // Evaluated steps share one placeholder id between the group and its children, so
+            // the clipping child is excluded by position, not by id.
+            let mask_index = n.clipping_path_index();
+            let members = children.iter().enumerate().filter(|(i, _)| Some(*i) != mask_index).map(|(_, c)| c);
+            match mask_of(doc, n) {
+                Some((_, Some(area))) => {
+                    masks.push(area);
+                    members.clone().for_each(|c| blend_leaves(doc, c, masks, out));
+                    masks.pop();
+                }
+                Some((_, None)) => {}
+                None => members.for_each(|c| blend_leaves(doc, c, masks, out)),
+            }
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| blend_leaves(doc, c, masks, out)),
+        _ => {}
+    }
+}
+
+/// [`is_clip_input`] for an evaluated Blend step, decided by child position: generated steps
+/// share one placeholder id between the group and its children, so ids cannot tell the
+/// clipping child from the members it clips.
+fn evaluated_clip_input(doc: &Document, n: &Node) -> bool {
+    let NodeKind::Group { children, clip: true } = &n.kind else { return false };
+    let Some(mask_index) = n.clipping_path_index() else { return false };
+    n.extras().shaper.is_none() && children.iter().enumerate().any(|(i, c)| i != mask_index && evaluated_paints_area(doc, c))
+}
+
+/// Does `n` paint an area itself, outside any clip group in it, by its own shape alone?
+fn evaluated_paints_area(doc: &Document, n: &Node) -> bool {
+    if !n.visible || n.opacity <= 0.0 {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } | NodeKind::RulerGuide { .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            if !n.appearance.has_drawn_fill() {
+                return false;
+            }
+            // The canonical evaluated geometry: what the masks inside `n` show of it.
+            let mut shown = vec![];
+            shown_paths(doc, n, &mut shown);
+            shown.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.closed || (po::encloses_area(sp) && fill_closes(doc, n))))
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => !n.clips() && children.iter().any(|c| evaluated_paints_area(doc, c)),
+        _ => true,
+    }
+}
+
+/// Clip group `n` cut to every accumulated outer mask in `masks`, by cutting its clipping
+/// path to each mask in turn, as the expanded document shows it through its full ancestry.
+/// None when a mask hides the clipping path or a cut cannot be made.
+fn cut_clip_group(doc: &Document, n: &Node, masks: &[Area]) -> Option<Node> {
+    let mut cut = n.clone();
+    for mask in masks {
+        let (path, rule) = clip_area(doc, &cut)?;
+        let shape = po::Shape::new(path, rule, 0);
+        let cut_path = clip_to(shape, true, mask, &mut vec![])?.path;
+        let NodeKind::Group { children, .. } = &mut cut.kind else { return None };
+        let child = children.get_mut(n.clipping_path_index()?)?;
+        let child = Arc::make_mut(child);
+        match &mut child.kind {
+            NodeKind::Path { .. } => *child.path_data_mut()? = cut_path,
+            NodeKind::Compound { children, .. } => {
+                let template = children.iter().find(|c| c.path_data().is_some())?;
+                let mut single = (**template).clone();
+                *single.path_data_mut()? = cut_path;
+                *children = vec![Arc::new(single)];
+            }
+            _ => return None,
+        }
+    }
+    Some(cut)
+}
+
+/// `n` cut to every mask in `masks`, as the expanded document shows it. None when a mask hides
+/// all of it or a cut cannot be made.
+fn cut_step(n: &Node, masks: &[Area]) -> Option<Node> {
+    let mut cut = n.clone();
+    for mask in masks {
+        match &mut cut.kind {
+            NodeKind::Path { path, rule, .. } => {
+                let shape = po::Shape::new(path.clone(), *rule, 0);
+                *path = clip_to(shape, true, mask, &mut vec![])?.path;
+            }
+            NodeKind::Compound { children, rule } => {
+                let subs = children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter().cloned()).collect();
+                let shape = po::Shape::new(PathData::new(subs), *rule, 0);
+                let cut_path = clip_to(shape, true, mask, &mut vec![])?.path;
+                let template = children.iter().find(|c| c.path_data().is_some())?;
+                let mut child = (**template).clone();
+                *child.path_data_mut()? = cut_path;
+                *children = vec![Arc::new(child)];
+            }
+            _ => return None,
+        }
+    }
+    Some(cut)
 }
 
 /// Does a fill of `leaf`, an object of `doc`, draw over the area of its open subpaths, so that
@@ -772,7 +942,16 @@ pub fn fill_closes(doc: &Document, leaf: &Node) -> bool {
 /// given as a root of its own, are cut to the masks around them. Paths and compound paths are taken
 /// as [`area_shapes`] takes them.
 pub fn shape_builder_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<&'a Node>) {
-    let (shapes, leaves) = outlines_of(doc, roots, open_filled_as_closed, Take::Builder(doc));
+    shape_builder_shapes_with(doc, roots, open_filled_as_closed, false)
+}
+
+pub fn shape_builder_shapes_with<'a>(
+    doc: &'a Document,
+    roots: &[NodeId],
+    open_filled_as_closed: bool,
+    live_blends: bool,
+) -> (Vec<po::Shape>, Vec<&'a Node>) {
+    let (shapes, leaves) = outlines_of(doc, roots, open_filled_as_closed, Take::Builder(doc, live_blends));
     let lines = lines_of(doc, &leaves);
     let mut masks = Masks::new();
     let mut out = (vec![], vec![]);
@@ -804,7 +983,7 @@ pub(super) fn area_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled_a
 
 /// [`area_shapes`] of the members `take` picks.
 fn outlines_of<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: bool, take: Take) -> (Vec<po::Shape>, Vec<&'a Node>) {
-    let (mut shapes, leaves) = shapes_of(doc, roots, take);
+    let (mut shapes, leaves) = shapes_of(doc, roots, take, open_filled_as_closed);
     for (s, l) in shapes.iter_mut().zip(&leaves) {
         if named(l, EDGE_NAME) && doc.parent_of(l.id).and_then(|p| doc.node(p)).is_some_and(is_live_paint) {
             // A closed edge opens at its first anchor and keeps its closing segment.

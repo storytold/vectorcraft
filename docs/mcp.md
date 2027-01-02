@@ -6301,8 +6301,8 @@ and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `over
 `swatch.addUsedColors`; `visible` in `appearance.setItem`; `copy` in `appearance.transfer`; `reverse` and `append` in
 `appearance.copyFrom`; `reverse` and `stroke` in `paint.editGradient`; `stroke` in `paint.setGradientGeom` and in
 `paint.freeform.addPoint`, `setPoint`, `deletePoint`, `addLine`, `splitLine` and `get`; `erase`,
-`openFilledAsClosed` and `splitStroke` in `shapeBuilder.merge`; `openFilledAsClosed` in `shapeBuilder.regions` and `shapeBuilder.copyRegion`; `closeGaps` in `livePaint.gapOptions`; and
-`enhanced` in `imageTrace.make` and `imageTrace.makeAndExpand`. An explicit null is refused; omit the key to keep its default.
+`openFilledAsClosed`, `splitStroke` and `liveBlendsAsSteps` in `shapeBuilder.merge`; `openFilledAsClosed` and `liveBlendsAsSteps` in `shapeBuilder.regions` and `openFilledAsClosed` in `shapeBuilder.copyRegion`; `closeGaps` in `livePaint.gapOptions`; and
+`enhanced` in `imageTrace.make` and `imageTrace.makeAndExpand`. An explicit null is refused; omit the key to keep its default. `liveBlendsAsSteps` defaults to false in `shapeBuilder.merge` and `shapeBuilder.regions`: omitted or false leaves a live Blend out of Shape Builder input, and true treats it as its evaluated steps; Fill Area and `shapeBuilder.copyRegion` do not take it.
 
 Clicking with the Polygon or Star tool opens its size dialog. Enable **Size by Edge Length** and enter the length
 between adjacent anchors. A star keeps the ratio set by its two radii. Automation can pass positive `edgeLength`

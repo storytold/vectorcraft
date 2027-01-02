@@ -6,8 +6,8 @@
 //! Filled Paths as Closed), `clickStrokeSplitsPath` (In Merge Mode, Clicking Stroke Splits the
 //! Path), `pickColorFrom` (`artwork` or `swatches`), `cursorSwatchPreview` (with `swatches`),
 //! `selection` (`freeform` or `straightLine`), `highlightFill` (Highlight: Fill),
-//! `highlightStroke` (Highlight: Stroke When Editable) and `highlightColor` (its color: `#rrggbb`,
-//! or a layer color's name such as "Red").
+//! `highlightStroke` (Highlight: Stroke When Editable), `highlightColor` (its color: `#rrggbb`,
+//! or a layer color's name such as "Red") and `liveBlendsAsSteps` (Include Live Blends).
 
 use craft::ui::contract::ShowContainer as _;
 use craft::ui::layout_components::Row;
@@ -28,7 +28,7 @@ pub const KIND: &str = "shapeBuilderOptions";
 const TOOL: &str = "shapeBuilder";
 
 /// The options the dialog edits.
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "openFilledAsClosed",
     "pickColorFrom",
     "cursorSwatchPreview",
@@ -39,6 +39,7 @@ const KEYS: [&str; 10] = [
     "clickStrokeSplitsPath",
     "highlightStroke",
     "highlightColor",
+    "liveBlendsAsSteps",
 ];
 
 /// The gap length picking Custom starts from, in points.
@@ -104,6 +105,7 @@ fn gap_rows(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
 fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
     gap_rows(ui, rows);
     rows.check(ui, "clickStrokeSplitsPath", tl!("In Merge Mode, Clicking Stroke Splits the Path"), true);
+    rows.check(ui, "liveBlendsAsSteps", tl!("Include Live Blends"), false);
     rows.field(ui, tl!("Pick Color From"), true, |ui, rows, label| {
         rows.select(ui, "pickColorFrom", label, &[("artwork", tl!("Artwork")), ("swatches", tl!("Color Swatches"))]);
     });

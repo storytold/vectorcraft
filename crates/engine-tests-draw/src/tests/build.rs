@@ -9052,6 +9052,32 @@ fn shape_builder_tool_options_take_valid_values_and_clamp_the_gap() {
     assert_eq!(s.prefs.tool_settings[tool]["gapLength"], 7.5);
 }
 
+/// The saved `liveBlendsAsSteps` choice survives a fresh Shape Builder tool made from the
+/// stored preferences: omitted it restores off, a set true is saved and restored, and setting
+/// it back off overwrites the stored true. Fill Area never gains the key.
+#[test]
+fn shape_builder_live_blends_as_steps_saved_choice_survives_tool_recreation() {
+    let mut s = session();
+    let v = ViewInfo::default();
+    // Old preferences with the key omitted restore the default off.
+    s.select_tool("shapeBuilder", v).unwrap();
+    assert_eq!(s.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(false));
+    // A user action with true is saved with the preferences.
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "key": "liveBlendsAsSteps", "value": true})).unwrap();
+    assert_eq!(s.prefs.tool_settings["shapeBuilder"]["liveBlendsAsSteps"], json!(true), "saved");
+    // A separate tool made from the stored preferences restores true, not the default.
+    s.select_tool("selection", v).unwrap();
+    s.select_tool("shapeBuilder", v).unwrap();
+    assert_eq!(s.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(true), "restored");
+    assert!(s.tool_options_of("fillArea").get("liveBlendsAsSteps").is_none(), "Fill Area has no such option");
+    // Toggling back off clears the prior true on the next real persistence read.
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "key": "liveBlendsAsSteps", "value": false})).unwrap();
+    assert_eq!(s.prefs.tool_settings["shapeBuilder"]["liveBlendsAsSteps"], json!(false), "saved off");
+    s.select_tool("selection", v).unwrap();
+    s.select_tool("shapeBuilder", v).unwrap();
+    assert_eq!(s.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(false), "restored off");
+}
+
 #[test]
 fn live_paint_bucket_alt_sample_paints_next_face_without_changing_selection() {
     let mut s = session();
@@ -11775,4 +11801,632 @@ fn shape_builder_merges_rosette_rings_cleanly_however_a_petal_turns() {
     rosette_rings_merge_cleanly(&[(5, &[-855.0])]);
     rosette_rings_merge_cleanly(&[(7, &[-45.0])]);
     rosette_rings_merge_cleanly(&[(4, &[100.0, 80.0])]);
+}
+
+/// A live Blend of two overlapping filled rectangles, with two generated steps.
+fn rect_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make blend", |d, _| {
+        let mut key = |x: f64| {
+            Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), vectorcraft_doc::Appearance::default_art())
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+/// A live Blend of two unfilled open lines.
+fn line_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make line blend", |d, _| {
+        let mut key = |y: f64| {
+            let mut ap = vectorcraft_doc::Appearance::default_art();
+            ap.set_fill(Paint::None);
+            Node::path(d.alloc_id(), PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, y), Point::new(200.0, y)], false)), ap)
+        };
+        let children = vec![Arc::new(key(40.0)), Arc::new(key(60.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+fn region_summary(s: &mut Session, ids: &[NodeId], live_blends: bool) -> Vec<Value> {
+    // Bounds and area only: live sources name the Blend, expanded sources name its steps.
+    let mut regions = s
+        .execute("shapeBuilder.regions", &json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "liveBlendsAsSteps": live_blends }))
+        .unwrap()["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!({ "bounds": r["bounds"], "area": r["area"] }))
+        .collect::<Vec<_>>();
+    let bound = |r: &Value, i: usize| r["bounds"].as_array().unwrap()[i].as_f64().unwrap();
+    regions.sort_by(|a, b| {
+        bound(a, 0)
+            .partial_cmp(&bound(b, 0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| bound(a, 1).partial_cmp(&bound(b, 1)).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    regions
+}
+
+#[test]
+fn shape_builder_regions_and_merge_treat_a_live_blend_as_its_steps() {
+    // Live: regions come from the evaluated steps, and a merge expands only the touched Blend,
+    // in the same single undo step.
+    let mut live = session();
+    let blend = rect_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(live_regions.len() >= 3, "{live_regions:?}");
+    assert!(s_execute_err(&mut live, "shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[500.0, 500.0]], "liveBlendsAsSteps": true })));
+    assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "a missed merge leaves the Blend live");
+
+    // Expanded control: the same regions, by bounds and area.
+    let mut expanded = session();
+    let control = rect_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    let control_regions = region_summary(&mut expanded, &[control], false);
+    assert_eq!(live_regions, control_regions);
+
+    let r =
+        live.execute("shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": true })).unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "a touched Blend is expanded by the merge");
+    live.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "one undo restores the live Blend");
+}
+
+fn s_execute_err(s: &mut Session, cmd: &str, params: &Value) -> bool {
+    s.execute(cmd, params).is_err()
+}
+
+#[test]
+fn shape_builder_regions_mix_a_lines_only_blend_with_a_filled_blend() {
+    let mut live = session();
+    let lines = line_blend(&mut live);
+    let filled = rect_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[lines, filled], true);
+    assert!(!live_regions.is_empty(), "the filled Blend still yields regions beside a lines-only Blend");
+
+    let mut expanded = session();
+    let lines2 = line_blend(&mut expanded);
+    let filled2 = rect_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [lines2.0, filled2.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[lines2, filled2], false));
+}
+
+/// A live Blend of two unfilled vertical lines at x=90 and x=110, with one generated step at x=100.
+fn vertical_line_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make vertical line blend", |d, _| {
+        let mut key = |x: f64| {
+            let mut ap = vectorcraft_doc::Appearance::default_art();
+            ap.set_fill(Paint::None);
+            Node::path(d.alloc_id(), PathData::single(craft_geom::SubPath::polyline(&[Point::new(x, 0.0), Point::new(x, 200.0)], false)), ap)
+        };
+        let children = vec![Arc::new(key(90.0)), Arc::new(key(110.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_merge_expands_lines_only_blend_between_touched_regions() {
+    // A drag across two filled regions removes the line piece between them, so the lines-only
+    // Blend owning it is expanded in the same undo step as the filled Blend.
+    let mut s = session();
+    let lines = vertical_line_blend(&mut s);
+    let filled = rect_blend(&mut s);
+    let r = s
+        .execute("shapeBuilder.merge", &json!({ "ids": [lines.0, filled.0], "points": [[75.0, 50.0], [125.0, 50.0]], "liveBlendsAsSteps": true }))
+        .unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&s, lines).kind, NodeKind::Blend { .. }), "the lines-only Blend is expanded");
+    assert!(!matches!(node(&s, filled).kind, NodeKind::Blend { .. }), "the filled Blend is expanded");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, lines).kind, NodeKind::Blend { .. }), "one undo restores the lines-only Blend");
+    assert!(matches!(node(&s, filled).kind, NodeKind::Blend { .. }), "one undo restores the filled Blend");
+}
+
+#[test]
+fn shape_builder_split_stroke_inside_live_blend_keeps_blend_live() {
+    // A stroke click inside a live Blend region splits the stroke first, leaving the Blend live.
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    let inner = rect(&mut s, 25.0, 25.0, 50.0, 50.0);
+    let r = s
+        .execute(
+            "shapeBuilder.merge",
+            &json!({ "ids": [blend.0, inner.0], "points": [[50.0, 25.0]], "splitStroke": true, "liveBlendsAsSteps": true }),
+        )
+        .unwrap();
+    assert!(r.get("split").is_some_and(Value::is_number), "{r}");
+    assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "the Blend stays live after a stroke split");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "undo keeps the Blend live");
+    assert_eq!(node(&s, inner).geometric_bounds().unwrap(), Rect::new(25.0, 25.0, 75.0, 75.0), "undo restores the stroked path");
+}
+
+/// A live Blend whose keys are clip groups: a filled 100x100 rectangle clipped by a 50x50 mask.
+fn clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make clip-group blend", |d, _| {
+        let mut key = |fx: f64, mx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(mx, 25.0, mx + 50.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let filled = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(filled)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0, 25.0)), Arc::new(key(50.0, 75.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_clip_group_blend_match_expanded() {
+    // Live regions of a Blend whose keys are clip groups are cut by the evaluated masks, as in
+    // the expanded control.
+    let mut live = session();
+    let blend = clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+
+    let mut expanded = session();
+    let control = clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+/// A Blend whose keys are clip groups nested inside a non-clip-input outer clip group: a filled
+/// rectangle clipped by an inner 50x50 mask, the whole inner group clipped by a smaller 40x40
+/// outer mask.
+fn nested_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make nested clip-group blend", |d, _| {
+        let mask = |d: &mut Document, x: f64, y: f64, size: f64| {
+            let mut m = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(x, y, x + size, y + size)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut m.kind {
+                *clipping = true;
+            }
+            m
+        };
+        let mut key = |fx: f64| {
+            let inner = Node::new(
+                d.alloc_id(),
+                NodeKind::Group {
+                    children: vec![
+                        Arc::new(mask(d, fx + 25.0, 25.0, 50.0)),
+                        Arc::new(Node::path(
+                            d.alloc_id(),
+                            craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)),
+                            vectorcraft_doc::Appearance::default_art(),
+                        )),
+                    ],
+                    clip: true,
+                },
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask(d, fx + 30.0, 30.0, 40.0)), Arc::new(inner)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_nested_clip_group_blend_match_expanded() {
+    // The outer mask, smaller than the inner mask, also cuts the evaluated inner clip-group
+    // steps, as it does the expanded steps through their ancestry.
+    let mut live = session();
+    let blend = nested_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = nested_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+/// A Blend whose keys are clip groups holding an open filled path, clipped by a 50x50 mask.
+fn open_filled_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make open-filled clip-group blend", |d, _| {
+        let mut key = |fx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx + 25.0, 25.0, fx + 75.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let open = Node::path(
+                d.alloc_id(),
+                PathData::single(craft_geom::SubPath::polyline(
+                    &[Point::new(fx, 0.0), Point::new(fx + 100.0, 0.0), Point::new(fx + 100.0, 100.0)],
+                    false,
+                )),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(open)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_open_filled_clip_group_blend_match_expanded() {
+    // With Don't Fill Open Paths on, the open filled content paints no area, so the clip group
+    // is not one input live either: its member is cut by the mask, as in the expanded control.
+    let mut live = session();
+    let blend = open_filled_clip_blend(&mut live);
+    live.execute("document.setup", &json!({ "dontFillOpenPaths": true })).unwrap();
+    let live_regions = region_summary(&mut live, &[blend], true);
+
+    let mut expanded = session();
+    let control = open_filled_clip_blend(&mut expanded);
+    expanded.execute("document.setup", &json!({ "dontFillOpenPaths": true })).unwrap();
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+/// A Blend whose keys are clip groups containing only their clipping path.
+fn mask_only_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make mask-only clip-group blend", |d, _| {
+        let mut key = |mx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(mx, 25.0, mx + 50.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true })
+        };
+        let children = vec![Arc::new(key(25.0)), Arc::new(key(75.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_mask_only_clip_group_blend_match_expanded() {
+    // A clip group with only its mask has no member, so it yields no region live or expanded.
+    let mut live = session();
+    let blend = mask_only_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = mask_only_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+/// A Blend whose keys are non-clip-input clip groups holding an unfilled compound path: a
+/// 100x100 outer contour with a reversed 20x20 hole, clipped by a 40x40 mask overlapping the hole.
+fn compound_in_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make compound-in-clip-group blend", |d, _| {
+        let unfilled = |d: &mut Document, path: PathData| {
+            let mut ap = vectorcraft_doc::Appearance::default_art();
+            ap.set_fill(Paint::None);
+            Node::path(d.alloc_id(), path, ap)
+        };
+        let mut key = |fx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx + 30.0, 30.0, fx + 70.0, 70.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let hole = craft_geom::SubPath::polyline(
+                &[Point::new(fx + 60.0, 60.0), Point::new(fx + 60.0, 40.0), Point::new(fx + 40.0, 60.0), Point::new(fx + 40.0, 40.0)],
+                true,
+            );
+            let compound = Node::new(
+                d.alloc_id(),
+                NodeKind::Compound {
+                    children: vec![
+                        Arc::new(unfilled(d, craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)))),
+                        Arc::new(unfilled(d, PathData::single(hole))),
+                    ],
+                    rule: FillRule::NonZero,
+                },
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(compound)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_compound_in_clip_group_blend_match_expanded() {
+    // Cutting the compound as a whole under its fill rule keeps the winding hole where the mask
+    // overlaps it, as in the expanded control.
+    let mut live = session();
+    let blend = compound_in_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = compound_in_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+/// A Blend whose keys are clip groups whose only area-painting member is locked.
+fn locked_member_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make locked-member clip-group blend", |d, _| {
+        let mut key = |fx: f64| {
+            let mut mask = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx + 25.0, 25.0, fx + 75.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+                *clipping = true;
+            }
+            let mut filled = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            filled.locked = true;
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(filled)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_locked_member_clip_group_blend_match_expanded() {
+    // The key clip inputs hold locked art and are rejected on both sides, but interpolation
+    // unlocks the generated step, so exactly that one step gives a region live and expanded;
+    // the unlocked clip_blend control still matches.
+    let mut live = session();
+    let blend = locked_member_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert_eq!(live_regions.len(), 1, "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = locked_member_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+
+    let mut live2 = session();
+    let unlocked = clip_blend(&mut live2);
+    let live2_regions = region_summary(&mut live2, &[unlocked], true);
+    assert!(!live2_regions.is_empty(), "{live2_regions:?}");
+    let mut expanded2 = session();
+    let control2 = clip_blend(&mut expanded2);
+    expanded2.execute("select.set", &json!({ "ids": [control2.0] })).unwrap();
+    expanded2.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live2_regions, region_summary(&mut expanded2, &[control2], false));
+}
+
+/// A Blend whose keys are Shaper groups: a retained 100x100 source first child, with a
+/// generated 50x50 second child that is the art the group draws.
+fn shaper_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make shaper blend", |d, _| {
+        let mut key = |fx: f64| {
+            let source = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            let generated = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(fx + 25.0, 25.0, fx + 75.0, 75.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(source), Arc::new(generated)], clip: false });
+            group.extras_mut().shaper = Some(Box::default());
+            group
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_shaper_blend_match_expanded() {
+    // Only the generated art bounds regions, as in the expanded control; the retained source
+    // first child contributes no boundary.
+    let mut live = session();
+    let blend = shaper_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = shaper_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+/// A Blend whose keys are outer clip groups holding an inner clip group whose clipping mask is
+/// a Compound, with the outer 40x40 mask smaller than the inner 50x50 mask.
+fn compound_mask_clip_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make compound-mask clip-group blend", |d, _| {
+        let mask = |d: &mut Document, x: f64, y: f64, size: f64| {
+            let mut m = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(x, y, x + size, y + size)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            if let NodeKind::Path { clipping, .. } = &mut m.kind {
+                *clipping = true;
+            }
+            m
+        };
+        let mut key = |fx: f64| {
+            let compound_mask =
+                Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(mask(d, fx + 25.0, 25.0, 50.0))], rule: FillRule::NonZero });
+            let inner = Node::new(
+                d.alloc_id(),
+                NodeKind::Group {
+                    children: vec![
+                        Arc::new(compound_mask),
+                        Arc::new(Node::path(
+                            d.alloc_id(),
+                            craft_geom::shapes::rectangle(Rect::new(fx, 0.0, fx + 100.0, 100.0)),
+                            vectorcraft_doc::Appearance::default_art(),
+                        )),
+                    ],
+                    clip: true,
+                },
+            );
+            Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask(d, fx + 30.0, 30.0, 40.0)), Arc::new(inner)], clip: true })
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn shape_builder_regions_of_compound_mask_clip_group_blend_match_expanded() {
+    // The inner region is cut by both masks, including when its Compound mask is cut by the
+    // accumulated outer mask.
+    let mut live = session();
+    let blend = compound_mask_clip_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+
+    let mut expanded = session();
+    let control = compound_mask_clip_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+}
+
+#[test]
+fn shape_builder_live_blend_omitted_and_off_give_no_regions_and_merge_errors() {
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    for params in [json!({ "ids": [blend.0] }), json!({ "ids": [blend.0], "liveBlendsAsSteps": false })] {
+        let regions = s.execute("shapeBuilder.regions", &params).unwrap()["regions"].as_array().unwrap().clone();
+        assert!(regions.is_empty(), "{params}: {regions:?}");
+    }
+    for params in [
+        json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]] }),
+        json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": false }),
+    ] {
+        assert!(s_execute_err(&mut s, "shapeBuilder.merge", &params), "{params}");
+        assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "a refused merge leaves the Blend live");
+    }
+}
+
+#[test]
+fn shape_builder_live_blend_explicit_true_matches_expanded_and_merges_in_one_undo() {
+    let mut live = session();
+    let blend = rect_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend], true);
+    assert!(!live_regions.is_empty(), "{live_regions:?}");
+    let mut expanded = session();
+    let control = rect_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[control], false));
+    let r =
+        live.execute("shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": true })).unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "an opted-in touched Blend expands");
+    live.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "one undo restores the live Blend");
+}
+
+#[test]
+fn shape_builder_mixed_ordinary_and_live_blend_merge_leaves_blend_live_when_opted_in() {
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    let a = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 250.0, 0.0, 100.0, 100.0);
+    let r = s
+        .execute("shapeBuilder.merge", &json!({ "ids": [blend.0, a.0, b.0], "points": [[260.0, 50.0], [300.0, 50.0]], "liveBlendsAsSteps": true }))
+        .unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 1, "{r}");
+    assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "a drag touching only ordinary inputs leaves the Blend live");
+    // The ordinary inputs are consumed by the merge, replaced by the merged shape.
+    assert!(s.doc().unwrap().doc.node(a).is_none(), "the merged ordinary input is gone");
+    assert!(s.doc().unwrap().doc.node(b).is_none(), "the merged ordinary input is gone");
+}
+
+#[test]
+fn shape_builder_merge_with_live_blends_expands_only_touched_blend() {
+    let mut s = session();
+    let blend = rect_blend(&mut s);
+    let neighbor = rect(&mut s, 300.0, 300.0, 50.0, 50.0);
+    let before = node(&s, neighbor).geometric_bounds().unwrap();
+    let r = s
+        .execute("shapeBuilder.merge", &json!({ "ids": [blend.0, neighbor.0], "points": [[10.0, 50.0], [60.0, 50.0]], "liveBlendsAsSteps": true }))
+        .unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "the touched Blend expands");
+    assert!(matches!(node(&s, neighbor).kind, NodeKind::Path { .. }), "the untouched neighbor stays a path");
+    assert_eq!(node(&s, neighbor).geometric_bounds().unwrap(), before, "the untouched neighbor keeps its bounds");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&s, blend).kind, NodeKind::Blend { .. }), "one undo restores the Blend");
+    assert_eq!(node(&s, neighbor).geometric_bounds().unwrap(), before);
 }

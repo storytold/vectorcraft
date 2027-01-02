@@ -60,7 +60,7 @@ pub use lookup::{
     EDGE_NAME, FACE_NAME, Face, LIVE_PAINT_NAME, LIVE_PAINT_PREFIX, LP_JOIN_TOL, SOURCES_NAME, builder_members, connected_edges,
     connected_edges_through, drawn_outlines, edge_near, edges, face_at, faces, fill_closes, flood_faces, has_live_paint_outline, is_live_group,
     is_live_paint, live_paint_at, live_paint_takes, lp_stroke_paint, node_outline, outline_snap, path_contains, same_lp_paint, shape_builder_shapes,
-    shapes_for, sources, visible_edge_near, visible_edges_along, visible_face_at,
+    shape_builder_shapes_with, shapes_for, sources, visible_edge_near, visible_edges_along, visible_face_at,
 };
 use map::builder_roots;
 pub use map::{
@@ -115,6 +115,10 @@ pub struct ShapeBuilderOptions {
     /// The color of that highlight (`highlightColor`: `#rrggbb` or a layer color's name; the layer
     /// color Red by default).
     pub stroke_color: [u8; 3],
+    /// Include Live Blends as their evaluated steps (`liveBlendsAsSteps`, off): when off, a live
+    /// Blend is not a Shape Builder input; when on, its steps bound regions and a touched Blend
+    /// expands in the merge.
+    pub live_blends: bool,
 }
 
 /// The color Highlight Stroke When Editable draws in by default: the layer color Red.
@@ -133,6 +137,7 @@ impl Default for ShapeBuilderOptions {
             click_stroke_splits: false,
             highlight_stroke: true,
             stroke_color: STROKE_HIGHLIGHT,
+            live_blends: false,
         }
     }
 }
@@ -410,7 +415,7 @@ impl ShapeBuilderTool {
     /// selection is current and has more than [`BACKGROUND_SEGMENTS`] segments; `false` when it
     /// did not (small selections, the web build), and the command computes it.
     fn start_merge(&mut self, cx: &ToolContext, params: &Value) -> bool {
-        let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
+        let key = RegionCache::key_for_with(cx, self.opts.open_filled_as_closed, self.opts.live_blends);
         if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || !self.map_current(cx) {
             return false;
         }
@@ -438,6 +443,7 @@ impl ShapeBuilderTool {
             // The current fill paints it.
             painted: swatches,
             ends: marquee.map_or_else(|| [pts.first().copied(), pts.last().copied()], |(a, b)| [Some(a), Some(b)]),
+            live_blends: self.opts.live_blends,
         };
         self.merging = MergeJob { map, touched, how, art }.spawn(key, params.clone());
         self.merging.is_some()
@@ -452,7 +458,7 @@ impl ShapeBuilderTool {
     /// merge and reports what went wrong.
     fn poll_merge(&mut self, cx: &ToolContext, wait: bool) -> Vec<Action> {
         let Some(mut m) = self.merging.take() else { return vec![] };
-        let now = RegionCache::key_for(cx, m.key.3);
+        let now = RegionCache::key_for_with(cx, m.key.3, m.key.5);
         if (now.1.0, &now.2) != (m.key.1.0, &m.key.2) {
             return vec![];
         }
@@ -502,7 +508,7 @@ impl ShapeBuilderTool {
             return vec![];
         }
         let ofac = self.opts.open_filled_as_closed;
-        let now = RegionCache::key_for(cx, ofac);
+        let now = RegionCache::key_for_with(cx, ofac, self.opts.live_blends);
         if let Some(mut d) = self.deferred.take() {
             if (d.key.1.0, &d.key.2) != (now.1.0, &now.2) || (d.key.1 != now.1 && !d.source.same_art(&self.cache.source_for(cx, ofac))) {
                 return vec![];
@@ -628,7 +634,7 @@ impl Tool for ShapeBuilderTool {
                 // While the map is being built on another thread, the gesture is recorded and
                 // replayed once the map is there.
                 if self.map_building(cx) {
-                    let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
+                    let key = RegionCache::key_for_with(cx, self.opts.open_filled_as_closed, self.opts.live_blends);
                     let source = self.cache.source_for(cx, self.opts.open_filled_as_closed);
                     self.deferred = Some(Deferred { key, source, events: vec![*ev], released: false });
                     return vec![];
@@ -740,6 +746,9 @@ impl Tool for ShapeBuilderTool {
                 }
                 if self.opts.swatches {
                     params["pickColorFrom"] = json!("swatches");
+                }
+                if self.opts.live_blends {
+                    params["liveBlendsAsSteps"] = json!(true);
                 }
                 // The gesture builds something: the reason the last one built nothing goes.
                 let mut acts: Vec<Action> = std::mem::take(&mut self.diagnosed).then(|| Action::Status(String::new())).into_iter().collect();
@@ -968,6 +977,7 @@ impl Tool for ShapeBuilderTool {
             "clickStrokeSplitsPath": o.click_stroke_splits,
             "highlightStroke": o.highlight_stroke,
             "highlightColor": format!("#{r:02x}{g:02x}{b:02x}"),
+            "liveBlendsAsSteps": o.live_blends,
         })
     }
 
@@ -988,9 +998,11 @@ impl Tool for ShapeBuilderTool {
             "clickStrokeSplitsPath" => o.click_stroke_splits = v.as_bool().unwrap_or(o.click_stroke_splits),
             "highlightStroke" => o.highlight_stroke = v.as_bool().unwrap_or(o.highlight_stroke),
             "highlightColor" => o.stroke_color = lp_color(v).unwrap_or(o.stroke_color),
+            "liveBlendsAsSteps" => o.live_blends = v.as_bool().unwrap_or(o.live_blends),
             _ => {}
         }
         self.stroke = None;
+        self.cache.live_blends = self.opts.live_blends;
         self.cache.clear();
         self.cache.gap = self.gap();
     }
@@ -1021,9 +1033,13 @@ pub fn check_builder_options(tool: &str, values: &serde_json::Map<String, Value>
     };
     for (key, v) in values {
         let error = match key.as_str() {
-            "openFilledAsClosed" | "cursorSwatchPreview" | "highlightFill" | "gapDetection" | "clickStrokeSplitsPath" | "highlightStroke" => {
-                (!v.is_boolean()).then(|| format!("`{key}` must be true or false"))
-            }
+            "openFilledAsClosed"
+            | "cursorSwatchPreview"
+            | "highlightFill"
+            | "gapDetection"
+            | "clickStrokeSplitsPath"
+            | "highlightStroke"
+            | "liveBlendsAsSteps" => (!v.is_boolean()).then(|| format!("`{key}` must be true or false")),
             "pickColorFrom" => one_of(key, v, &["artwork", "swatches"]),
             "selection" => one_of(key, v, &["freeform", "straightLine"]),
             "gapLength" => (!v.as_f64().is_some_and(f64::is_finite)).then(|| format!("`{key}` must be a number")),

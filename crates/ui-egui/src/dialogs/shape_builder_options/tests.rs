@@ -81,3 +81,24 @@ fn a_straight_line_drag_merges_only_the_regions_the_line_crosses() {
     assert!(!after.iter().any(|b| b[1] == 50.0 && b[0] == 100.0), "{after:?}");
     assert!(after.contains(&[180.0, 100.0, 220.0, 150.0]), "{after:?}");
 }
+
+#[test]
+fn shape_builder_live_blends_checkbox_defaults_off_and_round_trips() {
+    let mut a = app();
+    crate::toolbar::open_options(&mut a, "shapeBuilder").unwrap();
+    let opts = a.session.tool_options_of("shapeBuilder");
+    assert_eq!(opts["liveBlendsAsSteps"], json!(false));
+    set(&a, "liveBlendsAsSteps", json!(true)).unwrap();
+    assert!(press_ok(&mut a));
+    let opts = a.session.tool_options_of("shapeBuilder");
+    assert_eq!(opts["liveBlendsAsSteps"], json!(true));
+    assert_eq!(opts["openFilledAsClosed"], json!(true));
+}
+
+#[test]
+fn shape_builder_live_blends_is_rejected_for_fill_area() {
+    let mut a = app();
+    assert!(a.run("tool.setOption", json!({"tool": "fillArea", "values": {"liveBlendsAsSteps": true}})).is_err());
+    assert!(a.run("tool.setOption", json!({"tool": "shapeBuilder", "values": {"liveBlendsAsSteps": true}})).is_ok());
+    assert_eq!(a.session.tool_options_of("shapeBuilder")["liveBlendsAsSteps"], json!(true));
+}
