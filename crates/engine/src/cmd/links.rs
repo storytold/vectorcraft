@@ -2586,7 +2586,12 @@ impl ShownInks {
     /// As an image object of `d` shows them, `own` its choice
     /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
     fn in_document(d: &Document, own: bool) -> Self {
-        Self { through: super::colormgmt::doc_cms(d), own: own && d.color_mode != ColorMode::Cmyk }
+        Self::in_settings(d, super::colormgmt::doc_cms(d), own)
+    }
+
+    /// [`Self::in_document`] in the color settings `through` of `d`.
+    fn in_settings(d: &Document, through: Arc<cms::Cms>, own: bool) -> Self {
+        Self { through, own: own && d.color_mode != ColorMode::Cmyk }
     }
 
     /// `blob`, a linked image, with a preview in the colors its inks show in; making it also checks
@@ -2644,7 +2649,13 @@ thread_local! {
 /// the one it has through the profile its file embeds. One that can't be made is missing. Both are
 /// made once for the same file and color settings.
 fn previews_through_both(d: &Document, blob: &ImageBlob) -> [ImageBlob; 2] {
-    let colors = super::place::document::ColorsShown::of(&super::colormgmt::doc_cms(d));
+    previews_in_settings(d, &super::colormgmt::doc_cms(d), blob)
+}
+
+/// [`previews_through_both`] in the color settings `through` of `d`. The previews are made in them and kept
+/// for them, also when the working color settings change before both are made.
+fn previews_in_settings(d: &Document, through: &Arc<cms::Cms>, blob: &ImageBlob) -> [ImageBlob; 2] {
+    let colors = super::place::document::ColorsShown::of(through);
     let kept = {
         let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
         pairs.retain(|pair| pair.of.strong_count() > 0);
@@ -2660,7 +2671,10 @@ fn previews_through_both(d: &Document, blob: &ImageBlob) -> [ImageBlob; 2] {
     }
     #[cfg(test)]
     PAIRS_MADE.set(PAIRS_MADE.get() + 1);
-    let made = [false, true].map(|own| fileio::preview_with_clip(ShownInks::in_document(d, own).preview(ImageBlob { proxy: None, ..blob.clone() })));
+    let made = [false, true].map(|own| {
+        let inks = ShownInks::in_settings(d, Arc::clone(through), own);
+        fileio::preview_with_clip(inks.preview(ImageBlob { proxy: None, ..blob.clone() }))
+    });
     if let [Some(plain), Some(own)] = made.each_ref().map(|image| image.proxy.clone()) {
         let mut pairs = PREVIEW_PAIRS.lock().unwrap_or_else(PoisonError::into_inner);
         while pairs.len() >= MAX_PREVIEW_PAIRS {
@@ -3650,8 +3664,11 @@ pub(crate) fn set_image_from_path(
 /// through another name of the file, else the first page in its crop box. An error when `id` is neither
 /// an image nor a placed document.
 fn placed_page_of(d: &Document, id: NodeId, path: &str, doc_path: Option<&str>) -> Result<(u32, bool, PageBox)> {
-    // A stored path that isn't followed is not looked at.
-    let shows_it = |link: &LinkInfo| fileio::document_path(&link.path, doc_path).is_ok_and(|shown| fileio::same_file(&shown, path));
+    // A path that isn't followed or may not be read is not looked at.
+    let may_look = |path: &str| crate::file_access::check_read(path).is_ok();
+    let shows_it = |link: &LinkInfo| {
+        may_look(path) && fileio::document_path(&link.path, doc_path).is_ok_and(|shown| may_look(&shown) && fileio::same_file(&shown, path))
+    };
     match &d.node(id).ok_or(EngineError::NoNode(id))?.kind {
         NodeKind::PlacedDocument(p) if shows_it(&p.link) => Ok((p.page(), p.bounding, p.page_box)),
         NodeKind::PlacedDocument(_) | NodeKind::Image(_) => Ok((1, false, PageBox::Crop)),
@@ -9675,11 +9692,8 @@ mod tests {
         assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 
-    /// A CMYK image linked through the document's profile and through its own gets its two previews
-    /// once for all copies of the document, and new ones when the document's profile changes. A copy
-    /// made from the kept previews is the same as the first.
-    #[test]
-    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+    /// A square CMYK TIFF in one ink, larger than a preview, with a profile of its own. Its side and the image.
+    fn inks_tiff() -> (u32, ImageBlob) {
         use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
 
         let side = PROXY_SIZE + 1;
@@ -9687,8 +9701,36 @@ mod tests {
         let image = Image { width: side, height: side, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
         let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
         let layout = Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: Some(&icc), xmp: None };
-        let blob = ImageBlob::new("image/tiff", write(&image, &layout).unwrap());
+        (side, ImageBlob::new("image/tiff", write(&image, &layout).unwrap()))
+    }
 
+    /// The two previews of a linked image are made in the color settings that they are kept for, also while
+    /// others are in use.
+    #[test]
+    fn the_previews_of_a_linked_image_are_made_in_the_settings_they_are_kept_for() {
+        // A document without a CMYK profile shows inks through the working one.
+        let mut d = Document::new(300.0, 300.0);
+        // Each call reads another copy of the file, so no preview that is kept answers for it.
+        let made = |d: &Document, cmyk: &str| {
+            let settings = cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() };
+            let through = Arc::new(cms::Cms::new(&settings).unwrap());
+            previews_in_settings(d, &through, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"))
+        };
+        let [coated, own] = made(&d, cms::FOGRA51_CMYK);
+        let [device, same_own] = made(&d, cms::DEVICE_CMYK);
+        assert!(coated != device, "the two working profiles show the ink in different colors");
+        assert!(own == same_own, "the working profile does not change what the file's own profile shows");
+        d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let assigned = previews_through_both(&d, &inks_tiff().1).map(|blob| blob.proxy.expect("a preview"));
+        assert!(assigned == [coated, own], "a document with the profile shows the ink in the same colors");
+    }
+
+    /// A CMYK image linked through the document's profile and through its own gets its two previews
+    /// once for all copies of the document, and new ones when the document's profile changes. A copy
+    /// made from the kept previews is the same as the first.
+    #[test]
+    fn copies_of_a_document_share_the_two_previews_of_a_linked_image() {
+        let (side, blob) = inks_tiff();
         let mut d = Document::new(300.0, 300.0);
         d.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
         let blob = ShownInks::in_document(&d, false).preview(blob);

@@ -1090,9 +1090,14 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
             copy
         };
         if tiles {
-            // Tiles made of the same art have the same ids, which each tile's connectors name.
-            for tile in art.children_mut().into_iter().flatten() {
-                *tile = Arc::new(copy(d, tile));
+            // A tile's art is its last child. Its connectors name objects by the ids they have in the brush,
+            // which tiles made of the same art share, and the group and the frame marker around it may have
+            // one of them: the art of each tile is copied alone.
+            for tile in art.children_mut().into_iter().flatten().map(Arc::make_mut) {
+                d.set_fresh_id(tile);
+                let Some((stored, markers)) = tile.children_mut().and_then(|parts| parts.split_last_mut()) else { continue };
+                markers.iter_mut().for_each(|marker| d.set_fresh_id(Arc::make_mut(marker)));
+                *stored = Arc::new(copy(d, stored));
             }
             d.set_fresh_id(&mut art);
         } else {

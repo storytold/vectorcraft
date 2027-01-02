@@ -2155,6 +2155,117 @@ fn expand_leaves_the_effects_and_blends_in_an_envelope_that_stays() {
     assert_eq!(text_objects(&s), 0, "the type beside the envelope is outlined");
 }
 
+/// Expand leaves a frame of threaded type in an envelope that stays at its place in the thread, with the text
+/// it has. Type in perspective is outlined first and comes back. The text that the outlines of the thread's
+/// last frame have no room for goes on to the frame in the envelope.
+#[test]
+fn threaded_type_in_an_envelope_that_stays_keeps_its_place_and_its_text() {
+    let text = |d: &vectorcraft_doc::Document, id: u64| match d.node(NodeId(id)).map(|n| &n.kind) {
+        Some(NodeKind::Text(t)) => t.plain_text(),
+        kind => panic!("{id} is not type: {kind:?}"),
+    };
+    for (what, held, projected, outlined) in [
+        ("the middle frame", 1, true, false),
+        ("the last frame", 2, true, false),
+        ("the middle frame, the last one outlined", 1, true, true),
+        ("the middle frame, not in perspective, the last one outlined", 1, false, true),
+    ] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        let made = |s: &mut Session, command: &str, params: Value| {
+            let made = run(s, command, params);
+            made["id"].as_u64().or(made["ids"][0].as_u64()).unwrap_or_else(|| panic!("{command}: {made}"))
+        };
+        let story = "ONE TWO THREE FOUR FIVE SIX SEVEN EIGHT NINE TEN ".repeat(6);
+        let frames = [(20, 20, 60, story.as_str()), (430, 400, 40, ""), (430, 480, 20, "")]
+            .map(|(x, y, height, text)| made(&mut s, "text.create", json!({"x": x, "y": y, "text": text, "area": {"width": 150, "height": height}})));
+        for pair in frames.windows(2) {
+            run(&mut s, "text.thread.add", json!({"from": pair[0], "to": pair[1]}));
+        }
+        let held = frames[held];
+        if projected {
+            run(&mut s, "perspective.attach", json!({"ids": [held], "plane": "right"}));
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            doc.node_mut(NodeId(held)).unwrap().appearance.effects.push(effect("path.offsetPath", json!({"offset": 1})));
+        }
+        // An envelope around a stroked path stays in a group with a stroke of its own that an effect reshapes.
+        let stroked = made(&mut s, "shape.rectangle", json!({"x": 440, "y": 340, "width": 30, "height": 30}));
+        run(&mut s, "paint.setStroke", json!({"ids": [stroked], "color": "#008000"}));
+        run(&mut s, "select.set", json!({"ids": [held, stroked]}));
+        run(&mut s, "object.group", json!({}));
+        let envelope = made(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
+        let beside = made(&mut s, "shape.rectangle", json!({"x": 300, "y": 20, "width": 30, "height": 30}));
+        run(&mut s, "select.set", json!({"ids": [envelope, beside]}));
+        let group = made(&mut s, "object.group", json!({}));
+        let letters = made(&mut s, "text.create", json!({"x": 300, "y": 200, "text": "HE"}));
+        let group = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(group)).unwrap();
+        group.appearance = red_stroke().into();
+        group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let selected: Vec<u64> = [envelope, letters].into_iter().chain(outlined.then_some(frames[2])).collect();
+        run(&mut s, "select.set", json!({"ids": selected}));
+
+        let before = s.doc().unwrap().doc.clone();
+        let texts = frames.map(|id| text(&before, id));
+        let reply = run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+        assert_eq!(reply["leftLive"], json!([envelope]), "{what}: {reply}");
+        let doc = &s.doc().unwrap().doc;
+        let is_outlined = |id: u64| doc.node(NodeId(id)).is_none_or(|n| !matches!(n.kind, NodeKind::Text(_)));
+        assert!(is_outlined(letters), "{what}: the other type is outlined");
+        if outlined {
+            assert!(is_outlined(frames[2]), "{what}: the last frame is outlined");
+            assert_eq!(doc.text_threads, [[frames[0], frames[1]].map(NodeId)], "{what}");
+            let Some(NodeKind::Text(last)) = before.node(NodeId(frames[2])).map(|n| &n.kind) else { panic!("{what}: not type") };
+            let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), last);
+            let overset = &texts[2][shown..];
+            assert!(!overset.is_empty(), "{what}: the last frame has no room for all of its text");
+            assert_eq!([text(doc, frames[0]), text(doc, frames[1])], [texts[0].clone(), format!("{}{overset}", texts[1])], "{what}");
+        } else {
+            assert_eq!(doc.text_threads, before.text_threads, "{what}");
+            assert_eq!(frames.map(|id| text(doc, id)), texts, "{what}");
+            assert!(doc.node(NodeId(envelope)) == before.node(NodeId(envelope)), "{what}: the envelope is as it was");
+        }
+    }
+}
+
+/// A path whose stroke stays, as an effect reshapes the stroke of a group around it, is in `leftLive` when its
+/// fills expand too: the reply lists the path that has the stroke then.
+#[test]
+fn a_path_that_keeps_its_stroke_is_listed_when_its_fills_expand() {
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    let green = Paint::solid(Color::rgb8(0, 128, 0));
+    let stroked = |id, fills: Vec<Paint>| {
+        let mut path = Node::clone(&square(id, 100.0, 20.0 + (id - 102) as f64 * 60.0));
+        path.appearance = Appearance::basic(Paint::None, green.clone(), 10.0).into();
+        let fills = fills.into_iter().map(|paint| AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint)));
+        path.appearance.items.splice(0..0, fills);
+        path
+    };
+    for (what, fills) in [
+        ("no fill", vec![]),
+        ("a gradient", vec![ramp.clone()]),
+        ("a pattern", vec![dots.clone()]),
+        ("a pattern over a gradient", vec![ramp.clone(), dots.clone()]),
+        ("a gradient over a pattern", vec![dots.clone(), ramp.clone()]),
+    ] {
+        let mut group = painted_group(103, vec![Arc::new(stroked(102, fills))]);
+        group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+        let mut s = holding(vec![group, stroked(104, vec![])], &[102, 104]);
+        let tile = vectorcraft_doc::PatternDef::new("Dots", vec![square(901, 0.0, 0.0)]);
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).patterns.push(tile);
+        let reply = run(&mut s, "object.expand", json!({"object": false}));
+        let mut left = vec![];
+        s.doc().unwrap().doc.walk(|n| {
+            if n.appearance.stroke().is_some_and(|st| st.visible && st.paint == green) {
+                left.push(n.id.0);
+            }
+        });
+        assert!(!left.is_empty(), "{what}: the stroke stays");
+        assert_eq!(reply["leftLive"], json!(left), "{what}: {reply}");
+    }
+}
+
 fn envelope_objects(s: &Session) -> usize {
     let mut count = 0;
     s.doc().unwrap().doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Envelope { .. })));

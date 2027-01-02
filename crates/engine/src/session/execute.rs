@@ -15,13 +15,17 @@ use crate::command_sets::{find_selects, only_finds};
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
-/// Add `warning` to the `warning` of a command's reply `fields`, and to its `warningDetails` when it lists
-/// some, unless it is there. False, changing nothing, when `warning` is no text.
+/// Add `warning` to the `warning` of a command's reply `fields`, and to its `warningDetails`, unless it is
+/// there. A reply with a warning and no such list gets one of both warnings, and one without a warning gets
+/// none. False, changing nothing, when `warning` is no text.
 fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bool {
+    // The warning that the reply had before another one joined it.
+    let mut earlier = None;
     match fields.get_mut("warning") {
         Some(Value::String(existing)) => {
             if !existing.contains(warning) {
                 if !existing.is_empty() {
+                    earlier = Some(existing.clone());
                     existing.push_str("; ");
                 }
                 existing.push_str(warning);
@@ -32,10 +36,12 @@ fn add_warning(fields: &mut serde_json::Map<String, Value>, warning: &str) -> bo
         }
         _ => return false,
     }
-    if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty())
-        && !details.iter().any(|detail| detail.as_str() == Some(warning))
-    {
-        details.push(Value::String(warning.into()));
+    if let Some(details) = fields.get_mut("warningDetails").and_then(Value::as_array_mut).filter(|list| !list.is_empty()) {
+        if !details.iter().any(|detail| detail.as_str() == Some(warning)) {
+            details.push(Value::String(warning.into()));
+        }
+    } else if let Some(earlier) = earlier {
+        fields.insert("warningDetails".into(), serde_json::json!([earlier, warning]));
     }
     true
 }
@@ -1359,7 +1365,7 @@ impl Session {
 mod tests {
     use serde_json::json;
 
-    use super::{Session, with_settled_warnings};
+    use super::{Session, Value, add_warning, with_settled_warnings};
 
     #[test]
     fn settled_preview_collects_warning_details_and_legacy_warning() {
@@ -1394,5 +1400,28 @@ mod tests {
         assert_eq!(with_settled_warnings(json!(null), &settled[..1]), json!({"warning": "a", "warningDetails": ["a"], "previewWarning": "a"}));
         assert_eq!(with_settled_warnings(json!([1]), &settled), json!([1]));
         assert_eq!(with_settled_warnings(json!({"ran": 1}), &[]), json!({"ran": 1}));
+    }
+
+    /// Every warning in a reply's joined text is in its list too, also the one that the reply had without a list.
+    /// A reply with one warning gets no list.
+    #[test]
+    fn a_second_warning_is_listed_with_the_first() {
+        for (what, reply, added, want) in [
+            ("no warning", json!({"ran": 1}), true, json!({"ran": 1, "warning": "b"})),
+            ("no list", json!({"warning": "a"}), true, json!({"warning": "a; b", "warningDetails": ["a", "b"]})),
+            ("an empty list", json!({"warning": "a", "warningDetails": []}), true, json!({"warning": "a; b", "warningDetails": ["a", "b"]})),
+            (
+                "two in the list",
+                json!({"warning": "a; c", "warningDetails": ["a", "c"]}),
+                true,
+                json!({"warning": "a; c; b", "warningDetails": ["a", "c", "b"]}),
+            ),
+            ("the same warning", json!({"warning": "b"}), true, json!({"warning": "b"})),
+            ("a warning that is no text", json!({"warning": 1}), false, json!({"warning": 1})),
+        ] {
+            let Value::Object(mut fields) = reply else { panic!("{what}: not an object") };
+            assert_eq!(add_warning(&mut fields, "b"), added, "{what}");
+            assert_eq!(Value::Object(fields), want, "{what}");
+        }
     }
 }

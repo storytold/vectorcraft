@@ -2739,6 +2739,128 @@ fn a_frame_that_leaves_its_thread_takes_its_greek_spelling_along() {
     assert_eq!(greek_breaks(&d, a), ((false, false), Some(4)));
 }
 
+/// Make the frames `out` of `d` other art, as an edit that outlines them does.
+fn make_art(d: &mut Document, out: &[u64]) {
+    let (before, was) = (d.clone(), frames(d));
+    for id in out {
+        d.node_mut(NodeId(*id)).unwrap().kind = Node::group(NodeId(*id), vec![]).kind;
+    }
+    leave_threads(d, &was);
+    reflow(&before, d);
+}
+
+/// Give `d` the objects `back` as they are in `before`, as the edit does that undoes what was made of them.
+fn give_back(d: &mut Document, before: &Document, back: &[u64]) {
+    let now = d.clone();
+    let back: Vec<NodeId> = back.iter().map(|id| NodeId(*id)).collect();
+    for id in &back {
+        *d.node_mut(*id).unwrap() = before.node(*id).unwrap().clone();
+    }
+    give_back_frames(d, &now, before, &back);
+    reflow(&now, d);
+}
+
+/// The text of area type `id` of `d`.
+fn held_text(d: &Document, id: u64) -> String {
+    text_of(d, NodeId(id)).unwrap().plain_text()
+}
+
+/// Frames that come back after they became other art are in their thread again, in the old order and with
+/// the old text in each frame. The text that the last frame has no room for is in the thread once. When
+/// the last frame stays other art, that text goes on to the frame that came back.
+#[test]
+fn frames_that_come_back_take_their_old_places_in_their_thread() {
+    let (s, ids) = three_frames(&TEXT.repeat(4), 20.0);
+    let before = (*s.doc().unwrap().doc).clone();
+    let texts = ids.map(|id| text(&s, id));
+    let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), text_of(&before, NodeId(ids[2])).unwrap());
+    let overset = &texts[2][shown..];
+    assert!(!overset.is_empty(), "the last frame has no room for all of its text");
+    // The frames that each edit makes other art, and those that come back.
+    let cases = [
+        ("the middle frame", vec![vec![1]], vec![1]),
+        ("the last frame", vec![vec![2]], vec![2]),
+        ("the last two frames", vec![vec![1, 2]], vec![1, 2]),
+        ("the frames in two steps", vec![vec![1], vec![0, 2]], vec![0, 1, 2]),
+        ("the middle frame, the last one left with it", vec![vec![1, 2]], vec![1]),
+        ("the middle frame, the last one left later", vec![vec![1], vec![2]], vec![1]),
+        ("the middle frame, both others left", vec![vec![1], vec![0, 2]], vec![1]),
+        ("a frame that stayed type", vec![vec![2]], vec![1]),
+    ];
+    for (what, edits, back) in cases {
+        let mut d = before.clone();
+        for out in &edits {
+            make_art(&mut d, &out.iter().map(|i| ids[*i]).collect::<Vec<_>>());
+        }
+        give_back(&mut d, &before, &back.iter().map(|i| ids[*i]).collect::<Vec<_>>());
+        let live: Vec<usize> = (0..3).filter(|i| back.contains(i) || !edits.iter().any(|out| out.contains(i))).collect();
+        let thread: Vec<NodeId> = live.iter().map(|i| NodeId(ids[*i])).collect();
+        assert_eq!(d.text_threads, if live.len() > 1 { vec![thread] } else { vec![] }, "{what}");
+        let passed_on = if live.contains(&2) { "" } else { overset };
+        let want: Vec<String> = live.iter().map(|i| texts[*i].clone() + if live.last() == Some(i) { passed_on } else { "" }).collect();
+        assert_eq!(live.iter().map(|i| held_text(&d, ids[*i])).collect::<Vec<_>>(), want, "{what}");
+        assert!(live.len() < 3 || d.layers == before.layers, "{what}: the frames are as they were");
+    }
+}
+
+/// A frame that comes back has its old place in the story also when words went on to other frames since, or
+/// left with a frame that became other art later. No word is in the thread twice, and type that is in its
+/// thread under a new id keeps its paint.
+#[test]
+fn a_frame_that_comes_back_keeps_the_story_in_order() {
+    let (s, [a, b, c]) = three_frames(&TEXT.repeat(4), 20.0);
+    let before = (*s.doc().unwrap().doc).clone();
+    let [first, middle, last] = [a, b, c].map(|id| text(&s, id));
+    let hold = |d: &mut Document, id: u64, text: &str| {
+        let Some(NodeKind::Text(t)) = d.node_mut(NodeId(id)).map(|n| &mut n.kind) else { panic!("not text") };
+        t.runs = vec![TextRun { text: text.into(), ..t.runs[0].clone() }];
+        refresh_bounds(t);
+    };
+    // The last frame's first word, which can move on to the first frame, and the text that it has no room for
+    // without the first word of that, which the middle frame can show.
+    let after_word = |text: &str| text.find(' ').unwrap() + 1;
+    let (word, rest) = last.split_at(after_word(&last));
+    let grown = format!("{first}{word}");
+    let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), text_of(&before, NodeId(c)).unwrap());
+    let overset = &last[shown + after_word(&last[shown..])..];
+
+    // What the first frame holds after the others became other art, the one that comes back, and its text then.
+    for (what, holds, back, want) in [
+        ("the last frame left later, without its first word", &grown, b, format!("{middle}{word}")),
+        ("the middle frame left later, with an overset word", &format!("{first}{overset}"), c, last.clone()),
+        ("the last frame passed on its overset text", &format!("{first}{overset}"), b, format!("{middle}{overset}")),
+    ] {
+        let mut d = before.clone();
+        make_art(&mut d, &[b, c]);
+        hold(&mut d, a, holds);
+        give_back(&mut d, &before, &[back]);
+        assert_eq!(d.text_threads, [[a, back].map(NodeId)], "{what}");
+        assert_eq!(held_text(&d, a) + &held_text(&d, back), format!("{first}{want}"), "{what}");
+    }
+
+    for moved in [false, true] {
+        let mut d = before.clone();
+        let renamed = d.alloc_id().0;
+        let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+        let mut kept = d.node(NodeId(a)).unwrap().clone();
+        kept.id = NodeId(renamed);
+        let NodeKind::Text(t) = &mut kept.kind else { panic!("not text") };
+        for r in &mut t.runs {
+            r.style.fill = red.clone();
+        }
+        d.node_mut(NodeId(a)).unwrap().kind = Node::group(NodeId(a), vec![std::sync::Arc::new(kept)]).kind;
+        d.text_threads = vec![[renamed, b, c].map(NodeId).to_vec()];
+        make_art(&mut d, &[b]);
+        let parts = if moved { [grown.as_str(), rest] } else { [first.as_str(), last.as_str()] };
+        hold(&mut d, renamed, parts[0]);
+        hold(&mut d, c, parts[1]);
+        give_back(&mut d, &before, &[b]);
+        assert_eq!(d.text_threads, [[renamed, b, c].map(NodeId)], "moved: {moved}");
+        assert_eq!([renamed, b, c].map(|id| held_text(&d, id)).concat(), [first.as_str(), &middle, &last].concat(), "moved: {moved}");
+        assert_eq!(text_of(&d, NodeId(renamed)).unwrap().runs[0].style.fill, red, "moved: {moved}: the new type keeps its paint");
+    }
+}
+
 /// When the second of four frames is missing or becomes point type or a group, the last two stay
 /// threaded and the remaining frames keep their text and glyph positions. A copy with all frames
 /// keeps the whole thread. A copy with no frames has no threads.

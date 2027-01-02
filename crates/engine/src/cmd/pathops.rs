@@ -3140,7 +3140,7 @@ fn may_paint_butt_stroke(n: &Node) -> bool {
 /// Does Outline Stroke have a stroke to turn into art under `n`, outside the dimension subtrees
 /// the command will keep? Guides, clipping paths, type and the members of a compound shape at or under `n`
 /// are not outlined.
-fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
+pub(super) fn has_outlinable_stroke(n: &Node, kept: &[NodeId]) -> bool {
     if kept.contains(&n.id) {
         return false;
     }

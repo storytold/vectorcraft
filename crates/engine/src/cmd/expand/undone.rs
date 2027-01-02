@@ -74,11 +74,15 @@ impl Undone {
 }
 
 /// Why `expand` was undone, or `None` when it expanded fills or found none. The objects that the effects of an
-/// undone step made do not count.
+/// undone step made do not count, and the paths that keep their strokes are those from before it.
 fn fill_step(effects: &mut FillEffects, expand: impl FnOnce(&mut FillEffects) -> Result<()>) -> Option<EngineError> {
     let objects_left = effects.objects.left;
-    let error = with_dropped(|| expand(effects)).err()?;
+    let Err(error) = with_dropped(|| expand(effects)) else {
+        effects.follow_strokes();
+        return None;
+    };
     effects.objects.left = objects_left;
+    effects.stroke_copies.clear();
     let none_found = matches!(&error, EngineError::Other(message) if message == NO_GRADIENT_FILLS || message == NOTHING_TO_EXPAND);
     (!none_found).then_some(error)
 }
@@ -114,14 +118,17 @@ mod tests {
     #[test]
     fn an_undone_fill_step_gives_its_reason_and_its_objects_back() {
         for (message, noted) in [(OUT_OF_RANGE, true), (NOTHING_TO_EXPAND, false), (NO_GRADIENT_FILLS, false)] {
-            let mut effects = FillEffects::new();
+            let mut effects = FillEffects { left_stroked: vec![NodeId(7)], ..FillEffects::new() };
             let (mut undone, before) = (Undone::default(), effects.objects.left);
             let step = |effects: &mut FillEffects| {
                 effects.objects.left -= 5;
+                effects.stroke_copies.insert(NodeId(7), vec![NodeId(8)]);
                 Err(refusal(message))
             };
             undone.pattern_fills(&mut effects, step).unwrap();
             assert_eq!(effects.objects.left, before, "{message}");
+            undone.pattern_fills(&mut effects, |_| Ok(())).unwrap();
+            assert_eq!(effects.left_stroked, [NodeId(7)], "{message}");
             assert_eq!(reason(undone), noted.then(|| message.to_string()));
         }
     }
