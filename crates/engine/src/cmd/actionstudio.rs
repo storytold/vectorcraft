@@ -793,8 +793,14 @@ fn selects_new_art(command: &str, params: &Value) -> bool {
         | "edit.pasteOnAllArtboards"
         | "edit.pasteWithoutFormatting" => true,
         "perspective.draw" => params["command"].as_str().is_some_and(|draw| selects_new_art(draw, &params["params"])),
+        // Keep Selected is off for a blob that does not name it, and on for the other strokes.
+        "path.blob" => params["select"] != false && params["keepSelected"] == true,
         _ if crate::tooling::draws_selectable_art(command) => params["select"] != false && !is_unselected_stroke(command, params),
-        _ => params["copy"] == true && (command.starts_with("object.") || command.starts_with("perspective.")),
+        // An empty list of ids copies nothing and leaves the selection as it is.
+        _ => {
+            let transforms = command.starts_with("object.") || command.starts_with("perspective.");
+            transforms && params["copy"] == true && named_ids(params).is_none_or(|ids| !ids.is_empty())
+        }
     }
 }
 

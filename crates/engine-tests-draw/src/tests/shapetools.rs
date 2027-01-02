@@ -1312,7 +1312,11 @@ fn action_studio_links_a_batch_that_adds_no_anchors_by_what_else_is_selected() {
     let duplicate = step("edit.duplicate", json!({"ids": [seed.0]}));
     let transform = |copy: bool| step("object.transform", json!({"ids": [seed.0], "matrix": [1, 0, 0, 1, 10, 0], "copy": copy}));
     let paste = step("edit.paste", json!({}));
+    let blob = step("path.blob", json!({"points": [[120, 600], [220, 610]], "size": 10, "merge": false}));
+    let kept_blob = step("path.blob", json!({"points": [[120, 600], [220, 610]], "size": 10, "merge": false, "keepSelected": true}));
     for (mut steps, linked) in [
+        (vec![set.clone(), kept_blob, remove.clone()], false),
+        (vec![set.clone(), blob, remove.clone()], true),
         (vec![all.clone()], false),
         (vec![all, save, recall], false),
         (vec![none.clone(), shape.clone()], false),
@@ -1345,25 +1349,28 @@ fn action_studio_links_a_batch_that_adds_no_anchors_by_what_else_is_selected() {
     }
 }
 
-/// A copy of another object is selected in place of the stroke, so a move after it does not run on the stroke.
+/// A copy of another object is selected in place of the stroke, so a move after it does not run on the stroke. A
+/// transform that makes no copy leaves the stroke selected.
 #[test]
 fn action_studio_does_not_link_a_move_of_a_copy_that_replaces_the_picked_stroke() {
-    for copy in [true, false] {
-        let (mut s, seed) = seeded(true);
+    let (_, seed) = seeded(true);
+    for (ids, copy, linked) in [(vec![seed.0], true, false), (vec![seed.0], false, true), (vec![], true, true)] {
+        let (mut s, same_seed) = seeded(true);
+        assert_eq!(same_seed, seed);
         s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
         stroke_with(&mut s, "blobBrush", false, 100.0);
         let stroke = newest(&s);
         let steps = json!([
             {"command": "select.set", "params": {"ids": [stroke.0]}},
-            {"command": "object.transform", "params": {"ids": [seed.0], "matrix": [1, 0, 0, 1, 10, 0], "copy": copy}},
+            {"command": "object.transform", "params": {"ids": ids, "matrix": [1, 0, 0, 1, 10, 0], "copy": copy}},
             {"command": "object.move", "params": {"dx": 40, "dy": 60}},
         ]);
         s.execute("command.batch", &json!({"commands": steps})).unwrap();
-        assert_eq!(s.doc().unwrap().selection.contains(stroke), !copy, "copy: {copy}");
+        assert_eq!(s.doc().unwrap().selection.contains(stroke), linked, "{steps}");
         let live = &s.doc().unwrap().action_studio;
-        assert_eq!(live.nodes.len(), 2, "copy: {copy}");
+        assert_eq!(live.nodes.len(), 2, "{steps}");
         let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
-        assert_eq!(link, (!copy).then(|| live.nodes[0].id()), "copy: {copy}");
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "{steps}");
     }
 }
 
