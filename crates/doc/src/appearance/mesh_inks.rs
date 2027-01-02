@@ -1,6 +1,5 @@
 //! The inks that a piece of a gradient mesh mixes, kept for separations of art baked from the mesh.
 
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -242,11 +241,12 @@ pub fn existing_mesh_ink_losses(doc: &Document, source: &Node) -> PaintSources {
 
 fn mesh_ink_notes(doc: Option<&Document>, source: &Node, include_kept: bool) -> PaintSources {
     let mut links = BTreeMap::new();
-    let mut shown = ShownArt { waiting: vec![(Cow::Borrowed(source), None)], followed: BTreeSet::new(), objects_left: MAX_COPIED_OBJECTS };
+    let mut shown = ShownArt { waiting: vec![(source, None)], followed: BTreeSet::new(), objects_left: MAX_COPIED_OBJECTS };
     while let Some((art, instance)) = shown.waiting.pop() {
-        let repainted = instance.map(|instance| symbol_overrides::instance_art(&art, &instance));
-        let mut open = vec![repainted.as_ref().unwrap_or(&art)];
-        while let Some(n) = open.pop() {
+        let repainted = instance.map(|instance| symbol_overrides::instance_art(art, &instance));
+        // Each with whether it is in a Repeater whose copies take one sampled color in place of their paints.
+        let mut open = vec![(repainted.as_ref().unwrap_or(art), false)];
+        while let Some((n, sampled)) = open.pop() {
             for (color, name) in n.extras().mesh_ink_sources.iter().flat_map(|sources| sources.iter()) {
                 if let Some(name) = name
                     && (include_kept || !keeps_mesh_ink(n, name))
@@ -254,81 +254,82 @@ fn mesh_ink_notes(doc: Option<&Document>, source: &Node, include_kept: bool) -> 
                     links.entry(name.clone()).or_insert(*color);
                 }
             }
-            mixed_links(n, &mut links, include_kept);
-            shown.open_members(n, &mut open);
+            if !sampled {
+                mixed_links(n, &mut links, include_kept);
+            }
+            let samples = sampled || matches!(&n.kind, NodeKind::Repeat(spec) if spec.samples_colors());
+            open.extend(drawn_members(n).map(|c| (c, samples)));
             if let Some(doc) = doc {
-                shown.follow(doc, n);
+                shown.follow(doc, n, sampled);
             }
         }
     }
     (!links.is_empty()).then(|| Arc::new(links.into_iter().map(|(name, color)| (color, Some(name))).collect()))
 }
 
-/// The maximum number of objects and mesh points [`mesh_ink_notes`] copies to repaint the art of symbols
-/// and Repeaters. Instances past that limit use their symbol's paints, and copies of a Repeater those of
-/// its sources.
+/// The shown members of `n`, without the boundary of a Repeater, which draws nothing.
+fn drawn_members(n: &Node) -> impl Iterator<Item = &Node> {
+    let members = match &n.kind {
+        NodeKind::Repeat(spec) => spec.repeated(),
+        _ => n.children().map_or(&[][..], Vec::as_slice),
+    };
+    members.iter().filter(|c| c.visible).map(|c| &**c)
+}
+
+/// The maximum number of objects and mesh points [`mesh_ink_notes`] copies to repaint symbol art.
+/// Instances past that limit use their symbol's paints.
 const MAX_COPIED_OBJECTS: usize = 200_000;
 
-/// The art of symbols, patterns and Repeaters that [`mesh_ink_notes`] still has to look at.
+/// The art of symbols and patterns that [`mesh_ink_notes`] still has to look at.
 struct ShownArt<'a> {
     /// Each with the instance whose paints change it, if one does.
-    waiting: Vec<(Cow<'a, Node>, Option<Node>)>,
+    waiting: Vec<(&'a Node, Option<Node>)>,
     /// What has been added: true for a pattern, the name, and the [`repaint_key`] of the instance.
     followed: BTreeSet<(bool, String, Option<String>)>,
     objects_left: usize,
 }
 
 impl<'a> ShownArt<'a> {
-    /// Add the shown members of `n` to `open`, without the boundary of a Repeater, which draws nothing. The
-    /// sources of a Repeater whose copies each take one sampled color are added in one color.
-    fn open_members<'n>(&mut self, n: &'n Node, open: &mut Vec<&'n Node>) {
-        let NodeKind::Repeat(spec) = &n.kind else {
-            open.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
-            return;
-        };
-        for source in spec.repeated().iter().filter(|c| c.visible) {
-            if spec.samples_colors() && self.takes_copy(source) {
-                let mut copy = Node::clone(source);
-                crate::pattern::color_repeat_copy(&mut copy, &Paint::solid(Color::BLACK));
-                self.waiting.push((Cow::Owned(copy), None));
-            } else {
-                open.push(source);
-            }
-        }
-    }
-
     /// Add the art of the symbols and the patterns that `n` itself shows, inline graphics included, once
-    /// for each way that instances repaint it. A stain does not reach the art of an inline graphic.
-    fn follow(&mut self, doc: &'a Document, n: &Node) {
+    /// for each way that instances repaint it. A stain does not reach the art of an inline graphic. With
+    /// `sampled`, a sampled color takes the place of the paints of `n`, patterns included, and of those of
+    /// its symbol's art.
+    fn follow(&mut self, doc: &'a Document, n: &Node, sampled: bool) {
         if let NodeKind::Text(t) = &n.kind {
             for graphic in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
                 if self.followed.insert((false, graphic.symbol.clone(), None))
                     && let Some(symbol) = doc.symbol(&graphic.symbol)
                 {
-                    self.waiting.push((Cow::Borrowed(&*symbol.art), None));
+                    self.waiting.push((&*symbol.art, None));
                 }
             }
         }
-        for name in drawn_patterns(n) {
+        for name in drawn_patterns(n).filter(|_| !sampled) {
             if self.followed.insert((true, name.to_owned(), None)) {
                 let art = doc.pattern(name).into_iter().flat_map(|p| &p.art).filter(|n| n.visible);
-                self.waiting.extend(art.map(|n| (Cow::Borrowed(&**n), None)));
+                self.waiting.extend(art.map(|n| (&**n, None)));
             }
         }
         let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind else { return };
+        // Which color is sampled does not matter: any one leaves no mix of inks.
+        let in_one_color = sampled.then(|| {
+            let mut copy = n.clone();
+            crate::pattern::color_repeat_copy(&mut copy, &Paint::solid(Color::BLACK));
+            copy
+        });
+        let n = in_one_color.as_ref().unwrap_or(n);
         let key = repaint_key(n);
         let repaints = key.is_some();
         if !self.followed.insert((false, name.clone(), key)) {
             return;
         }
         let Some(symbol) = doc.symbol(name) else { return };
-        let art = Cow::Borrowed(&*symbol.art);
         if !repaints {
-            self.waiting.push((art, None));
+            self.waiting.push((&*symbol.art, None));
         } else if self.takes_copy(&symbol.art) {
-            self.waiting.push((art, Some(n.clone())));
+            self.waiting.push((&*symbol.art, Some(n.clone())));
         } else if self.followed.insert((false, name.clone(), None)) {
-            self.waiting.push((art, None));
+            self.waiting.push((&*symbol.art, None));
         }
     }
 
@@ -509,6 +510,7 @@ mod tests {
             ("the boundary of a Repeater", repeated(&plain, &mesh, false), false),
             ("a source whose copies take a sampled color", repeated(&mesh, &plain, true), false),
             ("an instance whose copies take a sampled color", repeated(&instance, &plain, true), false),
+            ("a pattern whose copies take a sampled color", repeated(&Arc::new(filled(true)), &plain, true), false),
             ("an instance in a Repeater", repeated(&instance, &plain, false), true),
         ] {
             let notes = mesh_ink_notes(Some(&d), &source, true);
