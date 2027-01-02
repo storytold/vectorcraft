@@ -2884,6 +2884,33 @@ fn a_request_that_waits_for_a_frame_counts_the_idle_time_before_it() {
     }
 }
 
+/// A begin of another owner that arrives while the user drags a value in the undo group, and runs once the drag is over,
+/// joins the group: the drag kept it in use when the begin arrived.
+#[test]
+fn a_begin_that_waits_during_a_drag_leaves_the_undo_group_open() {
+    for (drags, owner) in [(true, "a"), (false, "b")] {
+        let (mut app, tx) = controlled();
+        let ctx = app.ui_ctx().clone().expect("the app's window");
+        app.now_override = Some(0.0);
+        execute(&mut app, &tx, "edit.undoGroup.begin", json!({"owner": "a"}));
+        let scope = drags.then(|| app.session.begin_undo_scope().unwrap());
+        app.now_override = Some(20.0);
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.undoGroup.begin", "params": {"owner": "b"}}));
+        tx.send(req).unwrap();
+        app.menus.set_behind(true);
+        app.run_control(&ctx);
+        assert!(reply.try_recv().is_err(), "drags: {drags}: the begin waits for a frame");
+        if let Some(scope) = scope {
+            app.session.end_undo_scope(scope, false);
+        }
+        app.menus.set_behind(false);
+        app.now_override = Some(21.0);
+        app.run_control(&ctx);
+        let r = reply.try_recv().expect("the begin has its reply");
+        assert_eq!((&r["result"]["began"], app.session.undo_group_owner()), (&json!(!drags), Some(owner)), "drags: {drags}: {r}");
+    }
+}
+
 /// While the user drags a value in the undo group of a control client, neither a minute without a request nor a request that
 /// ran past its deadline ends the group, so a cancel of the drag still takes its edits back. The group ends a minute later.
 #[test]

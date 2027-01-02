@@ -830,10 +830,9 @@ fn join_open_step(s: &mut Session, joined: u64, label: Option<String>, owner: Op
                 if first_label.is_some() || label.is_some() {
                     s.note_journal("label", json!(first_label));
                 }
-                let documents = s.begun_undo_group_documents();
-                if documents.len() > 1 {
-                    s.note_journal("documents", json!(documents));
-                }
+                // Without a list, playback opens the group in the active document, whatever list this begin gave.
+                let documents = Some(s.begun_undo_group_documents()).filter(|documents| documents.len() > 1);
+                s.note_journal("documents", json!(documents));
             }
             reply["added"] = json!(true);
         }

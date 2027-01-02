@@ -419,11 +419,12 @@ impl VectorcraftApp {
             self.undo_group_wait = None;
             return;
         }
-        let busy = ran || self.undo_group_busy(ctx);
+        let works = ran || self.undo_group_works(ctx);
         let now = self.instant();
+        let heard = self.undo_group_heard.filter(|_| !works).unwrap_or(now);
         let waits = self.deferred_control.is_some();
-        self.undo_group_wait = waits.then(|| self.undo_group_wait.unwrap_or_else(|| (self.undo_group_heard.unwrap_or(now), now)));
-        let heard = self.undo_group_heard.filter(|_| !busy).unwrap_or(now);
+        self.undo_group_wait = waits.then(|| self.undo_group_wait.unwrap_or((heard, now)));
+        let heard = if waits { now } else { heard };
         let left = REPLY_DEADLINE.saturating_sub(now.saturating_duration_since(heard));
         // A group that could not be ended now waits as long again.
         self.undo_group_heard = (!left.is_zero()).then_some(heard);
@@ -435,8 +436,12 @@ impl VectorcraftApp {
 
     /// Whether work goes on that can still edit in an undo group with an owner ([`Self::end_idle_undo_group`]).
     fn undo_group_busy(&self, ctx: &egui::Context) -> bool {
-        self.deferred_control.is_some()
-            || self.automation_work_waits(&WindowHost::of(ctx))
+        self.deferred_control.is_some() || self.undo_group_works(ctx)
+    }
+
+    /// [`Self::undo_group_busy`] without the control request that waits for a later pass.
+    fn undo_group_works(&self, ctx: &egui::Context) -> bool {
+        self.automation_work_waits(&WindowHost::of(ctx))
             || self.session.script_running()
             || self.session.undo_group_holds_scope()
             || crate::plugin_runs::any_running(self)

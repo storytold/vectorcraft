@@ -2007,7 +2007,8 @@ fn a_begin_with_an_owner_adds_an_earlier_document_to_the_open_undo_group() {
 /// A begin that puts the first document in a group begun beside a step plays back as the begin of that group, with the
 /// owner and the name that the group has, and not with those of the client that added the document. The end of the group's
 /// owner then closes it in playback too, and a later edit is an undo step of its own. In a batch that opened a document in
-/// the group before, playback opens the group in that document too.
+/// the group before, playback opens the group in that document too. A list of documents that the client gave names none of
+/// them.
 #[test]
 fn playback_keeps_the_owner_and_name_of_a_group_that_another_begin_adds_the_first_document_to() {
     let owner_and_name = [(json!({"owner": "a", "label": "Mine"}), "Mine"), (json!({"owner": "a"}), "Rectangle")];
@@ -2021,7 +2022,7 @@ fn playback_keeps_the_owner_and_name_of_a_group_that_another_begin_adds_the_firs
             let scope = s.begin_undo_scope().unwrap();
             let number = s.execute("edit.undoGroup.begin", &first).unwrap()["number"].clone();
             let activate = json!({"command": "document.activate", "params": {"index": 0}});
-            let second = json!({"owner": "b", "label": "Theirs"});
+            let second = json!({"owner": "b", "label": "Theirs", "documents": []});
             let reply = if opens {
                 let new = json!({"command": "file.new", "params": {"created": null}});
                 let begin = json!({"command": "edit.undoGroup.begin", "params": second});
