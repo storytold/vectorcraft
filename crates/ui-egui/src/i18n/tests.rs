@@ -1081,6 +1081,17 @@ fn a_language_set_by_another_test_leaves_this_one_in_english() {
     assert_eq!(t("Layers"), "Layers");
 }
 
+#[test]
+fn slovak_display_language_uses_the_bundled_catalog() {
+    let sk = lang("sk");
+    assert_eq!(sk.name(), "Slovenčina");
+    assert!(Lang::for_picker().contains(&sk));
+    for tag in ["sk-SK", "sk_SK.UTF-8"] {
+        assert_eq!(shared().match_tag(tag), Some(sk));
+    }
+    assert_eq!(tr(sk, "Layers"), "Vrstvy");
+}
+
 /// Every bundled catalog is well-formed, and every id a row names is a command, an effect or a word of the Fonts
 /// panel or the font pickers.
 #[test]
