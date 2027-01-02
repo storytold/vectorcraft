@@ -245,6 +245,10 @@ impl App {
 
     fn logic_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = ctx.cumulative_frame_nr();
+        #[cfg(windows)]
+        if super::windows_session_end::in_frame(&mut self.app, ctx) {
+            return;
+        }
         if let Some(why) = self.graphics_loss.take() {
             // eframe can't give a window a new device: the user saves and starts again.
             self.graphics_lost = self.app.graphics_lost(&why);
