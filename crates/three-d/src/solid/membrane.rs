@@ -497,8 +497,15 @@ pub(super) fn cell_triangles(pieces: &[Vec<Point>]) -> Option<Vec<[Point; 3]>> {
     Some(triangles)
 }
 
-/// Most outline segments the booleans of one inflated object's mixed cells take together.
-pub(super) const MAX_MATERIAL_SEGMENTS: usize = 4_000_000;
+/// Most work the booleans of one inflated object's mixed cells take together, in the units of
+/// [`material_work`].
+pub(super) const MAX_MATERIAL_WORK: usize = 1 << 25;
+
+/// Charge the nearby outline anchors and one sixteenth of their squared count.
+/// The squared term accounts for crossings when the cell builds the outline topology.
+pub(super) fn material_work(anchors: usize) -> usize {
+    anchors.saturating_add(anchors.saturating_mul(anchors) / 16)
+}
 
 /// The part of `outline` (its rings, each with its bounds) inside `cell`, as rings (holes running
 /// the other way). Only the rings whose bounds meet the cell's go into the boolean, which counts its
