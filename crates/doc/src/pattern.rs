@@ -9020,7 +9020,7 @@ mod tests {
     type Hold = fn(Node) -> Node;
 
     /// A live object of each kind that can draw its art in another place than where it is stored.
-    const LIVE_HOLDERS: [(&str, Hold); 6] = [
+    const LIVE_HOLDERS: &[(&str, Hold)] = &[
         ("a blend", |n| live_blend(vec![n.clone(), n])),
         ("an envelope", live_envelope),
         ("a grid repeat", |n| live_repeat(RepeatSpec::grid(vec![Arc::new(n)], 5.0, 5.0))),
@@ -9059,7 +9059,7 @@ mod tests {
         let stand_in = |art: Node| PatternDef::new("p", vec![Arc::new(art)]).stand_in_paint(false, &|_| false);
         let want = |opacity: f32| Some(StandIn { opacity, ..StandIn::plain(own.clone()) });
         let intertwine: Hold = |n| Node::new(NodeId(23), NodeKind::Intertwine { children: vec![Arc::new(n)] });
-        for (what, hold) in LIVE_HOLDERS.into_iter().chain([("an Intertwine", intertwine)]) {
+        for (what, hold) in LIVE_HOLDERS.iter().copied().chain([("an Intertwine", intertwine)]) {
             assert_eq!(stand_in(hold(square(&own))), want(0.5), "{what}");
             assert_eq!(stand_in(Node { opacity: 0.5, ..hold(square(&own)) }), want(0.25), "{what} at half opacity");
             assert_eq!(stand_in(Node::group(NodeId(24), vec![Arc::new(hold(square(&own)))])), want(0.5), "{what} in a group");
