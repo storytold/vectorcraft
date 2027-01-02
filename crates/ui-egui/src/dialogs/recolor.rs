@@ -333,10 +333,10 @@ fn colors_param(p: &Value) -> Result<(Option<u64>, Vec<Color>), String> {
 /// is a count (an n-colour job) or the new colours to assign (without art they are the rows, which
 /// OK saves as a new colour group), and any other value of it is an error, as a list of colours
 /// with `group` is; `library` limits to a library or "document" ("" picks the first library). With `preset: true`
-/// the Recolor with Preset dialog opens first.
+/// the Recolor with Preset dialog opens first; a null or false `preset` is the same as none.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     match p.get("preset") {
-        None | Some(Value::Bool(false)) => {}
+        None | Some(Value::Null | Value::Bool(false)) => {}
         Some(Value::Bool(true)) => return super::recolor_preset::open(app, p),
         Some(_) => return Err("`preset` must be true or false".into()),
     }

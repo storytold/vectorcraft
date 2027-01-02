@@ -129,11 +129,13 @@ fn a_panels_command_refuses_a_value_that_it_does_not_take() {
         assert_eq!(app.run("ui.links.goTo", json!({"id": id})), Err(refused), "{id}");
     }
     assert_eq!(state(&mut app), ("fonts".to_string(), false, 0), "a refused value changes nothing");
-    for (id, key) in
-        [("ui.docInfo.category", "category"), ("ui.paragraph.show", "option"), ("ui.assetExport.add", "multiple"), ("ui.links.goTo", "id")]
-    {
+    for (id, key) in [("ui.docInfo.category", "category"), ("ui.paragraph.show", "option"), ("ui.assetExport.add", "multiple")] {
         assert_eq!(app.run(id, json!({key: null})), Ok(Value::Null), "{id}");
     }
+    // No link is selected.
+    let omitted = app.run("ui.links.goTo", json!({}));
+    assert!(omitted.is_err());
+    assert_eq!(app.run("ui.links.goTo", json!({"id": null})), omitted);
     assert_eq!(state(&mut app), (String::new(), true, 1), "all categories, no options and one asset");
 }
 

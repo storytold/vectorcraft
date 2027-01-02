@@ -134,6 +134,11 @@ impl Ids {
         ids
     }
 
+    /// The ids of the commands of the engine and the app, and the methods of the control channel.
+    pub(super) fn all(&self) -> impl Iterator<Item = &str> {
+        self.engine.iter().chain(&self.app).chain(&self.methods).map(String::as_str)
+    }
+
     /// The first file of the app's command tables that gave no ids.
     pub(super) fn missing_app_table(&self) -> Option<&'static str> {
         [MIRROR, PANELS].into_iter().find(|table| !self.app_tables.contains(table))
@@ -190,7 +195,7 @@ fn of_plugin(id: &str) -> bool {
 }
 
 /// Whether the text has the form of a command's id: names with a `.` between them.
-fn is_id(text: &str) -> bool {
+pub(super) fn is_id(text: &str) -> bool {
     text.contains('.') && text.split('.').all(|part| !part.is_empty() && part.bytes().all(is_ident))
 }
 

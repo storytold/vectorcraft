@@ -4,7 +4,7 @@
 //! `Session::execute` refuses a parameter that the command's params text does not list. When the code
 //! of a command reads such a parameter, every use of it fails, and for a command in `UNCHECKED` the text
 //! hides it. The step reads the whole tree, because an edit of a text breaks tests that the change does
-//! not touch. It reports six things:
+//! not touch. It reports seven things:
 //!
 //! - A key that the code of a command reads and its text does not list ([`unlisted_reads`]).
 //! - A key that a test gives a command and its text does not list: every hit of the `unlisted-param` rule
@@ -17,6 +17,7 @@
 //!   ([`super::missing_param`]).
 //! - A command of the app that no params text describes: every hit of the `undescribed-command` rule
 //!   ([`undescribed_command`]).
+//! - A command that `docs/mcp.md` names and that does not exist ([`doc_command`]).
 //!
 //! A read is `p.get("key")`, `p.contains_key("key")` or `p["key"]`, with a literal or a constant, where
 //! `p` is the second parameter of what runs the command. The parameters are followed as an argument (`p`
@@ -46,8 +47,8 @@ use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
     File, Hit, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end,
-    command_params, contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel,
-    read_all, shadows_helper, skip_ws, split_args, statement_start, test_regions, tests_in, undescribed_command, unread_params, words,
+    command_params, contains, doc_command, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching,
+    parallel, read_all, shadows_helper, skip_ws, split_args, statement_start, test_regions, tests_in, undescribed_command, unread_params, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -255,7 +256,8 @@ pub fn run(root: &Path) -> Result<(), String> {
     let (unread, found): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnreadParams);
     let (given, runs): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnlistedParam);
     let (missing, unknown): (Vec<Hit>, Vec<Hit>) = runs.into_iter().partition(|hit| hit.rule == Rule::MissingParam);
-    if unlisted.is_empty() && [&given, &missing, &unknown, &unread, &undescribed].iter().all(|hits| hits.is_empty()) {
+    let on_page = doc_command::check(root, &sources, &known)?;
+    if unlisted.is_empty() && on_page.is_empty() && [&given, &missing, &unknown, &unread, &undescribed].iter().all(|hits| hits.is_empty()) {
         println!(
             "command-params: the params texts of {commands} commands list what the tests give them and what their code reads ({only_theirs} of {reads} reads checked), and the tests give {effects} effects parameters that they take"
         );
@@ -286,6 +288,14 @@ pub fn run(root: &Path) -> Result<(), String> {
             let shown: Vec<String> = hits.iter().map(Hit::show).collect();
             failed.push(format!("command-params: {} {what}:\n{}\nFix: {}", shown.len(), shown.join("\n"), rule.advice()));
         }
+    }
+    if !on_page.is_empty() {
+        failed.push(format!(
+            "command-params: {} name(s) to correct for {}:\n{}\nFix: write the id of the command as `command_list` gives it, or add a name that is no command to `NO_COMMANDS`.",
+            on_page.len(),
+            doc_command::PAGE,
+            on_page.join("\n")
+        ));
     }
     Err(failed.join("\n"))
 }

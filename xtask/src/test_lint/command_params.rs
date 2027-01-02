@@ -274,6 +274,16 @@ impl Known {
         self.ids.undescribed(id)
     }
 
+    /// Whether `id` has the form of a command's id and neither the engine nor the app has a command of that name.
+    pub(super) fn lacks_command(&self, id: &str) -> bool {
+        self.ids.app_lacks(id)
+    }
+
+    /// The ids of the commands of the engine and the app, and the methods of the app's control channel.
+    pub(super) fn command_names(&self) -> impl Iterator<Item = &str> {
+        self.ids.all()
+    }
+
     /// How many effects have keys that the rule checks.
     pub(super) fn effects(&self) -> usize {
         self.effects.len()

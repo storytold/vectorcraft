@@ -5840,7 +5840,7 @@ The values of the app's own commands are not checked against their descriptions,
 `window.workspace`, `window.workspace.new`, `window.workspace.delete` and `window.workspace.export` (`name`),
 `window.workspace.rename` (`name`, `to`), `print.printerOptions` (`printer`), `attributes.openUrl` (`url`),
 `docInfo.save` (`selectionOnly`, `category`), `ui.docInfo.category` (`category`), `ui.paragraph.show` (`option`),
-`ui.assetExport.add` (`multiple`), `ui.links.goTo` (`id`), `ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`colors`, and each color in it), `ui.colorPicker` (`stroke`),
+`ui.assetExport.add` (`multiple`), `ui.links.goTo` (`id`), `ui.colorGuideLimit` (`library`), `ui.recolorDialog` (`library`, `group`, `preset`, `colors`, and each color in it), `ui.colorPicker` (`stroke`),
 `ui.shortcutImportDialog` (`name`), `effect.dialog` and `ui.svgFilterDialog` (`index`), `ui.widthPointEdit` (`adjustAdjoining`), `ui.action.new` and
 `ui.action.options` (`cmd`, `shift`), `ui.layersExpand` (`ids`, `open`) and `ui.perspectivePlane` (`plane`). So do
 `app.export` for its `format` and `engine.execute` for its `command`, also in the headless session, and so do the
@@ -11016,21 +11016,13 @@ Selection and Group Selection readouts are VectorCraft's own. Behavior reference
 ## Tools panel placement
 
 By default the docked Tools panel sits at the window's left edge, outside any panels docked on the left.
-`window.toolsBesideCanvas {on?}` (Window › Toolbars › Keep Tools Beside the Canvas, remote mode, `invoke_menu`)
-docks it between those panels and the canvas instead (`on: true`), back at the window's edge (`on: false`), or
-toggles it (`on` omitted or null), and answers the new state. Any other value of `on` is an error and changes
-nothing. A floating Tools panel dropped on the canvas's left edge, right of any panels docked on the left, docks
-beside the canvas and turns the setting on; dropped on the window's left edge, it docks there and turns the setting
-off. With no panels docked on the left, both edges put Tools in the same place (left of any toolbars made with
-New Toolbar docked there), and a drop on either docks it where the setting puts it and leaves the setting as it
-is; so does a drop in the column both edges share when left-side panels are collapsed to icons narrower than the
-window's edge strip. With the setting on, `window.panel.dock {panel: "tools"}` docks it beside the canvas. A
-floating Tools panel stays floating when the setting changes. The setting is VectorCraft's own layout option, off
-by default; it is kept with the workspace, and built-in workspaces and workspaces saved without it keep Tools at
-the window's edge.
+`window.panel.dock {panel: "tools", side: "Start"}` (remote mode, `invoke_menu`) docks it as the innermost column on
+the left instead, between those panels and the canvas, and `side: "End"` as the innermost column on the right.
+`window.panel.float {panel: "tools"}` floats it, and `window.panel.dock {panel: "tools"}` then docks it where it
+floated from. The place is a part of the workspace's layout.
 
 ```json
-{"name":"invoke_menu","arguments":{"command":"window.toolsBesideCanvas","params":{"on":true}}}
+{"name":"invoke_menu","arguments":{"command":"window.panel.dock","params":{"panel":"tools","side":"Start"}}}
 ```
 
 `window.floatTools {tool, floating?}` (remote mode, `invoke_menu`) opens a strip for a group of several tools on the
@@ -20490,7 +20482,8 @@ bar says that the command needs values. A shortcut still runs `symbol.new`, `ass
 `assets.settings.set`, `edit.undoGroup.begin`, `edit.undoGroup.end`, `paint.setGradientGeom` and
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
 
-`ui.links.embed` embeds the images and placed documents of the rows selected in the Links panel. In the desktop app it
+`ui.links.embed` embeds the selected images and placed documents that the Links panel lists, also while the panel is
+closed, and returns an error when no linked one is selected. In the desktop app it
 returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
 done. An object that `links.relink` links to another file meanwhile keeps its new link, also when that file has the
 same name and content in another folder, or is at the same path with other content, and also when a second relink
@@ -20521,7 +20514,7 @@ commands are listed this way:
   `ui.printPresetsDialog`, `ui.pdfPresetsDialog`, `ui.tracingPresetsDialog`, `ui.perspectivePresetsDialog`, `ui.svgFilterDialog`,
   `ui.saveSwatchLibrary`, `ui.saveBrushLibrary`, `ui.saveGraphicStyleLibrary` and `ui.saveSymbolLibrary`, under Ui;
   `file.exportAs`, `file.exportSelection` and `file.exportSelectionMultiple`, under File; `links.editOriginal`, under Links; `type.applyBullets` and
-  `type.applyNumbers`, under Type; and `window.toolbar.new`, `window.toolbarColumns`, `window.toolsBesideCanvas`,
+  `type.applyNumbers`, under Type; and `window.toolbar.new`, `window.toolbarColumns`,
   `window.workspace.new`, `window.arrange.floatInWindow` and `window.arrange.consolidateAllWindows`, under Window.
 
 When such a command has the same group and label as an engine command that no item of the menu bar runs, the
@@ -24303,7 +24296,7 @@ it. When the file is linked in a placed document, pass the id of that placed doc
 comes back to the front, following the same preference; `links.updateChanged` looks at them at once and reads the
 changed ones again. Both look for a link's file as above, and leave out a file whose content the image already shows, as
 after `links.update`. The plate file of a DCS image counts as changed when its size or its modification time changed, whatever it holds. A file found for the first time, also one found away from its link's path, is only remembered, and a change after that counts. `links.check` reports every link's `status` (`ok`, `modified`,
-`missing`; a file that has never been read is `modified` while it can be opened), `links.update {ids?}` reads modified files again and `links.relink {ids?, path | folder}` points images at
+`missing`; a file that has never been read is `modified` while it can be opened), `links.update {ids?, changedOnly?}` reads modified files again, and the unchanged files of `ids` too unless `changedOnly` is true, and `links.relink {ids?, path | folder}` points images at
 another file (or each at the file of its name in a folder); images keep their bounds, one undo step each.
 `links.relink`'s `scope` picks which links take the new file (Relink's Replace choice): `selected` (the default) relinks `ids`; `all` also relinks every other stored object linked to the same file as
 one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of the stored brushes (missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file; a link whose path isn't followed counts as missing unless its file is found by its relative path, or by its name or last folders from the document's folder); `missingInFolder` relinks `ids` to `path`, then every other missing link to the file of its name in
@@ -24367,7 +24360,18 @@ both. With `ids` left out, `ui.findLinksInFolder` looks for the files of the sel
 missing file when none is selected. An empty `ids` looks for every missing file. The web build has no folder search.
 Relink to Folder… (`ui.links.relinkToFolder`) asks for a folder and relinks the selected rows of the Links panel, or
 every missing link when no row is selected, to the files of the same names directly in that folder. A link without such
-a file stays as it is. With no row selected and no file missing, it asks for no folder and the status bar says so.
+a file stays as it is. With no row selected and no file missing, it asks for no folder and returns an error, which the
+status bar shows when the command is chosen in the panel's menu.
+
+`ui.links.goTo`, `ui.links.update`, `ui.links.embed` and `ui.links.relinkToFolder` act on the rows of the selected
+images and placed documents, whether or not the Links panel shows. The Show option of the panel's menu applies to them
+too. `ui.links.goTo` without `id`, `ui.links.update` and `ui.links.embed` return an error that names the reason when
+nothing is selected, when the Show option hides the selected image and, for the last two, when the selected images are
+embedded. `ui.links.goTo` returns the reply of `links.goTo`, whose `onCanvas` is false for a link that has no place on
+the canvas, such as one inside a symbol. `ui.links.update` reads only the files that changed and those of images that show their saved preview. In the
+desktop app it returns `{background: true, status}` while the files are read, and otherwise the reply of `links.update`.
+The status bar also says how many of the selected links have a missing file. `ui.links.relinkToFolder` returns
+`{pending: "fileDialog"}`, and the links change once a folder is picked.
 
 Placed documents (a `.vectorcraft` file, a PDF or `.ai` page, or an EPS or PostScript file, placed linked)
 work the same way: the document keeps the file's bytes and a preview (JPEG or PNG, 1 px per point, at most 1024 px

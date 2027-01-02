@@ -426,7 +426,7 @@ fn ok_relink(app: &mut VectorcraftApp, id: u64, path: &str) {
 fn relink_to_its_folder(app: &mut VectorcraftApp, id: u64, path: &str) {
     let picker = crate::tests::picks::scripted(app);
     let ctx = app.ui_ctx.clone().unwrap();
-    crate::panels::links::relink_to_folder(app, vec![id]);
+    crate::panels::links::relink_to_folder(app, vec![id]).unwrap();
     picker.answer(&[&std::path::Path::new(path).parent().unwrap().to_string_lossy()]);
     crate::tests::picks::poll(app, &ctx);
 }
@@ -554,8 +554,8 @@ fn ok_update_question(app: &mut VectorcraftApp, id: u64) {
     answer_dialog(app, question, &[], true);
 }
 
-/// Update Link in the Links panel, `links.update` from a menu and OK of the question about modified links
-/// read and decode the file off the UI thread, then update as at once, in one undo step.
+/// Update Link of an image, the Links panel's command for the selected links, `links.update` from a menu and OK of the
+/// question about modified links read and decode the file off the UI thread, then update as at once, in one undo step.
 #[test]
 fn a_file_is_read_off_the_ui_thread_to_update_a_link() {
     if !crate::testing::in_own_process("placing::tests::a_file_is_read_off_the_ui_thread_to_update_a_link") {
@@ -564,6 +564,16 @@ fn a_file_is_read_off_the_ui_thread_to_update_a_link() {
     type Update = fn(&mut VectorcraftApp, u64);
     let ways: [Update; _] = [
         |app, id| crate::panels::links::update(app, vec![id]),
+        // The placed image is the selection. The reply is that of the update, or says that the file is being read.
+        |app, id| {
+            let in_background = super::available(app);
+            let reply = app.run("ui.links.update", json!({})).unwrap();
+            if in_background {
+                assert_eq!(reply, json!({"background": true, "status": "Updating photo.png…"}));
+            } else {
+                assert_eq!((&reply["updated"], &reply["missing"], reply.get("background")), (&json!([id]), &json!([]), None), "{reply}");
+            }
+        },
         |app, id| crate::menus::invoke(app, "links.update", json!({ "ids": [id] })),
         ok_update_question,
     ];
