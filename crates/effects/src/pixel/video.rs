@@ -42,7 +42,7 @@ impl Bounds {
         let slack = 1e-6 * line;
         // A pixel along the axes of the document is its box.
         let along = (u.y.abs() <= slack && v.x.abs() <= slack) || (u.x.abs() <= slack && v.y.abs() <= slack);
-        let turned = Some([u, v]).filter(|_| !along && u.cross(v) != 0.0);
+        let turned = (!along && u.cross(v) != 0.0).then_some([u, v]);
         Self { to_doc: to_doc * to_px, bounds: art.rect, soft: art.soft, half, turned, slack }
     }
 

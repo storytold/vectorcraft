@@ -698,6 +698,20 @@ fn crop_marks_draw_without_paint_rows() {
     assert!(!draws(&n));
 }
 
+/// Art of a brush takes the color of the stroke whole only when it, its fill and its stroke blend normally.
+#[test]
+fn art_with_a_blend_mode_does_not_take_the_strokes_color_whole() {
+    use BlendMode::{Multiply, Normal};
+    let blends = [(Normal, Normal, Normal), (Multiply, Normal, Normal), (Normal, Multiply, Normal), (Normal, Normal, Multiply)];
+    for (node, fill_mode, stroke_mode) in blends {
+        let fill = FillLayer { blend: fill_mode, ..FillLayer::new(Paint::solid(BLACK)) };
+        let stroke = StrokeLayer { blend: stroke_mode, ..StrokeLayer::new(Paint::solid(BLACK), 1.0) };
+        let mut patch = leaf(1, 0.0, vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+        patch.blend = node;
+        assert_eq!(tints_art(&patch), (node, fill_mode, stroke_mode) == (Normal, Normal, Normal), "{node:?}, {fill_mode:?}, {stroke_mode:?}");
+    }
+}
+
 #[test]
 fn art_at_zero_opacity_leaves_nothing_for_the_dots() {
     let mut clear = FillLayer::new(Paint::solid(BLACK));

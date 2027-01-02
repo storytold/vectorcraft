@@ -1372,7 +1372,7 @@ mod tests {
             let warp = json!({"bend": 50, "version": 1, "strokeBounds": measured});
             outlines.appearance.effects.push(Effect { id: VECTOR_BEVEL.into(), params: bevel, visible: true });
             outlines.appearance.effects.push(Effect { id: "warp.arc".into(), params: warp, visible: true });
-            let art = beveled(&doc, &outlines, None, ArtOf::Object).expect("a warped bevel");
+            let art = beveled(&doc, &outlines, &HashSet::new(), ArtOf::Object).expect("a warped bevel");
             art.geometric_bounds().expect("bounds")
         };
         assert_eq!(bent(20, true), bent(0, true));
