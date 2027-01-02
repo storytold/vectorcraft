@@ -831,7 +831,7 @@ fn standard_variation_warning_uses_the_base_characters_style() {
 /// A letter keeps its usual form when its variation selector has another fill or follows a soft hyphen. Where
 /// other type in the font is drawn in the selected form, one warning says that viewers may show it there too. A
 /// selector in another font gives no warning, and neither does one that the file lacks: a font without a space
-/// has no glyph for a selector alone.
+/// has no glyph for a selector alone. Type on a path is written as typed, with the selector.
 #[test]
 fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form() {
     use skrifa::MetadataProvider;
@@ -839,6 +839,7 @@ fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form(
     use vectorcraft_text::test_fonts::{limited_font, source_sans_gid, with_variation_sequences};
     const SPACED: &str = "Split Fill Variation Test";
     const SPACELESS: &str = "Spaceless Split Variation Test";
+    const ON_PATH: &str = "no space, on a path";
     let db = vectorcraft_text::FontDb::global();
     for (family, postscript, characters) in
         [(SPACED, "SplitFillVariationTest-Regular", "Hx "), (SPACELESS, "SpacelessSplitVariationTest-Regular", "Hx")]
@@ -859,12 +860,17 @@ fn a_selector_shaped_apart_from_its_character_warns_where_the_font_has_the_form(
         ("a soft hyphen", SPACED, vec![("H\u{ad}\u{fe00}", style(SPACED, "Regular"))], true, 2, 1),
         ("another font", SPACED, other_font, true, 2, 0),
         ("no space", SPACELESS, split_fill(SPACELESS), true, 1, 0),
+        (ON_PATH, SPACELESS, split_fill(SPACELESS), true, 2, 1),
     ];
     for (case, family, runs, beside_paired, selectors, warnings) in cases {
         let usual = db.face(family, "Regular").unwrap().glyph_for('H');
         let mut apart = text(Point::new(20.0, 60.0), &runs);
         let NodeKind::Text(t) = &mut apart.kind else { panic!("type") };
         t.edit_paras(Some(0..1), |p| p.composer = Composer::EveryLine);
+        if case == ON_PATH {
+            let path = shapes::line(Point::new(20.0, 60.0), Point::new(200.0, 60.0));
+            t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None };
+        }
         let laid = vectorcraft_text::laid_out(t);
         assert_eq!(laid.glyphs.iter().find(|g| g.byte == 0).map(|g| g.gid), Some(usual), "{case}: the canvas");
         let mut d = Document::new(300.0, 200.0);

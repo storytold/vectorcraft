@@ -5,7 +5,8 @@ use super::{
     Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs, without_soft_hyphens,
     xml_text_char,
 };
-use vectorcraft_doc::Document;
+use std::collections::HashSet;
+use vectorcraft_doc::{Document, TextKind};
 use vectorcraft_text::embed::{Embedding, variation_sequences};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
@@ -117,8 +118,10 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
         .collect();
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
-    // The byte of the first character that the file has from each cluster, read for the first selector.
-    let mut cluster_starts: Option<std::collections::HashSet<usize>> = None;
+    // Read for the first selector outside a cluster.
+    let mut cluster_starts: Option<HashSet<usize>> = None;
+    let on_path = matches!(t.kind, TextKind::OnPath { .. });
+    let written_end = |line: usize| if on_path { Some(plain.len()) } else { lay.lines.get(line).map(|l| l.end) };
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
         let (Some(st), Some(&run)) = (t.runs.get(g.run).map(|r| &r.style), first.get(g.run)) else { continue };
         let place = *places.entry((g.font_id, run)).or_insert_with(|| {
@@ -146,22 +149,24 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
             set.insert((c, selector));
         }
         // A selector outside the glyph's cluster picks no form of its character. The file has the selector
-        // where the layout has a glyph for it. Type in another font is shaped apart in viewers too.
-        if let Some(line) = lay.lines.get(g.line).filter(|_| g.len > 0)
-            && let Some((at, selector)) = first_written(&plain, g.byte + g.len..line.end).filter(|&(_, c)| vectorcraft_text::is_mark(c))
-            && let Some(base) = shown.chars().rev().find_map(xml_text_char)
+        // where the layout has a glyph for it, and always in type on a path, which is written as typed.
+        // Type in another font is shaped apart in viewers too.
+        if let Some(base) = shown.chars().rev().find_map(xml_text_char).filter(|_| g.len > 0)
+            && let Some(end) = written_end(g.line)
+            && let Some((at, selector)) = first_written(&plain, g.byte + g.len..end).filter(|&(_, c)| vectorcraft_text::is_mark(c))
             && first.get(run_ends.partition_point(|&end| end <= at)) == Some(&run)
-            && cluster_starts
-                .get_or_insert_with(|| {
-                    let clusters = lay.glyphs.iter().filter(|g| g.len > 0);
-                    clusters.filter_map(|g| Some(first_written(&plain, g.byte..g.byte + g.len)?.0)).collect()
-                })
-                .contains(&at)
+            && (on_path || cluster_starts.get_or_insert_with(|| written_starts(&plain, lay)).contains(&at))
         {
             chars.plain_sequences.extend(variation_sequences(&String::from_iter([base, selector])));
         }
     }
     used
+}
+
+/// The byte of the first character that the file has from each cluster of `lay`, the layout of `plain`.
+fn written_starts(plain: &str, lay: &TextLayout) -> HashSet<usize> {
+    let clusters = lay.glyphs.iter().filter(|g| g.len > 0);
+    clusters.filter_map(|g| Some(first_written(plain, g.byte..g.byte + g.len)?.0)).collect()
 }
 
 /// The first character of `bytes` of `plain` that the file has, and its byte in `plain`. Soft hyphens are
