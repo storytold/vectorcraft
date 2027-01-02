@@ -925,6 +925,7 @@ impl ProbeReads {
         if stamp.size != f.size || stamp.modified.and_then(|(before, time)| (!before).then_some(time.as_millis() as u64)) != f.modified {
             return None;
         }
+        crate::file_access::check_read(&f.path).ok()?;
         let real = std::fs::canonicalize(&f.path).unwrap_or_else(|_| PathBuf::from(&f.path));
         #[cfg(windows)]
         let identity = {
