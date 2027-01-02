@@ -421,7 +421,7 @@ fn opening_a_javascript_manifest_by_path_does_not_read_it_first() {
     std::fs::write(dir.join("open.js"), "function run(input) { return input; }").unwrap();
     let r = io::open_path(&mut app, &path.display().to_string());
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(r, Ok(Value::Null));
+    assert_eq!(r.unwrap()["id"], id, "the reply names the installed plug-in");
     assert_eq!(vectorcraft_plugins::registry::get(id).and_then(|p| p.script().map(str::to_string)).as_deref(), Some("open.js"));
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
