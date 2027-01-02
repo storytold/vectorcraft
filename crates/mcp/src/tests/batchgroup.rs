@@ -228,12 +228,58 @@ fn an_atomic_batch_says_when_another_client_replaced_the_undo_group_it_joined() 
 /// no error.
 #[test]
 fn a_batch_step_may_end_the_undo_group_that_the_batch_joined() {
-    let answer = |command: &str, _: &Value| Ok(if command == BEGIN { json!({"began": false}) } else { json!({"ended": true}) });
+    let answer =
+        |command: &str, _: &Value| Ok(if command == BEGIN { json!({"began": false, "joined": 4}) } else { json!({"ended": true, "closed": [4]}) });
     let mut app = App { answer, asked: Vec::new() };
     let steps = json!([{"id": END, "params": {"owner": "the first client"}}]);
     let reply = call_tool(&mut app, "command_batch", &json!({"atomic": true, "steps": steps}));
     assert!(!reply.is_error, "{}", text(&reply));
     assert_eq!(app.asked.iter().map(|(command, _)| command.as_str()).collect::<Vec<_>>(), [BEGIN, END]);
+}
+
+/// A batch step that ends an undo group after another client ended the one that the batch's edits belong to, the batch's own
+/// or one that it joined, ended another group or none: the reply says that the edits are split. A step that ends the group
+/// of the batch's edits itself gives no error. Both hold for a step of a `command.batch` too.
+#[test]
+fn a_batch_step_that_ends_another_undo_group_hides_no_early_end() {
+    let theirs = json!({"owner": "another client"});
+    for (joins, meanwhile, params, told) in [
+        (true, vec![], json!({}), false),
+        (true, vec![], json!({"owner": "mine"}), false),
+        (true, vec![(END, json!({}))], json!({}), true),
+        (true, vec![(END, json!({})), (BEGIN, theirs.clone())], json!({}), true),
+        (true, vec![(END, json!({})), (BEGIN, theirs.clone())], theirs.clone(), true),
+        (false, vec![], json!({}), false),
+        (false, vec![(END, json!({}))], json!({}), true),
+        (false, vec![(END, json!({})), (BEGIN, theirs.clone())], json!({}), true),
+        (false, vec![(END, json!({})), (BEGIN, theirs.clone())], theirs.clone(), true),
+    ] {
+        for nested in [false, true] {
+            let case = format!("joins: {joins}, {meanwhile:?}, {params}, nested: {nested}");
+            let before = |app: &mut Headless| {
+                for (command, params) in &meanwhile {
+                    app.call("engine.execute", json!({"command": command, "params": params})).unwrap();
+                }
+            };
+            let mut app = Shared { app: Headless::with_document(), before, after: |_: &mut Headless| () };
+            if joins {
+                app.app.call("engine.execute", json!({"command": BEGIN, "params": {"owner": "mine"}})).unwrap();
+            }
+            let end = if nested {
+                json!({"id": "command.batch", "params": {"commands": [{"command": END, "params": params}]}})
+            } else {
+                json!({"id": END, "params": params})
+            };
+            let batch = json!({"atomic": true, "steps": [steps()["steps"][0], end]});
+            let reply = call_tool(&mut app, "command_batch", &batch);
+            let kept: Value = serde_json::from_str(text(&reply)).unwrap();
+            let error = kept["undoGroupError"].as_str().unwrap_or_default();
+            let early = if joins { "edits joined ended before the batch did" } else { "ended the batch's undo step before the batch did" };
+            assert_eq!((reply.is_error, error.contains(early)), (told, told), "{case}: {kept}");
+            assert_eq!(kept["completed"], 2, "{case}: {kept}");
+            assert_eq!(app.app.session.undo_group_owner(), None, "{case}: the step ended the group that was open");
+        }
+    }
 }
 
 /// An app whose undo groups take no owner gets a group without one, and the end of that group names none either.
@@ -266,40 +312,41 @@ fn a_lost_begin_without_an_owner_is_reported_as_open() {
     assert_eq!(asked.iter().map(|(command, _)| command.as_str()).collect::<Vec<_>>(), [BEGIN, BEGIN]);
 }
 
-/// When the app ended the group before the batch did, the reply says so, unless a step of the batch ended it. A step that
-/// names another owner does not end the batch's group, also when a group of that owner is open (`others`) and ends.
+/// When the app ended the group before the batch did, the reply says so, unless a step of the batch ended it: an end that
+/// has the number of the batch's group among those of the groups it closed (`closed`).
 #[test]
 fn a_batch_says_when_the_app_ended_its_undo_group_early() {
     let other = json!({"owner": "someone else"});
     let nested = |command: &str, params: Value| json!({"id": "command.batch", "params": {"commands": [{"command": command, "params": params}]}});
-    for (step, others, told) in [
-        (json!({"id": "text.create", "params": {"text": END}}), false, true),
-        (json!({"id": END, "params": other}), false, true),
-        (json!({"id": END, "params": other}), true, true),
-        (json!({"id": END}), true, false),
-        (nested(END, other.clone()), false, true),
-        (nested(END, other.clone()), true, true),
-        (nested(END, json!({})), false, false),
-        (json!({"id": BEGIN}), false, true),
-        (nested(BEGIN, json!({})), false, true),
+    for (step, closed, told) in [
+        (json!({"id": "text.create", "params": {"text": END}}), json!([7]), true),
+        (json!({"id": END, "params": other}), json!([]), true),
+        (json!({"id": END, "params": other}), json!([9]), true),
+        (json!({"id": END}), json!([]), true),
+        (json!({"id": END}), json!([9]), true),
+        (json!({"id": END}), json!([9, 7]), false),
+        (nested(END, other.clone()), json!([9]), true),
+        (nested(END, json!({})), json!([]), true),
+        (nested(END, json!({})), json!([7]), false),
+        (json!({"id": BEGIN}), json!([]), true),
+        (nested(BEGIN, json!({})), json!([]), true),
     ] {
         let answer = |command: &str, params: &Value| {
             Ok(match command {
-                BEGIN if params.get("owner").is_some() => json!({"began": true}),
+                BEGIN if params.get("owner").is_some() => json!({"began": true, "number": 7}),
                 BEGIN => Value::Null,
-                END if params.get("owner").is_none() => Value::Null,
-                END => json!({"ended": others && *params == other}),
-                "command.batch" if params["commands"][0]["command"] == BEGIN => json!({"results": [null]}),
-                "command.batch" => json!({"results": [{"ended": others || params["commands"][0]["params"] != other}]}),
-                _ => json!({"id": 7}),
+                // The end of the batch itself, which names the batch's owner, finds no group of that owner.
+                END if params.get("owner").is_some() && *params != other => json!({"ended": false}),
+                "command.batch" => json!({"results": [{"closed": closed}]}),
+                _ => json!({ "closed": closed }),
             })
         };
         let mut app = App { answer, asked: Vec::new() };
         let reply = call_tool(&mut app, "command_batch", &json!({"atomic": true, "steps": [step]}));
         let kept: Value = serde_json::from_str(text(&reply)).unwrap();
         let error = kept["undoGroupError"].as_str().unwrap_or_default();
-        assert_eq!((reply.is_error, error.contains("ended the batch's undo step before the batch did")), (told, told), "{step}, {others}: {kept}");
-        assert_eq!(kept["completed"], 1, "{step}, {others}: {kept}");
+        assert_eq!((reply.is_error, error.contains("ended the batch's undo step before the batch did")), (told, told), "{step}, {closed}: {kept}");
+        assert_eq!(kept["completed"], 1, "{step}, {closed}: {kept}");
     }
 }
 
@@ -312,12 +359,12 @@ fn a_batch_reads_the_end_of_its_undo_group_through_references() {
     {
         let answer = |command: &str, params: &Value| {
             Ok(match command {
-                BEGIN => json!({"began": true}),
+                BEGIN => json!({"began": true, "number": 7}),
                 END => json!({"ended": false}),
                 "document.find" => json!({"matches": [{"name": END}, {"name": "someone else"}]}),
                 _ => {
-                    let step = &params["commands"][0];
-                    json!({"results": [{"ended": step["command"] == END && step["params"].get("owner").is_none()}]})
+                    let others = params["commands"][0]["params"].get("owner").is_some();
+                    json!({"results": [{"closed": if others { json!([9]) } else { json!([7]) }}]})
                 }
             })
         };

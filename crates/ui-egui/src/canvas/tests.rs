@@ -7659,6 +7659,7 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     assert_eq!(red_cross_lines(&eyedropper_rotate_done, red).len(), 0, "cross hides on release");
     run(&mut app, &ctx, vec![egui::Event::ModifiersChanged(none), key(egui::Key::Space, false, none)]);
     crate::color_fields::set_sampling(&mut app, field, false);
+    app.run("window.panel.close", json!({"panel": "advancedSearchReplace"})).unwrap();
     app.run("view.rotateReset", json!({})).unwrap();
     run(&mut app, &ctx, vec![]);
 

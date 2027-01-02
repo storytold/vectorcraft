@@ -1887,13 +1887,23 @@ fn an_svg_placed_with_crop_is_framed_by_its_viewbox() {
         let id = &r["ids"][0];
         assert!(near(path_bounds(&s, id), Rect::new(140.0, 160.0, 220.0, 260.0)), "{key}: {:?}", path_bounds(&s, id));
         assert!(matches!(node(&s, id).kind, NodeKind::Group { clip: true, .. }), "{key}: clipped to the viewBox");
-        for (given, by_art) in [(json!({}), "no key"), (json!({(key): "bounding"}), "bounding"), (json!({(key): null}), "null")] {
+        // A null is an error, except in a step of a saved action, where it counts as left out.
+        for (given, saved, by_art) in
+            [(json!({}), false, "no key"), (json!({(key): "bounding"}), false, "bounding"), (json!({(key): null}), true, "null in a saved step")]
+        {
             let mut s = session();
+            s.set_replaying(saved);
             let mut extra = given;
             extra["rect"] = json!([100, 100, 200, 200]);
             let r = place(&mut s, "glyph.svg", svg, extra);
             assert!(near(path_bounds(&s, &r["ids"][0]), Rect::new(120.0, 100.0, 280.0, 300.0)), "{key}, {by_art}: {r}");
         }
+        let mut s = session();
+        let mut null = file("glyph.svg", svg);
+        null[key] = Value::Null;
+        let error = s.execute("file.place", &null).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{key}` must be a string")), "{error}");
+        assert!(top_children(&s).is_empty(), "{key}: nothing is placed");
     }
 }
 

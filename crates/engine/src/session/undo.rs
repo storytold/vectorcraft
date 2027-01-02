@@ -165,6 +165,14 @@ impl Session {
                 .any(|st| st.undo_group.as_ref().is_some_and(|group| group.id == number) || st.interaction.as_ref().is_some_and(|it| it.id == number))
     }
 
+    /// The numbers of the undo groups that [`Session::end_undo_group`] closes, as [`Session::step_is_open`] takes them: that of
+    /// the group that `edit.undoGroup.begin` began, which is one in all its documents, and those of the other groups.
+    pub(crate) fn undo_group_numbers(&self) -> Vec<u64> {
+        let begun = self.explicit_undo_group.as_ref().map(|begun| begun.id);
+        let others = self.docs.iter().filter_map(|st| st.undo_group.as_ref()).filter(|group| !group.explicit).map(|group| group.id);
+        begun.into_iter().chain(others).collect()
+    }
+
     /// Whether a scope ([`Session::begin_undo_scope`]) is open in the undo group that `edit.undoGroup.begin` began, such as
     /// that of a value the user drags. Once the group ends, canceling the scope takes nothing back.
     pub fn undo_group_holds_scope(&self) -> bool {
