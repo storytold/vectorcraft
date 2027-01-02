@@ -521,6 +521,28 @@ fn mirror_cut_keeps_an_open_path_near_the_axis_apart_from_its_reflection() {
     assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
 }
 
+#[test]
+fn mirror_cut_joins_a_near_axis_open_path_at_its_end_on_the_axis() {
+    let mut s = session();
+    let id = unfilled(&mut s, "path.create", &json!({"d": "M49.9995 20L50 30"}));
+    let params = json!({"axis": "vertical", "from": [50, 0], "keep": "left"});
+    s.execute("path.mirrorCut", &params).unwrap();
+    let (outline, _) = geometry(&s, id);
+    assert_eq!(outline.subpaths.len(), 1);
+    let sp = &outline.subpaths[0];
+    assert!(!sp.closed);
+    assert_eq!(sp.anchors.len(), 3);
+    let join = sp.anchors[1].p;
+    assert_eq!((join.x, join.y), (50.0, 30.0));
+    assert!(sp.anchors[0].p.x < join.x && join.x < sp.anchors[2].p.x);
+    let st = s.doc().unwrap();
+    let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+    s.execute("path.mirrorCut", &params).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&cut));
+    assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
+}
+
 /// A path that lies on the cutting line is not split by it, and one on the axis is its own reflection.
 #[test]
 fn a_path_on_the_line_of_the_cut_stays_as_it_is() {

@@ -104,6 +104,11 @@ impl Axis {
         self.side(q) * sign < -16.0 * f64::EPSILON * far
     }
 
+    /// Tests whether `q` is on the axis within rounding.
+    fn on_axis(&self, q: Point) -> bool {
+        !self.behind(q, 1.0) && !self.behind(q, -1.0)
+    }
+
     /// Whether all of `pd` lies on one side of the line, judged by the box around its anchors and handles.
     fn misses(&self, pd: &PathData) -> bool {
         pd.control_bounds().is_none_or(|b| {
@@ -493,12 +498,43 @@ fn mirror(pd: &PathData, rule: FillRule, axis: &Axis, sign: f64) -> std::result:
         let joined = po::try_boolean(&half, FillRule::NonZero, &other, FillRule::NonZero, BoolOp::Union, po::DEFAULT_PRECISION)?;
         return Ok(if joined.is_empty() { vec![] } else { vec![joined] });
     }
-    let kept = match erase_outline(pd, f64::INFINITY, &|q| axis.behind(q, sign)) {
-        Some(pieces) => pieces.into_iter().flat_map(|p| p.subpaths).collect(),
-        None => pd.subpaths.clone(),
-    };
-    let subs: Vec<SubPath> = kept.iter().flat_map(|sp| mirror_open(sp, axis, m)).collect();
+    let subs: Vec<SubPath> = pd.subpaths.iter().flat_map(|sp| mirror_open_contour(sp, axis, m, sign)).collect();
     Ok(if subs.is_empty() { vec![] } else { vec![PathData::new(subs)] })
+}
+
+/// Clips a contour to the kept side and reflects its runs across the axis.
+fn mirror_open_contour(sp: &SubPath, axis: &Axis, m: Affine, sign: f64) -> Vec<SubPath> {
+    // Sampling a shallow crossing can leave a short segment past the on-axis anchor of a joined reflection.
+    if joined_near_axis(sp, axis, m) {
+        return vec![sp.clone()];
+    }
+    let contour = PathData::single(sp.clone());
+    match erase_outline(&contour, f64::INFINITY, &|q| axis.behind(q, sign)) {
+        Some(pieces) => pieces.iter().flat_map(|p| &p.subpaths).flat_map(|run| mirror_open(run, axis, m)).collect(),
+        None => mirror_open(sp, axis, m),
+    }
+}
+
+/// Tests whether a narrow open contour consists of a run on one side and its reflection joined at the middle anchor.
+fn joined_near_axis(sp: &SubPath, axis: &Axis, m: Affine) -> bool {
+    let segments = sp.segment_count();
+    if sp.closed || segments == 0 || !segments.is_multiple_of(2) {
+        return false;
+    }
+    let middle = segments / 2;
+    let start = sp.anchors[0].p;
+    let side = axis.side(start).signum();
+    if axis.on_axis(start) || !axis.on_axis(sp.anchors[middle].p) || !axis.behind(sp.anchors[segments].p, side) {
+        return false;
+    }
+    (0..middle).all(|i| {
+        let a = sp.segment(i);
+        let b = sp.segment(segments - 1 - i);
+        [a.p0, a.p1, a.p2, a.p3]
+            .into_iter()
+            .zip([b.p3, b.p2, b.p1, b.p0])
+            .all(|(p, q)| axis.side(p).abs() <= AXIS_TOL && !axis.behind(p, side) && !axis.behind(q, -side) && same_point(m * p, q))
+    })
 }
 
 /// An anchor and its reflection. An anchor no further than `reach` from the axis is moved onto it with its handles, and
@@ -513,12 +549,12 @@ fn with_reflection(a: &Anchor, axis: &Axis, m: Affine, reach: f64) -> (Anchor, A
     (here, Anchor::with_handles(p, across(here.h_in), across(here.h_out)))
 }
 
-/// Returns an open run and its reflection, joining ends within [`AXIS_TOL`] of the axis. If the whole run is within
-/// that tolerance, it stays separate from its reflection to preserve its width. A run on the axis within rounding
-/// is its own reflection and is returned alone.
+/// Returns an open run and its reflection, joining ends within [`AXIS_TOL`] of the axis. When the whole run is
+/// within that tolerance, only ends on the axis within rounding are joined. A run entirely on the axis within
+/// rounding is its own reflection and is returned alone.
 fn mirror_open(sp: &SubPath, axis: &Axis, m: Affine) -> Vec<SubPath> {
     let near = |q: Point| axis.side(q).abs() <= AXIS_TOL;
-    let on_axis = |q| !axis.behind(q, 1.0) && !axis.behind(q, -1.0);
+    let on_axis = |q| axis.on_axis(q);
     let all_points = |test: &dyn Fn(Point) -> bool| {
         sp.anchors.iter().all(|a| test(a.p))
             && (0..sp.segment_count()).all(|i| {
@@ -529,9 +565,10 @@ fn mirror_open(sp: &SubPath, axis: &Axis, m: Affine) -> Vec<SubPath> {
     if all_points(&on_axis) {
         return vec![sp.clone()];
     }
-    let on = |a: Option<&Anchor>| a.is_some_and(|a| near(a.p));
+    let all_near = all_points(&near);
+    let on = |a: Option<&Anchor>| a.is_some_and(|a| if all_near { on_axis(a.p) } else { near(a.p) });
     let (start_on, end_on) = (on(sp.anchors.first()), on(sp.anchors.last()));
-    if sp.closed || sp.anchors.len() < 2 || !(start_on || end_on) || all_points(&near) {
+    if sp.closed || sp.anchors.len() < 2 || !(start_on || end_on) {
         return vec![sp.clone(), SubPath::new(sp.anchors.iter().map(|a| a.transform(m)).collect(), sp.closed)];
     }
     // The run ends on the axis; the reflection comes back from there.

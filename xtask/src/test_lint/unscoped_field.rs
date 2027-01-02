@@ -34,7 +34,7 @@ use super::unknown_command::is_id;
 use super::untargeted_field::{gestures, in_panel};
 use super::{
     File, Hit, Rule, block_after, calls_at, enclosing_open, is_assignment, is_ident, let_pattern_end, matching, name_at, pattern_names, skip_ws,
-    words,
+    top_level_at, words,
 };
 
 /// The methods that read a value of an edit.
@@ -222,14 +222,12 @@ impl Code<'_> {
             None if refuses() => close,
             None => end,
         };
-        let mut calls = if self.looks_at_end((condition.unwrap_or(first), to)) == Some(true) {
-            vec![]
+        let ends_edit = condition.zip(body).is_some_and(|(from, (open, _))| is_word(m, from, b"if") && self.looks_at_end((from, open), true));
+        let calls = if ends_edit {
+            body.and_then(|(_, close)| self.else_body(close)).map_or_else(Vec::new, |alternative| self.calls_in(alternative))
         } else {
             calls.into_iter().chain(self.calls_in((value.1, to))).collect()
         };
-        if let Some(alternative) = body.and_then(|(_, close)| self.else_body(close)) {
-            calls.extend(self.calls_in(alternative));
-        }
         if let Some(id) = self.command_of(calls) {
             return Next::Command(id);
         }
@@ -292,7 +290,7 @@ impl Code<'_> {
                 break;
             }
             let (head, alternative) = self.branch_head(open);
-            if self.looks_at_end(head) == Some(!alternative) && (!alternative || is_word(m, first_word(m, head.0), b"if")) {
+            if (!alternative || is_word(m, first_word(m, head.0), b"if")) && self.looks_at_end(head, !alternative) {
                 return true;
             }
         }
@@ -341,14 +339,59 @@ impl Code<'_> {
             let (head, alternative) = self.branch_head(open);
             let first = first_word(m, head.0);
             if alternative && is_word(m, first, b"let") {
-                return is_word(m, skip_ws(m, first + "let".len()), b"Some") && self.looks_at_end(head) == Some(true);
+                return is_word(m, skip_ws(m, first + "let".len()), b"Some") && self.looks_at_end(head, true);
             }
-            is_word(m, first, b"if") && !is_word(m, skip_ws(m, close + 1), b"else") && self.looks_at_end(head) == Some(alternative)
+            is_word(m, first, b"if") && !is_word(m, skip_ws(m, close + 1), b"else") && self.looks_at_end(head, alternative)
         })
     }
 
-    /// Whether the code tests for the end of the edit (`true`) or its absence (`false`).
-    fn looks_at_end(&self, (from, to): Span) -> Option<bool> {
+    /// Returns whether the edit must have ended for the condition to produce `when`.
+    fn looks_at_end(&self, (from, to): Span, when: bool) -> bool {
+        let m = &self.m;
+        let from = skip_ws(m, from);
+        let from = if is_word(m, from, b"if") { from + "if".len() } else { from };
+        self.end_condition((from, to), when, true)
+    }
+
+    /// Checks the operands that can determine the condition's result.
+    fn end_condition(&self, (from, to): Span, when: bool, follow_param: bool) -> bool {
+        let m = &self.m;
+        let from = skip_ws(m, from).min(to);
+        let code = m[from..to].trim_ascii_end();
+        let Ok(expr) = std::str::from_utf8(code) else { return false };
+        // A true disjunction or a false conjunction can get its result from any one operand.
+        for (op, all) in [("||", when), ("&&", !when)] {
+            let splits = top_level_at(expr, op);
+            if !splits.is_empty() {
+                let starts = std::iter::once(0).chain(splits.iter().map(|at| at + op.len()));
+                let ends = splits.iter().copied().chain(std::iter::once(code.len()));
+                let mut operands = starts.zip(ends).map(|(a, b)| self.end_condition((from + a, from + b), when, follow_param));
+                return if all { operands.all(|ends| ends) } else { operands.any(|ends| ends) };
+            }
+        }
+        if code.first() == Some(&b'!') {
+            return self.end_condition((from + 1, to), !when, follow_param);
+        }
+        if code.first() == Some(&b'(') && matching(m, from) == Some(from + code.len() - 1) {
+            return self.end_condition((from + 1, from + code.len() - 1), when, follow_param);
+        }
+        self.end_test((from, to)) == Some(when) || (follow_param && self.param_checks_end(from, expr, when))
+    }
+
+    /// Checks whether each call in the file passes an end test for the parameter used as a condition.
+    fn param_checks_end(&self, at: usize, name: &str, when: bool) -> bool {
+        let m = &self.m;
+        if name.is_empty() || !name.bytes().all(is_ident) {
+            return false;
+        }
+        let Some((_, Some(Source::Param(own, index)))) = binding(m, &self.all, name, at) else { return false };
+        let mut calls = calls_of(self.file, &self.all, own).into_iter().filter(|(at, _)| is_ident(m[*at]));
+        let checks_end = |(_, args): (usize, Vec<Span>)| args.get(index).is_some_and(|&arg| self.end_condition(arg, when, false));
+        calls.next().is_some_and(checks_end) && calls.all(checks_end)
+    }
+
+    /// Identifies whether a single test checks for an edit that has ended or is still in progress.
+    fn end_test(&self, (from, to): Span) -> Option<bool> {
         let m = &self.m;
         let (at, name) =
             ENDS.into_iter().flat_map(|name| words(m, name.as_bytes(), from, to).into_iter().map(move |at| (at, name))).min_by_key(|x| x.0)?;
@@ -505,6 +548,14 @@ mod tests {
             "let edit = field.show(ui).edit; if edit.events.committed().is_some() {} else { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.events.committed().is_some() && edit.value().is_none() {} else { RUN; }",
             "let edit = field.show(ui).edit; if edit.ended() { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if edit.events.committed().is_some() || live { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if (edit.ended() || live) && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if !edit.ended() && other { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if !edit.ended() && other {} else { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { set(app, v, edit.events.committed().is_some() || live); }\n}\n\n\
+             fn set(app: &mut App, v: f64, done: bool) {\n    if done { RUN; }",
+            "let edit = field.show(ui).edit; if edit.ended() && edit.value().is_none() {} else {\n    \
+             if edit.ended() || live { run(app, \"stroke.set\", json!({})); }\n}",
         ] {
             assert_reported(code);
         }
@@ -543,6 +594,11 @@ mod tests {
             "let edit = field.show(ui).edit; if edit.events.committed().is_none() {} else { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.phase() != Some(GesturePhase::Commit) {} else { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if !edit.ended() { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if !edit.ended() || other { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if ready && edit.ended() && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if !(live || !edit.ended()) && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if matches!(edit.phase(), Some(GesturePhase::Commit) | None) {\n    \
+             if let Some(v) = edit.value() { RUN; }\n}",
             "let edit = field.show(ui).edit; if edit.events.committed().is_none() { return; } if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if !matches!(edit.phase(), Some(GesturePhase::Commit) | None) { return; }\n    \
              if let Some(v) = edit.value() { RUN; }",
@@ -562,6 +618,12 @@ mod tests {
     fn a_command_that_runs_without_the_value_is_not_reported() {
         for code in [
             "if let Some(v) = field.show(ui).value() { app.ui.width = v; }\n    RUN;",
+            "if let Some(v) = field.show(ui).value() { preview(v); } else if ui.button(\"Reset\").clicked() {\n    \
+             run(app, \"stroke.set\", json!({}));\n}",
+            "if let Some(v) = field.show(ui).value() { preview(v); } else {\n    \
+             if clicked { run(app, \"stroke.set\", json!({})); }\n}",
+            "let edit = field.show(ui).edit; if (edit.ended() || live) && let Some(v) = edit.value() { preview(v); } else {\n    \
+             if clicked { run(app, \"stroke.set\", json!({})); }\n}",
             // The name gets another value.
             "let v = field.show(ui).value();\n    app.ui.width = v;\n    let v = 1.0;\n    RUN;",
             "let mut done = field.show(ui).value().is_some();\n    app.ui.done = done;\n    done = run(app, \"stroke.set\", json!({}));",
