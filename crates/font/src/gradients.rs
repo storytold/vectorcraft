@@ -44,9 +44,12 @@ pub(crate) fn paint_for_palette(plan: &Plan, palette: usize, gradient: &Gradient
     Paint::Gradient(Box::new(paint))
 }
 
+/// The gradient `paint` of a layer with the outline of `ch`, moved with that outline, with its placement as it is
+/// drawn ([`GradientGeom::drawn_as`]).
 pub(crate) fn positioned(letters: &Letters, ch: char, mut paint: GradientPaint) -> GradientPaint {
     let shift = letters.fitted_offsets.get(&ch).copied().unwrap_or_default() + f64::from(letters.plan.bearing_offset(ch));
     paint.transform(Affine::translate((shift, 0.)));
+    paint.geom = paint.geom.map(|geom| geom.drawn_as(paint.gradient.kind));
     paint
 }
 
@@ -371,6 +374,33 @@ mod tests {
                     assert!((level - f64::from(repeats - 1)).abs() < 0.05, "radius {radius}, {repeats} {off_center}: {level}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// A radial gradient whose ellipse is too thin or too long to draw has the ellipse that is drawn in the color table,
+    /// with the focal point at its place in that ellipse.
+    #[test]
+    fn a_radial_gradient_exports_the_ellipse_that_is_drawn() -> Result<(), String> {
+        use vectorcraft_color::{Gradient, GradientStop};
+        let gradient =
+            Gradient::new(GradientKind::Radial, vec![GradientStop::new(0., Color::rgb8(255, 0, 0)), GradientStop::new(1., Color::rgb8(0, 0, 255))]);
+        let indices = BTreeMap::from([([255, 0, 0], 0), ([0, 0, 255], 1)]);
+        let mut letters = Letters::from([]);
+        letters.fitted_offsets.insert('B', 30.);
+        for (radius, aspect, across) in [(200., 1e-5, 0.2), (0.01, 1e5, 100.)] {
+            let mut geom = GradientGeom { start: Point::new(300., 200.), end: Point::new(300. + radius, 200.), aspect, focal: None };
+            let frame = geom.unit_frame().ok_or("Expected radial frame")?;
+            geom.set_focal(Some(frame * Point::new(0.5, 0.25)));
+            let mut paint = GradientPaint::new(gradient.clone());
+            paint.geom = Some(geom);
+            let result = layer(&positioned(&letters, 'B', paint), 1, &indices)?;
+            let craft_font_color::Fill::Radial { centers, radii, .. } = result.fill else { return Err("Expected radial gradient".into()) };
+            let matrix = Affine::new(result.transform.ok_or("Expected gradient transform")?.map(|v| f64::from(v) / 65536.));
+            let side = matrix * Point::new(0., f64::from(radii[1]));
+            assert!(side.distance(Point::new(330., 200. + across)) < 0.02, "aspect {aspect}: {side:?}");
+            let focal = matrix * Point::new(f64::from(centers[0][0]), f64::from(centers[0][1]));
+            assert!(focal.distance(Point::new(330. + radius * 0.5, 200. + across * 0.25)) < 0.02, "aspect {aspect}: {focal:?}");
         }
         Ok(())
     }

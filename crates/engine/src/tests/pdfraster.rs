@@ -1422,6 +1422,40 @@ fn print_warns_of_the_plate_that_registration_in_an_image_lacks() {
     }
 }
 
+/// The warning of a missing plate is for Registration that prints in the image. It does not come when the
+/// Registration in a group with a spot ink is hidden, or lies behind the art in that ink.
+#[test]
+fn print_warns_of_a_lacked_plate_only_for_registration_that_prints() {
+    use crate::cmd::rasterfx::PLATE_LACKED;
+    use vectorcraft_doc::separated::MAX_NAME;
+
+    let long = "x".repeat(MAX_NAME + 1);
+    let inks = json!([{"name": long, "print": true}, {"name": "Ink", "print": true}]);
+    for (what, visible, x, times) in [("beside the ink", true, 40.0, 1), ("hidden", false, 40.0, 0), ("behind the ink", true, 120.0, 0)] {
+        for (made, look) in [("blur", blur()), ("rasterize", effect(effects::RASTERIZE, json!({"colorModel": "document"})))] {
+            let mut d = Document::new(200.0, 200.0);
+            for (name, color) in [(long.as_str(), Color::rgb(0.0, 0.4, 0.8)), ("Ink", Color::rgb(0.8, 0.0, 0.4))] {
+                d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+            }
+            let mut registration = rect(&mut d, Rect::new(x, 40.0, x + 40.0, 80.0), Color::BLACK);
+            registration.appearance = Appearance::basic(Paint::registration(), Paint::None, 0.0).into();
+            registration.visible = visible;
+            let mut front = rect(&mut d, Rect::new(110.0, 30.0, 170.0, 90.0), Color::BLACK);
+            front.appearance = Appearance::basic(blend_ink(), Paint::None, 0.0).into();
+            let group = Node::group(d.alloc_id(), vec![Arc::new(registration), Arc::new(front)]);
+            add(&mut d, with(group, look));
+            let mut s = Session::new();
+            s.add_document(d, None);
+            for format in ["pdf", "postscript"] {
+                let p = json!({"format": format, "settings": {"output": {"mode": "separations", "inks": inks}}});
+                let warnings = s.execute("file.print", &p).unwrap()["warnings"].clone();
+                let printed = warnings.as_array().unwrap().iter().filter(|w| **w == PLATE_LACKED).count();
+                assert_eq!(printed, times, "{what}, {made}, print as {format}: {warnings}");
+            }
+        }
+    }
+}
+
 /// PDF export and print say when an image that they write mixes a partial stain of a symbol by the amounts
 /// of each ink, as in a blend whose steps are past the limit on copied objects. They do not when the image
 /// is off the page, or has the steps of the blend.

@@ -757,7 +757,7 @@ fn a_repainted_symbol_overprints_only_with_its_overprinting_objects() {
         let mut out = d.clone();
         let look = out.raster_effects.clone();
         let frame = (page, 1.0, vectorcraft_render::AntiAlias::Art);
-        let images = super::effect_images_in_spots(&mut out, &art, &found, frame, &look, false).unwrap();
+        let images = super::effect_images_in_spots(&mut out, &art, &found, frame, &look, false, super::SpotJob::default()).unwrap();
         let mut amounts = vec![];
         images.walk(&mut |n| {
             let NodeKind::Image(im) = &n.kind else { return };

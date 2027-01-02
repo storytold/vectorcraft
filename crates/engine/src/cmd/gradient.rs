@@ -2498,22 +2498,25 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
     let Some((start, end)) = e.vector.or_else(|| shown.map(|g| (g.start, g.end))) else { return Ok(None) };
     let aspect = edit_aspect.or_else(|| shown.map(|g| g.aspect)).unwrap_or(1.0);
     let mut geom = GradientGeom { start, end, aspect, focal: None };
-    match (e.focal, shown) {
+    let given_focal = e.focal.filter(|_| kind == GradientKind::Radial);
+    match (given_focal, shown) {
         _ if kind != GradientKind::Radial => {}
-        (Some(f), _) => {
-            // The position is one in the ellipse that is drawn, whose ratio can differ from the one that is kept.
-            let mut drawn = geom.drawn_as(kind);
-            drawn.set_focal(f);
-            if drawn.aspect == geom.aspect {
-                geom.focal = drawn.focal;
-            } else {
-                geom.keep_focal_from(&drawn);
-            }
-        }
+        (Some(f), _) => geom.focal = f,
         (None, Some(b)) => geom.keep_focal_from(&b),
         (None, None) => {}
     }
-    let geom = map(geom, from_doc);
+    let mut geom = map(geom, from_doc);
+    if given_focal.is_some() {
+        // The position is one in the ellipse that is drawn, whose ratio in the paint's space can differ from the one
+        // that is kept.
+        let mut drawn = geom.drawn_as(kind);
+        drawn.set_focal(geom.focal);
+        if drawn.aspect == geom.aspect {
+            geom.focal = drawn.focal;
+        } else {
+            geom.keep_focal_from(&drawn);
+        }
+    }
     gp.angle = geom.angle_deg();
     gp.geom = Some(geom);
     gp.shape = None;
@@ -2744,18 +2747,25 @@ mod tests {
     }
 
     /// A focal point is set where it is drawn in an ellipse that is thinner than a radial gradient is drawn with. The
-    /// gradient keeps its aspect ratio.
+    /// gradient keeps its aspect ratio. On scaled type the ellipse is drawn in the space of the type, so the scale
+    /// of the type does not count for how thin it is.
     #[test]
     fn a_focal_point_is_set_in_the_ellipse_that_is_drawn() {
-        let geom = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1e-4, focal: None };
-        let radial = Gradient { kind: GradientKind::Radial, ..Default::default() };
-        let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(radial) }));
-        let edit = GeomEdit::parse(&json!({"focal": [25.0, 0.025]})).unwrap();
-        let Some(Paint::Gradient(g)) = vector_paint(&paint, &edit, Affine::IDENTITY, None, None).unwrap() else { panic!("a gradient") };
-        let kept = g.geom.expect("a placed gradient");
-        assert_eq!(kept.aspect, 1e-4);
-        let drawn = kept.drawn_as(GradientKind::Radial);
-        assert!(drawn.focal.is_some_and(|focal| focal.distance(Point::new(25.0, 0.025)) < 1e-9), "{drawn:?}");
+        for (what, to_doc, aspect, at) in [
+            ("no scale", Affine::IDENTITY, 1e-4, Point::new(25.0, 0.025)),
+            ("type that only looks too thin", Affine::scale_non_uniform(10.0, 1.0), 1e-3, Point::new(25.0, 0.025)),
+            ("type that only looks thick enough", Affine::scale_non_uniform(1.0, 10.0), 1e-4, Point::new(25.0, 0.25)),
+        ] {
+            let geom = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect, focal: None };
+            let radial = Gradient { kind: GradientKind::Radial, ..Default::default() };
+            let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(radial) }));
+            let edit = GeomEdit::parse(&json!({"focal": [at.x, at.y]})).unwrap();
+            let Some(Paint::Gradient(g)) = vector_paint(&paint, &edit, to_doc, None, None).unwrap() else { panic!("{what}: a gradient") };
+            let kept = g.geom.expect("a placed gradient");
+            assert!((kept.aspect / aspect - 1.0).abs() < 1e-12, "{what}: {kept:?}");
+            let drawn = kept.drawn_as(GradientKind::Radial);
+            assert!(drawn.focal.is_some_and(|focal| (to_doc * focal).distance(at) < 1e-9), "{what}: {drawn:?}");
+        }
     }
 
     /// A gradient of `kind` with the vector `start` to `end` and `focal` in an ellipse that a file gives

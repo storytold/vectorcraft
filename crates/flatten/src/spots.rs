@@ -1270,6 +1270,13 @@ pub struct Plates {
     fixed: Option<FixedPlates>,
 }
 
+impl Plates {
+    /// Whether Registration prints in the art: not when all of it is hidden or behind other art.
+    pub fn prints_registration(&self) -> bool {
+        self.fixed.as_ref().is_some_and(|fixed| fixed.every_plate.iter().any(|c| *c > 0))
+    }
+}
+
 /// The amounts of Registration and of the spot swatches named like a process ink. An empty plate has
 /// none.
 struct FixedPlates {
