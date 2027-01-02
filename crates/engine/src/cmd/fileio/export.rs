@@ -544,8 +544,9 @@ pub(crate) struct UndrawnInDefinitions(std::cell::RefCell<HashMap<(bool, String)
 
 impl UndrawnInDefinitions {
     /// Whether object `id` can draw in the art that `art` has for `definition`. One that this art does not
-    /// hold counts as drawn. So does every object of a symbol when an instance in `art` changes parts of its
-    /// symbol, which can show an object that the symbol itself does not.
+    /// hold counts as drawn. So does every object when `art` has a knockout group, where an object at 0%
+    /// opacity can cut its shape out of those under it, or an instance that changes parts of its symbol, which
+    /// can show an object that the symbol itself does not.
     pub(crate) fn draws(&self, art: &Document, definition: &(bool, String), id: NodeId) -> bool {
         let mut known = self.0.borrow_mut();
         if let Some(undrawn) = known.get(definition) {
@@ -574,7 +575,8 @@ impl UndrawnInDefinitions {
             });
         }
         held.retain(|id| !drawn.contains(id));
-        if !held.is_empty() && !pattern && art.any_node(|n| !n.extras().symbol_overrides.is_empty()) {
+        let shows_more = |n: &Node| n.knockout == vectorcraft_doc::Knockout::On || !n.extras().symbol_overrides.is_empty();
+        if !held.is_empty() && (art.page_knockout || art.any_node(shows_more)) {
             held.clear();
         }
         held
@@ -3049,6 +3051,35 @@ mod tests {
             let used = without_unused_resources(&doc, HiddenArtwork::Omitted).unwrap();
             assert_eq!(used.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), expected, "disabled: {disabled}");
             assert_eq!(used.layers, doc.layers, "the artwork stays");
+        }
+    }
+
+    /// An object at 0% opacity in a symbol does not draw, unless a knockout group or page lets it cut out what
+    /// is under it, or an instance changes parts of the symbol. The object beside it draws in all cases.
+    #[test]
+    fn a_clear_object_in_a_symbol_draws_only_with_knockout_or_changed_parts() {
+        use vectorcraft_doc::{Knockout, SymbolOverride};
+
+        for (case, expected) in [("plain", false), ("knockout group", true), ("knockout page", true), ("changed parts", true)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let [shown, mut clear] = [(); 2].map(|()| Node::group(doc.alloc_id(), vec![]));
+            clear.opacity = 0.0;
+            let ids = [shown.id, clear.id];
+            let mut art = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(clear)]);
+            if case == "knockout group" {
+                art.knockout = Knockout::On;
+            }
+            doc.page_knockout = case == "knockout page";
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+            if case == "changed parts" {
+                instance.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![1], opacity: Some(1.0), ..Default::default() }];
+            }
+            doc.insert(Some(doc.layers[0].id), 0, instance).unwrap();
+
+            let undrawn = UndrawnInDefinitions::default();
+            let draws = ids.map(|id| undrawn.draws(&doc, &(false, "S".into()), id));
+            assert_eq!(draws, [true, expected], "{case}");
         }
     }
 

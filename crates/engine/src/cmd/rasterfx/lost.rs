@@ -10,7 +10,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
-use vectorcraft_doc::{Document, ImageBlob, Node};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};

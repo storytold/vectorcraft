@@ -3181,7 +3181,7 @@ fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, s
     let (before, reserved) = (report.checkpoint(), taken(report));
     let made = staged_with_own_effects(out, &group, report, stage_own);
     let moves = moves_live_images(n);
-    if report.checkpoint().2 <= before.2 || (moves && moves_nested_images(n)) {
+    if report.checkpoint().2 <= before.2 || (moves && moves_nested_images(n, false)) {
         return Some(made.unwrap_or(group));
     }
     report.forget_since(before);
@@ -3198,10 +3198,12 @@ fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, s
     Some(made.unwrap_or(group))
 }
 
-/// Does `n` hold a live object whose members' images move ([`moves_live_images`]), which reserves images of
-/// its own?
-fn moves_nested_images(n: &Node) -> bool {
-    n.children().is_some_and(|ch| ch.iter().any(|c| moves_live_images(c) || moves_nested_images(c)))
+/// Does `n` draw a live object in it whose members' images move ([`moves_live_images`]), which reserves images
+/// of its own? `in_blend`: the steps of a blend around `n` can show its hidden members.
+fn moves_nested_images(n: &Node, in_blend: bool) -> bool {
+    let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    let moves = |c: &Node| (in_blend || hidden::written(c)) && (moves_live_images(c) || moves_nested_images(c, in_blend));
+    n.children().is_some_and(|ch| ch.iter().any(|c| moves(c)))
 }
 
 /// Remove the raster effects of the members of live object `n`, at any depth, that `which` turns into
@@ -6473,24 +6475,30 @@ mod tests {
         use std::sync::Arc;
         use vectorcraft_doc::{Effect, Node, Symbol};
 
-        for (room, each, refused, left) in [(4, 2, false, 0), (3, 1, true, 1), (2, 1, true, 0)] {
+        // A hidden repeat in the cells takes no image, so it changes nothing.
+        for (room, each, refused, left, beside_hidden) in
+            [(4, 2, false, 0, false), (3, 1, true, 1, false), (3, 1, true, 1, true), (2, 1, true, 0, false)]
+        {
             let (mut doc, turned) = turned_square();
             doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
             let instance = instance_of(&mut doc, "S");
             let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
             group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
-            let repeat = two_cells(&mut doc, vec![turned, group]);
+            let hidden = beside_hidden.then(|| {
+                let mut nested = two_cells(&mut doc, vec![turned.clone()]);
+                nested.visible = false;
+                nested
+            });
+            let repeat = two_cells(&mut doc, [turned, group].into_iter().chain(hidden).collect());
 
             let mut report = super::FlattenReport::new(super::Which::All, &doc);
             report.symbols = super::StagedSymbols::of(&doc, &Default::default());
             report.live_raster.images = room;
             let staged = super::staged(&mut doc, &repeat, &mut report).unwrap();
-            let members = staged.children().unwrap();
-            assert_eq!(members.len(), 4, "room for {room} images: a member of each kind in two cells");
-            assert_eq!(images_and_effects(&staged).0, 2 * each, "room for {room} images");
-            let images: Vec<usize> = members.iter().map(|n| images_and_effects(n).0).collect();
-            assert_eq!(images[..2], images[2..], "room for {room} images: {images:?}");
-            assert_eq!((report.checkpoint().2 > 0, report.live_raster.images), (refused, left), "room for {room} images");
+            let case = format!("room for {room} images, a hidden repeat in the cells: {beside_hidden}");
+            let images: Vec<usize> = staged.children().unwrap().iter().filter(|n| n.visible).map(|n| images_and_effects(n).0).collect();
+            assert!(matches!(images[..], [a, b, c, d] if (a, b) == (c, d) && a + b == each), "{case}: {images:?}");
+            assert_eq!((report.checkpoint().2 > 0, report.live_raster.images), (refused, left), "{case}");
         }
     }
 
