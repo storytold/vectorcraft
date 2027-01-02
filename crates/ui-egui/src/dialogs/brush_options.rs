@@ -149,7 +149,8 @@ fn variation_key(key: &str) -> String {
     format!("{key}Variation")
 }
 
-/// Open the options of brush `name` (default: the one that the Brushes panel shows for the selection).
+/// Open the options of brush `name` (default: the one brush that the Brushes panel highlights). Returns an error without
+/// a name when the panel highlights several brushes or none.
 pub fn open(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, String> {
     let name = match name {
         Some(n) => n.to_string(),

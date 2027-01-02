@@ -967,7 +967,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         row(DELETE_BRUSH),
         row("brush.remove"),
         row("object.expandBrush"),
-        // On the selected path's brush, else the current one.
+        // On the one brush that the panel highlights.
         row("ui.brushOptions"),
         // The selected brushed paths' own settings: the brush stays as it is.
         row("ui.brushObjectOptions"),
