@@ -15,7 +15,8 @@
 
 use super::flow::{Callable, KEYWORDS, Source, Span, arguments, bare, callables, called, source, value_of, whole_call};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, name_at};
+use super::random_source::captured;
+use super::{File, Hit, Rule, calls_at, contains, is_assignment, matching, name_at, skip_ws, split_args};
 
 /// The functions that check whether a path may be read or written. `resolve`, which finds the place that a
 /// path leads to, counts as `file_access::resolve`: other code has functions of that name.
@@ -70,9 +71,10 @@ impl Code<'_> {
         }
         let steps = steps.checked_sub(1)?;
         let behind: Vec<Span> = if name_at(m, from) == (from, to) {
-            let name = std::str::from_utf8(&m[from..to]).ok().filter(|name| !KEYWORDS.contains(name))?;
-            let Source::Let(behind) = source(m, &self.all, name, from)? else { return None };
-            vec![behind]
+            vec![self.local(&m[from..to], from)?]
+        } else if let Some(arguments) = format_arguments(m, (from, to)) {
+            let named = captured(self.file.src, m, &arguments).into_iter().filter_map(|(at, name)| self.local(name, at));
+            arguments.iter().skip(1).map(|&argument| given(m, argument)).chain(named).collect()
         } else {
             let (at, name) = whole_call(m, (from, to))?;
             called(self.file, &self.all, &name, at).into_iter().filter_map(|own| value_of(m, &self.all[own])).collect()
@@ -81,6 +83,26 @@ impl Code<'_> {
         found.push((from, to));
         Some(found)
     }
+
+    /// The value of the local that `name` is at `at`.
+    fn local(&self, name: &[u8], at: usize) -> Option<Span> {
+        let name = std::str::from_utf8(name).ok().filter(|name| !KEYWORDS.contains(name))?;
+        let Source::Let(value) = source(self.m, &self.all, name, at)? else { return None };
+        Some(value)
+    }
+}
+
+/// The text and the values of the expression, when it is a whole `format!`.
+fn format_arguments(m: &[u8], (from, to): Span) -> Option<Vec<Span>> {
+    let (at, name, _) = calls_at(m, from, to).into_iter().next()?;
+    let open = skip_ws(m, at + name.len());
+    (at == from && name == "format!" && matching(m, open) == Some(to - 1)).then(|| split_args(m, open + 1, to - 1))
+}
+
+/// The value of an argument of a `format!`, without the name that stands in front of it (`dir = shown`).
+fn given(m: &[u8], (from, to): Span) -> Span {
+    let equals = skip_ws(m, name_at(m, from).1);
+    if equals < to && is_assignment(m, equals) { (equals + 1, to) } else { (from, to) }
 }
 
 /// The expression without what keeps its text: borrows, dereferences, parentheses and [`SAME_TEXT`].
@@ -142,6 +164,10 @@ mod tests {
             // Through a closure, and as a part of another text.
             "    let shown = |path: &Path| path.to_string_lossy().into_owned();\n    check_read(&shown(dir))",
             "    check_read(&format!(\"{}/a.svg\", dir.display()))",
+            // Through a local in another text, which gives it as a value, by a name or in the braces.
+            "    let shown = dir.to_string_lossy().into_owned();\n    check_read(&format!(\"{}/a.svg\", shown))",
+            "    let shown = dir.to_string_lossy();\n    let file = format!(\"{text}/{dir}/a.svg\", dir = &shown);\n    check_read(&file)",
+            "    let shown = dir.display();\n    check_read(&format!(\"{shown}/a.svg\"))",
         ] {
             assert_eq!(in_function(body), 1, "{body}");
         }
@@ -173,6 +199,9 @@ mod tests {
             // What another function makes of the text is not known.
             "    check_read(&found(&dir.to_string_lossy()))",
             "    check_read(&root.join(dir.to_string_lossy().as_ref()))",
+            // The other text has the name in literal braces, or gives the name to another value.
+            "    let shown = dir.to_string_lossy();\n    print(&shown);\n    check_read(&format!(\"{{shown}}/{text}\"))",
+            "    let shown = dir.to_string_lossy();\n    print(&shown);\n    check_read(&format!(\"{shown}/a.svg\", shown = text))",
             // A check of a name, and a function that looks up something else.
             "    check_name(&dir.to_string_lossy())",
             "    resolve(&dir.to_string_lossy())",
