@@ -769,14 +769,19 @@ impl<'a> Held<'a> {
     }
 
     /// The lines that `parts`, the shapes of line `l`, make at its turn: those in a row that have glyphs in `shapes`, which
-    /// lists the glyphs of one font, a line in that font, and the others between them a line in the font of `l`.
+    /// lists the glyphs of one font, a line in that font, and the others between them a line in the font of `l`. A
+    /// combining mark of `l` is on one line with the glyph before it: in the other font only when both have glyphs there.
     fn lines_of(&mut self, l: &Line, parts: &[Part], shapes: &[Posed]) -> Option<Vec<Line>> {
+        // Of each glyph, whether it is a mark, and whether its shape has a glyph in the other font.
+        let glyphs: Vec<(bool, bool)> = l.matches.iter().zip(shapes).map(|(m, shape)| (is_combining_mark(m.ch), !shape.poses.is_empty())).collect();
+        let with_marks = glyphs.chunk_by(|_, next| next.0);
+        let fits: Vec<bool> = with_marks.flat_map(|set| std::iter::repeat_n(set.iter().all(|(_, fits)| *fits), set.len())).collect();
         let mut lines = vec![];
         let mut from = 0;
-        for run in shapes.chunk_by(|a, b| a.poses.is_empty() == b.poses.is_empty()) {
+        for run in fits.chunk_by(|a, b| a == b) {
             let to = from + run.len();
-            let fits = run.iter().all(|shape| !shape.poses.is_empty());
-            lines.push(if fits { self.line_of(l, parts.get(from..to)?, run, true)? } else { l.part(from, to)? });
+            let in_other = run.first() == Some(&true);
+            lines.push(if in_other { self.line_of(l, parts.get(from..to)?, shapes.get(from..to)?, true)? } else { l.part(from, to)? });
             from = to;
         }
         Some(lines)

@@ -992,6 +992,8 @@ fn a_letter_that_does_not_fit_the_better_font_of_its_line_stays_in_its_own() {
         ("Tom", "r22", None, "Tom Regular", "T Regular, om Bold", &[1]),
         ("omT", "22r", None, "omT Regular", "om Bold, T Regular", &[1]),
         ("omTom", "22r22", None, "omTom Regular", "om Bold, T Regular, om Bold", &[1, 2]),
+        // The accent fits the regular style alone, and the o under it stays with it.
+        ("To\u{301}mm", "r2r22", None, "To\u{301}mm Regular", "To\u{301} Regular, mm Bold", &[1]),
         // The a fits the bold style alone, so it started a line.
         ("Toma", "r22b", None, "Tom Regular, a Bold", "T Regular, oma Bold", &[1]),
         ("Toma", "r22b", Some(3), "Tom Regular, a Bold", "T Regular, om Bold, a Bold", &[1]),
