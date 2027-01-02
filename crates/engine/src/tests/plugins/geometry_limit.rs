@@ -214,6 +214,55 @@ fn a_kept_3d_effect_counts_the_solids_it_draws_after_painted_pieces() {
     assert!(counted[1] > counted[0], "three pieces take more steps than one path: {counted:?}");
 }
 
+/// A 3D effect counts what a plug-in effect before it makes of the paints as they are drawn, with the swatch of the
+/// document that a Duotone on the fill links them to.
+#[test]
+fn a_kept_3d_effect_counts_what_a_plugin_makes_of_a_fill_linked_to_a_swatch() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#00ff00", "global": true}));
+    let squares = [40.0, 80.0, 120.0].map(|x| {
+        let corners = [Point::new(x, 40.0), Point::new(x + 20.0, 40.0), Point::new(x + 20.0, 60.0), Point::new(x, 60.0)];
+        SubPath::polyline(&corners, true)
+    });
+    let linked = json!({"objects": [{"path": PathData::new(squares.into())}]}).to_string();
+    let other = json!({"objects": [{"path": triangle()}]}).to_string();
+    let manifest = tpl::manifest("test.engine.inkshape", "effect", "{}");
+    install_wat(&mut s, &tpl::when_given_else(&manifest, tpl::Given::Input, r#""swatch":"Ink""#, &linked, &other));
+    let ids = [10.0, 50.0].map(|x| rect(&mut s, x, "#ff0000"));
+    for effect in ["plugin.test.engine.inkshape", "threeD.extrude"] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "ids": ids.map(|id| id.0), "item": null}));
+    }
+    let duotone = effects::new_effect("addon.color.duotone", &json!({"tones": [{"color": "#00ff00", "swatch": "Ink"}]})).unwrap();
+    s.edit("Set up", |d, _| {
+        for id in &ids {
+            d.node_mut(*id).unwrap().appearance.items[0].effects_mut().push(duotone.clone());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    set_key(&mut s, "test.engine.inkshapepaths", &ids, "path", &json!(triangle())).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    // The steps that the solids of the new paths take, with the swatches of the document and without them.
+    let steps = |within: Option<&vectorcraft_doc::Document>| {
+        let start = effects::geometry_work();
+        for id in &ids {
+            let n = node(&s, *id);
+            let e = &n.appearance.effects[1];
+            effects::validate_three_d_at_in(within, &n, &e.id, &e.params, (None, 1)).unwrap();
+        }
+        effects::geometry_work() - start
+    };
+    let needed = steps(Some(&doc));
+    assert!(needed > steps(None) + 1, "three squares take more steps than one triangle: {needed}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+    let _limit = GeometryLimit::new(needed - 1);
+    let e = set_key(&mut s, "test.engine.inkshapepast", &ids, "path", &json!(triangle())).unwrap_err().to_string();
+    assert!(e.contains(&format!("object {}:", ids[1].0)) && e.contains(&format!("more than {} steps", needed - 1)), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 /// A 3D effect an object keeps counts again when the output puts a geometry effect before it.
 #[test]
 fn a_kept_3d_effect_counts_after_a_new_geometry_effect() {
