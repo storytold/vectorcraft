@@ -136,7 +136,7 @@ fn collect_compound_subpaths(n: &Node, subs: &mut Vec<SubPath>) {
 }
 
 /// Everything inside the compound paths of `roots`, whose area counts with the compound path.
-pub(super) fn compound_members<'a>(roots: impl IntoIterator<Item = &'a Node>) -> HashSet<*const Node> {
+pub(in crate::cmd) fn compound_members<'a>(roots: impl IntoIterator<Item = &'a Node>) -> HashSet<*const Node> {
     let mut members = HashSet::new();
     for root in roots {
         root.walk(&mut |n| {

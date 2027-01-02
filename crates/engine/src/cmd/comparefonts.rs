@@ -20,7 +20,7 @@ use vectorcraft_color::{GradientKind, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextKind, TextObject};
 use vectorcraft_text::{FontDb, FontFace, FontMatch, is_format_control};
 
-use super::fonts::{changed_ruby_fonts, font_unavailable, run_fonts, warn_set_fonts};
+use super::fonts::{changed_ruby_fonts, family_to_set, font_unavailable, run_fonts, warn_set_fonts};
 use super::typecmd::{change_font, edit_if_nodes_changed, refresh_bounds, with_overflow};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, named_id, text_param};
 
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Compare Fonts",
             [],
             None,
-            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null only when nothing of it is drawn). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
+            "{id?: a text object (default: the one object selected), fonts: [{font: family (any of its names), style?}] (2 to 6, each family and style pair once)} how the text comes out in each font, without changing the document (the Type menu's Compare Fonts… shows the same on the canvas): the chosen family applies to every run; with style every run takes that style, without it each keeps its own style or the closest one the family has. Matching faces keep their stored names, variation axes and font version unless the family is missing or an explicit style replaces a substituted style; other runs lose their axes and version. Missing lists characters the font has no glyph for, excluding whitespace and controls; with Enable Missing Glyph Protection on they stay in the font they had when that font has them. A letter and its marks in one run are left out when the font draws them with composed letters. So is a bracket set right to left when the font has the one that mirrors it. Ruby readings follow their base characters' font. Text threaded through several frames flows through all of them, and bounds is a box that holds all the frame named by id paints before its opacity mask, and can take in letters without paint (null only when nothing of it is drawn). An error when the object is not a text object, when neither it nor any frame of its thread holds text, or when it or another frame of its thread is locked or hidden, on a locked artboard (unless it is new art there that is still selected), or in a locked or hidden group or layer; when a family or style isn't available (including any font folder problems), when a composite font of the document has the family's own name, which hides that font, and when a composite font is given a style → {id, fonts: [{font, style?, bounds: {x, y, width, height} | null, missing: [character]}]}; text.keepFont keeps one of them",
             has_doc,
             compare
         ),
@@ -67,13 +67,13 @@ impl FontChoice {
         let font = text_param(p, "font", command)?.map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad(command, "`font` is required"))?;
         let style = text_param(p, "style", command)?;
         let db = FontDb::global();
-        let family = db.has_family(font).then(|| db.stored_family(font, style.unwrap_or("Regular"))).flatten();
-        let family = family.ok_or_else(|| font_unavailable(command, format!("font family `{font}` is not available")))?;
-        if let Some(composite) = db.composite_font(font) {
+        let known = db.has_family(font).then(|| family_to_set(db, font, style.unwrap_or("Regular"), command)).transpose()?.flatten();
+        let (family, composite) = known.ok_or_else(|| font_unavailable(command, format!("font family `{font}` is not available")))?;
+        if composite {
             if style.is_some() {
-                return Err(bad(command, format!("`{}` is a composite font, which has no styles: leave `style` out", composite.name)));
+                return Err(bad(command, format!("`{family}` is a composite font, which has no styles: leave `style` out")));
             }
-            return Ok(Self { font: composite.name.clone(), style: None });
+            return Ok(Self { font: family, style: None });
         }
         let style = match style {
             Some(style) => Some(
