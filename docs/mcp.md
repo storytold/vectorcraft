@@ -7927,11 +7927,11 @@ through `$`:
   it, and so does assigning `true` to the path again, although `clipping` already reads `true`. When the group has more
   than one such path, `clipped = true` clips by the topmost of them. On a group that is clipped already, `clipped = true`
   changes nothing, so the group keeps its clipping path. Assigning `false` to the path that clips a group or a layer
-  releases that clipping mask. In every other case, assigning the value that the path already has runs no command. `true` throws an error on a guide, on a path inside a compound path (where changing
-  clipping is not available yet), on a path directly inside any other object that a path cannot clip, such as a graph
-  or a live trace, or on a path in a group that refuses `clipped = true`. A path that is hidden, locked or on a
-  locked artboard throws `Cannot edit`. The page documents the property alone. VectorCraft defines how each value
-  affects the group.
+  releases that clipping mask. In every other case, assigning the value that the path already has runs no command. `true`
+  throws an error on a guide, on a path inside a compound path (where changing clipping is not available yet), on a path
+  directly inside any other object that a path cannot clip, such as a graph or a live trace, or on a path in a group that
+  refuses `clipped = true`. A path that is hidden, locked or on a locked artboard throws `Cannot edit`. The page
+  documents the property alone. VectorCraft defines how each value affects the group.
   `PathPoint.selected` reads `PathPointSelection.ANCHORPOINT` for a selected anchor point and
   `PathPointSelection.NOSELECTION` otherwise; assigning `ANCHORPOINT` adds the point to the direct-selected anchors and
   `NOSELECTION` removes it, through `select.anchorsMany`, with the other selected objects and anchors kept.
