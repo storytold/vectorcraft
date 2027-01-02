@@ -1597,9 +1597,11 @@ the suite) keep the agent to the folders you give it:
   and the font draws none of them. A font given to `text.newTypeStyle` joins the list when new type was set in another
   family. The steps of a `command.batch` follow the same rules in the order they ran, except with `discard: true`, which
   lists no font. A family picked in a font field of a panel or a bar follows them too. The arrow keys and the wheel step
-  a closed font family field through the families, and a run of steps adds only the family it ends at. Another edit,
-  another document or a change of the selection between two steps ends the run, even when the same selection comes back,
-  and the families of both runs stay in the list. Fonts set by a script, a panel plug-in or `action.batch` do not join
+  a closed font family field through the families, and a run of steps adds only the family it ends at. Another edit
+  of the document, another document or a change of the selection between two steps ends the run, even when the same
+  selection comes back. A setting of new type ends the run when its value at the next step differs from the one after the
+  last step, so a setting that was changed and put back leaves the run open. When a run ends, the families of both runs
+  stay in the list. Fonts set by a script, a panel plug-in or `action.batch` do not join
   the list.
 - `ui_inspect` (the control channel's `ui.inspect`) leaves out the paths outside the read roots: in `opening`, the
   documents still being read; in `ui.recent_files`, the recent files; a library panel's `path` in `ui.library_panels`;
@@ -5524,7 +5526,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   file's profile is the document's, and `convert` converts them. Under `preserveEmbedded` the path has the color that the
   file's profile gives its numbers, in the document's RGB space. An RGB shape in a file without a usable RGB profile
   shows its numbers as sRGB when the file is opened without a profile choice. When the file is placed, it shows them in
-  the document's RGB space, or as sRGB when the file has 32 bits per channel.
+  the document's RGB space, or as sRGB when the file has 32 bits per channel. A shape in a CMYK, Lab or Grayscale color
+  has no numbers of such a file: it keeps the sRGB color it was read with, also when a profile is assigned to the file.
   In a CMYK file, the ink amounts of a CMYK color stay unless the policy is `convert`, and they show through the
   document's CMYK profile, also under `preserveEmbedded`. A shape keeps the color it was read with in a gray file, when
   its color can't be converted into the file's profile, and when it has another kind of color than CMYK in a CMYK file.
@@ -5546,7 +5549,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   image into the document's CMYK profile. In a document whose RGB profile is not sRGB, the numbers of an RGB file
   without a profile are read in the document's profile under every policy, both when it is linked and when `file.place`
   or `links.replaceEmbedded` embeds it. So are the numbers of the pixel layers and solid color shapes of an RGB PSD or
-  PSB file without a profile that is placed with `layers: true`. An RGB PSD or PSB file without a profile that has 32
+  PSB file without a profile that is placed with `layers: true`, except that fill layers and shapes in a CMYK, Lab or
+  Grayscale color, and merged layers with such a fill, keep their sRGB colors. An RGB PSD or PSB file without a profile that has 32
   bits per channel shows its colors as sRGB in all these cases. A gray image (gray samples, or a BMP or PCX palette of only grays; the palette
   of any other file counts as RGB) and a bitmap from the clipboard keep their colors. So do files of the formats above
   that are converted to sRGB when they are read, and files that name their color space without a profile. A PNG file
@@ -25348,7 +25352,8 @@ every object in the layers each time the list is read. A `dcsTransparency` that 
 `links.goTo {id}` selects an image (`onCanvas: true`); for an object outside the layer tree it clears the selection and
 returns `{id, onCanvas: false, owner}`, and the panel says the link has no place on the canvas. `links.embed {ids?}` keeps linked files' pixels in the document (an image whose
 file is missing stays linked: relink it first). When it reads the file of an image that shows its saved preview, the
-`warnings` say what the image leaves out of that file, as those of `file.place` do.
+`warnings` say what the image leaves out of that file, as those of `file.place` do. An embed that is canceled changes
+nothing: every object stays linked, also those whose files were read already.
 `links.unembed {id, path}` writes an embedded image to a file
 (another extension converts it) and links to it, and without `path` returns `{name, dataBase64}`. An image from a PSD
 or PSB file written as stored (PNG, or TIFF for a CMYK file), with `path` or `folder`, keeps the clip group of the
@@ -27662,10 +27667,15 @@ does. These are VectorCraft's own rules:
 - A solid color fill layer's CMYK, Lab or Grayscale color is converted into the file's profile. When the profile only
   converts out of its space, the color keeps its sRGB numbers and the fill's image carries no profile. In a gray file, a
   Grayscale color is in the file's own numbers, a gray one in another model is converted into the profile, and any other
-  color keeps its sRGB numbers without a profile. Layer masks carry no profile.
+  color keeps its sRGB numbers without a profile. In an RGB file without a profile that has 8 or 16 bits per channel, a
+  CMYK, Lab or Grayscale color keeps its sRGB numbers too, and the fill's image names sRGB as its space: neither a place
+  in a document with another RGB profile nor an assigned profile changes the color, and a file with only such colors
+  asks nothing about its profile. Layer masks carry no profile.
 - Merged layers, blend modes and adjustments work on the file's color numbers. When a fill whose color
   can't be converted into the profile is merged with other layers, their colors are converted to sRGB first, and the
-  image of that merge carries no profile. A fill that is hidden doesn't cause this: one at 0 opacity, one its layer mask
+  image of that merge carries no profile. In an RGB file without a profile, a merge with a fill in a CMYK, Lab or
+  Grayscale color reads the colors of the other layers as sRGB, and its image names sRGB as its space. A fill that is
+  hidden doesn't cause this: one at 0 opacity, one its layer mask
   hides, one in a group that is merged at 0 opacity or whose mask hides the fill, and one clipped to a layer it doesn't
   overlap or whose mask hides it. When a group or a layer that others are clipped to keeps its mask in the document, the
   mask can be turned off there, and the fill's color is then only approximate.

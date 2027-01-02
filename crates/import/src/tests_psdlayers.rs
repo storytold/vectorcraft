@@ -1658,9 +1658,20 @@ fn the_colors_of_solid_color_shapes_are_in_the_files_numbers() {
     let rgb = read(&file_in(16, 16, &red, 8, (false, false), 3, &icc_resource(&icc)));
     let fills: Vec<_> = rgb.shapes.fills.iter().collect();
     let [(id, ShapeColor::Rgb { numbers, srgb })] = fills[..] else { panic!("{fills:?}") };
-    assert_eq!((*id, *numbers), (path(&rgb), [1.0, 0.0, 0.0]));
+    assert_eq!((*id, *numbers), (path(&rgb), Some([1.0, 0.0, 0.0])));
     assert!(srgb[1] > 0.99 && srgb[0] < 0.01, "the profile shows the numbers as green: {srgb:?}");
     assert!(rgb.shapes.icc == icc);
+
+    // Without a profile, a Grayscale color has no numbers of the file's. All colors of a 32-bit file are sRGB.
+    let mut half = layer("Gray", [0; 4], [0; 4]);
+    half.blocks.push((*b"SoCo", descriptor(&[(b"Gry ", 50.0)])));
+    half.blocks.push((*b"vmsk", vector_mask(0, false, &outline)));
+    for (depth, gray_numbers) in [(8, None), (16, None), (32, Some([0.5; 3]))] {
+        let untagged = read(&file(16, 16, &[solid_shape("Red", 0, &outline), half.clone()], depth, false, false));
+        let fills: Vec<_> = untagged.shapes.fills.values().copied().collect();
+        let red = ShapeColor::Rgb { numbers: Some([1.0, 0.0, 0.0]), srgb: [1.0, 0.0, 0.0] };
+        assert_eq!(fills, [red, ShapeColor::Rgb { numbers: gray_numbers, srgb: [0.5; 3] }], "{depth} bits");
+    }
 
     let mut inks = layer("Inks", [0; 4], [0; 4]);
     inks.blocks.push((*b"SoCo", descriptor(&[(b"Cyn ", 0.0), (b"Mgnt", 100.0), (b"Ylw ", 50.0), (b"Blck", 0.0)])));

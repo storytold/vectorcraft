@@ -776,6 +776,8 @@ mod tests {
         use crate::tests::panel_harness::Panel;
         use vectorcraft_doc::cmyk::with_image_room;
 
+        // A plug-in that another test installs or removes would make the picture again.
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut app = app();
         crate::testing::add_cmyk_photo(&mut app, [0, 173, 37, 67]);
         // The pictures drawn `hours` after the last ones. One that took long to make is made again after a longer wait.

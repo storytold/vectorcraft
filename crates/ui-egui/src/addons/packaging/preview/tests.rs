@@ -269,6 +269,8 @@ fn a_changed_document_is_printed_again_once_it_has_settled_on_the_app_clock() {
 fn a_print_without_an_image_is_made_again() {
     use vectorcraft_doc::cmyk::with_image_room;
 
+    // A plug-in that another test installs or removes would make the print again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let (mut app, _) = app();
     let st = app.session.active_mut().expect("a document");
     let doc = Arc::make_mut(&mut st.doc);

@@ -89,7 +89,7 @@ fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Nod
     let drawn = drawn_rows(doc, n.clone());
     let first_angle = first_probe_angle(&drawn, sources.len())?;
     let probes = drawn_rows(doc, with_probes(n, first_angle));
-    if !same_shapes(&drawn, &probes) {
+    if !same_shapes(&drawn, &probes) || !probes_match(&drawn, &probes, &sources, first_angle) {
         return pinned_before_merge(doc, n, masks, &sources, [&drawn, &probes], first_angle);
     }
     let mut found: Vec<Vec<Option<AppearanceItem>>> = vec![vec![]; sources.len()];
@@ -104,11 +104,33 @@ fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Nod
     with_items(n, masks, &mut |_, item, own| placements.next()?.filter(|pinned| lies_elsewhere(pinned, item, own)))
 }
 
-/// [`pinned_by_probes`] for an `n` in which Merge joins the shapes of equal fills. `drawn` has the joined shapes, and
-/// `parts` has the shapes that the effects make with the probes, which are all different. Each part shows its gradient
-/// where the shape that it is joined to does ([`joined_shapes`]). Equal fills are pinned together when one has to be.
-/// `None` also when looking the shapes up takes too many steps, and when the art would draw otherwise with the pinned
-/// gradients.
+/// Does each of `drawn` show the gradient that the probe at its place in `probes` stands for? Merge draws the shapes of
+/// equal fills one after the other, and each probe is a paint of its own, so the same shapes can come in another order.
+fn probes_match(drawn: &[Row], probes: &[Row], sources: &[Fitted], first_angle: f64) -> bool {
+    drawn.iter().zip(probes).all(|(row, probe)| match probe_at(&probe.item, first_angle) {
+        Some((number, _)) => sources.get(number).is_some_and(|source| shows_source(&row.item, &probe.item, &source.item)),
+        // A probe that an effect flattened gives no place.
+        None => gradient(&probe.item).is_some_and(|g| g.angle >= first_angle) || gradient(&row.item) == gradient(&probe.item),
+    })
+}
+
+/// Is the gradient of `drawn` the one of `source`, as the effects draw it? `probe` is what they draw with the probe of
+/// `source`: they change the colors of both in the same way, and make a fill of the same strokes. The stops of a freeform
+/// gradient follow its points.
+fn shows_source(drawn: &AppearanceItem, probe: &AppearanceItem, source: &AppearanceItem) -> bool {
+    let (Some(shown), Some(colors), Some(own)) = (gradient(drawn), gradient(probe), gradient(source)) else { return false };
+    let mut expected = colors.gradient.clone();
+    expected.kind = own.gradient.kind;
+    let same_stops = if expected.kind == GradientKind::Freeform { shown.gradient.kind == expected.kind } else { shown.gradient == expected };
+    let same_shape = shown.geom.is_some() || shown.shape == own.shape;
+    drawn.is_fill() == probe.is_fill() && shown.angle == own.angle && shown.swatch == colors.swatch && same_shape && same_stops
+}
+
+/// [`pinned_by_probes`] for an `n` in which Merge joins the shapes of equal fills, or draws them in another order than
+/// their probes. `drawn` has the joined shapes, and `parts` has the shapes that the effects make with the probes, which
+/// are all different. Each part shows its gradient where the shape that it is joined to does ([`joined_shapes`]). Equal
+/// fills are pinned together when one has to be. `None` also when looking the shapes up takes too many steps, and when
+/// the art would draw otherwise with the pinned gradients.
 fn pinned_before_merge(
     doc: &Document,
     n: &Node,

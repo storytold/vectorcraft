@@ -8,7 +8,8 @@
 //!   Preserve Embedded Profiles, and when the profile has no conversion for the rendering intent, the
 //!   path has the color that the profile gives the numbers, in the document's RGB space. When nothing can
 //!   convert them, and in a placed file without a profile that has 32 bits per channel, it has the sRGB
-//!   color that the file was read with.
+//!   color that the file was read with. So does a CMYK, Lab or Grayscale color in a file without a
+//!   profile, also when a profile is assigned to that file.
 //! * Ink amounts stay, or Convert to Working Space converts them. Under Preserve Embedded Profiles they
 //!   show through the document's CMYK profile, and not through the file's.
 
@@ -78,9 +79,9 @@ impl ImagePolicies {
     }
 
     /// [`Self::shapes_of`] for RGB `shapes`, each path's id, its numbers in the profile `icc` (empty
-    /// for none) and its color in sRGB.
-    fn rgb_shapes(&self, shapes: &[(NodeId, [f32; 3], [f32; 3])], icc: &[u8], untagged_rgb: bool) -> Result<TakenShapes> {
-        let mut numbers: Vec<[f32; 3]> = shapes.iter().map(|(_, numbers, _)| *numbers).collect();
+    /// for none) and its color in sRGB. A path without numbers has that color under every policy.
+    fn rgb_shapes(&self, shapes: &[(NodeId, Option<[f32; 3]>, [f32; 3])], icc: &[u8], untagged_rgb: bool) -> Result<TakenShapes> {
+        let mut numbers: Vec<[f32; 3]> = shapes.iter().map(|(_, numbers, srgb)| numbers.unwrap_or(*srgb)).collect();
         let (mut changed, mut note) = (!untagged_rgb, None);
         let plan = if untagged_rgb { Plan::RgbNumbers } else { self.plan_rgb(icc) };
         // Whether `numbers` are the ones of the document's RGB space.
@@ -105,8 +106,8 @@ impl ImagePolicies {
                 usable_rgb(icc).is_ok_and(|own| is_rgb_space(&self.cms, &own, icc) || self.show_in_document(&mut numbers, &own))
             }
         };
-        let fills = shapes.iter().zip(numbers).map(|((id, _, srgb), numbers)| {
-            let [r, g, b] = if own { numbers } else { self.cms.srgb_to_rgb(*srgb) };
+        let fills = shapes.iter().zip(numbers).map(|((id, stored, srgb), numbers)| {
+            let [r, g, b] = if own && stored.is_some() { numbers } else { self.cms.srgb_to_rgb(*srgb) };
             (*id, Color::rgb(r, g, b))
         });
         Ok(TakenShapes { fills: fills.collect(), changed: changed.then_some(ColorMode::Rgb), note })

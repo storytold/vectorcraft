@@ -603,6 +603,8 @@ fn art_pictures_without_an_image_are_made_again() {
     use vectorcraft_doc::cmyk::with_image_room;
     use vectorcraft_doc::{Appearance, Node, PatternDef};
 
+    // A plug-in that another test installs or removes would make the pictures again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     for (name, size, ink) in [("Tiles", brush_art_options::TILE_SIZE, [0, 197, 43, 97]), ("Copies", brush_art_options::TIP_SIZE, [0, 199, 41, 89])] {
         let mut app = app();
         edit_document(&mut app, |doc| {

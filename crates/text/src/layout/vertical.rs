@@ -578,8 +578,9 @@ fn plain(regions: &[Region]) -> bool {
 /// Flow the text again in the cells `regions` as they are now. When they hold less of it than the
 /// layout there is, that one stays. Whether there is a new one.
 fn flow_again(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions: &[Region]) -> bool {
-    let laid_out = |out: &TextLayout| out.lines.last().map_or(0, |l| l.end);
-    let before = laid_out(&cx.out);
+    // An empty line, such as the one after a forced line break, ends at the same byte as the line before it.
+    let laid_out = |out: &TextLayout| out.lines.last().map_or((0, false), |l| (l.end, l.start == l.end));
+    let (before, overflowed) = (laid_out(&cx.out), cx.out.overflow);
     let prev = (
         std::mem::take(&mut cx.out.glyphs),
         std::mem::take(&mut cx.out.lines),
@@ -589,7 +590,7 @@ fn flow_again(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, regions:
         std::mem::replace(&mut cx.out.overflow, false),
     );
     flow(cx, paras, t, Some(regions));
-    let holds = laid_out(&cx.out) >= before;
+    let holds = laid_out(&cx.out) >= before && (overflowed || !cx.out.overflow);
     if !holds {
         (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.repeat_marks, cx.out.overflow) = prev;
     }

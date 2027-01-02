@@ -124,6 +124,8 @@ fn legacy_ai_saves_the_artboards_checked_in_its_picker() {
 fn a_picture_in_the_legacy_ai_picker_without_an_image_is_made_again() {
     use vectorcraft_doc::cmyk::with_image_room;
 
+    // A plug-in that another test installs or removes would make the picture again.
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let (mut app, _, _) = desktop("art.ai");
     // The canvas draws on this thread, whose memory the test holds.
     app.canvas.worker_started = true;
