@@ -65,7 +65,7 @@ fn unread_preference_warning(unread: &UnreadPreference) -> String {
 }
 
 /// Restore engine prefs from `UiState` after the host loaded saved UI state, and hand its shortcut set to the key
-/// stage.
+/// stage. The torn-off tool groups of its layout are checked once the plug-ins have loaded.
 pub fn restore(app: &mut VectorcraftApp) {
     crate::shortcut_editor::use_active_set(app);
     let mut p = read_saved(app);
@@ -90,6 +90,7 @@ pub fn restore(app: &mut VectorcraftApp) {
     // The Graphic Styles panel starts with no style selected, so the symbolism tools start with none too.
     p.tool_settings.remove(vectorcraft_tools::settings::SYMBOLISM_STYLE);
     app.session.apply_prefs(p);
+    crate::panel_docking::note_loaded_layout(app);
 }
 
 /// What the host last pushed that needs a restart of something when it changes.
