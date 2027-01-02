@@ -757,6 +757,9 @@ impl Out {
         if unsure.unread_name {
             self.warn(super::super::text::UNREAD_NAMES);
         }
+        if unsure.scattered {
+            self.warn(super::super::text::SCATTERED_STROKES);
+        }
     }
 
     /// Clip `c` is made of the outlines of characters that may differ from the file's, as `unsure`

@@ -206,6 +206,8 @@ pub(crate) struct Interp<'a> {
     /// The `sfnts` arrays whose TrueType data has been counted against [`MAX_MEMORY`]: a font
     /// read again after it left `type42` doesn't count again.
     pub type42_counted: HashSet<Shared<Obj>>,
+    /// What the TrueType programs of the file's fonts may still take.
+    pub program_budget: super::type42::ProgramBudget,
     /// The mappings of the CMaps shown with so far, by their range arrays (see `cid`), the most
     /// recent last.
     pub cmaps: super::cid::CMaps,
@@ -475,6 +477,7 @@ impl<'a> Interp<'a> {
             kshow_font: None,
             cshow: None,
             type42_counted: HashSet::new(),
+            program_budget: super::type42::ProgramBudget::new(max_ops),
             g,
             saved: vec![],
             out,

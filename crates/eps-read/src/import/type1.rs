@@ -30,7 +30,8 @@ pub(super) enum Embedded {
 }
 
 impl Embedded {
-    /// Glyph `gid`: its outline and advance width, in ems (y up), or `None` when it can't be read.
+    /// Glyph `gid`: its outline and advance width, in ems (y up), or `None` when it can't be read. A TrueType glyph is
+    /// drawn from its stored points ([`super::interp::Interp::instructed_glyph`] runs its instructions).
     pub fn glyph(&self, gid: u32) -> Option<(BezPath, f64)> {
         match self {
             Self::TrueType(f) => type42::glyph(&f.data, gid),

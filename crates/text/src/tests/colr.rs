@@ -20,12 +20,13 @@ fn colr_fonts_build_and_read() {
 
 use std::sync::Arc;
 
-use skrifa::instance::LocationRef;
+use skrifa::instance::Location;
 use vectorcraft_doc::color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{Node, NodeKind};
 
-use crate::colr::{ColourContent, colour_glyph};
-use crate::test_fonts::{COLR_BLUE, COLR_GREEN, COLR_RED};
+use crate::FaceOutlines;
+use crate::colr::{ColourContent, MAX_COLR_PROGRAM_POINTS, colour_glyph};
+use crate::test_fonts::{COLR_BLUE, COLR_GREEN, COLR_RED, instructed_colr_font};
 
 const FOREGROUND: Color = Color::Rgb { r: 0.25, g: 0.5, b: 0.75 };
 
@@ -33,7 +34,7 @@ const FOREGROUND: Color = Color::Rgb { r: 0.25, g: 0.5, b: 0.75 };
 fn content(font: &[u8], ch: char) -> Option<ColourContent> {
     let font = skrifa::FontRef::new(font).unwrap();
     let gid = font.charmap().map(ch).unwrap().to_u32();
-    colour_glyph(&font, LocationRef::default(), 1000.0, gid, FOREGROUND).0
+    colour_glyph(&FaceOutlines::new(font, Location::default()), 1000.0, gid, FOREGROUND).0
 }
 
 fn art(font: &[u8], ch: char) -> Arc<Node> {
@@ -325,6 +326,44 @@ fn a_fill_that_paints_nothing_after_a_flood_keeps_one_path() {
     assert_eq!(fill(only), Paint::solid(rgb(COLR_RED)));
 }
 
+/// The image of a color glyph has its strokes where the instructions of the font place them.
+#[test]
+fn an_image_of_an_instructed_glyph_has_its_strokes_in_place() {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr};
+    use write_fonts::types::GlyphId16;
+    let mut colr = Colr::new(0, None, None, 0);
+    // `A` is its own outline, two squares, with a sweep gradient.
+    let paint = ColrPaint::glyph(sweep(), GlyphId16::new(2));
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(2), paint)])).into();
+    let Some(ColourContent::Image(image)) = content(&instructed_colr_font(&colr).unwrap(), 'A') else { panic!("an image") };
+    let place = image.xf.transform_rect_bbox(image.rect());
+    assert!(place.x0.abs() < 1e-6 && (place.x1 - 400.0).abs() < 5.0, "{place:?}");
+    let pixmap = vello_cpu::Pixmap::from_png(std::io::Cursor::new(image.blob.bytes.as_slice())).unwrap();
+    let width = usize::from(pixmap.width());
+    let pixels = pixmap.take_unpremultiplied();
+    let row = &pixels[pixels.len() / width / 2 * width..][..width];
+    // The middles of the first square, the space between them and the second square.
+    let drawn = [50, 200, 350].map(|x| row[x * width / 400].a > 0);
+    assert_eq!(drawn, [true, false, true]);
+}
+
+/// The instructions of a color glyph's layers stop at a limit for the whole glyph: the layers past it are drawn from
+/// their stored points.
+#[test]
+fn the_layers_of_a_color_glyph_share_one_limit_of_instructions() {
+    use write_fonts::tables::colr::{BaseGlyph, Colr, Layer};
+    use write_fonts::types::GlyphId16;
+    // The program of glyph 2 reaches its 8 points, and each program counts for 16 more.
+    let paid = MAX_COLR_PROGRAM_POINTS / 24;
+    let layers = vec![Layer::new(GlyphId16::new(2), 0); paid + 1];
+    let count = u16::try_from(layers.len()).unwrap();
+    let colr = Colr::new(1, Some(vec![BaseGlyph::new(GlyphId16::new(2), 0, count)]), Some(layers), count);
+    let root = art(&instructed_colr_font(&colr).unwrap(), 'A');
+    let widths: Vec<f64> = children(&root).iter().map(|layer| layer.geometric_bounds().unwrap().width()).collect();
+    assert_eq!(widths.len(), paid + 1);
+    assert_eq!([widths[0], widths[paid - 1], widths[paid]], [400.0, 400.0, 100.0]);
+}
+
 /// A sweep glyph in a font without clip boxes, its base glyph without an outline (the space's,
 /// as COLRv1 fonts make them): its image is as large as what it paints.
 #[test]
@@ -530,7 +569,8 @@ fn a_radial_gradient_with_no_circle_drawn_leaves_the_glyph_empty() {
     let font = crate::test_fonts::colr_variable_font_with("Colrtest No Circle", &colr).unwrap();
     let font = skrifa::FontRef::new(&font).unwrap();
     let bold = font.axes().location([("wght", 700.0)]);
-    let Some(ColourContent::Art(root)) = colour_glyph(&font, (&bold).into(), 1000.0, u32::from(gid(COLOUR_CHAR).to_u16()), FOREGROUND).0 else {
+    let outlines = FaceOutlines::new(font, bold);
+    let Some(ColourContent::Art(root)) = colour_glyph(&outlines, 1000.0, u32::from(gid(COLOUR_CHAR).to_u16()), FOREGROUND).0 else {
         panic!("colour art")
     };
     assert!(children(&root).is_empty(), "{:?}", children(&root).iter().map(|c| c.kind_label()).collect::<Vec<_>>());

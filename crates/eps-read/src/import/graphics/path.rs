@@ -692,9 +692,10 @@ impl Interp<'_> {
     }
 
     /// The program can place art by the bounds of the path it receives, which leave out the outlines
-    /// that can't be drawn.
+    /// that can't be drawn and hold misplaced strokes where they are.
     pub(super) fn path_measured(&mut self) {
-        self.out.warn_unsure(Unsure { undrawn: self.g.path_unsure.undrawn, ..Unsure::default() });
+        let Unsure { undrawn, scattered, .. } = self.g.path_unsure;
+        self.out.warn_unsure(Unsure { undrawn, scattered, ..Unsure::default() });
     }
 
     pub(super) fn clip_with(&mut self, path: BezPath, rule: FillRule) {

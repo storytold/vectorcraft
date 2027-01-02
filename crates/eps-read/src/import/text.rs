@@ -21,6 +21,7 @@ use super::interp::{Interp, matrix_obj, matrix_of};
 use super::obj::{Dict, DictRef, Key, Live, Obj, Op, PsError, Res, ps_err};
 use super::predefined_cmap::Decoded;
 use super::type1::Embedded;
+use super::type42::Instructed;
 use super::typed::{Typed, code_groups, mark_codes};
 
 /// The font a program uses before it sets one.
@@ -1877,17 +1878,33 @@ impl Interp<'_> {
     /// a TrueType glyph's components and points before it is drawn ([`super::type42::glyph_ops`]),
     /// since its outline doesn't show the components that draw nothing, and the bytes of a Type 1
     /// glyph's charstrings after they are run. The outline's own elements are counted by
-    /// [`Self::spend_outline`].
+    /// [`Self::spend_outline`]. A TrueType font that places its strokes with instructions is drawn with them
+    /// ([`Self::instructed_glyph`]), but for [`Draw::No`], since the instructions don't change its width. A glyph with an
+    /// outline whose instructions don't run warns as unsupported outlines do.
     pub(super) fn carried_glyph(&mut self, data: &Embedded, gid: u32, draw: Draw) -> Res<Option<(craft_geom::BezPath, f64)>> {
+        let mut scattered = false;
         if let Embedded::TrueType(font) = data {
             if font.drawn(gid) {
                 self.spend(super::type42::glyph_ops(&font.data, gid, self.ops_left()))?;
+                if draw != Draw::No {
+                    match self.instructed_glyph(font, gid)? {
+                        Instructed::NotNeeded => {}
+                        Instructed::Drawn(outline, width) => {
+                            self.spend(data.take_work())?;
+                            return Ok(Some((outline, width)));
+                        }
+                        Instructed::Scattered => scattered = true,
+                    }
+                }
             } else {
                 self.note_drawn(Unsure { undrawn: true, ..Unsure::default() }, draw);
             }
         }
         let glyph = data.glyph(gid);
         self.spend(data.take_work())?;
+        if scattered && glyph.as_ref().is_some_and(|(outline, _)| !outline.elements().is_empty()) {
+            self.note_drawn(Unsure { scattered, ..Unsure::default() }, draw);
+        }
         Ok(glyph)
     }
 
@@ -3977,8 +3994,8 @@ pub(super) fn drop_unshown_note(warnings: &mut Vec<String>) {
 
 /// The warnings that say the document lacks characters or glyphs the file shows, or may show other
 /// ones ([`crate::is_loss`]).
-pub(super) const LOSSES: [&str; 8] =
-    [MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, NEAR_CMAP, UNMAPPED_CMAP, UNREAD_NAMES, TOO_MANY_TABLES, OTHER_OUTLINES];
+pub(super) const LOSSES: [&str; 9] =
+    [MISSING_CID_FONT, NO_NOTDEF, UNREAD_CMAP, NEAR_CMAP, UNMAPPED_CMAP, UNREAD_NAMES, TOO_MANY_TABLES, OTHER_OUTLINES, SCATTERED_STROKES];
 
 /// The warning for type whose encoding has glyph names that say no letter, in an EPS or legacy `.ai` file.
 pub(super) const UNREAD_NAMES: &str = "type whose glyph names couldn't be read may show other characters";
@@ -3989,6 +4006,11 @@ pub(super) const TOO_MANY_TABLES: &str =
 
 /// The warning for a font in the file whose glyphs aren't TrueType outlines ([`super::type42::Font::drawn`]).
 pub(super) const OTHER_OUTLINES: &str = "some glyph outlines in the file cannot be drawn, so those glyphs may show in another font or be left out";
+
+/// The warning for glyphs drawn from the stored points of a TrueType font in the file that places its strokes with
+/// instructions ([`Instructed::Scattered`]).
+pub(super) const SCATTERED_STROKES: &str =
+    "some characters may show with misplaced strokes: the instructions in their font, which place the strokes, could not be run";
 
 /// Most Type 42 fonts whose TrueType data is kept between glyphs.
 const MAX_TYPE42: usize = 16;

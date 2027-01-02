@@ -8,8 +8,12 @@ use super::tests_cid::cid2_font_of;
 use super::tests_composite::{FONT, glyph};
 use super::tests_strings::{after, cost};
 use super::tests_type42::font_of;
-use super::text::{OTHER_OUTLINES, TOO_MANY_TABLES};
-use super::type42::{Font, MAX_TABLES, advance, glyph_ops};
+use super::text::{Draw, OTHER_OUTLINES, SCATTERED_STROKES, TOO_MANY_TABLES};
+use super::type1::Embedded;
+use super::type42::{Font, Instructed, MAX_TABLES, advance, glyph_ops};
+use craft_geom::Shape;
+use std::rc::Rc;
+use vectorcraft_text::test_fonts::{ENDLESS_PROGRAM, INSTRUCTIONS_OFF_PROGRAM, instructed_font, instructed_font_with_prep};
 
 /// Values as big-endian 16-bit words.
 fn words(values: &[i16]) -> Vec<u8> {
@@ -302,6 +306,141 @@ fn a_glyph_without_an_outline_warns_only_where_it_is_painted() {
         let shown = super::tests::read(&format!("{set} {device} 10 20 moveto <01> {used}"));
         assert_eq!(shown.warnings.iter().filter(|w| *w == OTHER_OUTLINES).count(), warnings, "{device} {used}: {:?}", shown.warnings);
     }
+}
+
+/// Programs that draw glyph 2 of `data` at 50 points from a Type 42 font, added to a path, and from a composite font over
+/// it and a Type 2 CIDFont, shown.
+fn instructed_programs(data: &[u8]) -> [(&'static str, String); 3] {
+    let plain = font_of(&strings(data), &[2]);
+    let cid = cid2_font_of(&strings(data), "<00000002>");
+    [
+        ("Type 42", format!("{plain}/Plain42 findfont 50 scalefont setfont 10 20 moveto <01> true charpath fill")),
+        (
+            "composite",
+            format!(
+                "{plain}16 dict begin /FontName /Comp def /FontType 0 def /FontMatrix [1 0 0 1 0 0] def /FMapType 2 def\n\
+                 /Encoding [0] def /FDepVector [/Plain42 findfont] def FontName currentdict end definefont pop\n\
+                 /Comp findfont 50 scalefont setfont 10 20 moveto <0001> show"
+            ),
+        ),
+        ("CIDFont", format!("{cid}/T2 /Identity-H [/TestCID2] composefont 50 scalefont setfont 10 20 moveto <0001> show")),
+    ]
+}
+
+/// The width of the one path that `program` draws, and how often it warns of misplaced strokes.
+fn drawn_width(program: &str) -> (f64, usize) {
+    let read = super::tests::read(program);
+    let nodes = super::tests::all(&read.document);
+    let paths: Vec<_> = nodes.iter().filter(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })).collect();
+    let [path] = paths.as_slice() else { panic!("one path: {nodes:?}") };
+    let width = (super::tests::bounds(path).width() * 1000.0).round() / 1000.0;
+    (width, read.warnings.iter().filter(|w| *w == SCATTERED_STROKES).count())
+}
+
+/// Glyph 2 of the font is two squares of a tenth of an em whose program moves the second one right by three tenths.
+/// When the font's own programs don't end, its stored points are drawn, with the squares in one place.
+#[test]
+fn glyphs_of_a_carried_font_are_drawn_with_the_instructions_that_place_their_strokes() {
+    for (kind, program) in instructed_programs(&instructed_font().unwrap()) {
+        assert_eq!(drawn_width(&program), (20.0, 0), "{kind}");
+    }
+    for (kind, program) in instructed_programs(&instructed_font_with_prep(&ENDLESS_PROGRAM).unwrap()) {
+        assert_eq!(drawn_width(&program), (5.0, 1), "{kind}");
+    }
+}
+
+/// Type that shows in the font kept from the file has its strokes in place there too.
+#[test]
+fn the_font_kept_from_the_file_has_the_strokes_in_place() {
+    let set = font_of(&strings(&instructed_font().unwrap()), &[2]).replace("/g1", "/A").replace("/Plain42", "/PlacedStrokes");
+    let read = super::tests::read(&format!("{set}/PlacedStrokes findfont 50 scalefont setfont 10 20 moveto <01> show"));
+    let nodes = super::tests::all(&read.document);
+    let text = nodes.iter().find_map(|n| if let vectorcraft_doc::NodeKind::Text(t) = &n.kind { Some(t) } else { None }).unwrap();
+    assert_eq!(text.plain_text(), "A");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text);
+    assert_eq!(layout.glyphs.len(), 1);
+    let ink = layout.glyphs[0].outline.bounding_box();
+    assert!((ink.width() / ink.height() - 4.0).abs() < 1e-6, "{ink:?}");
+}
+
+/// Misplaced strokes warn where the document has them, and not when the type is only measured.
+#[test]
+fn misplaced_strokes_warn_only_where_they_are_used() {
+    let font = instructed_font_with_prep(&ENDLESS_PROGRAM).unwrap();
+    let set = font_of(&strings(&font), &[2]) + "/Plain42 findfont 50 scalefont setfont";
+    for (used, warnings) in [
+        ("<0101> show", 1),
+        ("<01> stringwidth pop pop", 0),
+        ("<01> true charpath newpath", 0),
+        ("<01> true charpath pathbbox pop pop pop pop newpath", 1),
+        ("<01> true charpath clip newpath", 0),
+        ("<01> true charpath clip newpath 0 0 90 90 rectfill", 1),
+    ] {
+        let read = super::tests::read(&format!("{set} 10 20 moveto {used}"));
+        assert_eq!(read.warnings.iter().filter(|w| *w == SCATTERED_STROKES).count(), warnings, "{used}: {:?}", read.warnings);
+    }
+}
+
+/// Measuring a glyph runs no instructions, and a glyph without an outline has no strokes that could be misplaced.
+#[test]
+fn measured_and_empty_glyphs_need_no_instructions() {
+    let mut it = after(b"");
+    let font = Embedded::TrueType(Rc::new(Font::new(instructed_font().unwrap())));
+    let left = it.program_budget.points;
+    assert_eq!(it.carried_glyph(&font, 2, Draw::No).unwrap().map(|(_, width)| width), Some(0.5));
+    assert_eq!(it.program_budget.points, left);
+    it.release();
+
+    // Glyph 0 is empty.
+    let [(_, plain), _, (_, cid)] = instructed_programs(&instructed_font_with_prep(&ENDLESS_PROGRAM).unwrap());
+    for program in [plain.replace("<01> true charpath fill", "<00> show"), cid.replace("<0001> show", "<0000> show")] {
+        let read = super::tests::read(&program);
+        assert!(!read.warnings.iter().any(|w| w == SCATTERED_STROKES), "{:?}", read.warnings);
+    }
+}
+
+/// A file pays once for the own programs of its fonts, also when two of them share these, and once for each glyph, also
+/// when its font is read again. Past the budget the stored points are drawn.
+#[test]
+fn the_instructions_of_a_files_fonts_have_one_budget() {
+    const START: usize = 544;
+    // The program of glyph 2 reaches its 8 points and counts for 16 more.
+    const GLYPH: usize = 24;
+    let data = instructed_font().unwrap();
+    let mut it = after(b"");
+    // A byte after the last table makes another font with the same programs.
+    let fonts = [Font::new(data.clone()), Font::new([data.as_slice(), &[0]].concat())];
+    it.program_budget.points = START + 2 * GLYPH;
+    // The width of the outline and the advance in thousandths of an em, and the program points left.
+    let mut draw = |font: &Font, gid: u32| {
+        let drawn = match it.instructed_glyph(font, gid).unwrap() {
+            Instructed::Drawn(outline, advance) => Some([outline.bounding_box().width(), advance].map(|ems| (ems * 1000.0).round())),
+            Instructed::Scattered => None,
+            Instructed::NotNeeded => panic!("the font needs its instructions"),
+        };
+        (drawn, it.program_budget.points)
+    };
+    let moved = Some([400.0, 500.0]);
+    assert_eq!(draw(&fonts[0], 2), (moved, GLYPH));
+    assert_eq!(draw(&fonts[0], 2), (moved, GLYPH), "a glyph drawn before");
+    assert_eq!(draw(&fonts[0], 5), (None, GLYPH), "a glyph with too many parts");
+    assert_eq!(draw(&fonts[1], 2), (moved, 0), "another font with the same programs");
+    assert_eq!(draw(&fonts[1], 3), (None, 0), "a glyph past the budget");
+    assert_eq!(draw(&fonts[1], 2), (moved, 0), "a glyph paid for before the budget ended");
+    assert_eq!(draw(&Font::new(data.clone()), 2), (moved, 0), "a font that is read again");
+
+    let mut poor = after(b"");
+    poor.program_budget.points = START - 1;
+    assert_eq!(poor.instructed_glyph(&Font::new(data), 2), Ok(Instructed::Scattered), "a font whose own programs are past the budget");
+    let ordinary = Font::new(with_glyph_3(square()));
+    assert_eq!(poor.instructed_glyph(&ordinary, 3), Ok(Instructed::NotNeeded));
+    it.release();
+    poor.release();
+
+    let mut off = after(b"");
+    let font = Font::new(instructed_font_with_prep(&INSTRUCTIONS_OFF_PROGRAM).unwrap());
+    assert_eq!(off.instructed_glyph(&font, 2), Ok(Instructed::NotNeeded), "a font that turns its instructions off");
+    off.release();
 }
 
 /// A font of an empty glyph 0, the [`square`] as glyphs 1 and 3 and an empty glyph 2, whose `VARC` table

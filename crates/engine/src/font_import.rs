@@ -40,6 +40,8 @@ const NAMED: &str = "Choose glyphs by name only from a UFO font source.";
 /// What an import of a TrueType or OpenType face leaves out.
 const FACE_LIMITATIONS: &str =
     "The drawing contains selected outlines with their horizontal and vertical metrics. Import omits layout rules, color layers and variable axes.";
+/// The warning of an import with glyphs that [`face::Face::misplaces_strokes`] names.
+const MISPLACED_STROKES: &str = "Some glyphs may have misplaced strokes. The instructions in their font, which place the strokes, could not be run.";
 
 /// A font file or folder that was read for an outline import. Browsing uses the contents that were read once. An import
 /// reads a font with a path there again, and any other font uses the same bytes.
@@ -668,14 +670,24 @@ fn assemble(fonts: &[(usize, &Font<'_>, Selection)], order: &[usize]) -> Result<
     Ok(doc)
 }
 
-/// What an import of `fonts` leaves out.
-fn limitations<'a>(fonts: impl Iterator<Item = &'a Font<'a>>) -> String {
-    let (faces, sources): (Vec<_>, Vec<_>) = fonts.partition(|font| matches!(font, Font::Face(_)));
-    match (faces.is_empty(), sources.is_empty()) {
-        (false, false) => mixed_import_warning(),
-        (true, _) => source::LIMITATIONS.into(),
-        (false, true) => FACE_LIMITATIONS.into(),
+/// What an import of `fonts`, each with its characters, leaves out or may draw otherwise.
+fn limitations<'a>(fonts: impl Iterator<Item = (&'a Font<'a>, &'a str)>) -> Vec<String> {
+    let (mut faces, mut sources, mut misplaced) = (false, false, false);
+    for (font, characters) in fonts {
+        match font {
+            Font::Face(face) => {
+                faces = true;
+                misplaced |= characters.chars().any(|ch| face.misplaces_strokes(ch));
+            }
+            Font::Source(_) => sources = true,
+        }
     }
+    let omitted = match (faces, sources) {
+        (true, true) => mixed_import_warning(),
+        (false, _) => source::LIMITATIONS.into(),
+        (true, false) => FACE_LIMITATIONS.into(),
+    };
+    std::iter::once(omitted).chain(misplaced.then(|| MISPLACED_STROKES.into())).collect()
 }
 
 /// The warning of an import that takes glyphs from both font files and UFO sources.
@@ -685,16 +697,17 @@ pub fn mixed_import_warning() -> String {
 
 pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {
     let fields = params.as_object().ok_or_else(|| bad(CMD, "Specify font import options."))?;
-    let (doc, warning, paths) = if fields.contains_key("sources") { several::import(fields)? } else { import_one(fields)? };
+    let (doc, warnings, paths) = if fields.contains_key("sources") { several::import(fields)? } else { import_one(fields)? };
     let mut paths = paths.into_iter();
     let count = doc.artboards.len();
+    let warning = warnings.join(" ");
     let index = session.add_document(doc, None);
     if let Some(state) = session.active_mut() {
         state.mark_unsaved();
         if let Some(path) = paths.next() {
             state.imported_from = Some(path);
             state.also_imported_from = paths.collect();
-            state.import_losses = vec![warning.clone()];
+            state.import_losses = warnings;
         }
     }
     Ok(json!({"index": index, "glyphs": count, "warning": warning}))
@@ -706,7 +719,7 @@ fn face_index(fields: &Map<String, Value>) -> crate::Result<Option<u32>> {
 }
 
 /// The form of the command for one font: its drawing, what it leaves out, and the file or folder it was read from.
-fn import_one(fields: &Map<String, Value>) -> crate::Result<(Document, String, Vec<String>)> {
+fn import_one(fields: &Map<String, Value>) -> crate::Result<(Document, Vec<String>, Vec<String>)> {
     if fields.keys().any(|key| {
         !matches!(key.as_str(), "path" | "name" | "dataBase64" | "characters" | "glyphs" | "faceIndex" | "collectionSha256" | "sourceSha256")
     }) {
@@ -742,7 +755,7 @@ fn import_one(fields: &Map<String, Value>) -> crate::Result<(Document, String, V
     let font = Font::new(&contents, index).map_err(|error| bad(CMD, error))?;
     let doc = draw_one(&font, characters, &glyphs).map_err(|error| bad(CMD, error))?;
     let path = fields.get("path").and_then(Value::as_str).map(str::to_owned);
-    Ok((doc, limitations(std::iter::once(&font)), path.into_iter().collect()))
+    Ok((doc, limitations(std::iter::once((&font, characters))), path.into_iter().collect()))
 }
 
 /// A drawing of glyphs of one font.
@@ -1575,6 +1588,71 @@ mod tests {
             assert_eq!((face.glyph_hor_advance(b), face.glyph_hor_side_bearing(b)), (Some(520), Some(bearing)));
         }
         Ok(())
+    }
+
+    /// The strokes of such a font are scattered in its stored points. `B` also starts right of the bearing in the font's
+    /// table, and `C` takes the advance of its first part.
+    #[test]
+    fn strokes_that_instructions_place_are_imported_in_place() -> Result<(), String> {
+        let bytes = vectorcraft_text::test_fonts::instructed_font().ok_or("Missing font")?;
+        for (ch, strokes) in [('A', [0., 100., 300., 400.]), ('B', [50., 150., 300., 400.]), ('C', [0., 100., 300., 400.])] {
+            let picture = face::Face::new(&bytes, None)?.picture(ch)?.ok_or("Missing picture")?;
+            assert_eq!(picture.bounding_box(), Rect::new(strokes[0], 0., strokes[3], 100.), "{ch}");
+
+            let doc = import(&bytes, &ch.to_string())?;
+            let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+            let mut letters = collect(&doc, "", 800)?;
+            features.apply(&mut letters)?;
+            let exported = export(&letters, "Placed Strokes", "", "ttf")?;
+            let face = ttf_parser::Face::parse(&exported, 0).map_err(|error| error.to_string())?;
+            let id = face.glyph_index(ch).ok_or("Missing exported glyph")?;
+            let mut outline = Edges::default();
+            face.outline_glyph(id, &mut outline).ok_or("Missing exported outline")?;
+            outline.0.sort_by(f32::total_cmp);
+            outline.0.dedup();
+            assert_eq!(outline.0, strokes.map(|x| x as f32), "{ch}");
+            assert_eq!(face.glyph_hor_advance(id), Some(500), "{ch}");
+        }
+        Ok(())
+    }
+
+    /// `D` has more parts than are drawn with instructions.
+    #[test]
+    fn an_import_warns_of_strokes_that_instructions_could_not_place() -> Result<(), String> {
+        use vectorcraft_text::test_fonts::{ENDLESS_PROGRAM, INSTRUCTIONS_OFF_PROGRAM, instructed_font, instructed_font_with_prep};
+        let font = instructed_font().ok_or("Missing font")?;
+        let failing = instructed_font_with_prep(&ENDLESS_PROGRAM).ok_or("Missing font")?;
+        let off = instructed_font_with_prep(&INSTRUCTIONS_OFF_PROGRAM).ok_or("Missing font")?;
+        for (bytes, characters, warns) in [(&font, "ABC", false), (&font, "AD", true), (&failing, "A", true), (&off, "AD", false)] {
+            let entry = json!({"name": "Strokes.ttf", "dataBase64": vectorcraft_format::base64_encode(bytes), "characters": characters});
+            for params in [entry.clone(), json!({"sources": [entry]})] {
+                let result = command(&mut crate::Session::default(), &params).map_err(|error| error.to_string())?;
+                let warning = result["warning"].as_str().ok_or("Missing warning")?;
+                assert!(warning.starts_with(FACE_LIMITATIONS), "{warning}");
+                assert_eq!(warning.ends_with(MISPLACED_STROKES), warns, "{characters}: {warning}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The horizontal positions of an outline's points.
+    #[derive(Default)]
+    struct Edges(Vec<f32>);
+
+    impl ttf_parser::OutlineBuilder for Edges {
+        fn move_to(&mut self, x: f32, _: f32) {
+            self.0.push(x);
+        }
+        fn line_to(&mut self, x: f32, _: f32) {
+            self.0.push(x);
+        }
+        fn quad_to(&mut self, x1: f32, _: f32, x: f32, _: f32) {
+            self.0.extend([x1, x]);
+        }
+        fn curve_to(&mut self, x1: f32, _: f32, x2: f32, _: f32, x: f32, _: f32) {
+            self.0.extend([x1, x2, x]);
+        }
+        fn close(&mut self) {}
     }
 
     #[test]

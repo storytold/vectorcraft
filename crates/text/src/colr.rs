@@ -3,16 +3,17 @@
 //! keep as they do any art. A glyph whose paints VectorCraft has no form for is drawn into an image
 //! instead, as bitmap glyphs are ([`GlyphImage`]); [`Tree::unsupported`] names what made it one.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
+use craft::font_instructions::FaceOutlines;
 use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
+use skrifa::GlyphId;
 use skrifa::color::{Brush, ColorGlyph, ColorGlyphCollection, ColorPainter, ColorPalettes, ColorStop, CompositeMode, Extend, Transform};
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::DrawSettings;
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::BoundingBox;
-use skrifa::{GlyphId, MetadataProvider};
 use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, ImageBlob, Node, NodeId, NodeKind};
@@ -27,6 +28,9 @@ const MAX_COLR_NODES: usize = 4096;
 /// The most path elements the clips and fills of a colour glyph's tree may hold in all: layers
 /// that repeat one large outline each hold a copy of it.
 const MAX_COLR_POINTS: usize = 1 << 20;
+/// The program points ([`FaceOutlines::program_points`]) that the layers of a colour glyph may take in all, each time
+/// it is drawn. The layers past it are drawn from their stored points.
+pub(crate) const MAX_COLR_PROGRAM_POINTS: usize = 16_384;
 /// The deepest the groups of a colour glyph may nest.
 const MAX_COLR_DEPTH: usize = 64;
 /// The pixels per em an image of a colour glyph is drawn at.
@@ -120,19 +124,19 @@ impl From<Color> for Foreground<'_> {
     }
 }
 
-/// Glyph `gid`'s colour content in `font` at `location`, palette 0's colours and `foreground` for
-/// palette index 0xFFFF, and whether it used `foreground`; `None` when it isn't a colour glyph, or
-/// its graph doesn't read (a cycle, too deep, too many layers).
+/// Glyph `gid`'s colour content in the font and at the location of `outlines`, which draws its layers, with palette
+/// 0's colours and `foreground` for palette index 0xFFFF, and whether it used `foreground`; `None` when it isn't a
+/// colour glyph, or its graph doesn't read (a cycle, too deep, too many layers).
 pub(crate) fn colour_glyph<'a>(
-    font: &skrifa::FontRef<'_>,
-    location: LocationRef<'_>,
+    outlines: &FaceOutlines<'_>,
     upem: f64,
     gid: u32,
     foreground: impl Into<Foreground<'a>>,
 ) -> (Option<ColourContent>, bool) {
     let foreground = foreground.into();
-    let Some(glyph) = ColorGlyphCollection::new(font).get(GlyphId::new(gid)) else { return (None, false) };
-    let mut tree = Tree::new(font, location, foreground);
+    let location = LocationRef::from(outlines.location());
+    let Some(glyph) = ColorGlyphCollection::new(outlines.font()).get(GlyphId::new(gid)) else { return (None, false) };
+    let mut tree = Tree::new(outlines, foreground);
     if glyph.paint(location, &mut tree).is_err() {
         return (None, false);
     }
@@ -144,7 +148,7 @@ pub(crate) fn colour_glyph<'a>(
     if tree.unsupported.is_some() {
         // What it paints, y up, for a glyph without a clip box.
         let painted = tree.painted.map(|b| FLIP.transform_rect_bbox(b));
-        return (raster(&glyph, font, location, upem, foreground.color, painted).map(|i| ColourContent::Image(Arc::new(i))), used);
+        return (raster(&glyph, outlines, upem, foreground.color, painted).map(|i| ColourContent::Image(Arc::new(i))), used);
     }
     (tree.finish().map(ColourContent::Art), used)
 }
@@ -176,12 +180,10 @@ fn box_path(b: &BoundingBox<f32>) -> BezPath {
 }
 
 /// Glyph `gid`'s outline in font units, y up (the font database's pen draws y down, as text
-/// space has it).
-fn outline(font: &skrifa::FontRef<'_>, location: LocationRef<'_>, gid: GlyphId) -> BezPath {
+/// space has it). Its instructions are paid for from `program_points`.
+fn outline(outlines: &FaceOutlines<'_>, program_points: &Cell<usize>, gid: GlyphId) -> BezPath {
     let mut pen = FlipPen(BezPath::new());
-    if let Some(g) = font.outline_glyphs().get(gid) {
-        let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), location), &mut pen);
-    }
+    let _ = outlines.draw_within(gid, program_points, &mut pen);
     let mut path = pen.finish();
     path.apply_affine(FLIP);
     path
@@ -198,8 +200,9 @@ struct Open {
 
 /// A [`ColorPainter`] building a colour glyph's tree.
 struct Tree<'a> {
-    font: &'a skrifa::FontRef<'a>,
-    location: LocationRef<'a>,
+    outlines: &'a FaceOutlines<'a>,
+    /// What is left of [`MAX_COLR_PROGRAM_POINTS`].
+    program_points: Cell<usize>,
     palette: Vec<(Color, f32)>,
     foreground: Foreground<'a>,
     /// Font units y up → the tree's space (y down), with the paint graph's transforms.
@@ -222,12 +225,12 @@ struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    fn new(font: &'a skrifa::FontRef<'a>, location: LocationRef<'a>, foreground: Foreground<'a>) -> Self {
+    fn new(outlines: &'a FaceOutlines<'a>, foreground: Foreground<'a>) -> Self {
         let root = Open { clip: None, blend: Some(BlendMode::Normal), children: vec![], flooded: false };
         Tree {
-            font,
-            location,
-            palette: palette(font),
+            outlines,
+            program_points: Cell::new(MAX_COLR_PROGRAM_POINTS),
+            palette: palette(outlines.font()),
             foreground,
             transforms: vec![FLIP],
             groups: vec![root],
@@ -247,7 +250,7 @@ impl<'a> Tree<'a> {
         if self.too_large {
             return BezPath::new();
         }
-        let mut path = outline(self.font, self.location, gid);
+        let mut path = outline(self.outlines, &self.program_points, gid);
         path.apply_affine(self.transform());
         path
     }
@@ -670,14 +673,8 @@ fn blend_mode(mode: CompositeMode) -> Option<BlendMode> {
 /// Colour glyph `glyph` drawn into an image at [`FALLBACK_PPEM`], placed in font units (y down)
 /// as bitmap glyphs are, in its clip box or else the box of what it `painted` (y up); `None` when
 /// it paints nothing or doesn't draw.
-fn raster(
-    glyph: &ColorGlyph<'_>,
-    font: &skrifa::FontRef<'_>,
-    location: LocationRef<'_>,
-    upem: f64,
-    foreground: Color,
-    painted: Option<Rect>,
-) -> Option<GlyphImage> {
+fn raster(glyph: &ColorGlyph<'_>, outlines: &FaceOutlines<'_>, upem: f64, foreground: Color, painted: Option<Rect>) -> Option<GlyphImage> {
+    let location = LocationRef::from(outlines.location());
     let b = glyph.bounding_box(location, Size::unscaled()).map(|b| Rect::new(b.x_min.into(), b.y_min.into(), b.x_max.into(), b.y_max.into()));
     // Without a clip box, the box of what it paints (`painted`, y up).
     let b = b.or(painted).filter(|b| b.area() > 0.0)?;
@@ -692,7 +689,16 @@ fn raster(
     // Font units y up → pixels.
     let to_pixels = Affine::new([s, 0.0, 0.0, -s, -b.x0 * s, b.y1 * s]);
     let mut ctx = vello_cpu::RenderContext::new(w, h);
-    let mut painter = Pixels { ctx: &mut ctx, font, location, palette: palette(font), foreground, transforms: vec![to_pixels], width: w, height: h };
+    let mut painter = Pixels {
+        ctx: &mut ctx,
+        outlines,
+        program_points: Cell::new(MAX_COLR_PROGRAM_POINTS),
+        palette: palette(outlines.font()),
+        foreground,
+        transforms: vec![to_pixels],
+        width: w,
+        height: h,
+    };
     glyph.paint(location, &mut painter).ok()?;
     ctx.flush();
     let mut pm = vello_cpu::Pixmap::new(w, h);
@@ -705,8 +711,9 @@ fn raster(
 /// A [`ColorPainter`] drawing a colour glyph with vello_cpu.
 struct Pixels<'a, 'c> {
     ctx: &'c mut vello_cpu::RenderContext,
-    font: &'a skrifa::FontRef<'a>,
-    location: LocationRef<'a>,
+    outlines: &'a FaceOutlines<'a>,
+    /// What is left of [`MAX_COLR_PROGRAM_POINTS`].
+    program_points: Cell<usize>,
     palette: Vec<(Color, f32)>,
     foreground: Color,
     transforms: Vec<Affine>,
@@ -744,7 +751,7 @@ impl ColorPainter for Pixels<'_, '_> {
     }
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
-        let path = outline(self.font, self.location, glyph_id);
+        let path = outline(self.outlines, &self.program_points, glyph_id);
         self.clip(&path);
     }
 

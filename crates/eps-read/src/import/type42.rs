@@ -5,18 +5,22 @@
 //! Technical Note #5012, "The Type 42 Font Format Specification", on the `sfnts` array); a glyph
 //! name maps to its glyph index through `CharStrings`.
 
-use skrifa::instance::{LocationRef, Size};
+use skrifa::instance::{Location, LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlineGlyphFormat, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::glyf::{Glyf, Glyph};
 use skrifa::raw::tables::loca::Loca;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use craft_geom::BezPath;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use vectorcraft_text::{FaceOutlines, FontPrograms};
 
-use super::obj::Obj;
+use super::interp::Interp;
+use super::obj::{Obj, Res};
 
 /// Most bytes of TrueType data a Type 42 font may carry.
 pub(super) const MAX_FONT: usize = 32 << 20;
@@ -74,11 +78,22 @@ pub(super) struct Font {
     /// The work reading the character map did that is not yet counted against the operation
     /// budget (see [`Self::take_char_map_work`]).
     work: Cell<u64>,
+    /// The font's TrueType programs, read with its first glyph: the default when its glyphs don't need them, `None`
+    /// when the file has no [`ProgramBudget`] left to run them.
+    placed: OnceCell<Option<Rc<Placed>>>,
+}
+
+/// The TrueType programs of a font and what they drew.
+#[derive(Default)]
+struct Placed {
+    programs: FontPrograms,
+    /// The glyphs drawn with their instructions, as [`glyph`] gives them, so that each is paid for once.
+    glyphs: RefCell<HashMap<u32, (BezPath, f64)>>,
 }
 
 impl Font {
     pub fn new(data: Vec<u8>) -> Self {
-        Self { data, chars: OnceCell::new(), names: RefCell::new(HashMap::new()), work: Cell::new(0) }
+        Self { data, chars: OnceCell::new(), names: RefCell::new(HashMap::new()), work: Cell::new(0), placed: OnceCell::new() }
     }
 
     /// Whether [`glyph`] draws glyph `gid`: a `glyf` outline, not a glyph that the font's `VARC`
@@ -236,7 +251,120 @@ fn in_glyf(font: &FontRef, gid: u32) -> bool {
     font.glyf().is_ok() && !varc.is_ok_and(|coverage| coverage.get(GlyphId::new(gid)).is_some())
 }
 
-/// Glyph `gid` of TrueType font `data`: its outline and advance width, in ems (y up), or `None`
+/// The operations of a file's budget for each program point it may use ([`FaceOutlines::program_points`]). A point can
+/// take about a millisecond, since a glyph of a few points may run a million instructions.
+const OPS_PER_PROGRAM_POINT: u64 = 250;
+/// The program points of a font's own two programs, each of which can reach 256 points and counts for 16 more.
+const START_POINTS: usize = 2 * (256 + 16);
+/// The operations of finding out why a glyph isn't drawn with its instructions, which reads some hundreds of its parts.
+const OVER_LIMIT_OPS: u64 = 512;
+/// The bytes a kept glyph takes besides its outline, and a kept font besides its programs and glyphs.
+const KEPT_GLYPH: usize = 64;
+
+/// What the TrueType programs of the fonts in one file may still take.
+pub(crate) struct ProgramBudget {
+    /// The program points left.
+    pub(super) points: usize,
+    /// The fonts whose own programs are paid for. Subsets of one font share them.
+    started: Vec<FontPrograms>,
+    /// The fonts that need their programs, by the hash of their data: one that is read again keeps the glyphs paid for.
+    fonts: HashMap<u64, Rc<Placed>>,
+}
+
+impl ProgramBudget {
+    /// The budget of a file that may run `max_ops` operations.
+    pub fn new(max_ops: u64) -> Self {
+        Self { points: usize::try_from(max_ops / OPS_PER_PROGRAM_POINT).unwrap_or(usize::MAX), started: vec![], fonts: HashMap::new() }
+    }
+
+    /// Pay for programs that reach `points`. False when fewer are left, which ends the budget.
+    fn pay(&mut self, points: usize) -> bool {
+        let left = self.points.checked_sub(points);
+        self.points = left.unwrap_or(0);
+        left.is_some()
+    }
+}
+
+/// How a glyph of a TrueType font is drawn.
+#[derive(Debug, PartialEq)]
+pub(super) enum Instructed {
+    /// From its stored points, as the font asks.
+    NotNeeded,
+    /// With its instructions: its outline and advance width, as [`glyph`] gives them.
+    Drawn(BezPath, f64),
+    /// From its stored points though the font places its strokes with instructions, which fail or go past a limit.
+    Scattered,
+}
+
+impl Interp<'_> {
+    /// Draw glyph `gid` of `font`, one that [`Font::drawn`] says is drawn, with its instructions when the font needs
+    /// them.
+    pub(super) fn instructed_glyph(&mut self, font: &Font, gid: u32) -> Res<Instructed> {
+        let Ok(face) = FontRef::new(&font.data) else { return Ok(Instructed::NotNeeded) };
+        let placed = match font.placed.get() {
+            Some(placed) => placed.clone(),
+            None => {
+                let placed = self.start_programs(&font.data, &face)?;
+                font.placed.get_or_init(|| placed).clone()
+            }
+        };
+        let Some(placed) = placed else { return Ok(Instructed::Scattered) };
+        if !placed.programs.are_needed() {
+            return Ok(Instructed::NotNeeded);
+        }
+        if let Some((outline, width)) = placed.glyphs.borrow().get(&gid) {
+            return Ok(Instructed::Drawn(outline.clone(), *width));
+        }
+        let id = GlyphId::new(gid);
+        let outlines = FaceOutlines::with_programs(face.clone(), Location::default(), placed.programs.clone());
+        let Some(points) = outlines.program_points(id) else {
+            self.spend(OVER_LIMIT_OPS)?;
+            let scattered = outlines.programs_failed() || outlines.is_over_limit(id);
+            return Ok(if scattered { Instructed::Scattered } else { Instructed::NotNeeded });
+        };
+        if !self.program_budget.pay(points) {
+            return Ok(Instructed::Scattered);
+        }
+        let upem = f64::from(face.metrics(Size::unscaled(), LocationRef::default()).units_per_em);
+        let mut pen = Pen(BezPath::new(), 1.0 / upem);
+        // A glyph that can't be drawn draws nothing; its width still moves the next one.
+        let _ = outlines.draw(id, &mut pen);
+        let (outline, width) = (pen.0, advance_units(&face, id) / upem);
+        self.alloc(size_of_val(outline.elements()) + KEPT_GLYPH)?;
+        placed.glyphs.borrow_mut().insert(gid, (outline.clone(), width));
+        Ok(Instructed::Drawn(outline, width))
+    }
+
+    /// The programs of `face`, whose font file is `data`, paid for once for the fonts that share them
+    /// ([`Font::placed`]).
+    fn start_programs(&mut self, data: &[u8], face: &FontRef) -> Res<Option<Rc<Placed>>> {
+        let outlines = FaceOutlines::new(face.clone(), Location::default());
+        let programs = outlines.programs();
+        if !programs.are_needed() {
+            return Ok(Some(Rc::default()));
+        }
+        self.spend_bytes(data.len())?;
+        let mut hasher = DefaultHasher::new();
+        data.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(placed) = self.program_budget.fonts.get(&key) {
+            return Ok(Some(placed.clone()));
+        }
+        if !self.program_budget.started.contains(programs) {
+            if !self.program_budget.pay(START_POINTS) {
+                return Ok(None);
+            }
+            self.alloc(outlines.program_bytes())?;
+            self.program_budget.started.push(programs.clone());
+        }
+        self.alloc(KEPT_GLYPH)?;
+        let placed = Rc::new(Placed { programs: programs.clone(), ..Placed::default() });
+        self.program_budget.fonts.insert(key, placed.clone());
+        Ok(Some(placed))
+    }
+}
+
+/// Glyph `gid` of TrueType font `data` from its stored points: its outline and advance width, in ems (y up), or `None`
 /// when the font can't be read. Outlines come from `glyf`, also that of glyph 0, which a font shows
 /// for missing characters. Glyphs covered by `VARC` keep their advance width and draw nothing.
 pub(super) fn glyph(data: &[u8], gid: u32) -> Option<(BezPath, f64)> {

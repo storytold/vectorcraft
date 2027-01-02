@@ -1,4 +1,5 @@
 use craft::font_catalog::LocalizedName;
+use craft::font_instructions::FaceOutlines;
 use craft_font_cmap::CharacterMap;
 
 use super::build::base_values;
@@ -414,6 +415,12 @@ impl FontFace {
     }
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
         skrifa::FontRef::from_index(self.data(), self.index).ok()
+    }
+    /// The outlines of the face's glyphs, drawn with their instructions when the font needs them and the face may run
+    /// them ([`Self::programs`]). `font` is the face's [`Self::skrifa`].
+    pub(crate) fn instructed_outlines<'a>(&self, font: skrifa::FontRef<'a>) -> FaceOutlines<'a> {
+        let programs = self.programs.get_or_init(|| FaceOutlines::new(font.clone(), self.location.clone()).programs().clone());
+        FaceOutlines::with_programs(font, self.location.clone(), programs.clone())
     }
     /// Does the face have a table of glyphs with colours of their own: colour bitmaps, COLR layers or
     /// SVG documents?

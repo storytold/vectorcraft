@@ -9,8 +9,8 @@ use crate::font_export::GlyphMetrics;
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use skrifa::{
     FontRef, GlyphId, MetadataProvider,
-    instance::{LocationRef, Size},
-    outline::{AdjustedMetrics, DrawSettings, OutlineGlyphCollection, OutlinePen},
+    instance::{Location, LocationRef, Size},
+    outline::{DrawSettings, OutlinePen},
     raw::{
         TableProvider,
         tables::{
@@ -21,6 +21,7 @@ use skrifa::{
     string::{LocalizedString, StringId},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use vectorcraft_text::FaceOutlines;
 
 pub(super) const STANDALONE: &str = "Choose a standalone TTF, OTF, WOFF, or WOFF2 font.";
 pub(super) const NO_FACE: &str = "The font file has no face at that index.";
@@ -100,7 +101,8 @@ pub(super) fn visible_bounds(path: &BezPath) -> Result<Option<Rect>, String> {
 pub(super) struct Face<'a> {
     face: ttf_parser::Face<'a>,
     font: FontRef<'a>,
-    outlines: OutlineGlyphCollection<'a>,
+    /// The glyphs as the font draws them, with the instructions that place their strokes.
+    outlines: FaceOutlines<'a>,
     /// Whether the face has TrueType outlines, not CFF outlines.
     true_type: bool,
     /// The scale from its units to 1,000 units per em.
@@ -159,7 +161,7 @@ impl<'a> Face<'a> {
         let font = FontRef::from_index(bytes, index).map_err(|_| "Choose a readable font face.")?;
         let true_type = font.table_directory().sfnt_version() != 0x4f54_544f;
         let scale = 1000. / f64::from(face.units_per_em());
-        Ok(Self { outlines: font.outline_glyphs(), face, font, true_type, scale })
+        Ok(Self { outlines: FaceOutlines::new(font.clone(), Location::default()), face, font, true_type, scale })
     }
 
     pub(super) fn is_true_type(&self) -> bool {
@@ -186,17 +188,31 @@ impl<'a> Face<'a> {
         self.face.tables().cmap.into_iter().flat_map(|cmap| cmap.subtables).filter(|table| table.is_unicode())
     }
 
-    fn outline(&self, ch: char) -> Result<(ttf_parser::GlyphId, Outline, AdjustedMetrics), String> {
-        // Glyph 0 stands for a missing character, also where a mapping lists it.
-        let id = self.mappings().find_map(|table| mapped_glyph(&table, ch)).ok_or_else(|| format!("The font does not map this character.\n{ch}"))?;
+    /// The glyph of `ch`. Glyph 0 stands for a missing character, also where a mapping lists it.
+    fn glyph(&self, ch: char) -> Option<ttf_parser::GlyphId> {
+        self.mappings().find_map(|table| mapped_glyph(&table, ch))
+    }
+
+    /// Whether the font places the strokes of `ch` with instructions that cannot run, so that they may be misplaced.
+    pub(super) fn misplaces_strokes(&self, ch: char) -> bool {
+        self.outlines.programs_failed() || self.glyph(ch).is_some_and(|id| self.outlines.is_over_limit(GlyphId::new(u32::from(id.0))))
+    }
+
+    fn outline(&self, ch: char) -> Result<(ttf_parser::GlyphId, Outline), String> {
+        let id = self.glyph(ch).ok_or_else(|| format!("The font does not map this character.\n{ch}"))?;
         let mut outline = Outline::default();
-        let adjusted = self
-            .outlines
-            .get(GlyphId::new(u32::from(id.0)))
+        self.outlines
+            .draw(GlyphId::new(u32::from(id.0)), &mut outline)
             .ok_or_else(|| format!("The font has no outline for this character.\n{ch}"))?
-            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut outline)
             .map_err(|_| format!("The font outline could not be read.\n{ch}"))?;
-        Ok((id, outline, adjusted))
+        Ok((id, outline))
+    }
+
+    /// The advance of a composite glyph that takes the metrics of one of its parts. Only a drawing of the stored points
+    /// reports it.
+    fn inherited_advance(&self, id: ttf_parser::GlyphId) -> Option<f32> {
+        let glyph = self.font.outline_glyphs().get(GlyphId::new(u32::from(id.0)))?;
+        glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut Outline::default()).ok()?.advance_width
     }
 
     /// Whether a drawing can have the glyph of `ch` alone.
@@ -217,7 +233,7 @@ impl<'a> Face<'a> {
 
     /// The visible outline of `ch` at 1,000 units per em, or `None` when the glyph is blank.
     pub(super) fn picture(&self, ch: char) -> Result<Option<BezPath>, String> {
-        let (_, outline, _) = self.outline(ch)?;
+        let (_, outline) = self.outline(ch)?;
         if outline.truncated {
             return Err("Import fewer or simpler glyphs.".into());
         }
@@ -249,7 +265,7 @@ impl<'a> Face<'a> {
         for ch in characters.chars() {
             vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
             check_character(ch, !seen.insert(ch))?;
-            let (id, outline, adjusted) = self.outline(ch)?;
+            let (id, outline) = self.outline(ch)?;
             *elements += outline.path.elements().len();
             if outline.truncated || *elements > MAX_IMPORT_ELEMENTS {
                 return Err("Import fewer or simpler glyphs.".into());
@@ -266,7 +282,10 @@ impl<'a> Face<'a> {
                     matches!(entry, LocaGlyph::Glyph(Glyph::Composite(composite)) if composite.components().any(|component| component.flags.contains(CompositeGlyphFlags::USE_MY_METRICS)))
                 });
             let (advance, left) = if inherits_metrics {
-                (adjusted.advance_width.map_or_else(|| f64::from(raw_advance), f64::from), path.control_box().x0)
+                (self.inherited_advance(id).map_or_else(|| f64::from(raw_advance), f64::from), path.control_box().x0)
+            } else if self.outlines.is_instructed() {
+                // The table has the bearing of the stored points, and the instructions can move the leftmost one.
+                (f64::from(raw_advance), path.control_box().x0)
             } else {
                 // Keep the retained ink at its original position if a removed contour set the left edge.
                 // A TrueType bearing is to the leftmost point, a CFF bearing to the edge of the curve.
