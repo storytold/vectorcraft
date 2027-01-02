@@ -595,7 +595,7 @@ fn ui_install_plugin_takes_no_grant_or_heavy_budget_from_its_params() {
     let given = |wasm: &[u8]| json!({"dataBase64": vectorcraft_format::base64_encode(wasm), "grant": ["doc.read", "doc.write"], "allowHeavy": true});
     for key in ["grant", "allowHeavy"] {
         let params = json!({"dataBase64": vectorcraft_format::base64_encode(&asks), key: given(&asks)[key]});
-        let e = h.state_mut().run("ui.installPlugin", params).unwrap_err();
+        let e = h.state_mut().run_as_request("ui.installPlugin", params).unwrap_err();
         assert!(e.starts_with(&format!("unknown parameter `{key}`")), "{key}: {e}");
         assert!(h.state().pending_plugin_install.is_none() && !h.state().any_dialog_open(), "{key}: nothing is asked");
     }
