@@ -24,14 +24,15 @@ use crate::group::cuts_members;
 /// Type that draws no character, underline, strikethrough or tab leader, or is at 0% opacity, does not count, and
 /// neither does type in a clipping path, a compound shape, a live object, an opacity mask or a pattern, nor type that a
 /// 3D, Vector Bevel or Vector Halftone effect draws as other art. Type under a raster effect counts, so a writer that
-/// makes images of such objects takes them out of `doc` first.
+/// makes images of such objects takes them out of `doc` first. Vector Bevel makes no facets of a symbol instance
+/// ([`crate::vector_bevel_art`]), so the type in the symbol counts as it does without the bevel.
 ///
 /// The type in a symbol is looked at where each instance places it, as the scale of the instance can decide whether it
 /// stays type. Art that would take what is placed for this past [`crate::SYMBOL_ART_MAX_NODES`] objects is looked at as
 /// the symbol holds it.
 pub fn type_outlined_by_effects(doc: &Document) -> usize {
     let (found, symbols, placing_matters) = Default::default();
-    let mut search = Search { doc, found, symbols, placing_matters, room: crate::SYMBOL_ART_MAX_NODES, depth: 0 };
+    let mut search = Search { doc, found, symbols, placing_matters, room: crate::SYMBOL_ART_MAX_NODES, depth: 0, beveled: false };
     for layer in &doc.layers {
         search.node(layer, &Around::Plain);
     }
@@ -62,6 +63,8 @@ struct Search<'a> {
     room: u64,
     /// How many instances are around the art that is looked at.
     depth: usize,
+    /// Whether a group or layer around the object that is looked at has a Vector Bevel, with no instance between them.
+    beveled: bool,
 }
 
 /// The bits of the coefficients that scale and turn in a transform.
@@ -81,7 +84,9 @@ impl<'a> Search<'a> {
         }
         match &n.kind {
             NodeKind::Text(t) => {
-                if self.reshapes_type(n, around) && shows(t) {
+                // A bevel draws facets in place of the characters.
+                let shaded = self.beveled || crate::has_vector_bevel(n);
+                if !shaded && self.reshapes_type(n, around) && shows(t) {
                     self.found.insert(n.id);
                 }
             }
@@ -117,7 +122,9 @@ impl<'a> Search<'a> {
             self.room = self.room.saturating_sub(moved.count_with_masks() as u64);
         }
         self.depth += 1;
+        let beveled = std::mem::take(&mut self.beveled);
         self.node(moved.as_ref().unwrap_or(&art), around);
+        self.beveled = beveled;
         self.depth -= 1;
     }
 
@@ -133,9 +140,12 @@ impl<'a> Search<'a> {
 
     /// Look through the members of group or layer `n` but its clipping path.
     fn members(&mut self, n: &Node, around: &Around) {
+        let beveled = self.beveled || crate::has_vector_bevel(n);
         let inside = match around {
             Around::Reshapes => Around::Reshapes,
             _ if cuts_members(n) => Around::Reshapes,
+            _ if beveled && !self.reshapes_before_bevel(n) => Around::Plain,
+            _ if beveled => Around::Reshapes,
             _ if !geometry_effects(n).is_empty() => match (around, transform_moves(&geometry_effects(n))) {
                 (Around::Plain, Some(moves)) if !has_own_paint(n) && !has_pathfinder(n) && self.copies_keep_type(n) => Around::Moves(moves),
                 _ => Around::Reshapes,
@@ -146,9 +156,23 @@ impl<'a> Search<'a> {
             Around::Plain => Around::Plain,
         };
         let clip = n.clipping_path_index();
+        let outer = std::mem::replace(&mut self.beveled, beveled);
         for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
             self.node(c, &inside);
         }
+        self.beveled = outer;
+    }
+
+    /// Do the effects that group or layer `n` has before the Vector Bevel on it, or around it, make paths of the
+    /// instances in it? Those that reach instances ([`crate::group::reaches_instances`]) do so with a Pathfinder
+    /// effect or a fill or stroke of the group, which make art of its members. Without one, they leave instances as
+    /// they are.
+    fn reshapes_before_bevel(&self, n: &Node) -> bool {
+        let effects = &n.appearance.effects;
+        // The bevel of a group around `n` comes after all effects of `n`.
+        let own = effects.iter().rposition(|e| e.visible && e.id == crate::VECTOR_BEVEL).filter(|_| !self.beveled);
+        let before = own.and_then(|at| effects.get(..at)).unwrap_or(effects);
+        crate::group::reaches_instances(before) && (has_own_paint(n) || has_pathfinder(n))
     }
 
     /// Can the type in group or layer `n` stay type in copies of `n` that carry the raster effects and Crop Marks
@@ -179,9 +203,9 @@ impl<'a> Search<'a> {
     }
 }
 
-/// Does an effect of `n` draw art of another kind than the outlines of the type in it: shaded faces or halftone
-/// dots? A 3D effect that does not take the art of `n` leaves it flat ([`crate::takes_three_d_art`],
-/// with the symbols of `doc`).
+/// Does an effect of `n` draw art of another kind than the outlines of all type in it, that of symbols included: the
+/// faces of a solid or halftone dots? A 3D effect that does not take the art of `n` leaves it flat
+/// ([`crate::takes_three_d_art`], with the symbols of `doc`).
 fn draws_other_art(doc: &Document, n: &Node) -> bool {
-    crate::takes_three_d_art(Some(doc), n) || crate::has_vector_bevel(n) || crate::addons::halftone::has_halftone(n)
+    crate::takes_three_d_art(Some(doc), n) || crate::addons::halftone::has_halftone(n)
 }

@@ -238,6 +238,51 @@ fn type_in_a_symbol_counts_as_its_instances_place_and_paint_it() {
     }
 }
 
+/// Vector Bevel makes no facets of a symbol instance, so the type in the symbol counts when an effect reshapes it, and
+/// stays type otherwise, with the bevel on the instance or on a group around it. Type in the group becomes facets and
+/// does not count.
+#[test]
+fn a_vector_bevel_leaves_the_type_that_instances_show() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let bevel = || effect(VECTOR_BEVEL, json!({}));
+    let bent = || effect("warp.arc", json!({"bend": 30}));
+    let add = || effect("pathfinder.add", json!({}));
+    let with = |mut n: Node, effects: Vec<Effect>| {
+        n.appearance.effects = effects;
+        n
+    };
+    let type_of = |id: u64, effects: Vec<Effect>| {
+        let style = CharStyle { fill: Paint::solid(Color::BLACK), ..Default::default() };
+        with(Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), "A", style)))), effects)
+    };
+    let instance = |effects: Vec<Effect>| with(Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }), effects);
+    let group = |id: u64, effects: Vec<Effect>, member: Node| with(Node::group(NodeId(id), vec![Arc::new(member)]), effects);
+    let moved = || effect("distort.transform", json!({"moveH": 10}));
+    let filled = |mut n: Node| {
+        n.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        n
+    };
+    // `left` is the type, or the instance that shows it, in the baked art.
+    for (what, art, own, want, left) in [
+        ("bent type in a beveled instance", instance(vec![bevel()]), vec![bent()], 1, 0),
+        ("plain type in a beveled instance", instance(vec![bevel()]), vec![], 0, 1),
+        ("bent type in an instance in a beveled group", group(70, vec![bevel()], instance(vec![])), vec![bent()], 1, 0),
+        ("plain type in an instance in a beveled group", group(70, vec![bevel()], instance(vec![])), vec![], 0, 1),
+        ("bent type under a group in a beveled group", group(70, vec![bevel()], group(71, vec![], instance(vec![]))), vec![bent()], 1, 0),
+        ("an instance in a group with a warp before its bevel", group(70, vec![bent(), bevel()], instance(vec![])), vec![], 0, 1),
+        ("an instance in a filled group with a warp before its bevel", filled(group(70, vec![bent(), bevel()], instance(vec![]))), vec![], 1, 0),
+        ("an instance in a filled group moved before its bevel", filled(group(70, vec![moved(), bevel()], instance(vec![]))), vec![], 0, 1),
+        ("an instance in a combined and beveled group", group(70, vec![add(), bevel()], instance(vec![])), vec![], 1, 0),
+        ("bent type in a beveled group", group(70, vec![bevel()], type_of(51, vec![bent()])), vec![], 0, 0),
+        ("bent and beveled type", type_of(51, vec![bent(), bevel()]), vec![], 0, 0),
+    ] {
+        let mut doc = holding(vec![art]);
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(type_of(50, own)) });
+        assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
+        assert_eq!(type_left(&doc), left, "{what}, baked");
+    }
+}
+
 /// The type that effects turn into outlines is counted once each, and none of the type that baking keeps.
 #[test]
 fn the_type_that_effects_outline_is_counted() {

@@ -406,10 +406,10 @@ drawing as it was, so it does not refuse OK, and OK drops what that command did;
 and change the confirmed drawing. Choosing an effect that the list already has returns `{"pending": "effectExists"}` and
 opens a question, which `ui.inspect` lists with key null and the field `choice` (`proceed` for Edit, `alternate` for Add
 New): `ui.dialog.confirm` opens the applied effect's dialog, `ui.dialog.set {field: "choice", value: "alternate"}` then
-confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read has changed, or a
-step was undone, redone or taken back since it opened,
-`ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add New or
-`ui.dialog.cancel`. A confirm that gives its own `choice` is checked on that answer, not on the one the question holds.
+confirm opens a fresh one that adds another, `ui.dialog.cancel` drops it. When what the question read differs from the
+confirmed drawing, or the step that made one of the objects was taken back since the question opened, also after a
+`redo`, `ui.dialog.confirm` of Edit fails with the same sentence and opens no dialog: the question stays open for Add
+New or `ui.dialog.cancel`. An edit that `undo` put back before the answer refuses nothing. A confirm that gives its own `choice` is checked on that answer, not on the one the question holds.
 After the drawing was reverted, or while another drawing is active, `ui.dialog.confirm` of either
 answer fails with that reason and the question stays open. Pressing Edit or Add New then closes the question and shows
 the reason in the status bar.

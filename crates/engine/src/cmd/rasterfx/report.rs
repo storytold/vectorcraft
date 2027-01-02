@@ -81,9 +81,7 @@ pub(super) struct FlattenReport {
     /// and patterns, by [`Definition::source`]. Opacity masks are included.
     placed_files: PlacedFiles,
     /// The placed file whose art is being looked at where baking put it into the document's own art.
-    /// The group that holds the art has this id, and the objects in it have the ids of the file, which can
-    /// be the same id. With `true` the group itself is looked at, and with `false` an object in it.
-    baked_file: Option<(NodeId, bool)>,
+    baked_file: Option<BakedFile>,
     /// The names of the symbols made for the sizes of instances, and of the symbol each one is made from.
     pub sized_from: HashMap<String, String>,
     /// Whether the images being made are those of staging, which later effects can draw.
@@ -95,9 +93,8 @@ pub(super) struct FlattenReport {
     pub reductions: Vec<Reduction>,
     /// The objects with more turned images than staging makes, without lost images.
     staging_fallbacks: Vec<ObjectLoss>,
-    /// The objects that keep their own art because no image could be made in its place, each with the objects in it,
-    /// without lost images.
-    unmade_images: Vec<ObjectLoss>,
+    /// The objects that keep their own art because no image could be made in its place, each with the objects in it.
+    unmade_images: Vec<UnmadeImage>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
@@ -299,6 +296,33 @@ pub(super) struct ObjectLoss {
     /// Whether `id` is of a piece that the flattening made, and of no object.
     pub piece: bool,
     pub images: DecodeFailures,
+}
+
+/// An object that keeps its own art because no image could be made in its place.
+struct UnmadeImage {
+    id: NodeId,
+    /// Whether `id` is of a piece that the flattening made, and of no object.
+    piece: bool,
+    /// Whether the object is one of a placed file, which has an id of the file's own.
+    in_file: bool,
+}
+
+/// The art of a placed file where baking put it into the document's own art.
+#[derive(Clone, Copy)]
+struct BakedFile {
+    /// The id of the group that holds the art. The objects in it have the ids of the file, which can be the same id.
+    group: NodeId,
+    /// Whether the group itself is looked at, and not an object in it.
+    whole: bool,
+    /// Whether the art is part of what a symbol instance shows ([`FlattenReport::in_instance`]).
+    in_instance: bool,
+}
+
+impl BakedFile {
+    /// Whether `id`, of an object being looked at, is one that the object has in the file.
+    fn holds(&self, id: NodeId) -> bool {
+        !self.whole || self.group != id
+    }
 }
 
 /// The symbol or pattern that an image was made for.
@@ -518,44 +542,58 @@ impl FlattenReport {
     }
 
     /// Run `make` on `n`, marking the wrapper where baking puts the art of a placed file. Rewalking
-    /// the wrapper preserves that context. Copies of a definition keep its wrapper ids. The art of a
-    /// symbol instance reports through the instance.
+    /// the wrapper preserves that context. Copies of a definition keep its wrapper ids. The reductions in the
+    /// art of a symbol instance report through the instance.
     pub fn in_object<T>(&mut self, n: &Node, make: impl FnOnce(&mut Self) -> T) -> T {
         let around = self.baked_file;
-        let own = self.file.is_none() && self.instance.is_none();
-        if around.is_none() && own && !matches!(n.kind, NodeKind::PlacedDocument(_)) {
-            let placed = match &self.definition {
-                Some(definition) => self.placed_files.1.get(&definition.source),
-                None => Some(&self.placed_files.0),
-            };
-            self.baked_file = placed.is_some_and(|ids| ids.contains(&n.id)).then_some((n.id, true));
+        if around.is_none() && self.file.is_none() && self.wraps_file_art(n) {
+            self.baked_file = Some(BakedFile { group: n.id, whole: true, in_instance: self.instance.is_some() });
         }
         let made = make(self);
         self.baked_file = around;
         made
     }
 
+    /// Whether `n`, an object of the document in the art being looked at, is the group that holds the art of a
+    /// placed file where baking put it. The art of a symbol instance can be that of any symbol.
+    fn wraps_file_art(&self, n: &Node) -> bool {
+        let (in_layers, in_definitions) = &self.placed_files;
+        match &self.definition {
+            _ if matches!(n.kind, NodeKind::PlacedDocument(_)) => false,
+            _ if self.instance.is_some() => in_definitions.values().any(|ids| ids.contains(&n.id)),
+            Some(definition) => in_definitions.get(&definition.source).is_some_and(|ids| ids.contains(&n.id)),
+            None => in_layers.contains(&n.id),
+        }
+    }
+
     /// Run `make` on a container's members. The members of a baked wrapper use the placed file's ids,
     /// including when a member shares the wrapper's id.
     pub fn in_members<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let around = self.baked_file;
-        self.baked_file = around.map(|(file, _)| (file, false));
+        self.baked_file = around.map(|file| BakedFile { whole: false, ..file });
         let made = make(self);
         self.baked_file = around;
         made
     }
 
     /// Whether `id`, of an object being looked at, is one that the object has in a placed file whose art
-    /// baking put there.
+    /// baking put there. Art in that of a symbol instance does not count, as the instance stands for it.
     fn in_baked_file(&self, id: NodeId) -> bool {
-        self.baked_file.is_some_and(|(file, whole)| !whole || file != id)
+        self.baked_file.is_some_and(|file| !file.in_instance && file.holds(id))
+    }
+
+    /// Whether `id`, of an object being looked at, is one that the object has in a placed file: in the file's own
+    /// art, in a symbol or pattern of the file, or where baking put the art.
+    fn in_file_art(&self, id: NodeId) -> bool {
+        let of_file = self.file.is_some() || self.definition.as_ref().is_some_and(|definition| !definition.own);
+        of_file || self.baked_file.is_some_and(|file| file.holds(id))
     }
 
     /// Run `make` on the opacity mask of `n`. The mask of the group that holds the art of a placed file is
     /// one of the document.
     pub fn in_mask_of<T>(&mut self, n: NodeId, make: impl FnOnce(&mut Self) -> T) -> T {
         let around = self.baked_file;
-        self.baked_file = around.filter(|(file, whole)| !whole || *file != n);
+        self.baked_file = around.filter(|file| file.holds(n));
         let made = make(self);
         self.baked_file = around;
         made
@@ -824,10 +862,16 @@ impl FlattenReport {
     /// Note that `original` and the objects in it keep their own art, as no image could be made in its place.
     pub fn record_unmade_image(&mut self, original: &Node) {
         if !vectorcraft_doc::cancel::is_cancelled() {
-            original.walk(&mut |n| {
-                let loss = self.loss_of(n, DecodeFailures::default());
-                self.unmade_images.push(loss);
-            });
+            self.note_unmade(original, self.in_file_art(original.id));
+        }
+    }
+
+    /// Note `n`, which is an object of a placed file when `in_file` is set, and the objects in it.
+    fn note_unmade(&mut self, n: &Node, in_file: bool) {
+        self.unmade_images.push(UnmadeImage { id: n.id, piece: n.id.0 >= self.first_new_id, in_file });
+        let members_in_file = in_file || self.wraps_file_art(n);
+        for member in n.children().into_iter().flatten() {
+            self.note_unmade(member, members_in_file);
         }
     }
 
@@ -840,17 +884,19 @@ impl FlattenReport {
     /// [`Self::attribute_since`] does with lost images.
     pub fn attribute_unmade_since(&mut self, noted: usize, original: &Node) {
         if original.id.0 < self.first_new_id {
+            let in_file = self.in_file_art(original.id);
             for object in self.unmade_images.iter_mut().skip(noted).filter(|object| object.piece) {
-                (object.id, object.piece) = (original.id, false);
+                *object = UnmadeImage { id: original.id, piece: false, in_file };
             }
         }
     }
 
     /// The ids of the objects that [`Self::record_unmade_image`] noted in the layers, symbols and patterns of the
-    /// document. The objects of a placed file have ids of the file's own and are left out.
+    /// document. The objects of a placed file have ids of the file's own and are left out, also where baking put
+    /// them into the document's own art.
     pub fn take_unmade_images(&mut self) -> HashSet<NodeId> {
         let noted = std::mem::take(&mut self.unmade_images);
-        noted.into_iter().filter(|object| !matches!(object.art, Some(SharedArt::File(_)))).map(|object| object.id).collect()
+        noted.into_iter().filter(|object| !object.in_file).map(|object| object.id).collect()
     }
 
     /// Whether [`Self::record_staging_fallback`] noted object `id` of the art being looked at.
@@ -1293,6 +1339,78 @@ mod tests {
         let lost: Vec<_> = report.lost.iter().map(|loss| (loss.art.clone(), loss.piece)).collect();
         let [symbol, pattern, file] = kinds.map(|art| (Some(art("source".into())), true));
         assert_eq!(lost, [symbol, pattern, file, (Some(SharedArt::Symbol("other".into())), true)]);
+    }
+
+    /// An object in the art of a placed file that keeps its own art is not listed, as its id can be that of an
+    /// object of the document. Baking puts that art into the layers, or into a symbol that an instance shows, in
+    /// a group with the id of the placed file. That group and its opacity mask are of the document.
+    #[test]
+    fn baked_file_art_without_an_image_is_not_listed_with_the_ids_of_the_document() {
+        use super::super::tests::placing;
+
+        let (mut doc, placed) = placing("engine-report-unmade-baked-file", 66, Document::new(100.0, 100.0), vec![]);
+        let [own, outer, in_symbol, shown] = [(); 4].map(|()| doc.alloc_id());
+        let mut placed_in_symbol = placed.clone();
+        placed_in_symbol.id = in_symbol;
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "S".into(), art: Arc::new(placed_in_symbol) });
+        let first_piece = doc.peek_next_id();
+        let group = |id: NodeId, members: Vec<Node>| Node::group(id, members.into_iter().map(Arc::new).collect());
+        let object = |id: NodeId| group(id, vec![]);
+        // `failing`, made of `n`, gets no image.
+        let failed = |report: &mut FlattenReport, n: &Node, failing: &Node| {
+            let noted = report.unmade_images();
+            report.in_object(n, |report| {
+                report.record_unmade_image(failing);
+                report.attribute_unmade_since(noted, n);
+            });
+        };
+        let new_report = || FlattenReport::new(Which::All, &doc);
+        let baked = |wrapper: NodeId| group(wrapper, vec![object(own), object(wrapper)]);
+        let piece = |members: Vec<Node>| group(NodeId(first_piece), members);
+
+        let layers = baked(placed.id);
+        for (what, n, failing, want) in [
+            ("an object of the document", object(own), object(own), vec![own]),
+            ("the placed file", layers.clone(), layers.clone(), vec![placed.id]),
+            ("a piece of the placed file", layers.clone(), piece(vec![object(own)]), vec![placed.id]),
+            ("a group around the placed file", group(outer, vec![layers.clone()]), group(outer, vec![layers.clone()]), vec![outer, placed.id]),
+        ] {
+            let mut report = new_report();
+            failed(&mut report, &n, &failing);
+            let want: HashSet<NodeId> = want.into_iter().collect();
+            assert_eq!(report.take_unmade_images(), want, "{what}");
+        }
+
+        for (what, n, failing) in [
+            ("an object in the file", object(own), object(own)),
+            ("a group in the file", group(NodeId(1), vec![object(own)]), group(NodeId(1), vec![object(own)])),
+            ("an object in the file with the id of the placed file", object(placed.id), object(placed.id)),
+            ("a piece of an object in the file", object(own), piece(vec![])),
+        ] {
+            for instance in [None, Some(shown)] {
+                let mut report = new_report();
+                let wrapper = if instance.is_some() { baked(in_symbol) } else { layers.clone() };
+                let walked = |report: &mut FlattenReport| {
+                    report.in_object(&wrapper, |report| report.in_members(|report| failed(report, &n, &failing)));
+                };
+                match instance {
+                    Some(instance) => report.in_instance(instance, walked),
+                    None => walked(&mut report),
+                }
+                assert_eq!(report.take_unmade_images(), HashSet::new(), "{what}, in an instance: {}", instance.is_some());
+            }
+        }
+
+        let mut report = new_report();
+        report.in_object(&layers, |report| report.in_mask_of(layers.id, |report| failed(report, &object(own), &object(own))));
+        assert_eq!(report.take_unmade_images(), HashSet::from([own]), "the opacity mask of the placed file");
+
+        // The document has no symbol "T", so it is one of a placed file.
+        for (symbol, want) in [("S", HashSet::from([own])), ("T", HashSet::new())] {
+            let mut report = new_report();
+            report.in_definition(false, symbol, |report| failed(report, &object(own), &object(own)));
+            assert_eq!(report.take_unmade_images(), want, "an object in symbol {symbol}");
+        }
     }
 
     /// Baking puts the art of a placed file into the document's layers in a group with the id of the placed
