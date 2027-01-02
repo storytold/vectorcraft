@@ -1153,8 +1153,35 @@ fn show_field_and_operator(ui: &mut Ui, row: &mut ConditionRow) -> Option<Condit
     let op_entries: Vec<Entry<ConditionOp>> = row.field.operators().iter().copied().map(|o| Entry::new(o, tl!(o.label()))).collect();
     let mut selected_field = row.field;
     Select::new(tl!("Field"), Bind::bound(&mut selected_field), &field_entries).look(SelectLook::Caption).id_salt(("sr-field", row.id)).show(ui);
-    Select::new(tl!("Operator"), Bind::bound(&mut row.op), &op_entries).look(SelectLook::Caption).id_salt(("sr-op", row.id)).show(ui);
+    show_operator_pill(ui, row, &op_entries);
     (selected_field != row.field).then_some(selected_field)
+}
+
+/// A compact operator dropdown in the style of the `and` / `or` pills: a `Mark`
+/// select with no minimum width, so it auto-sizes to its content with no blank
+/// space. `is` uses `status.good.text`, `is not` uses `status.bad.text`, and
+/// `near` uses `status.warn.text`; other operators keep the plain `Mark` face.
+fn show_operator_pill(ui: &mut Ui, row: &mut ConditionRow, op_entries: &[Entry<ConditionOp>]) {
+    let background = ui.painter().add(egui::Shape::Noop);
+    let out = Select::new(tl!("Operator"), Bind::bound(&mut row.op), op_entries).look(SelectLook::Mark).id_salt(("sr-op", row.id)).show(ui);
+    let env = Env::of(ui);
+    let tokens = env.tokens.tokens();
+    let styled = match row.op {
+        ConditionOp::Is => {
+            let green = token_color(tokens.color.status.good.text);
+            Some((green, green, 0.16))
+        }
+        ConditionOp::IsNot => {
+            let red = token_color(tokens.color.status.bad.text);
+            Some((red, red, 0.16))
+        }
+        ConditionOp::Near => {
+            let amber = token_color(tokens.color.status.warn.text);
+            Some((amber, amber, 0.18))
+        }
+        _ => None,
+    };
+    paint_pill_chrome(ui, background, &out.response, tokens, styled);
 }
 
 /// The value a condition compares with, and the button that removes the condition.
@@ -1386,13 +1413,69 @@ fn show_path_filter(ui: &mut Ui, row: &mut ConditionRow, ctx: &RowRenderCtx<'_>,
     }
 }
 
-/// Compact theme-aware `and` / `or` selector using craft `Select`.
+fn token_color(c: craft::theme::Rgba) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3])
+}
+
+fn tint_color(base: egui::Color32, tint: egui::Color32, amount: f32) -> egui::Color32 {
+    let mix = |a: u8, b: u8| (f32::from(a) * (1.0 - amount) + f32::from(b) * amount).round() as u8;
+    egui::Color32::from_rgb(mix(base.r(), tint.r()), mix(base.g(), tint.g()), mix(base.b(), tint.b()))
+}
+
+/// Paints the optional tinted fill and tone border for a `Mark` pill dropdown, plus an inner
+/// keyboard-focus ring in `tokens.color.line.focus` adjusted to at least 3:1 contrast against the
+/// pill fill (`surface.panel` when untinted; `SelectLook::Mark` does not draw one itself).
+fn paint_pill_chrome(
+    ui: &Ui,
+    background: egui::layers::ShapeIdx,
+    response: &egui::Response,
+    tokens: &craft::theme::Tokens,
+    styled: Option<(egui::Color32, egui::Color32, f32)>,
+) {
+    let rect = response.rect;
+    let radius = tokens.shape.radius.control;
+    let panel = token_color(tokens.color.surface.panel);
+    let fill = match styled {
+        Some((tint, border, amount)) => {
+            let tinted = tint_color(panel, tint, amount);
+            ui.painter().set(background, egui::Shape::rect_filled(rect, radius, tinted));
+            ui.painter().rect_stroke(rect, radius, Stroke::new(tokens.stroke.medium, border), egui::StrokeKind::Inside);
+            craft::theme::Rgba::rgb(tinted.r(), tinted.g(), tinted.b())
+        }
+        None => tokens.color.surface.panel,
+    };
+    if response.has_focus() {
+        let ring = token_color(craft::theme::ensure_contrast(tokens.color.line.focus, fill, 3.0));
+        ui.painter().rect_stroke(
+            rect.shrink(tokens.stroke.medium),
+            (radius - tokens.stroke.medium).max(0.0),
+            Stroke::new(tokens.stroke.focus, ring),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// A compact `and` / `or` dropdown with a tinted pill behind it. `and` uses `status.good.text`,
+/// `or` uses `status.warn.text`. The border always stays the tone colour so the `or` pill matches
+/// the divider segments drawn in the same warning tone; keyboard focus paints an inner ring.
 fn show_logic_pill(ui: &mut Ui, idx: usize, op: &mut LogicOp) -> egui::Rect {
     let entries = [Entry::new(LogicOp::And, tl!("and")), Entry::new(LogicOp::Or, tl!("or"))];
-    let out = Row::new().align(RowAlign::Center).id_salt(("sr-join-wrap", idx)).show(ui, |ui, _| {
-        Select::new(tl!("Logic"), Bind::bound(op), &entries).look(SelectLook::Caption).id_salt(("sr-join-pill", idx)).show(ui);
-    });
-    out.output.rect
+    let background = ui.painter().add(egui::Shape::Noop);
+    let out = Select::new(tl!("Logic"), Bind::bound(op), &entries).look(SelectLook::Mark).id_salt(("sr-join-pill", idx)).show(ui);
+    let env = Env::of(ui);
+    let tokens = env.tokens.tokens();
+    let (tint, border, amount) = match *op {
+        LogicOp::And => {
+            let green = token_color(tokens.color.status.good.text);
+            (green, green, 0.16)
+        }
+        LogicOp::Or => {
+            let amber = token_color(tokens.color.status.warn.text);
+            (amber, amber, 0.18)
+        }
+    };
+    paint_pill_chrome(ui, background, &out.response, tokens, Some((tint, border, amount)));
+    out.response.rect
 }
 
 /// Renders an `OR` boundary divider line with the centered `or ▾` pill sitting on it.
@@ -1403,12 +1486,13 @@ fn show_or_divider(ui: &mut Ui, idx: usize, op: &mut LogicOp) {
         pill_rect = show_logic_pill(ui, idx, op);
     });
     if !ui.is_sizing_pass() && pill_rect.is_positive() {
-        let c = Env::of(ui).tokens.tokens().color.line.divider;
-        let stroke = Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3]));
+        let env = Env::of(ui);
+        let tokens = env.tokens.tokens();
+        let stroke = Stroke::new(tokens.stroke.thin, token_color(tokens.color.status.warn.text));
         let y = pill_rect.center().y;
         let full_left = out.output.rect.min.x.min(line_rect.min.x);
         let full_right = out.output.rect.max.x.max(line_rect.max.x);
-        let gap = 6.0;
+        let gap = tokens.space.gap.tight;
         let painter = ui.painter();
         if pill_rect.min.x - gap > full_left {
             painter.line_segment([pos2(full_left, y), pos2(pill_rect.min.x - gap, y)], stroke);
@@ -1419,23 +1503,22 @@ fn show_or_divider(ui: &mut Ui, idx: usize, op: &mut LogicOp) {
     }
 }
 
-/// Paints the bracket that joins the rows of an `and` group: one line down the end of the gutter, beside the
-/// `and` choices, with a mark at each row.
-fn paint_and_bracket(ui: &Ui, row_rects: &[egui::Rect]) {
+/// Paints the bracket that joins the rows of an `and` group: a `status.good.text` rail through the
+/// centre of the `and` pills, with arms at the first and last rows pointing toward their
+/// conditions. `arm_end` is the rows' edge the arms attach to: their left edge in a left-to-right
+/// interface, their right edge when the gutter stands on the right.
+fn paint_and_bracket(ui: &Ui, slot: egui::layers::ShapeIdx, row_rects: &[egui::Rect], arm_end: f32, rail_x: f32) {
     if ui.is_sizing_pass() || row_rects.len() < 2 {
         return;
     }
-    let c = Env::of(ui).tokens.tokens().color.status.good.border;
-    let color = egui::Color32::from_rgba_unmultiplied(c.0[0], c.0[1], c.0[2], c.0[3]);
-    let stroke = Stroke::new(1.5, color);
-    let painter = ui.painter();
-
-    let rows_x = row_rects.iter().map(|r| r.min.x).fold(f32::INFINITY, f32::min);
-    let rail_x = rows_x - 4.0;
-    painter.vline(rail_x, row_rects[0].center().y..=row_rects[row_rects.len() - 1].center().y, stroke);
-    for row in row_rects {
-        painter.hline(rail_x..=rows_x + 3.0, row.center().y, stroke);
-    }
+    let stroke = Stroke::new(1.5, token_color(Env::of(ui).tokens.tokens().color.status.good.text));
+    let top = row_rects[0].center().y;
+    let bottom = row_rects[row_rects.len() - 1].center().y;
+    let mut shapes = Vec::with_capacity(row_rects.len() + 1);
+    shapes.push(egui::Shape::LineSegment { points: [pos2(rail_x, top), pos2(rail_x, bottom)], stroke });
+    shapes.push(egui::Shape::LineSegment { points: [pos2(rail_x, top), pos2(arm_end, top)], stroke });
+    shapes.push(egui::Shape::LineSegment { points: [pos2(rail_x, bottom), pos2(arm_end, bottom)], stroke });
+    ui.painter().set(slot, egui::Shape::Vec(shapes));
 }
 
 fn pan_into_view_if_offscreen(app: &mut VectorcraftApp, bounds: [f64; 4]) {
@@ -1859,23 +1942,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         let grouped_and = group.len() > 1;
                         let mut row_rects: Vec<egui::Rect> = Vec::new();
                         let join_range = group.start..group.end.saturating_sub(1);
-                        let joiners = &mut panel.joiners;
                         let conditions = &mut panel.conditions;
+                        // In a right-to-left interface the grid puts the gutter column at the right
+                        // edge, so the rail and pills stand there instead of over the rows.
+                        let rtl = Env::of(ui).direction.is_rtl();
+                        let group_rect = ui.available_rect_before_wrap();
+                        let rail_x = if rtl { group_rect.max.x - GUTTER_W * 0.5 } else { group_rect.min.x + GUTTER_W * 0.5 };
+                        let bracket = grouped_and.then(|| ui.painter().add(egui::Shape::Noop));
 
                         // Both cells MUST be craft::ui containers so Grid advances column 0 -> column 1.
                         Grid::new(&GROUP_COLS).fill_width().cells(CellAlign::Center).id_salt(("sr-grp", gi)).show(ui, |ui, _| {
-                            // Cell 0: Left gutter (centered `and ▾` pill(s) for AND groups, blank for standalone OR rows).
-                            Stack::new().fill_width().id_salt(("sr-gutter", gi)).show(ui, |ui, _| {
-                                if grouped_and {
-                                    for j_idx in join_range.clone() {
-                                        if let Some(op) = joiners.get_mut(j_idx) {
-                                            Row::new().fill_width().align(RowAlign::Center).id_salt(("sr-and-row", j_idx)).show(ui, |ui, _| {
-                                                show_logic_pill(ui, j_idx, op);
-                                            });
-                                        }
-                                    }
-                                }
-                            });
+                            // Cell 0 reserves the gutter; the `and` pills are placed between the
+                            // rendered row centres below, beside the green bracket.
+                            Stack::new().fill_width().id_salt(("sr-gutter", gi)).show(ui, |_, _| {});
 
                             // Cell 1: Condition rows stacked vertically, all aligned at the exact same x.
                             Stack::new().fill_width().id_salt(("sr-grp-col", gi)).show(ui, |ui, _| {
@@ -1893,7 +1972,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         });
 
                         if grouped_and {
-                            paint_and_bracket(ui, &row_rects);
+                            let arm_end = if rtl {
+                                row_rects.iter().map(|r| r.max.x).fold(f32::NEG_INFINITY, f32::max) + 2.0
+                            } else {
+                                row_rects.iter().map(|r| r.min.x).fold(f32::INFINITY, f32::min) - 2.0
+                            };
+                            if let Some(slot) = bracket {
+                                paint_and_bracket(ui, slot, &row_rects, arm_end, rail_x);
+                            }
+                            let pill_height = match Env::of(ui).size {
+                                ControlSize::Sm => Env::of(ui).tokens.size.control.sm,
+                                ControlSize::Md => Env::of(ui).tokens.size.control.md,
+                            };
+                            let joiners = &mut panel.joiners;
+                            for j_idx in join_range {
+                                let local = j_idx - group.start;
+                                let center_y = (row_rects[local].center().y + row_rects[local + 1].center().y) * 0.5;
+                                let band = egui::Rect::from_center_size(pos2(rail_x, center_y), egui::vec2(GUTTER_W, pill_height));
+                                let mut join_ui =
+                                    ui.new_child(egui::UiBuilder::new().max_rect(band).layout(egui::Layout::top_down(egui::Align::Center)));
+                                if let Some(op) = joiners.get_mut(j_idx) {
+                                    show_logic_pill(&mut join_ui, j_idx, op);
+                                }
+                            }
                         }
                     }
                 }
@@ -2061,6 +2162,369 @@ mod tests {
                 assert!(end.max.x <= PANEL_MIN_WIDTH, "{field:?}: a row runs past the panel's {PANEL_MIN_WIDTH} points: {end:?}");
             }
         }
+    }
+
+    /// The `and` dropdowns sit on the green bracket between their rows, the `or` dropdown sits on
+    /// the divider between groups, and the bracket has arms only at its first and last rows.
+    #[test]
+    fn logic_pills_sit_on_a_green_bracket_and_an_or_divider() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.add_condition();
+            state.add_condition();
+            state.add_condition();
+            state.joiners = vec![LogicOp::And, LogicOp::And, LogicOp::And, LogicOp::Or];
+        }
+        let tones = std::sync::Arc::new(std::sync::Mutex::new((egui::Color32::TRANSPARENT, egui::Color32::TRANSPARENT)));
+        let tones_slot = tones.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            let env = Env::of(ui);
+            let color = &env.tokens.tokens().color;
+            *tones_slot.lock().unwrap() = (token_color(color.status.good.text), token_color(color.status.warn.text));
+            show(app, ui);
+        });
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let (good_text, warn_text) = *tones.lock().unwrap();
+        let mut logic = panel.rects("Logic");
+        let mut operators = panel.rects("Operator");
+        logic.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert_eq!((logic.len(), operators.len()), (4, 5), "four joiners and five condition rows");
+        let (and_pills, or) = (&logic[..3], logic[3]);
+        for (at, and) in and_pills.iter().enumerate() {
+            assert!(and.center().x < operators[0].left(), "the and pill is in the left gutter: {and:?}");
+            let row_center = (operators[at].center().y + operators[at + 1].center().y) / 2.0;
+            assert!((and.center().y - row_center).abs() < 3.0, "and pill {at} is between its rows: {and:?}");
+        }
+        assert!(or.center().y > operators[3].bottom() && or.center().y < operators[4].top(), "the or pill is between its groups: {or:?}");
+
+        let (shapes, _) = panel.paint_at(1.0);
+        let (mut and_borders, mut operator_green_borders, mut or_border, mut bracket_rail) = (0, 0, None, false);
+        let mut bracket_arms = Vec::new();
+        let mut divider_arms = Vec::new();
+        let gutter_left = operators.iter().map(|r| r.left()).fold(f32::INFINITY, f32::min);
+        for shape in &shapes {
+            match shape {
+                egui::Shape::Rect(rect) if rect.stroke.width > 0.0 => {
+                    if rect.stroke.color == good_text {
+                        if rect.rect.center().x < gutter_left {
+                            and_borders += 1;
+                        } else {
+                            operator_green_borders += 1;
+                        }
+                    }
+                    if rect.stroke.color == warn_text {
+                        or_border = Some(rect.stroke.color);
+                    }
+                }
+                egui::Shape::LineSegment { points, stroke } if stroke.color == good_text => {
+                    let vertical = (points[0].x - points[1].x).abs() < 1.0 && (points[0].y - points[1].y).abs() > 10.0;
+                    if vertical
+                        && and_pills.iter().all(|and| (points[0].x - and.center().x).abs() < 2.0)
+                        && points[0].y.min(points[1].y) <= operators[0].center().y + 1.0
+                        && points[0].y.max(points[1].y) >= operators[3].center().y - 1.0
+                    {
+                        bracket_rail = true;
+                    } else if !vertical {
+                        bracket_arms.push(points[0].y);
+                    }
+                }
+                egui::Shape::LineSegment { points, stroke }
+                    if (points[0].y - or.center().y).abs() < 1.5
+                        && (points[1].y - or.center().y).abs() < 1.5
+                        && ((points[0].x < or.left() && points[1].x < or.left()) || (points[0].x > or.right() && points[1].x > or.right())) =>
+                {
+                    divider_arms.push(stroke.color);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(and_borders, 3, "each and pill has a status.good.text border");
+        assert_eq!(operator_green_borders, 3, "each `is` operator pill has a status.good.text border");
+        let or_border = or_border.expect("the or pill has a status.warn.text border");
+        assert!(bracket_rail, "the green bracket runs through the and pill's centre");
+        assert_eq!(bracket_arms.len(), 2, "the bracket has only its top and bottom arms");
+        assert!(bracket_arms.iter().any(|y| (y - operators[0].center().y).abs() < 1.5), "the top arm meets the first row");
+        assert!(bracket_arms.iter().any(|y| (y - operators[3].center().y).abs() < 1.5), "the bottom arm meets the last row");
+        assert!(
+            bracket_arms.iter().all(|y| (y - operators[1].center().y).abs() > 3.0 && (y - operators[2].center().y).abs() > 3.0),
+            "there are no arms at the middle rows"
+        );
+        assert_eq!(divider_arms.len(), 2, "the divider runs on both sides of the or pill");
+        assert!(divider_arms.iter().all(|color| *color == or_border), "the divider has the or pill's border color");
+    }
+
+    /// The operator pill matches the `and` / `or` pill style: `is` uses `status.good.text`,
+    /// `is not` uses `status.bad.text`, and `near` uses `status.warn.text`, each auto-sized to its
+    /// content.
+    #[test]
+    fn operator_pills_use_green_red_and_or_amber() {
+        use crate::tests::panel_harness::Panel;
+
+        assert_eq!(ConditionOp::IsNot.label(), "is not", "the negated operator keeps `is not`");
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.add_condition();
+            for row in state.conditions.iter_mut() {
+                row.field = ConditionField::FillColor;
+            }
+            state.conditions[0].op = ConditionOp::Is;
+            state.conditions[1].op = ConditionOp::IsNot;
+            state.conditions[2].op = ConditionOp::Near;
+            state.joiners = vec![LogicOp::And, LogicOp::And];
+        }
+        let tones = std::sync::Arc::new(std::sync::Mutex::new([egui::Color32::TRANSPARENT; 3]));
+        let tones_slot = tones.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            let env = Env::of(ui);
+            let color = &env.tokens.tokens().color;
+            *tones_slot.lock().unwrap() =
+                [token_color(color.status.good.text), token_color(color.status.bad.text), token_color(color.status.warn.text)];
+            show(app, ui);
+        });
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let [good_text, bad_text, warn_text] = *tones.lock().unwrap();
+        let mut operators = panel.rects("Operator");
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert!(operators.len() >= 3, "three condition rows: {operators:?}");
+        let rows = &operators[..3];
+        let widths: Vec<f32> = rows.iter().map(|r| r.width()).collect();
+        assert!(
+            widths.iter().any(|w| (*w - widths[0]).abs() > 1.0),
+            "the operator pill auto-sizes to its content instead of sharing one width: {widths:?}"
+        );
+
+        let (shapes, _) = panel.paint_at(1.0);
+        let mut pills = Vec::new();
+        for shape in &shapes {
+            if let egui::Shape::Rect(rect) = shape
+                && rect.stroke.width > 0.0
+                && rows.iter().any(|row| row.contains(rect.rect.center()))
+            {
+                pills.push(rect.clone());
+            }
+        }
+        assert_eq!(pills.len(), 3, "each operator pill has a border: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| p.stroke.color == good_text).count(), 1, "`is` uses status.good.text: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| p.stroke.color == bad_text).count(), 1, "`is not` uses status.bad.text: {pills:?}");
+        assert_eq!(pills.iter().filter(|p| p.stroke.color == warn_text).count(), 1, "`near` uses status.warn.text: {pills:?}");
+    }
+
+    /// In Classic Medium Light, the pill borders, `and` bracket and `or` divider all keep at least
+    /// 3:1 contrast against `surface.panel`.
+    #[test]
+    fn classic_medium_light_colored_lines_meet_contrast_minimum() {
+        use crate::tests::panel_harness::Panel;
+        use craft::theme::{Rgba, contrast_ratio};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        app.session.prefs.ui_color_scheme = "classic".into();
+        app.session.prefs.ui_brightness = "mediumLight".into();
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.add_condition();
+            for row in state.conditions.iter_mut() {
+                row.field = ConditionField::FillColor;
+            }
+            state.conditions[0].op = ConditionOp::Is;
+            state.conditions[1].op = ConditionOp::IsNot;
+            state.conditions[2].op = ConditionOp::Near;
+            state.joiners = vec![LogicOp::And, LogicOp::Or];
+        }
+        let sampled = std::sync::Arc::new(std::sync::Mutex::new([Rgba::BLACK; 4]));
+        let sampled_slot = sampled.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            let env = Env::of(ui);
+            let color = &env.tokens.tokens().color;
+            *sampled_slot.lock().unwrap() = [color.surface.panel, color.status.good.text, color.status.warn.text, color.status.bad.text];
+            show(app, ui);
+        });
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let [surface, good, warn, bad] = *sampled.lock().unwrap();
+        let (good_c, warn_c, bad_c) = (token_color(good), token_color(warn), token_color(bad));
+        let mut logic = panel.rects("Logic");
+        let mut operators = panel.rects("Operator");
+        logic.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        let or = logic[1];
+        let (shapes, _) = panel.paint_at(1.0);
+        let has_rect_border = |color| shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.stroke.width > 0.0 && r.stroke.color == color));
+        let has_bracket = shapes.iter().any(|s| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == good_c));
+        let divider_count = shapes
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == warn_c
+                            && (points[0].y - or.center().y).abs() < 1.5
+                            && (points[1].y - or.center().y).abs() < 1.5
+                )
+            })
+            .count();
+        assert!(has_rect_border(good_c), "and/`is` borders use status.good.text");
+        assert!(has_rect_border(warn_c), "or/`near` borders use status.warn.text");
+        assert!(has_rect_border(bad_c), "`is not` border uses status.bad.text");
+        assert!(has_bracket, "and bracket uses status.good.text");
+        assert_eq!(divider_count, 2, "or divider segments use status.warn.text");
+
+        for (name, fg) in [("status.good.text", good), ("status.warn.text", warn), ("status.bad.text", bad)] {
+            let ratio = contrast_ratio(fg, surface);
+            assert!(ratio >= 3.0, "{name} ({fg:?}) has only {ratio:.2}:1 contrast on surface.panel ({surface:?})");
+        }
+    }
+
+    #[test]
+    fn focused_logic_and_operator_pills_paint_an_inner_focus_ring() {
+        use crate::tests::panel_harness::Panel;
+        use craft::theme::{Rgba, contrast_ratio};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        app.session.prefs.ui_color_scheme = "classic".into();
+        app.session.prefs.ui_brightness = "mediumDark".into();
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.conditions[0].field = ConditionField::Text;
+            state.conditions[0].op = ConditionOp::Contains;
+            state.joiners = vec![LogicOp::And];
+        }
+        let panel_bg = std::sync::Arc::new(std::sync::Mutex::new(Rgba::BLACK));
+        let panel_bg_slot = panel_bg.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            let env = Env::of(ui);
+            *panel_bg_slot.lock().unwrap() = env.tokens.tokens().color.surface.panel;
+            show(app, ui);
+        });
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let surface = *panel_bg.lock().unwrap();
+        let cases = [("and", "Logic", Some(LogicOp::And)), ("or", "Logic", Some(LogicOp::Or)), ("Operator", "Operator", None)];
+        for (label, name, joiner) in cases {
+            if let Some(op) = joiner {
+                panel.app().ui.search_replace_panel.joiners = vec![op];
+                panel.frame();
+                panel.frame();
+            }
+            let target = panel.rects(name).into_iter().min_by(|a, b| a.center().y.total_cmp(&b.center().y)).unwrap();
+            panel.focus(name);
+            panel.frame();
+            let (shapes, _) = panel.paint_at(1.0);
+            let fill = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect == target => Some(Rgba::rgb(r.fill.r(), r.fill.g(), r.fill.b())),
+                    _ => None,
+                })
+                .unwrap_or(surface);
+            if joiner.is_some() {
+                assert_ne!(fill, surface, "{label} pill should paint a tinted fill behind its focus ring");
+            }
+            let ring = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(r) if r.stroke.width > 0.0 && target.contains(r.rect.center()) && r.rect.width() < target.width() => {
+                        Some(Rgba::rgb(r.stroke.color.r(), r.stroke.color.g(), r.stroke.color.b()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} pill must paint an inner focus ring when focused"));
+            let ratio = contrast_ratio(ring, fill);
+            assert!(ratio >= 3.0, "{label} focus ring ({ring:?}) has only {ratio:.2}:1 contrast on fill ({fill:?})");
+        }
+    }
+
+    /// In a right-to-left interface the gutter stands at the right edge, so every `and` pill
+    /// stands to the right of its rows with the green bracket rail running through its centre.
+    #[test]
+    fn and_pills_stand_right_of_their_rows_in_a_right_to_left_interface() {
+        use crate::tests::panel_harness::Panel;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let mut app = VectorcraftApp::new(s, Default::default());
+        app.session.prefs.ui_direction = "rtl".to_owned();
+        {
+            let state = &mut app.ui.search_replace_panel;
+            state.add_condition();
+            state.joiners = vec![LogicOp::And];
+        }
+        let good = std::sync::Arc::new(std::sync::Mutex::new(egui::Color32::TRANSPARENT));
+        let good_slot = good.clone();
+        let mut panel = Panel::showing(app, move |app, ui| {
+            *good_slot.lock().unwrap() = token_color(Env::of(ui).tokens.tokens().color.status.good.text);
+            show(app, ui);
+        });
+        panel.room(egui::vec2(700.0, 900.0));
+        panel.frame();
+        panel.frame();
+
+        let good_text = *good.lock().unwrap();
+        let mut logic = panel.rects("Logic");
+        let mut operators = panel.rects("Operator");
+        logic.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert_eq!(logic.len(), 1, "one joiner: {logic:?}");
+        let and = logic[0];
+        // Extra "Operator" controls outside the rows (the Replace section's) sort below them,
+        // as in the left-to-right placement test: the rows are the first two by height.
+        operators.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
+        assert!(operators.len() >= 2, "two condition rows: {operators:?}");
+        let rows = [operators[0], operators[1]];
+        assert!(and.center().x > rows[0].right(), "the and pill is in the right gutter: {and:?}");
+        assert!(and.center().x > rows[1].right(), "the and pill is in the right gutter: {and:?}");
+        let row_center = (rows[0].center().y + rows[1].center().y) / 2.0;
+        assert!((and.center().y - row_center).abs() < 3.0, "the and pill is between its rows: {and:?}");
+
+        let (shapes, _) = panel.paint_at(1.0);
+        let mut bracket_rail = false;
+        let mut bracket_arms = Vec::new();
+        for shape in &shapes {
+            if let egui::Shape::LineSegment { points, stroke } = shape
+                && stroke.color == good_text
+            {
+                let vertical = (points[0].x - points[1].x).abs() < 1.0 && (points[0].y - points[1].y).abs() > 10.0;
+                if vertical && (points[0].x - and.center().x).abs() < 2.0 {
+                    bracket_rail = true;
+                } else if !vertical {
+                    bracket_arms.push((points[0].x, points[1].x));
+                }
+            }
+        }
+        assert!(bracket_rail, "the green bracket runs through the and pill's centre");
+        assert_eq!(bracket_arms.len(), 2, "the bracket has its top and bottom arms");
+        let rows_right = rows.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            bracket_arms.iter().all(|(x0, x1)| x0.min(*x1) >= rows_right - 4.0),
+            "the arms attach at the rows' right edge, not across them: {bracket_arms:?}"
+        );
     }
 
     /// The icons of the custom toolbars' buttons are registered only when a toolbar holds one, so a scope button cannot
