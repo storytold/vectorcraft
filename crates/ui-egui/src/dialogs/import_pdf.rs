@@ -258,7 +258,8 @@ struct State {
     /// unlocked, and the file `path` is set to takes it.
     text_as_set: bool,
     /// The preview and OK read the file without the fonts embedded in it: the place gives `embeddedFonts: false`, or
-    /// Preferences said so when the dialog opened. A file at [`Self::other_path`] takes the preference at OK.
+    /// Preferences said so when the dialog took the file ([`leaves_out_file_fonts`]). A file at [`Self::other_path`] takes
+    /// the preference at OK.
     without_file_fonts: bool,
 }
 
@@ -377,8 +378,10 @@ impl State {
         Ok(self.unlocked(&opened))
     }
 
-    /// Replaces the locked file with the file at the path set in the dialog and keeps its read scope.
+    /// Replaces the locked file with the file at the path set in the dialog and keeps its read scope. The file takes the
+    /// font preference as it is now.
     fn replace_file(&mut self, app: &VectorcraftApp, path: String, held: Held, origin: ReadOrigin) {
+        self.without_file_fonts = leaves_out_file_fonts(app, self.place.as_ref());
         self.linkable = can_link_pages(app, &path, held.source());
         self.file = DialogFile::new(held, origin);
         self.name.clone_from(&path);
@@ -1043,6 +1046,12 @@ fn place_options(p: &Value) -> vectorcraft_engine::Result<fileio::LoadOptions> {
     fileio::LoadOptions::from_params("file.place", &Value::Object(read.collect()))
 }
 
+/// Whether a file to open, or to place with the `file.place` params `place`, is read without the fonts embedded in it:
+/// the params say so, or they give no choice and Preferences say so now.
+fn leaves_out_file_fonts(app: &VectorcraftApp, place: Option<&Value>) -> bool {
+    app.session.prefs.with_pdf_font_choice(place.unwrap_or(&Value::Null))["embeddedFonts"] == false
+}
+
 /// Opens the dialog with `question` about the file `name` (`held`), as [`offer_with`] does.
 fn ask(
     app: &mut VectorcraftApp,
@@ -1077,7 +1086,7 @@ fn ask(
         start_crop: crop,
         locked,
         password_only: password_only && place.is_some(),
-        without_file_fonts: app.session.prefs.with_pdf_font_choice(place.unwrap_or(&Value::Null))["embeddedFonts"] == false,
+        without_file_fonts: leaves_out_file_fonts(app, place),
         // The Text choice and what it starts from follow in `start_text_as`.
         ..Default::default()
     };

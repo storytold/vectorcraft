@@ -2538,6 +2538,37 @@ fn a_replacement_pdf_takes_the_font_preference_at_ok() {
     }
 }
 
+/// A file that takes the place of a locked one takes the font preference as it is when it is unlocked, unless the
+/// place gives `embeddedFonts`. Its page is placed with that choice, at once or after its pages were shown.
+#[test]
+fn a_replacement_for_a_locked_pdf_takes_the_font_preference_when_unlocked() {
+    let dir = vectorcraft_testkit::TempDir::new("import-pdf-locked-other-fonts");
+    let [read, other] = ["read.pdf", "other.pdf"].map(|name| dir.join(name).to_string_lossy().into_owned());
+    std::fs::write(&read, two_pages(false, Some("first"))).unwrap();
+    std::fs::write(&other, embedded_font_pages()).unwrap();
+    for (given, at_unlock, used) in [(json!(null), true, true), (json!(null), false, false), (json!(true), false, true), (json!(false), true, false)]
+    {
+        for shows_pages in [true, false] {
+            let case = format!("given {given}, at unlock {at_unlock}, shows pages: {shows_pages}");
+            let mut app = app_with_files();
+            app.session.prefs.pdf_import_embedded_fonts = !at_unlock;
+            let place = json!({"path": read, "link": false, "showImportOptions": shows_pages, "embeddedFonts": given});
+            crate::place::run_for_user(&mut app, &place).unwrap();
+            assert_eq!(field(&app, "__locked"), true, "{case}");
+            set(&mut app, "path", json!(other));
+            app.session.prefs.pdf_import_embedded_fonts = at_unlock;
+            confirm(&mut app).unwrap();
+            assert_eq!(is_open(&app), shows_pages, "{case}");
+            if shows_pages {
+                app.session.prefs.pdf_import_embedded_fonts = !at_unlock;
+                confirm(&mut app).unwrap();
+            }
+            opened(&mut app);
+            assert_eq!(type_in_file_fonts(&app), (1, usize::from(used)), "{case}");
+        }
+    }
+}
+
 #[test]
 fn embedded_ai_place_keeps_the_text_default_displayed_at_open() {
     for (displayed, later, expected) in [("outlines", "text", 0), ("text", "outlines", 1)] {
