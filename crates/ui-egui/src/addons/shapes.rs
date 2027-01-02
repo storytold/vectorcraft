@@ -367,18 +367,20 @@ fn shape_number_edits(
                 latest,
             });
         }
+        // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
+        let settled = event.id().is_some_and(|id| app.settled_previews.contains(&id));
         let restore = match event {
             EditEvent::Cancel { id, before, reason, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => {
-                let restores = before.is_some() && !reason.document_moved() && *reason != CancelReason::Removed;
+                let restores = !settled && before.is_some() && !reason.document_moved() && *reason != CancelReason::Removed;
                 held.take().filter(|snapshot| restores && holds_gesture(app, snapshot))
             }
             EditEvent::Update { id, value: None, .. } | EditEvent::Commit { id, after: None, .. } => {
-                // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
-                let settled = app.settled_previews.contains(id);
                 held.clone().filter(|snapshot| !settled && snapshot.id == *id && holds_gesture(app, snapshot))
             }
             _ => None,
         };
+        // A blank update that restores nothing writes no options, so a change made outside the field stays visible.
+        let writes = restore.is_some() || matches!(event, EditEvent::Update { value: Some(_), .. });
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
         if !matches!(event, EditEvent::Cancel { .. }) {
             edits::apply_number_event(app, event, &mut |app, value, phase| apply(app, value, phase, gesture));
@@ -389,7 +391,7 @@ fn shape_number_edits(
             restore_tool_options(app, &snapshot, keys);
         }
         match event {
-            EditEvent::Update { id, .. } => {
+            EditEvent::Update { id, .. } if writes => {
                 if let Some(snapshot) = held.as_mut().filter(|snapshot| snapshot.id == *id) {
                     snapshot.latest = app.session.tool_options();
                 }
@@ -690,9 +692,16 @@ mod tests {
     use crate::tests::panel_harness::Panel;
 
     /// Another edit keeps a count typed for the Star tool's selected star as an undo step. Clearing the field after that
-    /// changes neither the star nor the tool's options.
+    /// and leaving it with Enter or Escape changes neither the star nor the tool's options.
     #[test]
     fn a_blank_shape_field_keeps_what_another_edit_settled() {
+        for end in [Key::Enter, Key::Escape] {
+            clear_a_settled_count(end);
+        }
+    }
+
+    /// Types a count, settles it, clears the field and presses `end`.
+    fn clear_a_settled_count(end: Key) {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
         app.run("tool.select", json!({"tool": "star"})).unwrap();
@@ -714,13 +723,13 @@ mod tests {
         panel.type_text("7");
         crate::edits::settle_other_preview(&mut panel.app(), None);
         let settled = state(&panel);
-        assert_eq!(settled.2, before.2 + 1, "the typed count is a step");
-        assert!(settled.0 != before.0, "the tool has the typed count");
+        assert_eq!(settled.2, before.2 + 1, "{end:?}: the typed count is a step");
+        assert!(settled.0 != before.0, "{end:?}: the tool has the typed count");
         panel.key(Key::A, Modifiers::COMMAND);
         panel.key(Key::Backspace, Modifiers::NONE);
-        panel.key(Key::Enter, Modifiers::NONE);
+        panel.key(end, Modifiers::NONE);
         panel.frame();
-        assert!(state(&panel) == settled, "the cleared field changes nothing more");
+        assert!(state(&panel) == settled, "{end:?}: the cleared field changes nothing more");
     }
 
     /// The Control bar's shape buttons look their icons up by tool id; an id that names no tool

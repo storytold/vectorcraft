@@ -137,6 +137,45 @@ fn a_shape_field_left_blank_puts_the_shape_back() {
     }
 }
 
+/// A count of the Star tool set outside the field during an edit stays when the emptied field is left with Enter or
+/// Escape. It can come before the field is emptied, or after that has put the tool's first count back.
+#[test]
+fn an_emptied_shape_field_keeps_a_count_set_outside_it() {
+    for (after_clearing, count, end) in [(false, 9, Key::Enter), (false, 9, Key::Escape), (true, 7, Key::Enter), (true, 7, Key::Escape)] {
+        let case = format!("{count} set, after clearing: {after_clearing}, {end:?}");
+        let (mut app, []) = drawn([]);
+        app.run("tool.select", json!({"tool": "star"})).unwrap();
+        let mut panel = bar(app);
+        let options = |panel: &Panel| panel.app().session.tool_options_of("star");
+        let opening = options(&panel);
+        let set_outside = |panel: &mut Panel| {
+            for key in ["sides", "points"] {
+                panel.app().run("tool.setOption", json!({ "key": key, "value": count })).unwrap();
+            }
+            panel.frame();
+            options(panel)
+        };
+        panel.click_role("Points", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        assert_eq!(options(&panel)["points"], 7, "{case}: the tool takes the typed count");
+        let early = (!after_clearing).then(|| set_outside(&mut panel));
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.key(Key::Backspace, Modifiers::NONE);
+        let changed = match early {
+            Some(changed) => changed,
+            None => {
+                assert_eq!(options(&panel), opening, "{case}: the emptied field puts the first count back");
+                set_outside(&mut panel)
+            }
+        };
+        assert_eq!((&changed["sides"], &changed["points"]), (&json!(count), &json!(count)), "{case}");
+        panel.key(end, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(options(&panel), changed, "{case}: the options stay as they were set");
+    }
+}
+
 /// The old field's cancellation leaves a preview started for the new selection running.
 #[test]
 fn a_shape_field_target_change_keeps_another_gestures_preview() {
