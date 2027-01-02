@@ -297,6 +297,39 @@ fn objects_go_on_sharing_an_opacity_mask() {
     assert!(Arc::ptr_eq(&before[0], &after[0]) && Arc::ptr_eq(&before[0], &after[1]));
 }
 
+/// Two objects that share an opacity mask, whose art is two such objects again, `levels` deep.
+fn nested_shared_masks(levels: u64) -> Node {
+    (0..levels).fold(left(), |art, _| {
+        let first = masked(left(), art);
+        let second = Node { id: NodeId(2), ..first.clone() };
+        group(vec![first, second])
+    })
+}
+
+/// Each level of masks that two objects share doubles the objects to go through. Past the limit, an object keeps all its
+/// gradients fitted and its effects are not drawn. The object beside it is still pinned.
+#[test]
+fn an_object_with_too_many_shared_mask_objects_keeps_its_gradients_fitted() {
+    let repeated = [0, 1, 3, 16].map(|levels| repeated_mask_objects(&nested_shared_masks(levels)));
+    assert_eq!(repeated, [0, 1, 19, 262_092]);
+
+    let doc = Document::new(400.0, 200.0);
+    let reshaped = |levels: u64| Arc::new(with(nested_shared_masks(levels), vec![offset(15.0)]));
+    let pinned = pinned_as_drawn(&doc, &reshaped(2)).unwrap();
+    assert_eq!(vectors(&pinned)[0], GROWN);
+
+    // The first count is just past the limit. The last one is over four billion.
+    for levels in [16, 30] {
+        let members = [reshaped(levels), Arc::new(with(left(), vec![offset(15.0)]))];
+        let (pinned, drawn) = pinned_counting(&doc, &members);
+        let pinned = pinned.unwrap();
+        let after = pinned.children().unwrap();
+        assert!(Arc::ptr_eq(&members[0], &after[0]), "{levels} levels");
+        assert_eq!(vectors(&after[1]), [GROWN], "{levels} levels");
+        assert_eq!(drawn, 2, "{levels} levels: only the effects of the other object are drawn");
+    }
+}
+
 /// What [`pinned_as_drawn`] gives for a group of `members`, and how many times it drew the effects of some art.
 fn pinned_counting(doc: &Document, members: &[Arc<Node>]) -> (Option<Node>, usize) {
     let before = EFFECTS_DRAWN.get();

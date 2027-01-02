@@ -13,6 +13,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKin
 use vectorcraft_render::effects::settle_object_pieces;
 
 use super::super::brushsym::{DEFAULT_SPRAY_DENSITY, SYMBOL_SET, normalize, place_xf, record_set_density, store_symbol};
+use super::super::object::check_shared_masks;
 use super::super::pathops::Beside;
 use super::super::patterncmds::{RepeatExpansion, editable_repeats, has_repeat, is_repeater, selected_repeats};
 use super::super::shaper::editing_layer;
@@ -31,7 +32,7 @@ pub(super) fn specs() -> [CommandSpec; 1] {
         "Convert to Symbol Set",
         ["Object", "Repeat"],
         None,
-        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps, and an envelope with one in its content becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in; none is kept in the art of a symbol, pattern or opacity mask being edited. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art, that samples colors and has another that samples colors in the shapes it draws, or that turns or flips copies of a shape with a Grid or Radial Repeat or a blend of a Repeat, or stretches or skews copies of one with any Repeat, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
+        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps, and an envelope with one in its content becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in; none is kept in the art of a symbol, pattern or opacity mask being edited. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art, that samples colors and has another that samples colors in the shapes it draws, or that turns or flips copies of a shape with a Grid or Radial Repeat or a blend of a Repeat, or stretches or skews copies of one with any Repeat, or a call that places more objects than one Expand Repeat may place, or whose copies of opacity masks that objects in the shapes share would hold more than 250,000 objects, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
         has_repeater,
         convert
     )]
@@ -51,6 +52,12 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.iter().any(|id| super::super::flatten::in_clipping_path(doc, *id)) {
         return Err(bad(CONVERT, "a clipping path can't become a symbol set: select the clip group, or release its mask"));
     }
+    // The symbols get a copy of an opacity mask for each object that shares it.
+    let shapes = ids.iter().filter_map(|id| match &doc.node(*id)?.kind {
+        NodeKind::Repeat(spec) => Some(spec.repeated()),
+        _ => None,
+    });
+    check_shared_masks(shapes.flatten().map(|shape| &**shape).filter(|shape| !is_instance(shape)))?;
     let (sets, symbols) = s.edit_with_placed_backdrops(LABEL, |d, sel, placed| {
         let threaded = threads::frames(d);
         let mut work = RepeatExpansion::new(placed);

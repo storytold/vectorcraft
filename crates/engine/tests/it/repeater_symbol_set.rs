@@ -324,6 +324,36 @@ fn a_shape_without_bounds_is_left_out() {
     assert_eq!(s.doc().unwrap().doc.symbols.len(), 1);
 }
 
+/// The new symbols get a copy of an opacity mask for each object that shares it. Too many of them are an error, and the
+/// Repeater stays.
+#[test]
+fn a_shape_whose_paths_share_a_large_opacity_mask_is_refused() {
+    for (tiles, refused) in [(252, true), (2, false)] {
+        let mut s = session();
+        let (id, _, shape) = repeater(&mut s, &json!({"clipped": false}));
+        s.edit("Shared Mask", |d, _| {
+            let members = (0..999).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
+            let mask = vectorcraft_doc::OpacityMask::new(Node::group(d.alloc_id(), members), true);
+            let tile = d.node(shape).unwrap().clone().with_mask(Some(Box::new(mask)));
+            let children = (0..tiles).map(|_| Arc::new(Node { id: d.alloc_id(), ..tile.clone() })).collect();
+            *d.node_mut(shape).unwrap() = Node::group(shape, children);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        if !refused {
+            convert(&mut s);
+            assert_eq!(s.doc().unwrap().doc.symbols.len(), 1);
+            continue;
+        }
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+        let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
+        assert!(error.contains("opacity mask for these objects would hold too many objects"), "{error}");
+        assert!(Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
 /// An unlinked opacity mask of a shape goes with each copy, as it does in the Repeater.
 #[test]
 fn unlinked_masks_go_with_the_copies() {

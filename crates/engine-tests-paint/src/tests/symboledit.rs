@@ -155,6 +155,11 @@ fn leaving_without_an_edit_leaves_the_document_and_its_history_as_they_were() {
     let st = s.doc().unwrap();
     assert_eq!(st.history.undo.len(), steps + 1);
     assert!(st.doc.symbol_edit.is_none() && st.isolation.is_none());
+    // Its Undo only returns to the mode.
+    run(&mut s, "edit.undo", json!({}));
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), steps);
+    assert!(st.doc.symbol_edit.is_some() && st.isolation.is_some());
 }
 
 #[test]
@@ -483,6 +488,27 @@ fn a_batch_that_leaves_without_an_edit_takes_the_entering_step_back() {
     let st = s.doc().unwrap();
     assert_eq!(st.history.undo.len(), steps);
     assert_eq!(st.doc, before);
+}
+
+/// A batch that leaves a symbol that was only entered and then makes an edit takes the entering step back first. Its
+/// Undo gives the document from before the mode.
+#[test]
+fn undoing_a_batch_that_left_an_unedited_symbol_gives_the_document_from_before_the_mode() {
+    let (mut s, first, _) = two_instances();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let commands = json!([
+        {"command": "symbol.exitEditing", "params": {}},
+        {"command": "shape.rectangle", "params": {"x": 300, "y": 20, "width": 10, "height": 10}},
+    ]);
+    run(&mut s, "command.batch", json!({"commands": commands}));
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), steps + 1);
+    assert!(st.doc.symbol_edit.is_none());
+    assert_ne!(st.doc, before);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
 }
 
 /// A batch that only enters the mode and leaves it again makes no undo step, so the steps that Redo brings back stay.

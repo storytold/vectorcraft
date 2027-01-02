@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::color::{BlendMode, GradientGeom, GradientKind, Paint};
 use vectorcraft_doc::kept_results::KeptResults;
+use vectorcraft_doc::swatches::walk_with_masks_once;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::PieceBoxes;
@@ -23,7 +24,8 @@ use crate::placement::{finite_placement, gradient, missing_placement};
 /// the shapes of equal fills, it is pinned there too when an equal one is. A gradient also stays fitted where the
 /// pieces of its fill or stroke show it at different places, where nothing is drawn with it, and in an object whose
 /// effects are drawn with a 3D effect or a plug-in effect. So does the paint of type, symbol instances, blends,
-/// envelopes and repeats.
+/// envelopes and repeats, and all paint of an object with effects in which objects share opacity masks with too many
+/// objects ([`MAX_REPEATED_MASK_OBJECTS`]).
 ///
 /// The effects of an object in `art` are not drawn again while the object stays the same one.
 pub fn pinned_as_drawn(doc: &Document, art: &Node) -> Option<Node> {
@@ -119,10 +121,23 @@ fn reshapes_paint(n: &Node) -> bool {
     }
 }
 
+/// The most objects that [`pinned_by_probes`] goes through again because objects share the art of an opacity mask
+/// ([`repeated_mask_objects`]). Each object with the mask has its own probes in that art.
+const MAX_REPEATED_MASK_OBJECTS: usize = 250_000;
+
+/// How many more objects a walk of `n` and its opacity masks meets than `n` has, because it goes through the art of a
+/// mask once for each object that shares it. This walk goes through each mask once.
+fn repeated_mask_objects(n: &Node) -> usize {
+    let mut held = 0usize;
+    walk_with_masks_once(n, &mut HashSet::new(), &mut |c| held += usize::from(!c.is_ruler_guide()));
+    n.count_with_masks().saturating_sub(held)
+}
+
 /// [`pinned_as_drawn`] of `n`, which [`reshapes_paint`]. Its effects run on `n` and on a copy that has a probe in place
 /// of each fitted gradient. The map that took the probe to its place is the one that the effects take a placed gradient
 /// through, so its inverse gives the placement to store. `None` also when the probes can't be numbered
-/// ([`first_probe_angle`]).
+/// ([`first_probe_angle`]), and when the objects in `n` share opacity masks with too many objects in them
+/// ([`MAX_REPEATED_MASK_OBJECTS`]).
 fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Node> {
     // The effects draw `n` and the art of a mask also when they are hidden, but not a hidden member of a group.
     fn has_unsupported_effects(n: &Node) -> bool {
@@ -133,6 +148,9 @@ fn pinned_by_probes(doc: &Document, n: &Node, masks: &mut LastArt) -> Option<Nod
             || n.children().into_iter().flatten().filter(|c| c.visible).any(|c| has_unsupported_effects(c))
     }
 
+    if repeated_mask_objects(n) > MAX_REPEATED_MASK_OBJECTS {
+        return None;
+    }
     let sources = fitted_items(n);
     if sources.is_empty() || has_unsupported_effects(n) {
         return None;
