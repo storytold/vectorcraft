@@ -1720,6 +1720,8 @@ fn route_gate_changed(
 /// the test starts to need the outcome.
 /// An `unlisted-param` or `missing-param` hit also counts if an import gave the name of a function that runs
 /// commands to one that needs them to succeed, or if the parameters of the command are others.
+/// An `untyped-empty` hit also counts if a change of the imports made the items a type of the standard library or
+/// the `Value` of `serde_json`.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
@@ -1772,6 +1774,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ShortLimit
             | Rule::UnlistedParam
             | Rule::MissingParam
+            | Rule::UntypedEmpty
     )
 }
 
