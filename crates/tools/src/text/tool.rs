@@ -84,7 +84,8 @@ fn in_drawn_order(lay: &vectorcraft_text::TextLayout, text: &str) -> bool {
     if lay.glyphs.iter().any(|g| g.rtl) {
         return true;
     }
-    let can_turn = |g: &PositionedGlyph| g.advance < 0.0 || (!g.carets.is_empty() && (g.path_at.is_some() || g.advance < g.width));
+    let inner_can_turn = |g: &PositionedGlyph, at: f64| g.path_at.is_some() || !(0.0..=g.advance).contains(&(g.width_start + at * g.width));
+    let can_turn = |g: &PositionedGlyph| g.advance < 0.0 || g.carets.iter().any(|&(_, at)| inner_can_turn(g, at));
     if !lay.on_path || !lay.glyphs.iter().any(can_turn) {
         return false;
     }
