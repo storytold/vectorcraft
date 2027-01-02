@@ -387,7 +387,7 @@ fn a_parameter_the_importer_does_not_declare_places_nothing() {
 fn the_place_cursor_uses_the_replacement_importers_parameters() {
     let mut s = with_document();
     let manifest = placing("test.place.replaced", r#"["tprepl"]"#);
-    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","default":4}}"#);
+    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","min":1,"max":10,"default":4}}"#);
     install(&mut s, &tpl::returning(&with_density, ART));
     let file = json!({"name": "Shapes.tprepl", "dataBase64": vectorcraft_format::base64_encode(b"?")});
     let q = s.execute("file.place.queue", &json!({"files": [file], "params": {"density": 2}})).unwrap();
@@ -408,7 +408,7 @@ fn the_place_cursor_uses_the_replacement_importers_parameters() {
 fn the_place_cursor_uses_the_parameters_of_the_importer_that_now_comes_first() {
     let mut s = with_document();
     let manifest = placing("test.place.second", r#"["tpfirst"]"#);
-    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","default":4}}"#);
+    let with_density = manifest.replace(r#""place":true"#, r#""place":true,"params":{"density":{"type":"number","min":1,"max":10,"default":4}}"#);
     install(&mut s, &tpl::returning(&with_density, ART));
     let file = json!({"name": "Shapes.tpfirst", "dataBase64": vectorcraft_format::base64_encode(b"?")});
     let q = s.execute("file.place.queue", &json!({"files": [file], "params": {"density": 2}})).unwrap();

@@ -107,8 +107,11 @@ fn a_filter_checks_the_parameters_of_its_adjustment() {
     let fill = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap().to_hex();
     s.replay(FILTER, &misspelled).unwrap();
     assert_eq!(fill(&s), "#00ff00");
+    // Brightness keeps a channel that is empty or full, so this color has two between them. A number below the range
+    // counts as -100, which squares each channel.
+    s.execute("paint.setFill", &json!({"color": "#804000"})).unwrap();
     s.replay(FILTER, &brightness(-1e308)).unwrap();
-    assert_ne!(fill(&s), "#00ff00");
+    assert_eq!(fill(&s), "#401000");
 }
 
 /// A saved step plays with a number outside the range, and a document that holds one opens with it. An edit in either

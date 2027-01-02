@@ -6845,11 +6845,13 @@ fn editable_copies_look_as_placed(src: &str) -> [Vec<u8>; 3] {
         let before = picture(&s);
         let (shown, masked) = (picture_at(&before, 160, 150), picture_at(&before, 230, 150));
         assert!(near(shown, RED) && near(masked, [255; 3]), "{src}, {command}: {shown:?}, {masked:?}");
-        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        // Expand takes no objects: it edits the selection.
+        let params = if command == "object.expand" { json!({}) } else { json!({"ids": [id.0]}) };
+        s.execute(command, &params).unwrap();
         assert!(!s.doc().unwrap().doc.has_placed());
         let after = picture(&s);
         let share = changed(&before, &after);
-        assert!(share < 0.005, "{src}, {command}: {share} of the picture changed");
+        assert!(share < 0.005, "{src}, {command}:{share} of the picture changed");
         (before, after)
     });
     [linked, expanded, embedded]

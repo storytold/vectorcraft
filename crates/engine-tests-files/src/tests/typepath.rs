@@ -1835,7 +1835,7 @@ fn type_path_review_journal_keeps_frame_selection() {
     s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
     let mut replay = Session::new();
     for (command, params) in &s.journal {
-        replay.execute(command, params).unwrap();
+        replay.replay(command, params).unwrap();
     }
     assert_eq!(text(&replay, id), text(&s, id));
     assert!(replay.doc().unwrap().selection.is_type_paths());
