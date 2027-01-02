@@ -4031,6 +4031,49 @@ pub(super) fn on_deep_stack_for_svg<T: Send>(doc: &Document, work: impl Fn() -> 
     on_deep_stack_if(deep, work)
 }
 
+/// A document of its own that places a file in `dir` of a green square in `levels` symbols nested in one another. The
+/// document holds the file when `stored` is set, else a preview of it. Nothing has read the file yet, so `levels` is for
+/// one document only. Make a session before the file is read: the first one sets how placed files are read.
+#[cfg(test)]
+pub(super) fn placing_unread_symbols(dir: &std::path::Path, levels: usize, stored: bool) -> Document {
+    use craft_geom::Affine;
+    use vectorcraft_doc::placed_document::key_for;
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
+
+    let (mut file, art) = nested_symbols(levels);
+    let layer = file.layers[0].id;
+    file.insert(Some(layer), 0, art).unwrap();
+    let bytes = vectorcraft_format::save_file(&file);
+    let path = dir.join(format!("symbols-{levels}.vectorcraft"));
+    std::fs::write(&path, &bytes).unwrap();
+    let hash = hash_bytes(&bytes);
+    let key = key_for(&hash, 1, false, PageBox::Crop);
+    let blob = if stored {
+        ImageBlob::new("application/json", bytes)
+    } else {
+        let mut preview = ImageBlob::png(crate::tests_links::png(1, 1, crate::tests_links::RED));
+        preview.proxy = Some(preview.bytes.clone());
+        preview
+    };
+    let placed = PlacedDocument {
+        key: key.clone(),
+        link: LinkInfo { page: Some(1), hash: Some(hash), ..LinkInfo::new(path.to_string_lossy()) },
+        bounding: false,
+        page_box: PageBox::Crop,
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let mut doc = Document::new(100.0, 100.0);
+    doc.images.insert(key, blob);
+    let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, placed).unwrap();
+    assert!(!vectorcraft_doc::depth::draws_deep_with_files(&doc, 1), "the file with {levels} levels is read already");
+    doc
+}
+
 /// A document of its own that places a file, read under `key`, of a green square in `levels` symbols nested in
 /// one another. `key` is for one document only.
 #[cfg(test)]
@@ -4062,7 +4105,7 @@ pub(super) fn placing_nested_symbols(key: &str, levels: usize) -> Document {
 /// A document with a green square in `levels` symbols nested in one another, and the instance of the outermost
 /// one, which the layers do not hold.
 #[cfg(test)]
-pub(super) fn nested_symbols(levels: usize) -> (Document, Node) {
+fn nested_symbols(levels: usize) -> (Document, Node) {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, Symbol};
 

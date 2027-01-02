@@ -73,7 +73,13 @@ fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
 /// The SVG Source of `doc`. A deeply nested document gets the room that its recursion needs
 /// ([`super::rasterfx::on_deep_stack_for_svg`]).
 fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
-    super::rasterfx::on_deep_stack_for_svg(doc, || project_within(doc, MAX_BYTES)).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
+    with_room_for(doc, || project_within(doc, MAX_BYTES)).map_err(|_| bad(cmd, "SVG Source is limited to 1 MiB"))
+}
+
+/// Runs `work` where it has room to write the SVG Source of `doc`. The art of the files that `doc` places counts, so they
+/// are read first.
+fn with_room_for<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    super::rasterfx::on_deep_stack_for_svg(&doc.with_placed_art(), work)
 }
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
@@ -2359,6 +2365,21 @@ mod tests {
         let source = move || checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string());
         let source = std::thread::Builder::new().stack_size(640 << 10).spawn(source).unwrap().join().unwrap().unwrap();
         assert!(source.contains("#00ff00"), "the art of the innermost symbol is written: {source}");
+    }
+
+    /// They count too when the source is the first to read the placed file, linked or held by the document.
+    #[test]
+    fn nested_symbols_of_a_placed_file_that_nothing_has_read_get_a_deep_stack() {
+        let dir = vectorcraft_testkit::TempDir::new("svg-source-placed-symbols");
+        // The first session sets how placed files are read.
+        let _session = Session::new();
+        for (levels, stored, moves) in [(3, false, false), (30, false, true), (31, true, true)] {
+            let doc = super::super::rasterfx::placing_unread_symbols(&dir, levels, stored);
+            let here = std::thread::current().id();
+            assert_eq!(with_room_for(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+            let source = checked_projection(&doc, QUERY).map(|projection| projection.source).map_err(|e| e.to_string()).unwrap();
+            assert!(source.contains("#00ff00"), "{levels} levels: {source}");
+        }
     }
 
     #[test]

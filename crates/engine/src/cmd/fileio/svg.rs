@@ -1243,36 +1243,11 @@ fn nested_symbols_of_a_placed_file_are_written_on_a_small_stack() {
 #[cfg(test)]
 #[test]
 fn nested_symbols_of_a_placed_file_count_once_the_export_has_read_it() {
-    use vectorcraft_doc::placed_document::key_for;
-    use vectorcraft_doc::{LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
-
     let dir = vectorcraft_testkit::TempDir::new("svg-placed-symbols");
     // The first session sets how placed files are read.
     let _session = crate::Session::new();
-    for (levels, moves) in [(8, false), (9, true)] {
-        let (mut file, art) = crate::cmd::rasterfx::nested_symbols(levels);
-        let layer = file.layers[0].id;
-        file.insert(Some(layer), 0, art).unwrap();
-        let bytes = vectorcraft_format::save_file(&file);
-        let path = dir.join(format!("symbols-{levels}.vectorcraft"));
-        std::fs::write(&path, &bytes).unwrap();
-        let hash = hash_bytes(&bytes);
-        let placed = PlacedDocument {
-            key: key_for(&hash, 1, false, PageBox::Crop),
-            link: LinkInfo { page: Some(1), hash: Some(hash), ..LinkInfo::new(path.to_string_lossy()) },
-            bounding: false,
-            page_box: PageBox::Crop,
-            width: 100.0,
-            height: 100.0,
-            xf: craft_geom::Affine::IDENTITY,
-            placement: Default::default(),
-        };
-        let mut doc = Document::new(100.0, 100.0);
-        let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
-        let layer = doc.layers[0].id;
-        doc.insert(Some(layer), 0, placed).unwrap();
-        assert!(!vectorcraft_doc::depth::draws_deep_with_files(&doc, 1), "{levels} levels: the file is not read yet");
-
+    for (levels, stored, moves) in [(8, false, false), (9, false, true), (10, true, true)] {
+        let doc = crate::cmd::rasterfx::placing_unread_symbols(&dir, levels, stored);
         let threads = Mutex::new(HashSet::new());
         let out = encode_flattening(&doc, &serde_json::json!({}), false, LinkBase::default(), |d, filters| {
             threads.lock().unwrap().insert(std::thread::current().id());

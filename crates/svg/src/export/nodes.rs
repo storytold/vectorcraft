@@ -5902,6 +5902,8 @@ mod symbol_copy_tests {
     /// other one is sampled for another size and when the file takes more definitions.
     #[test]
     fn a_symbol_definition_without_its_nested_art_is_used_last() {
+        /// The id of a definition, where its art is cut, and the scale that it is sampled for.
+        type Def<'a> = (&'a str, Option<(u32, u32)>, f64);
         let sizes = ImageSizes::of(Affine::IDENTITY, Affine::IDENTITY);
         let written = |id: &str, cut_at: Option<(u32, u32)>, scale: f64| WrittenSymbol {
             id: id.into(),
@@ -5916,7 +5918,7 @@ mod symbol_copy_tests {
             masks: vec![],
             art: ArtNesting { cut_at, ..Default::default() },
         };
-        let used = |ids: &[(&str, Option<(u32, u32)>, f64)], text_left: bool, any_art: bool| {
+        let used = |ids: &[Def<'_>], text_left: bool, any_art: bool| {
             let defs: [Vec<WrittenSymbol>; 2] = [ids.iter().map(|(id, cut_at, scale)| written(id, *cut_at, *scale)).collect(), vec![]];
             let at = ArtPosition { any_art, ..Default::default() };
             written_symbol(&defs, 0, &sizes, text_left, at, |w| w.art.serves(at)).map(|w| w.id.clone())
