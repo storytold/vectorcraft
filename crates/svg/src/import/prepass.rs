@@ -1,6 +1,7 @@
 use super::budget::first_ids;
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{GUIDE_LAYER, INKSCAPE, marked_layer};
+use super::linked_uses::is_inherited;
 use super::{
     Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, depth, files,
     outlined, roxmltree, server_transform, symbol_units, vector_effect,
@@ -838,31 +839,49 @@ fn only_defines(n: XNode) -> bool {
 /// The elements that what may be drawn links to: those with `sheet_ids`, the ids that the style sheets name, and those
 /// that an element names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its
 /// target. As usvg reads links, a `<use>` or `<tref>` finds the first element with the `id` ([`first_ids`]), and any
-/// other link the last one that usvg keeps, also by its `xml:id` ([`depth::by_id`]).
+/// other link the last one that usvg keeps, also by its `xml:id` ([`depth::by_id`]). What the other links lead to
+/// inherits from the elements around it, so what those pass on ([`inherited_ids`]) counts too. What a `<use>` shows
+/// inherits from the `<use>`.
 fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<roxmltree::NodeId> {
     let (kept, copied) = (depth::by_id(xml), first_ids(xml));
-    let mut todo: Vec<XNode> = sheet_ids.iter().filter_map(|id| kept.get(id.as_str()).copied()).collect();
-    let mut linked: HashSet<_> = todo.iter().map(XNode::id).collect();
-    let mut seen = HashSet::new();
-    todo.push(xml.root_element());
-    while let Some(n) = todo.pop() {
+    let (mut linked, mut seen, mut around) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut todo = vec![xml.root_element()];
+    // What is linked to in another way than by a `<use>`.
+    let mut resources: Vec<XNode> = sheet_ids.iter().filter_map(|id| kept.get(id.as_str()).copied()).collect();
+    loop {
+        while let Some(resource) = resources.pop() {
+            linked.insert(resource.id());
+            todo.push(resource);
+            let outer = resource.ancestors().skip(1).take_while(|a| around.insert(a.id()));
+            resources.extend(outer.flat_map(inherited_ids).filter_map(|id| kept.get(id.as_str()).copied()));
+        }
+        let Some(n) = todo.pop() else { break };
         if !seen.insert(n.id()) {
             continue;
         }
         todo.extend(n.children().filter(|c| c.is_element() && !only_defines(*c)));
         let link = href(n).and_then(|h| h.trim().strip_prefix('#'));
-        let shown = link.and_then(|id| match n.tag_name().name() {
-            "a" => None,
-            "use" | "tref" => copied.get(id),
-            _ => kept.get(id),
-        });
-        let named = n.attributes().flat_map(|a| depth::urls(a.value())).filter_map(|id| kept.get(id));
-        for target in named.chain(shown) {
-            linked.insert(target.id());
-            todo.push(*target);
+        match n.tag_name().name() {
+            "a" => {}
+            "use" | "tref" => {
+                if let Some(shown) = link.and_then(|id| copied.get(id)) {
+                    linked.insert(shown.id());
+                    todo.push(*shown);
+                }
+            }
+            _ => resources.extend(link.and_then(|id| kept.get(id))),
         }
+        resources.extend(n.attributes().flat_map(|a| depth::urls(a.value())).filter_map(|id| kept.get(id)));
     }
     linked
+}
+
+/// The ids that the inherited properties of `n` name, in its attributes and its `style`.
+fn inherited_ids(n: XNode) -> Vec<String> {
+    let style = css::parse_decls(css::style(n).unwrap_or_default());
+    let declared = style.iter().map(|(name, value, _)| (name.as_str(), value.as_str()));
+    let given = declared.chain(n.attributes().map(|a| (a.name(), a.value())));
+    given.filter(|(name, _)| is_inherited(name)).flat_map(|(_, value)| depth::urls(value)).map(str::to_owned).collect()
 }
 
 /// The IDs named by local `href` fragments.

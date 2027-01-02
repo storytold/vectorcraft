@@ -2715,6 +2715,45 @@ fn art_an_entity_shows_through_an_xml_id_counts_as_shown() {
     }
 }
 
+/// A drawn pattern inherits paint and markers from the elements around it, so the art of an entity in what those name
+/// stays visible. A mask on an element around the pattern is not inherited, and what a `<use>` shows inherits from
+/// the `<use>`: there the art is drawn nowhere else, and the copy in the hidden group imports hidden.
+#[test]
+fn art_an_entity_shows_through_inherited_paint_counts_as_shown() {
+    let shared = "hidden art was left out: an XML entity shows it elsewhere too";
+    let inner = r#"<defs><pattern id="inner" width="9" height="9">&u;</pattern></defs>"#;
+    let outer = r#"<pattern id="outer" width="20" height="20"><path d="M0 0H20V20"/></pattern>"#;
+    let drawn = r#"<rect width="50" height="50" fill="url(#outer)"/>"#;
+    let marker = r#"<marker id="tip">&u;</marker>"#;
+    let mask = r#"<mask id="cut">&u;</mask>"#;
+    for (shown, want) in [
+        (format!(r#"{inner}<defs fill="url(#inner)">{outer}</defs>{drawn}"#), true),
+        (format!(r#"{inner}<defs><g style="stroke:url(#inner)"><g>{outer}</g></g></defs>{drawn}"#), true),
+        (format!(r#"{marker}<defs style="marker:url(#tip)">{outer}</defs>{drawn}"#), true),
+        (
+            format!(r#"<style>.p{{fill:url(#outer)}}</style>{inner}<defs fill="url(#inner)">{outer}</defs><rect class="p" width="50" height="50"/>"#),
+            true,
+        ),
+        // The pattern that is inherited inherits from the elements around it in turn.
+        (
+            format!(
+                r#"{inner}<defs fill="url(#inner)"><pattern id="middle" width="9" height="9"><path d="M0 0H9V9"/></pattern></defs><defs fill="url(#middle)">{outer}</defs>{drawn}"#
+            ),
+            true,
+        ),
+        (format!(r#"{inner}<defs fill="url(#inner)">{outer}</defs>"#), false),
+        (format!(r#"{mask}<defs mask="url(#cut)">{outer}</defs>{drawn}"#), false),
+        (format!(r##"{inner}<defs fill="url(#inner)"><path id="art" d="M0 0H20V20"/></defs><use href="#art"/>"##), false),
+    ] {
+        let body = beside_art(&format!("<style>g g{{display:none}}</style><g>&u;</g>{shown}"));
+        let svg = format!(r#"<!DOCTYPE svg [<!ENTITY u "<g><rect width='9' height='9'/></g>">]>{body}"#);
+        let (d, w) = vectorcraft_svg::import_with_report(&svg).unwrap();
+        let left_out = w.iter().filter(|w| *w == shared).count();
+        let hidden = outline(&d).iter().filter(|l| l.ends_with(" (hidden)")).count();
+        assert_eq!((left_out, hidden), if want { (1, 0) } else { (0, 1) }, "{shown}: {w:?}");
+    }
+}
+
 /// A hidden group of an entity that holds nothing to draw is left out without a warning.
 #[test]
 fn an_empty_group_an_entity_hides_in_one_place_gives_no_warning() {
