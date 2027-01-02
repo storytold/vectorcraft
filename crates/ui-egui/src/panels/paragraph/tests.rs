@@ -596,6 +596,41 @@ fn a_cleared_latin_spacing_gives_each_paragraph_its_own_back() {
     }
 }
 
+/// Paragraphs that take the space beside Latin text from their Mojikumi preset take it from there again once a
+/// percentage typed for them is deleted, and a field left blank adds no undo step.
+#[test]
+fn a_cleared_latin_spacing_goes_back_to_the_preset() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = editing_text("Ab\nCd");
+    app.session.set_tool_option("selectAll", &json!(true));
+    let steps = |p: &Panel| p.app().session.active().unwrap().history.undo.len();
+    let mut p = Panel::new(app, mojikumi_roman_rows);
+    // The space each paragraph sets itself, in tenths of a percent.
+    let set = |p: &Panel| {
+        let mut all = Vec::new();
+        visit_paragraphs(&p.app(), |para| {
+            all.push((para.mojikumi_before_roman, para.mojikumi_after_roman));
+            true
+        });
+        all
+    };
+    let undo = steps(&p);
+    for (label, typed) in [(tl!("Before Latin Text"), (Some(300), None)), (tl!("After Latin Text"), (None, Some(300)))] {
+        assert_eq!(set(&p), [(None, None); 2], "{label}: both take the preset's");
+        p.focus_role(label, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        assert_eq!(set(&p), [typed; 2], "{label}: typed");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(set(&p), [(None, None); 2], "{label}: cleared");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((set(&p), steps(&p)), (vec![(None, None); 2], undo), "{label}: left blank");
+    }
+}
+
 /// The three presets that space the characters inside a line follow YakumonoZenkaku in the Paragraph
 /// panel's Mojikumi Set menu, and picking one sets it.
 #[test]

@@ -993,24 +993,37 @@ pub(crate) fn apply_text_event<V: Clone>(app: &mut VectorcraftApp, event: &EditE
     });
 }
 
-/// Applies one event of a number field that sets the type, as [`apply_text_event`] does. A blank field has no value to
-/// run, so the text goes back to what it was when the edit began, and a field left blank keeps it so. Typing in progress
-/// is kept as its own undo step when the edit begins, so taking the number back leaves the typed characters.
+/// Applies one event of a number field that sets the type, as [`apply_text_event`] does. A field whose number is deleted
+/// gives the number it showed when the edit began, or no value where the text differs. The text then goes back to what it
+/// was when the edit began, so a value the text takes from elsewhere is not set on it, and a field left blank keeps it
+/// so. Typing in progress is kept as its own undo step when the edit begins, so taking the number back leaves the typed
+/// characters.
 pub(crate) fn apply_text_number(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: impl Fn(&mut VectorcraftApp, f64)) {
     let blank = blank_commit(event);
     let event = blank.as_ref().unwrap_or(event);
-    match event {
-        EditEvent::Begin { id, .. } if !app.settled_previews.contains(id) => end_typing(app),
-        EditEvent::Update { id, value: None, .. } if !app.edit_scopes.contains_key(id) && take_back_text_preview(app, *id) => return,
-        _ => {}
+    if let EditEvent::Begin { id, before, .. } = event
+        && !app.settled_previews.contains(id)
+    {
+        app.text_number_start = if let Mixed::Same(Some(number)) = before { Some((*id, *number)) } else { None };
+        end_typing(app);
     }
-    let id = event.id();
-    apply_text_event(app, event, |app, value| match (*value, id) {
-        (Some(value), _) => apply(app, value),
-        (None, Some(id)) => {
-            restart_scope(app, id);
+    let taken_back = match event {
+        EditEvent::Update { id, value, .. } if value.is_none_or(|number| app.text_number_start == Some((*id, number))) => Some(*id),
+        _ => None,
+    };
+    if let Some(id) = taken_back
+        && !app.edit_scopes.contains_key(&id)
+        && take_back_text_preview(app, id)
+    {
+        return;
+    }
+    apply_text_event(app, event, |app, value| {
+        if taken_back.is_some_and(|id| restart_scope(app, id)) {
+            return;
         }
-        (None, None) => {}
+        if let Some(number) = *value {
+            apply(app, number);
+        }
     });
 }
 

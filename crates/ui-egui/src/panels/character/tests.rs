@@ -3565,6 +3565,7 @@ fn a_cleared_font_size_stays_blank_over_threaded_text() {
         assert_eq!(off(&sizes(&p), 0..9, 20.0, 12.0), [], "{bar}: typed");
         retype(&mut p, "");
         assert_eq!(distinct(sizes(&p)), [12.0], "{bar}: cleared");
+        assert!(!p.app().session.in_interaction(), "{bar}: no preview stays open over the blank field");
         // Nothing is selected first: the digits join what the field holds.
         p.type_text("18");
         p.key(egui::Key::Enter, egui::Modifiers::NONE);
