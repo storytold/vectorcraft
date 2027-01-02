@@ -2550,7 +2550,7 @@ impl WrittenObjects<'_> {
             let clear_used = around.clear_used && taken_in;
             let hidden = !n.visible && !root && !around.with_hidden;
             let left_out = LeftOut { hidden: hidden && !around.marked, clear: !clear_used && !around.marked };
-            if n.is_ruler_guide() || left_out.has(&n) || (around.clear && !taken_in) {
+            if n.is_ruler_guide() || left_out.has(&n) || (around.clear && !clear_used && !around.marked) {
                 continue;
             }
             if wants(&n) || lends_outline(&n, &wants) {
@@ -2573,11 +2573,13 @@ impl WrittenObjects<'_> {
                 let shown = written_of_empty_clip(clip, around.with_hidden);
                 self.left.extend(shown.map(|clip| (clip, Around { only_clips: true, ..around }, false)));
             } else if !matches!(n.kind, NodeKind::Compound { .. }) {
-                let clip = n.unpainted_clip_index();
+                let (clip, frame) = (n.unpainted_clip_index(), n.clipping_path());
                 let children = n.children().into_iter().flatten().enumerate();
                 self.left.extend(children.map(|(i, c)| {
                     let only_clips = around.only_clips || Some(i) == clip;
-                    (c.clone(), Around { only_clips, ..around }, false)
+                    // Crop Marks go around the clipping path, not around the art that it clips.
+                    let marked = around.marked && frame.is_none_or(|frame| Arc::ptr_eq(frame, c));
+                    (c.clone(), Around { only_clips, marked, ..around }, false)
                 }));
             }
             self.add_shown_by(&n, around);

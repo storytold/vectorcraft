@@ -40,7 +40,8 @@ const COMMANDS: [&str; 4] = ["crates/engine/src/cmd/", "crates/engine/src/cmd.rs
 const ADAPTERS: [&str; 5] = ["and_then", "cloned", "copied", "filter", "map"];
 
 /// The methods of a JSON value that give `None` for a value of another type.
-const VALUE_READERS: [&str; 9] = ["as_array", "as_bool", "as_f64", "as_i64", "as_null", "as_number", "as_object", "as_str", "as_u64"];
+const VALUE_READERS: [&str; 11] =
+    ["as_array", "as_array_mut", "as_bool", "as_f64", "as_i64", "as_null", "as_number", "as_object", "as_object_mut", "as_str", "as_u64"];
 
 /// The methods that take a `None` for a param that was left out.
 const FALLBACKS: [&str; 11] =

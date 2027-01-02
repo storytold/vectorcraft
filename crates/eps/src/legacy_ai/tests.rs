@@ -8837,23 +8837,37 @@ fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_or_crop_mark
 }
 
 /// Crop Marks go around a hidden member of a group that the file leaves out, so data on it gives a warning there. Its
-/// paint is not in the file, so data in its pattern gives none.
+/// paint is not in the file, so data in its pattern gives none. The marks of a clipping group go around its clipping
+/// path, so data on a hidden object that the path clips gives none either, also where the group is clear.
 #[test]
 fn data_of_a_hidden_object_gives_a_warning_where_crop_marks_go_around_it() {
-    for (marked, tiled, warned) in [(true, false, true), (true, true, false), (false, false, false)] {
+    for (marked, tiled, clips, warned) in [
+        (true, false, None, true),
+        (true, true, None, false),
+        (false, false, None, false),
+        (true, false, Some(1.0), false),
+        (true, false, Some(0.0), false),
+    ] {
         let mut doc = noted_resources();
         let shown = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
         let fill = if tiled { vectorcraft_doc::pattern::pattern_paint("Dots") } else { red() };
         let mut hidden = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 90.0, 40.0)), fill, Paint::None);
-        hidden.visible = false;
+        // In a clear clipping group, the object in it hides with the group.
+        hidden.visible = clips == Some(0.0);
         if !tiled {
             hidden.edit_attrs(|a| a.note = "Cut twice".into());
         }
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(shown), Arc::new(hidden)]);
+        if let Some(opacity) = clips {
+            // The first member clips.
+            group.set_clips(true);
+            group.opacity = opacity;
+            group = Node::group(doc.alloc_id(), vec![Arc::new(group)]);
+        }
         group.appearance.effects.extend(marked.then(|| effect("cropMarks", serde_json::json!({}))));
         doc.insert(doc.default_layer(), 0, group).unwrap();
         let out = export_legacy_ai(&doc, &LegacyAiOptions { hidden: HiddenObjects::Omit, ..LegacyAiOptions::default() }).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), warned, "marked: {marked}, tiled: {tiled}");
+        assert_eq!(out.warnings.iter().any(|w| w == NOT_IN_LEGACY_FILES), warned, "marked: {marked}, tiled: {tiled}, clips: {clips:?}");
     }
 }
 
