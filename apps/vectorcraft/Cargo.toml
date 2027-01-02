@@ -84,7 +84,9 @@ pollster = "1"
 # display's color profile for the canvas. Win32_UI_HiDpi has `GetDpiForMonitor`, which
 # src/windows_display_size.rs uses to read a monitor's raw density for Display Print Size.
 # Win32_UI_Shell has `SHChangeNotify`, which src/windows_explorer_icons.rs uses to make Explorer ask
-# for thumbnails again. Win32_Graphics_Printing has the spooler API
+# for thumbnails again, and `SetWindowSubclass`, which src/windows_session_end.rs uses with
+# Win32_Graphics_Gdi's `RedrawWindow` to write recovery copies before Windows ends the session.
+# Win32_Graphics_Printing has the spooler API
 # (src/printing/postscript.rs: OpenPrinterW, GetPrinterDriverW, StartDocPrinterW, WritePrinter),
 # so a PostScript printer gets the job as PostScript and keeps CutContour and other spot colours,
 # as a print-and-cut RIP expects.
@@ -148,17 +150,16 @@ craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-waylan
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
-# `mallopt`, which limits glibc's memory arenas (src/linux_malloc.rs). MIT OR Apache-2.0, already in
-# the build through std's own dependencies and winit.
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-libc = "0.2"
-
 # The display's color profile over D-Bus (src/display_profile.rs). MIT, already in the build through
 # accesskit. Pinned exactly: review the diff before bumping.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 zbus = "=5.19.3"
 # Closes the app's X11 windows before quitting (src/quit_windows.rs), on the BSDs as on Linux.
 x11rb = { version = "0.13", default-features = false }
+# The signals at the end of a session and the loss of the X server (src/unix_session_end.rs), and `mallopt`, which limits
+# glibc's memory arenas (src/linux_malloc.rs). MIT OR Apache-2.0, already in the build through std's own dependencies and
+# winit.
+libc = "0.2"
 
 [build-dependencies]
 # Icon + VERSIONINFO for vectorcraft.exe; build.rs only uses it when targeting Windows.

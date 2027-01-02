@@ -1137,7 +1137,6 @@ pub(crate) fn wait_before_quit(app: &mut VectorcraftApp) {
 
 /// How long [`wait_awaited_within`] waits for work that writes already, so that a disk that does not answer can't keep the
 /// app from quitting.
-#[cfg(not(target_arch = "wasm32"))]
 const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Gives the work started with [`look_up_to_the_end`] `limit` to end before the app quits without waiting for it. Then it
@@ -1145,6 +1144,11 @@ const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// so that the end of the process does not cut a change to the font store short. The results of work that was not stopped
 /// are dropped: applying one scans the fonts again, which has no limit, and nothing shows it any more.
 pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Duration) {
+    wait_awaited_for(app, limit, WRITE_WAIT);
+}
+
+/// [`wait_awaited_within`], which waits up to `writes` for the work that writes already.
+pub(crate) fn wait_awaited_for(app: &mut VectorcraftApp, limit: std::time::Duration, writes: std::time::Duration) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         use std::sync::mpsc::RecvTimeoutError;
@@ -1164,7 +1168,7 @@ pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Du
         {
             waiting();
         }
-        let end = std::time::Instant::now() + WRITE_WAIT;
+        let end = std::time::Instant::now() + writes;
         for lookup in awaited.iter().filter(|lookup| !lookup.stop.is_cancelled()) {
             let _ = runs(lookup, end);
         }
@@ -1172,7 +1176,7 @@ pub(crate) fn wait_awaited_within(app: &mut VectorcraftApp, limit: std::time::Du
         awaited.retain(|lookup| lookup.stop.is_cancelled());
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (app, limit);
+    let _ = (app, limit, writes);
 }
 
 /// Applies the result of all work started with [`look_up_to_the_end`], waiting for what still runs.

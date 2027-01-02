@@ -75,11 +75,15 @@ mod profile_root;
 #[cfg(not(any(target_os = "macos", windows)))]
 mod quit_windows;
 mod screen_density;
+#[cfg(any(not(target_os = "macos"), test))]
+mod session_end;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
 #[cfg(windows)]
 mod system_fonts;
 mod tablet;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod unix_session_end;
 mod window_frame;
 mod windows_alt_codes;
 #[cfg(windows)]
@@ -91,6 +95,8 @@ mod windows_display_size;
 #[cfg(any(windows, test))]
 mod windows_explorer_icons;
 mod windows_input;
+#[cfg(any(windows, test))]
+mod windows_session_end;
 mod windows_stylus;
 mod windows_symbol_chars;
 mod windows_tablet;
@@ -1299,6 +1305,11 @@ fn main() -> std::process::ExitCode {
                 let wayland_pen = wayland_reader.map(|reader| reader.start(ctx));
                 app.host = Arc::new(host);
                 app.adopt_context(&cc.egui_ctx);
+                #[cfg(not(any(target_os = "macos", windows)))]
+                unix_session_end::watch(session_end::note(), {
+                    let ctx = cc.egui_ctx.clone();
+                    move || ctx.request_repaint()
+                });
                 // A nightly is updated by the Launcher: it never checks for a stable release, which
                 // would install this program's own updater over the nightly build.
                 app.set_startup_update_check(!nightly);
@@ -1326,6 +1337,9 @@ fn main() -> std::process::ExitCode {
                 if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
                     app.session.recovery.set_default_folder(folder("Data Recovery"));
                 }
+                // The frames hand the removal of copies to other threads. When the app closes it waits for a folder
+                // that does not answer for two seconds.
+                app.session.recovery.work_apart(std::time::Duration::from_secs(2));
                 let graphics_loss = GraphicsLoss::default();
                 #[cfg(feature = "wgpu")]
                 if let Some(rs) = &cc.wgpu_render_state {

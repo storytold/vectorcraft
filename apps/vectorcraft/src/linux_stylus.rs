@@ -5,18 +5,22 @@
 //! the run and doesn't return it. [`End`] notices that the run ended that way.
 
 use std::cell::{Cell, RefCell};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use eframe::AppCreator;
 use winit::application::ApplicationHandler;
-use winit::error::OsError;
+use winit::error::{EventLoopError, OsError};
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::x11::ActiveEventLoopExtX11 as _;
 use winit::window::{Window, WindowId};
 
 use eframe::UserEvent;
+
+use super::unix_session_end::{ask_display_gone, display_gone, watch_display};
 
 /// `BTN_STYLUS` and neighbours (`linux/input-event-codes.h`): pen barrel buttons Wayland passes
 /// through the pointer protocol as non-standard mouse buttons.
@@ -104,12 +108,32 @@ pub fn run_native(app_name: &str, mut native_options: eframe::NativeOptions, app
         hook(&mut builder);
     }
     let event_loop = builder.build().map_err(eframe::Error::WinitEventLoop)?;
+    let proxy = event_loop.create_proxy();
+    watch_display(&event_loop, move || {
+        // Any event will do: an idle loop calls [`Forwarder::forward`] only for one. Without a loop there is nothing to wake.
+        let _ = proxy.send_event(UserEvent::RequestRepaint { viewport_id: egui::ViewportId::ROOT, when: Instant::now(), cumulative_pass_nr: 0 });
+    });
     event_loop.set_control_flow(ControlFlow::Poll);
     let end = End::default();
     let inner = eframe::create_native(app_name, native_options, end.watch(app_creator), &event_loop);
     let mut app = Forwarder { inner, end };
     event_loop.run_app(&mut app).map_err(eframe::Error::WinitEventLoop)?;
+    if display_gone() {
+        // The same error as for a compositor that went away. The graphics did not fail.
+        return Err(eframe::Error::WinitEventLoop(EventLoopError::ExitFailure(1)));
+    }
     app.end.result()
+}
+
+/// Runs `handle` → whether it panicked while the X server is gone, as `gone` tells: winit panics when some of its
+/// requests for a window can't be sent. Any other panic goes on.
+fn fails_without_display(handle: impl FnOnce(), gone: impl FnOnce() -> bool) -> bool {
+    let Err(panic) = catch_unwind(AssertUnwindSafe(handle)) else { return false };
+    if !gone() {
+        resume_unwind(panic);
+    }
+    log::warn!("the X server went away: {}", vectorcraft_engine::guard::panic_message(panic.as_ref()));
+    true
 }
 
 struct Forwarder<'a> {
@@ -117,7 +141,22 @@ struct Forwarder<'a> {
     end: End,
 }
 
-impl Forwarder<'_> {
+impl<'a> Forwarder<'a> {
+    /// Has eframe handle an event. Once the X server is gone, the loop ends instead, and eframe closes the app
+    /// ([`ApplicationHandler::exiting`]).
+    fn forward(&mut self, event_loop: &ActiveEventLoop, handle: impl FnOnce(&mut eframe::EframeWinitApplication<'a>)) {
+        if display_gone() {
+            event_loop.exit();
+            return;
+        }
+        let inner = &mut self.inner;
+        if fails_without_display(|| handle(inner), || ask_display_gone(event_loop)) {
+            event_loop.exit();
+            return;
+        }
+        self.handled(event_loop);
+    }
+
     /// After eframe handled an event: note whether it ended the loop ([`End::note`]). When that was
     /// before the graphics started, a hidden window tells whether the X server creates windows at
     /// all; the graphics failed when it does. On Wayland a new window waits for the compositor, so
@@ -131,38 +170,31 @@ impl Forwarder<'_> {
 
 impl ApplicationHandler<UserEvent> for Forwarder<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        self.inner.resumed(event_loop);
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.resumed(event_loop));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
-        self.inner.window_event(event_loop, window_id, map_window_event(event));
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.window_event(event_loop, window_id, map_window_event(event)));
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        self.inner.new_events(event_loop, cause);
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.new_events(event_loop, cause));
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        self.inner.user_event(event_loop, event);
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.user_event(event_loop, event));
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, device_id: DeviceId, event: DeviceEvent) {
-        self.inner.device_event(event_loop, device_id, event);
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.device_event(event_loop, device_id, event));
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.inner.about_to_wait(event_loop);
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.about_to_wait(event_loop));
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        self.inner.suspended(event_loop);
-        self.handled(event_loop);
+        self.forward(event_loop, |inner| inner.suspended(event_loop));
     }
 
     // The loop has ended, and eframe closes an app that is still open.
@@ -241,6 +273,14 @@ mod tests {
         if let Err(e) = closed.result() {
             panic!("a normal quit is an error: {e}");
         }
+    }
+
+    #[test]
+    fn a_panic_ends_the_loop_only_when_the_x_server_is_gone() {
+        assert!(!fails_without_display(|| {}, || panic!("asked after an event that was handled")));
+        assert!(fails_without_display(|| panic!("no window"), || true));
+        let other = catch_unwind(|| fails_without_display(|| panic!("a fault of the app"), || false)).unwrap_err();
+        assert_eq!(vectorcraft_engine::guard::panic_message(other.as_ref()), "a fault of the app");
     }
 
     #[test]
