@@ -4195,8 +4195,8 @@ mod unite_tests {
         assert_eq!(doc.node(shape), Some(&before));
     }
 
-    /// The source shapes of a Shaper Group are not drawn, so Trap works on the shapes beside them also when those
-    /// sources are too complex to combine.
+    /// The source shapes of a Shaper Group are not drawn, so Trap works on the shapes selected with them also when
+    /// those sources are too complex to combine.
     #[test]
     fn trap_leaves_out_the_source_shapes_of_a_shaper_group_that_are_too_complex_to_combine() {
         use vectorcraft_color::Color;
@@ -4204,6 +4204,7 @@ mod unite_tests {
         let (mut s, [_, shape, black]) = session_with_bars_too_complex_to_combine();
         let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let (source, face) = (doc.alloc_id(), doc.alloc_id());
+        let selected = json!({"ids": [source, face, black]});
         let yellow = Appearance::basic(Paint::solid(Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 }), Paint::None, 0.0);
         let face = Node::path(face, craft_geom::shapes::rectangle(Rect::new(60.0, 0.0, 80.0, 20.0)), yellow);
         let shaper = doc.node_mut(shape).unwrap();
@@ -4211,7 +4212,7 @@ mod unite_tests {
         source.extras_mut().compound_shape = true;
         *shaper.children_mut().unwrap() = vec![Arc::new(source), Arc::new(face)];
         shaper.extras_mut().compound_shape = false;
-        s.execute("select.set", &json!({"ids": [shape, black]})).unwrap();
+        s.execute("select.set", &selected).unwrap();
         let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err();
         assert_eq!(error.to_string(), format!("Trap: {}", po::PathOpsError::TooComplex), "a plain group");
 

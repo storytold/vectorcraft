@@ -1103,6 +1103,26 @@ fn expand_info_looks_at_a_symbol_for_each_place_of_its_instances() {
     }
 }
 
+/// The Stroke option counts the instance in a compound shape that paints, and not the one in a compound shape without
+/// paint, whichever comes first.
+#[test]
+fn expand_info_looks_at_a_symbol_in_each_kind_of_compound_shape() {
+    for (selected, stroke) in [(vec![101], true), (vec![111], false), (vec![101, 111], true), (vec![111, 101], true)] {
+        let shape = |group: u64, instance: u64, paint: Appearance| {
+            let mut n = Node::group(NodeId(group), vec![dot(instance, 60.0, 60.0), square(group + 2, 80.0, 60.0)]);
+            n.extras_mut().compound_shape = true;
+            n.appearance = paint.into();
+            Arc::new(n)
+        };
+        let mut around = Node::group(NodeId(200), vec![shape(100, 101, red_fill()), shape(110, 111, Appearance::default())]);
+        around.appearance.effects.push(effect("threeD.extrude", json!({})));
+        let mut s = holding(vec![around], &selected);
+        put_stroked_art(&mut s, true, true);
+        let info = run(&mut s, "object.expand.info", json!({}));
+        assert_eq!((&info["object"], &info["stroke"]), (&json!(true), &json!(stroke)), "{selected:?}: {info}");
+    }
+}
+
 /// An instance stays when the stroke of a group around it can't become art, which is so in a group with a 3D effect
 /// and when the group is not selected. The options do not count the instance, and Expand fails for it alone.
 #[test]

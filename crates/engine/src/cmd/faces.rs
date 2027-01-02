@@ -55,10 +55,11 @@ impl KeptFaces {
     }
 
     /// Is there a 3D effect around object `id` of `d` that builds faces, is there one that builds solids, and is
-    /// there a Revolve? The same art in the place of two objects with the same answers keeps the same paths and type.
-    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> [bool; 3] {
+    /// there a Revolve? And does the object only give them a shape ([`only_shapes`])? The same art in the place of two
+    /// objects with the same answers keeps the same paths and type.
+    pub(super) fn effects_around(&mut self, d: &Document, id: NodeId) -> ([bool; 3], bool) {
         let kinds: [fn(&str) -> bool; 3] = [effects::is_three_d, effects::is_solid_effect, effects::is_revolve];
-        kinds.map(|counts| self.around.hold_by(d, id, counts, || true))
+        (kinds.map(|counts| self.around.hold_by(d, id, counts, || true)), d.node(id).is_some_and(|n| only_shapes(d, n)))
     }
 
     /// Does path `l` have more than one fill or stroke that paints, and a 3D effect around object `at` that builds
