@@ -222,6 +222,14 @@ struct Inked {
 }
 
 impl Inked {
+    /// Take `art` out of these pixels, which show it with what effects add: each keeps what lies [`under`] it.
+    fn take_out(&mut self, art: &Self) {
+        let own = self.inks.as_chunks_mut::<4>().0.iter_mut().zip(&mut self.alpha);
+        for ((inks, alpha), (over, covered)) in own.zip(art.inks.as_chunks::<4>().0.iter().zip(&art.alpha)) {
+            (*inks, *alpha) = under((*inks, *alpha), (*over, *covered));
+        }
+    }
+
     /// The pixels as `look`, the raster effects settings of their document, finishes them.
     fn finished(mut self, look: &vectorcraft_doc::RasterEffectsSettings) -> InkPixels {
         look.finish_coverage(&mut self.alpha);
@@ -607,8 +615,7 @@ pub(crate) enum Holds<'a> {
     PlacedCopies,
     /// Its shadows and outer glows alone, under its art too.
     Shadows,
-    /// What the effects add around this art, the object without them: the coverage of the art is
-    /// knocked out.
+    /// What the effects add around and under this art, the object without them: the art is taken out ([`under`]).
     Around(&'a Node),
 }
 
@@ -704,19 +711,16 @@ fn effect_image_with_cache(
     if shadows_only {
         SHADOW_RENDER_PASSES.with(|count| count.set(count.get() + 1));
     }
-    let around = if let Holds::Around(bare) = holds { Some(bare) } else { None };
-    // The coverage of the art that the image leaves out.
-    let covered =
-        |out: &mut Document| around.map(|bare| render(out, bare.clone(), region, scale, RenderOptions { anti_alias, ..Default::default() }).pixels);
+    // The art that the image leaves out.
+    let bare = if let Holds::Around(bare) = holds { Some(bare) } else { None };
     let how = RenderOptions { anti_alias, shadows_only, ..Default::default() };
     if ink_amounts {
-        let mut px = render_inks(out, whole.clone(), region, scale, how)?;
+        let mut px = render_inks(out, whole.clone(), region, scale, how.clone())?;
         if effects::render_allowance::refused() {
             return None;
         }
-        if let Some(art) = covered(out) {
-            knock_out::<4>(&mut px.inks, &art);
-            knock_out::<1>(&mut px.alpha, &art);
+        if let Some(bare) = bare {
+            px.take_out(&render_inks(out, bare.clone(), region, scale, how)?);
         }
         if effects::render_allowance::refused() {
             return None;
@@ -730,12 +734,12 @@ fn effect_image_with_cache(
         vectorcraft_doc::note_recolored_meshes(Some(&*out), whole, &mut image);
         return Some(image);
     }
-    let mut img = render(out, whole.clone(), region, scale, how);
+    let mut img = render(out, whole.clone(), region, scale, how.clone());
     if effects::render_allowance::refused() {
         return None;
     }
-    if let Some(art) = covered(out) {
-        knock_out::<4>(&mut img.pixels, &art);
+    if let Some(bare) = bare {
+        take_out(&mut img.pixels, &render(out, bare.clone(), region, scale, how).pixels);
     }
     if effects::render_allowance::refused() {
         return None;
@@ -762,15 +766,30 @@ fn png_compression(asked: PngCompression, bytes: usize) -> PngCompression {
     if asked == PngCompression::Fast && bytes > 16 * 1024 { PngCompression::Default } else { asked }
 }
 
-/// Scale the `N` samples of each of `pixels` by what `art`, premultiplied RGBA8, leaves uncovered of
-/// the pixel.
-fn knock_out<const N: usize>(pixels: &mut [u8], art: &[u8]) {
-    for (px, o) in pixels.as_chunks_mut::<N>().0.iter_mut().zip(art.as_chunks::<4>().0) {
-        let keep = 1.0 - f32::from(o[3]) / 255.0;
-        for c in px.iter_mut() {
-            *c = (f32::from(*c) * keep).round() as u8;
-        }
+/// Take `art` out of `pixels`, which show it with what effects add: each pixel keeps what lies [`under`] it. Both are
+/// premultiplied RGBA8.
+fn take_out(pixels: &mut [u8], art: &[u8]) {
+    for (px, over) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(art.as_chunks::<4>().0) {
+        let ([r, g, b, a], [art_r, art_g, art_b, covered]) = (*px, *over);
+        let ([r, g, b], a) = under(([r, g, b], a), ([art_r, art_g, art_b], covered));
+        *px = [r, g, b, a];
     }
+}
+
+/// What has to lie under `art` in a pixel so that the two together give `full`, as near as a pixel can hold it. Each is
+/// `N` premultiplied samples and their coverage. There is nothing under opaque art, or where the coverage differs by no
+/// more than a rounding error.
+fn under<const N: usize>((mut full, alpha): ([u8; N], u8), (art, covered): ([u8; N], u8)) -> ([u8; N], u8) {
+    let added = alpha.saturating_sub(covered);
+    if covered > 0 && added <= 1 {
+        return ([0; N], 0);
+    }
+    let open = 255 - covered;
+    let alpha = inks::divided(added, open);
+    for (sample, over) in full.iter_mut().zip(art) {
+        *sample = inks::divided(sample.saturating_sub(over), open).min(alpha);
+    }
+    (full, alpha)
 }
 
 /// The image node of `out` that shows the ink amounts `px` over `region`, `scale` pixels a point,
@@ -4665,6 +4684,43 @@ fn export_pdf_noting_here(
 
 #[cfg(test)]
 mod tests {
+    /// Art painted over what [`super::under`] leaves of a pixel gives the pixel again, whatever the art covers of it.
+    /// What is left is a pixel too: no sample is above its coverage.
+    #[test]
+    fn art_over_what_lies_under_it_gives_the_pixel_again() {
+        // `n` of 255, for a premultiplied sample of 255, 100 or 0 in a paint that covers `n`.
+        let paint = |n: u8| ([n, (f32::from(n) * 100.0 / 255.0).round() as u8, 0], n);
+        let mirrored = |([r, g, b], a): ([u8; 3], u8)| ([b, g, r], a);
+        let over = |top: ([u8; 3], u8), below: ([u8; 3], u8)| {
+            let open = f32::from(255 - top.1) / 255.0;
+            let mut samples = top.0;
+            for (sample, below) in samples.iter_mut().zip(below.0) {
+                *sample += (f32::from(below) * open).round() as u8;
+            }
+            (samples, top.1 + (f32::from(below.1) * open).round() as u8)
+        };
+        let differs = |a: ([u8; 3], u8), b: ([u8; 3], u8), by: u8| {
+            let mut pairs = a.0.into_iter().zip(b.0).chain([(a.1, b.1)]);
+            pairs.any(|(a, b)| a.abs_diff(b) > by)
+        };
+        for covered in [0, 1, 60, 128, 200, 254, 255] {
+            for shadow in [0, 2, 90, 255] {
+                let (art, shadow) = (paint(covered), mirrored(paint(shadow)));
+                let full = over(art, shadow);
+                let left = super::under(full, art);
+                let ([r, g, b], coverage) = left;
+                assert!(r.max(g).max(b) <= coverage, "{left:?} under {art:?}");
+                assert!(!differs(over(art, left), full, 2), "{art:?} over {left:?}, which should give {full:?}");
+                if covered <= 128 {
+                    assert!(!differs(left, shadow, 3), "{left:?} in place of {shadow:?} under {art:?}");
+                }
+            }
+        }
+        // A rounding error under art is no shadow. Without art, the faintest one stays.
+        assert_eq!(super::under(([129, 50, 0], 129), ([128, 50, 0], 128)), ([0; 3], 0));
+        assert_eq!(super::under(([1, 0, 0], 1), ([0; 3], 0)), ([1, 0, 0], 1));
+    }
+
     /// The brush counts an export makes on the thread it runs on are counted on the thread that started it,
     /// and the work starts with the counts that thread had.
     #[test]
