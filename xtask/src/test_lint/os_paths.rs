@@ -104,6 +104,9 @@ const ONE_ITEM: &[&[u8]] = &[b"first", b"last", b"next"];
 /// Methods whose result has the same items in the same places.
 const SAME_ITEMS: &[&[u8]] = &[b"as_ref", b"as_slice", b"borrow", b"clone", b"to_owned", b"to_vec"];
 
+/// Other methods that leave a list as it is.
+const LOOKS: &[&[u8]] = &[b"get", b"is_empty", b"join", b"len"];
+
 /// Methods that give each item of a list, or the value of an `Option`, to a closure.
 const PER_ITEM: &[&[u8]] = &[
     b"all",
@@ -631,13 +634,21 @@ impl Source<'_> {
         value
     }
 
-    /// Whether the code in `from..to` can put other items in the places of the list `name`: with a statement such as
-    /// `name.reverse();` or `name[0] = text;`, or through a `&mut name`.
+    /// Whether the code in `from..to` can put other items in the places of the list `name`: with a method that is not
+    /// known to only read it, as `reverse` or `get_mut`, with `name[0] = text;`, or through a `&mut name`.
     fn changes_items(&self, name: &[u8], from: usize, to: usize) -> bool {
         let m = &self.m;
+        let only_reads = |method: &[u8]| [SAME_ITEMS, LISTED, ONE_ITEM, KEPT, PER_ITEM, LOOKS].iter().any(|known| known.contains(&method));
         words(m, name, from, to).into_iter().any(|at| {
-            let is_first = skip_ws(m, statement_start(m, from, at)) == at;
-            let is_changed = is_first && matches!(m.get(skip_ws(m, at + name.len())), Some(b'.' | b'['));
+            let next = skip_ws(m, at + name.len());
+            let is_changed = match m.get(next) {
+                Some(b'.') => {
+                    let (start, end) = name_at(m, skip_ws(m, next + 1));
+                    !only_reads(&m[start..end])
+                }
+                Some(b'[') => skip_ws(m, statement_start(m, from, at)) == at,
+                _ => false,
+            };
             is_changed || m[..at].trim_ascii_end().ends_with(b"&mut")
         })
     }
@@ -2533,7 +2544,9 @@ use nested::STEM;
             ("if web { actual.swap(0, 1); }", vec![(5, "path-text")]),
             ("actual[1] = portable_path(&s);", vec![(5, "path-text")]),
             ("turn(&mut actual);", vec![(5, "path-text")]),
+            ("let first = actual.get_mut(0).unwrap(); *first = s.display().to_string();", vec![(5, "path-text")]),
             ("keep(&actual);", vec![]),
+            ("keep(actual.len());", vec![]),
         ] {
             let changed = format!("let mut actual = {same};\n    {change}\n    assert_eq!(actual, {other});");
             assert_eq!(in_test(&changed), hits, "{change}");

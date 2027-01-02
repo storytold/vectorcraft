@@ -9,8 +9,8 @@
 //! it, which is anything but nothing or a `bool`. It reports an assertion that compares what one of them
 //! returns, also through locals, when neither the test nor that function has protected a file before it read the
 //! list: with one of [`PROTECTS`], or with a function of the file that has one. A protection counts when it runs:
-//! one under a condition counts when each branch that goes on has one, and one in a named closure counts where the
-//! closure is called. Code that a `cfg` or an `if cfg!(…)` leaves out on Windows does not count, and neither does
+//! one under a condition counts when each branch that goes on has one, one in a loop counts when the loop goes over
+//! items that are written out, and one in a named closure counts where the closure is called. Code that a `cfg` or an `if cfg!(…)` leaves out on Windows does not count, and neither does
 //! a comparison of a part of the list ([`PARTS`]). The rule does not check that the protected file is the one that
 //! is compared, and does not find a list that the test reads without a function of its own.
 
@@ -37,6 +37,9 @@ const PARTS: &[&[u8]] = &[b"all", b"any", b"contains", b"ends_with", b"filter", 
 
 /// What ends a branch without the code after it.
 const LEAVES: &[&[u8]] = &[b"break", b"continue", b"panic", b"return", b"todo", b"unimplemented", b"unreachable"];
+
+/// What starts a loop.
+const LOOPS: &[&[u8]] = &[b"for", b"loop", b"while"];
 
 /// A local that holds a list, or a closure that returns one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -203,15 +206,22 @@ impl Code<'_> {
         if in_sibling_arm(m, 0, at, until, false) {
             return false;
         }
+        let leaves = |word: &[u8], from: usize, to: usize| {
+            // A `break` in a loop of the branch leaves only that loop.
+            let in_loop = |at: usize| matches!(word, b"break" | b"continue") && LOOPS.iter().any(|own| !words(m, own, from, at).is_empty());
+            words(m, word, from, to).into_iter().any(|at| !in_loop(at) && self.runs_before(&[], at, to - 1))
+        };
         let is_sure = |&(from, to): &Span| {
-            LEAVES.iter().any(|word| !words(m, word, from, to).is_empty())
+            LEAVES.iter().any(|word| leaves(word, from, to))
                 || marks.iter().any(|&mark| from <= mark && mark < to && self.runs_before(marks, mark, to - 1))
         };
+        let has_end = |&(from, to): &Span| from <= until && until < to;
         while let Some(open) = enclosing_open(m, at) {
             if matching(m, open).is_none_or(|close| until <= close) {
                 return true;
             }
-            if self.alternatives(open).is_some_and(|parts| parts.is_empty() || !parts.iter().all(is_sure)) {
+            // Code in one branch does not run before that in another one.
+            if self.alternatives(open).is_some_and(|parts| parts.is_empty() || parts.iter().any(has_end) || !parts.iter().all(is_sure)) {
                 return false;
             }
             at = open;
@@ -220,7 +230,8 @@ impl Code<'_> {
     }
 
     /// The branches of an `if` or the arms of a `match` when the block at `open` is one of them or holds them. There
-    /// are none when it is possible that no branch runs. `None` for a block that is under no condition of its own.
+    /// are none when it is possible that no branch runs, and for a loop that can have no pass. `None` for a block that
+    /// is under no condition of its own, as that of a `for` over items that are written out.
     fn alternatives(&self, open: usize) -> Option<Vec<Span>> {
         let m = &self.file.m;
         let head = statement_start(m, 0, open);
@@ -231,6 +242,15 @@ impl Code<'_> {
         let has = |word: &[u8]| !words(m, word, head, open).is_empty();
         if has(b"match") {
             return Some(arms(m, open).into_iter().map(|(_, body)| body).collect());
+        }
+        if has(b"for") {
+            let list = words(m, b"in", head, open).first().map_or(open, |at| skip_ws(m, at + "in".len()));
+            let list = skip_ws(m, list + usize::from(m[list] == b'&'));
+            let has_items = m[list] == b'[' && matching(m, list).is_some_and(|close| !m[list + 1..close].trim_ascii().is_empty());
+            return (!has_items).then(Vec::new);
+        }
+        if has(b"while") {
+            return Some(vec![]);
         }
         let chain = || self.branches.complete.iter().find(|chain| chain.contains(&open));
         let bodies = |chain: &Vec<usize>| chain.iter().filter_map(|&body| Some((body, matching(m, body)?))).collect();
@@ -646,6 +666,16 @@ mod tests {
             (format!("let now = || {{ {protect} }}; now(); text({read})"), 0),
             (format!("let out = {read}; {protect} text(out)"), 1),
             (format!("let out = {read}; {protect} out.stdout"), 1),
+            // The protection is in the other branch, and a branch without one goes on in one case.
+            (format!("if on {{ {protect} String::new() }} else {{ return text({read}); }}"), 1),
+            (format!("if on {{ {protect} }} else {{ if skip {{ return String::new(); }} }} text({read})"), 1),
+            (format!("if on {{ {protect} }} else {{ return String::new(); }} text({read})"), 0),
+            (format!("if on {{ {protect} }} else {{ for n in names {{ break; }} }} text({read})"), 1),
+            // A loop over a list that can be empty, and one that has no pass.
+            (format!("for file in files {{ {protect} }} text({read})"), 1),
+            (format!("for file in &[file] {{ {protect} }} text({read})"), 0),
+            (format!("for file in [] {{ {protect} }} text({read})"), 1),
+            (format!("while again() {{ {protect} }} text({read})"), 1),
             // The read is the first of two items, and one command protects the file itself.
             (format!("(text({read}), make_private(file)).0"), 1),
             (format!("first(text({read}), make_private(file))"), 1),
