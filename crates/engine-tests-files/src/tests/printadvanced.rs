@@ -603,8 +603,9 @@ fn an_image_warns_of_an_effect_limit_only_when_one_picture_passes_it() {
     }
 }
 
-/// A picture shows each of two Repeaters that do not fit in the limit of a vector file together. That is so also in a
-/// group whose effect the file then leaves out. Only the file tells of an incomplete effect.
+/// A picture shows each of two Repeaters that do not fit in the limit of a vector file together, and only the file tells
+/// of an incomplete effect. In a group whose effect draws both, the picture has one limit for the two as well, and it
+/// tells of the effect whenever it is not drawn in full.
 #[test]
 fn a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has() {
     if !crate::tests::in_own_process("tests::printadvanced::a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has") {
@@ -626,8 +627,21 @@ fn a_picture_does_not_tell_of_a_limit_that_only_a_vector_file_has() {
         let limit = limit_of_one_repeater(&mut document(&[10], grouped), ("document.export", &svg));
         let mut two = document(&[10, 60], grouped);
         assert_eq!(incomplete_warnings(&mut two, ("document.export", &svg), limit), 1, "a vector file, grouped: {grouped}");
+        let doc = two.doc().unwrap().doc.clone();
+        let picture = |most| {
+            let draw = || Renderer::for_pictures().render_region_with(&doc, Rect::new(0.0, 0.0, 200.0, 100.0), 1.0, &Default::default());
+            vectorcraft_doc::live::with_max_generated(most, draw).pixels
+        };
+        let whole = picture(vectorcraft_doc::live::MAX_GENERATED);
+        // The effect of a group draws both Repeaters in one evaluation.
+        for (most, complete) in [(limit, !grouped), (2 * limit - 1, !grouped), (2 * limit, true)] {
+            assert_eq!(picture(most) == whole, complete, "the picture with room for {most} objects, grouped: {grouped}");
+            for (command, params) in [("document.export", &png), ("document.exportForWeb", &web)] {
+                let warnings = incomplete_warnings(&mut two, (command, params), most);
+                assert_eq!(warnings, usize::from(!complete), "{command} with room for {most} objects, grouped: {grouped}");
+            }
+        }
         for (command, params) in [("document.export", &png), ("document.exportForWeb", &web)] {
-            assert_eq!(incomplete_warnings(&mut two, (command, params), limit), 0, "{command}, grouped: {grouped}");
             assert_eq!(incomplete_warnings(&mut two, (command, params), 0), 1, "a Repeater past its own limit, {command}, grouped: {grouped}");
         }
     }
@@ -903,12 +917,13 @@ fn a_picture_tells_of_an_incomplete_pattern_or_brush_in_a_group_where_its_effect
     use vectorcraft_render::effects::new_effect;
 
     for resource in ["fill", "stroke", "brush"] {
-        for (move_h, want) in [(5, 0), (-350, 1)] {
+        for (move_h, want) in [(5, 0), (-650, 1)] {
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
-            // The long object shows on the artboard wherever the effect moves it.
-            let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
-            let object = super::rect(&mut s, 400.0, 20.0, 20.0, 20.0);
+            // The long object shows on the artboard wherever the effect moves it. The other one starts 500 pt beside the
+            // artboard, past the 275 pt that a check leaves for brush art at corners an effect can sharpen.
+            let long = super::rect(&mut s, 10.0, 60.0, 860.0, 20.0);
+            let object = super::rect(&mut s, 700.0, 20.0, 20.0, 20.0);
             let group = s.execute("object.group", &json!({"ids": [long.0, object.0]})).unwrap()["id"].as_u64().unwrap();
             s.edit("Set Up", |d, _| {
                 let black = Paint::solid(Color::BLACK);

@@ -6401,10 +6401,10 @@ pub fn leaves_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool 
 }
 
 /// Whether a picture of the written art shows an effect incomplete. The renderer evaluates each live object
-/// within a limit of its own and draws the effects of a group whatever the objects in it make together. So
-/// each Repeater, blend and envelope here may generate what one evaluation may
-/// ([`vectorcraft_doc::live::MAX_GENERATED`]), while [`leaves_effect_incomplete`] gives all art of a file
-/// that much together. All objects that the check makes share a limit of [`PICTURE_WORK`] times as many,
+/// within a limit of its own, and a group or layer whose effects reshape its members within one limit for all
+/// live objects in it. So each Repeater, blend and envelope here, and each such group, may generate what one
+/// evaluation may ([`vectorcraft_doc::live::MAX_GENERATED`]), while [`leaves_effect_incomplete`] gives all art of
+/// a file that much together. All objects that the check makes share a limit of [`PICTURE_WORK`] times as many,
 /// which bounds its time. An effect past that limit cannot be checked and counts as incomplete.
 pub fn leaves_drawn_effect_incomplete(doc: &Document, written: WrittenLayers) -> bool {
     let _picture = Flag::set(&FOR_PICTURE, true);
