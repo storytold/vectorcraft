@@ -447,6 +447,21 @@ fn old_ids_and_agents_export_directly_with_a_path() {
     assert!(crate::menus::enabled(&app, "file.exportAs"));
 }
 
+/// A PSD from Export As has the document's name on the group of its slices, whatever file it is
+/// written to: here the stem of the document's file, as `document.export` writes it.
+#[test]
+fn a_psd_from_export_as_names_its_slices_after_the_document() {
+    let (mut app, written) = app(1);
+    app.run("object.slice.create", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    app.session.doc_mut().unwrap().path = Some("/docs/logo.svg.vectorcraft".into());
+    app.run("file.exportAs", json!({"path": "/x/b.psd"})).unwrap();
+    assert_eq!(names(&written), ["/x/b.psd"]);
+    // The name as the file holds it: its length, then its UTF-16 characters.
+    let group: Vec<u8> = 8u32.to_be_bytes().into_iter().chain("logo.svg".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+    let w = written.borrow();
+    assert_eq!(w[0].1.windows(group.len()).filter(|bytes| *bytes == group).count(), 1);
+}
+
 #[test]
 fn nothing_to_export_keeps_export_as_open_before_the_save_dialog() {
     let (mut app, written) = app(1);

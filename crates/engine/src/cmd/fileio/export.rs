@@ -19,7 +19,7 @@ use super::super::links::{LinkBase, LinkPaths};
 use super::super::place::document::{PlacedLinks, placed_links, with_placed_files};
 use super::super::{Result, Session, bad, check_switches, edit, is_reading_saved_step, number_or, str_param, switch_or, text_param};
 use super::crop::{crop_of, unclipped_crop_of};
-use super::encode::{encode_native_to, with_single_artboard, writes_native};
+use super::encode::{FILE_NAME, encode_native_to, with_single_artboard, writes_native};
 use super::export_names::{check_encoded_reply, check_reply};
 use super::{
     ARTBOARD_PARAMS, Encoded, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings_and_base, merge, with_black_output,
@@ -61,18 +61,31 @@ pub(super) fn export_reads(f: &Format, legacy: bool, key: &str) -> bool {
     }
 }
 
-/// Adds `name`, the file name an export without a path takes, to the encoder's parameters `q` when a
-/// plug-in writes `f`: an exporter is told the name of the file it writes.
-fn name_for_exporter(f: &Format, q: &mut Value, name: &str) {
-    if vectorcraft_plugins::export::by_format(f.id).is_some()
+/// Adds `name`, the file name an export without a path takes ([`export_reply_name`]), to the encoder's
+/// parameters `q` when the encoder of `f` reads it: an exporter plug-in is told the name of the file it
+/// writes, and a PSD file names the group of its slices after it.
+pub fn name_for_encoder(f: &Format, q: &mut Value, name: &str) {
+    if (f.id == "psd" || vectorcraft_plugins::export::by_format(f.id).is_some())
         && let Some(o) = q.as_object_mut()
     {
-        o.insert("_fileName".into(), json!(name));
+        o.insert(FILE_NAME.into(), json!(name));
     }
 }
 
-/// Names an export reply, preserving the file stem already assigned by `source`.
-fn export_reply_name(st: &DocState, doc: &Document, ext: &str) -> String {
+/// Tells the PDF encoder in its parameters `q` whether the document has a title of its own
+/// (`own_title`): a viewer shows that one in its title bar, and the file's name otherwise.
+fn show_own_title(f: &Format, q: &mut Value, own_title: bool) {
+    if f.id == "pdf"
+        && let Some(o) = q.as_object_mut()
+    {
+        o.insert("_displayDocTitle".into(), json!(own_title));
+    }
+}
+
+/// The file name with the extension `ext` that an export of `doc` takes without a path, where `doc` is
+/// made from the document of `st`. A name that `doc` got from the document's file
+/// ([`super::titled_for_export`]) stays whole.
+pub fn export_reply_name(st: &DocState, doc: &Document, ext: &str) -> String {
     let stem = if doc.title == st.doc.title { st.title_file_stem() } else { doc.title.clone() };
     default_name(&stem, ext)
 }
@@ -88,13 +101,9 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let (doc, display_doc_title) = source(s, f, &p, "document.serialize")?;
     let doc = &*doc;
     let mut q = p.clone();
-    if f.id == "pdf"
-        && let Some(o) = q.as_object_mut()
-    {
-        o.insert("_displayDocTitle".into(), json!(display_doc_title));
-    }
+    show_own_title(f, &mut q, display_doc_title);
     let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
-    name_for_exporter(f, &mut q, &name);
+    name_for_encoder(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if f.raster {
@@ -166,11 +175,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     let (doc, display_doc_title) = source(s, f, &p, "document.export")?;
     let doc = &*doc;
     let mut q = p.clone();
-    if f.id == "pdf"
-        && let Some(o) = q.as_object_mut()
-    {
-        o.insert("_displayDocTitle".into(), json!(display_doc_title));
-    }
+    show_own_title(f, &mut q, display_doc_title);
     if let Some(path) = path.filter(|_| writes_native(f)) {
         let (mut enc, bytes) = write_native(path, doc, f, &q, LinkBase::of(s.doc()?), lossy.as_ref().map(|source| (source, "document.export")))?;
         enc.add_setting_notes(unused);
@@ -179,7 +184,7 @@ fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     // The files per artboard and the linked images get their names from the encoder.
     super::will_write_beside(path);
     let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
-    name_for_exporter(f, &mut q, &name);
+    name_for_encoder(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if path.is_none() && f.raster {
@@ -2798,7 +2803,9 @@ fn selected(s: &Session, p: &Value, path: Option<&str>) -> Result<Selected> {
     check_images_in(C, f.id, &d, links.base(), &p)?;
     let doc = for_format(C, f, &p, &d).unwrap_or(d);
     let mut p = p;
-    name_for_exporter(f, &mut p, &export_reply_name(st, &doc, f.extensions[0]));
+    show_own_title(f, &mut p, super::has_own_title(&doc));
+    let doc = super::titled_for_export(&doc, st.path.as_deref(), f.id).unwrap_or(doc);
+    name_for_encoder(f, &mut p, &export_reply_name(st, &doc, f.extensions[0]));
     Ok(Selected { f, params: p, doc, links, bounds, lobe_fallback, opened_clips, unused })
 }
 

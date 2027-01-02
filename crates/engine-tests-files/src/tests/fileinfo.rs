@@ -602,10 +602,20 @@ fn an_untitled_document_saved_to_a_file_exports_titled_after_it() {
     }
     // The document's own title is left as it was.
     assert_eq!(s.doc().unwrap().doc.title, "Untitled-1");
+    // The file of the selection alone has that title too, and viewers show the file's name.
+    let selection = |s: &mut Session| {
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 10})).unwrap();
+        let p = json!({"format": "pdf", "compression": {"compressText": false}});
+        String::from_utf8_lossy(&b64(&s.execute("document.exportSelection", &p).unwrap())).into_owned()
+    };
+    let pdf = selection(&mut s);
+    assert!(pdf.contains("/Title(Document C)") && !pdf.contains("/DisplayDocTitle true"), "{}", xmp_title(&pdf));
+    let png = b64(&s.execute("document.exportSelection", &json!({"format": "png"})).unwrap());
+    assert!(crate::cmd::fileio::pngtext::text(&png).contains(&("Title".to_string(), "Document C".to_string())));
     // A title of its own (File Info, New Document's Name) stays.
     let mut s = session();
     s.execute("document.save", &json!({"path": dir.join("Document D.vectorcraft").to_str().unwrap()})).unwrap();
-    for pdf in pdf_texts(&mut s) {
+    for pdf in pdf_texts(&mut s).into_iter().chain([selection(&mut s)]) {
         assert!(pdf.contains("/Title(Poster)") && xmp_title(&pdf).contains("Poster"));
         assert!(pdf.contains("/ViewerPreferences<</DisplayDocTitle true>>"), "{pdf}");
     }

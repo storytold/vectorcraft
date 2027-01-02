@@ -483,6 +483,7 @@ pub(super) fn load(name: &str, file: FileSource<'_>, path: Option<&str>, plugin:
         native_editable_eps: false,
         icc_left_out: false,
         image_profile: None,
+        shapes: super::psdlayers::ShapeColors::default(),
         inks: None,
         layers_unread: false,
         svg_placeholders: vec![],

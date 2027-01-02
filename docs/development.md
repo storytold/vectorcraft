@@ -1163,6 +1163,12 @@ With Smart Guides › Object Highlighting on, the canvas outlines the object tha
 
 `local-tag-length` reads the code that ships and reports `len()` of `tag_name().name()`, also through locals. Measure the text after the `<`, up to whitespace, `/` or `>`. If the length is no offset into the text, write `// test-lint: allow local-tag-length <reason>` on the line above.
 
+### Names made from a document's title
+
+A document's title can have dots of its own. `DocState::title_file_stem` takes the extension off a title that is the name of the document's file. From another title it takes off only a file extension the app knows: `Poster.svg` gives `Poster`, and `project.v2` stays whole. A title that Data Recovery gave a document without a file stays whole. `DocState::save_stem` gives the name of the document's file without its extension and, without a file, what `title_file_stem` gives. Code without the `DocState` calls `fileio::title_file_stem(title, false)`.
+
+`cut-title` reads the code that ships. It reports `file_stem(…)` and `Path::new(…).file_stem()` of a title, and `rsplit_once`, `rsplitn`, `rsplit` and `rfind` that look for a `.` in one. A title is a local, a field or a method named `title`. The rule follows it through up to four locals of other names. The rule does not follow a title that a function gets under another name. If the text is the name of a file, write `// test-lint: allow cut-title <reason>` on the line above.
+
 ### Clickable areas without a name
 
 A screen reader finds no role and no name on the bare response of `ui.interact(rect, id, Sense::click())`. Use a component of `craft::ui`, such as `IconButton` or `choice::Swatch`, which sets both, or call `widget_info` on the response with the role and the translated name.

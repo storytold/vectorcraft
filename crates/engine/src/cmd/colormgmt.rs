@@ -650,7 +650,7 @@ fn convert_new_art_colors(s: &mut Session, mode: ColorMode, intent: Option<Inten
 /// How Document Color Mode converts a color to `mode` through the color settings (`intent`,
 /// default: theirs): Gray and Lab colors stay as they are; with `grays` on the black plate, an RGB
 /// gray becomes K only in CMYK.
-fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl Fn(&Color) -> Color {
+pub(crate) fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl Fn(&Color) -> Color {
     let c = cms::active();
     let intent = intent.unwrap_or(c.settings().intent);
     let model = if mode == ColorMode::Cmyk { Model::Cmyk } else { Model::Rgb };

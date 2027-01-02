@@ -1890,7 +1890,7 @@ fn recover_placed(
     (remaining, pass): (Option<&Cell<usize>>, PlacementPass<'_>),
     art: super::super::links::OutputArt<'_>,
 ) {
-    use super::super::links::{editing_brush_art, use_placed_sources, with_brush_art};
+    use super::super::links::{OutputArt, editing_brush_art, use_placed_sources, with_brush_art};
 
     let in_files = art.in_placed_files();
     let mut previews = BTreeSet::new();
@@ -1933,9 +1933,14 @@ fn recover_placed(
             }
         }
         LoadedPlacedFile::Plates(read) => {
-            for note in super::dcs::swatch_notes(out, &read.1.blob.spot_plates()) {
-                if !warnings.contains(&note) {
-                    warnings.push(note);
+            let conflicts = super::dcs::swatch_notes(out, &read.1.swatch_plates());
+            if let OutputArt::Print(notes) = art {
+                notes.borrow_mut().add_swatch_notes(conflicts);
+            } else {
+                for note in conflicts {
+                    if !warnings.contains(&note) {
+                        warnings.push(note);
+                    }
                 }
             }
             super::super::links::use_placed_plates(out.to_mut(), &p.key, *read);

@@ -142,6 +142,256 @@ fn packbits_psb_reports_a_cut_in_the_last_row() {
     assert_eq!(raster_image(cut).unwrap().note.as_deref(), Some(MERGED_CUT_SHORT));
 }
 
+/// PackBits image data: the length of each of `rows`, then the rows as they are stored.
+fn packed_rows(rows: &[&[u8]]) -> Vec<u8> {
+    let lengths = rows.iter().flat_map(|row| (row.len() as u16).to_be_bytes());
+    [0, 1].into_iter().chain(lengths).chain(rows.iter().flat_map(|row| row.iter().copied())).collect()
+}
+
+/// The pixels that a PackBits row lacks are the paper in every color mode and depth, and transparent in the
+/// transparency channel. The image's note says so.
+#[test]
+fn pixels_missing_from_rows_of_a_merged_image_are_blank() {
+    use super::psdread::{MERGED_ROWS_SHORT, MULTICHANNEL_NOTE};
+    let paper = [255u8; 4];
+    let transparent = layer_count(-1, false);
+    let mut palette = vec![0u8; 768];
+    for (i, rgb) in [(0, [10, 20, 40]), (3, [250, 251, 252]), (5, [255, 0, 0])] {
+        (palette[i], palette[256 + i], palette[512 + i]) = (rgb[0], rgb[1], rgb[2]);
+    }
+    let image = |mode, depth, (width, channels), layers: &[u8], rows: &[&[u8]]| {
+        psd(1, channels, (width, 1), depth, mode, if mode == 2 { &palette } else { &[] }, &[], layers, &packed_rows(rows))
+    };
+    // The first and the last pixel. The data of a row that is too short gives the first one.
+    let cases = [
+        ("bitmap", image(0, 1, (16, 1), &[], &[&[0, 255]]), [[0, 0, 0, 255], paper]),
+        ("gray", image(1, 8, (2, 1), &[], &[&[0, 10]]), [[10, 10, 10, 255], paper]),
+        ("indexed", image(2, 8, (2, 1), &[], &[&[0, 0]]), [[10, 20, 40, 255], [250, 251, 252, 255]]),
+        ("RGB", image(3, 8, (2, 3), &[], &[&[0, 10], &[1, 20, 30], &[1, 40, 50]]), [[10, 20, 40, 255], [255, 30, 50, 255]]),
+        // The data of the red row ends inside its second sample.
+        (
+            "16-bit RGB",
+            image(3, 16, (2, 3), &[], &[&[2, 10, 10, 0], &[255, 20, 255, 30], &[255, 40, 255, 50]]),
+            [[10, 20, 40, 255], [255, 30, 50, 255]],
+        ),
+        ("32-bit RGB", image(3, 32, (2, 3), &[], &[&[253, 0], &[249, 0], &[249, 0]]), [[0, 0, 0, 255], [255, 0, 0, 255]]),
+        ("transparency", image(3, 8, (2, 4), &transparent, &[&[1, 10, 20], &[1, 20, 30], &[1, 40, 50], &[0, 255]]), [[10, 20, 40, 255], [0; 4]]),
+        // A set bit is transparent.
+        ("bitmap transparency", image(0, 1, (16, 2), &transparent, &[&[1, 0, 0], &[0, 0]]), [paper, [0; 4]]),
+        ("multichannel", image(7, 8, (2, 2), &[], &[&[0, 255], &[255, 255]]), [paper, paper]),
+    ];
+    let multichannel = format!("{MERGED_ROWS_SHORT}. {MULTICHANNEL_NOTE}");
+    for (what, file, expected) in cases {
+        let shown = decode(&file, 1 << 20, naive).unwrap();
+        assert_eq!([0, shown.width() - 1].map(|x| shown.get_pixel(x, 0).0), expected, "{what}");
+        let note = raster_image(&file).unwrap().note.unwrap();
+        assert_eq!(note, if what == "multichannel" { multichannel.as_str() } else { MERGED_ROWS_SHORT }, "{what}");
+        assert!(super::load::is_loss(&note), "{what}");
+    }
+    // Lab white has no color: a and b are in the middle of their axes.
+    let eight = [[&[0, 0][..], &[0, 128], &[0, 128]], [&[1, 0, 255][..], &[1, 128, 128], &[1, 128, 128]]];
+    let sixteen = [[&[1, 0, 0][..], &[1, 128, 128], &[1, 128, 128]], [&[3, 0, 0, 255, 255][..], &[253, 128], &[253, 128]]];
+    for (depth, rows) in [(8, eight), (16, sixteen)] {
+        let [short, whole] = rows.map(|rows| raster_image(&image(9, depth, (2, 3), &[], &rows)).unwrap());
+        assert_eq!((short.blob, short.note.as_deref()), (whole.blob, Some(MERGED_ROWS_SHORT)), "{depth} bits");
+        assert_eq!(whole.note, None, "{depth} bits");
+    }
+}
+
+/// No ink is printed where a row of a CMYK file lacks its samples, and the inks are kept.
+#[test]
+fn short_rows_of_a_cmyk_file_print_no_ink() {
+    use super::psdread::MERGED_ROWS_SHORT;
+    // Stored as 255 − amount.
+    let eight = packed_rows(&[&[0, 55], &[1, 155, 205], &[255, 255], &[0, 255]]);
+    let sixteen = packed_rows(&[&[2, 55, 55, 0], &[255, 155, 255, 205], &[253, 255], &[1, 255, 255]]);
+    for (depth, data) in [(8, eight), (16, sixteen)] {
+        let img = raster_image(&psd(1, 4, (2, 1), depth, 4, &[], &[], &[], &data)).unwrap();
+        let samples = [200, 100, 0, 0, 0, 50, 0, 0].map(|ink| vec![ink; usize::from(depth / 8)]).concat();
+        assert_eq!(craft_image_codecs::decode(&img.blob.bytes).unwrap().data(), samples, "{depth} bits");
+        assert!(img.blob.is_cmyk(), "{depth} bits");
+        assert_eq!(img.note.as_deref(), Some(MERGED_ROWS_SHORT), "{depth} bits");
+    }
+}
+
+/// Canceling stops the read of a spot PSD before its plates are made, whatever its colors, and the file says
+/// why it can't be read any further.
+#[test]
+fn a_canceled_read_makes_no_plates_of_a_spot_psd() {
+    use super::psdread::SpotError;
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    let display = [&1u32.to_be_bytes()[..], &[0; 10], &100u16.to_be_bytes(), &[2]].concat();
+    let resources = [resource(1077, b"", &display), resource(1006, b"", b"\x04Spot")].concat();
+    let plane = [0; 2];
+    for (mode, colors) in [(1, 1), (3, 3), (4, 4)] {
+        let planes = vec![plane.as_slice(); colors + 1];
+        let bytes = psd(1, planes.len() as u16, (2, 1), 8, mode, &[], &resources, &[], &raw(&planes));
+        let file = PsdSource::from(&bytes);
+        let token = CancelToken::new();
+        token.cancel();
+        let read = || super::load::psd_spot_image(&file, &vectorcraft_color::cms::active());
+        assert!(matches!(scope(&token, None, read), Err(SpotError::Unavailable(_))), "mode {mode}");
+        assert!(matches!(file.check(), Err(vectorcraft_doc::source::SourceError::Cancelled)), "mode {mode}");
+        let plates = read().unwrap().unwrap().blob.separated().unwrap();
+        assert_eq!(plates.coverage("Spot", &|_| true), [255, 255], "mode {mode}");
+    }
+}
+
+/// A cancel in any read of the PackBits samples of a spot PSD on disk is no damage: the plates are
+/// unavailable, and the file says why it can't be read any further.
+#[test]
+fn a_canceled_packbits_spot_read_reports_unavailable() {
+    use super::psdread::{SpotError, decode_spots};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, ProgressSink, scope};
+    use vectorcraft_doc::source::{OpenFile, READ_STEP, Source, SourceError};
+
+    let display = [&1u32.to_be_bytes()[..], &[0; 10], &100u16.to_be_bytes(), &[2]].concat();
+    let resources = [resource(1077, b"", &display), resource(1006, b"", b"\x04Spot")].concat();
+    let packed = packed_rows(&[&[255, 255], &[255, 255], &[255, 0], &[255, 0]]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spot.psd");
+    std::fs::write(&path, psd(1, 2, (2, 2), 8, 1, &[], &resources, &[], &packed)).unwrap();
+    let cms = vectorcraft_color::cms::active();
+
+    // Counts the reads and cancels the job in read `last`, counted from 1.
+    let progress = |token: &CancelToken, last: usize| {
+        let reads = Rc::new(Cell::new(0));
+        let (stop, seen) = (token.clone(), reads.clone());
+        let sink: ProgressSink = Rc::new(move |_, _, what| {
+            if what == READ_STEP {
+                seen.set(seen.get() + 1);
+                if seen.get() == last {
+                    stop.cancel();
+                }
+            }
+        });
+        (reads, sink)
+    };
+    let open = OpenFile::open(&path).unwrap();
+    let file = PsdSource::from(Source::File(&open));
+    let token = CancelToken::new();
+    let (reads, sink) = progress(&token, 0);
+    let plates = scope(&token, Some(sink), || decode_spots(&file, file.raster_allowance(), &cms)).unwrap().unwrap().plates;
+    assert_eq!(plates.coverage("Spot", &|_| true), [255; 4]);
+    assert!(reads.get() > 0);
+
+    for last in 1..=reads.get() {
+        let open = OpenFile::open(&path).unwrap();
+        let file = PsdSource::from(Source::File(&open));
+        let token = CancelToken::new();
+        let (_, sink) = progress(&token, last);
+        let read = scope(&token, Some(sink), || super::load::psd_spot_image(&file, &cms));
+        assert!(matches!(read, Err(SpotError::Unavailable(reason)) if reason == Cancelled.to_string()), "canceled in read {last}");
+        assert!(matches!(file.check(), Err(SourceError::Cancelled)), "canceled in read {last}");
+    }
+}
+
+/// A cancel while the colors of an RGB spot PSD become inks leaves the process plates without ink.
+#[test]
+fn canceling_rgb_conversion_leaves_the_process_plates_blank() {
+    use super::psdread::rgb_to_inks;
+    use std::cell::Cell;
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+    use vectorcraft_doc::separated::InkPlate;
+
+    let rgb = [&[32, 64][..], &[64, 128], &[128, 192]];
+    let bytes = psd(1, 3, (1, 2), 8, 3, &[], &[], &[], &raw(&rgb));
+    let file = PsdSource::from(&bytes);
+    let header = file.header().unwrap();
+    for cancel in [false, true] {
+        let token = CancelToken::new();
+        let calls = Cell::new(0);
+        let mut inks = vectorcraft_color::cms::PROCESS_PLATES.map(|name| InkPlate { name: name.into(), cmyk: [0.0; 4], data: vec![0; 2] });
+        let convert = |_| {
+            calls.set(calls.get() + 1);
+            if cancel {
+                token.cancel();
+            }
+            [0.4; 4]
+        };
+        let result = scope(&token, None, || rgb_to_inks(header, rgb, convert, &mut inks));
+        let (expected, ink) = if cancel { (Err(Cancelled.to_string()), 0) } else { (Ok(()), 102) };
+        assert_eq!(result, expected);
+        if cancel {
+            assert_eq!(calls.get(), 1);
+        }
+        for plate in inks {
+            assert_eq!(plate.data, [ink; 2], "{}, canceled: {cancel}", plate.name);
+        }
+    }
+}
+
+/// A cancel while the samples of a file on disk are read stops their decoding, whatever their compression, and
+/// the file says why it can't be read any further.
+#[test]
+fn a_cancel_while_samples_are_read_stops_their_decoding() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, ProgressSink, scope};
+    use vectorcraft_doc::source::{OpenFile, Source, SourceError};
+    let zip = |method: u8, samples: &[u8]| {
+        let mut z = flate2::write::ZlibEncoder::new(vec![0, method], flate2::Compression::default());
+        std::io::Write::write_all(&mut z, samples).unwrap();
+        z.finish().unwrap()
+    };
+    // Zipped data is unpacked 1 MiB at a time, and its prediction is undone row by row.
+    let sevens = vec![7; 2 << 20];
+    let cases = [
+        ("PackBits", [2, 2], packed_rows(&[&[1, 10, 20], &[1, 30, 40]]), vec![10, 20, 30, 40]),
+        ("zip", [2048, 1024], zip(2, &sevens), sevens),
+        ("zip with prediction", [2, 2], zip(3, &[10, 10, 30, 10]), vec![10, 20, 30, 40]),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (what, [rows, row], image, whole) in cases {
+        let path = dir.path().join(format!("{what}.psd"));
+        std::fs::write(&path, psd(1, 1, (row as u32, rows as u32), 8, 1, &[], &[], &[], &image)).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        // The samples when the read with the number `last` cancels, the number of reads, and what the file says.
+        let read = |last: usize| {
+            let file = PsdSource::from(Source::File(&open));
+            let (token, reads) = (CancelToken::new(), Rc::new(Cell::new(0)));
+            let (stop, seen) = (token.clone(), Rc::clone(&reads));
+            let sink: ProgressSink = Rc::new(move |_, _, _| {
+                seen.set(seen.get() + 1);
+                if seen.get() == last {
+                    stop.cancel();
+                }
+            });
+            let merged = &file.header().unwrap().merged;
+            let samples = scope(&token, Some(sink), || super::psdread::layer_channel(merged, rows, row, false, 8));
+            (samples, reads.get(), file.check())
+        };
+        let (samples, reads, readable) = read(0);
+        assert!(readable.is_ok(), "{what}: {:?}", readable.err());
+        assert!(samples == Ok(whole), "{what}");
+        // The last read is the one of the samples.
+        let (samples, _, readable) = read(reads);
+        assert_eq!(samples, Err(Cancelled.to_string()), "{what}");
+        assert!(matches!(readable, Err(SourceError::Cancelled)), "{what}");
+    }
+}
+
+#[test]
+fn a_precanceled_raw_psd_in_memory_stops_before_copying_samples() {
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+    use vectorcraft_doc::source::SourceError;
+
+    let samples = [10, 20, 30, 40];
+    let bytes = psd(1, 1, (2, 2), 8, 1, &[], &[], &[], &raw(&[&samples]));
+    let file = PsdSource::from(&bytes);
+    let merged = &file.header().unwrap().merged;
+    let read = || super::psdread::layer_channel(merged, 2, 2, false, 8);
+    assert_eq!(read(), Ok(samples.to_vec()));
+
+    let token = CancelToken::new();
+    token.cancel();
+    assert_eq!(scope(&token, None, read), Err(Cancelled.to_string()));
+    let fault = file.check();
+    assert!(matches!(fault, Err(SourceError::Cancelled)), "{fault:?}");
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
@@ -264,6 +514,46 @@ fn the_kept_png_holds_the_clipping_path_within_bounds() {
     let with = |text: String| vectorcraft_render::encode::png::with_text(plain.blob.bytes.to_vec(), &[("VectorCraft clip", text.into())]);
     assert_eq!(super::load::png_clip(&with("not a path".into())), None);
     assert_eq!(super::load::png_clip(&with(" ".repeat((16 << 20) + 1))), None, "a chunk past the limit is not read");
+}
+
+/// Versions of the app up to 0.27 stored the merged image of a file as a PNG of 8-bit RGBA pixels without the
+/// profile, written in one piece. Versions up to 0.24 left out the clipping path, and stored opaque CMYK that
+/// way too, with its inks converted by the color settings.
+#[test]
+fn the_older_keys_of_a_merged_image_are_those_of_its_untagged_png() {
+    use super::load::{older_psd_composite_keys, psd_composite};
+    use super::ppi::with_png_resolution;
+    use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+    use vectorcraft_render::encode::png::with_text;
+
+    let untagged = |(w, h): (u32, u32), pixel: [u8; 4]| {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(w, h, image::Rgba(pixel)).write_with_encoder(image::codecs::png::PngEncoder::new(&mut png)).unwrap();
+        png
+    };
+    let dpi = [&(300u32 << 16).to_be_bytes()[..], &[0, 1, 0, 1], &(150u32 << 16).to_be_bytes(), &[0, 1, 0, 1]].concat();
+    let resources = [icc_resource(&swapped_rgb_profile()), resource(1005, b"", &dpi), triangle_resources()].concat();
+    let rgb = psd(1, 3, (100, 50), 8, 3, &[], &resources, &[], &raw(&[&[200; 5000], &[40; 5000], &[90; 5000]]));
+    let clip = serde_json::to_string(&super::psdread::clipping_path(&rgb).unwrap()).unwrap();
+    let rgb_png = with_png_resolution(&untagged((100, 50), [200, 40, 90, 255]), (300.0, 150.0));
+    let gray = psd(1, 1, (2, 1), 8, 1, &[], &icc_resource(&gray_profile(&[461])), &[], &raw(&[&[90; 2]]));
+    // Without a profile, only the size of the image makes its PNG another one: a large image is written in parts.
+    let large = psd(1, 1, (4096, 2048), 8, 1, &[], &[], &[], &raw(&[&vec![90; 4096 * 2048]]));
+    // The uncalibrated inks show solid cyan as (0, 255, 255).
+    let cyan = psd(1, 4, (2, 1), 8, 4, &[], &[], &[], &raw(&[&[0; 2], &[255; 2], &[255; 2], &[255; 2]]));
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let cms = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    for (what, file, older) in [
+        ("RGB", rgb, vec![rgb_png.clone(), with_text(rgb_png, &[("VectorCraft clip", clip.into())])]),
+        ("grayscale", gray, vec![untagged((2, 1), [90, 90, 90, 255])]),
+        ("large", large, vec![untagged((4096, 2048), [90, 90, 90, 255])]),
+        ("CMYK", cyan, vec![untagged((2, 1), [0, 255, 255, 255])]),
+    ] {
+        let older: Vec<_> = older.into_iter().map(|png| ImageBlob::png(png).content_key()).collect();
+        let (now, keys) = with_active(cms.clone(), || (psd_composite(&file).unwrap().key, older_psd_composite_keys(&file).unwrap()));
+        assert_eq!(keys, older, "{what}");
+        assert!(!older.contains(&now), "{what}: the image is stored in another form now");
+    }
 }
 
 /// The merged image of an RGB file, PSD and PSB, 8 and 16 bits, with and without transparency, and
