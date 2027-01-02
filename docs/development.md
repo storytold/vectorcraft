@@ -993,6 +993,20 @@ The rule also reports such a text where `std` takes it for a path: in `Path::new
 
 The rule follows the text through the locals of a function, through a function, a closure or a method without parameters of the file whose body is one expression, and into a `format!`. It does not find text from a field, a parameter, an `if`, a `match`, a function of another file or a method that is passed as a value (`map(Path::to_string_lossy)`). It does not report a function of the project that opens the file of a `&str`, such as `fileio::read_file`. `check_read(&path.to_string_lossy())` does not compile: the checks take every `AsRef<Path>`, and the `Cow<str>` of `to_string_lossy` is not one until it becomes a `String` or a `&str`.
 
+### Linked files read twice by an export
+
+`output-reads` reads the code of the commands and of the desktop interface that ships. An export first measures the art for the size of its page, and then encodes it. Both steps read the linked files. When a file changes between them, its picture is drawn on a page that does not fit it. Keep `let _output = OutputReads::begin();` over both steps, and the second one uses the file as it was first read. An encoding that runs later or on another thread takes `ReadForOutput::so_far()` from the first step and keeps `OutputReads::go_on(&read)`.
+
+The rule reports a function or a closure that measures and then encodes without that. `export_doc`, `export_source` and `selection_doc` measure, and so does a parameter that is a function from a document to a document and a `Rect`. `encode_all`, `encode_native_into`, `automatic_pens` and the `encode_with_…` functions encode. The rule follows the calls through the functions, methods and named closures of the file.
+
+The rule does not see an `OutputReads` that the caller keeps, or that a measuring and an encoding call are in two branches of which only one runs. Write `// test-lint: allow output-reads <reason>` above the encoding call there. It does not find a step in a function of another file.
+
+### Walks over all the art of a document
+
+`art-walk` reads the code that ships. A document keeps art in its layers, symbols, graph designs and patterns. While a pattern is edited, it also keeps the pattern as it was before, which Cancel puts back and a save writes. `Document::art_roots` and `art_roots_mut` give the roots of all of these trees. A walk that lists them by hand easily leaves one out.
+
+The rule reports a chain of methods that starts at `layers` and takes both `symbols` and `graph_designs` in `chain(…)`, directly or through a local of the function. When a part of the art is left out on purpose, or a tree needs to be told apart from the others, write `// test-lint: allow art-walk <reason>` above the statement. The rule does not find a loop over each list, a chain that starts at a local, or a chain without `symbols` or `graph_designs`.
+
 ### Files written over an open drawing
 
 A path from a command's params can be a link to the file of an open document. In a command that writes something else than the drawing, write such a path with `fileio::write_data_file`, or with `fileio::DataFiles` when the session changes while it writes. Both refuse the link. The interface calls `fileio::check_data_file` before it writes.
