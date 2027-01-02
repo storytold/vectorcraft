@@ -786,18 +786,26 @@ pub(super) fn lent<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, p
 pub(super) fn changed_by_loop(m: &[u8], all: &[Callable], name: &str, (from, at): Span, pos: usize) -> Option<usize> {
     let found = loops(m);
     let changes_it = |turn: &&Loop| {
-        let goes_on_after = |place: usize| place > pos && has_next_turn(m, all, place, turn);
+        // The `place` of a change, and where the code after it starts.
+        let goes_on_after = |place: usize, after: usize| {
+            let start = skip_ws(m, statement_start(m, 0, place));
+            let leaves = is_word(m, start, b"break") || is_word(m, start, b"return");
+            place > pos && if leaves { jumps_to_next_turn(m, all, start, turn) } else { has_next_turn(m, all, after, turn) }
+        };
+        // The local has its new value when the whole assignment has run.
+        let assigned = |place: usize| statement_end(m, place).min(block_close(m, place));
         let body = (from, turn.close);
-        writes(m, all, name, body).any(|(place, _)| goes_on_after(place)) || lent(m, all, name, body).any(goes_on_after)
+        writes(m, all, name, body).any(|(place, _)| goes_on_after(place, assigned(place)))
+            || lent(m, all, name, body).any(|place| goes_on_after(place, place))
     };
     let changed = found.iter().filter(|turn| turn.repeats(pos) && !turn.repeats(at) && !turn.is_single(m)).filter(changes_it);
     changed.map(|turn| turn.open).max()
 }
 
-/// Whether the loop `turn` can start another turn after the code at `at` in it. It cannot when all ways from there end
+/// Whether the loop `turn` can start another turn when its code goes on at `at`. It cannot when all ways from there end
 /// with a `return` or with a `break` out of the loop.
 fn has_next_turn(m: &[u8], all: &[Callable], at: usize, turn: &Loop) -> bool {
-    let mut from = statement_start(m, 0, at).max(turn.open + 1);
+    let mut from = at.max(turn.open + 1);
     while let Some(open) = enclosing_brace(m, from).filter(|&open| open >= turn.open) {
         let (Some(close), Some((start, end))) = (matching(m, open), block_expression(m, open)) else { return true };
         // What follows an arm in the braces of a `match` is another arm.

@@ -447,6 +447,9 @@ mod tests {
             // All ways after the change leave the loop.
             ("let mut tag = \"a\";", "\"a\"", "loop {", "tag = \"b\"; note(); break;", 0),
             ("let mut tag = \"a\";", "\"a\"", "loop {", "retag(&mut tag); note(); return;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "return retag(&mut tag);", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "if retag(&mut tag) { note(); } break;", 0),
+            ("let mut tag = \"a\";", "\"a\"", "loop {", "tag = if known { continue; } else { \"b\" }; break;", 0),
             ("let mut tag = \"a\";", "\"a\"", "loop {", "if known { tag = \"b\"; } break;", 0),
             ("let mut tag = \"a\";", "\"a\"", "loop {", "if known { tag = \"b\"; note(); break; }", 0),
             ("let mut tag = \"a\";", "\"a\"", "loop {", "if known { tag = \"b\"; } else { continue; } break;", 0),

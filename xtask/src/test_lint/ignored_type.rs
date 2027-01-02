@@ -487,6 +487,8 @@ fn drops_closure_error(m: &[u8], (mut from, mut to): Span) -> bool {
             let head = turbofish_head(m[..open].trim_ascii_end());
             let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
             let is_method = head[..name].trim_ascii_end().ends_with(b".");
+            // `Option::map(found, check)` is the method `map` too.
+            let is_method = is_method || ADAPTERS.iter().any(|adapter| adapter.as_bytes() == &head[name..]);
             let gives_error = name < head.len() && (!is_method || head[name..].starts_with(b"try_"));
             return gives_error && drops_error(m, name, close);
         }
@@ -892,6 +894,7 @@ mod tests {
             "    let check = || check_switches(p, &[\"copy\"], C);\n    if let Err(error) = check() { return Err(error); }\n    let copy = bool_or(p, \"copy\", false);",
             "    (|| check_switches(p, &[\"copy\"], C))()?;\n    let copy = bool_or(p, \"copy\", false);",
             "    let checked = found.map(|_| check_switches(p, &[\"copy\"], C)).unwrap_or(Ok(()));\n    checked?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let checked = Option::map(found, |_| check_switches(p, &[\"copy\"], C)).unwrap_or(Ok(()));\n    checked?;\n    let copy = bool_or(p, \"copy\", false);",
             // A check of the same object under another name than `p`.
             "    text_param(&row, \"suffix\", C)?;\n    let suffix = str_param(&row, \"suffix\").unwrap_or(\"\");",
             // A `None` or a `_` in the guard or the body of another arm.

@@ -110,8 +110,9 @@ impl Loop {
             return count.map_or_else(|| split_args(list, 1, close).len() <= 1, |at| at_most_one(&over[at + 1..close]));
         }
         let Some((from, to)) = over.split_once("..") else { return false };
-        let (to, last) = to.strip_prefix('=').map_or((to, 0), |to| (to, 1));
-        int_literal(from).zip(int_literal(to)).is_some_and(|(from, to)| to.saturating_add(last).saturating_sub(from) <= 1)
+        // `0..=0` has one pass, as `0..1` has.
+        let (to, most) = to.strip_prefix('=').map_or((to, 1), |to| (to, 0));
+        int_literal(from).zip(int_literal(to)).is_some_and(|(from, to)| to.saturating_sub(from) <= most)
     }
 }
 
