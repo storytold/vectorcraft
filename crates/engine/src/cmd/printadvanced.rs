@@ -24,6 +24,7 @@ use vectorcraft_doc::{
     SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
+use vectorcraft_flatten::document_shows_transparency;
 use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
 use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintPlan, PrintSettings, ProcessPage};
 use vectorcraft_render::effects::MarkedFrames;
@@ -341,10 +342,10 @@ fn clear_brush_overprints(doc: &mut Document) {
 }
 
 /// The plates of a PostScript separation with their transparency flattened with a preset, made one at a time
-/// as the writer asks for them. The plates of the process inks are made from one CMYK page that is flattened
-/// once ([`ProcessPage`]), so these inks are composited together. The plate of a spot ink is flattened by
-/// itself, and art in a spot ink stays on it. Each process plate is flattened by itself too when the job has no
-/// such page.
+/// as the writer asks for them. When the process inks can share transparency flattening, their plates are made
+/// from one CMYK page ([`ProcessPage`]), so these inks are composited together. The plate of a spot ink is
+/// flattened by itself, and art in a spot ink stays on it. Each process plate is flattened by itself too
+/// when the job has no such page.
 pub(crate) struct FlatPlates<'a> {
     plan: &'a PrintPlan<'a>,
     set: &'a PrintSettings,
@@ -357,11 +358,13 @@ pub(crate) struct FlatPlates<'a> {
 
 /// What [`FlatPlates`] makes the process plates from.
 enum ProcessPlates {
-    /// The page of the process inks is made for the first process plate.
+    /// The first process plate determines whether the job needs a page.
     Unmade,
-    /// Each process plate is flattened by itself.
+    /// The process plates show no transparency. Each takes the outline options by itself.
+    NoTransparency,
+    /// Each process plate composites transparency by itself.
     Each,
-    /// The page before and after flattening. `None` when it has no transparency to flatten.
+    /// This holds the page before flattening and the flattened document if it changed.
     Page(Box<(ProcessPage, Option<Document>)>),
 }
 
@@ -384,7 +387,7 @@ impl<'a> FlatPlates<'a> {
             return flatten_plate(plate, self.preset, self.level, &pages, output);
         };
         if matches!(self.process, ProcessPlates::Unmade) {
-            self.process = self.process_page(&pages, output)?;
+            self.process = self.process_page(plate, &pages, output)?;
             output.process_plates_apart |= matches!(self.process, ProcessPlates::Each);
         }
         self.left = self.left.saturating_sub(1);
@@ -399,8 +402,12 @@ impl<'a> FlatPlates<'a> {
     }
 
     /// The page of the process inks, flattened for the parts `pages` of the document that the sheets of each
-    /// process plate print.
-    fn process_page(&self, pages: &[Rect], output: &mut PreparedNotes) -> Result<ProcessPlates> {
+    /// process plate print. `plate` is one of these plates. There is no page when it shows no transparency.
+    fn process_page(&self, plate: &Document, pages: &[Rect], output: &mut PreparedNotes) -> Result<ProcessPlates> {
+        let o = plate_options(plate, self.preset, self.level)?;
+        if !document_shows_transparency(plate, &o, pages) {
+            return Ok(ProcessPlates::NoTransparency);
+        }
         // The images of a CMYK page that are made for art with alpha are in screen colors.
         if self.preset.preserve_alpha {
             return Ok(ProcessPlates::Each);
@@ -425,11 +432,7 @@ impl<'a> FlatPlates<'a> {
 /// `preset` for PostScript of `level`, or `None` when it has none to flatten. `pages`: the parts of the document
 /// that the sheets of the plate print. `output` takes what the plate reports, once for all the plates of a job.
 fn flatten_plate(plate: &Document, preset: &FlattenOptions, level: Level, pages: &[Rect], output: &mut PreparedNotes) -> Result<Option<Document>> {
-    cancel::check()?;
-    // The overprints left on a plate put its ink down, and the art they show is composited here. Images made
-    // for a CMYK page hold ink amounts.
-    let mut o = FlattenOptions { preserve_overprints: true, plate: true, ink_images: true, ..preset.clone() };
-    o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+    let o = plate_options(plate, preset, level)?;
     let contours = contour_counts();
     let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
     output.transparency_flattened |= notes.flattened_on_pages;
@@ -440,6 +443,16 @@ fn flatten_plate(plate: &Document, preset: &FlattenOptions, level: Level, pages:
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(flat)
+}
+
+/// This sets up the flattening options for a grayscale plate or a CMYK page.
+fn plate_options(plate: &Document, preset: &FlattenOptions, level: Level) -> Result<FlattenOptions> {
+    cancel::check()?;
+    // The overprints left on a plate put its ink down, and the art they show is composited here. Images made
+    // for a CMYK page hold ink amounts.
+    let mut o = FlattenOptions { preserve_overprints: true, plate: true, ink_images: true, ..preset.clone() };
+    o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+    Ok(o)
 }
 
 fn sheets_changed(before: Option<&[Rect]>, after: Option<&[Rect]>) -> bool {
@@ -1984,6 +1997,34 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     }
     out.layers = vec![Arc::new(layer)];
     Ok((out, resolutions))
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_page_is_made_when_plates_show_transparency() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, ColorMode};
+    use vectorcraft_pdf::{PrintOptions, plan};
+
+    let mut set = PrintSettings::default();
+    set.output.mode = OutputMode::Separations;
+    let opts = PrintOptions { settings: set, postscript: true, ..Default::default() };
+    let preset = FlattenOptions::default();
+    for (opacity, needs_page) in [(1.0, false), (0.5, true)] {
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+        let mut node = Node::path(doc.alloc_id(), square, Appearance::basic(black, Paint::None, 0.0));
+        node.opacity = opacity;
+        doc.insert(doc.default_layer(), 0, node).unwrap();
+        let job = plan(&doc, &opts).unwrap();
+        let cyan = job.sheets.iter().position(|sheet| sheet.ink.as_ref().is_some_and(|ink| ink.name == "Cyan")).unwrap();
+        let mut plates = FlatPlates::new(&job, &opts.settings, &preset, Level::Three);
+        let mut notes = PreparedNotes::default();
+        let _ = plates.of_sheet(cyan, &mut notes).unwrap();
+        assert_eq!(matches!(plates.process, ProcessPlates::Page(_)), needs_page, "opacity {opacity}");
+        assert!(!notes.process_plates_apart);
+    }
 }
 
 #[cfg(test)]

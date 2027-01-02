@@ -596,21 +596,36 @@ fn effect_mode(e: &Effect) -> Option<BlendMode> {
 /// Whether node `n` itself (not its children, its opacity mask or the art of its symbol) blends with Hue,
 /// Saturation, Color or Luminosity, which mix the inks of a color with each other: as an object, in a visible
 /// fill or stroke, or in a visible shadow or glow. A fill or stroke at 0% opacity and a stroke without a weight
-/// show nothing, unless an effect of that stroke paints by itself.
+/// show nothing, unless an effect of that stroke paints by itself. A symbol instance passes the effects of its
+/// topmost fill and topmost stroke to its art when the row is visible and has positive opacity.
 pub fn blends_inks_together(n: &Node) -> bool {
     let mixes = |mode: BlendMode| !mode.is_separable();
-    let effects = |list: &[Effect]| list.iter().any(|e| e.visible && effect_mode(e).is_some_and(mixes));
+    let effects = |list: &[Effect]| {
+        list.iter().any(|e| {
+            e.visible
+                && effect_mode(e).is_some_and(mixes)
+                && ((crate::random_transform::num(&e.params, "opacity", 75.0) / 100.0).clamp(0.0, 1.0) as f32) > 0.0
+        })
+    };
     let paints = |i: &AppearanceItem| match i {
         AppearanceItem::Stroke(s) if s.width <= 0.0 => i.paints_without_input(),
         _ => i.visible() && !i.paint().is_none(),
     };
     let item = |i: &AppearanceItem| i.opacity() > 0.0 && paints(i) && (mixes(i.blend()) || effects(i.effects()));
     let appearance = |ap: &Appearance| effects(&ap.effects) || ap.items.iter().any(item);
+    let instance_effects = || {
+        let ap = &n.appearance;
+        ap.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && effects(&f.effects))
+            || ap.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && effects(&s.effects))
+    };
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
         _ => None,
     };
-    mixes(n.blend) || appearance(&n.appearance) || type_path.is_some_and(appearance)
+    mixes(n.blend)
+        || appearance(&n.appearance)
+        || type_path.is_some_and(appearance)
+        || matches!(n.kind, NodeKind::SymbolInstance { .. }) && instance_effects()
 }
 
 /// Apply `f` to every colour in the document's art and symbol definitions.
@@ -883,6 +898,15 @@ mod tests {
     /// Every place that gives an object a mode counts while it shows. A mask, a member and a separable mode do not.
     #[test]
     fn an_object_blends_inks_together_with_a_nonseparable_mode_that_shows() {
+        fn instance_with_shadow(n: &mut Node, visible: bool) {
+            *n = Node::new(n.id, NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            n.appearance.items.push(AppearanceItem::Fill(crate::FillLayer {
+                effects: vec![shadow("luminosity")],
+                visible,
+                ..crate::FillLayer::new(Paint::None)
+            }));
+        }
+
         type Change = fn(&mut Node);
         let cases: [(&str, bool, Change); _] = [
             ("separable modes", false, |_| {}),
@@ -905,8 +929,21 @@ mod tests {
             }),
             ("the object's shadow", true, |n| n.appearance.effects.push(shadow("(Color)"))),
             ("a hidden shadow", false, |n| n.appearance.effects.push(Effect { visible: false, ..shadow("color") })),
+            ("a shadow at 0% opacity", false, |n| {
+                let mut effect = shadow("luminosity");
+                effect.params["opacity"] = serde_json::json!(0);
+                n.appearance.effects.push(effect);
+            }),
             ("the shadow of a fill", true, |n| {
                 n.appearance.items[0].effects_mut().push(shadow("luminosity"));
+            }),
+            ("the shadow of an unpainted instance fill", true, |n| instance_with_shadow(n, true)),
+            ("the shadow of a hidden instance fill", false, |n| instance_with_shadow(n, false)),
+            ("the shadow of an instance stroke without a weight", true, |n| {
+                instance_with_shadow(n, false);
+                let mut stroke = crate::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+                stroke.effects.push(shadow("luminosity"));
+                n.appearance.items.push(AppearanceItem::Stroke(stroke));
             }),
             ("the mask", false, |n| {
                 let mut art = differing_square(2);

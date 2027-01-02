@@ -6566,6 +6566,23 @@ fn keeps_images_over_paper(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -
         && !drawn_art_shows_transparency(doc, o, pages)
 }
 
+/// Returns whether output may need to flatten transparency in `doc` with `o`. The check includes pattern fills
+/// that can be expanded and counts see-through images even when they could be kept over paper.
+pub fn document_shows_transparency(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
+    let _brushes = crate::outline::OneBrushLimit::hold();
+    let doc = doc.without_template_layers_for_output();
+    let drawn = without_clear_art(&doc);
+    has_transparent_tile_images(&drawn, o) || expanded_art_shows_transparency(&drawn, o, pages)
+}
+
+/// Returns whether art whose pattern fills have already been expanded may need transparency flattening.
+fn expanded_art_shows_transparency(doc: &Document, o: &FlattenOptions, pages: &[Rect]) -> bool {
+    doc.layers
+        .iter()
+        .any(|l| (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l))
+        || drawn_art_shows_transparency(doc, o, pages)
+}
+
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
 /// and the page-specific notes on flattened art, on undecoded images, on the inks of outlined strokes, on live
 /// art and on art nested too deep limited to `note_regions` (each anywhere when `None`). The groups `tiles` of `doc` hold the
@@ -6598,11 +6615,7 @@ fn flatten_expanded_with(
         }
     };
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
-    let needs_flatten = outlining
-        || doc.layers.iter().any(|l| {
-            (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
-        })
-        || drawn_art_shows_transparency(doc, o, note_regions.unwrap_or_default());
+    let needs_flatten = outlining || expanded_art_shows_transparency(doc, o, note_regions.unwrap_or_default());
     if !needs_flatten {
         note_flattened(notes, changed_art);
         return Ok(left_out.then(|| doc.clone()));
