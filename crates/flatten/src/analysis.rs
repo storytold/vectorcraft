@@ -1533,9 +1533,9 @@ impl Scratch {
     /// placement cannot. One that does not fit in the budget then stays as it is, for a placement of
     /// the file that can show.
     fn prepare_tiles(&mut self, g: &Node, prefix: &str, names: Vec<String>) {
-        // Every placement of the file paints with these tiles, so their type does not follow what
-        // takes the paths of the groups around this one.
-        let _shapes = effects::TypeOnOnePath::separate();
+        // Every placement of the file paints with these tiles, so their type and the copies in them do
+        // not follow what takes the paths of the groups around this one.
+        let _apart = (effects::TypeOnOnePath::separate(), effects::JoinedCopies::separate());
         // Resource tiles have their own coordinates and transparency context.
         let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
         let faces = std::mem::take(&mut self.faces);
@@ -5702,6 +5702,55 @@ mod tests {
                 let want: BTreeSet<String> = (!disabled).then(|| "file/Tile".to_owned()).into_iter().collect();
                 assert_eq!(names, want, "in a symbol: {in_symbol}, disabled: {disabled}");
             }
+        }
+    }
+
+    /// The even-odd rule leaves a hole where the copies in a tile of a placed file overlap, also when the file is
+    /// flattened under an Offset Path, which is none of the tile's effects.
+    #[test]
+    fn an_offset_around_a_placed_file_leaves_the_copies_in_its_tiles_alone() {
+        use craft_geom::FillRule;
+        use craft_geom::kurbo::Shape;
+        use vectorcraft_doc::PatternDef;
+        use vectorcraft_doc::pattern::pattern_paint;
+
+        for offset in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            let mut tile = black_square(&mut d, Rect::new(0.0, 0.0, 24.0, 40.0));
+            if let NodeKind::Path { rule, .. } = &mut tile.kind {
+                *rule = FillRule::EvenOdd;
+            }
+            let copies = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 12, "copies": 1}), visible: true };
+            tile.appearance.items[0].effects_mut().push(copies);
+            d.patterns.push(PatternDef::new("file/Copies", vec![Arc::new(tile)]));
+            let mut painted = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
+            painted.appearance = Appearance::basic(pattern_paint("file/Copies"), vectorcraft_color::Paint::None, 0.0).into();
+            let id = painted.id;
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(painted.clone())]);
+            if offset {
+                group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 6}), visible: true });
+            }
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let mut sc = Scratch::new(d.clone(), Default::default());
+
+            let around = effects::JoinedCopies::under_ancestors_of(&d, id);
+            sc.prepare_tiles(&painted, "file/", vec!["file/Copies".into()]);
+            drop(around);
+
+            let covered = [6.0, 18.0, 30.0].map(|x| {
+                let mut covered = false;
+                for art in &sc.doc.patterns[0].art {
+                    art.walk(&mut |n| {
+                        if let NodeKind::Path { path, rule, .. } = &n.kind {
+                            let winding = path.to_bezpath().winding(Point::new(x, 20.0));
+                            covered |= if *rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+                        }
+                    });
+                }
+                covered
+            });
+            assert_eq!(covered, [true, false, true], "an Offset Path around it: {offset}");
         }
     }
 
