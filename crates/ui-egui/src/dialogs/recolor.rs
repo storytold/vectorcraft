@@ -1472,7 +1472,8 @@ impl Steps {
         change(&mut self.settled);
         before.iter_mut().chain(&mut after).for_each(change);
         let mut now = before.first().unwrap_or(&self.settled).clone();
-        let mut history = EditHistory::new(&now).with_budget(MAX_STEP_BYTES, snapshot_size);
+        // The steps to redo count as steps to undo until the history is back at the settled fields: the limit applies then.
+        let mut history = EditHistory::new(&now).with_budget(usize::MAX, snapshot_size);
         let mut record = |next: &Snapshot| {
             let before = std::mem::replace(&mut now, next.clone());
             let changes = before != *next;
@@ -1488,7 +1489,7 @@ impl Steps {
         for _ in 0..redo {
             history.step(&mut now, Step::Undo);
         }
-        self.history = history;
+        self.history = history.with_budget(MAX_STEP_BYTES, snapshot_size);
     }
 
     /// Takes `d`'s mark from [`restart_history`]: the steps start again from its fields.

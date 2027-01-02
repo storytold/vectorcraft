@@ -181,6 +181,44 @@ fn an_open_flyout_and_a_hidden_group_follow_a_rename() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A hidden panel that takes the id of another hidden one keeps its own group, and the other one leaves its group.
+#[test]
+fn a_hidden_panel_with_a_new_id_is_in_its_own_group_only() {
+    let [layers, one, two] = ["layers", "one", "two"].map(str::to_string);
+    for (hidden, want) in [
+        (vec![vec![layers.clone(), two.clone()], vec![one.clone()]], vec![vec![layers.clone()], vec![two.clone()]]),
+        (vec![vec![two.clone()], vec![one.clone(), layers.clone()]], vec![vec![two.clone(), layers.clone()]]),
+        (vec![vec![two.clone(), layers.clone()]], vec![vec![two.clone(), layers.clone()]]),
+    ] {
+        let mut groups = hidden.clone();
+        super::rename_shown(&mut None, &mut groups, &one, &two);
+        assert_eq!(groups, want, "{hidden:?}");
+    }
+}
+
+/// A batch that a panel runs while the dock draws is followed in the next frame, when closing a panel takes effect at
+/// once: the panel of a library that takes the id of a deleted one stays open.
+#[test]
+fn a_batch_run_while_the_dock_draws_is_followed_after_it() {
+    use craft::ui::docking::{close_requests, open_requests};
+    let (mut app, dir) = one_and_two(&ROWS[0], "pass");
+    let [one, two] = ["One", "Two"].map(|name| format!("user/{name}.vcswatches"));
+    let [first, second] = [&one, &two].map(|id| open_panel(&mut app, "swatches", id));
+    app.run("ui.libraryPanel", json!({"panel": second, "persistent": true})).unwrap();
+    let window = app.ui_ctx.clone().unwrap();
+    open_requests::<String>(&window);
+    let steps = [("swatch.library.delete", json!({"library": one})), ("swatch.library.rename", json!({"library": two, "name": "One"}))];
+    batch(&mut app, &steps);
+    let requested = close_requests::<String>(&window);
+    assert!(requested.is_empty(), "the dock is asked for no change");
+    assert!(is_open(&app.ui, &first) && is_open(&app.ui, &second));
+
+    super::super::tidy(&mut app);
+    assert!(is_open(&app.ui, &first) && !is_open(&app.ui, &second));
+    assert_eq!(settings(&app.ui, "swatches", &one).map(|s| s.persistent), Some(true), "it is the panel of the renamed library");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A library renamed to the name of a missing one keeps its panel where it is, and the panel that showed the missing
 /// library goes.
 #[test]

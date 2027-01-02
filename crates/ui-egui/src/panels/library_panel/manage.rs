@@ -218,13 +218,20 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<V
 /// its place in every workspace go, also when it was persistent, and the limits are none. Each rename
 /// and deletion that [`crate::state::UiState::library_changes_followed`] doesn't count is followed once,
 /// in order, so that libraries which swap their names keep what is theirs. When it counts none (`None`),
-/// the ids that no library has any more are followed.
+/// the ids that no library has any more are followed. While the dock is drawing, all of it waits for the
+/// next frame: the dock would close a panel only after its id can name another library's panel.
 pub(crate) fn follow(app: &mut VectorcraftApp) {
     let changes = kinds().map(|k| (k.user)(app).changes());
-    let followed = app.ui.library_changes_followed.replace(changes);
-    if followed == Some(changes) {
+    if app.ui.library_changes_followed == Some(changes) {
         return;
     }
+    if crate::panel_docking::puts_off_changes(app) {
+        if let Some(ctx) = &app.ui_ctx {
+            ctx.request_repaint();
+        }
+        return;
+    }
+    let followed = app.ui.library_changes_followed.replace(changes);
     let counts = followed.map_or([None; 4], |counts| counts.map(Some));
     for (k, count) in kinds().into_iter().zip(counts) {
         let libraries = (k.user)(app);
@@ -305,13 +312,12 @@ fn follow_rename(app: &mut VectorcraftApp, k: Kind, from: &str, to: &str) {
     }
     let ui = &mut app.ui;
     ui.library_selection.remove(&from);
-    // The popover, the flyout of an icon column and the groups hidden together name panels too, here and in the
-    // workspaces.
-    let records = ui.workspaces.records.values_mut().chain(ui.workspaces.edited.values_mut());
-    let kept = records.flat_map(|w| shown_panels(&mut w.open_panel, &mut w.docking_hidden_groups));
-    let shown = ui.transient_panel.iter_mut().chain(shown_panels(&mut ui.open_panel, &mut ui.docking_hidden_groups));
-    for panel in shown.chain(kept).filter(|panel| **panel == from) {
-        panel.clone_from(&to);
+    if ui.transient_panel.as_ref() == Some(&from) {
+        ui.transient_panel = Some(to.clone());
+    }
+    rename_shown(&mut ui.open_panel, &mut ui.docking_hidden_groups, &from, &to);
+    for record in ui.workspaces.records.values_mut().chain(ui.workspaces.edited.values_mut()) {
+        rename_shown(&mut record.open_panel, &mut record.docking_hidden_groups, &from, &to);
     }
     if knows(&ui.dock_workspace, &from) {
         rename_strip(Arc::make_mut(&mut ui.dock_workspace), &from, &to);
@@ -329,9 +335,18 @@ fn follow_rename(app: &mut VectorcraftApp, k: Kind, from: &str, to: &str) {
     }
 }
 
-/// The panels that the open flyout `flyout` and the groups `groups` of panels hidden together name.
-fn shown_panels<'a>(flyout: &'a mut Option<String>, groups: &'a mut [Vec<String>]) -> impl Iterator<Item = &'a mut String> {
-    flyout.iter_mut().chain(groups.iter_mut().flatten())
+/// Gives panel `from` the id `to` in the open flyout `flyout` and in the groups `groups` of panels hidden
+/// together. Its group is then the only one with `to`.
+fn rename_shown(flyout: &mut Option<String>, groups: &mut Vec<Vec<String>>, from: &String, to: &String) {
+    if groups.iter().any(|group| group.contains(from)) {
+        for group in groups.iter_mut() {
+            group.retain(|panel| panel != to);
+        }
+        groups.retain(|group| !group.is_empty());
+    }
+    for panel in flyout.iter_mut().chain(groups.iter_mut().flatten()).filter(|panel| *panel == from) {
+        panel.clone_from(to);
+    }
 }
 
 /// Does `layout` have `panel`, open or as a place it goes back to?
