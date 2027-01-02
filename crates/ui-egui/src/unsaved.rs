@@ -593,7 +593,8 @@ fn keep_changes(app: &mut VectorcraftApp, wait: impl FnOnce(&mut VectorcraftApp)
         return;
     }
     // The copies come before the drafts, which can take long to apply, and once more with the applied drafts.
-    if copy_changes(app) && apply_drafts(app) {
+    copy_changes(app);
+    if apply_drafts(app) {
         copy_changes(app);
     }
     wait(app);
@@ -632,13 +633,11 @@ pub(crate) fn session_ends(app: &mut VectorcraftApp, closes: bool) {
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
 /// question about them. A copy still being written in the background may never end: they wait for it
-/// for [`copy_wait`] at most. → Whether each document that needs a copy has one.
-fn copy_changes(app: &mut VectorcraftApp) -> bool {
-    let saved = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, copy_wait());
-    if let Err(e) = &saved {
+/// for [`copy_wait`] at most.
+fn copy_changes(app: &mut VectorcraftApp) {
+    if let Err(e) = vectorcraft_engine::cmd::recovery::save_within(&mut app.session, copy_wait()) {
         log::warn!("vectorcraft: no recovery copies before quitting: {e}");
     }
-    saved.is_ok()
 }
 
 /// The drawing or its SVG Source editor has edits that still need saving.

@@ -263,6 +263,8 @@ pub(crate) const INSTANCE_FILE: &str = "instance.json";
 pub(crate) const INSTANCE_LOCK: &str = "instance.lock";
 /// The file that a running app holds locked in the folder of its Data Recovery copies.
 const AREA_LOCK: &str = ".lock";
+/// The file that marks such a folder (`vectorcraft_engine::cmd::recovery`).
+const AREA_MARK: &str = ".vectorcraft-recovery-area";
 
 /// Whether `name`, in the settings folder itself, is a file about the app that is running there:
 /// [`INSTANCE_FILE`], the temporary file `instance.<process id>.tmp` it is written to first, or
@@ -277,13 +279,14 @@ fn of_running_app(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Whether a running app holds the [`AREA_LOCK`] of `folder`: the Data Recovery copies in it are of
-/// documents that are open there. A folder whose lock file is missing or can't be tried is not held.
+/// documents that are open there. A folder without the [`AREA_MARK`], or whose lock file is missing or can't be tried, is
+/// not held.
 fn held_by_running_app(folder: &Path) -> bool {
-    let path = folder.join(AREA_LOCK);
-    if !matches!(look_up(&path), Ok(Some(found)) if found.is_file()) {
+    let is_file = |name: &str| matches!(look_up(&folder.join(name)), Ok(Some(found)) if found.is_file());
+    if !is_file(AREA_MARK) || !is_file(AREA_LOCK) {
         return false;
     }
-    let Ok(file) = std::fs::File::open(path) else { return false };
+    let Ok(file) = std::fs::File::open(folder.join(AREA_LOCK)) else { return false };
     match file.try_lock() {
         Ok(()) => {
             // Also when a child process that is just starting still has a copy of the file's handle.
@@ -1098,6 +1101,7 @@ mod tests {
         for area in [&running, &crashed] {
             std::fs::create_dir_all(area).unwrap();
             std::fs::write(area.join(AREA_LOCK), b"").unwrap();
+            std::fs::write(area.join(AREA_MARK), b"").unwrap();
             std::fs::write(area.join("art.json"), b"copy").unwrap();
         }
         for name in [INSTANCE_FILE, INSTANCE_LOCK, "instance.4711.tmp", "instance.notes.tmp", "ui.json"] {
@@ -1107,6 +1111,10 @@ mod tests {
         std::fs::write(previous.join("Scripts").join(INSTANCE_FILE), b"previous").unwrap();
         let held = std::fs::File::open(running.join(AREA_LOCK)).unwrap();
         held.try_lock().unwrap();
+        // Another program's lock says nothing about Data Recovery.
+        std::fs::write(previous.join("Scripts").join(AREA_LOCK), b"").unwrap();
+        let other = std::fs::File::open(previous.join("Scripts").join(AREA_LOCK)).unwrap();
+        other.try_lock_shared().unwrap();
 
         let data = portable_dir_in(&exe, Some(&previous)).unwrap().unwrap();
         let there = |names: &[&str]| -> Vec<bool> { names.iter().map(|name| data.join(name).exists()).collect() };
