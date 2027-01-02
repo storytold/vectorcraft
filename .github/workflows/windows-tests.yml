@@ -377,12 +377,15 @@ jobs:
         run: echo "NEXTEST_ARCHIVE_FILE=$FILE" >> "$GITHUB_ENV"
       # A shard runs all of its tests and lists every failure (the profile in .config/nextest.toml).
       # `cargo xtask` would set CARGO_MANIFEST_DIR, where xtask finds the checkout. The folder that was
-      # compiled into it is on the Linux runner.
+      # compiled into it is on the Linux runner. Each test is a process of its own: the first ones of a
+      # test program save their list of the installed fonts in VECTORCRAFT_TEST_FONT_LISTS, and the
+      # others read it instead of every font file.
       - name: Tests
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: >-
             CARGO_MANIFEST_DIR="$(cygpath -w "$PWD/xtask")" NEXTEST_PROFILE=all-failures
+            VECTORCRAFT_TEST_FONT_LISTS="$RUNNER_TEMP/font-lists"
             "$RUNNER_TEMP/xtask.exe" ci shard
       - name: Lockfile unchanged
         shell: bash

@@ -16,7 +16,7 @@ use vectorcraft_doc::{CharStyle, Document, Node, NodeId, NodeKind, TextKind, Tex
 use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore as _, save_within};
 use vectorcraft_engine::tools::{PointerEvent, PointerKind};
 use vectorcraft_engine::{Session, ViewInfo};
-use vectorcraft_text::test_fonts::{hold_global_scan, named_copy};
+use vectorcraft_text::test_fonts::{first_scan_started, hold_global_scan, named_copy};
 use vectorcraft_text::{FontDb, FontWait};
 use vectorcraft_ui_egui::{Services, VectorcraftApp, background, opening, panels, placing, recovery, ui_fonts};
 
@@ -112,6 +112,9 @@ fn files_show_during_the_font_scan_and_missing_fonts_are_asked_about_after_it() 
     ctx.enable_accesskit();
     let (requests, received) = std::sync::mpsc::channel();
     let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(received);
+    assert!(!first_scan_started(db), "an app that draws no frame and looks up no font scans no fonts");
+    drop(VectorcraftApp::boxed(Session::new(), Default::default()));
+    assert!(first_scan_started(db), "the desktop and web programs start the scan before their first frame");
     frame(&mut app, &ctx);
 
     open(&mut app, "/art/installed.vectorcraft", type_file(FAMILY));

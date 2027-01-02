@@ -55,6 +55,9 @@ fn laid_out(s: &Session, id: u64) -> (String, f64) {
 
 #[test]
 fn a_drawn_font_is_installed_used_updated_and_removed() {
+    // A new folder has no saved font list, so the scan reads every installed font.
+    let list = vectorcraft_testkit::TempDir::new("font-install-list");
+    vectorcraft_text::set_saved_font_list_dir(list.clone());
     let root = vectorcraft_testkit::TempDir::new("font-install");
     vectorcraft_text::set_user_font_dirs(vec![root.clone()]);
     life_of_a_font(&root);

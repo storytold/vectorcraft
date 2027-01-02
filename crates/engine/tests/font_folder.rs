@@ -29,6 +29,9 @@ fn finished(s: &mut Session) -> Value {
 
 #[test]
 fn a_found_font_is_copied_without_replacing_a_file_and_its_type_redraws() {
+    // A new folder has no saved font list, so the scan reads every installed font.
+    let list = vectorcraft_testkit::TempDir::new("font-folder-list");
+    vectorcraft_text::set_saved_font_list_dir(list.clone());
     let dir = vectorcraft_testkit::TempDir::new("font-folder");
     std::fs::create_dir_all(dir.join("Downloads/Deep")).unwrap();
     let root = plain(std::fs::canonicalize(&*dir).unwrap());

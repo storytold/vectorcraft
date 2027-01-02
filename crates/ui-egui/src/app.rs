@@ -76,8 +76,9 @@ std::thread_local! {
 
 impl VectorcraftApp {
     /// The app around `session`, reaching the platform through `services` (the clipboard, files
-    /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
-    /// once, gives Data Recovery the host's store and makes a view for each open document.
+    /// and the like). It registers the app's icon sets, gives Data Recovery the host's store and
+    /// makes a view for each open document. The installed fonts are cataloged at the first frame or
+    /// the first lookup that needs them; [`Self::boxed`] starts that at once.
     pub fn new(mut session: Session, mut services: Services) -> Self {
         session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
@@ -85,8 +86,6 @@ impl VectorcraftApp {
         super::dialogs::install_catalogs();
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::cursors::CURSOR_ICONS);
-        // The font menus and the first file opened need the installed fonts: catalog them now.
-        vectorcraft_text::FontDb::global().scan_in_background();
         if let Some(store) = &services.recovery_store {
             session.recovery.set_store(store.clone());
         }
@@ -429,10 +428,13 @@ impl VectorcraftApp {
         }
     }
 
-    /// Returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
+    /// The app that the desktop and web programs run: starts cataloging the installed fonts in the background and
+    /// returns the app from [`Self::new`] in a box. The caller keeps the roughly 100 KB app without storing it in its
     /// own stack frame. Constructing the app still uses about 100 KB of stack.
     #[inline(never)]
     pub fn boxed(session: Session, services: Services) -> Box<Self> {
+        // The font menus and the first file opened need the installed fonts: catalog them now.
+        vectorcraft_text::FontDb::global().scan_in_background();
         Box::new(Self::new(session, services))
     }
 

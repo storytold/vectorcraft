@@ -1549,6 +1549,18 @@ the code that ships into its tests. The lint also fails when `.cargo/config.toml
 when a workflow names the variable, even in a comment. When a workflow has to name it, write
 `# test-lint: allow unseeded-random <reason>` as a comment of its own on the line above.
 
+### The installed fonts in tests
+
+nextest runs each test in a process of its own, and the first lookup that needs the installed fonts
+reads all of their files. Set `VECTORCRAFT_TEST_FONT_LISTS` to the absolute path of a folder, and each
+test program saves its list of the installed fonts in a folder of its own there. Its later processes
+still look for fonts in every font folder, but read only the files that are new or changed. On
+Windows, each process also asks DirectWrite for the installed fonts, which opens every one of them.
+The Windows test jobs set the variable. Only builds with the `test-fonts` feature of `vectorcraft-text`
+and that crate's unit tests read it, and a folder that the program sets with
+`vectorcraft_text::set_saved_font_list_dir` comes first. A test that checks a first scan, or that adds
+or removes font files, sets a new folder there before the first lookup, so its scan reads every file.
+
 ### Time and memory in proportion to the file
 
 `crates/engine/tests/reader_growth/cases.rs` lists files made of repeated parts for the file readers:
