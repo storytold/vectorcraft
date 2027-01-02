@@ -22438,8 +22438,8 @@ fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpa
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
 on the art) lands on its `moved` point. The mesh covers the art and about `expand` points around it. The mesh uses
 whole cells, so its edge is approximate. Every pin must be on the mesh. A pin off the mesh is an error that names it,
-and nothing changes. A saved step without `rest: true`, as in an action, is not checked when it plays: a pin off the mesh has
-no effect there, and the other pins warp the art. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
+and nothing changes. A saved step without `rest: true`, as in an action, is not checked when it plays: a pin off the mesh
+without an angle has no effect there, and the other pins warp the art. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
 a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
 `angles: [90]` turns the art a quarter turn around it. `press_key` Escape between two `pointer_gesture` calls of a
 pin drag or a turn cancels it: the art, its pins and the selected pins go back to how the press found them, and no
