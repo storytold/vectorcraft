@@ -65,6 +65,9 @@ const CURVE_BUDGET: Spare = Spare { ops: 5_000_000, memory: 1 << 26 };
 /// What the transfer functions of one file's images may spend, apart from the budget of the program:
 /// past it, the images keep the values of their samples, with a warning.
 const TRANSFER_BUDGET: Spare = Spare { ops: 10_000_000, memory: 1 << 26 };
+/// What working out the areas that one file's art and its clips have in common may take, apart from the budget of the
+/// program: past it, art that goes through the bounds they share counts as shown ([`Interp::cut`]).
+const CUT_BUDGET: u64 = 10_000_000;
 /// Most bounds of a stitched linear function that become a gradient's stops (two where the pieces
 /// don't meet): past it, the function is sampled like any other (each stop evaluates the whole
 /// function).
