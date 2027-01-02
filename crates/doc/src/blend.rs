@@ -5568,17 +5568,17 @@ fn member_gives_shape(n: &Node, in_live: bool) -> bool {
 /// Can type `t` draw a shape from its characters, an underline or strikethrough, a ruby reading,
 /// a list marker, or the paint of its frame or path?
 fn text_gives_shape(t: &TextObject) -> bool {
-    has_letter_shapes(t) || t.type_path_appearance().is_some()
+    has_letter_shapes(t, true) || t.type_path_appearance().is_some()
 }
 
-/// Can type `t` draw a shape from its characters, an underline or strikethrough, a ruby reading or a
-/// list marker? The paint of its frame or path does not count.
-pub(crate) fn has_letter_shapes(t: &TextObject) -> bool {
+/// Can type `t` draw a shape from its characters, a ruby reading, a list marker, or with `bars` an
+/// underline or strikethrough? The paint of its frame or path does not count.
+pub(crate) fn has_letter_shapes(t: &TextObject, bars: bool) -> bool {
     // Only ordinary, nonbreaking, and ideographic spaces, line feeds, and carriage returns are blank.
     // Tabs can draw leaders, and a font can draw other whitespace characters.
     let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}');
     let marked = !t.ruby.is_empty() || std::iter::once(&t.para).chain(&t.paras).any(|p| p.list.is_some());
-    let shows_spaces = |r: &crate::TextRun| marked || r.style.underline || r.style.strikethrough;
+    let shows_spaces = |r: &crate::TextRun| marked || (bars && (r.style.underline || r.style.strikethrough));
     t.runs.iter().any(|r| r.text.chars().any(draws) || (!r.text.is_empty() && shows_spaces(r)))
 }
 

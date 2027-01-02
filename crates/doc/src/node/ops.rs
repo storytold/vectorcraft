@@ -2081,14 +2081,15 @@ impl Node {
     /// do, at any depth of the groups in it, and for one that clips its clipping path, shown or hidden. Effects, and the
     /// fills and strokes of groups in it, give no shape of their own. Paths and compound paths without points, type of
     /// spaces alone that draws no underline, strikethrough, ruby or list marker, images, symbol instances and guides give
-    /// none, but an instance in a compound shape does, and so does an image in a clipping path.
+    /// none, but an instance in a compound shape does, and so does an image in a clipping path. Underlines and
+    /// strikethroughs give none in a clipping path.
     pub fn has_member_shapes(&self) -> bool {
-        /// Whether `n` gives a shape to the region that it clips to.
+        /// Whether `n` gives a shape to the region that it clips to. Type clips by its glyphs alone.
         fn clips_to_shape(n: &Node) -> bool {
             match &n.kind {
                 NodeKind::Path { path, guide, .. } => !guide && !path.is_empty(),
                 NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|path| !path.is_empty()),
-                NodeKind::Text(text) => crate::blend::has_letter_shapes(text),
+                NodeKind::Text(text) => crate::blend::has_letter_shapes(text, false),
                 NodeKind::Group { .. } | NodeKind::Layer { .. } => n.clip_members().any(|c| clips_to_shape(c)),
                 NodeKind::Envelope { content, .. } => content.iter().any(|c| c.visible && clips_to_shape(c)),
                 _ => n.has_clip_shapes(),
@@ -2096,7 +2097,8 @@ impl Node {
         }
         fn gives(n: &Node, in_compound: bool) -> bool {
             match &n.kind {
-                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => clips_to_shape(n),
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => clips_to_shape(n),
+                NodeKind::Text(text) => crate::blend::has_letter_shapes(text, true),
                 NodeKind::Image(_) => false,
                 NodeKind::SymbolInstance { .. } => in_compound,
                 NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, in_compound),

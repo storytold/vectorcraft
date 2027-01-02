@@ -5164,14 +5164,16 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         t.type_path_paint = Some(Box::new(Appearance::basic(black.clone(), Paint::None, 0.0)));
         Node::new(NodeId(12), NodeKind::Text(Box::new(t)))
     };
-    // A clip group's white fill paints the region of its clipping path.
+    // A clip group's white fill paints the region of its clipping path, which type gives by its glyphs without underlines
+    // and strikethroughs.
     let masks = [
         ("a path", bare(), true),
         ("a path without points", empty(), false),
         ("a compound path without points", compound(vec![empty()]), false),
         ("a compound path", compound(vec![empty(), bare()]), true),
         ("spaces", text("  "), false),
-        ("underlined spaces", decorated(true, false), true),
+        ("underlined spaces", decorated(true, false), false),
+        ("struck through spaces", decorated(false, true), false),
         ("type", text("A"), true),
         ("a group of spaces", group(vec![text("  ")]), false),
         ("bent spaces", bent(text("  ")), false),
