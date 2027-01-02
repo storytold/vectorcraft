@@ -5,6 +5,7 @@ use std::mem::{Discriminant, discriminant};
 
 use serde_json::Value;
 use vectorcraft_doc::live::without_copy_room;
+use vectorcraft_doc::symbol_overrides::instance_art;
 
 use super::{
     Document, Node, NodeId, NodeKind, geometry_effects, has_geometry, has_item_geometry, has_own_paint, has_pathfinder, only_moves_type,
@@ -41,12 +42,13 @@ struct Search<'a> {
     doc: &'a Document,
     /// The type objects found.
     found: HashSet<NodeId>,
-    /// The symbols looked through, each with what is around the art of their instance.
-    symbols: HashSet<(&'a str, Discriminant<Around>)>,
+    /// The symbols looked through, each with what is around the art of their instance and with the
+    /// instance's own changes to that art as JSON, which is empty without any.
+    symbols: HashSet<(&'a str, Discriminant<Around>, String)>,
 }
 
-impl<'a> Search<'a> {
-    fn node(&mut self, n: &'a Node, around: &Around) {
+impl Search<'_> {
+    fn node(&mut self, n: &Node, around: &Around) {
         if n.opacity <= 0.0 || draws_other_art(n) {
             return;
         }
@@ -62,10 +64,16 @@ impl<'a> Search<'a> {
                 let reshapes = has_geometry(&n.appearance.effects) || n.projection().is_some() || has_item_geometry(n);
                 // An instance moves as one object, with its type in it.
                 let around = if reshapes || matches!(around, Around::Reshapes) { &Around::Reshapes } else { &Around::Plain };
+                let overrides = &n.extras().symbol_overrides;
+                let changes = if overrides.is_empty() { String::new() } else { serde_json::to_string(overrides).unwrap_or_default() };
                 if let Some(symbol) = self.doc.symbol(symbol)
-                    && self.symbols.insert((&symbol.name, discriminant(around)))
+                    && self.symbols.insert((&symbol.name, discriminant(around), changes))
                 {
-                    self.node(&symbol.art, around);
+                    if overrides.is_empty() {
+                        self.node(&symbol.art, around);
+                    } else {
+                        self.node(&instance_art(&symbol.art, n), around);
+                    }
                 }
             }
             _ => {}
@@ -73,7 +81,7 @@ impl<'a> Search<'a> {
     }
 
     /// Look through the members of group or layer `n` but its clipping path.
-    fn members(&mut self, n: &'a Node, around: &Around) {
+    fn members(&mut self, n: &Node, around: &Around) {
         let inside = match around {
             Around::Reshapes => Around::Reshapes,
             _ if cuts_members(n) => Around::Reshapes,

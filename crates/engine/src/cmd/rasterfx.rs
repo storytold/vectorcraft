@@ -2052,6 +2052,33 @@ fn imaged(n: &Node, which: Which) -> bool {
     }
 }
 
+/// Does a PDF hold an image in place of the art of `n`, without that of its members? See [`image_replaces`].
+pub(in crate::cmd) fn pdf_draws_image(n: &Node) -> bool {
+    image_replaces(n, Which::All)
+}
+
+/// Does an SVG of `doc`, which has filters (`filters`) or not (SVG Tiny 1.2), hold an image in place of the
+/// art of `n`, without that of its members? See [`image_replaces`].
+pub(in crate::cmd) fn svg_draws_image(doc: &Document, n: &Node, filters: bool) -> bool {
+    image_replaces(n, Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters })
+}
+
+/// Do the raster effects that `which` turns into images leave no vector art of `n`? Drop Shadow and Outer
+/// Glow keep it above their images. The effects on the fills and strokes of type put all of it in the image,
+/// unless each fill and stroke gets an image of its own ([`splits_for_blends`]). Those of other objects are
+/// apart from the members.
+fn image_replaces(n: &Node, which: Which) -> bool {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        return imaged(n, which) && !below_only(n) && (bakes_whole(n) || !splits_for_blends(n));
+    }
+    if effects::raster_effects(&n.appearance.effects).iter().all(RasterFx::is_below) {
+        return false;
+    }
+    let mut unpainted = n.clone();
+    unpainted.appearance.items.clear();
+    imaged(&unpainted, which)
+}
+
 /// A filter on one uniform RGB paint can express the source-color adjustment exactly.
 /// Other paints need the existing rendered-effect image to keep their source-model semantics.
 fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {

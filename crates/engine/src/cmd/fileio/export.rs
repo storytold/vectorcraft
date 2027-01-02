@@ -947,29 +947,14 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     written.then_some(warning)
 }
 
-/// Do the object's own raster effects make an image in place of its art in a PDF? Drop Shadow and
-/// Outer Glow keep the vector art above their images.
-pub(super) fn pdf_draws_image(n: &Node) -> bool {
-    vectorcraft_render::effects::raster_effects(&n.appearance.effects).iter().any(|fx| !fx.is_below())
-}
-
-/// Does SVG make an image of the object's own raster effects? Some effects stay as SVG filters.
-pub(super) fn svg_draws_image(n: &Node) -> bool {
-    use vectorcraft_render::effects::{RasterFx, raster_effects, svg_filter::writes_live};
-
-    let effects = &n.appearance.effects;
-    let fx = raster_effects(effects);
-    fx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))) || (fx.iter().any(|fx| matches!(fx, RasterFx::Pixel(_))) && !writes_live(effects))
-}
-
 /// The warning that effects or perspective turn type into outlines. Measure the vector art kept
 /// beside raster images separately over `regions`. An empty list includes the whole document.
-/// `hidden` selects the hidden art the file holds.
+/// `hidden` selects the hidden art the file holds, and `draws_image` tells which objects are images in it.
 pub(super) fn outlined_type_warning(
     doc: &Document,
     regions: &[craft_geom::Rect],
     hidden: HiddenArtwork,
-    draws_image: fn(&Node) -> bool,
+    draws_image: &dyn Fn(&Node) -> bool,
 ) -> Option<String> {
     use vectorcraft_render::effects::type_outlined_by_effects;
 

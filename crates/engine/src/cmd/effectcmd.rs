@@ -3429,11 +3429,15 @@ fn expanded_node(
     out: &mut Vec<Listed>,
     raster: &mut RasterBudget,
 ) -> Option<Node> {
-    if raster.keeps_type
-        && !skip.keeps(&n)
-        && let Some(beside) = effects::bake_type_beside_rows(d, &n)
-    {
-        return Some(expanded_node(d, beside.clone(), brushes, skip, out, raster).unwrap_or(beside));
+    if raster.keeps_type && matches!(n.kind, NodeKind::Text(_)) && !skip.keeps(&n) {
+        let refusals = raster.refusals;
+        let Some(beside) = raster.try_complete(|_| effects::bake_type_beside_rows(d, &n)) else {
+            raster.note_refused(n.id, refusals);
+            return None;
+        };
+        if let Some(beside) = beside {
+            return Some(expanded_node(d, beside.clone(), brushes, skip, out, raster).unwrap_or(beside));
+        }
     }
     let wrapped = n.extras().wrap.is_some().then(|| n.clone());
     let before = raster.wrap_dropped;

@@ -7,8 +7,8 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer, Symbol, TextKind,
-    TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeLayer, Symbol,
+    SymbolOverride, TextKind, TextObject,
 };
 
 use crate::*;
@@ -186,6 +186,25 @@ fn the_type_that_effects_outline_is_counted() {
     ] {
         let mut doc = holding(art);
         doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(type_of(50, "A", own)) });
+        assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
+    }
+    // Type counts at the opacity that an instance of a dynamic symbol gives it.
+    let at_opacity = |id: u64, opacity: f32| {
+        let mut n = instance(id, vec![bent()]);
+        n.extras_mut().symbol_overrides.push(SymbolOverride { opacity: Some(opacity), ..Default::default() });
+        n
+    };
+    for (what, art, own, want) in [
+        ("type at 0% that no instance shows", vec![instance(60, vec![bent()])], 0.0, 0),
+        ("type at 0% that an instance shows", vec![at_opacity(60, 1.0)], 0.0, 1),
+        ("type at 0% that the second and third instance show", vec![instance(60, vec![bent()]), at_opacity(61, 1.0), at_opacity(62, 0.5)], 0.0, 1),
+        ("type that its only instance fades out", vec![at_opacity(60, 0.0)], 1.0, 0),
+        ("type that the first of two instances fades out", vec![at_opacity(60, 0.0), instance(61, vec![bent()])], 1.0, 1),
+    ] {
+        let mut doc = holding(art);
+        let mut text = type_of(50, "A", vec![]);
+        text.opacity = own;
+        doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(text) });
         assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
     }
     // Underlined type is outlined where a group moves it, and an instance that holds it moves as a whole.

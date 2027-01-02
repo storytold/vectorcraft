@@ -151,12 +151,20 @@ pub(super) fn image_members(out: &mut Document, n: &Node) -> ImageMembers {
 /// retained members with the same clips as raster preparation, above an unpainted rectangle of the
 /// object's bounds with its geometry effects, about which the effects of the objects around it work. The
 /// pending geometry effects of those members can then be checked and measured independently of the image.
-pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: fn(&Node) -> bool) -> Document {
-    fn retain(out: &mut Document, n: &Node, draws_image: fn(&Node) -> bool, symbols: &SymbolBoxes) -> Option<Node> {
+/// The members of a symbol instance are those of its symbol's art where the instance places it.
+pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: &dyn Fn(&Node) -> bool) -> Document {
+    // `inside` names the symbols of the instances around `n` whose art was placed.
+    fn retain(out: &mut Document, n: &Node, draws_image: &dyn Fn(&Node) -> bool, symbols: &SymbolBoxes, inside: &[&str]) -> Option<Node> {
         if draws_image(n) {
-            let ImageMembers { mut members, below, .. } = image_members(out, n);
+            let symbol = match &n.kind {
+                NodeKind::SymbolInstance { symbol, .. } if held_artwork() != HiddenArtwork::Omitted => Some(symbol.as_str()),
+                _ => None,
+            };
+            let placed = symbol.filter(|name| !inside.contains(name)).and_then(|_| super::placed_symbol(symbols.document(), n, true));
+            let inside: Vec<&str> = inside.iter().copied().chain(symbol).collect();
+            let ImageMembers { mut members, below, .. } = image_members(out, placed.as_ref().unwrap_or(n));
             for member in &mut members {
-                if let Some(art) = retain(out, member, draws_image, symbols) {
+                if let Some(art) = retain(out, member, draws_image, symbols, &inside) {
                     *member = Arc::new(art);
                 }
             }
@@ -180,7 +188,7 @@ pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: fn(&Node)
         let mut held = None;
         let clip = n.clipping_path_index();
         for (i, child) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != clip) {
-            if let Some(art) = retain(out, child, draws_image, symbols)
+            if let Some(art) = retain(out, child, draws_image, symbols, inside)
                 && let Some(children) = held.get_or_insert_with(|| n.clone()).children_mut()
             {
                 children[i] = Arc::new(art);
@@ -192,13 +200,13 @@ pub(in crate::cmd) fn retained_vector_art(doc: &Document, draws_image: fn(&Node)
     let symbols = doc.symbol_boxes();
     let mut out = doc.clone();
     for (i, layer) in doc.layers.iter().enumerate() {
-        if let Some(art) = retain(&mut out, layer, draws_image, &symbols) {
+        if let Some(art) = retain(&mut out, layer, draws_image, &symbols, &[]) {
             out.layers[i] = Arc::new(art);
         }
     }
     let _resources = WrittenHidden::in_resources();
     for (i, symbol) in doc.symbols.iter().enumerate() {
-        if let Some(art) = retain(&mut out, &symbol.art, draws_image, &symbols) {
+        if let Some(art) = retain(&mut out, &symbol.art, draws_image, &symbols, &[]) {
             out.symbols[i].art = Arc::new(art);
         }
     }
@@ -446,7 +454,7 @@ fn hide(out: &mut Document, n: &Node, mut art: Node) -> Node {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::Rect;
+    use craft_geom::{Affine, Rect};
     use serde_json::{Value, json};
     use vectorcraft_doc::{Appearance, Effect, LayerColor};
 
@@ -499,6 +507,38 @@ mod tests {
         for id in ids {
             let n = flat.node(id).unwrap();
             assert_eq!((n.visible, made(n)), (false, (1, 0)), "{id:?}");
+        }
+    }
+
+    /// The art beside the image of a symbol instance is what the symbol hides, where the instance places it
+    /// and once, also when the symbol hides an instance of itself.
+    #[test]
+    fn the_hidden_art_of_a_rasterized_instance_is_kept_where_it_is_placed() {
+        let rasterized = |id: NodeId| {
+            let kind = NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::translate((100.0, 0.0)) };
+            let mut n = Node::new(id, kind);
+            n.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+            n
+        };
+        let mut d = Document::new(200.0, 100.0);
+        let shown = square(d.alloc_id(), &[]);
+        let mut hidden = square(d.alloc_id(), &[]);
+        let mut itself = rasterized(d.alloc_id());
+        (hidden.visible, itself.visible) = (false, false);
+        let id = hidden.id;
+        let art = Node::group(d.alloc_id(), [shown, hidden, itself].map(Arc::new).into());
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+        let instance = rasterized(d.alloc_id());
+        d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+
+        for (written, want) in [(HiddenArtwork::Included, vec![Rect::new(120.0, 30.0, 160.0, 50.0)]), (HiddenArtwork::Omitted, vec![])] {
+            let _written = WrittenHidden::enter(written);
+            let kept = retained_vector_art(&d, &super::super::pdf_draws_image);
+            let mut places = vec![];
+            for layer in &kept.layers {
+                layer.walk(&mut |n| places.extend(n.geometric_bounds().filter(|_| n.id == id)));
+            }
+            assert_eq!(places, want);
         }
     }
 

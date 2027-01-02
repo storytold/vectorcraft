@@ -59,7 +59,9 @@ fn stack(doc: &Document) -> (Vec<&'static str>, String) {
                 kinds.push("type");
                 text.extend(t.plain_text().chars().filter(|c| !c.is_whitespace()));
             }
-            _ => kinds.push("path"),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => kinds.push("path"),
+            NodeKind::Image(_) => kinds.push("image"),
+            other => panic!("the file holds {other:?}"),
         }
     }
     let (mut kinds, mut text) = (vec![], String::new());
@@ -184,6 +186,11 @@ fn area_type_threaded_type_and_type_on_a_path_stay_type() {
     }
 }
 
+/// An SVG filter that blurs.
+fn svg_filter() -> Effect {
+    effect("svg.filter", json!({"xml": r#"<filter id="Soft"><feGaussianBlur stdDeviation="2"/></filter>"#}))
+}
+
 /// The warnings about type written as outlines.
 fn outline_warnings(s: &mut Session, params: Value) -> Vec<String> {
     let r = run(s, "document.export", params);
@@ -198,6 +205,7 @@ fn a_file_tells_how_much_type_its_effects_turn_into_outlines() {
     const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
     const TWO: &str = "2 type objects are exported as outlines, because effects or perspective reshape their characters";
     let bend = || effect("warp.arc", json!({"bend": 30}));
+    let crystals = || effect("pixelate.crystallize", json!({"cellSize": 4}));
     type Make<'a> = &'a dyn Fn(&mut Session);
     /// The warnings of the PDF and of the SVG file.
     type Warnings = [&'static [&'static str]; 2];
@@ -218,6 +226,31 @@ fn a_file_tells_how_much_type_its_effects_turn_into_outlines() {
                 dress(s, id, vec![], vec![], |n| n.appearance.effects.extend([bend(), blur]));
             },
             [&[], &[ONE]],
+        ),
+        (
+            // SVG files keep an SVG filter that is the only pixel effect and the last effect.
+            "an effect and an SVG filter on the type",
+            &|s| {
+                let id = words(s);
+                dress(s, id, vec![], vec![], |n| n.appearance.effects.extend([bend(), svg_filter()]));
+            },
+            [&[], &[ONE]],
+        ),
+        (
+            "an effect, a pixel effect and an SVG filter on the type",
+            &|s| {
+                let id = words(s);
+                dress(s, id, vec![], vec![], |n| n.appearance.effects.extend([bend(), crystals(), svg_filter()]));
+            },
+            [&[], &[]],
+        ),
+        (
+            "an effect on the type and a pixel effect on a fill",
+            &|s| {
+                let id = words(s);
+                dress(s, id, vec![fill(vec![crystals()])], vec![], |n| n.appearance.effects.push(bend()));
+            },
+            [&[], &[]],
         ),
         (
             "an effect on type at 0% opacity",
@@ -326,6 +359,46 @@ fn files_warn_about_warped_type_retained_beside_rasterize() {
     }
 }
 
+/// SVG Tiny 1.2 has no filters, so the type is in an image there.
+#[test]
+fn svg_profiles_count_filtered_type_only_where_they_write_it() {
+    const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
+    for (profile, want) in [("svg11", &[ONE][..]), ("tiny12", &[][..])] {
+        let mut s = session();
+        let id = words(&mut s);
+        dress(&mut s, id, vec![], vec![], |n| n.appearance.effects.extend([effect("warp.arc", json!({"bend": 30})), svg_filter()]));
+        assert_eq!(outline_warnings(&mut s, json!({"format": "svg", "profile": profile})), want, "{profile}");
+    }
+}
+
+/// An SVG file that keeps hidden art holds the hidden type of a symbol beside the image of its instance.
+#[test]
+fn hidden_warped_type_of_a_rasterized_instance_is_reported_where_the_file_keeps_it() {
+    const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
+    for (hidden_layers, want) in [(true, &[ONE][..]), (false, &[][..])] {
+        let mut s = session();
+        let text = words(&mut s);
+        dress(&mut s, text, vec![], vec![], |n| {
+            n.appearance.effects.push(effect("warp.arc", json!({"bend": 30})));
+            n.visible = false;
+        });
+        s.edit("Place a symbol", |d, _| {
+            let hidden = d.remove(text).expect("the type is in the document");
+            let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::default_art());
+            let art = Node::group(d.alloc_id(), vec![Arc::new(square), hidden]);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Badge".into(), art: Arc::new(art), dynamic: false });
+            let kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY };
+            let mut instance = Node::new(d.alloc_id(), kind);
+            instance.appearance.effects.push(effect("rasterize", json!({})));
+            d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let params = json!({"format": "svg", "hiddenLayers": hidden_layers, "outlineText": false});
+        assert_eq!(outline_warnings(&mut s, params), want, "hiddenLayers: {hidden_layers}");
+    }
+}
+
 #[test]
 fn pdf_counts_only_on_page_type_retained_beside_a_blurred_layer() {
     const ONE: &str = "1 type object is exported as outlines, because effects or perspective reshape its characters";
@@ -378,6 +451,24 @@ fn type_turned_around_the_moved_image_of_a_clip_group_is_reported() {
     let group = made(&mut s, "object.group", json!({}));
     dress(&mut s, group, vec![], vec![], |n| n.appearance.effects.push(effect("distort.transform", json!({"rotate": 180}))));
     assert_eq!(outline_warnings(&mut s, json!({"format": "svg", "artboard": 0})), [ONE]);
+}
+
+/// A legacy `.ai` file tells when an effect on a fill or stroke of type is left out because its plug-in is
+/// not installed.
+#[test]
+fn a_legacy_ai_warns_of_an_effect_on_a_fill_that_it_cannot_apply() {
+    for (id, want) in [("path.offsetPath", 0), ("plugin.not-installed", 1)] {
+        for stroked in [false, true] {
+            let mut s = session();
+            let text = words(&mut s);
+            let fx = vec![effect(id, json!({}))];
+            dress(&mut s, text, vec![if stroked { stroke(fx) } else { fill(fx) }], vec![], |_| {});
+            let r = run(&mut s, "file.saveCopy", json!({"format": "ai", "aiVersion": "7", "outlineText": false}));
+            let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+            let left = warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("a geometry effect could not be applied in full"));
+            assert_eq!(left.count(), want, "{id}, stroke: {stroked}: {warnings:?}");
+        }
+    }
 }
 
 /// A legacy `.ai` file, whose type has no fills or strokes of its own, keeps the characters as type too, with

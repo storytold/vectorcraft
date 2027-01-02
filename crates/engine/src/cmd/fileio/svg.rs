@@ -504,7 +504,8 @@ fn encode_flattening(
     enc.warnings.extend(uncut.map(str::to_owned));
     if !opts.outline_text {
         let over = regions.as_deref().unwrap_or_default();
-        enc.warnings.extend(super::export::outlined_type_warning(source, over, hidden, super::export::svg_draws_image));
+        let draws_image = |n: &Node| crate::cmd::rasterfx::svg_draws_image(source, n, filters);
+        enc.warnings.extend(super::export::outlined_type_warning(source, over, hidden, &draws_image));
     }
     let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
     enc.warnings.extend(members.map(str::to_owned));
