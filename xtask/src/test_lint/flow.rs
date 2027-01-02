@@ -8,9 +8,9 @@ use super::shared_process::{Scope, enclosing_brace, type_head};
 use super::thread_spawn::ends_with_word;
 use super::{
     File, angle_end, annotation_start, arm_binding, before_name, block_close, block_like_close, calls_at, closure_binding, closure_body_end,
-    closure_body_start, closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding,
-    let_pattern_end, matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start,
-    turbofish_head, words,
+    closure_body_start, closure_param_patterns, closure_params_end, enclosing_open, ends_with_keyword, for_binding, int_literal, is_assignment,
+    is_ident, item_at, let_binding, let_pattern_end, matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args,
+    statement_end, statement_start, turbofish_head, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -23,6 +23,9 @@ pub(super) const KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "continue", "else", "false", "for", "if", "in", "let", "loop", "match", "move", "mut", "ref", "return", "true",
     "unsafe", "while",
 ];
+
+/// The methods of a list or an iterator that give each item itself in its order. A `map` can give something else.
+pub(super) const IN_ORDER: [&str; 9] = ["as_slice", "by_ref", "cloned", "copied", "enumerate", "inspect", "into_iter", "iter", "peekable"];
 
 /// A function of the file, or a closure that a `let` binds to a name.
 #[derive(Debug)]
@@ -784,30 +787,89 @@ fn blocks_without(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = usize
 
 /// The conditions, the `match`es and the loops around `at` that do not hold `pos`, so that the code at `at` can be left
 /// out on the way to `pos`. Each goes from its keyword to the `{` of the block, and the one of an `else` from its `if`. A
-/// `for` over a list that is written there (`for key in ["size"]`) runs its block.
+/// block in an operand after `&&` or `||` counts too. A `for` over a list that is written there (`for key in ["size"]`)
+/// runs its block, and [`can_have_no_turn`] tells when it can have no item.
 pub(super) fn conditions(m: &[u8], at: usize, pos: usize) -> impl Iterator<Item = Span> + '_ {
     blocks_without(m, at, pos).filter_map(move |open| {
         let from = block_expression(m, open).map_or(open, |(from, _)| from);
-        let is_written = || {
-            let list = words(m, b"in", from, open).first().map(|&at| skip_ws(m, at + "in".len()));
-            list.is_some_and(|at| m[at..open].strip_prefix(b"&").unwrap_or(&m[at..open]).trim_ascii_start().starts_with(b"["))
-        };
         let can_skip = [&b"if"[..], b"match", b"while"].iter().any(|word| is_word(m, from, word))
-            || is_word(m, from, b"for") && !is_written()
+            || is_word(m, from, b"for") && written_items(m, (from, open)).is_none()
             // `let Some(a) = b else { … }`
-            || ends_with_word(m[..open].trim_ascii_end(), "else");
+            || ends_with_word(m[..open].trim_ascii_end(), "else")
+            || is_short_circuited(m, from);
         can_skip.then_some((from, open))
     })
 }
 
-/// Whether the code at `at` runs each time that the code goes on to `pos` after it: no condition, closure or jump leaves
-/// it out.
+/// The `[` of the list that the `for` at `from` with its `{` at `open` goes through, when the list is written there.
+fn written_items(m: &[u8], (from, open): Span) -> Option<usize> {
+    let list = words(m, b"in", from, open).first().map(|&at| skip_ws(m, at + "in".len()))?;
+    let list = if m.get(list) == Some(&b'&') { skip_ws(m, list + 1) } else { list };
+    (m.get(list) == Some(&b'[')).then_some(list)
+}
+
+/// Whether the block at `open` is the one of a `for` over a list that is written there and that can give no item: `[]`,
+/// `[0; COUNT]`, a part of a list, or a list whose iterator can leave out items, as `take(0)` does.
+fn can_have_no_turn(m: &[u8], open: usize) -> bool {
+    let from = block_expression(m, open).map_or(open, |(from, _)| from);
+    if !is_word(m, from, b"for") {
+        return false;
+    }
+    let Some(list) = written_items(m, (from, open)) else { return false };
+    let Some(close) = matching(m, list) else { return true };
+    let count = (list + 1..close).rfind(|&at| m[at] == b';' && enclosing_open(m, at) == Some(list)).map(|at| m[at + 1..close].trim_ascii());
+    let has_items = match count {
+        Some(count) => std::str::from_utf8(count).ok().and_then(int_literal).is_some_and(|count| count > 0),
+        None => !m[list + 1..close].trim_ascii().is_empty(),
+    };
+    let after = m[close + 1..open].trim_ascii();
+    let around = enclosing_open(m, list);
+    let mut calls = calls_at(m, close + 1, open).into_iter().filter(|&(at, ..)| enclosing_open(m, at) == around);
+    let gives_all = |name: &str| IN_ORDER.contains(&name) || matches!(name, "chain" | "iter_mut" | "map" | "rev");
+    !has_items || !(after.is_empty() || after.starts_with(b".")) || calls.any(|(_, name, _)| !gives_all(&name))
+}
+
+/// Whether an operand before the expression at `from` can leave it out: `known && { … }` and `known || check({ … })`. A
+/// `||` without an operand before it opens a closure.
+fn is_short_circuited(m: &[u8], from: usize) -> bool {
+    let mut at = from;
+    while at > 0 {
+        at -= 1;
+        match m[at] {
+            // Over a group, and from an argument or an entry to what is before its bracket.
+            b')' | b']' | b',' => match enclosing_open(m, at).filter(|&open| m[open] != b'{') {
+                Some(open) => at = open,
+                None => return false,
+            },
+            b';' | b'{' | b'}' => return false,
+            b'&' | b'|' if m[..at].last() == Some(&m[at]) => {
+                at -= 1;
+                if ends_operand(&m[..at]) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `head` ends with an operand, and not with an operator, an open bracket or a keyword such as `move`.
+fn ends_operand(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    let ends = |&c: &u8| name_byte(c) || matches!(c, b')' | b']' | b'}' | b'?' | b'"' | b'\'');
+    head.last().is_some_and(ends) && !ends_with_keyword(head, &["async", "break", "else", "if", "in", "match", "move", "return", "while"])
+}
+
+/// Whether the code at `at` runs each time that the code goes on to `pos` after it: no condition, closure, jump or loop
+/// without a turn leaves it out.
 pub(super) fn always_runs(m: &[u8], all: &[Callable], at: usize, pos: usize) -> bool {
     // A jump out of a loop that ends before `at` goes on to it.
     let skips = |jump: usize| jump_target(m, jump).is_some_and(|(_, close)| at < close && close < pos);
     let jumps = |open: usize| [&b"break"[..], b"continue"].iter().any(|word| words(m, word, open, at).into_iter().any(skips));
     closure_around(m, all, at).is_none_or(|(span, _)| span.0 <= pos && pos <= span.1)
         && conditions(m, at, pos).next().is_none()
+        && !blocks_without(m, at, pos).any(|open| can_have_no_turn(m, open))
         && !blocks_without(m, at, pos).last().is_some_and(jumps)
 }
 

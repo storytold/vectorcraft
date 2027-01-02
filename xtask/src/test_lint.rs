@@ -3725,10 +3725,14 @@ fn without_leading_attributes(mut text: &[u8]) -> &[u8] {
 /// `match`. A `<` after an operand is a comparison, and one after another `<` is a shift.
 fn opens_angle(before: &[u8]) -> bool {
     let before = before.trim_ascii_end();
-    let (head, word) = before.split_at(before.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1));
-    // `r#match` is the name of a value.
-    let keyword = !head.ends_with(b"r#") && matches!(word, b"as" | b"break" | b"if" | b"in" | b"match" | b"return" | b"while");
+    let keyword = ends_with_keyword(before, &["as", "break", "if", "in", "match", "return", "while"]);
     keyword || before.ends_with(b"::") || matches!(before.last(), None | Some(b'(' | b'[' | b'{' | b',' | b'&' | b'*' | b'!' | b'=' | b';'))
+}
+
+/// Whether `before` ends with one of `keywords` as a whole word. `r#match` is the name of a value.
+fn ends_with_keyword(before: &[u8], keywords: &[&str]) -> bool {
+    let (head, word) = before.split_at(before.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1));
+    !head.ends_with(b"r#") && keywords.iter().any(|keyword| keyword.as_bytes() == word)
 }
 
 /// `b` without whitespace.
@@ -14428,8 +14432,7 @@ fn arm_end(m: &[u8], from: usize) -> usize {
 /// Whether a `|` after `before`, the start of an expression, opens the parameters of a closure and is no operator.
 fn opens_closure(before: &[u8]) -> bool {
     let before = before.trim_ascii_end();
-    let word = before.iter().rposition(|&c| !name_byte(c)).map_or(0, |i| i + 1);
-    matches!(before.last(), None | Some(b'=' | b'&')) || matches!(&before[word..], b"move" | b"return" | b"async")
+    matches!(before.last(), None | Some(b'=' | b'&')) || ends_with_keyword(before, &["move", "return", "async"])
 }
 
 /// Sibling arms exclude definite overwrites even when a loop could execute both arms.

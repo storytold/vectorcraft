@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 
-use super::flow::{Callable, Span, arguments, callables, can_run, conditions, receiver, unborrowed};
+use super::flow::{Callable, IN_ORDER, Span, arguments, callables, can_run, conditions, receiver, unborrowed};
 use super::loops::{jump_target, shipped};
 use super::{
     File, Hit, Rule, arm_end, block_arm_end, calls_at, closure_params_end, enclosing_open, int_literal, is_ident, let_pattern_end, match_arm_arrow,
@@ -43,9 +43,6 @@ const FALLBACKS: [&str; 9] =
 
 /// The methods of an iterator that can leave out some of its items.
 const PARTIAL: [&str; 9] = ["filter", "filter_map", "map_while", "nth", "skip", "skip_while", "step_by", "take", "take_while"];
-
-/// The methods of a list or an iterator that give each item itself in its order. A `map` can give another key.
-const IN_ORDER: [&str; 9] = ["as_slice", "by_ref", "cloned", "copied", "enumerate", "inspect", "into_iter", "iter", "peekable"];
 
 /// A param that the code reads: the object it is in ([`object_name`]), and its key as written (a literal with
 /// its quotes, or the name that a loop gives it).
@@ -485,16 +482,29 @@ fn each_checked(file: &File, m: &[u8], ((from, close), key): (Span, usize), read
         return Some(body.is_some_and(|body| key_checked(file, m, body, &head[pattern..], read, runs)));
     }
     let checked = arguments.into_iter().any(|(from, to)| {
-        let from = skip_ws(m, from);
-        let pipe = if m[from..to].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
-        let list = closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|');
-        list.is_some_and(|list| key_checked(file, m, (list + 1, to), &m[pipe + 1..list], read, runs))
+        closure_params(m, (from, to)).is_some_and(|(pipe, list)| key_checked(file, m, (list + 1, to), &m[pipe + 1..list], read, runs))
     });
     checked.then_some(true).or(cut.map(|_| false))
 }
 
-/// The end of the first call after the list at `from..list_end` that leaves out its key at `key`, as `take(0)` does. One
-/// that reads `object` in its argument leaves out the params that were not given, which need no check.
+/// The `|` before and the one after the parameters of the closure that is the argument `m[from..to]`.
+fn closure_params(m: &[u8], (from, to): Span) -> Option<Span> {
+    let from = skip_ws(m, from);
+    let pipe = if m[from..to].starts_with(b"move") { skip_ws(m, from + "move".len()) } else { from };
+    closure_params_end(m, pipe, to).filter(|_| m[pipe] == b'|').map(|list| (pipe, list))
+}
+
+/// Whether the closure that is the argument `m[from..to]` does not use its item: `|_| "big"`.
+fn ignores_item(m: &[u8], (from, to): Span) -> bool {
+    closure_params(m, (from, to)).is_some_and(|(pipe, list)| {
+        let name = m[pipe + 1..list].split(|&c| c == b':').next().unwrap_or_default().trim_ascii();
+        name.starts_with(b"_") && name.iter().all(|&c| is_ident(c))
+    })
+}
+
+/// The end of the first call after the list at `from..list_end` that leaves out its key at `key`, as `take(0)` does, or
+/// that gives something else for each key, as `map(|_| "big")` does. One that reads `object` in its argument leaves out
+/// the params that were not given, which need no check.
 fn leaves_out_key(m: &[u8], (from, list_end): Span, key: usize, object: &str) -> Option<usize> {
     let (at, keys) = (list_end + 1, split_args(m, from + 1, list_end));
     let end = chain(m, at).0;
@@ -504,6 +514,9 @@ fn leaves_out_key(m: &[u8], (from, list_end): Span, key: usize, object: &str) ->
     for (call, name, _) in calls {
         let open = skip_turbofish(m, skip_ws(m, call + name.len()));
         let close = matching(m, open)?;
+        if matches!(name.as_str(), "flat_map" | "map") && ignores_item(m, (open + 1, close)) {
+            return Some(close);
+        }
         let number = std::str::from_utf8(&m[open + 1..close]).ok().and_then(|number| int_literal(number.trim()));
         place = match (place, number) {
             (Some(place), Some(number)) if PARTIAL.contains(&name.as_str()) => match place.after(&name, number) {
@@ -702,6 +715,12 @@ mod tests {
             "    for key in [\"copy\", \"big\"].iter().sorted().take(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    [\"copy\"].iter().filter(|key| known(key)).try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
             "    check_switches(p, [\"copy\"].iter().take(0), C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            // A `map` that gives the same text for each key.
+            "    for key in [\"copy\", \"big\"].into_iter().take(1).map(|_| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"].into_iter().map(move |_key: &str| \"big\") {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().map(|_| \"big\").try_for_each(|key| check(p, key))?;\n    let copy = bool_or(p, \"copy\", false);",
+            // The default arm comes after a bitwise or whose first operand is a raw name.
+            "    let axis = match str_param(p, \"axis\") {\n        Some(\"x\") => r#return | a,\n        None | Some(_) => 3,\n    };",
             // The default arm comes after a closure with two parameters.
             "    let place = match str_param(p, \"axis\") {\n        Some(\"x\") => |a, b| a + b,\n        Some(_) => return Err(bad(C, \"axis\")),\n        None => |a, b| a - b,\n    };",
             "    let place = match str_param(p, \"axis\") {\n        Some(\"x\") => move |a, b| -> Pair<A, B> { pair(a, b) },\n        _ => other,\n    };",
@@ -716,6 +735,7 @@ mod tests {
             "    for row in rows { if let None = str_param(p, \"axis\") { if !strict { continue; } return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             // A condition that can leave out the check of a param that was given.
             "    if strict { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    let _ = strict && { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } true };\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    if strict { note(); } else { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    match mode { Mode::Strict => { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } } _ => {} }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    for row in rows { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
@@ -795,6 +815,9 @@ mod tests {
             "    for key in [\"copy\", \"big\"].iter().rev().skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"big\", \"all\", \"copy\"].iter().step_by(2).skip(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"big\", \"copy\"].iter().nth(1) {\n        switch_or(p, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            // A `map` that gives the key on, and one that checks it.
+            "    for (key, at) in [\"copy\", \"big\"].into_iter().map(|key| (key, 1)) {\n        switch_or(p, key, at, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    [\"copy\"].iter().map(|key| check(p, key)).map(|_| 1).sum::<usize>();\n    let copy = bool_or(p, \"copy\", false);",
             // A check in a block that always runs, or that runs when the param was given or with the read.
             "    { if let None = str_param(p, \"axis\") { return Err(bad(C, \"axis\")); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    for key in [\"axis\", \"mode\"] { if let None = str_param(p, key) { return Err(bad(C, key)); } }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
