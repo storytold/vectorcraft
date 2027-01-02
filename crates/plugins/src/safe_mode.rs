@@ -253,9 +253,10 @@ impl Choice {
         !self.item.has_other_id(item) && self.names.iter().any(|n| n.same(item))
     }
 
-    /// Does turning the plug-in on remove `entry` from a list?
+    /// Does turning the plug-in on remove `entry` from a list? An entry with another id stays, also
+    /// when both plug-ins came from one file.
     fn removes(&self, entry: &Item) -> bool {
-        self.item.same(entry) || self.undoes.iter().any(|i| i.same(entry))
+        self.item.same(entry) || (!self.item.has_other_id(entry) && self.undoes.iter().any(|i| i.same(entry)))
     }
 
     /// Turns the plug-in on (removes every entry for it) or off (adds it unless an entry has it,
@@ -285,9 +286,13 @@ impl Disabled {
     /// the saved list changed or an unsaved choice for the plug-in was the opposite one.
     fn choose(&mut self, item: &Item, enabled: bool) -> bool {
         let earlier: Vec<&Choice> = self.choices().filter(|c| c.covers(item)).collect();
-        let opposite: Vec<&Item> = earlier.iter().rev().take_while(|c| c.enabled != enabled).map(|c| &c.item).collect();
-        let overrides = !opposite.is_empty();
-        let undoes = if enabled { opposite.into_iter().filter(|i| !i.same(item)).cloned().collect() } else { Vec::new() };
+        // The choices turning it off that no later one took back. A file can name several plug-ins,
+        // each with a choice of its own.
+        let taken_back = |i: usize, off: &Item| earlier[i + 1..].iter().any(|c| c.enabled && c.removes(off));
+        let off = earlier.iter().enumerate().filter(|(i, c)| enabled && !c.enabled && !taken_back(*i, &c.item));
+        let off: Vec<&Item> = off.map(|(_, c)| &c.item).collect();
+        let overrides = if enabled { !off.is_empty() } else { earlier.last().is_some_and(|c| c.enabled) };
+        let undoes = off.into_iter().filter(|i| !i.same(item)).cloned().collect();
         // Turned on by its other name before: this name is turned on in the file's list too.
         let other_name = enabled && earlier.last().is_some_and(|c| c.enabled && !c.removes(item));
         let mut names = vec![item.clone()];
@@ -1116,6 +1121,24 @@ mod tests {
         assert!(!set_enabled(&id("z"), true));
         let _ = merge_saved(Some(vec![entry("z"), entry("w")]));
         assert_eq!(disabled(), [id("w")]);
+
+        // The file is turned off and then z alone is turned on: w stays off.
+        set_disabled(vec![entry("z"), entry("w")]);
+        for (item, enabled) in [(id("z"), true), (by_file.clone(), false), (id("z"), true)] {
+            assert!(set_enabled(&item, enabled));
+        }
+        assert_eq!(disabled(), [entry("w")]);
+        let _ = merge_saved(Some(vec![entry("z"), entry("w")]));
+        assert_eq!(disabled(), [entry("w")]);
+
+        // Turning the file on turns z on too, which was turned off by its id before w was turned on.
+        set_disabled(vec![entry("z"), entry("w")]);
+        assert!(set_enabled(&by_file, true));
+        assert!(set_enabled(&id("z"), false));
+        assert!(!set_enabled(&id("w"), true));
+        assert!(set_enabled(&by_file, true));
+        let _ = merge_saved(Some(vec![entry("z"), entry("w")]));
+        assert_eq!(disabled(), []);
     }
 
     #[test]
