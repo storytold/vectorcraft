@@ -507,8 +507,17 @@ impl ClipReach {
     /// outline than that can be off.
     pub(super) fn surrounds(&self, r: Rect, rule: FillRule) -> bool {
         let mut work = usize::MAX;
+        self.surrounds_within(r, rule, &mut work)
+    }
+
+    /// Whether all of `r` lies inside the clipping path by its fill rule `rule`, and further from its
+    /// outline than that can be off. Each line looked at takes one of `work`: `false` when that runs out.
+    pub(super) fn surrounds_within(&self, r: Rect, rule: FillRule, work: &mut usize) -> bool {
+        if *work == 0 || !self.0.bounds.is_some_and(|b| b.contains_rect(r)) {
+            return false;
+        }
         let inside = |winding: i32| if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
-        !self.crosses(r, &mut work) && inside(self.0.winding(r.center(), &mut work))
+        !self.crosses(r, work) && *work > 0 && inside(self.0.winding(r.center(), work)) && *work > 0
     }
 
     /// Whether a line of the outline comes as near `r` as the outlines can be off, or lies in it.
@@ -1946,5 +1955,21 @@ mod tests {
         assert!(ClipReach::new(&twice(1), &mut lines).is_some());
         assert!(lines < 4, "{lines}");
         assert!(ClipReach::new(&twice(1), &mut lines).is_none(), "too few lines are left");
+    }
+
+    /// An area outside the bounds of the clipping path takes no work, and one inside it is not found to lie
+    /// there when the work runs out.
+    #[test]
+    fn a_clipping_path_needs_work_to_show_an_area() {
+        let clip = ClipReach::new(&shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), &mut 100).unwrap();
+        let inside = Rect::new(5.0, 5.0, 15.0, 15.0);
+        assert!(clip.surrounds(inside, FillRule::NonZero));
+
+        let mut work = 6;
+        let outside = Rect::new(25.0, 25.0, 35.0, 35.0);
+        assert!(!clip.surrounds_within(outside, FillRule::NonZero, &mut work));
+        assert_eq!(work, 6);
+        assert!(!clip.surrounds_within(inside, FillRule::NonZero, &mut work));
+        assert_eq!(work, 0);
     }
 }

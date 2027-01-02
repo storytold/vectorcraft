@@ -626,6 +626,19 @@ mod tests {
         assert_eq!(wraps(&group), [(NEAR, [0, 100, 100, 200])]);
         assert_eq!(starts(&s, t), [106]);
 
+        // A group of a wrap object and two opaque objects apart from it, which overlap and stay whole.
+        let (mut s, t) = page();
+        let wrapped = rectangle(&mut s, [0, 100, 100, 100], "#336699", true, Some(NEAR));
+        let lower = rectangle(&mut s, [0, 250, 60, 30], "#cc3300", false, None);
+        let upper = rectangle(&mut s, [30, 260, 60, 30], "#33cc00", false, None);
+        run(&mut s, "select.set", json!({"ids": [wrapped, lower, upper]}));
+        let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+        let made = run(&mut s, "object.flattenTransparency", json!({"ids": [group]}));
+        assert_eq!((&made["vector"], &made["rasterized"]), (&json!(3), &json!(0)));
+        let group = node(&s, made["ids"][0].as_u64().unwrap());
+        assert_eq!(wraps(&group), [(NEAR, [0, 100, 100, 200])]);
+        assert_eq!(starts(&s, t), [106]);
+
         // A wrap object in a group with an effect, which becomes one image.
         let (mut s, t) = page();
         let wrapped = rectangle(&mut s, [0, 100, 100, 100], "#336699", false, Some(NEAR));

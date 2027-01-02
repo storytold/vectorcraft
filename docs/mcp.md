@@ -15392,8 +15392,27 @@ opacity mask, a brush or a line of type, or with effects, paint or text wrap opt
 in it that it changes. It also counts in a symbol that a 3D effect maps onto a surface. Art at 0% opacity in a placed document counts as other see-through art there does. An object with text wrap options in
 a group counts too, and so does art in a group with those options. Guides in `ids` are left alone, and
 the command fails when `ids` holds nothing but guides, hidden objects and locked objects. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
-white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
+white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus an image of each separate area where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
+Areas share one image when their images would overlap, with the pixel or so that each image reaches past its area. A group
+has at most 256 images, and fewer when it has more than 16,384 shapes. Areas that lie near each other share an image when
+there would be more.
+An opaque object of the group can keep its outline, its paint and its place among the regions when no transparency above it
+touches it. It is a path without effects or an opacity mask whose fills together give one opaque flat color or gradient.
+At least one of these fills is 100% opaque and in Normal blend mode, and so are the path and the groups around it.
+Objects that touch each other where one clipping path cuts them are divided into regions, so the edge along that path
+looks as before. When regions can't be worked out with them, those objects keep their outlines too. Objects keep their
+outlines in a group that holds such an object apart from all transparency, that needs an image, or that has more shapes
+or regions than the balance allows. With a `balance` of 100 or `clipComplexRegions`, the threshold is 4,096 shapes.
+An object that a clipping path cuts, or that has an even-odd fill and is no rectangle, needs path operations for its own
+outline. The objects of a group share a limit of 2,097,152 path anchors for these operations. An object that would go past
+what is left of the limit, or whose operation fails, is divided into regions, also when no transparency touches it.
+The solid fills of a path count as one shape, together with its linear or radial gradient fill when it has only one.
+Each other fill and each stroke that paints is a shape of its own, as is a shape that leaves text wrap geometry or
+erases art.
+In other groups, in a block of type, and in a group where it takes too much work to find out which objects touch,
+opaque objects are divided into regions as well. The whole group can become one image, with the opaque objects apart from
+its transparency, when the area of an image can't be cut out of the outline of an opaque object under it.
 A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
 gradient instead: same geometry, with stops of the colors the art shows along it. Colors are checked at sample points
 along each span, and stops are added until the sampled colors are within 1/255 of the art's, color weighted by alpha.
@@ -15417,8 +15436,8 @@ ink's name. The rest is VectorCraft's own rule. Those files and jobs keep the sp
 discard overprints too, and with `overprints: "simulate"` the colors are process inks. The colors are also process inks,
 with a warning, where a region holds two spot inks and there is no such image to draw it in, where an RGB document, or a
 PDF whose colors are converted to RGB, mixes a spot ink with other colors, where a spot ink takes part in a blend mode other than Normal, Multiply, Darken or Color Burn or in a
-gradient mixed around the hue wheel, and in these images: the one that `object.flattenTransparency` itself makes, those
-with more than 28 spot inks, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
+gradient mixed around the hue wheel, and in these images: those that `object.flattenTransparency` itself makes, those
+where more than 28 spot inks print or whose objects use more than 128, those of PostScript Level 2 and of a PDF whose colors are converted to RGB, those with a
 placed document whose file has raster effects, when it is scaled or turned, its file has other raster effects settings
 than the document, or a symbol, type or a document placed in it shows it, those with placed documents that make too many
 objects, and those with raster effects while `preserveSpotColors` of `document.rasterEffectsSettings` is off or its color model is not the
@@ -15429,15 +15448,16 @@ the image has a color profile of its own, has plates that can't be read, holds m
 takes more than 2 GB (512 MB in the web app) at one byte a pixel for each ink it is written in. An image that can't be
 decoded at all is left out with the warning for that alone. An image in the art of an opacity mask is written in its
 composite colors, whose brightness masks, without a warning.
-A region and the image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
-the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and the
-image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of the image, on an
+A region and an image extend up to 1 pt under the opaque regions painted over them, which covers the pixels along
+the edges they share in viewers that antialias. A region stops 0.25 pt inside the outer edge of those over it, and an
+image stops one of its pixels inside when that is more. Where two objects meet inside a pixel of an image, on an
 edge it shares with an opaque region, the pixel holds none of the paper that antialiasing each of them leaves.
 Where nothing is extended, such a viewer can still draw a light line along a shared edge. Nothing is extended under
-regions that overprint or keep alpha, into that margin, or from one line of type under another. With
-`clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
-area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the
-output limits over the larger area, or when the group is so complex that the work limit for it is reached.
+regions that overprint or keep alpha, into that margin, or from one line of type under another. An image ends at the
+edge of a region that keeps alpha. An opaque object that keeps its outline is not extended, and nothing is extended
+under it. With `clipComplexRegions: false`, an image is extended only when no region beside it overprints or keeps
+alpha. An area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would
+exceed the output limits over the larger area, or when the group is so complex that the work limit for it is reached.
 A placed document flattens as the art it shows. A fill or stroke of its own is not drawn, so it does not change the flat
 art. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
@@ -15580,8 +15600,11 @@ Flattener Preview counts such an image among the transparent objects. After Flat
 opaque, the canvas still shows the art below its white pixels while Overprint Preview is off, as it did before;
 Overprint Preview, Separations Preview, printing and exports, PNG and other raster exports included, draw it opaque. An image that would be larger than 64 million pixels or longer than
 32,768 pixels a side at `lineArtPpi` or `gradientPpi` is made at the highest resolution that fits, so a long area is
-rasterized whole. `balance: 0` rasterizes everything; lower balances rasterize groups
-that split into many regions. For art it flattens and art it keeps as an object with `strokesToOutlines` on,
+rasterized whole. When a group becomes several images, they have at most 64 million pixels together. `balance: 0` rasterizes everything.
+With any other balance below 100, transparent objects whose bounds meet, directly or through others, make one area, and
+an area that splits the art into more than 10^(`balance` / 20) regions (5,623 with a `balance` of 75) becomes an image.
+So does an area whose regions can't be worked out. With `clipComplexRegions`, and in a group with objects that type runs
+around, the whole group becomes one image then. For art it flattens and art it keeps as an object with `strokesToOutlines` on,
 the command retries failed outlines without 0% opacity stroke rows that have no visible effects, provided
 the object has no visible effect of its own or visible plug-in effect on a visible fill or stroke.
 It does not retry when a visible fill has an Outline Stroke effect and leaving the rows out would change the
@@ -17452,7 +17475,7 @@ the group around it without it, and exports that flatten transparency leave it o
 A layer whose art paints nothing is not counted, with transparency of its own or without: the objects in it are. The report takes a layer in
 `ids` as `object.flattenTransparency` does. A report on `ids` can include the art of template
 layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
-complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
+complex regions (areas that the raster/vector balance turns into images, and areas whose regions can't be worked out), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
 `id`. Generated Repeat copies include bounds alone. For `transparentObjects` and `allAffected`, a clipping layer that
 flattens with the paint of its clipping path is one object, with the `id` of the layer. `outlinedStrokes`,
