@@ -618,13 +618,9 @@ pub fn blends_inks_together(n: &Node) -> bool {
         ap.fill().is_some_and(|f| f.visible && f.opacity > 0.0 && effects(&f.effects))
             || ap.stroke().is_some_and(|s| s.visible && s.opacity > 0.0 && effects(&s.effects))
     };
-    let type_path = match &n.kind {
-        NodeKind::Text(t) => t.type_path_paint.as_deref(),
-        _ => None,
-    };
     mixes(n.blend)
         || appearance(&n.appearance)
-        || type_path.is_some_and(appearance)
+        || n.type_path_shape().is_some_and(|frame| appearance(&frame.appearance))
         || matches!(n.kind, NodeKind::SymbolInstance { .. }) && instance_effects()
 }
 
@@ -907,6 +903,15 @@ mod tests {
             }));
         }
 
+        fn text_with_frame_shadow(n: &mut Node, kind: crate::TextKind) {
+            let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Ink", crate::CharStyle::default());
+            text.kind = kind;
+            let mut paint = differing_square(2).appearance.into_inner();
+            paint.effects.push(shadow("hue"));
+            text.type_path_paint = Some(Box::new(paint));
+            *n = Node::new(n.id, NodeKind::Text(Box::new(text)));
+        }
+
         type Change = fn(&mut Node);
         let cases: [(&str, bool, Change); _] = [
             ("separable modes", false, |_| {}),
@@ -950,13 +955,11 @@ mod tests {
                 art.blend = BlendMode::Color;
                 n.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(art, true)));
             }),
-            ("a type path", true, |n| {
-                let mut text = crate::TextObject::point(craft_geom::Point::ZERO, "Ink", crate::CharStyle::default());
-                let mut paint = differing_square(2).appearance.into_inner();
-                paint.effects.push(shadow("hue"));
-                text.type_path_paint = Some(Box::new(paint));
-                *n = Node::new(NodeId(3), NodeKind::Text(Box::new(text)));
+            ("an area text frame", true, |n| {
+                let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 60.0, 30.0));
+                text_with_frame_shadow(n, crate::TextKind::Area { frame });
             }),
+            ("stored frame paint on point text", false, |n| text_with_frame_shadow(n, crate::TextKind::Point)),
         ];
         for (what, together, change) in cases {
             let mut n = differing_square(1);

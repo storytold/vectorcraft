@@ -10,7 +10,7 @@ use vectorcraft_doc::cmyk::has_cmyk_alpha;
 use vectorcraft_doc::inks::visit_node_colors;
 use vectorcraft_doc::overprint::{DiscardWhite, any_overprints};
 use vectorcraft_doc::swatches::node_paints;
-use vectorcraft_doc::{AppearanceItem, BrushPlate, ColorMode, Document, ImageBlob, Node, NotCmyk, bilevel_coverage, cancel};
+use vectorcraft_doc::{AppearanceItem, BrushPlate, ColorMode, Document, FILE_FONT_MIME, ImageBlob, Node, NotCmyk, bilevel_coverage, cancel};
 
 use super::{
     MaskArt, MaskBrushes, PlateColors, PrintSettings, Separator, holds_mask, keep_brush_paints, keep_colorized_pixels, keep_mask_pixels,
@@ -67,9 +67,9 @@ impl ProcessPage {
         for (key, art) in placed {
             d.set_placed_art(&key, art);
         }
-        for blob in d.images.values_mut() {
+        for (key, blob) in &mut d.images {
             cancel::check().map_err(|_| PdfError::Cancelled)?;
-            if !take_amounts(&separator, blob) {
+            if !take_amounts(&separator, key, blob) {
                 return Ok(None);
             }
         }
@@ -181,7 +181,7 @@ fn share_flattening(separator: &Separator<'_>, brushes: &MaskBrushes, placed: &[
     let separates_rgb = colors.cms.rgb_is_srgb() && !colors.cms.cmyk_is_device();
     let alike =
         |blob: &ImageBlob| !blob.is_separated() && !blob.is_psd_separated() && !has_cmyk_alpha(&blob.bytes) && (blob.is_cmyk() || separates_rgb);
-    if !doc.images.values().all(alike) {
+    if !doc.images.iter().all(|(key, blob)| holds_no_pixels(doc, key, blob) || alike(blob)) {
         return false;
     }
     let own_plate = |name: &str| colors.has_plate(doc, name);
@@ -198,11 +198,20 @@ fn share_flattening(separator: &Separator<'_>, brushes: &MaskBrushes, placed: &[
     same
 }
 
-/// Give image `blob` of the page the ink amounts that the process plates print of it. An RGB image stays as it
-/// is when it has partly transparent pixels, with which flattening composites all of it, and when it doesn't
-/// decode. False when the image can't hold the amounts: a CMYK image that doesn't decode, one with too many
-/// pixels, and an RGB image that flattening can leave as it is in part and whose other pixels are fully clear.
-fn take_amounts(separator: &Separator<'_>, blob: &mut ImageBlob) -> bool {
+/// Whether entry `key` of the images of `doc` is a file without pixels that the art draws: the source of a
+/// placed document, which draws its art and not a saved preview, or a font.
+fn holds_no_pixels(doc: &Document, key: &str, blob: &ImageBlob) -> bool {
+    blob.mime == FILE_FONT_MIME || (doc.prepared_placement(key) && !doc.is_placed_preview(key))
+}
+
+/// Gives image `blob` the ink amounts that the process plates print. A file without pixels keeps its bytes.
+/// An RGB image keeps its bytes when it fails to decode or has partly transparent pixels that cause
+/// flattening to composite the whole image. Returns false for a CMYK image that fails to decode, an image
+/// with too many pixels, or an RGB image with fully clear pixels that flattening can leave partly intact.
+fn take_amounts(separator: &Separator<'_>, key: &str, blob: &mut ImageBlob) -> bool {
+    if holds_no_pixels(separator.doc, key, blob) {
+        return true;
+    }
     let printed = if !blob.is_cmyk() {
         let inks = |c: Color| {
             let [c, m, y, k] = separator.colors.process_inks(&c);
@@ -559,8 +568,44 @@ mod tests {
         // A page converts RGB pixels from sRGB with the profile of its CMYK space.
         printer.color.profile = cms::DEVICE_CMYK.into();
         assert_eq!(sharing(&alike, &printer), without(&["an opacity mask", "an RGB image", "a see-through RGB image"]));
+
+        let mut d = document();
+        let key = "placed-square";
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect x="10" y="10" width="20" height="20" fill="cyan"/></svg>"#;
+        let blob = ImageBlob::new("image/svg+xml", svg.to_vec());
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("square.svg"),
+            key: key.into(),
+            bounding: false,
+            page_box: vectorcraft_doc::PageBox::Crop,
+            width: 40.0,
+            height: 40.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut source = document();
+        let art = square(&mut source, Paint::solid(CYAN));
+        d.keep_placed_read(&placed, blob.bytes.clone(), (source, art, Rect::new(0.0, 0.0, 40.0, 40.0)));
+        d.images.insert(key.into(), blob);
+        d.images.insert("font".into(), ImageBlob::new(FILE_FONT_MIME, vec![0]));
+        let _reads = d.use_prepared_placed_reads();
+        d.mount_placed_resources([placed.clone()]);
+        let n = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+        add(&mut d, n);
+        d.placed_as_groups_awaiting_faces();
+        assert!(!d.has_placed());
+        assert_eq!(d.images.len(), 2);
+        let check_placed = |set: &PrintSettings| {
+            let page = ProcessPage::of(&d, set).unwrap().unwrap();
+            assert_eq!(page.art().images, d.images);
+        };
+        check_placed(&printer);
+
         let wide = Cms::new(&ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
-        let shared = cms::with_active(Arc::new(wide), || sharing(&alike, &set));
+        let shared = cms::with_active(Arc::new(wide), || {
+            check_placed(&set);
+            sharing(&alike, &set)
+        });
         assert_eq!(shared, without(&["an RGB image", "a see-through RGB image"]));
     }
 
