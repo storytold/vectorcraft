@@ -1364,6 +1364,36 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             })
         }
 
+        // A paired group makes each member with Lerp::step, which sets
+        // visible=true even for hidden keys. Charge the additional drawn art
+        // of those members, but keep hidden handling for ordinary copies.
+        fn hidden_blend_members(&mut self, a: &'a Node, b: &'a Node, depth: usize, placement: Placement, draw: Draw, cost: &mut Cost) -> Option<()> {
+            if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+                return None;
+            }
+            let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) else { return Some(()) };
+            for (left, right) in pairs {
+                for (member, key) in [(left, a), (right, b)] {
+                    if let Some(member) = member
+                        && !member.visible
+                        && !std::ptr::eq(member, key)
+                    {
+                        // The structural visits (including transformed linked
+                        // masks) were charged already. Only the difference
+                        // between a hidden and a drawn member is added.
+                        let hidden = self.node(member, depth + 1, placement, Draw { shown: false, ..draw })?;
+                        let drawn = self.node(member, depth + 1, placement, draw)?;
+                        cost.own = self.add(cost.own, drawn.own.checked_sub(hidden.own)?)?;
+                        cost.expanded = self.add(cost.expanded, drawn.expanded.checked_sub(hidden.expanded)?)?;
+                    }
+                }
+                if let (Some(left), Some(right)) = (left, right) {
+                    self.hidden_blend_members(left, right, depth + 1, placement, draw, cost)?;
+                }
+            }
+            Some(())
+        }
+
         fn blend_copies(
             &mut self,
             children: &'a [Arc<Node>],
@@ -1400,8 +1430,10 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                 let copied_draw = Draw { recolored, ..draw.copy() };
                 let a = self.node(&pair[0], depth + 1, copied, copied_draw)?;
                 let b = self.node(&pair[1], depth + 1, copied, copied_draw)?;
-                total.own = self.add(total.own, self.add(a.own, b.own)?.checked_mul(steps)?)?;
-                total.expanded = self.add(total.expanded, self.add(a.expanded, b.expanded)?.checked_mul(steps)?)?;
+                let mut step = Cost { own: self.add(a.own, b.own)?, expanded: self.add(a.expanded, b.expanded)? };
+                self.hidden_blend_members(&pair[0], &pair[1], depth + 1, copied, copied_draw, &mut step)?;
+                total.own = self.add(total.own, step.own.checked_mul(steps)?)?;
+                total.expanded = self.add(total.expanded, step.expanded.checked_mul(steps)?)?;
             }
             Some(())
         }
@@ -2633,6 +2665,51 @@ mod flatten_budget_tests {
         // A bound for a step's scale, unlike its exact transform, does not
         // bound the number of Repeater instances at the unstretched shape.
         assert!(flatten_work(&d, &images, 20 + 8 * (original + grown)).is_none());
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_hidden_paired_members_that_blends_draw() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let path = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10., 10., 20., 20.)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+        );
+        symbol(&mut d, "hidden", path);
+        let mut key = |x| {
+            let mut hidden = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "hidden".into(), xf: Affine::translate((x, 0.)) });
+            hidden.visible = false;
+            let inner = Node::group(d.alloc_id(), vec![Arc::new(hidden)]);
+            Arc::new(Node::group(d.alloc_id(), vec![Arc::new(inner)]))
+        };
+        let keys = vec![key(0.), key(5.)];
+        let step = vectorcraft_doc::blend::lerp_node(&keys[0], &keys[1], 0.5);
+        let mut visible = 0;
+        step.walk(&mut |n| {
+            if n.visible && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                visible += 1;
+            }
+        });
+        assert_eq!(visible, 1, "a paired hidden instance is shown in the step");
+        let blend = Node::new(
+            d.alloc_id(),
+            NodeKind::Blend { children: keys, spec: Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() }) },
+        );
+        d.insert(Some(layer), 0, blend).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 1, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        // Nine structural visits, two steps with six key objects each, and
+        // two symbol-art visits in each step's conservative allowance.
+        assert!(flatten_work(&d, &images, 21).is_none());
+        assert_eq!(flatten_work(&d, &images, 25), Some((25, false)));
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(25, 10_000)).unwrap();
     }
 
     #[test]
