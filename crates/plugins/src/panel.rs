@@ -12,7 +12,7 @@
 use serde_json::{Value, json};
 
 use crate::objects::declined;
-use crate::{Error, Kind, Plugin, Result};
+use crate::{Error, InputKind, Kind, Plugin, Result};
 
 /// Largest state a panel keeps between its events, in bytes of JSON.
 pub const MAX_STATE: usize = 4 << 20;
@@ -199,7 +199,8 @@ pub struct Given<'a> {
     /// The panel's fields as they are, by field id.
     pub values: &'a Value,
     /// The document and the ids of the selected objects (`None` without a document, or without
-    /// `doc.read`): the panel is given their paths and compound paths as a filter is given them
+    /// `doc.read`): the panel is given their paths and compound paths, and the objects of the kinds
+    /// its manifest's `inputs` lists, as a filter is given them
     /// ([`crate::objects::encode_input_picked`]), within what is left of its input allowance.
     pub objects: Option<(&'a vectorcraft_doc::Document, &'a [vectorcraft_doc::NodeId])>,
     /// The document's selection, whose picked anchors and segments the objects come with.
@@ -237,21 +238,21 @@ pub fn run(plugin: &Plugin, given: Given) -> Result<Answer> {
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
     // The input and the parameters may use half the plug-in's memory together, as a filter's do.
     let capacity = (plugin.limits().max_memory_bytes / 2).min(i32::MAX as usize).saturating_sub(params.len());
-    let input = input(&given, capacity)?;
+    let input = input(&given, &m.input_kinds(), capacity)?;
     decode(&plugin.run(&input, &params)?)
 }
 
 /// The input of panel event `given`: `{"event", "state", "values", "objects"}`, its objects
 /// written one at a time within `capacity` bytes of input in all. A selection past that is a
 /// [`Error::Limit`], before the rest of it is written.
-fn input(given: &Given, capacity: usize) -> Result<Vec<u8>> {
+fn input(given: &Given, kinds: &[InputKind], capacity: usize) -> Result<Vec<u8>> {
     let head = json!({"event": given.event.to_json(), "state": given.state, "values": given.values});
     let mut input = serde_json::to_vec(&head).map_err(|e| Error::Params(e.to_string()))?;
     // The encoder counts 14 bytes for `{"objects":[]}`; written into the input in place of its
     // closing `}`, the list and `,"objects":` add 13 to it.
     let room = capacity.saturating_sub(input.len()).saturating_add(1);
     let objects = match given.objects {
-        Some((doc, ids)) => crate::objects::encode_input_picked(doc, ids, &[], given.selection, room)?.0,
+        Some((doc, ids)) => crate::objects::encode_input_picked(doc, ids, kinds, given.selection, room)?.0,
         None => b"{\"objects\":[]}".to_vec(),
     };
     // `{"objects":[…]}` becomes the last member of the input.
@@ -457,15 +458,15 @@ mod tests {
             .collect();
         let (event, state, values) = (Event::Open, json!({"k": 1}), json!({"width": 40}));
         let given = Given { event: &event, state: &state, values: &values, objects: Some((&d, &ids)), selection: None, document_data: Value::Null };
-        let whole = input(&given, usize::MAX).unwrap();
+        let whole = input(&given, &[], usize::MAX).unwrap();
         let v: Value = serde_json::from_slice(&whole).unwrap();
         assert_eq!((&v["event"], &v["state"], &v["values"]), (&json!({"type": "open"}), &state, &values));
         assert_eq!(v["objects"].as_array().map(Vec::len), Some(20), "{v}");
-        assert_eq!(input(&given, whole.len()).unwrap(), whole, "an input that just fits is whole");
-        let short = input(&given, whole.len() - 1);
+        assert_eq!(input(&given, &[], whole.len()).unwrap(), whole, "an input that just fits is whole");
+        let short = input(&given, &[], whole.len() - 1);
         assert!(matches!(short, Err(Error::Limit(_))), "{short:?}");
         let none = Given { objects: None, ..given };
-        let v: Value = serde_json::from_slice(&input(&none, usize::MAX).unwrap()).unwrap();
+        let v: Value = serde_json::from_slice(&input(&none, &[], usize::MAX).unwrap()).unwrap();
         assert_eq!(v["objects"], json!([]));
     }
 }

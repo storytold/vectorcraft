@@ -8,7 +8,7 @@ use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
     self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, FILES_API, HOVER_API, IMPORT_PARTS_API, INPUTS_API, OUTPUT_KINDS_API,
-    PROGRESS_API, Permission, SCOPE_API, TOOL_API, TOOL_ICON_API, WRITES_API,
+    PANEL_INPUTS_API, PROGRESS_API, Permission, SCOPE_API, TOOL_API, TOOL_ICON_API, WRITES_API,
 };
 use crate::picked::MAX_FILES;
 use crate::translations::Translations;
@@ -287,9 +287,10 @@ impl Kind {
     }
 }
 
-/// A kind of object a filter may ask to be given besides paths and compound paths (its manifest's
-/// `inputs`, plug-in API level 2). The filter reads these objects and returns each one as it was
-/// given: it can't change or delete them ([`crate::objects::decode_output_with`]).
+/// A kind of object a filter or a panel may ask to be given besides paths and compound paths (its
+/// manifest's `inputs`, plug-in API level 2, or 11 for a panel). A filter reads these objects and
+/// returns each one as it was given: it can't change or delete them
+/// ([`crate::objects::decode_output_with`]). A panel only reads them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputKind {
     /// Point, area and path type: its text runs with their character attributes, and its
@@ -805,9 +806,10 @@ pub struct Manifest {
     /// installed. Left out, it gets the ones its kind implies ([`Permission::implied`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Vec<String>>,
-    /// The kinds of object a filter asks to be given besides paths and compound paths, by
-    /// [`InputKind::name`]: only a filter at `api` 2 or later whose `permissions` list `doc.read`
-    /// lists them. Left out or empty, it is given paths and compound paths alone.
+    /// The kinds of object a filter or a panel asks to be given besides paths and compound paths, by
+    /// [`InputKind::name`]: only a filter at `api` 2 or later, or a panel at [`PANEL_INPUTS_API`] or
+    /// later, whose `permissions` list `doc.read` lists them. Left out or empty, it is given paths
+    /// and compound paths alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "input_names")]
     pub inputs: Vec<String>,
     /// The objects a filter reads without explicit `ids`. A non-selection scope needs
@@ -1291,16 +1293,19 @@ impl Manifest {
         Ok(())
     }
 
-    /// `inputs` names each [`InputKind`] at most once, and only a filter at `api` 2 or later lists
-    /// any, with a `permissions` list that holds `doc.read`: installing it then asks the user to
+    /// `inputs` names each [`InputKind`] at most once, and only a filter at `api` 2 or later, or a
+    /// panel at [`PANEL_INPUTS_API`] or later, lists any, with a `permissions` list that holds
+    /// `doc.read`: installing it then asks the user to
     /// grant them ([`Manifest::asks_permissions`]).
     fn validate_inputs(&self) -> Result<()> {
         if self.inputs.is_empty() {
             return Ok(());
         }
-        if self.kind != Kind::Filter {
-            return Err(Error::Manifest("only a filter declares `inputs`".into()));
-        }
+        let level = match self.kind {
+            Kind::Filter => INPUTS_API,
+            Kind::Panel => PANEL_INPUTS_API,
+            _ => return Err(Error::Manifest("only a filter or a panel declares `inputs`".into())),
+        };
         for (i, name) in self.inputs.iter().enumerate() {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if InputKind::parse(name).is_none() {
@@ -1310,8 +1315,8 @@ impl Manifest {
                 return Err(Error::Manifest(format!("`inputs` lists `{shown}` twice")));
             }
         }
-        if self.api < INPUTS_API {
-            return Err(Error::Manifest("`inputs` needs `api` 2 or later".into()));
+        if self.api < level {
+            return Err(Error::Manifest(format!("`inputs` needs `api` {level} or later")));
         }
         if !self.permissions.as_ref().is_some_and(|p| p.iter().any(|n| n == Permission::DocRead.name())) {
             return Err(Error::Manifest("`inputs` needs the permission `doc.read`".into()));
@@ -2456,7 +2461,7 @@ mod tests {
             (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),
             (json!({"events": ["selection.changed"]}), "`events` needs the permission `events`"),
             (json!({"panelEvents": ["selection"]}), "only a panel declares `panelEvents`"),
-            (json!({"inputs": ["type"]}), "only a filter declares `inputs`"),
+            (json!({"inputs": ["type"]}), "only a filter or a panel declares `inputs`"),
             (json!({"writes": ["type"]}), "only a filter declares `writes`"),
             (json!({"extensions": ["plt"]}), "extensions"),
             (json!({"place": true}), "`place` is only for an importer"),
@@ -2639,8 +2644,16 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":2,"permissions":["doc.write"],"inputs":["type"]}"#, "needs the permission `doc.read`"),
             (r#"{"id":"a","name":"x","kind":"filter","api":2,"inputs":["type"]}"#, "`inputs` needs the permission `doc.read`"),
             (r#"{"id":"a","name":"x","kind":"filter","api":2,"permissions":[],"inputs":["image"]}"#, "`inputs` needs the permission `doc.read`"),
-            (r#"{"id":"a","name":"x","kind":"effect","api":2,"inputs":["type"]}"#, "only a filter declares `inputs`"),
-            (r#"{"id":"a","name":"x","kind":"exporter","extensions":["plt"],"api":2,"inputs":["image"]}"#, "only a filter declares `inputs`"),
+            (r#"{"id":"a","name":"x","kind":"panel","api":10,"permissions":["ui.panel","doc.read"],"inputs":["type"]}"#, "`inputs` needs `api` 11"),
+            (
+                r#"{"id":"a","name":"x","kind":"panel","api":11,"permissions":["ui.panel"],"inputs":["type"]}"#,
+                "`inputs` needs the permission `doc.read`",
+            ),
+            (r#"{"id":"a","name":"x","kind":"effect","api":2,"inputs":["type"]}"#, "only a filter or a panel declares `inputs`"),
+            (
+                r#"{"id":"a","name":"x","kind":"exporter","extensions":["plt"],"api":2,"inputs":["image"]}"#,
+                "only a filter or a panel declares `inputs`",
+            ),
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");

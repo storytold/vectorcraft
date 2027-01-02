@@ -157,6 +157,36 @@ fn a_panel_without_doc_read_is_given_no_objects() {
     assert!(click(&mut s, "test.sees").is_err(), "with doc.read it is given the selected rectangle");
 }
 
+/// A panel that lists `inputs` is given the selected objects of those kinds to read; any other panel
+/// is given none of them.
+#[test]
+fn a_panel_is_given_the_type_images_and_symbol_instances_it_asks_for() {
+    let mut s = session();
+    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+    let symbol = s.doc().unwrap().selection.objects[0].0;
+    let text = s.execute("text.create", &json!({"x": 10, "y": 150, "text": "Callout"})).unwrap()["id"].as_u64().unwrap();
+    let png = vectorcraft_engine::cmd::fileio::encode(&s.doc().unwrap().doc, "png", &json!({})).unwrap();
+    s.execute("file.place", &json!({"name": "red.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [200, 100]})).unwrap();
+    let placed = s.doc().unwrap().selection.objects[0].0;
+    let asking = |inputs: &str| {
+        format!(r#"{{"id":"test.reads","name":"Reads","kind":"panel","api":11,"permissions":["ui.panel","doc.read"],"inputs":{inputs}}}"#)
+    };
+    let grant = r#"["ui.panel","doc.read"]"#;
+    for (kind, id) in [("type", text), ("image", placed), ("symbolInstance", symbol)] {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        try_install(&mut s, &tpl::when_given(&asking("[]"), Given::Input, r#""objects":[]"#, r#"{"panel":{}}"#), grant).unwrap();
+        let r = click(&mut s, "test.reads");
+        assert!(r.is_ok(), "a panel without inputs was given the {kind}: {r:?}");
+        let needle = format!(r#""type":"{kind}""#);
+        try_install(&mut s, &tpl::when_given(&asking(&format!(r#"["{kind}"]"#)), Given::Input, &needle, r#"{"panel":{}}"#), grant).unwrap();
+        let r = click(&mut s, "test.reads");
+        assert!(r.is_ok(), "the panel was not given the {kind}: {r:?}");
+    }
+    // The selected instance is not one of the kinds this panel asks for.
+    try_install(&mut s, &tpl::when_given(&asking(r#"["type","image"]"#), Given::Input, r#""objects":[]"#, r#"{"panel":{}}"#), grant).unwrap();
+    click(&mut s, "test.reads").unwrap();
+}
+
 /// A file picked in the panel comes with its name and its bytes, as plain base64, never its folder;
 /// bytes that aren't base64, or more than a panel takes, are refused before the plug-in runs.
 #[test]

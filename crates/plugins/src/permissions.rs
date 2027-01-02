@@ -28,8 +28,12 @@ use crate::{Error, Kind, Result};
 /// files a person picks for a run ([`FILES_API`]); level 9 adds explicit deletion of typed filter
 /// inputs ([`DELETE_INPUTS_API`]); level 10 adds a tool's hover events ([`HOVER_API`]), its
 /// transforms of the whole selection ([`TRANSFORM_API`]) and the icon it draws itself
-/// ([`TOOL_ICON_API`]), and an importer's `readsParts` ([`IMPORT_PARTS_API`]).
-pub const API_LEVEL: u32 = 10;
+/// ([`TOOL_ICON_API`]), and an importer's `readsParts` ([`IMPORT_PARTS_API`]); level 11 adds a
+/// panel's `inputs` ([`PANEL_INPUTS_API`]).
+pub const API_LEVEL: u32 = 11;
+
+/// The API level that adds a panel's `inputs` ([`crate::InputKind`]).
+pub const PANEL_INPUTS_API: u32 = 11;
 
 /// The API level that adds a tool's `iconSvg` ([`crate::tool_icon`]). Earlier hosts ignore the key
 /// in a manifest whose `api` they implement, and show the tool's named icon.
