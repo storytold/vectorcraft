@@ -287,7 +287,7 @@ impl PageFontBindings {
         if unused.is_empty() {
             return;
         }
-        for root in document_art(doc) {
+        for root in doc.art_roots() {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
                 if let NodeKind::Text(t) = &n.kind
                     && let Some(fonts) = &t.file_fonts
@@ -329,7 +329,7 @@ impl PageFonts {
                 }
             }
         };
-        for root in document_art(page) {
+        for root in page.art_roots() {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut visit);
         }
         Self { fonts: unambiguous_fonts(faces) }
@@ -349,13 +349,13 @@ impl PageFonts {
         }
         let db = FontDb::global();
         let fonts = carried.into_iter().filter_map(|name| unavailable_font_style(db, super::text::without_subset_tag(name))).collect::<HashSet<_>>();
-        !fonts.is_empty() && document_art(doc).any(|root| visit(root, &fonts))
+        !fonts.is_empty() && doc.art_roots().any(|root| visit(root, &fonts))
     }
 
     /// Does any font group in `doc` contain nonempty text, including whitespace, that a
     /// recovered subset can cover? Inline graphics do not count as text.
     pub fn can_bind_to(&self, doc: &Document) -> bool {
-        !self.fonts.is_empty() && document_art(doc).any(|root| self.wants(root, true))
+        !self.fonts.is_empty() && doc.art_roots().any(|root| self.wants(root, true))
     }
 
     /// Give the type of `doc` (read from the same file's editing data) whose runs are set in a font
@@ -371,17 +371,14 @@ impl PageFonts {
         if self.fonts.is_empty() {
             return;
         }
-        let Document { layers, symbols, graph_designs, patterns, images, .. } = doc;
-        let roots = layers
-            .iter_mut()
-            .chain(symbols.iter_mut().map(|s| &mut s.art))
-            .chain(graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(patterns.iter_mut().flat_map(|p| &mut p.art));
-        for root in roots {
+        // The fonts go among the images while the art changes.
+        let mut images = std::mem::take(&mut doc.images);
+        for root in doc.art_roots_mut() {
             if self.wants(root, false) {
-                self.keep_node(Arc::make_mut(root), images, bindings);
+                self.keep_node(Arc::make_mut(root), &mut images, bindings);
             }
         }
+        doc.images = images;
     }
 
     /// Does `n` or its contents have type that can use a recovered font? With `require_text`,
@@ -484,22 +481,13 @@ pub(crate) fn remeasure(t: &mut TextObject) {
     t.cache_fit(lay.fit_scale);
 }
 
-/// The art of `doc`: its layers, and the art of its symbols, graph designs and patterns.
-pub(super) fn document_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
-    doc.layers
-        .iter()
-        .chain(doc.symbols.iter().map(|s| &s.art))
-        .chain(doc.graph_designs.iter().map(|g| &g.art))
-        .chain(doc.patterns.iter().flat_map(|p| &p.art))
-}
-
 /// Store among `doc`'s images the fonts `page` carries that the type copied from it into `doc`
 /// names, under the page's keys, or under new keys (which the type is then pointed at) where
 /// `doc` holds other bytes under them.
 pub(super) fn keep_copied_page_fonts(doc: &mut Document, page: Option<&Document>) {
     let Some(page) = page.filter(|p| p.images.values().any(|blob| blob.mime == FILE_FONT_MIME)) else { return };
     let mut keys = BTreeSet::new();
-    for root in document_art(doc) {
+    for root in doc.art_roots() {
         vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
             if let NodeKind::Text(t) = &n.kind
                 && let Some(fonts) = &t.file_fonts
@@ -531,15 +519,11 @@ pub(super) fn keep_copied_page_fonts(doc: &mut Document, page: Option<&Document>
             (key, new)
         })
         .collect();
-    let Document { layers, symbols, graph_designs, patterns, images, .. } = doc;
-    for root in layers
-        .iter_mut()
-        .chain(symbols.iter_mut().map(|s| &mut s.art))
-        .chain(graph_designs.iter_mut().map(|g| &mut g.art))
-        .chain(patterns.iter_mut().flat_map(|p| &mut p.art))
-    {
-        remap_page_fonts(Arc::make_mut(root), images, &remapped);
+    let images = std::mem::take(&mut doc.images);
+    for root in doc.art_roots_mut() {
+        remap_page_fonts(Arc::make_mut(root), &images, &remapped);
     }
+    doc.images = images;
 }
 
 /// Point the type in `n`, and in what it holds, that the page's fonts draw at the keys `remapped`

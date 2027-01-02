@@ -672,6 +672,7 @@ impl Document {
                 decimals + w.max(h).max(1.0).log10().ceil() as i32
             })
             .collect();
+        // test-lint: allow art-walk each symbol has its own number of decimals
         let roots = self
             .layers
             .iter_mut()
@@ -703,14 +704,7 @@ impl Document {
                 *live = None;
             }
         };
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
+        for root in self.art_roots_mut() {
             edit_branches_where(root, &is_star, &mut plain);
         }
         if let Some(brushes) = self.unknown.get_mut("brushes") {

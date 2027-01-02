@@ -2186,16 +2186,7 @@ impl<'a> MaskArt<'a> {
         if let Some(entries) = doc.unknown.get(vectorcraft_brush::DOC_KEY).and_then(Value::as_array) {
             taken.extend(entries.iter().filter_map(|entry| entry.get("name")?.as_str()).map(str::to_owned));
         }
-        let roots = doc
-            .layers
-            .iter()
-            .chain(doc.symbols.iter().map(|s| &s.art))
-            .chain(doc.patterns.iter().flat_map(|p| &p.art))
-            .chain(doc.graph_designs.iter().map(|g| &g.art))
-            .chain(doc.mounted_art.iter().map(|(art, _)| art))
-            .map(Arc::as_ref)
-            .chain(brush_resources.art());
-        for root in roots {
+        for root in doc.art_roots().map(Arc::as_ref).chain(brush_resources.art()) {
             vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| reserve_node_names(node, &mut taken));
         }
         for root in placed {

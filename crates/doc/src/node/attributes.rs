@@ -168,14 +168,7 @@ impl crate::Document {
     /// Calls `f` with the attributes of every object with tags in the art [`Self::tidy_tags`] reads.
     fn each_tagged(&mut self, f: &mut dyn FnMut(&mut ObjectAttributes)) {
         let mut fix = |n: &mut Node| edit_tags(n, &mut *f);
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
+        for root in self.art_roots_mut() {
             crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
         }
     }

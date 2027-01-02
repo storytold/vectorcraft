@@ -34,6 +34,7 @@ fn has_more_than(doc: &Document, limit: usize) -> bool {
     let doc = doc.as_ref();
     // The layers hold the tile of the pattern being edited.
     let edited = doc.pattern_edit.as_ref().map(|edit| edit.pattern.as_str());
+    // test-lint: allow art-walk the stored tile of the edited pattern would count twice
     let mut art: Vec<&Node> = doc
         .layers
         .iter()

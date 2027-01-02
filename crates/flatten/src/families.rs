@@ -364,9 +364,7 @@ pub fn each_node_with_text_mut(d: &mut Document, f: &mut impl FnMut(&mut Node) -
     }
     #[cfg(any(test, feature = "test-access"))]
     PASSES.with(|n| n.set(n.get() + 1));
-    let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
-    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
-    for root in trees.chain(patterns.flat_map(|p| &mut p.art)) {
+    for root in d.art_roots_mut() {
         if has_text(root) {
             visit(std::sync::Arc::make_mut(root), f)?;
         }

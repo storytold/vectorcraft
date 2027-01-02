@@ -1514,13 +1514,7 @@ fn convert_profile_to_mode(profile: &mut Document, mode: ColorMode) {
         let old = profile.graphic_styles[index].clone();
         let next = vectorcraft_doc::Appearance::default_art_for_mode(mode);
         if old.appearance != next {
-            for art in profile
-                .layers
-                .iter_mut()
-                .chain(profile.symbols.iter_mut().map(|s| &mut s.art))
-                .chain(profile.graph_designs.iter_mut().map(|g| &mut g.art))
-                .chain(profile.patterns.iter_mut().flat_map(|p| &mut p.art))
-            {
+            for art in profile.art_roots_mut() {
                 update_shipped_style_art(Arc::make_mut(art), &old, &next, false);
             }
             profile.graphic_styles[index].appearance = next;

@@ -2255,10 +2255,9 @@ pub(crate) fn colorized_images(d: &Document, ids: &[NodeId], paint: &Paint) -> s
 pub(super) const PROCESS_ON_TRANSPARENCY: &str =
     "a process color can't colorize a grayscale image with transparency: use a spot color, black or white";
 
-/// An error when an image with an alpha channel in `d` (its art, opacity masks, symbols, graph
-/// designs and pattern tiles) is colorized with a color that [`colorizes_transparency`] refuses,
-/// as a swatch edit that turns a spot color into a process color or recolors a process swatch
-/// can leave one.
+/// An error when an image with an alpha channel in the art of `d` ([`Document::art_roots`], opacity
+/// masks included) is colorized with a color that [`colorizes_transparency`] refuses, as a swatch
+/// edit that turns a spot color into a process color or recolors a process swatch can leave one.
 pub(super) fn check_colorized(d: &Document) -> std::result::Result<(), String> {
     let mut refused = false;
     let mut visit = |n: &Node| {
@@ -2268,12 +2267,7 @@ pub(super) fn check_colorized(d: &Document) -> std::result::Result<(), String> {
             }
         })
     };
-    d.layers
-        .iter()
-        .chain(d.symbols.iter().map(|s| &s.art))
-        .chain(d.graph_designs.iter().map(|g| &g.art))
-        .chain(d.patterns.iter().flat_map(|p| &p.art))
-        .for_each(|n| visit(n));
+    d.art_roots().for_each(|n| visit(n));
     if refused { Err(PROCESS_ON_TRANSPARENCY.into()) } else { Ok(()) }
 }
 

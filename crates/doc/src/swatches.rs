@@ -347,16 +347,11 @@ impl Document {
 }
 
 impl Document {
-    /// Visit every paint held by the art (opacity masks included), symbol definitions, pattern
-    /// tiles and graphic styles (fills, strokes and text runs), and the colour of every
-    /// gradient-mesh point as a solid paint. A graph's default black legend fill is left out.
+    /// Visit every paint held by the document's art ([`Self::art_roots`], opacity masks included)
+    /// and graphic styles (fills, strokes and text runs), and the colour of every gradient-mesh
+    /// point as a solid paint. A graph's default black legend fill is left out.
     pub fn visit_paints(&self, f: &mut dyn FnMut(&Paint)) {
-        self.layers
-            .iter()
-            .chain(self.symbols.iter().map(|s| &s.art))
-            .chain(self.graph_designs.iter().map(|g| &g.art))
-            .chain(self.patterns.iter().flat_map(|p| &p.art))
-            .for_each(|n| visit_node_paints(n, f));
+        self.art_roots().for_each(|n| visit_node_paints(n, f));
         self.graphic_styles.iter().flat_map(|gs| &gs.appearance.items).for_each(|it| f(item_paint(it)));
     }
 }

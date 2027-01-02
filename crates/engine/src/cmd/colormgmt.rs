@@ -763,14 +763,7 @@ fn convert_colors(
         }
         n
     };
-    let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()));
-    for a in d
-        .layers
-        .iter_mut()
-        .chain(d.symbols.iter_mut().map(|s| &mut s.art))
-        .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
-        .chain(patterns.flat_map(|p| &mut p.art))
-    {
+    for a in d.art_roots_mut() {
         map_art_colors(Arc::make_mut(a), &mut count, conv, &brush_colors, initialize_dimension_inks);
     }
     // The reply counts the colors of the document's art only, not those of the graphic styles and brushes.

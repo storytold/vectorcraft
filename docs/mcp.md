@@ -3392,7 +3392,8 @@ undo step; with Global Edit on, the other members keep their colors), `swatch.un
 names Select All Unused selects; a spot swatch counts as used while an image placed from a DCS file has a plate of
 its ink or a linked image shows its preview because its file has not been read, and a swatch while a stroke uses a
 brush whose art is painted with it, a hidden piece of a Shaper group has it, an effect's settings or a stored fold
-line role name it, or a used tint or gradient swatch links to it), `swatch.makeGradient {names, name?}` (creates a
+line role name it, a used tint or gradient swatch links to it, or the tile that pattern editing's Cancel puts back uses
+it), `swatch.makeGradient {names, name?}` (creates a
 linear gradient swatch with evenly spaced stops from two or more distinct, non-reserved solid-colour swatches in order
 — duplicates are dropped keeping first occurrence and `[None]`/`[Registration]` are rejected — preserving global/spot
 links and tints, as one undo step; omits `name` for `New Gradient Swatch 1`, `2`, … → `{name, stops}`), `swatch.merge {names}` (the first is kept;
@@ -31707,7 +31708,8 @@ text already has succeeds and returns its `ids`, but records no edit and no undo
 
 `text.tabs.get {start?}` and `paraStyle.new` / `paraStyle.redefine {id, start?}` read the
 paragraph at `start`; `paraStyle.list` counts paragraphs as uses, and `charStyle.list` counts runs; both count the type in
-the layers, opacity masks, symbols, graph designs, pattern tiles and the art of brushes. `charStyle.unused` and
+the layers, opacity masks, symbols, graph designs, pattern tiles (with the tile that pattern editing's Cancel puts back)
+and the art of brushes. `charStyle.unused` and
 `paraStyle.unused` (Select All Unused in the Character Styles and Paragraph Styles panel menus) list the styles with no
 uses, in panel order and never the Normal style, and the panel highlights them; `charStyle.delete` and
 `paraStyle.delete` take `{names}` to delete several styles in one undo step. `charStyle.load` and `paraStyle.load`

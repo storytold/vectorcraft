@@ -3,7 +3,10 @@
 //! is ([`crate::PageFonts`]).
 
 use kurbo::{Point, Rect, Shape};
-use vectorcraft_doc::{CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, InlineArt, Node, NodeKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    CharStyle, Document, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, InlineArt, Node, NodeId, NodeKind, PatternDef, PatternEdit, TextObject,
+    TextRun,
+};
 use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font, build_merged_file_font};
 
 use super::file_fonts::keep_copied_page_fonts;
@@ -171,6 +174,34 @@ fn a_whitespace_only_run_takes_the_page_font() {
     let [t] = texts(&doc)[..] else { panic!("expected one text object") };
     let [font] = t.file_fonts_in_use() else { panic!("expected the space to use the page font") };
     assert_eq!(&font.key, key);
+}
+
+/// While a pattern is edited, the tile that Cancel puts back takes the page's font too, and the font stays with the
+/// other images of the document.
+#[test]
+fn type_in_the_original_of_an_edited_pattern_takes_the_page_font() {
+    let postscript = "PageOnlySans-Bold";
+    let page = page(postscript, "Hi");
+    let key = page.images.keys().next().unwrap();
+    let (family, style, _) = crate::import::document_font(postscript, None, None);
+    let missing = CharStyle { font_family: family, font_style: style, ..Default::default() };
+    let mut doc = Document::new(100.0, 100.0);
+    let text = type_node(&mut doc, Point::new(10.0, 40.0), "Hi", missing, None);
+    let original = PatternDef::new("Editing", vec![std::sync::Arc::new(text)]);
+    doc.pattern_edit = Some(PatternEdit { pattern: "Editing".into(), layer: NodeId(0), original: Some(original) });
+    let picture = ImageBlob::new("image/png", vec![1, 2, 3]);
+    doc.images.insert("picture".into(), picture.clone());
+
+    let fonts = PageFonts::of(&page);
+    assert!(fonts.can_bind_to(&doc));
+    fonts.keep_in(&mut doc);
+
+    let original = doc.pattern_edit.as_ref().unwrap().original.as_ref().unwrap();
+    let NodeKind::Text(t) = &original.art[0].kind else { panic!("expected a text object") };
+    let [font] = t.file_fonts_in_use() else { panic!("expected the type to use the page font") };
+    assert_eq!(&font.key, key);
+    assert_eq!(doc.images.get(key), page.images.get(key));
+    assert_eq!(doc.images.get("picture"), Some(&picture));
 }
 
 #[test]

@@ -96,14 +96,7 @@ impl Document {
     /// Does any object in the art, symbols, patterns (and the one being edited as it was), graph
     /// designs and their opacity masks pass `test`?
     pub(crate) fn any_saved_object(&self, test: &dyn Fn(&Node) -> bool) -> bool {
-        let patterns = self.patterns.iter().chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
-        let mut roots = self
-            .layers
-            .iter()
-            .chain(self.symbols.iter().map(|s| &s.art))
-            .chain(patterns.flat_map(|p| p.art.iter()))
-            .chain(self.graph_designs.iter().map(|g| &g.art));
-        roots.any(|n| any_object(n, test))
+        self.art_roots().any(|n| any_object(n, test))
     }
 }
 
