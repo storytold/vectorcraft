@@ -16,7 +16,7 @@ use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
-use crate::cmd::fileio::{HiddenArtwork, UndrawnInDefinitions, drawn_definitions, drawn_ids, shown_art, with_changed_instances_apart};
+use crate::cmd::fileio::{HiddenArtwork, OverriddenArt, UndrawnInDefinitions, drawn_definitions, drawn_ids, shown_art, with_changed_instances_apart};
 use crate::cmd::fonts::{PrintedImage, PrintedObjects, SharedArt, exported_art, image_holds_members};
 
 /// The images left out while the raster effects of the document were rendered, those that
@@ -153,14 +153,14 @@ impl LostImages {
         let written = exported_art(&mounted, regions, hidden, omit_masks, self.omit_pattern_tiles, &|n| imaged(n, which));
         let mut objects = written.objects;
         let art = |doc: &Document| {
-            let mut art = shown_art(doc, regions.unwrap_or_default(), hidden);
-            if omit_masks || self.omit_pattern_tiles {
-                Omitted { which, masks: omit_masks, pattern_tiles: self.omit_pattern_tiles }.take_from(&mut art);
-            }
-            art
+            let shown = shown_art(doc, regions.unwrap_or_default(), hidden);
+            let omits = omit_masks || self.omit_pattern_tiles;
+            let omitted = Omitted { which, masks: omit_masks, pattern_tiles: self.omit_pattern_tiles };
+            let without = omits.then(|| omitted.taken_from(&shown));
+            WrittenArt { shown, without }
         };
         let after = art(&prepared.without_template_layers());
-        objects.ids.extend(drawn_ids(&after));
+        objects.ids.extend(drawn_ids(after.art()));
         let (before, used_before, used_after) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
         let art_before = || before.get_or_init(|| art(&mounted));
         let undrawn = UndrawnInDefinitions::default();
@@ -169,12 +169,8 @@ impl LostImages {
                 // The art before the export has no tiles here, so they are looked up in the document.
                 return written.raster_patterns.contains(&key.1) && undrawn.draws(&mounted, key, id);
             }
-            let used = if staged {
-                used_before.get_or_init(|| drawn_definitions(art_before()).0)
-            } else {
-                used_after.get_or_init(|| drawn_definitions(&after).0)
-            };
-            used.contains(key) && undrawn.draws(art_before(), key, id)
+            let used = if staged { used_before.get_or_init(|| art_before().definitions()) } else { used_after.get_or_init(|| after.definitions()) };
+            used.contains(key) && undrawn.draws(&art_before().shown, key, id)
         };
         // Each is of another object, also where files with one name give two of them the same text.
         warnings.extend(self.resolution_warnings(doc, &objects, draws));
@@ -265,6 +261,28 @@ impl LostImages {
 /// [`drawn_definitions`] gives them.
 type Shown = (HashSet<(bool, String)>, HashSet<String>);
 
+/// The art of a document that an export shows.
+struct WrittenArt {
+    shown: Document,
+    /// `shown` without the art that the format leaves out ([`Omitted::taken_from`]), when it leaves out any.
+    without: Option<(Document, OverriddenArt)>,
+}
+
+impl WrittenArt {
+    fn art(&self) -> &Document {
+        self.without.as_ref().map_or(&self.shown, |(art, _)| art)
+    }
+
+    /// The symbols (`false`) and patterns (`true`) that this art draws, by their names in the document.
+    fn definitions(&self) -> HashSet<(bool, String)> {
+        let (drawn, _) = drawn_definitions(self.art());
+        match &self.without {
+            Some((_, changed)) => changed.names(drawn),
+            None => drawn,
+        }
+    }
+}
+
 /// The art that a format leaves out where it writes vector objects. An object drawn into an image draws it.
 #[derive(Clone, Copy)]
 struct Omitted {
@@ -275,19 +293,22 @@ struct Omitted {
 }
 
 impl Omitted {
-    /// Take this art out of the vector objects of `art`, a document with its placed files mounted, and of its
-    /// symbols, patterns and placed files. Those that an object drawn into an image shows keep it.
-    fn take_from(self, art: &mut Document) {
-        // An instance can change what its symbol draws into images.
-        let (apart, changed) = with_changed_instances_apart(art);
+    /// `art`, a document with its placed files mounted, without this art in its vector objects and in its
+    /// symbols, patterns and placed files. Those that an object drawn into an image shows keep it. Each
+    /// instance that changes its symbol's art has a symbol of its own ([`with_changed_instances_apart`]),
+    /// since the change can show or hide what is drawn into images.
+    fn taken_from(self, art: &Document) -> (Document, OverriddenArt) {
+        let (mut art, changed) = with_changed_instances_apart(art);
         // What the file shows once this art is gone. Images in other definitions and files are not written.
-        let mut written = apart.clone();
+        let mut written = art.clone();
         self.take_except(&mut written, &Default::default());
-        let (drawn, files) = self.drawn_in_images(&apart, &drawn_definitions(&written));
-        self.take_except(art, &(changed.names(drawn), files));
+        let in_images = self.drawn_in_images(&art, &drawn_definitions(&written));
+        self.take_except(&mut art, &in_images);
+        (art, changed)
     }
 
-    /// [`Self::take_from`], where the symbols, patterns and placed files of `kept` keep this art.
+    /// Take this art out of `art` as [`Self::taken_from`] does, where the symbols and patterns of `drawn` and the
+    /// placed files of `files` keep it.
     fn take_except(self, art: &mut Document, (drawn, files): &Shown) {
         let prune = |root: &mut Arc<Node>, own: bool| {
             if let Some(node) = self.without(root, own) {

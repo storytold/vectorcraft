@@ -471,6 +471,7 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
         ("shown group around a symbol", 1),
         ("shown member of an image around a symbol", 1),
         ("cleared group around a symbol", 0),
+        ("image of an instance without the object", 0),
         ("fill of the group", 0),
         ("masked object", 0),
         ("nothing", 0),
@@ -505,6 +506,18 @@ fn svg_tiny_names_a_symbols_reduced_image_only_in_a_mask_that_an_image_draws() {
             "shown group around a symbol" => add_changed_image(&mut d, &member, false, [0.0, 1.0]),
             "shown member of an image around a symbol" => add_changed_image(&mut d, &member, true, [0.0, 1.0]),
             "cleared group around a symbol" => add_changed_image(&mut d, &member, false, [1.0, 0.0]),
+            "image of an instance without the object" => {
+                // One instance of the symbol is a vector object with the mask left out. The image draws the other
+                // instance, which hides the masked object.
+                let art = Node::group(d.alloc_id(), vec![Arc::new(member.clone())]);
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: Arc::new(art), dynamic: true });
+                let [vector, mut hiding] =
+                    [(); 2].map(|()| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: Affine::IDENTITY }));
+                let hidden = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.0), ..Default::default() };
+                hiding.extras_mut().symbol_overrides = vec![hidden];
+                add(&mut d, vector);
+                add_changed_image(&mut d, &hiding, false, [0.0, 1.0]);
+            }
             _ => {}
         }
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(member)]);

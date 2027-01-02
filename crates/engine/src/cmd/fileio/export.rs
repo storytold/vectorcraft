@@ -542,14 +542,22 @@ pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
 #[derive(Default)]
 pub(crate) struct UndrawnInDefinitions {
     known: RefCell<HashMap<(bool, String), HashSet<NodeId>>>,
-    /// Whether the document can show objects at 0% opacity ([`Self::shows_clear_art`]).
-    shows_clear: OnceCell<bool>,
+    shows_clear: OnceCell<ClearArt>,
+}
+
+/// What can show objects at 0% opacity in a document.
+#[derive(Default)]
+struct ClearArt {
+    /// Whether there is a knockout group or page, where such an object can cut its shape out of those under it.
+    knockout: bool,
+    /// The names of the symbols with an instance that changes the opacity of a part of the symbol.
+    changed: HashSet<String>,
 }
 
 impl UndrawnInDefinitions {
     /// Whether object `id` can draw in the art that `art` has for `definition`. One that this art does not
-    /// hold counts as drawn, and so does every object when `art` can show those at 0% opacity
-    /// ([`Self::shows_clear_art`]).
+    /// hold counts as drawn, and so does every object of a definition whose objects at 0% opacity `art` can
+    /// show ([`ClearArt`]).
     pub(crate) fn draws(&self, art: &Document, definition: &(bool, String), id: NodeId) -> bool {
         let held = {
             let mut known = self.known.borrow_mut();
@@ -562,19 +570,34 @@ impl UndrawnInDefinitions {
                 held
             }
         };
-        !held || *self.shows_clear.get_or_init(|| Self::shows_clear_art(art))
+        if !held {
+            return true;
+        }
+        let clear = self.shows_clear.get_or_init(|| Self::shows_clear_art(art));
+        clear.knockout || (!definition.0 && clear.changed.contains(&definition.1))
     }
 
-    /// Whether `art` or a file placed in it has a knockout group or page, where an object at 0% opacity can cut
-    /// its shape out of those under it, or an instance that changes the opacity of a part of its symbol.
-    fn shows_clear_art(art: &Document) -> bool {
-        let shows = |n: &Node| n.knockout == vectorcraft_doc::Knockout::On || n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some());
-        let file_shows = |root: &Node| {
-            let mut any = false;
-            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| any |= shows(n));
-            any
+    /// What can show objects at 0% opacity in `art` and in the files placed there.
+    fn shows_clear_art(art: &Document) -> ClearArt {
+        use vectorcraft_doc::swatches::walk_with_masks;
+
+        let mut clear = ClearArt { knockout: art.layers.iter().any(|layer| art.in_knockout_page(layer.id)), ..Default::default() };
+        let mut look = |n: &Node| {
+            clear.knockout |= n.knockout == vectorcraft_doc::Knockout::On;
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && n.extras().symbol_overrides.iter().any(|o| o.opacity.is_some())
+            {
+                clear.changed.insert(symbol.clone());
+            }
         };
-        art.layers.iter().any(|layer| art.in_knockout_page(layer.id)) || art.any_node(shows) || !art.placed_files_where(file_shows).is_empty()
+        for root in art.art_roots() {
+            walk_with_masks(root, &mut look);
+        }
+        // This art names the symbols as `art` does.
+        for root in art.placed_files_where(|_| true).iter().filter_map(|key| art.placed_file_art(key)) {
+            walk_with_masks(&root, &mut look);
+        }
+        clear
     }
 
     /// The objects in the art that `art` has for `definition` that are at 0% opacity or in such an object.
@@ -3110,6 +3133,7 @@ mod tests {
             ("knockout group", [true, true]),
             ("knockout page", [true, true]),
             ("changed opacity", [true, true]),
+            ("changed opacity of another symbol", [true, false]),
             ("changed blending mode", [true, false]),
         ] {
             let mut doc = Document::new(100.0, 100.0);
@@ -3125,9 +3149,12 @@ mod tests {
             }
             doc.page_knockout = case == "knockout page";
             doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
-            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+            let symbol = if case == "changed opacity of another symbol" { "T" } else { "S" };
+            let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
             let changed = match case {
-                "changed opacity" => vec![SymbolOverride { path: vec![1], opacity: Some(1.0), ..Default::default() }],
+                "changed opacity" | "changed opacity of another symbol" => {
+                    vec![SymbolOverride { path: vec![1], opacity: Some(1.0), ..Default::default() }]
+                }
                 "changed blending mode" => vec![SymbolOverride { path: vec![0], blend: Some(Default::default()), ..Default::default() }],
                 _ => vec![],
             };
