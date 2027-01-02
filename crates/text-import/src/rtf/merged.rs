@@ -284,8 +284,11 @@ pub(super) struct Cells {
     at: usize,
     /// How many cells and rows have ended.
     pub(super) ended: usize,
-    /// Deleted cells were placed: a row whose cells don't match its definitions placed text, a note or a cell.
+    /// Deleted cells were placed in the text being read, apart from its notes: a row whose cells don't match its
+    /// definitions placed text, a note or a cell.
     pub(super) kept_deleted: bool,
+    /// The same in a note that has ended and has text.
+    pub(super) kept_in_notes: bool,
     /// [`Scan::kept_rows`].
     kept_rows: Vec<(usize, usize)>,
 }
@@ -323,7 +326,8 @@ impl Cells {
         if let Some(scan) = &mut self.scan {
             scan.tables = around.tables;
         }
-        self.kept_deleted = around.kept_deleted || (self.kept_deleted && !blank);
+        self.kept_in_notes |= self.kept_deleted && !blank;
+        self.kept_deleted = around.kept_deleted;
     }
 
     /// What the text being read is.
@@ -1193,8 +1197,9 @@ mod tests {
             let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
             assert_eq!(warnings, Vec::from_iter(warning), "{body}");
         }
-        // A header without text is left out with its cells.
-        for (table, count) in [(kept_row, 1), (blank_row, 0)] {
+        // A header without text is left out with its cells, and its notes stay.
+        let with_note = |note: &str| format!(r"{blank_row}\pard {note}");
+        for (table, count) in [(kept_row, 1), (blank_row.clone(), 0), (with_note(r"{\footnote n}"), 0), (with_note(&note), 1)] {
             let body = header(table);
             let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
             assert_eq!(warnings.iter().filter(|w| *w == kept).count(), count, "{body}: {warnings:?}");

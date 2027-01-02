@@ -1461,7 +1461,7 @@ impl Reader {
         if self.revisions {
             warnings.push("the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept".to_string());
         }
-        if self.cells.kept_deleted {
+        if self.cells.kept_deleted || self.cells.kept_in_notes {
             warnings.push("the RTF file's deleted table cells were placed in rows with more or fewer cells than their definitions".to_string());
         }
         for (kind, name) in NOTE_NAMES.iter().enumerate() {

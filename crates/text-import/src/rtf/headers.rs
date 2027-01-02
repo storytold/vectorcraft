@@ -208,10 +208,13 @@ impl Reader {
                 self.lists.end_header(&lists);
                 return out;
             }
-            let (numbered, kept_deleted) = (r.counts != NO_NOTES.0, r.cells.kept_deleted);
+            let numbered = r.counts != NO_NOTES.0;
+            self.cells.kept_in_notes |= r.cells.kept_in_notes;
+            let kept_deleted = r.cells.kept_deleted;
             let content = r.content(&same);
-            // A blank one is left out, and its deleted cells with it.
-            self.cells.kept_deleted |= kept_deleted && !content.is_empty();
+            // Blank text is left out, and its deleted cells with it.
+            let Content([(text, ..), ..]) = &content;
+            self.cells.kept_deleted |= kept_deleted && !text.is_empty();
             add_once(&mut placed, content, || {
                 numbered.then(|| {
                     let r = self.header(bytes, &h, (self.counts, self.numbers));
