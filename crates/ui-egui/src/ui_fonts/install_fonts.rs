@@ -1,8 +1,6 @@
 //! The interface fonts ([`ui_fonts`]) installed on a fresh context, as an embedder that draws the panels and dialogs
-//! installs them (`embed::install`): every family they draw in is bound, so an effect dialog draws. To run it in a
-//! build without the interface's own faces, where the families have egui's built-in fonts:
-//! `cargo test -p vectorcraft-ui-egui --no-default-features --lib ui_fonts::install_fonts`. The document fonts are
-//! bundled there too, because `vectorcraft-testkit` turns them on.
+//! installs them (`embed::install`): every family they draw in is bound, so an effect dialog draws. The stack holds the
+//! bundled Inter Regular, also with `--no-default-features`, because `vectorcraft-testkit` turns `bundled-fonts` on.
 
 use craft::ui::fonts::SEMIBOLD;
 use craft::ui::shell::embed;
