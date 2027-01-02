@@ -1480,22 +1480,22 @@ impl Names<'_> {
             let before = m[..own].trim_ascii_end();
             matches!(before.last(), Some(b'<' | b',' | b']' | b'#')) || ends_with_word(before, "const")
         });
-        let generic = in_a_list.then(|| self.generic_parameter(name, at, goes_on)).flatten().filter(|&(_, own)| self.module_at(own) == module);
+        let generic = in_a_list.then(|| generic_parameter(m, self.functions, name, at, !goes_on)).flatten();
+        let generic = generic.filter(|&(_, own)| self.module_at(own) == module);
         let own = places.into_iter().filter(|&own| is_declared(own) && self.module_at(own) == module);
         own.filter_map(|own| Some((block(own)?, own))).chain(generic).max()
     }
+}
 
-    /// The generic parameter `name` of a function, an `impl` or a trait around `at`, as [`Self::declared`]
-    /// gives it: a type when the path `goes_on` after the name, and a constant when it does not.
-    fn generic_parameter(&self, name: &str, at: usize, goes_on: bool) -> Option<(usize, usize)> {
-        let m = self.m;
-        let around = self.functions.iter().filter(|own| own.scope.is_none() && own.span.0 < at && at <= own.span.1);
-        let of_functions = around.filter_map(|own| generic_span(m, skip_ws(m, own.span.0 + "fn".len()) + own.name.len(), own.body.0));
-        let blocks = std::iter::successors(Some(at), |&inside| enclosing_block(m, inside).map(|(open, _)| open));
-        let of_types = blocks.filter_map(|inside| associated_generics(m, inside));
-        let place = |list: (usize, usize)| Some((start_of(Some(list.0)), generic_place(m, list, name.as_bytes(), !goes_on)?));
-        of_functions.chain(of_types).filter_map(place).max()
-    }
+/// The innermost generic parameter `name` of a function, an `impl` or a trait around `at`: where the code in its
+/// list starts, as [`start_of`] gives it, and where the name is. It is a `constant` or a type.
+pub(super) fn generic_parameter(m: &[u8], functions: &[Callable], name: &str, at: usize, constant: bool) -> Option<(usize, usize)> {
+    let around = functions.iter().filter(|own| own.scope.is_none() && own.span.0 < at && at <= own.span.1);
+    let of_functions = around.filter_map(|own| generic_span(m, skip_ws(m, own.span.0 + "fn".len()) + own.name.len(), own.body.0));
+    let blocks = std::iter::successors(Some(at), |&inside| enclosing_block(m, inside).map(|(open, _)| open));
+    let of_types = blocks.filter_map(|inside| associated_generics(m, inside));
+    let place = |list: (usize, usize)| Some((start_of(Some(list.0)), generic_place(m, list, name.as_bytes(), constant)?));
+    of_functions.chain(of_types).filter_map(place).max()
 }
 
 /// Where the code in the braces that open at `block` starts, or the code of the file for `None`.

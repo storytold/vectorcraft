@@ -35,8 +35,8 @@ use super::tag_count::comparisons;
 use super::types::{after_attributes, declared, fields};
 use super::{
     File, Hit, Rule, block_tail, contains, enclosing_open, float_value, in_regions, int_literal, is_assert_macro, is_ident, is_test_file,
-    let_pattern_end, literals_in, macro_calls, mask, mask_parts, mask_with, matching, name_at, norm, parallel, skip_ws, split_args, statement_end,
-    tuple_elements, words,
+    let_pattern_end, macro_calls, mask, mask_parts, mask_with, matching, name_at, norm, parallel, skip_ws, split_args, statement_end, tuple_elements,
+    words,
 };
 
 /// How many names and calls a value is followed through.
@@ -166,7 +166,7 @@ impl Code<'_> {
             let own = keys.iter().find(|(key, _)| key == "default").filter(|_| !field.gated);
             let Some((_, path)) = own else { continue };
             let ty = norm(&m[field.ty.at..field.ty.end]);
-            let read = path.first().map_or_else(|| self.of_type(&ty), |path| self.given_by(path, &ty, 0));
+            let read = path.first().map_or_else(|| self.of_type(&ty), |path| self.given_by(&of_self(path, of), &ty, 0));
             let given = if derived {
                 self.of_type(&ty)
             } else {
@@ -202,11 +202,30 @@ impl Code<'_> {
     fn serde(&self, (from, to): Span) -> Vec<(String, Vec<String>)> {
         let m = self.m;
         let key = |(from, to): Span| {
-            let texts = literals_in(self.src.as_bytes(), m, from, to);
             let key = norm(&m[from..to]).split(['=', '(']).next().unwrap_or_default().to_owned();
-            (key, texts.iter().map(|text| String::from_utf8_lossy(text).into_owned()).collect::<Vec<_>>())
+            (key, self.texts((from, to)))
         };
         words(m, b"serde", from, to).into_iter().flat_map(|at| arguments(m, at)).map(key).collect()
+    }
+
+    /// The values of the texts in the span, with their escapes decoded.
+    fn texts(&self, (from, to): Span) -> Vec<String> {
+        let m = self.m;
+        let quotes: Vec<usize> = (from..to).filter(|&at| m[at] == b'"').collect();
+        let text = |&[open, close]: &[usize; 2]| {
+            let hashes = m[from..open].iter().rev().take_while(|&&c| c == b'#').count();
+            // A raw text (`r#"…"#`) has no escapes.
+            let is_raw = m[from..open - hashes].ends_with(b"r");
+            let whole = if is_raw { (open - hashes - 1, close + 1 + hashes) } else { (open, close + 1) };
+            literal(self.src.as_bytes(), m, whole)
+        };
+        quotes.as_chunks::<2>().0.iter().filter_map(text).collect()
+    }
+
+    /// The name of the type whose `impl` or trait has the function around `at`.
+    fn type_around(&self, at: usize) -> Option<String> {
+        let around = self.all.iter().filter(|c| c.span.0 < at && at < c.span.1);
+        around.filter_map(|c| type_head(self.m, c.span.0)).max().map(|head| type_name(self.m, head))
     }
 
     /// The fields and their values in the struct that the only `impl Default for of` of the file gives.
@@ -251,8 +270,8 @@ impl Code<'_> {
         if matches!(text.as_str(), "true" | "false" | "None") {
             Some(text)
         } else if is_text && ty.ends_with("String") {
-            let inside = literals_in(self.src.as_bytes(), m, from, to);
-            Some(format!("\"{}\"", String::from_utf8_lossy(inside.first()?)))
+            // Two spellings of a text, such as `"\n"` and `"\x0a"`, have one value.
+            self.texts((from, to)).first().map(|text| format!("{text:?}"))
         } else if text == "vec![]" {
             Some(EMPTY.to_owned())
         } else if holds("vec!", b'[') && !text.contains(';') {
@@ -260,34 +279,37 @@ impl Code<'_> {
         } else if holds("Some", b'(') {
             Some("Some(…)".to_owned())
         } else if let Some(path) = text.strip_suffix("()") {
-            self.given_by(path, ty, depth)
+            let path = self.type_around(from).map_or_else(|| path.to_owned(), |of| of_self(path, &of));
+            self.given_by(&path, ty, depth)
         } else if plain(m, (from, to)).is_some() {
             self.value(constant(m, &text, from)?.1, ty, depth + 1)
         } else if let Some((of, name)) = text.rsplit_once("::") {
-            // A variant. A constant of the type has no lower case letter.
-            let of = last_name(of.as_bytes());
+            // A variant of the field's type, which the code can also name `Self` or by another name. A constant of the
+            // type has no lower case letter.
             let is_variant = name.bytes().all(is_ident) && name.contains(|c: char| c.is_ascii_lowercase());
-            (is_type(&of) && is_type(name) && is_variant).then(|| format!("{of}::{name}"))
+            let is_none = name == "None" && std_default(ty) == Some("None");
+            let variant = || if is_none { name.to_owned() } else { format!("{ty}::{name}") };
+            (is_type(&last_name(of.as_bytes())) && is_type(name) && is_variant).then(variant)
         } else {
             int_literal(&text).map(|n| n.to_string()).or_else(|| float_value(&text).map(|n| n.to_string()))
         }
     }
 
     /// What the function with the path gives for a field of the type `ty`: one of the file, or `Vec::new` and
-    /// `Mode::default`, which give the default of the type.
+    /// `Mode::default`, which give the default of the type. The path has no `Self`: see [`of_self`].
     fn given_by(&self, path: &str, ty: &str, depth: usize) -> Option<String> {
         let m = self.m;
         let (of, name) = path.rsplit_once("::").unwrap_or(("", path));
         let of = last_name(of.as_bytes());
         match name {
-            "default" if of != "Self" && is_type(&of) => return self.of_type(ty),
+            "default" if is_type(&of) => return self.of_type(ty),
             "new" if std_default(&of).is_some() => return self.of_type(&of),
             _ => {}
         }
         let mut named = self.all.iter().filter(|c| c.scope.is_none() && c.name == name);
         let (Some(own), None) = (named.next(), named.next()) else { return None };
         let leads = match type_head(m, own.span.0) {
-            Some(head) => of == "Self" || of == type_name(m, head),
+            Some(head) => of == type_name(m, head),
             None => of.is_empty() && enclosing_open(m, own.span.0).is_none(),
         };
         self.value(value_of(m, own).filter(|_| leads)?, ty, depth + 1)
@@ -320,6 +342,11 @@ fn std_default(ty: &str) -> Option<&'static str> {
         "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "IndexMap" | "IndexSet" => EMPTY,
         _ => return None,
     })
+}
+
+/// The path with the type `of` in place of a `Self` at its start.
+fn of_self(path: &str, of: &str) -> String {
+    path.strip_prefix("Self::").map_or_else(|| path.to_owned(), |rest| format!("{of}::{rest}"))
 }
 
 /// The last name of a path: `Prefs` of `prefs::Prefs` and of `prefs::Prefs::`.
@@ -705,8 +732,30 @@ mod tests {
     fn the_two_defaults_of_a_field_are_compared() {
         let own = "#[serde(default)]";
         let mode = "\n#[derive(Default)]\nenum Mode {\n    /// The default.\n    #[default]\n    Slow,\n    Fast,\n}\n";
+        // A function of the type that gives a variant by another name of the type, or calls another function.
+        let gives = |value: &str| format!("{mode}\nimpl Mode {{\n    fn first() -> Self {{\n        {value}\n    }}\n}}\n");
+        let [slow, fast, marked] = ["Self::Slow", "Self::Fast", "Self::default()"].map(gives);
+        let alias = gives("Speed::Slow") + "\ntype Speed = Mode;\n";
+        let of_trait = gives("Self::start()") + "\nimpl Start for Mode {}\n\nimpl Other {\n    fn start() -> Mode {\n        Mode::Fast\n    }\n}\n";
+        let first = "#[serde(default = \"Mode::first\")]";
+        let ending = "\nfn ending() -> String {\n    \"\\n\".into()\n}\n";
         let src = test("    assert_eq!(read(json!({})), Prefs::default());");
         for (attribute, ty, given, more, found) in [
+            (first, "Mode", "Mode::Slow", slow.as_str(), 0),
+            (first, "Mode", "Mode::Fast", slow.as_str(), 1),
+            (first, "Mode", "Mode::Slow", fast.as_str(), 1),
+            (first, "Mode", "Mode::default()", slow.as_str(), 0),
+            (first, "Mode", "Mode::Slow", marked.as_str(), 0),
+            (first, "Mode", "Mode::Fast", marked.as_str(), 1),
+            (first, "Mode", "Mode::Slow", alias.as_str(), 0),
+            // The function that `Self::start` names is not in the file.
+            (first, "Mode", "Mode::Slow", of_trait.as_str(), 0),
+            // Two spellings of one text, and two texts.
+            ("#[serde(default = \"ending\")]", "String", "\"\\x0a\".into()", ending, 0),
+            ("#[serde(default = \"ending\")]", "String", "\"\\u{a}\".to_owned()", ending, 0),
+            ("#[serde(default = \"\\x65nding\")]", "String", "\"en\".into()", ending, 1),
+            ("#[serde(default = \"ending\")]", "String", "\"\\\\n\".into()", ending, 1),
+            (own, "Option<u8>", "Option::None", "", 0),
             (own, "bool", "true", "", 1),
             (own, "bool", "false", "", 0),
             (own, "f64", "0.5", "", 1),
@@ -748,10 +797,17 @@ mod tests {
 
     #[test]
     fn a_field_is_known_by_each_of_its_names_in_json() {
-        let prefs = with("#[serde(default, rename = \"version\", alias = \"saved-with\")]", "u32", "NEWEST", "");
-        for (key, found) in [("version", 0), ("saved-with", 0), ("lockGuides", 1)] {
-            let src = test(&format!("    assert_eq!(read(json!({{\"{key}\": 0}})), Prefs::default());"));
-            assert_eq!(hits_in(&[(PREFS, &prefs), (TESTS, &src)]).len(), found, "{key}");
+        for names in [
+            "rename = \"version\", alias = \"saved-with\"",
+            // The same names with an escape and in a raw text.
+            "rename = \"\\x76ersion\", alias = r\"saved-with\"",
+            "rename = r#\"version\"#, alias = \"saved\\u{2d}with\"",
+        ] {
+            let prefs = with(&format!("#[serde(default, {names})]"), "u32", "NEWEST", "");
+            for (key, found) in [("version", 0), ("saved-with", 0), ("lockGuides", 1)] {
+                let src = test(&format!("    assert_eq!(read(json!({{\"{key}\": 0}})), Prefs::default());"));
+                assert_eq!(hits_in(&[(PREFS, &prefs), (TESTS, &src)]).len(), found, "{names} {key}");
+            }
         }
     }
 

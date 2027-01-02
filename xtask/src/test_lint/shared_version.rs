@@ -10,7 +10,7 @@
 //! crate, unless the type that the function gives names a `Contents` or a `File`: its caller can compare the
 //! version. It exempts a function that calls `check_version` of `crates/format` or compares a value with the
 //! `VERSION` of that crate, also in a pattern, not counting the functions inside it. Another function or constant
-//! with one of these names does not exempt it.
+//! with one of these names does not exempt it, and neither does a generic parameter such as `const VERSION: u32`.
 //!
 //! The rule does not follow a file that one function reads and gives to another one that compares the version.
 //! It does not tell which of several files a comparison is about, in which builds the comparison runs, or what
@@ -22,6 +22,7 @@ use std::collections::BTreeSet;
 use super::flow::{Callable, Span, binder, callables, path_start};
 use super::loops::shipped;
 use super::name_scopes::binders;
+use super::shared_method::generic_parameter;
 use super::thread_spawn::{ends_with_word, parameter_list};
 use super::{
     File, Hit, Rule, annotation_start, block_close, contains, declaration_block, enclosing_open, imports, in_use, let_pattern_end, macro_calls, norm,
@@ -75,6 +76,11 @@ pub(super) fn named(m: &[u8]) -> Vec<Import> {
     found
 }
 
+/// The import of the innermost block around `at` that gives the name.
+fn imported<'a>(named: &'a [Import], name: &str, at: usize) -> Option<&'a Import> {
+    named.iter().filter(|i| i.name == name && i.scope.0 <= at && at <= i.scope.1).max_by_key(|i| i.scope.0)
+}
+
 /// The path whose last name is the span, without spaces and without a `self::` at the start. The `use` of the innermost
 /// block that gives its first name gives the start of the path.
 pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
@@ -82,20 +88,26 @@ pub(super) fn full_path(m: &[u8], named: &[Import], (at, end): Span) -> String {
     let path = path.trim_start_matches("::");
     let path = path.strip_prefix("self::").unwrap_or(path);
     let (first, rest) = path.split_at(path.find("::").unwrap_or(path.len()));
-    let import = named.iter().filter(|i| i.name == first && i.scope.0 <= at && at <= i.scope.1).max_by_key(|i| i.scope.0);
-    import.map_or_else(|| path.to_owned(), |import| format!("{}{rest}", import.path))
+    imported(named, first, at).map_or_else(|| path.to_owned(), |import| format!("{}{rest}", import.path))
 }
 
 /// The uses of `item` in the masked code of `file`, also under another name that an import gives it. A field, a method,
-/// a declaration and the imports themselves are left out, as is a bare name that a block around it declares.
-fn uses(file: &str, m: &[u8], named: &[Import], item: &str) -> Vec<Use> {
+/// a declaration and the imports themselves are left out, as is a bare name that a block or a generic parameter list
+/// around it declares. `all` has the functions of the file.
+fn uses(file: &str, m: &[u8], named: &[Import], all: &[Callable], item: &str) -> Vec<Use> {
     let is_item = |path: &str| path.rsplit("::").next() == Some(item);
+    let is_value = !matches!(item, "Contents" | "File");
     let names: BTreeSet<&str> = named.iter().filter(|import| is_item(&import.path)).map(|import| import.name.as_str()).chain([item]).collect();
     let mut found = vec![];
     for name in names {
         for at in words(m, name.as_bytes(), 0, m.len()) {
-            // An item that a block around the name declares comes before an import and the items of the file.
-            let is_hidden = || path_start(m, at) == at && declared_in(m, name, at).is_some_and(|open| open > 0);
+            // The innermost of the items, the generic parameters and the imports with the name counts. A pattern with the
+            // name of a constant compares with it, and no local hides the constant.
+            let is_hidden = || {
+                let import = imported(named, name, at).map_or(0, |import| import.scope.0);
+                let parameter = || generic_parameter(m, all, name, at, is_value).map(|(start, _)| start);
+                path_start(m, at) == at && declared_in(m, name, at).max(parameter()).is_some_and(|own| own > import)
+            };
             if follows_dot(m, at) || in_use(m, at) || is_declaration(m, at) || is_hidden() {
                 continue;
             }
@@ -197,7 +209,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let named = named(m);
     let all = callables(m);
     let [mut checks, app_checks, versions, contents, files] =
-        ["check", APP_CHECK, "VERSION", "Contents", "File"].map(|item| uses(file.path, m, &named, item));
+        ["check", APP_CHECK, "VERSION", "Contents", "File"].map(|item| uses(file.path, m, &named, &all, item));
     let given: BTreeSet<usize> = passed_names(m, 0, m.len()).into_iter().map(|(_, at)| at).collect();
     // The code calls the function, or gives it to a call: `.and_then(check_version)`. A name in braces is that of a field.
     let runs = |of: &Use| {
@@ -414,6 +426,45 @@ mod tests {
             let found: Vec<usize> = hits_in(path, &src).iter().map(|h| h.line).collect();
             assert_eq!(found, if reported { vec![4] } else { vec![] }, "{path} {items} {line}");
         }
+    }
+
+    #[test]
+    fn a_generic_parameter_hides_an_item_of_the_same_name() {
+        let newer = "if f.version > VERSION { return Err(Error::Version); }";
+        let newer_in_block = format!("const VERSION: u32 = 255;\n    {{ use vectorcraft_format::VERSION; {newer} }}");
+        let imported = format!("use vectorcraft_format::VERSION;\n    {newer}");
+        let [app, renamed, all, shared] = [
+            "use vectorcraft_format::VERSION;",
+            "use vectorcraft_format::VERSION as LAST;",
+            "use vectorcraft_format::*;",
+            "use craft_vectorcraft_format::VERSION;",
+        ];
+        for (imports, generics, line, found) in [
+            (app, "", newer, vec![]),
+            (app, "<const VERSION: u32>", newer, vec![4]),
+            (app, "<D: Read, const VERSION: u32>", newer, vec![4]),
+            (app, "<const LAST: u32>", newer, vec![]),
+            (renamed, "<const LAST: u32>", "if f.version > LAST { return Err(Error::Version); }", vec![4]),
+            (all, "<const VERSION: u32>", newer, vec![4]),
+            // The parameter is not the `VERSION` of the shared crate either.
+            (shared, "", newer, vec![5]),
+            (shared, "<const VERSION: u32>", newer, vec![4]),
+            // A path, and an import inside the function or inside a block of it.
+            (app, "<const VERSION: u32>", "if f.version > vectorcraft_format::VERSION { return Err(Error::Version); }", vec![]),
+            (app, "<const VERSION: u32>", imported.as_str(), vec![]),
+            (app, "", newer_in_block.as_str(), vec![]),
+        ] {
+            let src = format!(
+                "use craft_vectorcraft_format::Contents;\n{imports}\nfn read{generics}(json: &[u8]) -> Result<Document, Error> {{\n    let f = Contents::<Document>::read(json)?;\n    {line}\n    Ok(f.document)\n}}\n"
+            );
+            assert_eq!(lines(&src), found, "{imports} {generics} {line}");
+            // The parameter of an `impl` around the function.
+            let method = src.replace(&format!("fn read{generics}"), &format!("impl{generics} Reader {{ fn read")) + "}\n";
+            assert_eq!(lines(&method), found, "{method}");
+        }
+        // A type parameter with the name of the file of the shared crate.
+        let src = "use craft_vectorcraft_format::File;\n\nfn info(json: &[u8]) -> Result<Info, Error> {\n    Ok(Info::of(File::read(json)?))\n}\n";
+        assert_eq!((lines(src), lines(&src.replace("fn info", "fn info<File: Source>"))), (vec![4], vec![]));
     }
 
     #[test]
