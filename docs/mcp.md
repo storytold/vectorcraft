@@ -7207,8 +7207,8 @@ through `$`:
   layer above every top-level layer; on a layer it runs `layer.newSublayer` and makes a sublayer on top of that
   layer's contents. The new layer becomes the current one. `removeAll()` runs `layer.delete`; on the document's
   layers it throws, since a document keeps at least one layer. `removeAll()` and a layer's `remove()` throw `cannot
-  delete objects on a locked artboard` and delete nothing when a layer they would delete has art on one, hidden art too; an object in a group, a guide too, counts as
-  its outermost group does; guides outside groups, and new art there that is still selected, don't count. Assigning a layer to `activeLayer` runs
+  delete objects on a locked artboard` and delete nothing when a layer they would delete has art on one, hidden art too; an object in a group or compound path, a guide
+  too, counts as the outermost object around it does; guides directly in a layer or sublayer, and new art there that is still selected, don't count. Assigning a layer to `activeLayer` runs
   `layer.setCurrent`. A `Layer` (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/) has `typename`, `name`,
   `visible`, `locked`, `printable`, `preview`, `dimPlacedImages`, `opacity` (0 to 100), `color`, `parent`,
   `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `symbolItems`, `placedItems`,
@@ -16960,7 +16960,7 @@ and `layerRows`, the rows highlighted in the panel.
   with Ctrl/Cmd+Alt; both refused while an opacity mask is edited),
   `layer.delete {ids?}` (rows with what they hold; the
   last layer stays; it does not ask; when an object among them, shown or hidden, is on a locked artboard it is an error that lists up to 20
-  such objects, and nothing is deleted; an object in a group counts as its outermost group does; guides outside groups, and new art there that is still selected, don't count), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
+  such objects, and nothing is deleted; an object in a group or compound path, a guide too, counts as the outermost object around it does; guides directly in a layer or sublayer, and new art there that is still selected, don't count), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
   Selection, and Delete or Backspace on highlighted rows: when a layer or sublayer among the rows holds art, hidden,
   locked or nested art included, dialog `confirm` asks "Delete this layer and its artwork?" for one layer, else "Delete
   the selected items and their artwork?"; OK deletes the rows it asked about in that document, one undo step, and
