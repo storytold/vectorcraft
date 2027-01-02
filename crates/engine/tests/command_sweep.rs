@@ -1202,7 +1202,35 @@ fn structured_junk() {
             }
         }
     }
+    // A call refuses a number outside an effect's range, and a saved step stores it for the effect to draw.
+    let mut drawn = std::collections::HashSet::new();
+    for (_, p) in cases.iter().filter(|(id, _)| *id == "effect.apply") {
+        match replay_and_draw(p) {
+            Ok(effects) => drawn.extend(effects),
+            Err(f) => failures.push(f),
+        }
+    }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    for effect in ["distort.zigZag", "distort.transform", "blur.smart", "pixelate.crystallize", "artistic.sponge", "texture.patchwork"] {
+        assert!(drawn.contains(effect), "{effect} was not drawn");
+    }
+}
+
+/// Plays `effect.apply` with `params` as a saved step on one rectangle and draws the document. Returns the ids of the
+/// effects that the rectangle then has, or a failure description.
+fn replay_and_draw(params: &Value) -> Result<Vec<String>, String> {
+    let mut s = Fixture::Single.session();
+    // A step that the command refuses leaves the rectangle without an effect.
+    if let Err(msg) = catch_quiet(|| no_panic(s.replay("effect.apply", params))) {
+        return Err(format!("PANIC in the saved step effect.apply {params}: {msg}"));
+    }
+    check_session(&s).map_err(|e| format!("saved step effect.apply {params}: {e}"))?;
+    let doc = s.doc().map_err(|e| e.to_string())?.doc.clone();
+    let region = craft_geom::Rect::new(0.0, 0.0, 200.0, 160.0);
+    catch_quiet(|| vectorcraft_render::Renderer::new().render_region(&doc, region, 1.0, true))
+        .map_err(|msg| format!("PANIC drawing effect.apply {params}: {msg}"))?;
+    let nodes = doc.layers.iter().filter_map(|layer| layer.children()).flatten();
+    Ok(nodes.flat_map(|n| n.appearance.effects.iter().map(|e| e.id.clone())).collect())
 }
 
 /// Artwork Cleanup's text tools while a Type tool edits type with junk ranges (past the end,

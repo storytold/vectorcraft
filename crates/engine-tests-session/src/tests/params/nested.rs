@@ -36,6 +36,11 @@ fn an_effect_number_outside_its_range_is_refused() {
         ("blur.radial", "amount", 1.0, 100.0),
         ("sharpen.unsharpMask", "threshold", 0.0, 255.0),
         ("adjust.hueSaturation", "hue", -360.0, 360.0),
+        ("warp.arc", "horizontal", -100.0, 100.0),
+        ("warp.arc", "vertical", -100.0, 100.0),
+        ("pixelate.colorHalftone", "channel2", -360.0, 360.0),
+        ("pixelate.colorHalftone", "channel3", -360.0, 360.0),
+        ("pixelate.colorHalftone", "channel4", -360.0, 360.0),
     ] {
         s.execute("effect.apply", &json!({"effect": effect})).unwrap();
         let before = state(&s);
@@ -71,6 +76,40 @@ fn a_batch_with_an_effect_number_outside_its_range_changes_nothing() {
         assert!(e.contains("`miterLimit` must be from 1 to 500"), "{step}: {e}");
         assert_eq!(state(&s), before, "{step}");
     }
+}
+
+/// Apply as Filter refuses a misspelled key and a number outside the range of its color adjustment, as a call and as a
+/// later step of a batch, and a saved step with either one plays.
+#[test]
+fn a_filter_checks_the_parameters_of_its_adjustment() {
+    const FILTER: &str = "addon.color.filter";
+    let (mut s, id) = square();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = state(&s);
+    let brightness = |value: f64| json!({"effect": "adjust.brightnessContrast", "params": {"brightness": value}});
+    for end in [-100.0, 100.0] {
+        s.check_params(FILTER, &brightness(end)).unwrap_or_else(|e| panic!("{end}: {e}"));
+    }
+    let misspelled = json!({"effect": "adjust.hueSaturation", "params": {"hu": 90, "hue": 120}});
+    let good = json!({"command": FILTER, "params": {"effect": "addon.color.invert"}});
+    for (bad, message) in [
+        (&misspelled, "did you mean `hue`?"),
+        (&brightness(100.5), "`brightness` must be from -100 to 100"),
+        (&brightness(-1e308), "`brightness` must be from -100 to 100"),
+    ] {
+        let batch = json!({"commands": [good, {"command": FILTER, "params": bad}]});
+        for (command, call) in [(FILTER, bad), ("command.batch", &batch)] {
+            let e = s.execute(command, call).unwrap_err();
+            assert!(matches!(e, EngineError::BadParams { .. }), "{command} {bad}: {e}");
+            assert!(e.to_string().contains(message), "{command} {bad}: {e}");
+            assert_eq!(state(&s), before, "{command} {bad}");
+        }
+    }
+    let fill = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap().to_hex();
+    s.replay(FILTER, &misspelled).unwrap();
+    assert_eq!(fill(&s), "#00ff00");
+    s.replay(FILTER, &brightness(-1e308)).unwrap();
+    assert_ne!(fill(&s), "#00ff00");
 }
 
 /// A saved step plays with a number outside the range, and a document that holds one opens with it. An edit in either

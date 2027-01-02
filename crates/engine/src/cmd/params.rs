@@ -23,7 +23,7 @@
 //! ([`check_params`]), for every caller (the app, the control channel, MCP, the CLI) and for the
 //! commands a command runs, the steps of a `command.batch` or an `action.batch` included: a
 //! misspelled `widht` no longer runs the command with its default. So are the `params` of an
-//! effect (#1592): `effect.apply` and
+//! effect (#1592): `effect.apply`, `addon.color.filter` and
 //! `effect.setParams` answer a key the effect doesn't take, a value of another type than the
 //! effect reads, or a number outside the range that the effect documents, with a parameter error
 //! ([`check_effect_params`]).
@@ -45,7 +45,7 @@
 //! themselves ([`check_effect_color`], [`check_effect_channel`]). A saved step may keep an unknown
 //! shadow or glow blend mode, which the effect draws as Normal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use serde_json::Value;
@@ -1355,7 +1355,7 @@ fn check_loss_answer(id: &str, params: &Value) -> Result<()> {
 }
 
 /// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
-/// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds, and
+/// `action.batch` included, [`check_effect_params`] for the effect that `effect.apply` adds or `addon.color.filter` uses, and
 /// [`check_export_options`] and [`check_loss_answer`] for a save or an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
@@ -1438,6 +1438,15 @@ fn check_applied_effect(id: &str, params: &Value, plugins_change: bool) -> Resul
     check_applied_amount_word(id, params)
 }
 
+/// Checks the values that a command gives a color adjustment whose result it writes into the colors. Any other
+/// `effect` is the command's to report.
+fn check_filter_effect(id: &str, params: &Value) -> Result<()> {
+    match (params.get("effect").and_then(Value::as_str), params.get("params")) {
+        (Some(effect), Some(given)) if vectorcraft_render::effects::is_adjustment(effect) => check_effect_params(id, effect, given),
+        _ => Ok(()),
+    }
+}
+
 /// Check each step of a top-level batch, those of an `action.batch` in it included, and each basic shape in a
 /// bounded drawing trail. `plugins_change` says whether the installed plug-ins can change before the command runs, and
 /// is set when the command can change them: the parameters that a plug-in declares are then checked only as it runs.
@@ -1452,6 +1461,8 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool, plugins_change: &mu
         check_applied_effect(id, params, *plugins_change)?;
     } else if id == "effect.setParams" {
         check_effect_value_words(id, params)?;
+    } else if id == "addon.color.filter" {
+        check_filter_effect(id, params)?;
     }
     // Which effect a step of a batch edits is known only when it runs, but no effect takes a file named by anything but text.
     if id == "effect.setParams"
@@ -1587,13 +1598,13 @@ impl crate::Session {
             let edited = super::effectcmd::set_params_edited(self, params);
             // Values that a new effect takes are right for every edited effect of its kind. Others are compared with
             // what each edited effect has.
-            let mut taken: Vec<&str> = Vec::new();
+            let mut taken: HashSet<&str> = HashSet::new();
             for (effect, stored) in &edited {
-                if taken.contains(&effect.as_str()) {
+                if taken.contains(effect.as_str()) {
                     continue;
                 }
                 if check_effect_params(id, effect, given).is_ok() {
-                    taken.push(effect);
+                    taken.insert(effect);
                 } else {
                     check_edited_effect_params(id, effect, given, &[*stored])?;
                 }

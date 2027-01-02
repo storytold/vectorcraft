@@ -5597,7 +5597,7 @@ plug-in's manifest defines the types of its parameters. The same types are read 
 (`textureImage: {path}`). A saved step that gives such a value to a key its command reads is an error too when it plays.
 
 Only the top level is checked, except for the export and save commands and the objects listed below: the keys of another
-object inside a value (`artboardLayout: {…}`) are the command's to read. An effect's `params` are checked too: `effect.apply` (and `appearance.addEffect`) and `effect.setParams`
+object inside a value (`artboardLayout: {…}`) are the command's to read. An effect's `params` are checked too: `effect.apply` (and `appearance.addEffect`), `addon.color.filter` and `effect.setParams`
 check them against the effect's own entry in `effect.list`, its `defaults` and the keys its `params` text names. A key
 the effect doesn't take, or a value of another type than the effect reads (a string for a number, a number for a
 switch), is refused the same way:
@@ -35263,6 +35263,8 @@ the other colour adjustments (Effect › Color Adjustments); each colour keeps i
 adjustment, the add-on's or one of Effect › Color Adjustments', to the colours themselves instead of as a live effect:
 fills, strokes, type, gradient meshes, embedded images and pattern tiles, as `edit.colors.invert` reaches them, as one
 undo step (none when nothing changes). Missing `params` take the effect's dialog defaults; the objects' own effects stay as they are.
+The `params` are checked as those of `effect.apply` are: a key that the effect does not take, or a number outside the
+range that its `params` text gives, is an error and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"addon.color.exposure","params":{"exposure":1.5}}}}
