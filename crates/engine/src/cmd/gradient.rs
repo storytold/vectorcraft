@@ -410,10 +410,17 @@ impl StopOwner {
     /// characters it will change (`on_characters`).
     pub(crate) fn for_paint(s: &Session, fill: bool, item: Option<Option<usize>>, on_characters: bool) -> Self {
         let source = s.proxy_source(!fill).map(|(n, row)| (n.id, row));
+        let shown = source.and_then(|(_, row)| row);
         Self {
             fill,
             source: source.map(|(id, _)| id),
-            source_item: item.unwrap_or(source.and_then(|(_, row)| row)),
+            source_item: item.unwrap_or(shown),
+            // A row named by the params is the owner's row too, not the row active when the edit ends,
+            // unless it is the row the proxy shows now: then it is the same owner as StopOwner::of.
+            item: match item {
+                Some(row) if row != shown => row,
+                _ => s.appearance_item(),
+            },
             painter: s.painting_tool(!fill),
             characters: s.proxy_text_selection().filter(|_| on_characters),
             ..Self::of(s)
@@ -456,6 +463,12 @@ impl StopOwner {
 
     pub(crate) fn freeform_mark(self) -> Option<(u64, u64)> {
         self.freeform_mark
+    }
+
+    /// The document, paint owner, paint row and Fill/Stroke (`stroke`) the mark was made on, even
+    /// when another proxy, row, selection or object has focus now.
+    pub(crate) fn selected_paint(self) -> Option<(u64, NodeId, Option<usize>, bool)> {
+        Some((self.doc?, self.source?, self.source_item, !self.fill))
     }
 
     /// Point count on this mark's paint, even when another proxy or object is active.

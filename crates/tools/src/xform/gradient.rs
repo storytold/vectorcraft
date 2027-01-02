@@ -85,6 +85,9 @@ const OFF_BAR: f64 = 24.0;
 const TICK: f64 = 5.0;
 /// A press becomes a drag after this much movement.
 const DRAG_START: f64 = 3.0;
+/// The longest gap between presses that still count as one multi-click (the host's double-click
+/// time, `craft::behavior::press::MULTI_CLICK_TIME`), in seconds.
+pub const MULTI_CLICK_TIME: f64 = 0.3;
 /// Arrow-key nudges of the selected stop (Shift: the big step).
 const NUDGE: f32 = 0.01;
 const NUDGE_BIG: f32 = 0.1;
@@ -264,13 +267,32 @@ struct Gesture {
     stop: Option<Option<usize>>,
 }
 
+/// A point join held in an undo interaction until the next input distinguishes a click from a
+/// double-click that opens the point's colour popover.
+#[derive(Clone, Copy, Debug)]
+struct FreeClick {
+    at: Point,
+    /// The presses after the release that made the join: the first can be the second click of a
+    /// double-click, the second means a later double-click and commits the join.
+    presses: u8,
+    /// Seconds passed since the joining release, counted by [`Tool::tick`]; once the double-click
+    /// time has passed, the join commits on its own.
+    waited: f64,
+    /// The first host tick can include time from before the release (for example a long pointer
+    /// rest followed by a click in one UI pass), so only later ticks count toward the timeout.
+    skip_first_tick: bool,
+}
+
 #[derive(Default)]
 pub struct GradientTool {
     gesture: Option<Gesture>,
     /// A press on a freeform gradient's annotator.
     free: Option<freeform::Gesture>,
+    /// A point join held in an undo interaction until the next input, a dialog or panel edit, the
+    /// pointer leaving the canvas, or the double-click time passing commits it.
+    free_click: Option<FreeClick>,
     /// The line Lines mode is drawing on a freeform gradient.
-    lines: freeform::Lines,
+    pub(super) lines: freeform::Lines,
     /// Smart Guides for the vector being drawn or the handle being dragged, and for the pointer
     /// hovering over the art.
     snap: DrawSnap,
@@ -831,6 +853,13 @@ impl GradientTool {
     }
 }
 
+impl GradientTool {
+    /// Is a held press on a point or the art waiting to join the open line?
+    fn holds_line_press(&self) -> bool {
+        self.lines.open && self.free.as_ref().is_some_and(freeform::Gesture::may_join)
+    }
+}
+
 impl Tool for GradientTool {
     fn id(&self) -> &'static str {
         "gradient"
@@ -861,25 +890,83 @@ impl Tool for GradientTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let mut out = vec![];
+        if let Some(mut click) = self.free_click {
+            let near = ev.pos.distance(click.at) <= cx.tol(freeform::POINT_HIT);
+            if ev.kind == PointerKind::DoubleClick && near {
+                self.free_click = None;
+                if let Some(a) = FreeformAnnotator::of(cx) {
+                    let mut actions = vec![Action::Cancel];
+                    actions.extend(freeform::double_click(cx, &a, ev.pos, &mut self.lines));
+                    return actions;
+                }
+                self.lines.close();
+                return vec![Action::Cancel];
+            }
+            if ev.kind == PointerKind::Down && near {
+                if click.presses == 0 {
+                    // The first press after the joining release can be the second click of the
+                    // double-click that cancels the join.
+                    click.presses = 1;
+                    self.free_click = Some(click);
+                } else {
+                    // A second press is a later double-click: commit the join.
+                    self.free_click = None;
+                    out.push(Action::Commit);
+                }
+            } else if !near || matches!(ev.kind, PointerKind::Drag | PointerKind::TripleClick) {
+                self.free_click = None;
+                out.push(Action::Commit);
+            }
+        }
         // A freeform gradient: its points instead of the bar.
         match (ev.kind, &mut self.free) {
             (PointerKind::Down, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    let (out, g) = freeform::press(cx, &a, ev.pos);
+                    self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
+                    let (actions, g) = freeform::press(cx, &a, &self.lines, ev.pos);
                     self.free = Some(g);
+                    out.extend(actions);
                     return out;
                 }
             }
-            (PointerKind::Drag, Some(g)) => return freeform::drag(cx, g, ev.pos),
+            (PointerKind::Drag, Some(g)) => {
+                out.extend(freeform::drag(cx, g, ev.pos));
+                return out;
+            }
             (PointerKind::Up, Some(_)) => {
+                if let Some(a) = FreeformAnnotator::of(cx) {
+                    self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
+                }
                 if let Some(g) = self.free.take() {
-                    return freeform::release(cx, FreeformAnnotator::of(cx).as_ref(), g, &mut self.lines);
+                    let actions = freeform::release(cx, g, &mut self.lines);
+                    let held = self.free_click.take();
+                    // A release that runs another edit commits the held join first, so the two
+                    // edits undo one at a time.
+                    if held.is_some() && actions.iter().any(|a| matches!(a, Action::Exec(..))) {
+                        out.push(Action::Commit);
+                    } else {
+                        self.free_click = held;
+                    }
+                    if self.free_click.is_none() && actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "paint.freeform.connectPoints"))
+                    {
+                        self.free_click = Some(FreeClick { at: ev.pos, presses: 0, waited: 0.0, skip_first_tick: true });
+                        out.push(Action::Begin("Gradient".into()));
+                    }
+                    out.extend(actions);
+                    return out;
                 }
             }
-            (PointerKind::Move, None) => freeform::hover(cx, &mut self.lines, ev.pos),
+            (PointerKind::Move, None) => {
+                if let Some(a) = FreeformAnnotator::of(cx) {
+                    self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
+                }
+                freeform::hover(cx, &mut self.lines, ev.pos);
+            }
             (PointerKind::DoubleClick, _) => {
                 if let Some(a) = FreeformAnnotator::of(cx) {
-                    return freeform::double_click(cx, &a, ev.pos);
+                    out.extend(freeform::double_click(cx, &a, ev.pos, &mut self.lines));
+                    return out;
                 }
             }
             _ => {}
@@ -887,7 +974,7 @@ impl Tool for GradientTool {
         if matches!(ev.kind, PointerKind::Move) {
             self.hover(cx, ev.pos);
         }
-        match ev.kind {
+        out.extend(match ev.kind {
             PointerKind::Down => self.press(cx, ev.pos, ev.mods),
             PointerKind::Drag => self.drag(cx, ev.pos, ev.mods),
             PointerKind::Up => self.release(cx, ev.pos),
@@ -898,15 +985,48 @@ impl Tool for GradientTool {
                 vec![Self::select_stop(i), Action::Dialog("gradientStop".into(), json!({ "index": i, "x": at.x, "y": at.y }))]
             }
             PointerKind::Move | PointerKind::TripleClick => vec![],
-        }
+        });
+        out
     }
 
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
+        if key == ToolKey::Escape && self.holds_line_press() {
+            return true;
+        }
         if let Some(a) = FreeformAnnotator::of(cx) {
             return freeform::claims_key(cx, &a, &self.lines, key);
         }
         matches!(key, ToolKey::Delete | ToolKey::Backspace | ToolKey::Left | ToolKey::Right)
             && cx.gradient_stop.is_some_and(|i| Annotator::of(cx).is_some_and(|a| i < a.gradient.stops.len()))
+    }
+
+    /// Counts the time since a joining release while no press is held: once the double-click time
+    /// has passed, a later press cannot be the second click of a double-click, so the join commits.
+    fn tick(&mut self, _cx: &ToolContext, dt: f64) -> Vec<Action> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return vec![];
+        }
+        let Some(click) = self.free_click.as_mut().filter(|_| self.free.is_none() && self.gesture.is_none()) else {
+            return vec![];
+        };
+        if click.skip_first_tick {
+            click.skip_first_tick = false;
+            return vec![];
+        }
+        click.waited += dt;
+        if click.waited < MULTI_CLICK_TIME {
+            return vec![];
+        }
+        self.free_click = None;
+        vec![Action::Commit]
+    }
+
+    fn wants_ticks(&self) -> bool {
+        self.free_click.is_some() && self.free.is_none() && self.gesture.is_none()
+    }
+
+    fn wants_ticks_without_press(&self) -> bool {
+        self.wants_ticks()
     }
 
     /// A dropped drag is canceled as by Escape. A dropped click does nothing, and the line Lines
@@ -917,33 +1037,101 @@ impl Tool for GradientTool {
         }
         (self.gesture, self.free) = (None, None);
         self.snap.clear();
-        vec![]
+        if self.free_click.take().is_some() { vec![Action::Commit] } else { vec![] }
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.snap.clear();
-        vec![]
+        if self.free_click.take().is_some() { vec![Action::Commit] } else { vec![] }
+    }
+
+    fn history_moved(&mut self) {
+        // External edits and Undo may move the gradient's lines. The active line is checked
+        // against the gradient on the next event; clearing here would drop the line even when
+        // the external edit left it as the tool left it.
+        self.lines.mark_history_moved();
+    }
+
+    /// An open line or a held press names freeform points and lines by index, which a command
+    /// from outside the tool can renumber ([`Self::after_command`]).
+    fn holds_numbered_points(&self) -> bool {
+        self.free.is_some() || self.lines.active() || self.free_click.is_some()
+    }
+
+    /// A command from outside the tool commits the held joined click first, as its own undo step,
+    /// so the join is kept and Undo takes back the command and the join one at a time.
+    fn take_held_interaction_commit(&mut self) -> bool {
+        self.free_click.take().is_some()
+    }
+
+    /// A command from outside the tool may have changed the gradient a held press captured its
+    /// point and line indices on: drop the press so its release connects nothing stale. The
+    /// active line is checked against the gradient as well.
+    fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        let mut out = vec![];
+        // A proxy focus or Appearance row command changes cx.fill_active/appearance_item without
+        // changing the paint a held press captured. Check the original paint so that these changes
+        // do not discard that press.
+        let captured = self.free.as_ref().map(freeform::Gesture::owner).or_else(|| self.lines.owner());
+        let stroke = captured.map_or(!cx.fill_active, |owner| owner.stroke());
+        let item = captured.map_or_else(|| paint_item(cx), |owner| owner.item());
+        if let Some(a) = FreeformAnnotator::of_paint_item(cx, stroke, item) {
+            let owner = a.owner_on(cx, stroke);
+            let mismatched = self.free.as_ref().is_some_and(|g| if g.began() { !g.still_drags(&a, owner) } else { !g.still_matches(cx, &a, owner) });
+            if mismatched {
+                // A drag that cannot continue ends its interaction as it is dropped.
+                if self.free.take().is_some_and(|g| g.began()) {
+                    out.push(Action::Cancel);
+                }
+            }
+            self.lines.sync(owner, a.freeform.points.len(), &a.freeform.lines);
+            // A command can select a point that is not on the active line: the next addition then
+            // continues the selected point's own line, as after a drag release.
+            self.lines.keep_selected(cx.freeform_point_on(a.id, a.item, stroke));
+        } else if self.free.take().is_some_and(|g| g.began()) {
+            out.push(Action::Cancel);
+        }
+        if self.free_click.take().is_some() {
+            out.push(Action::Commit);
+        }
+        out
     }
 
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
+        if key == ToolKey::Escape && self.holds_line_press() {
+            self.lines.close();
+            return vec![];
+        }
         if key == ToolKey::Escape && self.busy() {
             self.gesture = None;
             self.snap.clear();
-            return self.free.take().map_or_else(|| vec![Action::Cancel], |g| freeform::cancel(&g));
+            return self.free.take().map_or_else(|| vec![Action::Cancel], |g| freeform::cancel(cx, &g));
         }
         if self.busy() || !self.claims_key(cx, key) {
             return vec![];
         }
+        // A key acts on the document after a joined click: commit the held join first as its own
+        // undo step, as outside commands do, instead of folding the key's edit into the join.
+        let commit_click = self.free_click.take().is_some();
         if let Some(a) = FreeformAnnotator::of(cx) {
-            return freeform::key(cx, &a, &mut self.lines, key);
+            self.lines.sync(a.owner(cx), a.freeform.points.len(), &a.freeform.lines);
+            // A held click on a point prepared a join with the point indices it saw. A key that
+            // deletes a point before the release would leave the captured indices pointing at the
+            // points after it: cancel the press, so the release dispatches nothing.
+            if matches!(key, ToolKey::Delete | ToolKey::Backspace) {
+                self.free = None;
+            }
+            let mut out: Vec<Action> = commit_click.then(|| Action::Commit).into_iter().collect();
+            out.extend(freeform::key(cx, &a, &mut self.lines, key));
+            return out;
         }
-        let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return vec![] };
+        let (Some(a), Some(i)) = (Annotator::of(cx), cx.gradient_stop) else { return commit_click.then_some(Action::Commit).into_iter().collect() };
         let stops = &a.gradient.stops;
         let (params, sel) = match key {
             // Never below two stops: Delete then does nothing.
             ToolKey::Delete | ToolKey::Backspace => match remove_stop(stops, i) {
                 Some(v) => (Self::stops_params(cx, &v), i.min(v.len() - 1)),
-                None => return vec![],
+                None => return commit_click.then_some(Action::Commit).into_iter().collect(),
             },
             _ => {
                 let step = if mods.shift { NUDGE_BIG } else { NUDGE };
@@ -951,7 +1139,9 @@ impl Tool for GradientTool {
                 (Self::stop_params(cx, i, "offset", offset), move_stop(stops, i, offset).1)
             }
         };
-        vec![Action::Exec("paint.editGradient".into(), params), Self::select_stop(sel)]
+        let mut out: Vec<Action> = commit_click.then(|| Action::Commit).into_iter().collect();
+        out.extend([Action::Exec("paint.editGradient".into(), params), Self::select_stop(sel)]);
+        out
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {

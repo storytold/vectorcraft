@@ -1645,8 +1645,10 @@ const REST_SLOP: f64 = 2.0;
 
 /// Works on with a tool that keeps working while the button is held (Twirl, Pucker, Bloat), after the host's pass, and
 /// asks for the next pass. Only the press the canvas gave the tool counts: a pan, or a press an agent sent the session,
-/// also while the button is down on the canvas, does not. `pointer` is the pointer in this pass, before the pass
-/// scrolls the view.
+/// also while the button is down on the canvas, does not. A tool that counts time with no button held (the Gradient tool's
+/// joined click) gets the frame's time even when the canvas began no press; Twirl, Pucker and Bloat get none then, so a
+/// stroke a control request began does not grow while the button rests on the canvas. `pointer` is the pointer in this
+/// pass, before the pass scrolls the view.
 ///
 /// The brush works on once the pointer has rested at one point of the document for [`HOLD_EVERY`], so a click whose
 /// pointer slips stays one application. A pass in which the pointer or the view moved gives no time, also when the
@@ -1655,7 +1657,23 @@ const REST_SLOP: f64 = 2.0;
 fn work_held_brush(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, view: ViewInfo, pointer: Option<PointerEvent>) {
     let last = app.canvas.brush_rest.take();
     let pressed = app.canvas.brush_press && app.canvas.grab.is_some() && ToolHost::in_gesture(ui.ctx(), pass.id);
-    if !pressed || !app.session.tool_wants_ticks() {
+    if !pressed {
+        // A tool counting time with no button held (the Gradient tool's joined click waits out the
+        // double-click time) gets the frame's elapsed time and asks for the next pass. Tools that
+        // tick only during their own held stroke (Twirl, Pucker, Bloat) get none, also when a
+        // control request started the stroke.
+        if !app.session.tool_wants_ticks_without_press() {
+            return;
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        let dt = craft::ui::runtime::frame::pass_elapsed(ui.ctx()).min(MAX_HELD_SECS);
+        if dt > 0.0 {
+            let r = app.session.tool_tick(dt, view);
+            apply_requests(app, r);
+        }
+        return;
+    }
+    if !app.session.tool_wants_ticks() {
         return;
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));

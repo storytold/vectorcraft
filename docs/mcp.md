@@ -3187,7 +3187,7 @@ art, edit the design with `graph.design`.
 The graph also stores a paint or stroke weight that one of these commands changes on the topmost visible fill or stroke
 of a path directly in a series: a weight set with `stroke.set`, `stroke.weightUp` or `stroke.weightDown`; a gradient
 made, placed or edited with `paint.editGradient`, `paint.setGradientGeom`, `paint.freeform.addPoint`,
-`paint.freeform.setPoint`, `paint.freeform.deletePoint`, `paint.freeform.addLine` or `paint.freeform.splitLine`; and a
+`paint.freeform.setPoint`, `paint.freeform.deletePoint`, `paint.freeform.addLine`, `paint.freeform.connectPoints` or `paint.freeform.splitLine`; and a
 color changed by `paint.invert`, `paint.complement`, `edit.colors.invert`, `edit.colors.adjustBalance`,
 `edit.colors.saturate`, `edit.colors.toCMY`, `edit.colors.toCMYK`, `edit.colors.toGrayscale`, `edit.colors.toRGB`,
 `edit.colors.blendFrontToBack`, `edit.colors.blendHorizontally`, `edit.colors.blendVertically`, `recolor.apply`,
@@ -5244,10 +5244,30 @@ CSS palette export skips contour swatches.
 `paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
-line?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`, `splitLine {line, segment, t?}` and
-`selectPoint {index|null}` edit them (`index` defaults to the selected point; each edit is one undo step).
-After adding a point to several gradients with different point counts, an edit without `index` takes each
-gradient's newly added point. An explicit numeric index keeps its literal meaning.
+line?, from?, fromAt?, lineIndex?, newLine?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`,
+`connectPoints {from?, to, fromAt?, toAt?, prevAt?, line?, newLine?}`,
+`splitLine {line, segment, t?}` and `selectPoint {index|null}` edit them (`index` defaults to the selected
+point; each edit is one undo step). After adding a point to several gradients with different point counts, an
+edit without `index` takes each gradient's newly added point. An explicit numeric index keeps its literal meaning.
+`connectPoints` extends the line ending or starting at `from` (else starts a line there) and selects `to`; with
+`line`, it extends that line at `from` instead (or starts a new line when `from` is not an end of the line), so
+another line at `from` stays as it is. `fromAt` and `toAt` give the endpoints of `connectPoints` in document
+coordinates, and must be given together: each edited gradient finds its own points there (so a type object with
+several runs, or a point added to several gradients, uses each gradient's own indices), preferring the given
+`from`/`to` index when points share the place. A gradient that lacks one of the two points is left as it is; an
+error is returned when only one of them is given, when no edited gradient has both points, or when `line` is not a
+line of a gradient; a refused call changes no gradient and selects no point. `prevAt` gives the neighbor of `from`
+on the active line in document coordinates so each gradient can continue that line instead of another line at
+`from`. `newLine: true` starts a new line from `from` instead of extending a line there; it cannot be used with
+`line` or `prevAt` on `connectPoints`, or with `lineIndex` or `prevAt` on `addPoint` with `line: true`.
+`from` defaults to the selected point. The returned `line` is a line that changed. `addPoint` with `line: true` joins the
+new point to `from`, or else to the selected point, on
+`lineIndex` when given, else on the line ending or starting there; without `from`, `fromAt` or a selected point,
+`line: true` is an error (a saved step recorded before this check, with no `lineIndex`, adds the point without
+joining a line); `fromAt` gives the start point in document coordinates and each gradient finds its own point
+there, while a gradient without that point gets the new point unjoined;
+`lineIndex` extends that line only when the start point is one of its ends, else it starts a new line from the
+start point. A point already on another line is shared, and lines are never merged.
 `opacity` and `spread` take 0 to 1, or a percentage up to 100, and `t` takes 0 to 1. A number outside its range is
 refused, also for the points of a paint's `freeform`. A saved step uses the nearest end of the range. With
 characters selected by the Type tool and no `ids`, `id` or `item`, `paint.editGradient`, `paint.setGradientGeom`,
@@ -5291,8 +5311,13 @@ On the canvas the selected point also shows its spread as a dashed ring with a h
 to its right: drag the ring or handle to change the spread. Dragging a point out of the object removes it, and
 double-clicking one opens its popover (dialog `gradientStop`, which on a freeform gradient edits the selected point:
 set `color`, `opacity` and `spread` and confirm). In Lines mode successive clicks on the art draw one smooth line
-through the points they add; a click on an existing point first continues the line from it, and `press_key` Escape
-(or a click off the art) ends it:
+through the points they add; a click on an existing point first starts the line from it, and with a line open a
+click on another existing point joins the open line to it (with `connectPoints {line}` naming the active line) and
+continues from there; a click on the point the open line already joins directly only selects it and continues
+from that line, without drawing the same segment again. The line being drawn stays active through a point shared
+with another line, so `line` is passed on and used as `lineIndex` by `addPoint {line: true}`. `press_key` Escape
+while the button is held ends the line, and the release adds no connection; Escape (or a click off the art) ends
+it:
 
 ```json
 {"name":"pointer_gesture","arguments":{"tool":"gradient","events":[{"kind":"down","x":110,"y":190},{"kind":"up","x":110,"y":190},{"kind":"down","x":150,"y":170},{"kind":"up","x":150,"y":170}]}}
@@ -6300,7 +6325,7 @@ and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `over
 `swatch.delete`; `fromArtwork`, `toGlobal` and `includeTints` in `swatch.newGroup`; `global` and `selection` in
 `swatch.addUsedColors`; `visible` in `appearance.setItem`; `copy` in `appearance.transfer`; `reverse` and `append` in
 `appearance.copyFrom`; `reverse` and `stroke` in `paint.editGradient`; `stroke` in `paint.setGradientGeom` and in
-`paint.freeform.addPoint`, `setPoint`, `deletePoint`, `addLine`, `splitLine` and `get`; `erase`,
+`paint.freeform.addPoint`, `setPoint`, `deletePoint`, `addLine`, `connectPoints`, `splitLine` and `get`; `erase`,
 `openFilledAsClosed` and `splitStroke` in `shapeBuilder.merge`; `openFilledAsClosed` in `shapeBuilder.regions` and `shapeBuilder.copyRegion`; `closeGaps` in `livePaint.gapOptions`; and
 `enhanced` in `imageTrace.make` and `imageTrace.makeAndExpand`. An explicit null is refused; omit the key to keep its default.
 

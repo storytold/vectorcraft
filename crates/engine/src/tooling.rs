@@ -844,6 +844,13 @@ impl Session {
             r?;
             settled = warnings;
         }
+        // A held join is committed before the lent tool previews from the document: its interaction
+        // started before the join, so previewing from it would drop the join.
+        if self.active().is_some_and(|st| st.interaction.is_some()) && self.tool.take_held_interaction_commit() {
+            let (r, warnings) = self.collect_settled_warnings(|s| s.commit_interaction());
+            r?;
+            settled.extend(warnings);
+        }
         // The Selection and Group Selection tools act on the instance whole.
         self.select_whole_instance(id);
         // The lending tool does not see the press: it counts as a press elsewhere for the clicks a
@@ -1178,6 +1185,11 @@ impl Session {
         let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let fit_bounds = |id| st.clicked_art_bounds(doc, id);
         let step_undone = |step| st.history.undone(step);
+        let freeform_point_mark = if self.tool.id() == "eyedropper" {
+            None
+        } else {
+            self.freeform_point.and_then(|(index, owner)| owner.selected_paint().map(|(doc, id, item, stroke)| (index, doc, id, item, stroke)))
+        };
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -1235,6 +1247,7 @@ impl Session {
             constrain_angle: self.prefs.constrain_angle,
             keyboard_increment: self.keyboard_increment(),
             freeform_point: if self.tool.id() == "eyedropper" { self.pick_freeform_point() } else { self.selected_freeform_point() },
+            freeform_point_mark,
             freeform_point_added: self.selected_freeform_point().is_some_and(|i| self.added_freeform_point_tag(i).is_some()),
             freeform_point_removed: self
                 .active()
@@ -1777,6 +1790,9 @@ impl Session {
     /// dropped press. Pointer events held after the last held release belong to the press the tool
     /// has, and are removed with it.
     pub fn drop_tool_press(&mut self, view: ViewInfo) -> Result<()> {
+        if self.active().is_some_and(|st| st.interaction.is_some()) && self.tool.take_held_interaction_commit() {
+            self.commit_interaction()?;
+        }
         let (from, held) = self.held_press();
         let keep: Vec<bool> = (self.held_input.iter().enumerate())
             .map(|(j, (_, input, _))| match input {
@@ -2185,6 +2201,12 @@ impl Session {
         self.tool.wants_ticks()
     }
 
+    /// Does the active tool count time with no pointer button held
+    /// ([`vectorcraft_tools::Tool::wants_ticks_without_press`])?
+    pub fn tool_wants_ticks_without_press(&self) -> bool {
+        self.tool.wants_ticks_without_press()
+    }
+
     /// Did the active tool leave part of its overlays for the next frame
     /// ([`vectorcraft_tools::Tool::overlays_pending`])?
     pub fn tool_overlays_pending(&self) -> bool {
@@ -2584,7 +2606,10 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.ime_caret(cx))
     }
 
-    /// Ends the active tool's hover. Keeps it cleared on replay when held input has no unreleased press.
+    /// Ends the active tool's hover ([`vectorcraft_tools::Tool::hover_ended`]). Keeps it cleared on
+    /// replay when held input has no unreleased press. A held interaction the tool kept open (the
+    /// Gradient tool's joined click) is committed first, so leaving the canvas keeps it as its own
+    /// undo step.
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
         let kept = !self.held_input.is_empty() && !self.queued_pointer_held();
         self.held_hover = kept.then_some(HeldHover { moved: None, next: self.input_count });
@@ -2594,6 +2619,12 @@ impl Session {
     fn clear_tool_hover(&mut self, view: ViewInfo) {
         self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
+        if self.active().is_some_and(|st| st.interaction.is_some())
+            && self.tool.take_held_interaction_commit()
+            && let Err(e) = self.commit_interaction()
+        {
+            log::warn!("committing the tool's held interaction on leaving the canvas: {e}");
+        }
     }
 
     /// Ends the hover on an automation `leave` when the button is up and no queued press is unreleased.
@@ -3437,9 +3468,15 @@ impl Session {
             self.notify_text_tool(cmd);
         }
         let acts = self.with_tool_cx(self.last_view, |t, cx| t.after_command(cx));
+        let cancel = acts.iter().any(|a| matches!(a, Action::Cancel));
         // The command itself succeeded: a failure here only leaves the edit as it was.
         if let Err(e) = self.apply_actions(acts) {
             log::warn!("ending the text edit: {e}");
+        }
+        // A canceled drag restores the freeform point selection saved at its press, adjusted for
+        // any outside edit; the drag's own gesture is gone, so its release will not restore it.
+        if cancel && let Some(point) = self.press_point.take() {
+            self.freeform_point = point;
         }
     }
 

@@ -508,6 +508,14 @@ pub trait Tool: Send {
     fn holds_numbered_points(&self) -> bool {
         false
     }
+    /// Whether a command from outside the tool must commit the tool's open interaction before it
+    /// runs, as its own undo step, and let go of the held input that kept it open. The Gradient
+    /// tool holds a click that joined freeform points in an interaction until the next press or
+    /// double-click shows whether it opens the point's colour popover; an outside command must
+    /// keep the join.
+    fn take_held_interaction_commit(&mut self) -> bool {
+        false
+    }
     /// The undo history moved outside the tool (an edit, Undo or Redo the tool did not make), or
     /// another document became active. The Blend tool drops its first pick and stops adding to the
     /// blend it just made.
@@ -547,14 +555,22 @@ pub trait Tool: Send {
     /// A press on the canvas went to a view tool, the borrowed selection tool, or the Plane
     /// Switching Widget. The Live Paint Bucket counts it among the clicks a triple-click compares.
     fn press_elsewhere(&mut self) {}
-    /// Time passes while the pointer button is held (`dt` seconds since the last tick, whether or
-    /// not the pointer moved): tools that keep working while the brush holds still (Twirl, Pucker,
-    /// Bloat) act on it. The host supplies the time, so tests and agents drive it exactly.
+    /// Time passes (`dt` seconds since the last tick, whether or not the pointer moved): tools
+    /// that keep working while the brush holds still (Twirl, Pucker, Bloat) act on it while the
+    /// pointer button is held, and a tool that counts time with no button held (the Gradient
+    /// tool's joined click) acts on it then too. The host supplies the time, so tests and agents
+    /// drive it exactly.
     fn tick(&mut self, _cx: &ToolContext, _dt: f64) -> Vec<Action> {
         vec![]
     }
     /// Does the tool want [`Tool::tick`]s now (the host keeps time only then)?
     fn wants_ticks(&self) -> bool {
+        false
+    }
+    /// Does the tool count time with no pointer button held ([`Tool::tick`]), so that the host
+    /// ticks it also when the canvas did not start the press? Only the Gradient tool's waiting
+    /// joined click does; a stroke a control request started gets no time from a hold on the canvas.
+    fn wants_ticks_without_press(&self) -> bool {
         false
     }
     /// Does the tool build a stroke from the drag's samples (the Pencil and the other freehand
@@ -1222,6 +1238,7 @@ pub(crate) mod testutil {
             constrain_angle: 0.0,
             keyboard_increment: 1.0,
             freeform_point: None,
+            freeform_point_mark: None,
             freeform_point_added: false,
             freeform_point_removed: false,
             raster_sample: 1,

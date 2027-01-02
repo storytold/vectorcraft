@@ -367,6 +367,10 @@ pub struct ToolContext<'a> {
     /// The selected freeform gradient point (`paint.freeform.selectPoint`), marked on the
     /// freeform annotator.
     pub freeform_point: Option<usize>,
+    /// The paint the selected freeform point was selected on: its index, document uid, paint
+    /// owner, paint row and Fill/Stroke (`stroke`), also after another proxy, row or object has
+    /// focus now. None when no freeform point is selected.
+    pub freeform_point_mark: Option<(usize, u64, NodeId, Option<usize>, bool)>,
     /// `freeform_point` was added to several gradients at once, where its index can differ: a point command without
     /// `index` edits it in each of them.
     pub freeform_point_added: bool,
@@ -656,6 +660,13 @@ impl ToolContext<'_> {
     pub fn view_angle(&self) -> f64 {
         // `right` is one screen pixel to the right, in document units.
         self.screen.map(|s| (-s.right.y).atan2(s.right.x).to_degrees()).filter(|a| a.is_finite()).unwrap_or(0.0)
+    }
+    /// The selected freeform point when it was selected on paint `id` (row `item`, `stroke`),
+    /// even after another proxy, row or object has focus now. None while no point is selected on
+    /// that paint (or the point was selected on another paint).
+    pub fn freeform_point_on(&self, id: NodeId, item: Option<usize>, stroke: bool) -> Option<usize> {
+        let (index, doc, mark_id, mark_item, mark_stroke) = self.freeform_point_mark?;
+        (doc == self.revision.0 && mark_id == id && mark_item == item && mark_stroke == stroke).then_some(index)
     }
     /// How near (document units) a smart guide target pulls: Smart Guides → Snapping Tolerance.
     pub fn snap_tol(&self) -> f64 {
