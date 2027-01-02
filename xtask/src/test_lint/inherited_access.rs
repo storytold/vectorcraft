@@ -106,7 +106,7 @@ fn hits_on(target: &Target, file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             // Where the test reads the lists that the assertion compares.
             let direct = reads.iter().copied().filter(|&at| from <= at && at < to);
             let through = lists.iter().flat_map(|&list| list_uses(m, list, (from, to)).map(move |at| read_at(m, list, at)));
-            if direct.chain(through).any(|at| is_open(last_run(m, &all, at, call.at))) {
+            if direct.chain(through).any(|at| is_open(last_run(m, &all, at, to))) {
                 let note = format!("{}! compares an access list that can hold entries of the folder", call.name);
                 hits.push(file.hit(call.at, Rule::InheritedAccess, &test.name, note));
             }
@@ -191,24 +191,27 @@ fn is_whole(m: &[u8], at: usize) -> bool {
 }
 
 /// The uses of a whole list in `from..to` through the local of `list`, up to the assignment that gives the local
-/// another value. One that may not run, as under a condition, leaves the list in it.
+/// another value. One that may not run, as under a condition, leaves the list in it, and so does one that makes
+/// the value from the local itself.
 fn list_uses<'a>(m: &'a [u8], List { name, since, .. }: List<'a>, (from, to): (usize, usize)) -> impl Iterator<Item = usize> + 'a {
     let bound = move |at: usize| let_binding(m, name.as_bytes(), at);
     // For an assignment, the binding is already in scope at the source of the value.
     let binding = words(m, b"let", since, since + 3).first().copied().or_else(|| bound(since));
     let named = move |from: usize| words(m, name.as_bytes(), from, to).into_iter().filter(move |&at| bound(at) == binding);
-    let writes: Vec<(usize, usize)> = named(since + 1).filter_map(|at| assignment(m, at)).collect();
+    let replaces = |&(start, eq, end): &(usize, usize, usize)| start < eq && words(m, name.as_bytes(), eq, end).is_empty();
+    let writes: Vec<_> = named(since + 1).filter_map(|at| assignment(m, at)).filter(replaces).map(|(start, _, end)| (start, end)).collect();
     let is_replaced = move |at: usize| writes.iter().any(|&(start, end)| end <= at && assignment_reaches(m, start, at, &[]));
     named(from.max(since + 1)).filter(move |&at| is_whole(m, at) && !is_replaced(at))
 }
 
-/// The statement that assigns to the local named at `at`, as `own = …;` or `(own, size) = …;`.
-fn assignment(m: &[u8], at: usize) -> Option<(usize, usize)> {
+/// The statement that assigns to the local named at `at`, as `own = …;` or `(own, size) = …;`: its start, its `=` and
+/// its end.
+fn assignment(m: &[u8], at: usize) -> Option<(usize, usize, usize)> {
     let start = skip_ws(m, statement_start(m, 0, at));
     let in_target = |c: &u8| is_ident(*c) || c.is_ascii_whitespace() || matches!(c, b',' | b'(' | b')');
     let eq = at + m[at..].iter().position(|c| !in_target(c))?;
     let assigns = is_assignment(m, eq) && m[start..at].iter().all(in_target) && words(m, b"let", start, at).is_empty();
-    assigns.then(|| (start, statement_end(m, eq).min(block_close(m, start))))
+    assigns.then(|| (start, eq, statement_end(m, eq).min(block_close(m, start))))
 }
 
 /// Where the test reads the list that the use at `at` of `list` gives: there when it calls a closure.
@@ -366,6 +369,7 @@ mod tests {
             // A closure reads the list where the test calls it.
             "        let read = || access(&path);\n        make_private(&path);\n        assert_eq!(read(), before);",
             "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        make_private(&path);\n        read();\n        assert_eq!(own, before);",
+            "        let mut own = String::new();\n        let mut read = || { own = access(&path); };\n        make_private(&path);\n        assert_eq!({ read(); own.clone() }, before);",
             // One entry, and whether the list is protected.
             "        assert!(access(&path).contains(\"me:(F)\"));",
             "        assert_eq!(access(&path).contains(\"me:(F)\"), true);",
@@ -399,6 +403,7 @@ mod tests {
             ("let mut own = access(&path); let kept = own; own = String::new(); assert_eq!(kept, before);", 1),
             ("let mut own = access(&path); if web { own = String::new(); } assert_eq!(own, before);", 1),
             ("let mut own = access(&path); own = own.trim().to_owned(); assert_eq!(own, before);", 1),
+            ("let mut own = access(&path); own = { own.trim().to_owned() }; assert_eq!(own, before);", 1),
             ("let mut own = access(&path); make_private(&path); own = access(&path); assert_eq!(own, before);", 0),
             ("let mut own = access(&path); assert_eq!(own, before); own = String::new();", 1),
             // Each name of a pattern has its own value.

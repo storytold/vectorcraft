@@ -673,12 +673,23 @@ impl Source<'_> {
         let plain = !values.is_empty() && values.iter().all(Value::single);
         let list = self.m[open] == b'[';
         let empty = list && values.is_empty();
-        // The items of a tuple or of the arguments are different things: each has to be from one source itself.
-        let partly = values.iter().any(|value| value.partly);
+        // The items of a tuple or of the arguments are different things: each has to be from one source itself. In
+        // `json!`, a list can be a row with a path and other values of a reply.
+        let has = |is: &dyn Fn(&Value) -> bool| values.iter().any(is);
+        let mixed = list && has(&|value| value.shared) && has(&Value::is_not_shared);
+        let partly = has(&|value| value.partly) || mixed && (has(&|value| value.text && !value.shared) || !self.in_json(open));
         let (texts, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|value| value.text || value.shared);
         let all = texts.into_iter().reduce(Value::either).or_else(|| others.into_iter().filter(|_| list).reduce(Value::either));
         let all = all.unwrap_or_default();
-        Value { plain, name: false, raw: false, list, empty, partly: partly || list && all.partly, ..all }
+        Value { plain, name: false, raw: false, list, empty, partly, ..all }
+    }
+
+    /// Whether the bracket at `open` is in a `json!`, or is its own.
+    fn in_json(&self, open: usize) -> bool {
+        let m = &self.m;
+        std::iter::successors(Some(open), |&at| enclosing_open(m, at))
+            .take_while(|&at| m[at] != b'{' || m[..at].trim_ascii_end().ends_with(b"("))
+            .any(|at| m[..at].ends_with(b"json!"))
     }
 
     /// The text that the `format!` with its arguments in `open..=close` writes. It is one name when its template
@@ -1444,11 +1455,20 @@ impl Source<'_> {
             let start = name.len() - name.iter().rev().take_while(|&&c| is_ident(c) || c >= 0x80).count();
             let callee = &before[start..];
             match self.m[i] {
-                b'{' => matches!(before.last(), Some(b'(' | b'[' | b',' | b':')),
+                b'{' => matches!(before.last(), Some(b'(' | b'[' | b',' | b':')) || self.is_branch_value(i, at),
                 _ if callee.is_empty() || callee == b"!" => true,
                 _ => COMPARED_CALLS.contains(&callee) || callee[0].is_ascii_uppercase(),
             }
         })
+    }
+
+    /// Whether the value of the `if` or `else` branch with the `{` at `open` starts at `at`, and this Windows build
+    /// can run the branch.
+    fn is_branch_value(&self, open: usize, at: usize) -> bool {
+        let m = &self.m;
+        let Some(close) = matching(m, open).filter(|_| self.branches.iter().any(|branch| branch.body == open)) else { return false };
+        let (from, _) = block_tail(m, open, close + 1);
+        from <= at && self.active(at) && m[from..at].iter().all(|&c| c == b'&' || c == b'*' || c.is_ascii_whitespace())
     }
 
     /// Assertions on the text of a path whose names `/` separates.
@@ -1504,13 +1524,17 @@ impl Source<'_> {
     }
 
     /// Whether one of `texts`, those of the operand at `from`, is only in part from [`SHARED`], or the operand is an
-    /// array with an item from it and the text of a path that is not.
+    /// array or an `if` with an item or a branch from it and another one that is not.
     fn partly_shared(&self, texts: &[&Chain], from: usize) -> bool {
         let m = &self.m;
-        let open = from + m[from..].iter().take_while(|&&c| c == b'&' || c.is_ascii_whitespace()).count();
-        let is_item = |c: &&&Chain| m.get(open) == Some(&b'[') && enclosing_open(m, c.at) == Some(open);
+        let start = from + m[from..].iter().take_while(|&&c| c == b'&' || c.is_ascii_whitespace()).count();
+        let is_item = |c: &&&Chain| {
+            let around = enclosing_open(m, c.at);
+            let in_branch = self.branches.iter().any(|branch| branch.chain == start && around == Some(branch.body));
+            in_branch || m.get(start) == Some(&b'[') && around == Some(start)
+        };
         let items: Vec<&Value> = texts.iter().filter(is_item).map(|c| &c.value).collect();
-        let mixed = items.iter().any(|item| item.shared) && items.iter().any(|item| item.text && !item.shared);
+        let mixed = items.iter().any(|item| item.shared) && items.iter().any(|item| item.is_not_shared());
         mixed || texts.iter().any(|c| c.value.partly)
     }
 
@@ -2354,6 +2378,7 @@ use nested::STEM;
             format!("if web {{ {raw} }} else {{ portable_path(&p) }}"),
             "if web { portable_path(&p) } else { reply[\"path\"].as_str().unwrap().to_owned() }".to_owned(),
             format!("vec![portable_path(&p), {raw}]"),
+            "vec![portable_path(&p), reply[\"path\"].as_str().unwrap().to_owned()]".to_owned(),
         ] {
             let compared = format!("let text = {text};\n    assert_eq!(text, portable_path(&q));");
             assert_eq!(in_test(&compared), [(4, "path-text")], "{text}");
@@ -2361,12 +2386,17 @@ use nested::STEM;
         for list in [format!("[portable_path(&p), {raw}]"), format!("&[{raw}, portable_path(&p)]"), format!("vec![{raw}, portable_path(&p)]")] {
             assert_eq!(in_test(&format!("assert_eq!({list}, want.map(portable_path));")), [(3, "path-text")], "{list}");
         }
+        let branches = |one: &str, other: &str| in_test(&format!("assert_eq!(if web {{ {one} }} else {{ {other} }}, portable_path(&r));"));
+        assert_eq!(branches("portable_path(&p)", raw), [(3, "path-text")], "one branch");
+        assert_eq!(branches(raw, raw), [(3, "path-text")], "neither branch");
+        assert_eq!(branches("portable_path(&p)", "portable_path(&q)"), [], "both branches");
         let filled = format!("let mut xs = vec![portable_path(&p)];\n    xs.push({raw});\n    assert_eq!(xs, [portable_path(&q)]);");
         assert_eq!(in_test(&filled), [(5, "path-text")], "a list that the test fills");
         // The parts of a tuple are compared each with its own, and both branches can be from the function.
         for text in [
             "(portable_path(&p), reply[\"name\"].as_str().unwrap())",
             "(portable_path(&p), q.to_string_lossy().into_owned())",
+            "json!([portable_path(&p), reply[\"name\"]])",
             "if web { portable_path(&p) } else { portable_path(&q) }",
             "if cfg!(windows) { portable_path(&p) } else { q.to_string_lossy().into_owned() }",
         ] {
