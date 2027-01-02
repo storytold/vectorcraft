@@ -11,8 +11,9 @@
 //!   them. They would reshape the images and not the art the images are made of. An instance of such a symbol
 //!   is staged as the group of its placed art, and so is one of a symbol whose adjusted and live objects, and
 //!   groups that become one image ([`staged_whole`]), stay as they are because other instances change parts of
-//!   it. An inline graphic of type that shows such a symbol gets a symbol of its own with that art
-//!   ([`super::inline`]).
+//!   it. The same holds for a symbol with changed parts whose type becomes one image with its painted frame: the
+//!   image in the symbol has the colors of the symbol, and each instance gets one with its own. An inline
+//!   graphic of type that shows such a symbol gets a symbol of its own with that art ([`super::inline`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -37,7 +38,8 @@ pub(super) struct StagedSymbols {
     /// Those of `moving` with groups that staging leaves live in the symbol, also through its instances.
     groups: BTreeSet<String>,
     /// Those of `moving` with adjusted and live objects and groups that staging leaves as they are
-    /// ([`FlattenReport::keeps_parts`]), also through its instances.
+    /// ([`FlattenReport::keeps_parts`]), or with changed type that becomes one image with its frame, also through
+    /// its instances.
     parts: BTreeSet<String>,
     /// Starts the names of the symbols with live art. Empty before the document is looked at.
     prefix: String,
@@ -230,14 +232,16 @@ impl StagedSymbols {
     }
 
     /// Does `n`, art of a symbol with changed parts, show an adjusted or live object that staging leaves as it
-    /// is there, with an image that moves in it, or a group that it makes one image of elsewhere
-    /// ([`staged_whole`])? The opacity masks in `n` count too.
+    /// is there, with an image that moves in it, or a group or type that becomes one image ([`staged_whole`])?
+    /// An image in the symbol cannot show the paints that an instance gives the parts of these. The opacity
+    /// masks in `n` count too.
     fn keeps_parts(&self, n: &Node, to: Target, root: bool) -> bool {
         if !drawn(n, root) {
             return false;
         }
         let kept = match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => effects::has_adjustment(n) && self.moves(symbol),
+            NodeKind::Text(_) => staged_whole(n, to),
             _ if is_container(n) => staged_whole(n, to) || (effects::has_adjustment(n) && holds_stage(n, to)),
             _ => moves_live_images(n, to),
         };

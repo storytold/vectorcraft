@@ -3272,8 +3272,8 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
 
 /// Symbol instance `n` as the group of the art that the canvas draws for it, when that art holds an image
 /// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment,
-/// which recolors the art here, or staging leaves groups or changed parts live in the symbol
-/// ([`StagedSymbols::placed_apart`]). When the staging budget has room, [`staged`] makes the images.
+/// which recolors the art here, or staging leaves groups live in the symbol, or instances change parts of it
+/// that an image in it cannot show ([`StagedSymbols::placed_apart`]). When the staging budget has room, [`staged`] makes the images.
 /// Otherwise the bake makes those of a recolored instance from its moved art, and any other instance shows the
 /// images in its symbol. `None` for that instance and any other object, for an instance whose placement exceeds
 /// the remaining work, for one with raster effects on a clipping path in it, and inside the art of its own

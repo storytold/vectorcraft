@@ -24207,7 +24207,8 @@ the box. Keep this key when reapplying parameters returned by `effect.list`.
 
 The [Transform effect](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html)
 makes copies of the object, and where copies overlap, VectorCraft paints them by these rules of its own. A fill covers
-the whole area of its copies, also where a copy that `reflectX` or `reflectY` mirrors overlaps another. A clipping path,
+the whole area of its copies, also where a copy that `reflectX` or `reflectY` mirrors overlaps another. A fill that uses
+the even-odd rule and has a Transform effect with copies of its own has holes where the copies overlap. A clipping path,
 a compound shape and the fill of a group take in the same area. Dashes, arrowheads, a width profile, a brush and a
 gradient along a stroke run the other way on a mirrored copy. Each copy of an object with a stroke aligned to the inside
 or the outside has a stroke of its own. On the canvas and in expanded art, the copies look alike.
@@ -26302,7 +26303,8 @@ object.
 
 A group or layer is such an image too, with its members, when it or one of its own fills and strokes has a raster effect
 and one of those fills and strokes mixes with the members or with another one. The image has the size of the group at the
-document's raster effects resolution. A group without a raster effect keeps its vector art, and a warning names the lost
+document's raster effects resolution, or at that of a Rasterize effect on the group or on one of its fills and strokes
+when that is finer. A group without a raster effect keeps its vector art, and a warning names the lost
 blending modes and opacity. A group too large for an image at that resolution gets one at a lower resolution. When the
 image cannot be made, the members are written as objects of their own, with the warnings about what is lost.
 
