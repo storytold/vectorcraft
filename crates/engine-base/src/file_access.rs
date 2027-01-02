@@ -433,6 +433,13 @@ pub fn confine_process(roots: Arc<AutomationRoots>) -> bool {
     PROCESS.set(roots).is_ok()
 }
 
+/// Whether the process is confined to folder roots rather than the any-file permission, which
+/// is controlled by a saved preference. The folder roots would be lost on a restart without the
+/// original command line.
+pub fn process_confined() -> bool {
+    PROCESS.get().is_some_and(|roots| !roots.is_any_file())
+}
+
 /// Puts the scope it replaced back when dropped (also when `f` panics).
 struct Restore(Option<Scope>);
 

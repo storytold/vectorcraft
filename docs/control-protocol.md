@@ -175,6 +175,8 @@ answering with its window hidden, minimized or covered, or with the screen locke
 
 ## Confining file access
 
+A window started with the named automation folder roots below cannot install updates. To update, start a window without those folder roots.
+
 ```sh
 vectorcraft --control 7979 --automation-read-root /work/project --automation-write-root /work/project/out
 ```

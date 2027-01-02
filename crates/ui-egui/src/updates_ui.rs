@@ -60,7 +60,9 @@ impl Runtime {
 
     /// The updater, built on the first call in a build that allows one; `None` in a nightly.
     fn updater(&mut self) -> Option<&mut Updater> {
-        if self.updater.is_none() && self.allowed {
+        // The installer starts the new build without this one's command line, so the folders
+        // automation is confined to would be forgotten by it: a confined app takes no update.
+        if self.updater.is_none() && self.allowed && !vectorcraft_engine::file_access::process_confined() {
             self.updater = Some(Updater::new(&crate::UPDATE_APP, env!("CARGO_PKG_VERSION")));
         }
         self.updater.as_mut()
@@ -118,6 +120,16 @@ pub(crate) fn check(app: &mut VectorcraftApp) -> Result<Value, String> {
     {
         let at_start = app.updates_rt.startup_wait.take().is_some();
         app.updates_rt.startup_done = true;
+        if app.updates_rt.allowed && vectorcraft_engine::file_access::process_confined() {
+            // Explicit checks always give the reason to both the window and the requesting client.
+            let reason = tl!("This window runs with the folders automation may use set, and an update would start again without them. Update from a window started without them.").to_string();
+            dialogs.with(|h| {
+                if !h.is_open::<HostedAlert>() {
+                    h.open(HostedAlert::new(Alert::new(tl!("VectorCraft Updates").to_string(), reason.clone())));
+                }
+            });
+            return Err(reason);
+        }
         let Some(updater) = app.updates_rt.updater() else {
             // A nightly's updates are the Launcher's: say so, rather than offer a stable release
             // that would install over the profile this build has to stay inside.
@@ -674,6 +686,76 @@ mod tests {
         app.start_pending_update();
         assert!(app.updates_rt.updater.is_none(), "a pass or the exit hook built an updater");
         assert!(app.updates_rt.updater().is_some(), "a use builds the updater");
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_confined_stable_window_refuses_updates() {
+        use crate::os_window::LaunchIdentity;
+        use vectorcraft_engine::file_access::{AutomationRoots, confine_process, unconfined};
+
+        if !crate::testing::in_own_process("updates_ui::tests::a_confined_stable_window_refuses_updates") {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let roots = AutomationRoots::new(&[root.path()], &[]).unwrap().unwrap();
+        assert!(confine_process(roots));
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        app.updates_rt = Runtime::for_identity(LaunchIdentity::Stable);
+        assert!(unconfined(|| app.updates_rt.updater().is_none()));
+        let ctx = crate::unsaved::ready_for_test(&mut app);
+        app.set_startup_update_check(true);
+        for _ in 0..=STARTUP_CHECK_PASSES {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                tick(&mut app, ui.ctx());
+                frame_drawn(&mut app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+        assert!(app.updates_rt.startup_done);
+        assert!(app.updates_rt.updater.is_none());
+        assert_eq!(app.dialogs().unwrap().with(|h| h.open_dialogs().len()), 0);
+
+        app.updates_rt = Runtime::for_identity(LaunchIdentity::Stable);
+        app.set_startup_update_check(true);
+        let reason = check(&mut app).expect_err("a manual check must report why it was refused");
+        assert!(!reason.is_empty());
+        assert!(app.dialogs().unwrap().with(|h| h.is_open::<HostedAlert>()));
+        assert!(app.updates_rt.updater.is_none());
+    }
+
+    /// Any-file automation is controlled by a saved preference, not by folder arguments. It
+    /// must not suppress either updater creation or a requested update check, even after revocation.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_stable_window_with_any_file_automation_can_check_for_updates() {
+        use crate::os_window::LaunchIdentity;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use vectorcraft_engine::file_access::{AutomationRoots, confine_process, process_confined};
+
+        if !crate::testing::in_own_process("updates_ui::tests::a_stable_window_with_any_file_automation_can_check_for_updates") {
+            return;
+        }
+        let on = std::sync::Arc::new(AtomicBool::new(true));
+        let setting = on.clone();
+        let roots = AutomationRoots::any_file(move || setting.load(Ordering::SeqCst));
+        assert!(confine_process(roots.clone()));
+        assert!(roots.grants_any_file());
+        assert!(!process_confined());
+        assert!(Runtime::for_identity(LaunchIdentity::Stable).updater().is_some());
+
+        on.store(false, Ordering::SeqCst);
+        assert!(!roots.grants_any_file());
+        assert!(!process_confined(), "revoking the preference does not supply folder arguments");
+        assert!(Runtime::for_identity(LaunchIdentity::Stable).updater().is_some());
+
+        // The check fetches no real release: use the isolated source to confirm it reaches
+        // the normal update check rather than opening the folder-confinement notice.
+        let (mut app, signal) = app_with_signaling_check("any-file");
+        let _ = crate::unsaved::ready_for_test(&mut app);
+        check(&mut app).unwrap();
+        assert!(!app.dialogs().unwrap().with(|h| h.is_open::<HostedAlert>()));
+        signal.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     }
 
     /// A nightly keeps no updater: its check points at ArtCraft Launcher, and no frame or exit
