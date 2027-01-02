@@ -1,4 +1,4 @@
-use craft_geom::{Affine, Anchor, SubPath, rotate_deg, shapes};
+use craft_geom::{Affine, Anchor, rotate_deg, shapes};
 use craft_pathops as po;
 
 use super::*;
@@ -99,6 +99,35 @@ fn a_search_past_its_limit_is_an_error() {
     let squares = [rect(0.0, 0.0, 10.0, 10.0), rect(10.004, 0.0, 20.0, 10.0)];
     assert_eq!(close_gaps_within(&non_zero(&squares), PRECISION, 100), Err(TooManyEdges));
     assert_eq!(close_gaps_within(&non_zero(&squares), PRECISION, MAX_STEPS).unwrap().len(), 1);
+}
+
+/// Only the edges of shapes that have another one beside them are listed, and the gap between those closes as it
+/// does without the shapes that are apart. The bounds that decide it are those of the listed edges.
+#[test]
+fn shapes_apart_from_all_others_are_not_measured() {
+    let pair = [rect(0.0, 0.0, 10.0, 10.0), rect(10.004, 0.0, 20.0, 10.0)];
+    let alone = close_gaps(&non_zero(&pair), PRECISION).unwrap();
+    assert_eq!(alone.len(), 1);
+    let apart = (1..=20).map(|i| half_disk(f64::from(i) * 1000.0, true));
+    let shapes: Vec<PathData> = pair.iter().cloned().chain(apart).collect();
+    let before = EDGE_LISTS.get();
+    assert_eq!(close_gaps(&non_zero(&shapes), PRECISION).unwrap(), alone);
+    // The two beside each other, and the one that moved once more.
+    assert_eq!(EDGE_LISTS.get() - before, 3);
+
+    let ruled: Vec<(PathData, FillRule)> = shapes.iter().map(|p| (p.clone(), FillRule::NonZero)).collect();
+    let before = EDGE_LISTS.get();
+    assert!(may_leave_gaps(&ruled, &vec![true; ruled.len()], PRECISION).unwrap());
+    assert_eq!(EDGE_LISTS.get() - before, 2);
+
+    let mut open = half_disk(0.0, true);
+    open.subpaths[0].closed = false;
+    open.subpaths[0].anchors[0].h_in = Point::new(-500.0, 0.0);
+    let point = PathData::single(SubPath::new(vec![Anchor::corner(Point::new(900.0, 5.0))], true));
+    let with_point = PathData::new([open.subpaths.clone(), point.subpaths.clone()].concat());
+    for path in [half_disk(0.0, false), open, point, with_point, PathData::default(), rect(1e12, 0.0, 2e12, 10.0)] {
+        assert_eq!(Edges::bounds_of(&path), Edges::of(&path, FillRule::NonZero).map(|e| e.bounds), "{path:?}");
+    }
 }
 
 /// Anchors along a straight edge, closer together than the gap is wide, do not change what closes. Neither

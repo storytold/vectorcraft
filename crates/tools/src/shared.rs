@@ -9,7 +9,7 @@ use craft_geom::{Anchor, CubicBez, ParamCurve, PathData, PathSeg, Point, Rect, S
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::walk_drawn;
-use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, SegmentRef, Selection};
+use vectorcraft_doc::{AnchorRef, Boxes, Document, Node, NodeId, NodeKind, SegmentRef, Selection};
 
 use crate::direct::{HandleRef, Masks, PickedHandles, anchor_picked, in_selection, in_selection_all};
 use crate::{Action, Mods, ToolContext, drawn};
@@ -53,36 +53,6 @@ impl<T> PointIndex<T> {
         let start = self.0.partition_point(|(q, _)| q.x < r.x0);
         let near = self.0.iter().skip(start).take_while(move |(q, _)| q.x <= r.x1);
         near.filter(move |(q, _)| (r.y0..=r.y1).contains(&q.y))
-    }
-}
-
-/// Boxes, each with a value, sorted by their left sides so that the ones that meet a box are found without reading them
-/// all.
-struct Boxes<T> {
-    items: Vec<(Rect, T)>,
-    /// How far right the boxes up to each one reach.
-    reach: Vec<f64>,
-}
-
-impl<T> Boxes<T> {
-    fn new(mut items: Vec<(Rect, T)>) -> Self {
-        items.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
-        let mut far = f64::NEG_INFINITY;
-        let reach = items
-            .iter()
-            .map(|(r, _)| {
-                far = far.max(r.x1);
-                far
-            })
-            .collect();
-        Self { items, reach }
-    }
-
-    /// The values of the boxes that `r` meets, those that only touch it included.
-    fn meeting(&self, r: Rect) -> impl Iterator<Item = &T> {
-        let end = self.items.partition_point(|(b, _)| b.x0 <= r.x1);
-        let near = self.items.iter().zip(&self.reach).take(end).rev().take_while(move |(_, reach)| **reach >= r.x0);
-        near.map(|(item, _)| item).filter(move |(b, _)| b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0).map(|(_, v)| v)
     }
 }
 
@@ -844,7 +814,7 @@ impl Edges {
     fn on(&self, masks: &Masks<'_, '_>, id: NodeId, e: (Point, Point)) -> bool {
         let r = Rect::from_points(e.0, e.1).inflate(COINCIDENCE, COINCIDENCE);
         let line = |(from, to): (Point, Point)| CubicBez::new(from, from, to, to);
-        self.0.meeting(r).any(|&(other, edge)| overlaps(edge, e) && shown_together(masks, (other, line(edge)), (id, line(e)), false, true))
+        self.0.meeting(r).any(|&(_, (other, edge))| overlaps(edge, e) && shown_together(masks, (other, line(edge)), (id, line(e)), false, true))
     }
 }
 

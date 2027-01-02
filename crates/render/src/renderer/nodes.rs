@@ -607,9 +607,12 @@ impl Renderer {
 
     /// Drop the bounds kept for a pass over artboards that hold brush art. An object names its
     /// brushes and does not hold their art, so nothing in it tells whether that art shows a placed
-    /// document, type or a plug-in effect.
+    /// document, type or a plug-in effect. The bounds of the objects in each layer go too.
     fn let_go_of_pass_brush_art(&mut self) {
         self.pass_pieces.clear();
+        if let Some(layers) = &mut self.pass_layers {
+            layers.clear();
+        }
         self.pass_brushes.clear();
     }
 

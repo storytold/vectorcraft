@@ -301,23 +301,6 @@ pub(crate) fn locked_and_hidden(s: &mut Session, p: &Value, art: bool, cmd: &str
     Ok(all)
 }
 
-/// The art that goes with artboard `i` when `art`: the art on the artboard (fully inside, within
-/// its bleed, or overlapping it and owned by it, #4479; locked and hidden ones only when `all`),
-/// in paint order ([`vectorcraft_doc::Document::art_with_artboard`]). With `moving` (a move or a
-/// cut), the art also on another locked artboard stays unless `all`
-/// ([`vectorcraft_doc::Document::art_moving_with`]); a copy takes it.
-pub(crate) fn artboard_art(s: &Session, i: usize, art: bool, all: bool, moving: bool) -> Result<Vec<NodeId>> {
-    let d = &s.doc()?.doc;
-    if i >= d.artboards.len() {
-        return Err(EngineError::Other("no such artboard".into()));
-    }
-    Ok(match (art, moving) {
-        (false, _) => vec![],
-        (true, false) => d.art_with_artboard(i, all),
-        (true, true) => d.art_moving_with(i, all),
-    })
-}
-
 /// `arts` (artboard indices with their art) with each artboard's screen print marks group in its
 /// own artboard's entry: another artboard's group lying on one of them goes with its own artboard
 /// when that one is among `arts`, and is left out when it is not. Only the groups on the marks
@@ -361,17 +344,29 @@ pub(crate) fn marks_with_owners(
     arts
 }
 
-/// Each of `indices` with the art that goes with it when `art` ([`artboard_art`]), an object
-/// counted once, with the first of them it is on (artboards can overlap). With `art`, each
-/// artboard takes its own eligible screen print marks group, wherever the group lies.
+/// Each of `indices` with the art that goes with it when `art`: the art on the artboard (fully
+/// inside, within its bleed, or overlapping it and owned by it, #4479; locked and hidden ones only
+/// when `all`), in paint order ([`vectorcraft_doc::Document::arts_with_artboards`]). With `moving`
+/// (a move or a cut), the art also on another locked artboard stays unless `all`
+/// ([`vectorcraft_doc::Document::arts_moving_with`]); a copy takes it. An object counts once, with
+/// the first of them it is on (artboards can overlap). With `art`, each artboard takes its own
+/// eligible screen print marks group, wherever the group lies.
 pub(crate) fn artboards_art(s: &Session, indices: &[usize], art: bool, all: bool, moving: bool) -> Result<Vec<(usize, Vec<NodeId>)>> {
-    let mut seen = std::collections::HashSet::new();
-    let mut arts = vec![];
-    for &i in indices {
-        let art: Vec<NodeId> = artboard_art(s, i, art, all, moving)?.into_iter().filter(|id| seen.insert(*id)).collect();
-        arts.push((i, art));
-    }
     let d = &s.doc()?.doc;
+    if indices.iter().any(|&i| i >= d.artboards.len()) {
+        return Err(EngineError::Other("no such artboard".into()));
+    }
+    let on_each = match (art, moving) {
+        (false, _) => vec![vec![]; indices.len()],
+        (true, false) => d.arts_with_artboards(indices, all),
+        (true, true) => d.arts_moving_with(indices, all),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut arts: Vec<(usize, Vec<NodeId>)> = vec![];
+    for (&i, mut on) in indices.iter().zip(on_each) {
+        on.retain(|id| seen.insert(*id));
+        arts.push((i, on));
+    }
     // A move or a cut leaves a group lying on an artboard locked other than its own, as it leaves
     // other art there, unless locked and hidden art goes too.
     let held = |i: usize, id: NodeId| moving && !all && d.node(id).is_some_and(|n| d.locked_artboards_except(i).holds(n));

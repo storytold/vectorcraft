@@ -1639,8 +1639,8 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 /// Remove the geometry copied by a direct-selection Cut, including selected guides in one edit.
 /// Select every surviving piece while retaining intentional compound-path structure.
 /// `roots` contains the copied targets: whole-object roots are removed in full, while partial paths
-/// lose only the copied geometry. An exhausted partial path is removed, along with its compound
-/// parent if now empty; a compound left with one member stays a compound path, as after Clear;
+/// lose only the copied geometry. An exhausted partial path is removed, along with the compound
+/// paths around it that are now empty; a compound left with one member stays a compound path, as after Clear;
 /// layers remain. Removed and replaced roots go through one [`super::pathops::Beside`], which
 /// rebuilds each parent's children once when the roots are separate. Returns JSON `null` on
 /// success, replacing direct-selection references with surviving object IDs.
@@ -1652,10 +1652,7 @@ fn cut_direct_selection(s: &mut Session, roots: &[NodeId]) -> Result<Value> {
         let gone = selection.guides.clone();
         d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
         // The compound paths that hold a root; one left with no members goes too.
-        let compounds: BTreeSet<NodeId> = roots
-            .iter()
-            .filter_map(|id| d.parent_of(*id).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. }))))
-            .collect();
+        let compounds: BTreeSet<NodeId> = roots.iter().filter_map(|id| super::path::compound_around(d, *id)).collect();
         let mut survivors = vec![];
         let mut pieces = super::pathops::Beside::replacing(d, roots);
         for id in roots {
@@ -1691,8 +1688,7 @@ fn cut_direct_selection(s: &mut Session, roots: &[NodeId]) -> Result<Value> {
             }
         }
         pieces.finish(d)?;
-        let emptied: Vec<NodeId> = compounds.into_iter().filter(|p| d.node(*p).is_some_and(|n| n.children().is_some_and(|c| c.is_empty()))).collect();
-        super::pathops::remove_each(d, &emptied)?;
+        super::path::remove_empty_compounds(d, compounds)?;
         selection.set(survivors);
         selection.anchors.clear();
         selection.segments.clear();

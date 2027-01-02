@@ -7,9 +7,9 @@ use craft_geom::kurbo::{ParamCurveDeriv, ParamCurveNearest};
 use craft_geom::{CubicBez, ParamCurve, PathData, Point, Rect, SubPath};
 use craft_pathops::addons::pathtools::COINCIDENCE;
 use serde_json::{Value, json};
-use vectorcraft_doc::{AnchorRef, NodeId, SegmentRef};
+use vectorcraft_doc::{AnchorRef, Boxes, NodeId, SegmentRef};
 
-use super::{Boxes, PointIndex, SharedAnchors, anchors_with, applies, backward, held_ends, is_source, place_along, walk_sharing};
+use super::{PointIndex, SharedAnchors, anchors_with, applies, backward, held_ends, is_source, place_along, walk_sharing};
 use crate::direct::{Masks, in_selection_all};
 use crate::{ToolContext, drawn};
 
@@ -373,6 +373,7 @@ impl Search<'_, '_> {
                 }
                 let holds: BTreeSet<EdgeRef> = edges
                     .meeting(Rect::from_points(p, p))
+                    .map(|(_, host)| host)
                     .filter(|host| self.rests((id, r), path, p, host))
                     .map(|host| (host.id, host.segment))
                     .collect();

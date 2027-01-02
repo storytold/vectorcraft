@@ -235,7 +235,7 @@ impl ArtboardTool {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
             let mut art: Vec<_> =
-                if art_moves { moving.iter().flat_map(|&i| cx.doc.art_moving_with(i, cx.move_locked_with_artboard)).collect() } else { vec![] };
+                if art_moves { cx.doc.arts_moving_with(moving, cx.move_locked_with_artboard).into_iter().flatten().collect() } else { vec![] };
             if art_moves && is_move {
                 art.extend(self.matched_art.filter(|id| {
                     cx.doc

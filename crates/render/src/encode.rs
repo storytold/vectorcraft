@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::{Document, Node, NodeKind, SliceArea, SymbolBoxes};
+use vectorcraft_doc::{Boxes, Document, Node, NodeKind, SliceArea, SymbolBoxes};
 
 use crate::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::without_lobe_fallback;
@@ -658,17 +658,43 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// not split into its contours. A repeat, group or symbol instance that drawing culls off `rect`
 /// takes nothing from the limit on brush art ([`fx::brush_room_holds`]).
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
-    art_bounds_on_with(doc, rect, None, false)
+    art_bounds_on_with(doc, rect, None)
 }
 
 /// Is there art on one of the artboard rectangles `rects` ([`art_bounds_on`])? Brush art is no longer
 /// made once an object on a rectangle is found.
 pub fn has_art_on_any(doc: &Document, rects: impl IntoIterator<Item = Rect>) -> bool {
+    let mut rects = rects.into_iter();
+    let first_two = [rects.next(), rects.next()];
     let mut renderer = Renderer::new();
-    rects.into_iter().any(|rect| {
+    renderer.pass_layers = first_two[1].map(|_| crate::PtrMap::default());
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+    let drawn = doc.with_open_fills_hidden();
+    first_two.into_iter().flatten().chain(rects).any(|rect| {
         renderer.check_outside(doc);
-        art_bounds_on_with(doc, rect, Some(&mut renderer), true).is_some()
+        crate::brush_fx::without_points(|| art_on(&drawn, rect, Some(&mut renderer), true)).is_some()
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times an object was measured, or its kept bounds were read, for one artboard
+    /// (`Measures::drawn_on_board`).
+    static OBJECTS_LOOKED_AT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The bounds of the objects in a layer, for a pass over artboards (`Renderer::pass_layers`).
+pub(crate) struct LayerBoxes {
+    /// The layer the objects are in, kept alive: entries are found by its address.
+    layer: Arc<Node>,
+    /// Whether the objects were measured with brush art, and with the frames of art that draws nothing.
+    brushes: bool,
+    frames: bool,
+    boxes: Boxes<()>,
+    /// The places in the layer of what is looked at again for each artboard: sublayers, which keep boxes of
+    /// their own, objects whose bounds follow the artboard ([`fx::brush_room_holds`]), objects that took from
+    /// a limit on live or brush art, and objects whose bounds are not finite.
+    others: Vec<usize>,
 }
 
 /// The brush art bounds of the objects a renderer measured, by address (`Renderer::pass_brushes`), with
@@ -684,11 +710,16 @@ pub(crate) struct BrushesTaken {
 }
 
 impl BrushesTaken {
+    /// Did the measure take nothing while some was left? It then made no brush art, and stands for any limit.
+    fn took_nothing(self) -> bool {
+        self.before == self.after && self.before > 0
+    }
+
     /// Does the kept result stand for a measure made with `left` of the limit? The rest of the brush art
-    /// is estimated once the limit is used up, so as much has to be left as before the kept measure. A
-    /// measure that took nothing while some was left made no brush art, and stands for any limit.
+    /// is estimated once the limit is used up, so as much has to be left as before the kept measure, unless
+    /// that measure [took nothing](Self::took_nothing).
     fn stands(self, left: usize) -> bool {
-        left == self.before || self.before == self.after && self.before > 0
+        left == self.before || self.took_nothing()
     }
 
     /// Takes from `left` what the kept measure took.
@@ -797,6 +828,8 @@ impl Measures<'_, '_> {
 
     /// [`Self::drawn`] of `n`, or `None` when it [draws nothing on the artboard](Self::draws_off_board).
     fn drawn_on_board(self, n: &Arc<Node>, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+        #[cfg(test)]
+        OBJECTS_LOOKED_AT.set(OBJECTS_LOOKED_AT.get() + 1);
         if self.draws_off_board(n, renderer.as_deref_mut()) { None } else { self.drawn(n, Some(n), renderer) }
     }
 
@@ -841,7 +874,21 @@ impl crate::Renderer {
     /// change, plug-ins change, or stroke trimming changes.
     pub fn art_bounds_on(&mut self, doc: &Document, rect: Rect) -> Option<Rect> {
         self.check_outside(doc);
-        art_bounds_on_with(doc, rect, Some(self), false)
+        art_bounds_on_with(doc, rect, Some(self))
+    }
+
+    /// [`Self::art_bounds_on`] of each of `rects`. The objects in a layer are measured once for all of them.
+    pub fn art_bounds_on_each(&mut self, doc: &Document, rects: &[Rect]) -> Vec<Option<Rect>> {
+        self.pass_layers = (rects.len() > 1).then(crate::PtrMap::default);
+        let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
+        let drawn = doc.with_open_fills_hidden();
+        let on = |rect: &Rect| {
+            self.check_outside(doc);
+            crate::brush_fx::without_points(|| art_on(&drawn, *rect, Some(&mut *self), false))
+        };
+        let found = rects.iter().map(on).collect();
+        self.pass_layers = None;
+        found
     }
 
     /// Drops the kept bounds that a change outside `doc` makes stale.
@@ -854,17 +901,17 @@ impl crate::Renderer {
     }
 }
 
-/// [`art_bounds_on`] through `renderer`. With `first`, brush art is made only until an object on `rect`
-/// is found, so only whether the result is `None` counts, and the renderer keeps bounds that may lack
-/// brush art.
-fn art_bounds_on_with(doc: &Document, rect: Rect, renderer: Option<&mut crate::Renderer>, first: bool) -> Option<Rect> {
-    crate::brush_fx::without_points(|| art_on(doc, rect, renderer, first))
-}
-
-fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>, first: bool) -> Option<Rect> {
+/// [`art_bounds_on`] through `renderer`.
+fn art_bounds_on_with(doc: &Document, rect: Rect, renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
     let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     let drawn = doc.with_open_fills_hidden();
-    let doc: &Document = &drawn;
+    crate::brush_fx::without_points(|| art_on(&drawn, rect, renderer, false))
+}
+
+/// The bounds of the art on `rect` in `doc`, whose open fills are hidden ([`Document::with_open_fills_hidden`]).
+/// With `first`, brush art is made only until an object on `rect` is found, so only whether the result is
+/// `None` counts, and the renderer keeps bounds that may lack brush art.
+fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>, first: bool) -> Option<Rect> {
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     /// The bounds of a piece whole when `keep` keeps any of its painted `boxes`.
@@ -1187,7 +1234,7 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
                     None => crate::bounds::container_result_members(symbols.document(), n).map(Arc::new),
                 };
                 let Some(items) = items else {
-                    return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, on(m, c, keep, renderer.as_deref_mut())));
+                    return on_layer(m, n, keep, renderer);
                 };
                 // Only the members the Pathfinder result keeps draw their brush art.
                 let kept: HashSet<*const Node> = items.iter().map(Arc::as_ptr).collect();
@@ -1255,6 +1302,45 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
             }
             _ => m.drawn_on_board(n, renderer).and_then(keep),
         }
+    }
+    /// [`on`] of everything in `n`, a layer that draws its objects as they are. In a pass over several artboards
+    /// the renderer keeps the objects' bounds for the next ones ([`LayerBoxes`]).
+    fn on_layer(m: Measures, n: &Arc<Node>, keep: &mut dyn FnMut(Rect) -> Option<Rect>, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+        let children = || n.children().into_iter().flatten();
+        let board = m.board.filter(|_| renderer.as_deref().is_some_and(|r| r.pass_layers.is_some()));
+        let Some((board, r)) = board.zip(renderer.as_deref_mut()) else {
+            return children().fold(None, |acc, c| craft_geom::union_opt(acc, on(m, c, keep, renderer.as_deref_mut())));
+        };
+        let key = Arc::as_ptr(n) as usize;
+        let stands = |k: &&Arc<LayerBoxes>| Arc::ptr_eq(&k.layer, n) && k.brushes == m.brushes.is_some() && k.frames == m.frames;
+        if let Some(kept) = r.pass_layers.as_ref().and_then(|layers| layers.get(&key)).filter(stands).cloned() {
+            let near = kept.boxes.meeting(board).filter_map(|(b, ())| keep(*b)).reduce(|a, b| a.union(b));
+            let others = kept.others.iter().filter_map(|i| n.children()?.get(*i));
+            return others.fold(near, |acc, c| craft_geom::union_opt(acc, on(m, c, keep, Some(&mut *r))));
+        }
+        let (mut found, mut boxes, mut others) = (None, vec![], vec![]);
+        for (i, c) in children().enumerate() {
+            let b = if matches!(c.kind, NodeKind::Layer { .. }) || fx::brush_room_holds(m.symbols, c) {
+                others.push(i);
+                on(m, c, keep, Some(&mut *r))
+            } else {
+                let (b, (live, brushes)) = m.taken(|| on(m, c, &mut Some, Some(&mut *r)));
+                if !live.took_nothing() || brushes.is_some_and(|b| !b.took_nothing()) || b.is_some_and(|b| !b.is_finite()) {
+                    others.push(i);
+                } else if let Some(b) = b {
+                    boxes.push((b, ()));
+                }
+                b.and_then(&mut *keep)
+            };
+            found = craft_geom::union_opt(found, b);
+        }
+        // Once the first object on an artboard is found, no other artboard is measured.
+        let done = m.brushes.is_some_and(|b| b.done.get());
+        if let Some(layers) = r.pass_layers.as_mut().filter(|_| !done) {
+            let entry = LayerBoxes { layer: n.clone(), brushes: m.brushes.is_some(), frames: m.frames, boxes: Boxes::new(boxes), others };
+            layers.insert(key, Arc::new(entry));
+        }
+        found
     }
     let symbols = doc.symbol_boxes();
     let done = Cell::new(false);

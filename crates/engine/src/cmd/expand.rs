@@ -43,7 +43,7 @@ use vectorcraft_flatten::gradient_inks::{
     InkLayers, InkNotes, InkParts, Painted, flat_paint, ink_layers_in, is_flat_mix, note_inks, note_missing_links, note_unlinked, noting_inks,
     print_same_inks, printed_links, prints_both, settle_links, stacked, unprinted_paint,
 };
-use vectorcraft_flatten::outline::{compound_shape_path, stand_in};
+use vectorcraft_flatten::outline::{any_leaf, compound_shape_path, stand_in};
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
 
 use super::brushsym::InstanceClip;
@@ -1225,7 +1225,9 @@ fn expand_with(s: &mut Session, p: &Value, paint: Option<&mut PaintGroups<'_>>) 
             let h = &mut st.history;
             // Keep the undo steps until the expansion succeeds. A new step clears redo, whose
             // entries carry their own byte costs.
-            (h.redo.clone(), std::mem::replace(&mut h.limit, usize::MAX), std::mem::replace(&mut h.byte_budget, usize::MAX))
+            let (limit, byte_budget) = (std::mem::replace(&mut h.limit, usize::MAX), std::mem::replace(&mut h.byte_budget, usize::MAX));
+            // No limit applies until then, so the memory of the one step that the edits join is counted once.
+            (h.redo.clone(), limit, byte_budget, h.hold_costs())
         });
         // Each step notes the text wrap options it drops: the reply warns once for all of them.
         let result = with_dropped(|| expand_steps(s, p, paint)).map(|(mut reply, wrap_dropped)| {
@@ -1233,11 +1235,14 @@ fn expand_with(s: &mut Session, p: &Value, paint: Option<&mut PaintGroups<'_>>) 
             reply
         });
         if let Some(scope) = scope {
-            if let Some((redo, limit, byte_budget)) = saved
+            if let Some((redo, limit, byte_budget, held_costs)) = saved
                 && let Some(st) = s.document_mut(scope.uid)
             {
                 let h = &mut st.history;
                 (h.limit, h.byte_budget) = (limit, byte_budget);
+                if held_costs {
+                    h.settle_costs(&st.doc);
+                }
                 if result.is_err() {
                     h.redo = redo;
                 } else {
@@ -1944,11 +1949,22 @@ fn with_whole_effects(
     made
 }
 
+/// Whether a leaf shape under `roots` has a fill that `picked` picks, or an effect that can paint one
+/// ([`has_painted_effects`](vectorcraft_render::effects::has_painted_effects)). Without either,
+/// [`expand_drawn`] makes nothing of any leaf.
+fn may_hold_fill(d: &Document, roots: &[NodeId], picked: impl Fn(&AppearanceItem) -> bool) -> bool {
+    let mut holds = |l: &Node| l.appearance.items.iter().any(&picked) || vectorcraft_render::effects::has_painted_effects(l);
+    roots.iter().filter_map(|r| d.node(*r)).any(|n| any_leaf(n, &mut holds))
+}
+
 /// Replace every gradient fill of the selected paths by art (see [`expand_fills`]). A path whose
 /// geometry effects could not be applied in full stays as it is, and `effects.left` is set. So does one
 /// in a compound shape ([`only_shapes`]).
 fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffects) -> Result<()> {
     let roots = selected_roots(s)?;
+    if !may_hold_fill(&s.doc()?.doc, &roots, |i| gradient_fill(i).is_some()) {
+        return Err(EngineError::Other(NO_GRADIENT_FILLS.into()));
+    }
     let mut expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
         let before = d.clone();
         let (mut ids, mut changed) = (vec![], 0);
@@ -2344,6 +2360,10 @@ fn step_ink_links(paint: &Paint) -> impl Iterator<Item = &str> {
 /// So does one in a compound shape ([`only_shapes`]). `effects.patterns` gets why other pattern fills stay.
 fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()> {
     let roots = selected_roots(s)?;
+    let d = &s.doc()?.doc;
+    if !may_hold_fill(d, &roots, |i| pattern_fill(d, i).is_some()) {
+        return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
+    }
     let mut expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
         let before = d.clone();
         let (mut ids, mut changed) = (vec![], 0);
@@ -2942,6 +2962,44 @@ mod blend_id_tests {
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
         fresh_ids(&mut doc, &mut group);
         assert_eq!(blend_middle(&group.children().unwrap()[0]), expected);
+    }
+}
+
+#[cfg(test)]
+mod fill_pass_tests {
+    use super::*;
+
+    /// The fill steps run for a fill of their kind in a nested group, and for an effect that can paint one. They do
+    /// not run for solid fills, a hidden fill, or a guide.
+    #[test]
+    fn a_fill_step_runs_only_for_art_that_can_hold_its_fill() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let art = |change: &dyn Fn(&mut Node)| {
+            let mut d = Document::new(100.0, 100.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Default::default());
+            n.appearance.set_fill(Paint::solid(Color::BLACK));
+            change(&mut n);
+            let inner = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            let outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            let id = d.insert(None, usize::MAX, outer).unwrap();
+            (d, id)
+        };
+        let holds = |(d, id): (Document, NodeId)| may_hold_fill(&d, &[id], |i| gradient_fill(i).is_some());
+
+        assert!(!holds(art(&|_| {})));
+        assert!(holds(art(&|n| n.appearance.set_fill(gradient.clone()))));
+        assert!(!holds(art(&|n| {
+            n.appearance.set_fill(gradient.clone());
+            n.appearance.fill_mut().unwrap().visible = false;
+        })));
+        assert!(!holds(art(&|n| {
+            n.appearance.set_fill(gradient.clone());
+            if let NodeKind::Path { guide, .. } = &mut n.kind {
+                *guide = true;
+            }
+        })));
+        let on_art = vectorcraft_render::effects::new_effect("path.outlineStroke", &json!({"onArt": true})).unwrap();
+        assert!(holds(art(&|n| n.appearance.effects.push(on_art.clone()))));
     }
 }
 

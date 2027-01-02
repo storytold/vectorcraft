@@ -1912,6 +1912,54 @@ fn a_renderer_keeps_brush_art_bounds_for_the_next_artboard() {
     assert!(renderer.pass_brushes.is_empty(), "the brush art bounds go with the pass");
 }
 
+/// The art on each of several artboards is what each one alone has, and the objects of a layer are measured once
+/// for all of them, except an object with brush art, which shares a limit with the others on its artboard.
+#[test]
+fn the_objects_of_a_layer_are_measured_once_for_several_artboards() {
+    let board = |i: u32| Rect::new(f64::from(i) * 100.0, 0.0, f64::from(i) * 100.0 + 100.0, 100.0);
+    let mut d = nib_doc();
+    let square = |d: &mut Document, x: f64| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), look)
+    };
+    let mut nodes = vec![];
+    for i in (0..12).filter(|i| ![2, 5, 7].contains(i)) {
+        nodes.extend([20.0, 60.0].map(|x| square(&mut d, board(i).x0 + x)));
+    }
+    // The nib paints from 185 to 205 pt, onto the artboard at index 2.
+    let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    line.transform(craft_geom::Affine::translate((145.0, 0.0)), false);
+    let mut hidden = square(&mut d, 520.0);
+    hidden.visible = false;
+    let touching = square(&mut d, 680.0);
+    let across = [380.0, 410.0].map(|x| Arc::new(square(&mut d, x)));
+    let across = Node::group(d.alloc_id(), across.to_vec());
+    let mut sublayer = Node::layer(d.alloc_id(), "Sublayer", vectorcraft_doc::LayerColor::Preset(1));
+    sublayer.children_mut().unwrap().push(Arc::new(square(&mut d, 940.0)));
+    nodes.extend([line, hidden, touching, across, sublayer]);
+    let objects = nodes.len();
+    let d = nodes.into_iter().fold(d, holding);
+
+    let boards: Vec<Rect> = (0..12).map(board).collect();
+    let alone: Vec<Option<Rect>> = boards.iter().map(|b| art_bounds_on(&d, *b)).collect();
+    let empty: Vec<usize> = (0..12).filter(|i| alone[*i].is_none()).collect();
+    assert_eq!(empty, [5, 7], "hidden art, and art that only touches the edge");
+    OBJECTS_LOOKED_AT.set(0);
+    let mut renderer = Renderer::new();
+    // The bounds kept with another stroke trimming are let go when the pass begins.
+    renderer.trim_key = crate::effects::stroke::trim_key() ^ 1;
+    assert_eq!(renderer.art_bounds_on_each(&d, &boards), alone);
+    let looked = OBJECTS_LOOKED_AT.get();
+    assert!(looked <= objects + boards.len(), "{looked} measures of {objects} objects on {} artboards", boards.len());
+    assert!(renderer.pass_layers.is_none(), "the boxes of the objects go with the pass");
+    assert!(!has_art_on_any(&d, [boards[5], boards[7]]));
+    let in_sublayer = Rect::new(942.0, 0.0, 958.0, 100.0);
+    assert!(has_art_on_any(&d, [boards[5], boards[7], in_sublayer]), "the sublayer's square, between two others");
+    for (b, art) in boards.iter().zip(&alone) {
+        assert_eq!(has_art_on_any(&d, [*b]), art.is_some(), "{b:?}");
+    }
+}
+
 /// A renderer measures brush art again once a plug-in that only the brush's art uses is installed:
 /// that of an object, and that of the objects a layer's Pathfinder and Transform effects draw.
 #[test]

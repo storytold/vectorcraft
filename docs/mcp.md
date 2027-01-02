@@ -10451,7 +10451,8 @@ ordinary path with the compound's paint, transparency, opacity mask and fill rul
 graphic style while it has that style's look, and otherwise to no style. A gradient fitted to the compound keeps the compound's fit. Copy takes the whole compound when the compound itself is selected, or when every member is
 selected whole outside isolation mode, which includes the one member of a compound of one. In an isolated compound
 path each member is taken as itself. `edit.cut` removes the same objects it copies, so cutting one member leaves the
-other members in the compound, a compound of one member included. When Clear deletes every anchor or segment of every
+other members in the compound, a compound of one member included. A cut of every member also removes the compound, and
+each compound path around it that is then empty. When Clear deletes every anchor or segment of every
 member, it also removes the compound. With a copied member still selected, `edit.pasteInFront` puts the path into the
 compound, just above the member.
 
@@ -18112,7 +18113,8 @@ two open ones. `subpaths: [i, j]` needs `ids`, and without them is an error. It 
 Every path in the `ids` of `path.join` and `path.averageJoin` must have an open subpath and be listed once (a
 compound path and its open member count as the same path), while both skip the closed paths of a selection. Only `path.join` takes one path twice, with `subpaths`: `ids: [a, a]` joins two subpaths of it.
 A compound path named with other IDs must have exactly one open member path, and with two IDs, `subpaths` requires
-the IDs of the paths themselves.
+the IDs of the paths themselves. A join that takes the last path of a compound path removes the compound path, and each
+compound path around it that is then empty.
 Join and Average & Join (`path.averageJoin`) keep the first of the open paths they join, with its ID and appearance. When one of the others is
 the clipping path of a group or a layer, or is in a compound path or group that is one, they keep that one instead, and the
 group or layer goes on clipping. When one clipping path is inside another, they keep the path in the inner one. Joining
