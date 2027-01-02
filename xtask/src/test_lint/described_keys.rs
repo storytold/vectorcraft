@@ -345,7 +345,9 @@ impl Source {
             // `step.id` is another id.
             let of_id = words(m, ID, value, open).iter().any(|&at| !m[..at].ends_with(b"."));
             let around = vec![(function.body.0, open), (matching(m, open)?, function.body.1)];
-            return (of_id && !only_fails(&m[body.0..body.1])).then_some(Code { file, span: (pattern.0, body.1), params, around });
+            // The span of a block ends at its closing brace, the one of an expression before the comma.
+            let whole = &m[body.0..body.1 + usize::from(m[body.0] == b'{')];
+            return (of_id && !only_fails(whole)).then_some(Code { file, span: (pattern.0, body.1), params, around });
         }
         let compared = is_id_compared(m[..path_start(m, at)].trim_ascii_end(), &m[skip_ws(m, at + len)..]);
         let runs = compared || asked.is_some_and(|rest| rest.trim_ascii_start().starts_with(b","));
