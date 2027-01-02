@@ -619,7 +619,7 @@ fn a_symbol_from_a_file_does_not_draw_a_deep_instance_of_a_missing_one() {
         symbols.sort();
         assert_eq!(symbols, ["s0 2", "s1", "s2", "s3"], "{name}");
         let into = node(&t, group);
-        let [_, kept, square] = into.children().unwrap() else { panic!("{name}: the group holds three objects") };
+        let [_, kept, square] = &into.children().unwrap()[..] else { panic!("{name}: the group holds three objects") };
         assert_eq!(kept.id, missing, "{name}");
         assert!(matches!(&kept.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "s0"), "{name}");
         assert!(matches!(square.kind, NodeKind::Path { .. }), "{name}");
