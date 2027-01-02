@@ -17885,9 +17885,9 @@ So is a scaled, turned or mirrored instance whose symbol holds a placed document
 stroke weights have the size that they have on the canvas.
 SVG and SVGZ export write symbols nested up to 49 deep in one another, with a warning when deeper ones are left out. The
 limit is 9 in the web app, which opens less deeply nested files. It is also 9 where the file could otherwise not be
-opened again, because the filters, masks and groups in the symbols nest it too deep or the symbols add up to too many
-objects. When 9 levels are also too many for that, the export keeps the deeper symbols and warns that VectorCraft can't
-open the file.
+opened again, because the filters, masks and groups in the symbols nest it too deep, the symbols add up to too many
+objects, or reading the patterns, masks and filters of every copy takes too much work. When 9 levels are also too many
+for that, the export keeps the deeper symbols and warns that VectorCraft can't open the file.
 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs

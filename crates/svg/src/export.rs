@@ -139,9 +139,9 @@ fn export_scoped(
         Attempt { out, ids, end, seen: seen.take(), kept_lobes, uncut: uncut_strokes(), cut: strokes_cut() }
     };
     let mut attempt = written(MAX_SYMBOL_NEST);
-    // Many nested symbols can take a file past the depth or the number of elements that import reads, with
-    // filters, masks and groups in each or several instances in each. Fewer symbols are then written inside
-    // one another, if import reads that file. If it reads neither, the whole one is kept, with a warning.
+    // Many nested symbols can take a file past the limits of import, with filters, masks and groups in each,
+    // several instances in each, or a large pattern in many copies. Fewer symbols are then written inside one
+    // another, if import reads that file. If it reads neither, the whole one is kept, with a warning.
     if attempt.end.deep_symbols && !attempt.end.stopped && crate::import::refused(&attempt.out.svg) {
         let shallow = written(SHALLOW_SYMBOL_NEST);
         if crate::import::refused(&shallow.out.svg) {

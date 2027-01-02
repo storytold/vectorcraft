@@ -1243,7 +1243,6 @@ fn nested_symbols_of_a_placed_file_are_written_on_a_small_stack() {
 #[cfg(test)]
 #[test]
 fn nested_symbols_of_a_placed_file_count_once_the_export_has_read_it() {
-    use std::collections::HashSet;
     use vectorcraft_doc::placed_document::key_for;
     use vectorcraft_doc::{LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
 

@@ -111,9 +111,9 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
 }
 
 /// Whether import refuses `svg`, an exported file, because it is past a limit ([`linked_uses::fits`]): its
-/// elements nest too deep, they are too many with references followed, or converting its patterns, masks,
-/// clip paths, filters and markers at each use takes too much. The limits are those of opening `svg` by
-/// itself ([`chunks::reading`]).
+/// elements nest too deep, they are too many with references followed, or reading and converting its
+/// patterns, masks, clip paths, filters and markers at each use takes too much. The limits are those of
+/// opening `svg` by itself ([`chunks::reading`]).
 pub(crate) fn refused(svg: &str) -> bool {
     chunks::reading(svg, || !linked_uses::fits(svg))
 }

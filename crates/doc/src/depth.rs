@@ -154,7 +154,7 @@ fn size_with_files(doc: &Document, file: Option<(&str, &Arc<Node>)>, most: usize
             Some((_, size)) => *size,
             None => {
                 sizes.insert(at, (read.clone(), None));
-                let size = size_with_files(&read.doc, Some((&key, &read.art)), most, files_left.checked_sub(1)?, sizes);
+                let size = size_with_files(&read.doc, Some((key.as_str(), &read.art)), most, files_left.checked_sub(1)?, sizes);
                 sizes.insert(at, (read, size));
                 size
             }
