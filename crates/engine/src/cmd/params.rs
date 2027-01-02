@@ -12,18 +12,21 @@
 //! save or Export for Screens: those are checked against the options of the formats the command
 //! can write, in `marks`, `bleed` and the other objects too ([`check_export_options`]); in the `params` of
 //! `plugin.run` and of a plug-in's own command, which are checked, as the keys beside them are, against the
-//! parameters the plug-in's manifest declares ([`super::plugin::check_keys`]); in the
-//! flattener's `options` and web presets' `settings` ([`check_settings_object`]); and in the
-//! objects of an array whose keys `MEMBER_KEYS` lists, such as the `items` of
-//! `object.setLiveShape` and `addon.pathtools.cornerSet`.
+//! parameters the plug-in's manifest declares ([`super::plugin::check_keys`]), as are the `params` of a
+//! plug-in's effect, exporter and importer ([`check_plugin_params`]); in the
+//! flattener's `options`, web presets' `settings` and the print `settings` ([`check_settings_object`]); in the
+//! `colorTable` of a web export ([`check_color_table`]); in the `params` of the brush commands, which check them
+//! themselves against the fields of the brush's type; and in the objects of an array whose keys `MEMBER_KEYS`
+//! lists, such as the `items` of `object.setLiveShape` and `addon.pathtools.cornerSet`.
 //!
 //! [`Session::execute`] answers a key the description doesn't name with a parameter error
 //! ([`check_params`]), for every caller (the app, the control channel, MCP, the CLI) and for the
 //! commands a command runs, the steps of a `command.batch` or an `action.batch` included: a
 //! misspelled `widht` no longer runs the command with its default. So are the `params` of an
 //! effect (#1592): `effect.apply` and
-//! `effect.setParams` answer a key the effect doesn't take, or a value of another type than the
-//! effect reads, with a parameter error ([`check_effect_params`]).
+//! `effect.setParams` answer a key the effect doesn't take, a value of another type than the
+//! effect reads, or a number outside the range that the effect documents, with a parameter error
+//! ([`check_effect_params`]).
 //!
 //! A command with a parameter schema (`CommandSpec::schema`) is also checked against the schema
 //! before it runs ([`crate::schemas::check`]): the schema refuses a value of the wrong type or out
@@ -1015,9 +1018,10 @@ pub(crate) fn check_plugin_params(
 
 /// The object in which command `id` takes settings that it also takes beside it (the `options` of the
 /// flattener commands, the `settings` of a web preset) is an object with only the keys of those
-/// settings, or null.
+/// settings, or null. So are the `settings` of the print commands ([`check_print_settings`]).
 fn check_settings_object(id: &str, params: &Value) -> Result<()> {
     let (key, within) = match id {
+        "print.setup" | "print.preview" | "file.print" | "print.presets.save" | "print.tiling" => return check_print_settings(id, params),
         "object.flattenTransparency" | "flattener.preview" | "flattener.presets.save" => ("options", "options."),
         "webExport.presets.save" => ("settings", "settings."),
         _ => return Ok(()),
@@ -1038,7 +1042,51 @@ fn check_settings_object(id: &str, params: &Value) -> Result<()> {
         keys.push("preset");
     }
     let why = format!("`{key}` takes: {}", keys.join(", "));
-    check_option_keys(id, within, given, &keys, &why, &Value::Null)
+    let trees = if key == "settings" { color_table_tree() } else { Value::Null };
+    check_option_keys(id, within, given, &keys, &why, &trees)
+}
+
+/// The `settings` of a print command have only the keys of the print settings, in `marks`, `output`, `output.inks`
+/// and the other objects too. The command itself refuses `settings` that are not an object.
+fn check_print_settings(id: &str, params: &Value) -> Result<()> {
+    const INK: [&str; 5] = ["name", "print", "frequency", "angle", "convertToProcess"];
+    let Some(Value::Object(given)) = params.get("settings") else { return Ok(()) };
+    let mut tree = serde_json::to_value(vectorcraft_pdf::PrintSettings::default()).unwrap_or_default();
+    // The settings are written without these two while they have no value. The options are named by the printer's driver.
+    if let Some(settings) = tree.as_object_mut() {
+        settings.insert("printerOptions".into(), Value::Null);
+    }
+    if let Some(advanced) = tree.get_mut("advanced").and_then(Value::as_object_mut) {
+        advanced.insert("bitmapResolution".into(), Value::Null);
+    }
+    let Some(schema) = tree.as_object() else { return Ok(()) };
+    check_option_tree(id, "settings.", given, schema)?;
+    let inks = given.get("output").and_then(|output| output.get("inks")).and_then(Value::as_array);
+    for (i, ink) in inks.into_iter().flatten().enumerate() {
+        if let Some(ink) = ink.as_object() {
+            let why = format!("an ink takes: {}", INK.join(", "));
+            check_option_keys(id, &format!("settings.output.inks[{i}]."), ink, &INK, &why, &Value::Null)?;
+        }
+    }
+    Ok(())
+}
+
+/// The `colorTable` of a web export, key by key. The keys of its `shifted` are colors.
+fn color_table_tree() -> Value {
+    let mut table = serde_json::to_value(super::webexport::ColorTable::default()).unwrap_or_default();
+    if let Some(shifted) = table.get_mut("shifted") {
+        *shifted = Value::Null;
+    }
+    serde_json::json!({ "colorTable": table })
+}
+
+/// The `colorTable` of a command that takes one, as its description `doc` says, has only the keys of a color table.
+fn check_color_table(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    let Some(Value::Object(given)) = params.get("colorTable") else { return Ok(()) };
+    match color_table_tree().get("colorTable") {
+        Some(Value::Object(schema)) if takes_key(doc, "colorTable") => check_option_tree(id, "colorTable.", given, schema),
+        _ => Ok(()),
+    }
 }
 
 /// Why an export option that no format reads is refused.
@@ -1418,6 +1466,7 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool, plugins_change: &mu
     }
     check_keys(id, spec.params, params)?;
     check_settings_object(id, params)?;
+    check_color_table(id, spec.params, params)?;
     if !*plugins_change {
         super::plugin::check_keys(id, params)?;
     }
