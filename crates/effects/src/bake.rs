@@ -227,8 +227,16 @@ thread_local! {
     /// Whether [`bake_blend_steps`] refuses every blend it would make the steps of, because the copies in
     /// the object that is baked don't fit with those steps ([`copies::counted`]).
     static KEYS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
+    /// Inside [`keeping_spot_blends`]: blends of a spot color and another paint stay live.
     static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While [`bake_node`] bakes the keys of a blend that [`keeping_spot_blends`] keeps live: the objects in
+    /// them that the blend copies whole ([`copied_whole`]). What they become stays one object
+    /// ([`unpaired`]), as the blend would pair the members of a group in its place.
+    static COPIED_WHOLE: std::cell::RefCell<HashSet<NodeId>> = std::cell::RefCell::default();
+    /// While [`bake_members`] bakes the members of an object: whether those knock each other out, by the objects
+    /// around them in the same copy of a Repeat, art of a symbol or opacity mask. For objects that are not in the
+    /// layers of the document ([`knocked_out_in`]).
+    static KNOCKED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
     /// Repeaters and the blends ([`bake_blend_steps`]) it bakes and the envelopes and Repeats it expands
     /// ([`bake_live_contents`]), with the live objects in their copies and steps and in nested bakes, may
@@ -1363,8 +1371,8 @@ fn used_contents_bake(n: &Node, bakes: fn(&Node) -> bool) -> bool {
 /// generates are charged to [`REPEATER_LEFT`].
 ///
 /// `None` for other objects, for one whose contents have nothing to bake, at 0% opacity, inside an
-/// object the export leaves out ([`UNWRITTEN`]), in a clipping path ([`CLIPPING_PATH`]), around blends
-/// that a caller keeps live ([`keeping_spot_blends`]) and when the art does not fit in the allowance;
+/// object the export leaves out ([`UNWRITTEN`]), in a clipping path ([`CLIPPING_PATH`]), for an
+/// envelope around blends that a caller keeps live ([`keeping_spot_blends`]) and when the art does not fit in the allowance;
 /// the contents of `n` are then baked and `n` stays live. Color adjustments alone are baked in the contents of an
 /// envelope or Repeat, which has the same shape with them, and it stays live. With an instance of a
 /// symbol that the export places, it becomes its art whatever the symbol's art has baked: it
@@ -1383,7 +1391,8 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         || UNWRITTEN.with(std::cell::Cell::get)
         || baking_clipping_path()
         || !(for_members(n, places) || used_contents_bake(n, bakes))
-        || keeps_spot_blends(d, n)
+        // The copies of a Repeat hold such a blend live, each its own.
+        || (matches!(n.kind, NodeKind::Envelope { .. }) && keeps_spot_blends(d, n))
     {
         return None;
     }
@@ -1391,6 +1400,8 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         let m = expanded_with_look(d, n);
         // The art takes the place of `n`.
         let _around = AtPlace::at(place);
+        // `n` does not pass on the knockout of the groups around it.
+        let _knockout = Flag::set(&KNOCKED_OUT, false);
         FACES.set(faces);
         bake_node(d, &m).unwrap_or(m)
     };
@@ -1400,7 +1411,10 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
         if keep.before { crate::try_live_outlines(|| bake_expanded(d)).ok() } else { Some(bake_expanded(d)) }
     };
     let placed = SymbolCounts::now();
-    let symbols = d.symbols.len();
+    let (symbols, lost) = (d.symbols.len(), ART_LOST.get());
+    // What the copies add to the document when their blends that stay live can turn out too many. The mask art of
+    // such copies can use the images that are taken back.
+    let attempt = keeps_spot_blends(d, n).then(|| (copies::ImageAdditions::start(d), FreshMasks::enter()));
     let mut no_room = false;
     let mut charged = |d: &mut Document| {
         if in_repeater() {
@@ -1413,26 +1427,84 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
     };
     let meshes = gradient_meshes::mark();
     let (baked, incomplete) = crate::trial_effects(|| charged(d));
-    if baked.is_none() {
-        gradient_meshes::drop_since(meshes);
-        placed.drop_since();
-        graphics::discard_since(d, symbols);
-    }
     if baked.is_none() || incomplete {
         crate::note_incomplete_effect();
     }
     if no_room {
         count_left_out_art();
     }
-    let mut baked = baked?;
+    let Some(mut baked) = baked else {
+        gradient_meshes::drop_since(meshes);
+        placed.drop_since();
+        graphics::discard_since(d, symbols);
+        return None;
+    };
+    // The blends that stay live in the copies draw their steps in each of them. When these are too many, `n`
+    // stays as it is, as in [`bake_kept_members`]. What the copies took of the allowances stays taken, so many
+    // such objects can't each make that much.
+    if let Some((images, _masks)) = attempt {
+        let drawn = drawn_objects(d, &baked);
+        if drawn > made::limit() && drawn > drawn_objects(d, n) {
+            gradient_meshes::drop_since(meshes);
+            placed.drop_since();
+            images.discard(d);
+            ART_LOST.set(lost);
+            left_clips::note_left();
+            crate::note_incomplete_effect();
+            count_left_out_art();
+            return Some(n.clone());
+        }
+    }
     own_piece_ids(d, &mut baked);
     Some(baked)
 }
 
-/// Is `n` a blend whose keys link their paints to different spot colors, or one key to a spot color
-/// and the next to none, or does it hold such a blend, in the art of its symbol instances too? The
-/// steps between them are mixed colors without a link to a spot color. Registration counts as a
-/// spot color, as it prints on the plates of spot colors.
+/// Do the fills and strokes of two keys of a blend pair with those of the same links to `spots`, or with none? A
+/// blend then mixes no two links. What a live object holds is not looked into, as it blends as a whole.
+fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
+    let link = |swatch: &Option<String>| swatch.clone().filter(|name| spots.contains(name));
+    let links = |p: &Paint| match p {
+        Paint::Solid { swatch, .. } => vec![link(swatch)],
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| link(&s.swatch)).collect(),
+        Paint::None | Paint::Pattern { .. } => vec![],
+    };
+    // A paint stays as it is beside none.
+    let alike = |a: &Paint, b: &Paint| a.is_none() || b.is_none() || links(a) == links(b);
+    // The rows pair one by one in stacks of the same fills and strokes, and only the top fills and the top
+    // strokes do in others.
+    let rows = |a: &Appearance, b: &Appearance| {
+        if a.items.iter().map(AppearanceItem::is_fill).eq(b.items.iter().map(AppearanceItem::is_fill)) {
+            return a.items.iter().zip(&b.items).all(|(a, b)| alike(a.paint(), b.paint()));
+        }
+        alike(&a.fill_paint(), &b.fill_paint()) && alike(&a.stroke_paint(), &b.stroke_paint())
+    };
+    let group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
+    // A compound shape draws its own fills and strokes alone.
+    if (group(a) || group(b)) && !a.is_compound_shape() && !b.is_compound_shape() {
+        // A member without a counterpart, and the fills and strokes of a group beside a path, stay as they are.
+        if let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) {
+            return (!(group(a) && group(b)) || rows(&a.appearance, &b.appearance))
+                && pairs.into_iter().all(|(a, b)| a.zip(b).is_none_or(|(a, b)| same_places(a, b, spots)));
+        }
+    }
+    let inside = match (&a.kind, &b.kind) {
+        (NodeKind::Mesh(from), NodeKind::Mesh(to)) if (from.rows, from.cols, from.points.len()) == (to.rows, to.cols, to.points.len()) => {
+            from.points.iter().map(|p| link(&p.swatch)).eq(to.points.iter().map(|p| link(&p.swatch)))
+        }
+        (NodeKind::Text(from), NodeKind::Text(to)) => vectorcraft_doc::blend::run_pairs_of(from, to)
+            .into_iter()
+            .all(|(a, b)| alike(&a.style.fill, &b.style.fill) && alike(&a.style.stroke, &b.style.stroke)),
+        // Paths pair by their outlines. The steps between any other two objects are copies of the nearer one, whose
+        // own fills and strokes alone blend.
+        _ => true,
+    };
+    inside && rows(&a.appearance, &b.appearance)
+}
+
+/// Is `n` a blend with a spot color and another paint in its keys, unless each paint pairs with one of the
+/// same link ([`same_places`]), or does it hold such a blend, in the art of its symbol instances too? The
+/// steps between paints with different links are mixed colors without a link to a spot color.
+/// Registration counts as a spot color, as it prints on the plates of spot colors.
 fn blends_spots(d: &Document, n: &Node) -> bool {
     /// The art of the symbols that `n` shows, each symbol once.
     fn symbol_art<'a>(d: &'a Document, n: &Node, seen: &mut HashSet<String>, out: &mut Vec<&'a Node>) {
@@ -1460,6 +1532,12 @@ fn blends_spots(d: &Document, n: &Node) -> bool {
                 links.push(link.clone().filter(|l| spots.contains(l)));
                 false
             });
+            // The walk above leaves out the mesh points without a link.
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+                if let NodeKind::Mesh(m) = &c.kind {
+                    links.extend(m.points.iter().filter(|p| p.swatch.is_none()).map(|_| None));
+                }
+            });
         }
         links
     };
@@ -1468,13 +1546,15 @@ fn blends_spots(d: &Document, n: &Node) -> bool {
     let mut found = false;
     for n in art {
         vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
-            if let NodeKind::Blend { children, .. } = &c.kind {
-                found = found
-                    || children.windows(2).any(|keys| {
-                        let (from, to) = (links(&keys[0]), links(&keys[1]));
-                        // Keys with different numbers of paints and no spot color blend no spot color.
-                        from != to && from.iter().chain(&to).any(Option::is_some)
-                    });
+            if let NodeKind::Blend { children, .. } = &c.kind
+                && !found
+                && children.len() > 1
+            {
+                // Two different links are a spot color and another paint. Keys that pair each paint with
+                // one of the same link don't mix them.
+                let mut all = children.iter().flat_map(|key| links(key));
+                found = all.next().is_some_and(|first| all.any(|link| link != first))
+                    && children.windows(2).any(|keys| links(&keys[0]) != links(&keys[1]) || !same_places(&keys[0], &keys[1], &spots));
             }
         });
     }
@@ -2706,6 +2786,9 @@ impl Drop for UnwrittenMask {
 
 /// [`baked_mask_art`] in the export that `placing` tells of.
 fn bake_mask_art(d: &mut Document, art: &Arc<Node>, placing: &Placing) -> Option<Arc<Node>> {
+    // The members of a mask pair with none.
+    let _mask = CopiedWhole::set(HashSet::new());
+    let _knockout = Flag::set(&KNOCKED_OUT, false);
     let alone = copies::counts_alone(art);
     let key = MaskKey::here(art);
     if !alone && let Some(baked) = placing.mask_again(key) {
@@ -3282,7 +3365,18 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     if baking_clipping_path() && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         return None;
     }
-    let mut out = bake_object(d, n);
+    let whole = !baking_clipping_path() && COPIED_WHOLE.with_borrow(|ids| ids.contains(&n.id));
+    // What is in it pairs with nothing by itself, and the art of a symbol has ids of its own.
+    let instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    let _inside = (whole || instance).then(|| CopiedWhole::set(HashSet::new()));
+    let knockout = KNOCKED_OUT.get();
+    let mut out = {
+        let _knockout = Flag::set(&KNOCKED_OUT, knockout && !instance);
+        bake_object(d, n)
+    };
+    if whole {
+        out = out.map(|art| unpaired(d, n, art));
+    }
     if let Some(out) = &mut out {
         keep_marks(out, n);
     }
@@ -4575,6 +4669,125 @@ fn without_member_effects(n: &Node) -> Box<Node> {
     m
 }
 
+/// Sets [`COPIED_WHOLE`] until it is dropped.
+struct CopiedWhole(HashSet<NodeId>);
+
+impl CopiedWhole {
+    fn set(ids: HashSet<NodeId>) -> Self {
+        Self(COPIED_WHOLE.replace(ids))
+    }
+}
+
+impl Drop for CopiedWhole {
+    fn drop(&mut self) {
+        COPIED_WHOLE.set(std::mem::take(&mut self.0));
+    }
+}
+
+/// The objects in the keys of `blend` that its steps copy whole from the nearer key: those that don't pair with
+/// the object at their place in the next key, by their members, their path or their placement. Paths and plain
+/// groups are left out: beside an object that stays one, they are copied whole too. So are objects that
+/// pair with the one in the key on the other side. Instances of two symbols are here although they pair by
+/// their placement: their art has nothing to pair, so its steps go by its bounds.
+fn copied_whole(blend: &Node) -> HashSet<NodeId> {
+    /// Does `a` blend with `b` as objects of one kind?
+    fn alike(a: &Node, b: &Node) -> bool {
+        let path = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        match (&a.kind, &b.kind) {
+            (NodeKind::SymbolInstance { symbol: a, .. }, NodeKind::SymbolInstance { symbol: b, .. }) => a == b,
+            (NodeKind::Mesh(a), NodeKind::Mesh(b)) => (a.rows, a.cols, a.points.len()) == (b.rows, b.cols, b.points.len()),
+            (NodeKind::Text(_), NodeKind::Text(_))
+            | (NodeKind::Image(_), NodeKind::Image(_))
+            | (NodeKind::PlacedDocument(_), NodeKind::PlacedDocument(_)) => true,
+            _ => path(a) && path(b),
+        }
+    }
+    fn add(a: &Node, b: &Node, out: &mut HashSet<NodeId>, paired: &mut HashSet<NodeId>) {
+        if let Some(pairs) = vectorcraft_doc::blend::member_pairs_of(a, b) {
+            paired.extend([a.id, b.id]);
+            for (x, y) in pairs {
+                // A member without a counterpart blends with a copy of itself.
+                if let Some((x, y)) = x.or(y).zip(y.or(x)) {
+                    add(x, y, out, paired);
+                }
+            }
+        } else if alike(a, b) {
+            paired.extend([a.id, b.id]);
+        } else {
+            let path = |n: &Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            let plain = |n: &Node| path(n) || (matches!(n.kind, NodeKind::Group { clip: false, .. }) && !n.is_compound_shape());
+            // A path and a group that are too heavy to pair member by member can pair once they are baked.
+            let heavy = plain(a) && plain(b);
+            out.extend([a, b].into_iter().filter(|n| !plain(n) || (heavy && !path(n))).map(|n| n.id));
+        }
+    }
+    let (mut out, mut paired) = (HashSet::new(), HashSet::new());
+    for keys in blend.children().into_iter().flat_map(|keys| keys.windows(2)) {
+        add(&keys[0], &keys[1], &mut out, &mut paired);
+    }
+    out.retain(|id| !paired.contains(id));
+    out
+}
+
+/// Blend `n` with ids of their own for the objects in it when some have none, as in the copies of a Repeat, which
+/// all have the id 0: [`copied_whole`] tells them apart by their ids.
+#[inline(never)]
+fn with_own_ids(d: &mut Document, n: &Node) -> Option<Box<Node>> {
+    /// Gives the objects in `n` without an id one. A Transform effect with Random on takes its values by the id,
+    /// so it gets those that the object draws with now first.
+    fn give(d: &mut Document, n: &mut Node) {
+        n.remap_blend_child_ids(|n| {
+            for c in n.children_mut().into_iter().flatten() {
+                let c = Arc::make_mut(c);
+                if c.id == NodeId(0) {
+                    vectorcraft_doc::random_transform::settle_own(c);
+                    d.set_fresh_id(c);
+                }
+                give(d, c);
+            }
+        });
+    }
+    let mut nameless = false;
+    n.walk(&mut |c| nameless |= c.id == NodeId(0));
+    nameless.then(|| {
+        let mut own = Box::new(n.clone());
+        give(d, &mut own);
+        own
+    })
+}
+
+/// `art`, which takes the place of object `n` in a key of a blend, as a Repeat that draws it once where
+/// it is: a blend does not pair the members of a Repeat ([`COPIED_WHOLE`]). Art of the
+/// same kind as `n` stays as it is, but for a plain group, as it pairs with no more than `n` did. The steps go by the bounds of `n`,
+/// so where these hold the art and more, an unpainted box beside it has them: an instance is measured as a square.
+fn unpaired(d: &mut Document, n: &Node, mut art: Node) -> Node {
+    let kind = |n: &Node| (std::mem::discriminant(&n.kind), n.clips(), n.is_compound_shape());
+    let plain = matches!(art.kind, NodeKind::Group { clip: false, .. }) && !art.is_compound_shape();
+    if vectorcraft_doc::live::is_live(&art) || art.is_distorted_image() || (kind(&art) == kind(n) && !plain) {
+        return art;
+    }
+    let mut drawn = Node::group(d.alloc_id(), vec![]);
+    std::mem::swap(&mut drawn.kind, &mut art.kind);
+    // A Repeat does not pass on the knockout of the groups around it.
+    let knocked_out = if d.ancestry(n.id).is_some() { knocked_out_in(d, n) } else { KNOCKED_OUT.get() };
+    drawn.knockout = if art.knockout == Knockout::Neutral && knocked_out { Knockout::On } else { art.knockout };
+    if !matches!(drawn.kind, NodeKind::Group { .. }) {
+        std::mem::swap(&mut drawn.appearance, &mut art.appearance);
+    }
+    let grid_type = vectorcraft_doc::TileType::Grid;
+    let kind = vectorcraft_doc::RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type, flip_rows: false, flip_cols: false };
+    let mut source = vec![Arc::new(drawn)];
+    if let Some(bounds) = n.geometric_bounds()
+        && let Some(art) = source[0].geometric_bounds()
+        && bounds.inflate(1e-6, 1e-6).union(art) == bounds.inflate(1e-6, 1e-6)
+        && art.inflate(1e-6, 1e-6).union(bounds) != art.inflate(1e-6, 1e-6)
+    {
+        source.push(Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(bounds), Appearance::default())));
+    }
+    art.kind = NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source });
+    art
+}
+
 /// [`bake_object`] for `n`, an object with members and without art of its own in their place: `n` with its
 /// members baked, or a compound path without their effects ([`without_member_effects`]). Returns `None` if the
 /// blend's steps group exceeds [`STEP_ROOM`]. `faces` is the [`FACES`] of `n`. In an envelope, type is baked
@@ -4585,6 +4798,11 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Box<Node>> {
         let reshaped = has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)));
         return if reshaped { bake_boxed_leaf(d, n) } else { Some(without_member_effects(n)) };
     }
+    let kept = matches!(n.kind, NodeKind::Blend { .. }) && keeps_spot_blends(d, n);
+    let own = if kept { with_own_ids(d, n) } else { None };
+    let n = own.as_deref().unwrap_or(n);
+    let _keys = kept.then(|| CopiedWhole::set(copied_whole(n)));
+    let _knockout = Flag::set(&KNOCKED_OUT, n.members_knock_out(KNOCKED_OUT.get()));
     // Members that give their shaded faces are baked first: what the clipping path paints does not.
     let mut m = boxed_copy(n);
     let clip = n.clipping_path_index();
@@ -5063,11 +5281,11 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
     }
 }
 
-/// Do the groups and layers around `n` in `d`, or the page, make it an element of a knockout group?
+/// Do the groups, layers and blends around `n` in `d`, or the page, make it an element of a knockout group?
 /// `false` for an object that is not in the layers of `d`.
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
     let Some(around) = d.ancestry(n.id) else { return false };
-    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.in_knockout_page(n.id), |on, a| a.knocks_out(on))
+    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.in_knockout_page(n.id), |on, a| a.members_knock_out(on))
 }
 
 /// Do the groups around `n` in the art of a symbol, a pattern or an opacity mask of `d` make it an
@@ -6480,9 +6698,9 @@ pub fn keeping_failed_outlines<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Runs `f` with each [`bake_document`] and [`bake_art`] in it leaving blends between different spot
-/// colors, and the live objects they are in, live, for a caller that separates the document: it
-/// gives the keys of a blend the grays of each plate, and the steps then blend ink by ink.
+/// Runs `f` with each [`bake_document`] and [`bake_art`] in it leaving blends with a spot color
+/// and any other paint in their keys, and the envelopes and blends they are in, live, for a caller that separates
+/// the document: it gives the keys of a blend the grays of each plate, and the steps then blend ink by ink.
 pub fn keeping_spot_blends<T>(f: impl FnOnce() -> T) -> T {
     let _keep = Flag::set(&KEEP_SPOT_BLENDS, true);
     f()

@@ -8147,6 +8147,676 @@ fn a_hidden_key_whose_repeater_does_not_fit_keeps_it_live_under_its_effect() {
     }
 }
 
+/// The copies of a Repeat are placed by its source without effects, as on the canvas and in Expand, and
+/// not by what the effects make of it.
+#[test]
+fn effects_of_a_repeated_object_do_not_move_the_copies() {
+    let square = |effect: Effect| {
+        let mut n = Node::path(NodeId(801), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+        n.appearance.effects.push(effect);
+        Arc::new(n)
+    };
+    let boxes = |d: &Document| {
+        let mut out = vec![];
+        for l in &d.layers {
+            crate::expand_live_deep(Some(d), l).walk(&mut |c| {
+                if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.has_drawn_fill() {
+                    out.extend(c.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
+                }
+            });
+        }
+        out
+    };
+    let grown = fx("path.offsetPath", json!({"offset": 10}));
+    let moved = fx("distort.transform", json!({"moveH": 30, "moveV": 10}));
+    let grid = |effect| vectorcraft_doc::RepeatSpec::grid(vec![square(effect)], 10.0, 10.0);
+    let row = boxes(&bake_document(&doc_with(Node::new(NodeId(800), NodeKind::Repeat(grid(grown.clone()))))).unwrap());
+    assert!([[90, 90, 150, 150], [140, 90, 200, 150]].iter().all(|b| row.contains(b)), "50 pt apart: {row:?}");
+    for effect in [grown, moved] {
+        let radial = vectorcraft_doc::RepeatSpec::radial(vec![square(effect.clone())], 5, Some(60.0));
+        let mirror = vectorcraft_doc::RepeatSpec::mirror(vec![square(effect.clone())], 90.0, 10.0);
+        let repeat = |spec| Node::new(NodeId(800), NodeKind::Repeat(spec));
+        let mut key = Node::new(NodeId(802), NodeKind::Repeat(grid(effect.clone())));
+        key.transform(Affine::translate((0.0, 200.0)), true);
+        let spec = Box::new(vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(NodeId(800), NodeKind::Blend { children: vec![square(effect.clone()), Arc::new(key)], spec });
+        let envelope = Node { id: NodeId(800), ..envelope(Node { id: NodeId(803), ..repeat(grid(effect.clone())) }, false) };
+        let cases = [
+            ("grid", repeat(grid(effect.clone()))),
+            ("radial", repeat(radial)),
+            ("mirror", repeat(mirror)),
+            ("blend", blend),
+            ("envelope", envelope),
+        ];
+        for (what, n) in cases {
+            let live = doc_with(n);
+            let expanded = doc_with(crate::expanded_live_group(Some(&live), live.node(NodeId(800)).unwrap()));
+            let baked = bake_document(&live).unwrap();
+            // An envelope bends the effects into its art, which has nothing to bake then.
+            let expanded = bake_document(&expanded).unwrap_or(expanded);
+            assert_eq!(boxes(&baked), boxes(&expanded), "{what} {}", effect.id);
+            // The canvas doesn't let the copies knock each other out in a knockout group.
+            assert_eq!(baked.node(NodeId(800)).unwrap().knockout == Knockout::Off, what != "blend", "{what}");
+        }
+    }
+}
+
+/// The copies of an undistorted Repeater stay clipped to its boundary when the repeated object has an
+/// effect.
+#[test]
+fn effects_of_a_repeated_object_keep_the_boundary_of_a_repeater() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(100.0, 100.0, 140.0, 140.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let edge = Rect::new(90.0, 90.0, 250.0, 250.0);
+    let boundary = Node::path(NodeId(802), shapes::rectangle(edge), Appearance::default_art());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(tiles) = &mut spec.kind else { panic!("a Repeater") };
+    tiles.clipped = true;
+    let live = doc_with(Node::new(NodeId(800), NodeKind::Repeat(spec)));
+    let baked = bake_document(&live).unwrap();
+    let mut clips = vec![];
+    baked.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if n.clips() {
+            clips.extend(n.children().unwrap()[0].geometric_bounds());
+        }
+    });
+    assert_eq!(clips, [edge]);
+}
+
+/// A blend with a spot color in its keys stays live for separations unless all its paints use that one,
+/// whichever members pair. A distorted Repeater in it still becomes its copies: writers leave the
+/// distortion out of a live one.
+#[test]
+fn blends_of_several_spot_colors_are_kept_live() {
+    let ink = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    let mut d = Document::new(400.0, 400.0);
+    for name in ["Ink A", "Ink B"] {
+        d.swatches.push(vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(ink), global: true, spot: true });
+    }
+    let layer = d.layers[0].id;
+    let square = |id, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+    let paint = |name: &str| match name {
+        "" => Appearance::default(),
+        "black" => Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        "Ink A and no stroke" => {
+            let mut look = Appearance::basic(Paint::Solid { color: ink, swatch: Some("Ink A".into()), tint: 1.0 }, Paint::None, 0.0);
+            look.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 3.0)));
+            look
+        }
+        _ => Appearance::basic(Paint::Solid { color: ink, swatch: Some(name.into()), tint: 1.0 }, Paint::None, 0.0),
+    };
+    for (from, to, live) in [
+        // The same links in the same order, but the second members pair Ink B with Ink A.
+        (["Ink A", "Ink B", ""], ["", "Ink A", "Ink B"], true),
+        (["Ink A", "black", ""], ["", "Ink A", "black"], true),
+        (["Ink A", "Ink A", ""], ["", "Ink A", "Ink A"], false),
+        // Each member pairs with one of the same ink.
+        (["Ink A", "Ink B", ""], ["Ink A", "Ink B", ""], false),
+        (["Ink A", "black", ""], ["Ink A", "black", ""], false),
+        (["Ink A", "Ink B", ""], ["Ink B", "Ink A", ""], true),
+        // A row without paint pairs with nothing.
+        (["Ink A", "black", ""], ["Ink A and no stroke", "black", ""], false),
+        (["black", "", ""], ["black", "", ""], false),
+    ] {
+        let key = |id: u64, names: [&str; 3]| {
+            let mut members: Vec<_> = (id + 1..).zip(names).map(|(id, name)| Arc::new(square(id, paint(name)))).collect();
+            let mut tile = square(id + 5, if live { paint("black") } else { paint(from[0]) });
+            tile.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+            members.push(Arc::new(Node { id: NodeId(id + 4), ..grid(tile) }));
+            Node::group(NodeId(id), members)
+        };
+        let mut n = blend(key(820, from));
+        let NodeKind::Blend { children, .. } = &mut n.kind else { panic!("a blend") };
+        *children = vec![Arc::new(key(820, from)), Arc::new(key(840, to))];
+        let mut d = d.clone();
+        d.insert(Some(layer), 0, n).unwrap();
+        d.fix_next_id();
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        assert_eq!(matches!(out.node(NodeId(810)).unwrap().kind, NodeKind::Blend { .. }), live, "{from:?} to {to:?}");
+        if !live {
+            assert_eq!(out.layers, bake_document(&d).unwrap().layers, "{from:?} to {to:?}: the steps of composite output");
+        }
+        if live {
+            d.node_mut(NodeId(820)).unwrap().children_mut().unwrap().push(Arc::new(distorted_repeater(860)));
+            d.fix_next_id();
+            let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+            assert!(!found(&out, out.node(NodeId(810)).unwrap()), "a writer would leave the distortion out");
+        }
+    }
+    // A path and a compound path pair by their outlines.
+    let look = Appearance::basic(Paint::Solid { color: ink, swatch: Some("Ink A".into()), tint: 1.0 }, Paint::solid(Color::BLACK), 1.0);
+    let mut first = square(820, look.clone());
+    first.appearance.effects.push(fx("distort.roughen", json!({"size": 10})));
+    let hole = Node::path(NodeId(842), shapes::rectangle(Rect::new(5.0, 105.0, 15.0, 115.0)), Appearance::default());
+    let outer = Node::path(NodeId(841), shapes::rectangle(Rect::new(0.0, 100.0, 20.0, 120.0)), Appearance::default());
+    let mut last = Node::new(NodeId(840), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(hole)], rule: FillRule::EvenOdd });
+    last.appearance = look.clone().into();
+    // So do a path and the path in a group of one, also in another group.
+    let mut alone = square(851, look.clone());
+    alone.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
+    let one_path = alone.clone();
+    let hole_edge = Node::path(NodeId(881), shapes::rectangle(Rect::new(0.0, 100.0, 15.0, 115.0)), Appearance::default());
+    let one = Node::group(NodeId(850), vec![Arc::new(alone)]);
+    let two = Node::group(NodeId(860), vec![Arc::new(one.clone())]);
+    let mut mixed = square(871, Appearance::basic(Paint::solid(Color::BLACK), look.stroke_paint(), 1.0));
+    mixed.appearance.set_stroke(look.fill_paint());
+    let mixed = Node::group(NodeId(870), vec![Arc::new(mixed)]);
+    // The steps beside a clip group and beside type are copies, and the fills and strokes of type pair with their like.
+    let mut clip =
+        Node::group(NodeId(880), vec![Arc::new(Node { id: NodeId(881), ..hole_edge }), Arc::new(Node { id: NodeId(882), ..one_path.clone() })]);
+    if let NodeKind::Group { clip, .. } = &mut clip.kind {
+        *clip = true;
+    }
+    let text = |id: u64, y: f64, fill: Paint, stroke: Paint| {
+        let style = vectorcraft_doc::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        Node::new(NodeId(id), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::new(0.0, y), "A", style))))
+    };
+    let mut first_text = text(890, 0.0, look.fill_paint(), look.stroke_paint());
+    first_text.appearance.effects.push(fx("distort.roughen", json!({"size": 10})));
+    let last_text = text(895, 100.0, look.fill_paint(), look.stroke_paint());
+    let mixed_text = text(895, 100.0, look.stroke_paint(), look.fill_paint());
+    // Two letters, each in a run of its own paint.
+    let letters = |n: &Node, paints: [Paint; 2]| {
+        let mut n = n.clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        let run = t.runs[0].clone();
+        t.runs = std::iter::zip(["A", "B"], paints)
+            .map(|(text, fill)| {
+                let style = vectorcraft_doc::CharStyle { fill, stroke: Paint::None, ..run.style.clone() };
+                vectorcraft_doc::TextRun { text: text.into(), style, ..run.clone() }
+            })
+            .collect();
+        n
+    };
+    let (ink_a, black) = (look.fill_paint(), look.stroke_paint());
+    let first_letters = letters(&first_text, [ink_a.clone(), black.clone()]);
+    let last_letters = letters(&last_text, [ink_a.clone(), black.clone()]);
+    let mixed_letters = letters(&last_text, [black, ink_a]);
+    for (what, first, last, live) in [
+        ("type of two inks", &first_letters, &last_letters, false),
+        ("type of two inks the other way round", &first_letters, &mixed_letters, true),
+        ("a path and a compound path", &first, &last, false),
+        ("a path and a group of one path", &first, &one, false),
+        ("a path and a group in a group", &first, &two, false),
+        ("a path and the inks the other way round", &first, &mixed, true),
+        ("a path and a clip group", &first, &clip, false),
+        ("type and type", &first_text, &last_text, false),
+        ("type and the inks the other way round", &first_text, &mixed_text, true),
+        ("type and a path", &first_text, &one_path, false),
+    ] {
+        for turned in [false, true] {
+            let mut keys = vec![Arc::new(first.clone()), Arc::new(last.clone())];
+            if turned {
+                keys.reverse();
+            }
+            let mut n = blend(first.clone());
+            *n.children_mut().unwrap() = keys;
+            let mut d = d.clone();
+            d.insert(Some(layer), 0, n).unwrap();
+            d.fix_next_id();
+            let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+            assert_eq!(is_live(&out, 810), live, "{what}");
+            if !live {
+                assert_eq!(out.layers, bake_document(&d).unwrap().layers, "{what}: the steps of composite output");
+            }
+        }
+    }
+}
+
+/// The objects in the keys of a blend that its steps copy whole: those that pair with nothing at their place.
+#[test]
+fn a_blend_copies_objects_of_different_kinds_whole() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let square = |id: u64| blue_square(id, 0.0);
+    let group = |id: u64, clip: bool| {
+        let mut n = Node::group(NodeId(id), vec![Arc::new(square(id + 1)), Arc::new(square(id + 2))]);
+        if let NodeKind::Group { clip: clips, .. } = &mut n.kind {
+            *clips = clip;
+        }
+        n
+    };
+    let symbol = |id: u64, name: &str| instance(id, name, craft_geom::Affine::IDENTITY);
+    let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(0.0, 0.0), "A", CharStyle::default()))));
+    for (what, a, b, want) in [
+        ("an instance and a group", symbol(10, "S"), group(20, false), vec![10]),
+        ("instances of one symbol", symbol(10, "S"), symbol(20, "S"), vec![]),
+        // These pair by their placement on the canvas, but their art has nothing to pair.
+        ("instances of two symbols", symbol(10, "S"), symbol(20, "T"), vec![10, 20]),
+        ("an instance and a path", symbol(10, "S"), square(20), vec![10]),
+        ("type and a group", text(10), group(20, false), vec![10]),
+        ("type and type", text(10), text(20), vec![]),
+        ("a clip group and a group", group(10, true), group(20, false), vec![10]),
+        ("a group and a path", group(10, false), square(20), vec![]),
+        ("two repeats", Node { id: NodeId(10), ..grid(square(11)) }, Node { id: NodeId(20), ..grid(square(21)) }, vec![10, 20]),
+    ] {
+        let of = |a: &Node, b: &Node| {
+            let mut n = blend(a.clone());
+            *n.children_mut().unwrap() = vec![Arc::new(a.clone()), Arc::new(b.clone())];
+            let mut ids: Vec<u64> = copied_whole(&n).into_iter().map(|id| id.0).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(of(&a, &b), want, "{what}");
+        if what == "a clip group and a group" {
+            // The clip group pairs with one like it on its other side.
+            let mut n = blend(b.clone());
+            *n.children_mut().unwrap() = vec![Arc::new(b.clone()), Arc::new(a.clone()), Arc::new(group(50, true))];
+            assert!(copied_whole(&n).is_empty());
+        }
+        let in_group = |n: &Node, id: u64| Node::group(NodeId(id), vec![Arc::new(n.clone())]);
+        // A path pairs with a group, or with the only member of one.
+        assert_eq!(of(&in_group(&a, 30), &in_group(&b, 40)), want, "{what}, in groups");
+    }
+    // A middle key that pairs with one neighbor is not copied whole for the other.
+    for (what, keys) in [
+        ("type, type and a group", [text(10), text(20), group(30, false)]),
+        ("two instances of a symbol and a group", [symbol(10, "S"), symbol(20, "S"), group(30, false)]),
+    ] {
+        let mut n = blend(keys[0].clone());
+        *n.children_mut().unwrap() = keys.map(Arc::new).to_vec();
+        assert!(copied_whole(&n).is_empty(), "{what}");
+    }
+}
+
+/// Random moves the key of a kept blend by the same amount in every copy of a Repeat, as in composite output.
+#[test]
+fn random_moves_a_key_of_a_kept_spot_blend_alike_in_the_copies_of_a_repeat() {
+    let square = |id: u64, swatch: Option<String>| {
+        let paint = Paint::Solid { color: Color::BLACK, swatch, tint: 1.0 };
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let mut first = square(820, Some("Ink A".into()));
+    first.appearance.effects.push(fx("distort.transform", json!({"moveH": 20, "random": true})));
+    let mut last = square(840, None);
+    last.transform(craft_geom::Affine::translate((0.0, 100.0)), false);
+    let mut n = blend(first.clone());
+    *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(last)];
+    let mut d = doc_with(grid(n));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let composite = drawn_boxes(&d, 800, false);
+    let out = keeping_spot_blends(|| bake(&d, Some((true, u64::MAX, ALL)))).unwrap();
+    let mut moves = vec![];
+    out.node(NodeId(800)).unwrap().walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Blend { .. }) {
+            let [from, to] = [0, 1].map(|i| n.children().unwrap()[i].geometric_bounds().unwrap());
+            assert!(composite.contains(&[from.x0, from.y0, from.x1, from.y1].map(|v| v.round() as i64)), "{from:?}: {composite:?}");
+            moves.push(((from.x0 - to.x0) * 1000.0).round());
+        }
+    });
+    assert_eq!(moves, [moves[0]; 9]);
+    assert!(moves[0].abs() > 100.0, "{moves:?}");
+}
+
+/// The boxes of the filled paths and the images that object `id` of `d` draws once it is baked, with the steps of the
+/// blends in it, for separations (`keep`) or composite output.
+fn drawn_boxes(d: &Document, id: u64, keep: bool) -> Vec<[i64; 4]> {
+    let bake = || bake(d, Some((true, u64::MAX, ALL))).unwrap();
+    let out = if keep { keeping_spot_blends(bake) } else { bake() };
+    // The steps of a blend with a path and a group have the fill of the path on the group, which the writers bake
+    // into its members.
+    let mut steps = out.clone();
+    *steps.node_mut(NodeId(id)).unwrap() = Node { id: NodeId(id), ..crate::expand_live_deep(Some(&out), out.node(NodeId(id)).unwrap()) };
+    steps.fix_next_id();
+    let steps = bake_document(&steps).unwrap_or(steps);
+    let n = steps.node(NodeId(id)).unwrap();
+    let mut boxes = vec![];
+    n.walk(&mut |n| {
+        let filled = matches!(n.kind, NodeKind::Path { .. }) && n.appearance.has_drawn_fill();
+        if filled || matches!(n.kind, NodeKind::Image(_)) {
+            boxes.extend(n.geometric_bounds().map(|b| [b.x0, b.y0, b.x1, b.y1].map(|v| v.round() as i64)));
+        }
+    });
+    boxes.sort_unstable();
+    boxes
+}
+
+/// A distorted image beside a path keeps its corners in the steps, and a clip group between a path and another
+/// clip group is copied beside the one and pairs its members with those of the other, as in composite output.
+#[test]
+fn the_steps_of_a_kept_spot_blend_keep_images_and_clip_groups() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let spot = Paint::Solid { color: black, swatch: Some("Ink A".into()), tint: 1.0 };
+    let path = |id: u64, r: Rect, look: Appearance| Node::path(NodeId(id), shapes::rectangle(r), look);
+    let first = path(820, Rect::new(0.0, 0.0, 40.0, 40.0), Appearance::basic(spot, Paint::solid(black), 1.0));
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut distorted = Node::new(NodeId(830), NodeKind::Image(Box::new(picture)));
+    let corners = [(0.0, 200.0), (40.0, 210.0), (30.0, 240.0), (5.0, 235.0)].map(Point::from);
+    distorted.set_image_corners(corners).unwrap();
+    assert!(distorted.is_distorted_image());
+    distorted.appearance.effects.push(fx("adjust.brightnessContrast", json!({"brightness": 20})));
+    let clip = |id: u64, y: f64, x: f64| {
+        let mut held = path(id + 2, Rect::new(x, y + 5.0, x + 10.0, y + 15.0), Appearance::basic(Paint::solid(black), Paint::None, 0.0));
+        held.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        let edge = path(id + 1, Rect::new(0.0, y, 40.0, y + 40.0), Appearance::default());
+        let mut n = Node::group(NodeId(id), vec![Arc::new(edge), Arc::new(held)]);
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = true;
+        }
+        n
+    };
+    for (what, others) in [("an image", vec![distorted]), ("clip groups", vec![clip(840, 200.0, 5.0), clip(850, 400.0, 13.0)])] {
+        let mut n = blend(first.clone());
+        let NodeKind::Blend { children, spec } = &mut n.kind else { panic!("a blend") };
+        *children = std::iter::once(first.clone()).chain(others).map(Arc::new).collect();
+        spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
+        let mut d = doc_with(n);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        d.images.insert("picture".into(), vectorcraft_doc::ImageBlob::new("image/png", png.into_inner()));
+        d.fix_next_id();
+        let kept = drawn_boxes(&d, 810, true);
+        assert!(kept.len() >= 5, "{what}: {kept:?}");
+        assert_eq!(kept, drawn_boxes(&d, 810, false), "{what}");
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        assert!(is_live(&out, 810), "{what}");
+        let second = &out.node(NodeId(810)).unwrap().children().unwrap()[1];
+        let same_kind = std::mem::discriminant(&second.kind) == std::mem::discriminant(&d.node(second.id).unwrap().kind);
+        assert!(!needs_bake(second) && same_kind, "{what}");
+        assert_eq!(second.image_corners().is_some_and(|c| c == corners), what == "an image");
+    }
+}
+
+/// The steps between an instance of a symbol and a group copy the nearer key on the plates as on the canvas, and
+/// those between two instances of the symbol go by their placement.
+#[test]
+fn the_steps_of_a_kept_spot_blend_do_not_take_an_instance_apart() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let square = |id: u64, r: Rect, swatch: Option<&str>| {
+        let paint = Paint::Solid { color: black, swatch: swatch.map(Into::into), tint: 1.0 };
+        Node::path(NodeId(id), shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0))
+    };
+    let mut d = Document::new(400.0, 400.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+    // The art lies in the 20 pt square that an instance is measured as, and the effect stays in it.
+    let mut small = square(901, Rect::new(-5.0, -3.0, 5.0, 3.0), Some("Ink A"));
+    small.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+    let whole = square(902, Rect::new(-10.0, -6.0, 10.0, 6.0), None);
+    add_symbol(&mut d, "S", Node::group(NodeId(900), vec![Arc::new(small), Arc::new(whole)]));
+    let at = |id: u64, y: f64| instance(id, "S", craft_geom::Affine::translate((0.0, y)));
+    let plain = Node::group(
+        NodeId(840),
+        vec![
+            // The inks pair with the other one.
+            Arc::new(square(841, Rect::new(-10.0, 190.0, 10.0, 200.0), None)),
+            Arc::new(square(842, Rect::new(-10.0, 204.0, 4.0, 210.0), Some("Ink A"))),
+        ],
+    );
+    // The inks of two instances of the symbol pair as they are, so the blend becomes its steps.
+    let held = |id: u64, n: &Node| Node::group(NodeId(id), vec![Arc::new(n.clone())]);
+    for (what, first, last, live) in [
+        ("groups that hold them", held(850, &at(820, 0.0)), held(860, &plain), true),
+        ("a group", at(820, 0.0), plain, true),
+        ("another instance", at(820, 0.0), at(840, 200.0), false),
+    ] {
+        let mut d = d.clone();
+        let mut n = blend(at(820, 0.0));
+        let NodeKind::Blend { children, spec } = &mut n.kind else { panic!("a blend") };
+        *children = vec![Arc::new(first), Arc::new(last)];
+        spec.spacing = vectorcraft_doc::BlendSpacing::Steps(3);
+        let mut copies = d.clone();
+        d.insert(Some(d.layers[0].id), 0, n.clone()).unwrap();
+        d.fix_next_id();
+        let kept = drawn_boxes(&d, 810, true);
+        assert_eq!(kept.len(), 10, "{what}");
+        assert_eq!(kept, drawn_boxes(&d, 810, false), "{what}");
+        let out = keeping_spot_blends(|| bake(&d, Some((true, u64::MAX, ALL)))).unwrap();
+        assert_eq!(is_live(&out, 810), live, "{what}");
+        // The copies of a Repeat have no ids.
+        copies.insert(Some(copies.layers[0].id), 0, grid(n)).unwrap();
+        copies.fix_next_id();
+        let kept = drawn_boxes(&copies, 800, true);
+        assert_eq!(kept.len(), 90, "{what} in a grid");
+        assert_eq!(kept, drawn_boxes(&copies, 800, false), "{what} in a grid");
+    }
+}
+
+/// The steps of a blend that stays live in the copies of a Repeat count in each of them. When they do not fit,
+/// the Repeat stays as it is, and the export warns.
+#[test]
+fn a_repeat_around_a_kept_spot_blend_counts_the_steps_of_all_its_copies() {
+    let mut key = widened_square(821);
+    key.appearance.set_fill(Paint::Solid { color: Color::BLACK, swatch: Some("Ink A".into()), tint: 1.0 });
+    key.appearance.effects.push(fx("distort.transform", json!({"moveH": 60, "copies": 1})));
+    let picture = vectorcraft_doc::ImageObject {
+        key: "picture".into(),
+        width: 2,
+        height: 2,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut recolored = Node::new(NodeId(822), NodeKind::Image(Box::new(picture)));
+    recolored.appearance.effects.push(fx("adjust.brightnessContrast", json!({"brightness": 20})));
+    let mut n = blend(Node::group(NodeId(820), vec![Arc::new(key), Arc::new(recolored)]));
+    let NodeKind::Blend { spec, .. } = &mut n.kind else { panic!("a blend") };
+    spec.spacing = vectorcraft_doc::BlendSpacing::Steps(50);
+    let mut d = doc_with(grid(n));
+    let mut png = std::io::Cursor::new(vec![]);
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([90, 90, 90, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    d.images.insert("picture".into(), vectorcraft_doc::ImageBlob::new("image/png", png.into_inner()));
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true });
+    let baked = |limit: usize| {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap_or_else(|| d.clone());
+        made::LIMIT.set(before);
+        // The recolored images in the document are those that its art shows.
+        assert_eq!(out.images.len(), if vectorcraft_doc::live::is_live(out.node(NodeId(800)).unwrap()) { 1 } else { 2 });
+        (out.node(NodeId(800)).unwrap().clone(), art_left_out() - lost)
+    };
+    let (whole, lost) = baked(usize::MAX);
+    assert!(!vectorcraft_doc::live::is_live(&whole) && lost == 0);
+    let one = drawn_objects(&d, &whole.children().unwrap()[0]);
+    let all = drawn_objects(&d, &whole);
+    assert!(one > 50 && all > 8 * one, "{one} in a copy, {all} in all");
+    assert_eq!(baked(all), (whole, 0), "all of them fit");
+    assert_eq!(baked(all - 1), (d.node(NodeId(800)).unwrap().clone(), 1), "one copy fits, and all of them do not");
+}
+
+/// Keys whose members pair in another order than they are listed, or type of several inks, are not told to
+/// pair the same inks.
+#[test]
+fn keys_that_pair_out_of_order_are_not_in_the_same_places() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let spots = ["Ink A".to_string(), "Ink B".to_string()];
+    let paint = |name: &str| Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 };
+    let square = |name: &str| {
+        let mut n = blue_square(1, 0.0);
+        n.appearance.set_fill(paint(name));
+        n
+    };
+    let clip = |at: usize| {
+        let mut members = ["Ink A", "Ink B", "Ink B"].map(square);
+        members[at].set_clipping_path(true);
+        let mut n = Node::group(NodeId(5), members.map(Arc::new).to_vec());
+        if let NodeKind::Group { clip, .. } = &mut n.kind {
+            *clip = true;
+        }
+        n
+    };
+    assert!(same_places(&clip(0), &clip(0), &spots));
+    assert!(!same_places(&clip(0), &clip(1), &spots), "the clipping paths pair with each other");
+    let text = |runs: &[(&str, &str)]| {
+        let mut t = TextObject::point(Point::new(0.0, 0.0), "", CharStyle::default());
+        t.runs = runs
+            .iter()
+            .map(|(text, ink)| TextRun { text: (*text).into(), style: CharStyle { fill: paint(ink), ..Default::default() }, ..t.runs[0].clone() })
+            .collect();
+        Node::new(NodeId(6), NodeKind::Text(Box::new(t)))
+    };
+    assert!(same_places(&text(&[("one", "Ink A")]), &text(&[("other", "Ink A")]), &spots));
+    let (short, long) = (text(&[("a", "Ink A"), ("bbbbbbbb", "Ink B")]), text(&[("aaaaaaaa", "Ink A"), ("b", "Ink B")]));
+    assert!(!same_places(&short, &long, &spots), "the runs pair by their place in the type");
+}
+
+/// The steps of a nested blend that becomes its art in a key of a kept blend knock each other out when the
+/// kept blend, the key or a group around them is a Knockout Group.
+#[test]
+fn a_nested_blend_in_a_kept_spot_blend_keeps_the_knockout_around_it() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let square = |id: u64, swatch: Option<String>| {
+        let mut n = widened_square(id);
+        n.appearance.set_fill(Paint::Solid { color: black, swatch, tint: 1.0 });
+        n
+    };
+    for (knockout, want) in [(None, Knockout::Neutral), (Some(800), Knockout::On), (Some(810), Knockout::On), (Some(820), Knockout::On)] {
+        let nested = Node { id: NodeId(830), ..blend(square(831, None)) };
+        let key = Node::group(NodeId(820), vec![Arc::new(square(821, Some("Ink A".into()))), Arc::new(nested)]);
+        let mut n = blend(key.clone());
+        *n.children_mut().unwrap() = vec![Arc::new(key), Arc::new(square(840, None))];
+        let mut d = Document::new(400.0, 400.0);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+        d.insert(Some(d.layers[0].id), 0, Node::group(NodeId(800), vec![Arc::new(n)])).unwrap();
+        if let Some(id) = knockout {
+            d.node_mut(NodeId(id)).unwrap().knockout = Knockout::On;
+        }
+        d.fix_next_id();
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        assert!(is_live(&out, 810), "{knockout:?}");
+        let NodeKind::Repeat(once) = &out.node(NodeId(830)).unwrap().kind else { panic!("{knockout:?}") };
+        assert_eq!(once.source[0].knockout, want, "{knockout:?}");
+        // The same in each copy of a Repeat around the group.
+        let group = d.node(NodeId(800)).unwrap().clone();
+        d.remove(NodeId(800)).unwrap();
+        d.insert(Some(d.layers[0].id), 0, Node { id: NodeId(850), ..grid(group) }).unwrap();
+        d.fix_next_id();
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        let mut found = vec![];
+        out.node(NodeId(850)).unwrap().walk(&mut |n| {
+            if let NodeKind::Repeat(once) = &n.kind {
+                found.push(once.source[0].knockout);
+            }
+        });
+        assert_eq!(found, [want; 9], "{knockout:?} in a grid");
+    }
+}
+
+/// In the keys of a kept blend, and in their opacity masks, the copies of a Repeat are where the canvas
+/// draws them, also in the step between two such keys, and the Repeat in a key stays a live object, which the blend does not pair.
+#[test]
+fn the_repeats_in_a_kept_spot_blend_keep_the_places_of_their_copies() {
+    use vectorcraft_doc::{OpacityMask, RepeatSpec};
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let square = |id: u64, swatch: Option<String>, effect: Option<Effect>| {
+        let paint = Paint::Solid { color: black, swatch, tint: 1.0 };
+        let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
+        n.appearance.effects.extend(effect);
+        n
+    };
+    let centers = |d: &Document, n: &Node| {
+        let mut out = vec![];
+        crate::expand_live_deep(Some(d), n).walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Path { .. }) && c.appearance.has_drawn_fill() {
+                out.extend(c.geometric_bounds().map(|b| (b.center().x.round() as i64, b.center().y.round() as i64)));
+            }
+        });
+        out
+    };
+    let offset = || fx("path.offsetPath", json!({"offset": 2}));
+    for (effect, moved) in [(offset(), false), (fx("distort.transform", json!({"moveH": 7, "scaleV": 150})), true)] {
+        type Spec = fn(Vec<Arc<Node>>) -> RepeatSpec;
+        let kinds: [(&str, Spec); 3] = [
+            ("grid", |source| RepeatSpec::grid(source, 5.0, 5.0)),
+            ("radial", |source| RepeatSpec::radial(source, 5, Some(60.0))),
+            ("mirror", |source| RepeatSpec::mirror(source, 90.0, 10.0)),
+        ];
+        for (what, spec) in kinds {
+            let repeat_at = |id: u64| Node::new(NodeId(id), NodeKind::Repeat(spec(vec![Arc::new(square(id + 1, None, Some(effect.clone())))])));
+            let repeat = || repeat_at(831);
+            let alone = doc_with(repeat());
+            let canvas = centers(&alone, &bake_document(&alone).unwrap().layers[0]);
+            if what == "grid" && !moved {
+                assert_eq!(canvas.iter().map(|(x, _)| *x).collect::<Vec<_>>(), [10, 35, 60].repeat(3));
+            }
+            let mut d = Document::new(400.0, 400.0);
+            d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+            let mut masked = square(835, Some("Ink A".into()), None);
+            masked.extras_mut().mask = Some(Box::new(OpacityMask::new(Node { id: NodeId(836), ..repeat() }, true)));
+            let first = Node::group(NodeId(830), vec![Arc::new(masked), Arc::new(repeat())]);
+            let mut n = blend(first.clone());
+            let mut last = Node::group(NodeId(840), vec![Arc::new(square(845, None, None)), Arc::new(repeat_at(841))]);
+            last.transform(craft_geom::Affine::translate((0.0, 200.0)), false);
+            *n.children_mut().unwrap() = vec![Arc::new(first), Arc::new(last)];
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            d.fix_next_id();
+            let all = WrittenLayers { masks: true, ..ALL };
+            let out = keeping_spot_blends(|| bake(&d, Some((true, u64::MAX, all)))).unwrap();
+            let whole = |keep: bool| {
+                let bake = || bake_document(&d).unwrap();
+                let out = if keep { keeping_spot_blends(bake) } else { bake() };
+                assert_eq!(is_live(&out, 810), keep, "{what}");
+                let mut centers = centers(&out, out.node(NodeId(810)).unwrap());
+                centers.sort_unstable();
+                centers
+            };
+            assert_eq!(whole(true), whole(false), "{what} with the step, moved {moved}");
+            let key = out.node(NodeId(810)).unwrap().children().unwrap()[0].clone();
+            let [masked, repeat] = key.children().unwrap().as_slice() else { panic!("two members") };
+            assert!(vectorcraft_doc::live::is_live(repeat), "{what}");
+            let NodeKind::Repeat(once) = &repeat.kind else { panic!("{what}") };
+            assert_eq!((once.instances(None), repeat.id), (1, NodeId(831)), "{what}");
+            assert_eq!(centers(&out, repeat), canvas, "{what}, moved {moved}");
+            assert_eq!(centers(&out, &masked.extras().mask.as_ref().unwrap().art), canvas, "{what} in a mask, moved {moved}");
+        }
+    }
+}
+
+/// The copies of the Repeats in the keys of a kept blend count with those that effects make of them, in each
+/// step.
+#[test]
+fn the_repeats_in_a_kept_spot_blend_count_with_their_copies() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let mut d = Document::new(400.0, 400.0);
+    d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+    let key = |id: u64, swatch: Option<String>| {
+        let mut square = widened_square(id + 1);
+        square.appearance.set_fill(Paint::Solid { color: black, swatch, tint: 1.0 });
+        Node::group(NodeId(id), vec![Arc::new(square), Arc::new(Node { id: NodeId(id + 2), ..grid(copied_square(id + 3, 10)) })])
+    };
+    let mut n = blend(key(820, Some("Ink A".into())));
+    *n.children_mut().unwrap() = vec![Arc::new(key(820, Some("Ink A".into()))), Arc::new(key(840, None))];
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    d.fix_next_id();
+    let baked = |limit: usize| {
+        let (before, lost) = (made::LIMIT.replace(limit), art_left_out());
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap_or_else(|| d.clone());
+        made::LIMIT.set(before);
+        (out.node(NodeId(810)).unwrap().clone(), art_left_out() - lost)
+    };
+    let (whole, lost) = baked(usize::MAX);
+    let repeats = |n: &Node| n.children().unwrap().iter().filter(|k| matches!(k.children().unwrap()[1].kind, NodeKind::Repeat(_))).count();
+    assert_eq!((repeats(&whole), lost), (2, 0));
+    let drawn = drawn_objects(&d, &whole);
+    assert!(drawn > 2 * 9 * 10, "the copies in each cell of both keys: {drawn}");
+    assert_eq!(baked(drawn).1, 0, "all of it fits");
+    let (short, lost) = baked(drawn - 1);
+    assert_eq!((&short, lost), (d.node(NodeId(810)).unwrap(), 1), "one object does not fit");
+}
+
+/// A Repeat whose copies fit in the allowance but not with what their effects add stays live, and its
+/// source is baked.
+#[test]
+fn a_repeat_past_the_allowance_with_its_effects_stays_live() {
+    let mut square = Node::path(NodeId(801), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("distort.transform", json!({"moveH": 5, "copies": 50})));
+    let d = doc_with(grid(square));
+    for (limit, live) in [(100, true), (10_000, false)] {
+        let out = with_repeater_allowance(limit, || bake_document(&d)).unwrap();
+        let n = out.node(NodeId(800)).unwrap();
+        assert_eq!(matches!(n.kind, NodeKind::Repeat(_)), live, "{limit}");
+        assert!(!needs_bake(n), "{limit}");
+    }
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(
