@@ -2045,8 +2045,12 @@ fn clipping_type_whose_fill_has_a_geometry_effect_clips_by_its_plain_outlines() 
         let b = crate::clip_outline(&ch[0]).map(|(bp, _)| bp.bounding_box()).unwrap();
         assert!(near(b, canvas, 1e-6), "canvas {canvas:?}, export {b:?}");
         // The fills (the characters' and the moved one) paint behind the square, inside the clip.
-        let fill = ch[1].geometric_bounds().unwrap();
-        assert!((fill.x0 - canvas.x0).abs() < 1e-6 && fill.x1 > canvas.x1 + 250.0, "{fill:?}");
+        let [letters, moved] = ch[1].children().unwrap().as_slice() else { panic!("the type and the moved fill: {:?}", ch[1]) };
+        let moved = moved.geometric_bounds().unwrap();
+        assert!(near(moved, canvas + craft_geom::Vec2::new(300.0, 0.0), 1e-6), "{moved:?}");
+        assert!(matches!(letters.kind, NodeKind::Text(_)), "{letters:?}");
+        let letters = crate::outline_text(letters).and_then(|n| n.geometric_bounds()).unwrap();
+        assert!(near(letters, canvas, 1e-6), "{letters:?}");
         assert_eq!(ch[2].id, NodeId(61));
         let mut ids = std::collections::HashSet::new();
         baked.walk(&mut |n| assert!(ids.insert(n.id), "duplicate id {}", n.id));
@@ -2295,6 +2299,36 @@ fn type_with_its_own_transform_effect_copies_stays_type() {
     assert!(!d.node(NodeId(50)).unwrap().visible);
 }
 
+/// A shadow carried by the copies rules out live type before measuring any copy outlines.
+#[test]
+fn carried_shadows_reject_live_type_without_measuring_copies() {
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = vectorcraft_text::test_fonts::crossed_type(Point::new(20.0, 60.0), false, style).unwrap();
+    let mut n = Node::new(NodeId(50), NodeKind::Text(Box::new(text)));
+    let shadow = fx("stylize.dropShadow", json!({}));
+    let copies = fx("distort.transform", json!({"moveV": 200, "copies": 2}));
+    n.appearance.effects = vec![copies.clone()];
+    let mut room = 1000;
+    let kept = vectorcraft_doc::live::with_placement_work(&mut room, || (only_moves_type(&doc_with(n.clone()), &n), 0));
+    assert_eq!(kept, Some((true, 0)));
+    assert!(room < 1000, "measuring the copied outlines uses work");
+
+    n.appearance.effects = vec![shadow.clone(), copies.clone()];
+    let d = doc_with(n.clone());
+    let mut room = 1000;
+    let kept = vectorcraft_doc::live::with_placement_work(&mut room, || (only_moves_type(&d, &n), 0));
+    assert_eq!(kept, Some((false, 0)));
+    assert_eq!(room, 1000, "the text is rejected before measuring the copied outlines");
+
+    n.appearance.effects.clear();
+    let mut group = Node::group(NodeId(51), vec![Arc::new(n)]);
+    group.appearance.effects = vec![shadow, copies];
+    let d = doc_with(group.clone());
+    let kept = vectorcraft_doc::live::with_placement_work(&mut room, || (container_keeping_type(&d, &group).is_some(), 0));
+    assert_eq!(kept, Some((false, 0)));
+    assert_eq!(room, 1000, "the container is rejected before measuring its members' copies");
+}
+
 /// Type whose copies carry Crop Marks alone stays type in each place, with the marks where the canvas
 /// draws them. It is outlined when the marks of one copy reach those of another, when each copy
 /// carries a shadow as well, on the object or on a member of the group or its fill, and in a clip
@@ -2352,6 +2386,7 @@ fn type_whose_copies_carry_crop_marks_stays_type() {
         let d = doc_with(n.clone());
         let canvas = if n.children().is_some() { evaluate_container(Some(&d), &n) } else { reshape(Some(&d), &n, None) };
         let want = boxes(&canvas.unwrap());
+        assert_eq!(type_outlined_by_effects(&d), usize::from(!stays), "{case}: the type counted as outlined");
         // Baked for a writer, all pieces have ids of their own. Other bakes may leave the object's id on
         // the pieces of type that is outlined by itself.
         let shares_id = !stays && n.children().is_none();

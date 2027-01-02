@@ -2212,6 +2212,9 @@ pub(crate) struct RasterBudget {
     /// The names that art of the placed files so far gives for resources they lack. The document gets the
     /// expanded members of a group only once all of them are made.
     names_in_art: super::place::adopt::NamesInArt,
+    /// Whether the characters of type stay type beside the paths of its own fills and strokes with
+    /// geometry effects ([`effects::bake_type_beside_rows`]), as a file that keeps type holds them.
+    pub(crate) keeps_type: bool,
 }
 
 /// The images that may still be rendered or recolored, and their pixels: those of raster effects, the
@@ -2304,6 +2307,7 @@ impl RasterBudget {
             files_joined: 0,
             random_blend_refused: false,
             names_in_art: Default::default(),
+            keeps_type: false,
         }
     }
 
@@ -3415,7 +3419,8 @@ fn holds_seeded(d: &Document, n: &Node) -> bool {
 /// objects whose appearance expands, by places in the walk of the expanded `n`, `n`'s first when
 /// its own does. The objects `skip` lists are not expanded. The art keeps `n`'s text wrap options
 /// ([`take_joinable_wrap`]), or `raster` records that the outline limit drops them or that its pieces are too
-/// many to join for a negative offset or an inverted wrap.
+/// many to join for a negative offset or an inverted wrap. With [`RasterBudget::keeps_type`], type becomes a
+/// group that holds its characters as type where it can.
 fn expanded_node(
     d: &mut Document,
     n: Node,
@@ -3424,6 +3429,16 @@ fn expanded_node(
     out: &mut Vec<Listed>,
     raster: &mut RasterBudget,
 ) -> Option<Node> {
+    if raster.keeps_type && matches!(n.kind, NodeKind::Text(_)) && !skip.keeps(&n) {
+        let refusals = raster.refusals;
+        let Some(beside) = raster.try_complete(|_| effects::bake_type_beside_rows(d, &n)) else {
+            raster.note_refused(n.id, refusals);
+            return None;
+        };
+        if let Some(beside) = beside {
+            return Some(expanded_node(d, beside.clone(), brushes, skip, out, raster).unwrap_or(beside));
+        }
+    }
     let wrapped = n.extras().wrap.is_some().then(|| n.clone());
     let before = raster.wrap_dropped;
     let parts_knock_out = parts_can_knock_out(&n);

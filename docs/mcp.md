@@ -14591,9 +14591,21 @@ If none of the members can be selected, the command returns an error and preserv
 SVG and PDF export bake a group's own fills, strokes and geometry effects into paths; its raster effects stay a
 filter on the whole group in SVG and become an image of the whole group in PDF.
 A geometry effect on one of type's own fills or strokes (`effect.apply` with `item`) reshapes the whole outline that
-the fill or stroke paints, and SVG, PDF, EPS and the other vector exports write such type as paths. On type that
-holds inline graphics, those effects are drawn and exported only when the type has a geometry effect or perspective
-of its own.
+the fill or stroke paints. SVG, PDF and legacy `.ai` files hold that fill or stroke as a path in its place below or
+above the characters, and the characters as text. The fills and strokes further from the characters are paths too. The
+characters are paths as well when `outlineText` is on, when the type has a color adjustment and when it is a clipping
+path. On type that holds inline graphics, those effects are drawn and exported only when the type has a geometry effect
+or perspective of its own. A geometry or Pathfinder effect or perspective that reshapes the characters of the type, set on
+the type itself or on the group, layer or symbol instance that holds it, makes its characters paths. The `warnings` of
+an SVG or PDF export then give the number of type objects that are exported as outlines, unless `outlineText` is on.
+Type that the file holds only as an image does not count, and neither does such hidden type in an SVG with
+`hiddenLayers`. Where no visible character has a paint and raster effects make each fill and stroke of the type an image,
+the type still counts when it has visible color glyphs made of vector art. A painted space or tab counts there only for
+its underline, strikethrough or tab leader.
+Type that Transform effects only move or copy can stay text. Its characters become paths when they have gradients,
+patterns, an underline, a strikethrough or inline graphics, when the type has fills or strokes of its own that paint,
+when the copies overlap or are too many, and when a scaled or sheared type object has character strokes. Type in a
+group or layer that such effects move also becomes paths when it has transparency or effects of its own.
 A raster effect on one of type's own fills or strokes, such as Drop Shadow, is drawn around the whole outline that the
 fill or stroke paints, as on a path, and keeps the fill's or stroke's place above or below the characters. Expand
 Appearance keeps that place too. A stroke with a weight of 0 draws nothing itself. When it is visible and has a paint

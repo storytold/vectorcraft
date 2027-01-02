@@ -502,6 +502,11 @@ fn encode_flattening(
     }
     let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
     enc.warnings.extend(uncut.map(str::to_owned));
+    if !opts.outline_text {
+        let over = regions.as_deref().unwrap_or_default();
+        let draws_image = |n: &Node| crate::cmd::rasterfx::svg_draws_image(source, n, filters);
+        enc.warnings.extend(super::export::outlined_type_warning(source, over, hidden, &draws_image));
+    }
     let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
     enc.warnings.extend(members.map(str::to_owned));
     enc.areas = regions;

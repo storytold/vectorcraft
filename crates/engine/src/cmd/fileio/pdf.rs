@@ -1313,13 +1313,14 @@ pub(super) fn editor_data(
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
-/// writing. Reports cuts in drawn brush strokes and checks the bleed when `bleed_check` is true.
+/// writing. Reports cuts in drawn brush strokes. With `export`, for a PDF and not the pages of a `.ai`
+/// file, it also checks the bleed and reports type written as outlines.
 fn encode_carrying_at(
     cmd: &str,
     doc: &Document,
     p: &Value,
     modified: Option<i64>,
-    bleed_check: bool,
+    export: bool,
     native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
@@ -1332,7 +1333,7 @@ fn encode_carrying_at(
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF where it can ([`NonPrinting`]).
     let set = &opts.settings;
-    let (short, neighbours) = if bleed_check {
+    let (short, neighbours) = if export {
         let layers = NonPrinting::of(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
         check_bleed(doc, page_bleed(&set.bleed, doc), opts.artboards.as_deref(), layers, true)
     } else {
@@ -1464,6 +1465,11 @@ fn encode_carrying_at(
     notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     if !set.advanced.outline_text {
         notes.extend(flat_notes.clipping_text_warning().map(Note::loss));
+        // The editing data of an AI file keeps the type live.
+        if export {
+            let draws_image = |n: &Node| crate::cmd::rasterfx::pdf_draws_image(&art, n);
+            notes.extend(super::export::outlined_type_warning(&art, &shown, hidden, &draws_image).map(Note::loss));
+        }
     }
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
