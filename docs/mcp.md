@@ -29220,8 +29220,9 @@ are VectorCraft's own.
 
 When a line of near matches is complete, Retype can set it again in another font: one that more than half of its letters
 match and lie closer to in all than to the line's font, and that the matches of another of its letters leave out. That
-font is searched for the glyphs it lacks, as described below. The line changes only when every shape on it fits that font
-and type draws as much of the line there.
+font is searched for the glyphs it lacks, as described below. A shape that does not fit it stays in the line's font, on a
+line of its own. The line of shapes right after such a line joins the part in the other font when all of them continue
+it. The line changes only when type draws as much of each part there.
 
 Many fonts draw letters of Latin, Greek and Cyrillic alike, such as a, c, e, o, p and x in Latin and Cyrillic. Such a
 letter takes the script of the other letters of its word, or else of its line, when those that only one of the three

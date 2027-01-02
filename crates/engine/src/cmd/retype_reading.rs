@@ -418,6 +418,8 @@ pub(super) struct Reading<'a> {
     /// The places in `lines` of those that stand beside the line before them as the letters of one word do
     /// ([`Line::beside`]), although their first shape started a line.
     pub(super) beside: Vec<usize>,
+    /// The places in `lines` of those whose first shape comes right after the shapes of the line before them.
+    after: Vec<usize>,
     /// Did the last line start right after the line before it, and not both with an exact match?
     follows: bool,
     /// The shapes that become no glyph of a line.
@@ -506,6 +508,9 @@ impl<'a> Reading<'a> {
         self.open = line.is_some();
         match line {
             Some(line) => {
+                if follows {
+                    self.after.push(self.lines.len());
+                }
                 self.lines.push(line);
                 self.parts.push(vec![part]);
             }
@@ -514,14 +519,45 @@ impl<'a> Reading<'a> {
     }
 
     /// Sets each line again in the font that its letters fit better ([`Held::in_better_font`]), when type draws
-    /// as much of the line there.
+    /// as much of the line there. The parts of a line that is taken apart there stand beside each other. The line right
+    /// after it joins the last of them when all its shapes continue that one.
     pub(super) fn in_better_fonts(&mut self, system_layout: bool) {
-        for (l, parts) in self.lines.iter_mut().zip(&self.parts) {
-            let (other, cut_short) = self.held.in_better_font(l, parts);
-            self.truncated |= cut_short;
-            if let Some(other) = other.filter(|other| draws_as_far(other, l, system_layout)) {
-                *l = other;
+        let beside: HashSet<usize> = std::mem::take(&mut self.beside).into_iter().collect();
+        let after: HashSet<usize> = std::mem::take(&mut self.after).into_iter().collect();
+        let read = std::mem::take(&mut self.lines).into_iter().zip(std::mem::take(&mut self.parts));
+        // Is the last line the end of one that was taken apart, in the other font?
+        let mut goes_on = false;
+        for (k, (l, parts)) in read.enumerate() {
+            if goes_on
+                && after.contains(&k)
+                && let Some(last) = self.lines.last_mut()
+            {
+                if let Some(longer) = self.held.longer(last, &parts) {
+                    *last = longer;
+                    continue;
+                }
+                self.truncated |= parts.iter().any(|p| p.is_cut_short_in(last.face.id()) && may_reach(last, p.pc));
             }
+            let (others, cut_short) = self.held.in_better_font(&l, &parts);
+            self.truncated |= cut_short;
+            let mut from = 0;
+            let all_drawn = others.iter().all(|other| {
+                let to = from + other.pieces.len();
+                let own = l.part(std::mem::replace(&mut from, to), to);
+                own.is_some_and(|own| draws_as_far(other, &own, system_layout))
+            });
+            if beside.contains(&k) {
+                self.beside.push(self.lines.len());
+            }
+            if others.is_empty() || !all_drawn {
+                goes_on = false;
+                self.lines.push(l);
+                continue;
+            }
+            goes_on = others.len() > 1 && others.last().is_some_and(|last| last.face.id() != l.face.id());
+            let first = self.lines.len();
+            self.beside.extend((1..others.len()).map(|n| first + n));
+            self.lines.extend(others);
         }
     }
 
@@ -536,6 +572,7 @@ impl<'a> Reading<'a> {
         self.lines.pop();
         self.parts.pop();
         self.beside.retain(|k| *k < self.lines.len());
+        self.after.retain(|k| *k < self.lines.len());
         let mut follows = std::mem::take(&mut self.follows);
         self.open = false;
         for next in std::mem::take(&mut self.held.parts) {
@@ -718,14 +755,46 @@ impl<'a> Held<'a> {
     }
 
     /// The line of `l`'s shapes `parts` in the font that they fit better than that of `l`, if there is one
-    /// ([`better_face`]) and they make a line in it at the turn of `l`. Also returns whether there is none for
-    /// lack of comparisons.
-    fn in_better_font(&mut self, l: &Line, parts: &[Part<'a>]) -> (Option<Line>, bool) {
-        let Some(face) = better_face(l.face.id(), parts) else { return (None, false) };
+    /// ([`better_face`]) and they make a line in it at the turn of `l`. Shapes that fit no glyph of that font are on
+    /// lines of their own in the font of `l` ([`Self::lines_of`]). Also returns whether there is none for lack of
+    /// comparisons.
+    fn in_better_font(&mut self, l: &Line, parts: &[Part<'a>]) -> (Vec<Line>, bool) {
+        let Some(face) = better_face(l.face.id(), parts) else { return (vec![], false) };
         let shapes: Vec<Posed> = parts.iter().map(|p| Compared::new(*p).posed_in(face)).collect();
-        let line = if shapes.iter().any(|shape| shape.poses.is_empty()) { None } else { self.line_of(l, parts, &shapes, true) };
-        let cut_short = line.is_none() && parts.iter().any(|p| p.is_cut_short_in(face));
-        (line, cut_short)
+        // A shape without a glyph in that font may have one that there are no comparisons left to find.
+        let unknown = parts.iter().zip(&shapes).any(|(p, shape)| shape.poses.is_empty() && p.is_cut_short_in(face));
+        let lines = if unknown { None } else { self.lines_of(l, parts, &shapes) };
+        let cut_short = lines.is_none() && parts.iter().any(|p| p.is_cut_short_in(face));
+        (lines.unwrap_or_default(), cut_short)
+    }
+
+    /// The lines that `parts`, the shapes of line `l`, make at its turn: those in a row that have glyphs in `shapes`, which
+    /// lists the glyphs of one font, a line in that font, and the others between them a line in the font of `l`.
+    fn lines_of(&mut self, l: &Line, parts: &[Part], shapes: &[Posed]) -> Option<Vec<Line>> {
+        let mut lines = vec![];
+        let mut from = 0;
+        for run in shapes.chunk_by(|a, b| a.poses.is_empty() == b.poses.is_empty()) {
+            let to = from + run.len();
+            let fits = run.iter().all(|shape| !shape.poses.is_empty());
+            lines.push(if fits { self.line_of(l, parts.get(from..to)?, run, true)? } else { l.part(from, to)? });
+            from = to;
+        }
+        Some(lines)
+    }
+
+    /// Line `last` with the shapes `parts` after its last glyph: none when one of them does not continue it nearly.
+    fn longer(&mut self, last: &Line, parts: &[Part<'a>]) -> Option<Line> {
+        let mut line = last.clone();
+        for part in parts {
+            if !part.is_near() || !line.paints_like(part.pc) {
+                return None;
+            }
+            let poses = Compared::new(*part).poses_in(line.face.id());
+            let m = part.choice.next(&line.track(), &poses)?;
+            line.push(part.pc.id, m);
+            self.keep_beside(part, m, &poses);
+        }
+        Some(line)
     }
 
     /// Keeps the other glyphs that `part` can be, which is on a line as glyph `m`: the other character, when

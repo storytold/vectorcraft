@@ -946,14 +946,59 @@ fn a_line_moves_to_the_font_that_its_other_letters_fit_better() {
         reading.end_line();
         assert_eq!(glyphs(&reading.lines), "Tom Regular");
         let (other, cut_short) = reading.held.in_better_font(&reading.lines[0], &reading.parts[0]);
-        (other.map(|l| glyphs(&[l])), cut_short)
+        (glyphs(&other), cut_short)
     };
-    let moved = (Some("Tom Bold".to_string()), false);
-    assert_eq!(read(0.02, 0.005, false, NEAR_WORK), moved);
-    assert_eq!(read(0.005, 0.02, false, NEAR_WORK), (None, false), "the letters fit the font of the line better");
-    assert_eq!(read(0.01, 0.01, false, NEAR_WORK), (None, false), "they fit both as well");
-    assert_eq!(read(0.02, 0.005, true, NEAR_WORK), (None, false), "the votes of all letters chose between the fonts");
-    assert_eq!(read(0.02, 0.005, false, 0), (None, true), "no comparison is left for the T");
+    let stays = (String::new(), false);
+    assert_eq!(read(0.02, 0.005, false, NEAR_WORK), ("Tom Bold".to_string(), false));
+    assert_eq!(read(0.005, 0.02, false, NEAR_WORK), stays, "the letters fit the font of the line better");
+    assert_eq!(read(0.01, 0.01, false, NEAR_WORK), stays, "they fit both as well");
+    assert_eq!(read(0.02, 0.005, true, NEAR_WORK), stays, "the votes of all letters chose between the fonts");
+    assert_eq!(read(0.02, 0.005, false, 0), (String::new(), true), "no comparison is left for the T");
+}
+
+#[test]
+fn a_letter_that_does_not_fit_the_better_font_of_its_line_stays_in_its_own() {
+    let (regular, bold) = (sans("Regular"), sans("Bold"));
+    let at = |k: usize| Point::new(0.7 * SIZE * k as f64, 0.0);
+    // Each shape is a letter of `text` that fits the regular style, the bold one or both, as `styles` says: r, b or 2. The
+    // letters of both lie closer to the bold glyphs. `breaks` is a shape before which the line ends.
+    let read = |text: &str, styles: &str, breaks: Option<usize>| {
+        let fits = |(k, (ch, style)): (usize, (char, char))| {
+            let fit = |face: &Arc<FontFace>, residual: f64| GlyphMatch { residual, pose_residual: residual, ..near(face, ch, at(k), 0.0) };
+            let mut matches = vec![];
+            matches.extend((style != 'b').then(|| fit(&regular, 0.02)));
+            matches.extend((style != 'r').then(|| fit(&bold, 0.005)));
+            matches
+        };
+        let shapes: Vec<Vec<GlyphMatch>> = text.chars().zip(styles.chars()).enumerate().map(fits).collect();
+        let pieces: Vec<Piece> = (0..shapes.len()).map(|n| piece(n as u64, BezPath::new())).collect();
+        let (votes, scripts) = (Votes::new(&[(regular.id(), 4, 0.05), (bold.id(), 4, 0.05)]), Scripts::default());
+        let choice = Choice { votes: &votes, scripts: &scripts };
+        let mut reading = Reading::default();
+        for (n, (pc, matches)) in pieces.iter().zip(&shapes).enumerate() {
+            if breaks == Some(n) {
+                reading.end_line();
+            }
+            reading.add(Part::new(pc, matches, &[], TOLERANCE, TOLERANCE, choice));
+        }
+        reading.end_line();
+        let before = glyphs(&reading.lines);
+        reading.in_better_fonts(false);
+        let read: Vec<NodeId> = reading.lines.iter().flat_map(|l| l.pieces.clone()).collect();
+        assert_eq!(read, pieces.iter().map(|pc| pc.id).collect::<Vec<_>>(), "{text}: every shape once, in order");
+        (before, glyphs(&reading.lines), reading.beside)
+    };
+    let rows: [(&str, &str, Option<usize>, &str, &str, &[usize]); _] = [
+        ("Tom", "r22", None, "Tom Regular", "T Regular, om Bold", &[1]),
+        ("omT", "22r", None, "omT Regular", "om Bold, T Regular", &[1]),
+        ("omTom", "22r22", None, "omTom Regular", "om Bold, T Regular, om Bold", &[1, 2]),
+        // The a fits the bold style alone, so it started a line.
+        ("Toma", "r22b", None, "Tom Regular, a Bold", "T Regular, oma Bold", &[1]),
+        ("Toma", "r22b", Some(3), "Tom Regular, a Bold", "T Regular, om Bold, a Bold", &[1]),
+    ];
+    for (text, styles, breaks, before, after, beside) in rows {
+        assert_eq!(read(text, styles, breaks), (before.to_string(), after.to_string(), beside.to_vec()), "{text} {styles} {breaks:?}");
+    }
 }
 
 #[test]

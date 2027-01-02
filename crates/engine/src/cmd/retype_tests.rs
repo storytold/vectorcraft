@@ -458,7 +458,8 @@ fn letters_drawn_alike_take_the_script_of_the_letters_beside_them() {
         "\u{416}\u{443}\u{43A}/Wolf",
         // The Coca has only letters that Cyrillic has too, and the word it is in is Latin.
         "\u{42D}\u{442}\u{43E} Coca-Cola",
-        "\u{394}T = 5",
+        // One Greek letter alone is a sign. There is no equals sign here: Inter raises it after a capital, off the line.
+        "\u{394}T 5",
         "Toxic",
     ] {
         assert_eq!(retyped_in_inter(text, 0.0), [(text.to_string(), 0.0)]);
