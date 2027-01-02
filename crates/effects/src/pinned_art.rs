@@ -1,5 +1,6 @@
 //! Art with the gradients that its effects fit to other shapes than its own pinned where the effects draw them.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -162,10 +163,12 @@ fn has_at_most(n: &Node, left: &mut usize) -> bool {
     n.extras().mask.as_deref().is_none_or(|mask| has_at_most(&mask.art, left)) && n.children().into_iter().flatten().all(|c| has_at_most(c, left))
 }
 
-/// Does a Pathfinder effect run on `n` or on a group in it? Merge joins the shapes of equal fills, and a pinned gradient
-/// can equal one that was placed there before.
+/// Does a Pathfinder effect run on `n`, its descendants, or the art of a linked opacity mask? Merge joins shapes with
+/// equal fills, and pinning a gradient can make it equal to a placed gradient.
 fn joins_fills(n: &Node) -> bool {
-    crate::has_pathfinder(n) || n.children().into_iter().flatten().any(|c| joins_fills(c))
+    crate::has_pathfinder(n)
+        || n.extras().mask.as_deref().filter(|mask| mask.linked).is_some_and(|mask| joins_fills(&mask.art))
+        || n.children().into_iter().flatten().any(|c| joins_fills(c))
 }
 
 /// [`pinned_by_probes`] for an `n` in which Merge joins the shapes of equal fills. `drawn` has the joined shapes, and
@@ -285,22 +288,41 @@ fn same_shapes(a: &[Row], b: &[Row]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.fit == b.fit)
 }
 
-/// Do `a` and `b` show the same shapes with the same gradients? They may be in another order: that of the shapes that
-/// Merge makes, which do not overlap, follows from which fills are equal.
+/// Do `a` and `b` show the same shapes with the same gradients within the comparison budget? The rows match directly
+/// while they agree in order. When Merge changes the order, each row matches the first remaining candidate in its box.
+/// If the total comparison budget runs out, this returns false so the gradients stay fitted.
 fn draw_alike(a: &[Row], b: &[Row]) -> bool {
+    const COMPARISONS_PER_ROW: usize = 512;
     if a.len() != b.len() {
         return false;
     }
     let sides = |row: &Row| row.fit.map(|fit| [fit.x0, fit.y0, fit.x1, fit.y1].map(|v| (v + 0.0).to_bits()));
-    let mut by_box: HashMap<Option<[u64; 4]>, Vec<&Row>> = HashMap::new();
-    for row in b {
-        by_box.entry(sides(row)).or_default().push(row);
+    let Some(first) = a.iter().zip(b).position(|(a, b)| sides(a) != sides(b) || a.look != b.look || !a.shown().approx_eq(&b.shown())) else {
+        return true;
+    };
+    let mut remaining = a.len().saturating_mul(COMPARISONS_PER_ROW) - first - 1;
+    // Each box links its candidates in their original order, so removing a match leaves the order of the others intact.
+    let mut by_box = HashMap::new();
+    let mut candidates = Vec::with_capacity(b.len() - first);
+    for row in b[first..].iter().rev() {
+        let head = by_box.entry(sides(row)).or_insert_with(|| Cell::new(None));
+        let next = head.replace(Some(candidates.len()));
+        candidates.push((row, Cell::new(next)));
     }
-    a.iter().all(|row| {
-        let Some(others) = by_box.get_mut(&sides(row)) else { return false };
+    a[first..].iter().all(|row| {
+        let Some(mut link) = by_box.get(&sides(row)) else { return false };
         let shown = row.shown();
-        let same = |other: &&Row| row.look == other.look && shown.approx_eq(&other.shown());
-        others.iter().position(same).map(|at| others.remove(at)).is_some()
+        while let Some(index) = link.get() {
+            let Some(rest) = remaining.checked_sub(1) else { return false };
+            remaining = rest;
+            let (other, next) = &candidates[index];
+            if row.look == other.look && shown.approx_eq(&other.shown()) {
+                link.set(next.get());
+                return true;
+            }
+            link = next;
+        }
+        false
     })
 }
 

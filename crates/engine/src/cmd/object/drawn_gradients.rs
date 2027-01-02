@@ -40,6 +40,12 @@ fn pins_fitted(xf: Affine, sc: Scaling) -> bool {
 }
 
 impl DrawnGradients {
+    /// Returns the number of evaluated objects held for the next preview.
+    #[cfg(test)]
+    pub(crate) fn cached_objects(&self) -> usize {
+        self.made.evaluated()
+    }
+
     /// The gradients for a command that starts from the document as it is now. In an interaction whose document is still
     /// its snapshot, as in each preview, these are the ones that the preview before it found ([`Self::keep`]).
     pub(crate) fn of(s: &mut Session) -> Self {

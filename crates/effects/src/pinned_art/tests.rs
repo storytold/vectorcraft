@@ -250,6 +250,24 @@ fn a_gradient_stays_fitted_where_merge_would_join_its_shape_to_another() {
     assert_eq!(pinned_as_drawn(&doc, &art), None);
 }
 
+/// A gradient in a linked opacity mask stays fitted when pinning it would join two shapes in the mask.
+#[test]
+fn a_mask_gradient_stays_fitted_where_merge_would_join_its_shape_to_another() {
+    let doc = Document::new(400.0, 200.0);
+    let in_mask = |art| masked(with(black(3, LEFT), vec![offset(15.0)]), art);
+    let grown_left = || with(left(), vec![offset(15.0)]);
+    let pinned = pinned_as_drawn(&doc, &in_mask(merged(vec![black(2, RIGHT), grown_left()]))).unwrap();
+    assert_eq!(vectors(&pinned), [GROWN], "beside a black shape in the mask");
+    let mask = pinned.extras().mask.as_deref().unwrap();
+    let placed = mask.art.children().unwrap()[1].appearance.items[0].paint().clone();
+
+    let art = in_mask(merged(vec![filled(2, RIGHT, placed.clone()), grown_left()]));
+    assert_eq!(drawn_rows(&doc, art.clone()).len(), 2);
+    let both_placed = in_mask(merged(vec![filled(2, RIGHT, placed.clone()), with(filled(1, LEFT, placed), vec![offset(15.0)])]));
+    assert_eq!(drawn_rows(&doc, both_placed).len(), 1, "equal fills in the mask are joined");
+    assert_eq!(pinned_as_drawn(&doc, &art), None);
+}
+
 /// The fill of a group without effects of its own paints its members' shapes without their effects, so its gradient fits
 /// the box of the group.
 #[test]

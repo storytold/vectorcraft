@@ -1312,6 +1312,8 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
         selection.guides = copies.iter().map(|g| d.add_ruler_guide(g)).collect();
     }
     let k = Arc::new(crate::PreviewCopies { from: it.doc.clone(), roots: roots.to_vec(), below, doc, selection, ids });
+    // A new copy snapshot clears the cached gradients for the previous copies.
+    it.drawn_gradients = DrawnGradients::default();
     it.copies = Some(k.clone());
     Ok(Some(k))
 }

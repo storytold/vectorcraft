@@ -68,6 +68,27 @@ fn a_drag_evaluates_the_effects_of_an_object_once() {
     }
 }
 
+/// Changing the source of a copy preview releases the cached gradients for its previous copies.
+#[test]
+fn copy_previews_keep_only_the_current_copies_in_the_gradient_cache() {
+    let mut s = session();
+    let first = s.doc().unwrap().selection.objects[0];
+    let second = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    let steps = [first.0, second].map(|id| json!({"ids": [id], "matrix": [1, 0, 0, 2, 0, 0], "copy": true}));
+    let cached_objects = |s: &Session| s.doc().unwrap().interaction.as_ref().unwrap().drawn_gradients.cached_objects();
+
+    s.begin_interaction("Drag").unwrap();
+    for step in &steps {
+        s.preview("object.transform", step).unwrap();
+    }
+    let after_two = cached_objects(&s);
+    assert!(after_two > 0);
+    for step in steps.iter().cycle().take(20) {
+        s.preview("object.transform", step).unwrap();
+        assert!(cached_objects(&s) <= after_two);
+    }
+}
+
 /// The previews of a drag in perspective evaluate the object once, whether it is on a plane before the drag or the drag
 /// attaches it to one.
 #[test]
