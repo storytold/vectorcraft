@@ -9053,7 +9053,7 @@ mod tests {
         let groups = groups(doc, None);
         let first = groups.iter().find(|g| g.link.path == paths[0]).unwrap();
         let second = groups.iter().find(|g| g.link.path == paths[1]).unwrap();
-        let _scope = ProbeReads::begin();
+        let scope = ProbeReads::begin();
         let retain_first = || {
             let (status, found) = probe_with_bytes(first, LinkBase::default(), true);
             assert!(status == Status::Ok, "the first file has not changed its contents");
@@ -9070,7 +9070,12 @@ mod tests {
         let prior = retain_first();
         assert!(with_free(free, None, || large.has_room()));
         assert!(prior.upgrade().is_none(), "the placed-document room check must release the previous buffer before reading");
+        assert!(ProbeReads::hash(ProbeReads::key(&found_at(paths[0].clone()).unwrap()).as_ref()).is_some());
 
+        // The other admission path needs a fresh temporary read, not the fingerprint retained
+        // by the first scope's successful comparison.
+        drop(scope);
+        let _scope = ProbeReads::begin();
         let prior = retain_first();
         let room = ReadRoom::of(doc, &groups);
         assert!(with_limit(0, || with_free(free, None, || room.admits(second, &large))));
