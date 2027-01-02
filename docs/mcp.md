@@ -1896,8 +1896,9 @@ that the batch made before the group and after the cancel stay, and they are the
 A group that begins and ends in the same batch is part of the batch's undo step. So is a group that
 begins before the batch, has no edit from before it, and ends in it: that step can have the batch's
 name in place of the group's `label`. A group that is still open after the batch is an undo step of its
-own, named by its `label` or else after its first edit, and the batch's edits from before the group are another step. Canceling that group later restores the selection, the isolation and
-the active Appearance row from before the group's edits.
+own, named by its `label` or else after its first edit, and the batch's edits from before the group
+are another step. Canceling that group later restores the selection, the isolation and the active
+Appearance row from before the group's edits.
 When a `command.batch` step cancels a group begun before the batch and a later step fails, the group
 is open again with its edits, and the session's journal again holds the commands that made them.
 
