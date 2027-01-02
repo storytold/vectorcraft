@@ -4031,20 +4031,39 @@ pub(super) fn on_deep_stack_for_svg<T: Send>(doc: &Document, work: impl Fn() -> 
     on_deep_stack_if(deep, work)
 }
 
-/// A document of its own that places a file in `dir` of a green square in `levels` symbols nested in one another. The
-/// document holds the file when `stored` is set, else a preview of it. Nothing has read the file yet, so `levels` is for
-/// one document only. Make a session before the file is read: the first one sets how placed files are read.
+/// [`on_deep_stack_for_svg`] that reads the files that `doc` places before it decides, so that those nothing has read
+/// yet count too.
+pub(super) fn on_deep_stack_for_svg_with_files<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    let deep = !ON_DEEP_STACK.get() && {
+        let _reads = doc.nest_placed_reads();
+        // Mounting the files reads them, and the scope keeps what was read.
+        drop(doc.with_placed_art());
+        vectorcraft_doc::depth::draws_deep_with_files(doc, SMALL_STACK_ART_LEVELS)
+    };
+    on_deep_stack_if(deep, work)
+}
+
+/// A document of its own that places a file in `dir` of a green square in `levels` symbols nested in one another
+/// ([`placing_unread`]), so `levels` is for one document only.
 #[cfg(test)]
 pub(super) fn placing_unread_symbols(dir: &std::path::Path, levels: usize, stored: bool) -> Document {
+    let (mut file, art) = nested_symbols(levels);
+    let layer = file.layers[0].id;
+    file.insert(Some(layer), 0, art).unwrap();
+    placing_unread(dir, &format!("symbols-{levels}"), &file, stored)
+}
+
+/// A document of its own that places `file`, saved in `dir` under `name`. The document holds the file when `stored` is
+/// set, else a preview of it. Nothing has read the file yet. Make a session before it is read: the first one sets how
+/// placed files are read.
+#[cfg(test)]
+pub(super) fn placing_unread(dir: &std::path::Path, name: &str, file: &Document, stored: bool) -> Document {
     use craft_geom::Affine;
     use vectorcraft_doc::placed_document::key_for;
     use vectorcraft_doc::{ImageBlob, LinkInfo, PageBox, PlacedDocument, links::hash_bytes};
 
-    let (mut file, art) = nested_symbols(levels);
-    let layer = file.layers[0].id;
-    file.insert(Some(layer), 0, art).unwrap();
-    let bytes = vectorcraft_format::save_file(&file);
-    let path = dir.join(format!("symbols-{levels}.vectorcraft"));
+    let bytes = vectorcraft_format::save_file(file);
+    let path = dir.join(format!("{name}.vectorcraft"));
     std::fs::write(&path, &bytes).unwrap();
     let hash = hash_bytes(&bytes);
     let key = key_for(&hash, 1, false, PageBox::Crop);
@@ -4070,7 +4089,7 @@ pub(super) fn placing_unread_symbols(dir: &std::path::Path, levels: usize, store
     let placed = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, placed).unwrap();
-    assert!(!vectorcraft_doc::depth::draws_deep_with_files(&doc, 1), "the file with {levels} levels is read already");
+    assert!(!vectorcraft_doc::depth::draws_deep_with_files(&doc, 1), "the file {name} is read already");
     doc
 }
 
@@ -4555,6 +4574,20 @@ mod tests {
             let doc = super::placing_nested_symbols(&format!("deep-stack-symbols-{levels}"), levels);
             let here = std::thread::current().id();
             assert_eq!(super::on_deep_stack_for_svg(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
+        }
+    }
+
+    /// Files that nothing has read yet count too, also one that a placed file places. Each file is one level.
+    #[test]
+    fn nested_symbols_count_through_two_files_that_nothing_has_read() {
+        let dir = vectorcraft_testkit::TempDir::new("deep-stack-two-files");
+        // The first session sets how placed files are read.
+        let _session = crate::Session::new();
+        for (levels, moves) in [(7, false), (8, true)] {
+            let inner = super::placing_unread_symbols(&dir, levels, true);
+            let doc = super::placing_unread(&dir, &format!("places-{levels}"), &inner, true);
+            let here = std::thread::current().id();
+            assert_eq!(super::on_deep_stack_for_svg_with_files(&doc, || std::thread::current().id()) != here, moves, "{levels} levels");
         }
     }
 

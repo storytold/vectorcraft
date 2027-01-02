@@ -329,8 +329,7 @@ struct Preparation {
 }
 
 /// Encode SVG files with prepared raster effects and warnings for the artwork they contain. The files are
-/// written where their recursion has room, which the art of the placed files that were read for them counts
-/// toward.
+/// written where their recursion has room, which the art of the placed files counts toward.
 fn encode_flattening(
     doc: &Document,
     p: &Value,
@@ -351,7 +350,7 @@ fn encode_flattening(
         crate::cmd::place::document::full_documents(doc, base)
     };
     let prepared = Mutex::new(Preparation { opts, boards, chosen, native, warnings, checks, uncut_before });
-    crate::cmd::rasterfx::on_deep_stack_for_svg(&full, || {
+    crate::cmd::rasterfx::on_deep_stack_for_svg_with_files(&full, || {
         // The work runs once, so it takes what was prepared.
         let prepared = std::mem::take(&mut *prepared.lock().unwrap_or_else(PoisonError::into_inner));
         write_prepared(&full, prepared, p, compressed, &flatten)
