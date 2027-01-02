@@ -76,6 +76,7 @@ mod tests {
 
     use craft_geom::Affine;
     use serde_json::json;
+    use vectorcraft_doc::color::Paint;
     use vectorcraft_doc::pattern::{MAX_TILE_DEPTH, pattern_paint};
     use vectorcraft_doc::{AppearanceItem, LayerColor, NodeId, Symbol};
 
@@ -103,6 +104,15 @@ mod tests {
         };
         let rows: [(&str, f64, Change<'_>, bool); _] = [
             ("a far shadow", FAR, &|_, _| (), true),
+            (
+                "a fill scaled to zero on one axis",
+                FAR,
+                &|d, id| {
+                    let pattern = d.patterns[0].name.clone();
+                    d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern, xf: Affine::scale_non_uniform(0.0, 1.0) });
+                },
+                false,
+            ),
             ("a far shadow at the stand-in depth", FAR, &|d, id| nest(d, id, MAX_TILE_DEPTH), false),
             ("a far shadow in the deepest drawn tile", FAR, &|d, id| nest(d, id, MAX_TILE_DEPTH - 1), true),
             ("a near shadow", 2.0, &|_, _| (), false),

@@ -153,10 +153,10 @@ fn paints(i: &AppearanceItem) -> bool {
 fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
     let image = matches!(n.kind, NodeKind::Image(_));
     let rows = n.appearance.items.iter().filter(|i| paints(i) && (!image || vectorcraft_doc::overprint::image_row_draws(i)));
-    let mut out: Vec<&str> = rows.filter_map(|i| pattern_name(i.paint())).collect();
+    let mut out: Vec<&str> = rows.filter_map(|i| drawn_pattern_name(i.paint())).collect();
     if let NodeKind::Text(t) = &n.kind {
         let ruby = ruby_runs(t);
-        out.extend(runs.iter().copied().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+        out.extend(runs.iter().copied().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(drawn_pattern_name));
     }
     out
 }
@@ -190,13 +190,26 @@ fn draws_shapes_alone(n: &Node, combined: bool, in_blend: bool) -> bool {
 
 /// The patterns that paint the frame or path of type `n` when it prints.
 fn type_path_patterns(n: &Node) -> Vec<&str> {
-    drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect()
+    drawn_type_path_appearance(n)
+        .into_iter()
+        .flat_map(|a| a.items.iter())
+        .filter(|i| paints(i))
+        .filter_map(|i| drawn_pattern_name(i.paint()))
+        .collect()
 }
 
 /// The name of pattern paint `p`.
 fn pattern_name(p: &Paint) -> Option<&str> {
     match p {
         Paint::Pattern { pattern, .. } => Some(pattern.as_str()),
+        _ => None,
+    }
+}
+
+/// The name of a pattern paint whose transform has an inverse.
+fn drawn_pattern_name(p: &Paint) -> Option<&str> {
+    match p {
+        Paint::Pattern { pattern, xf } if xf.inverse().is_finite() => Some(pattern.as_str()),
         _ => None,
     }
 }
