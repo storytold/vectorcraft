@@ -5705,23 +5705,54 @@ mod tests {
         }
     }
 
+    /// A black rectangle from x 0 to 24 with a copy from x 12 to 36, which its even-odd fill makes. The fill has a hole
+    /// where they overlap.
+    fn overlapping_copies(d: &mut Document) -> Node {
+        let mut n = black_square(d, Rect::new(0.0, 0.0, 24.0, 40.0));
+        if let NodeKind::Path { rule, .. } = &mut n.kind {
+            *rule = craft_geom::FillRule::EvenOdd;
+        }
+        let copies = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 12, "copies": 1}), visible: true };
+        n.appearance.items[0].effects_mut().push(copies);
+        n
+    }
+
+    /// Whether the fills in `art`, made of [`overlapping_copies`], cover the first copy alone, the overlap and the
+    /// second copy alone.
+    fn covered_by_copies(art: &[Arc<Node>]) -> [bool; 3] {
+        use craft_geom::kurbo::Shape;
+        use craft_geom::{FillRule, Point};
+
+        [6.0, 18.0, 30.0].map(|x| {
+            let mut covered = false;
+            for art in art {
+                art.walk(&mut |n| {
+                    // The members of a compound path are filled as one path.
+                    let (paths, rule) = match &n.kind {
+                        NodeKind::Path { path, rule, .. } => (vec![path], *rule),
+                        NodeKind::Compound { children, rule } => (children.iter().filter_map(|c| c.path_data()).collect(), *rule),
+                        _ => return,
+                    };
+                    if n.appearance.has_drawn_fill() {
+                        let winding: i32 = paths.iter().map(|path| path.to_bezpath().winding(Point::new(x, 20.0))).sum();
+                        covered |= if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
+                    }
+                });
+            }
+            covered
+        })
+    }
+
     /// The even-odd rule leaves a hole where the copies in a tile of a placed file overlap, also when the file is
     /// flattened under an Offset Path, which is none of the tile's effects.
     #[test]
     fn an_offset_around_a_placed_file_leaves_the_copies_in_its_tiles_alone() {
-        use craft_geom::kurbo::Shape;
-        use craft_geom::{FillRule, Point};
         use vectorcraft_doc::PatternDef;
         use vectorcraft_doc::pattern::pattern_paint;
 
         for offset in [false, true] {
             let mut d = Document::new(40.0, 40.0);
-            let mut tile = black_square(&mut d, Rect::new(0.0, 0.0, 24.0, 40.0));
-            if let NodeKind::Path { rule, .. } = &mut tile.kind {
-                *rule = FillRule::EvenOdd;
-            }
-            let copies = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 12, "copies": 1}), visible: true };
-            tile.appearance.items[0].effects_mut().push(copies);
+            let tile = overlapping_copies(&mut d);
             d.patterns.push(PatternDef::new("file/Copies", vec![Arc::new(tile)]));
             let mut painted = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
             painted.appearance = Appearance::basic(pattern_paint("file/Copies"), vectorcraft_color::Paint::None, 0.0).into();
@@ -5738,25 +5769,36 @@ mod tests {
             sc.prepare_tiles(&painted, "file/", vec!["file/Copies".into()]);
             drop(around);
 
-            let covered = [6.0, 18.0, 30.0].map(|x| {
-                let mut covered = false;
-                for art in &sc.doc.patterns[0].art {
-                    art.walk(&mut |n| {
-                        // The members of a compound path are filled as one path.
-                        let (paths, rule) = match &n.kind {
-                            NodeKind::Path { path, rule, .. } => (vec![path], *rule),
-                            NodeKind::Compound { children, rule } => (children.iter().filter_map(|c| c.path_data()).collect(), *rule),
-                            _ => return,
-                        };
-                        if n.appearance.has_drawn_fill() {
-                            let winding: i32 = paths.iter().map(|path| path.to_bezpath().winding(Point::new(x, 20.0))).sum();
-                            covered |= if rule == FillRule::EvenOdd { winding % 2 != 0 } else { winding != 0 };
-                        }
-                    });
-                }
-                covered
-            });
-            assert_eq!(covered, [true, false, true], "an Offset Path around it: {offset}");
+            assert_eq!(covered_by_copies(&sc.doc.patterns[0].art), [true, false, true], "an Offset Path around it: {offset}");
+        }
+    }
+
+    /// An Offset Path around a placed file does not reach the unlinked opacity masks in it: the hole where the copies
+    /// in such a mask overlap stays. It offsets each copy in a linked mask by itself, so those cover the overlap.
+    #[test]
+    fn an_offset_around_a_placed_file_leaves_the_copies_in_its_unlinked_masks_alone() {
+        use vectorcraft_doc::OpacityMask;
+
+        for (linked, offset) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut d = Document::new(40.0, 40.0);
+            let shown = overlapping_copies(&mut d);
+            let mut art = black_square(&mut d, Rect::new(0.0, 0.0, 40.0, 40.0));
+            art.extras_mut().mask = Some(Box::new(OpacityMask { linked, ..OpacityMask::new(shown, true) }));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(art.clone())]);
+            if offset {
+                group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 6}), visible: true });
+            }
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let sc = Scratch::new(d.clone(), Default::default());
+
+            let mut left = 100;
+            let around = effects::JoinedCopies::under_ancestors_of(&d, art.id);
+            assert!(sc.draw_mask_art(&mut art, &mut left, false, None, &[], &|_| ()));
+            drop(around);
+
+            let mask = Arc::clone(&art.extras().mask.as_ref().unwrap().art);
+            assert_eq!(covered_by_copies(&[mask]), [true, linked && offset, true], "linked: {linked}, an Offset Path around it: {offset}");
         }
     }
 

@@ -6815,6 +6815,47 @@ fn flattening_scales_the_symbols_in_a_placed_documents_opacity_masks() {
     }
 }
 
+/// An Offset Path on a group around a placed file leaves its unlinked opacity masks alone, also those in its symbols:
+/// the hole where the copies in the mask overlap stays, on the canvas and in flattened art. The effect offsets each
+/// copy in a linked mask by itself, so those cover the overlap.
+#[test]
+fn an_offset_around_a_placed_document_leaves_the_copies_in_its_unlinked_masks_alone() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-mask-copies");
+    let cases = ["path", "symbol"].into_iter().flat_map(|kind| [(kind, false, false), (kind, false, true), (kind, true, false), (kind, true, true)]);
+    for (kind, linked, offset) in cases {
+        let mut d = Document::new(100.0, 50.0);
+        let mut shown = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 50.0)), look([255; 3]));
+        if let NodeKind::Path { rule, .. } = &mut shown.kind {
+            *rule = craft_geom::FillRule::EvenOdd;
+        }
+        let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 30, "copies": 1}), visible: true };
+        shown.appearance.items[0].effects_mut().push(copies);
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
+        art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { linked, ..vectorcraft_doc::OpacityMask::new(shown, true) }));
+        let src = dir.file(&format!("{kind}-{linked}-{offset}.vectorcraft"));
+        write_with_effect(&src, d, art, kind);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        if offset {
+            s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": 2}, "ids": [group], "item": null})).unwrap();
+        }
+        // The file is 100 wide around x 200, so its mask shows it from x 150 to 210 and from x 180 to 240.
+        let shows = |picture: &[u8]| [165, 195, 225, 246].map(|x| near(picture_at(picture, x, 150), RED));
+        let before = picture(&s);
+        let case = format!("{kind}, linked {linked}, in a group with an Offset Path {offset}");
+        assert_eq!(shows(&before), [true, linked && offset, true, false], "{case}");
+        if linked {
+            continue;
+        }
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "balance": 100, "preserveAlpha": false, "antiAlias": false})).unwrap();
+        assert!(!s.doc().unwrap().doc.has_placed());
+        assert_eq!(shows(&picture(&s)), [true, false, true, false], "flattened: {case}");
+    }
+}
+
 /// Expand, Embed and placing without Link keep the unlinked opacity masks of a file's art over the art.
 #[test]
 fn editable_copies_of_a_placed_document_keep_unlinked_opacity_masks_over_their_art() {

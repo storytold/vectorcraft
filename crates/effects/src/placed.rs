@@ -1526,8 +1526,11 @@ fn masks_as_art(
     let around = owner.around;
     let apart = owner.apart.iter().find(|(id, _)| *id == n.id).map(|(_, placed)| *placed);
     let faces = around.map(|around| around.faces(doc, n, apart == Some(true)));
+    let follows = apart != Some(true) && crate::group::drawn_mask_follows(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
         let _shapes = crate::TypeOnOnePath::separate();
+        // An effect around the object takes the copies in its mask only when the mask follows it.
+        let _copies = (!follows).then(crate::JoinedCopies::separate);
         if let Some(left) = owner.left.as_deref() {
             nodes.restart_with(*left);
         }
