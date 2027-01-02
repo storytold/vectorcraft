@@ -44,8 +44,8 @@ use super::reach::param_spans;
 use super::shared_process::type_head;
 use super::{
     File, Hit, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end,
-    command_params, contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel,
-    read_all, shadows_helper, skip_ws, split_args, statement_start, test_regions, tests_in, unread_params, words,
+    command_params, contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, matching, parallel, read_all,
+    shadows_helper, skip_ws, split_args, statement_start, unread_params, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -320,6 +320,8 @@ struct Checked {
 /// The keys that the code of the commands of `sources` reads and their texts do not list.
 fn unlisted_reads(sources: &[(String, String)]) -> Checked {
     let (declaring, specs) = command_specs::specs(sources);
+    let count = specs.len();
+    let specs: Vec<Spec> = specs.into_iter().filter(|spec| declaring[spec.code].ships(spec.at)).collect();
     let params = command_params::keys_of(&specs);
     let mut engine = Engine::new(sources, declaring);
     let mut reached: BTreeMap<(Site, String), Vec<(usize, bool)>> = BTreeMap::new();
@@ -349,16 +351,17 @@ fn unlisted_reads(sources: &[(String, String)]) -> Checked {
     }
     found.sort();
     found.dedup();
-    Checked { commands: specs.len(), reads, only_theirs, unlisted: found }
+    Checked { commands: count, reads, only_theirs, unlisted: found }
 }
 
 impl Engine {
     /// `declaring`: the code of the commands, whose indexes the commands hold.
     fn new(sources: &[(String, String)], declaring: Vec<Code>) -> Engine {
         let read: HashSet<String> = declaring.iter().filter(|code| code.used_at.is_none()).map(|code| code.path.clone()).collect();
-        let more = sources.iter().filter(|(path, _)| is_engine_file(path) && !is_test_file(path) && !read.contains(path));
+        let more: Vec<&(String, String)> =
+            sources.iter().filter(|(path, _)| is_engine_file(path) && !is_test_file(path) && !read.contains(path)).collect();
         let mut codes = declaring;
-        codes.extend(more.map(|(path, src)| Code { path: path.clone(), used_at: None, src: src.clone(), m: mask(src) }));
+        codes.extend(parallel::map(&more, |(path, src)| Code::of_file(path, src)));
         let read = |code: &Code| {
             let tests = test_code(code);
             let all: Vec<Import> = import_paths(&code.m).into_iter().filter(|import| !in_regions(&tests, import.path.0)).collect();
@@ -952,7 +955,7 @@ impl Engine {
         let users: Vec<&(String, String)> =
             sources.iter().filter(|(path, src)| !is_engine_file(path) && !is_test_file(path) && names_engine(src)).collect();
         let used = parallel::map(&users, |(path, src)| {
-            let code = Code { path: path.clone(), used_at: None, src: String::new(), m: mask(src) };
+            let code = Code::of_file(path, src);
             let imports = imports(&code.m);
             // An import that gives a function of the engine another name stays, so that the function counts as named there.
             let plain = imports.iter().copied().filter(|&(from, to)| words(&code.m, b"as", from, to).is_empty()).collect();
@@ -1090,7 +1093,6 @@ fn assigned_before(m: &[u8], name: &str, (from, at): Span) -> bool {
 /// The test code of a file, each part from the `#` of its first attribute.
 fn test_code(code: &Code) -> Vec<Span> {
     let m = &code.m;
-    let tests = if code.used_at.is_none() { test_regions(&code.path, m, &tests_in(m)) } else { vec![] };
     // A region that `#[cfg(test)]` starts begins at `cfg`.
     let start = |from: usize| m[..from].iter().rposition(|&c| c == b'#').filter(|_| m[from..].starts_with(b"cfg")).unwrap_or(from);
     // `#[cfg(test)] use super::draw;` has no block, and is in none of the regions.
@@ -1100,7 +1102,7 @@ fn test_code(code: &Code) -> Vec<Span> {
         import_cfgs(m, from).iter().any(only_test).then(|| (item_start(m, from), to))
     };
     let imports = if code.used_at.is_none() { imports(m) } else { vec![] };
-    tests.into_iter().map(|(from, to)| (start(from), to)).chain(imports.into_iter().filter_map(import)).collect()
+    code.tests.iter().map(|&(from, to)| (start(from), to)).chain(imports.into_iter().filter_map(import)).collect()
 }
 
 /// The masked source without the test code `tests`, the imports `imports` and the macros that
@@ -1895,6 +1897,16 @@ mod tests {
     }
 
     #[test]
+    fn the_params_text_of_a_command_of_a_test_lists_nothing_for_the_one_that_ships() {
+        let of_test = SET.replace("width: pt", "width: pt, height?").replace("ok, set", "ok, other");
+        let src = format!(
+            "#[cfg(test)]\nfn tested() -> Vec<CommandSpec> {{\n    vec![\n{of_test}\n    ]\n}}\n#[cfg(not(test))]\npub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{SET}\n    ]\n}}\nfn set(s: &mut Session, p: &Value) {{ p.get(\"height\"); }}\n"
+        );
+        let read = found(&[("crates/engine/src/cmd/a.rs", &src)]);
+        assert_eq!(read.into_iter().map(|read| read.key).collect::<Vec<_>>(), ["height"]);
+    }
+
+    #[test]
     fn a_read_after_test_code_in_a_function_is_reported() {
         let code = "fn set(s: &mut Session, p: &Value) {\n    #[cfg(test)]\n    if let Some(run) = HOOK.take() {\n        run(p.get(\"depth\"));\n    }\n    p.get(\"height\");\n}";
         assert_eq!(keys(SET, code), ["height"]);
@@ -1938,6 +1950,15 @@ mod tests {
             commands: vec!["charStyle.set".into()],
         };
         assert_eq!(read, [expected], "the text of paraStyle.set lists it");
+        // The function that runs the command is in code that ships.
+        let named = super::command_specs::tests::MADE.replace("|s, p| set(s, p, $kind)", "named");
+        let named = format!("{named}fn named(s: &mut Session, p: &Value) {{ s.set(p.get(\"height\")); }}\n");
+        for (made, key) in [(made, "charAttrs"), (named, "height")] {
+            let keys =
+                |src: &str| -> Vec<String> { found(&[("crates/engine/src/cmd/textstyles.rs", src)]).into_iter().map(|read| read.key).collect() };
+            assert_eq!(keys(&made), [key]);
+            assert_eq!(keys(&made.replace("\npub fn specs", "\n#[cfg(test)]\npub fn specs")), [""; 0], "{key}: only a test uses the macro");
+        }
     }
 
     #[test]

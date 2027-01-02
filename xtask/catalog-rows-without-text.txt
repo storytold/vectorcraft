@@ -1,0 +1,649 @@
+# Rows of the language catalogs (crates/ui-egui/src/i18n/*.tsv) whose English text is in no string of the code.
+# `cargo xtask catalog-rows` reads this file. Each line has the first two columns of a row as the catalogs write
+# them: the context, which is empty for most rows, a tab and the English text. A space at the end of a line is
+# written as `\s`.
+#
+# Most of these labels were removed or reworded. Give the rows of a reworded label its present text, or remove
+# the rows of a label that is gone, in every catalog, and then take the line out of this file. A change cannot
+# add a line. The step does not see a text that the code puts together while it runs, so look for the words of
+# a label in the code before you remove its rows.
+	 on the canvas to create one
+	 to change one side  | \s
+	(Custom)
+	(closest)
+	1 Layer
+	1 file
+	< 1 sec
+	@{login}: {prs}, {commits}, +{added} / −{deleted} lines (Δ {delta}), +{binary_added} / −{binary_deleted} binary assets, {first} – {last}
+	A File per Object
+	A later row takes this shortcut
+	A quick press of a key runs its shortcut. Holding the key for the delay runs the tool or command in its Hold column instead. A hold shortcut is a letter, digit or punctuation key, alone or with Shift.
+	Accessibility
+	Add Condition
+	Add filters from the list above
+	Add to Stack
+	Add to the Current Shortcuts
+	Adjust
+	Advanced Find & Replace Art
+	Align Stroke to Center
+	Align Stroke to Inside
+	Align Stroke to Outside
+	Align Stroke:
+	Align Text
+	All colours are within the CMYK gamut
+	All shortcuts reset to defaults.
+	Alt:
+	Alternates for Current Selection
+	Animation
+	Animation effects
+	Anti-aliased Artwork
+	Anti-aliasing Method
+	Append adds the default set after the current sets instead.
+	Applied Filters
+	Apply Paragraph Style
+	Apply the preferences in a file Export Preferences saved
+	Apply to All ({count} more missing)
+	Around Object
+	Arrange Documents
+	Arrow Scale:
+	Arrow Style:
+	Arrowheads:
+	Art and Bright Colors
+	Artboard Options: edit with the Artboard tool
+	Ascending
+	Assign the working space
+	At 100% zoom, one inch of the document takes 96 screen points instead of 72.
+	Auto ({percent}%)
+	Automate
+	BLANK DOCUMENT PRESETS
+	Bevel Join
+	Brush Affects:
+	Brush Libraries (on the roadmap)
+	Built-in Libraries
+	Butt
+	Butt Cap
+	Centered
+	Change Screen Mode (F)
+	Change to:
+	Changes allowed:
+	Character Set:
+	Check for updates
+	Choose Saved Geometry
+	Choose a filter
+	City
+	Clear Find Color
+	Clear Hold
+	Clear Replace Color
+	Click a swatch to use its color, or click here to choose a color
+	Click to edit the mask; Alt-click to view only the mask; Shift-click to disable or enable it
+	Click to select, double-click to edit
+	Click to take a swatch's color
+	Click to toggle visibility
+	Click, then press a key to hold for this (Esc cancels). Holding the key runs this; a quick press runs the key's own shortcut.
+	Click, then press the key this code stands for (Esc cancels)
+	Click, then press the new shortcut (Esc cancels)
+	Close the circular ends of open profiles. Partial sweeps keep their cut sides open.
+	Coincidence:
+	Color (, or Shift+,)
+	Color (,)
+	Color Group: {name}
+	Color Table (4 colors)
+	Color Table ({n} color)
+	Color Table ({n} colors)
+	Color conversion:
+	Color field
+	Column width
+	Combine
+	Command Click to Select Objects Behind
+	Commands:
+	Comparison
+	Compatibility:
+	Compression › Color › Above Ppi
+	Condition
+	Condition identifier:
+	Contains
+	Convert the colors to the working space
+	Convert to Global
+	Copied the CSS of {rules} object(s)
+	Copy Color Value (Hex)
+	Couldn't {} {name}: {e}
+	Country
+	Create Document
+	Create New Action
+	Create New Set
+	Create New {kind} Style
+	Create PDF layers from top-level layers
+	Currency & Symbols
+	Current Colors (0)
+	Current page
+	DWG (use DXF)
+	Dark gray
+	Dashed Line
+	Date format
+	Default Fill and Stroke (D)
+	Delete Character Style
+	Delete Font
+	Delete Paragraph Style
+	Delete all action sets and their actions?
+	Delete the action set “{name}” and its actions?
+	Delete the selected action sets and their actions?
+	Delete these {count} swatches and groups?
+	Delete this saved preset
+	Delete {kind} Style
+	Deselect All
+	Desired File Size:
+	Differences from VectorCraft Default:
+	Differences from [Default]:
+	Direct Selection
+	Discard the embedded profile
+	Discarded {} recovered document(s)
+	Display Bitmaps as Anti-aliased Images
+	Display Bitmaps as Anti-aliased Images in Pixel Preview
+	Do not show this warning again
+	Do you want to save the changes you made to “{name}”?
+	Dock to Left
+	Dock to Right
+	Documents you create appear here.
+	Dot Gain 15%
+	Double Click To Isolate
+	Downloaded {} file(s)
+	Downloading… {percent}%
+	Drag art, colors and text styles here to reuse them across documents. Libraries are stored on this machine — no account required.
+	Drag onto art to apply this appearance
+	Drag the art to move it on the paper
+	Drag to float as a toolbar
+	Drag to float the panel group
+	Drag to float the toolbar
+	Drag to move
+	Drag to move out of the set
+	Drag to the window's left edge to dock
+	Drag to the window's left or right edge to dock
+	Drawer menu
+	Duplicate Character Style
+	Duplicate Graphic Styles
+	Duplicate Paragraph Style
+	Duplicate {kind} Style
+	Dynamic
+	Each entry of the file is matched to a VectorCraft tool, command or panel. Check the matches and answer what is left.
+	Edit PDF Preset
+	Edit Print Preset
+	Edit the selected point's colour in the Color panel
+	Embedded {n} image(s)
+	Embedded {n} image(s); {missing} missing: relink them first
+	Enable in-menu font previews
+	Enclosing Lasso
+	Endpoint
+	Every (minutes)
+	Every option matches {base}.
+	Every-line Composer
+	Exact dash lengths
+	Example: {sample}
+	Exceptions (comma separated)
+	Exclude from playback
+	Expand 1 Selected
+	Expand Object
+	Expand applies to compound shapes (Alt-click a shape mode) — on the roadmap
+	Explore tutorials
+	Export Text…
+	Exported to {path}
+	Exported {count} file(s) to {folder}
+	Exported {what} with {} note(s): {first}
+	Extension:
+	Extract
+	Field properties
+	Files of this standard tag their colors with ICC profiles, except CMYK colors in the output intent's profile, which are written as DeviceCMYK.
+	Fill (X), double-click for the Color Picker
+	Fill or Stroke
+	Find & Replace Art
+	Find Whole Word
+	Fit dashes to corners and ends
+	Folder Name:
+	From the next start, VectorCraft draws the window's title bar even where the desktop would draw it, unless System Title Bar is on.
+	From the next start, the desktop version draws with this kind of graphics processor; Automatic prefers the one that drives the display. The web version does not use it.
+	From the next start, the desktop version shows frames without waiting for the display's refresh, at most 240 a second; off, the display paces them.
+	From the next start, the system draws the window's title bar where VectorCraft would otherwise draw its own.
+	From the next start, the window shows each frame without waiting for the display's refresh where the graphics driver allows, at most 240 frames a second.
+	Full Screen
+	Gap Length:
+	Gap Preview Color:
+	General › Placement › X
+	General › Thumbnails
+	Geometry Name
+	Global Process Color, CMYK
+	Gradient (. or Shift+.)
+	Gradient (.)
+	Gradient Fill: click to apply
+	Graphic Styles (4)
+	Graphics map onto planar faces: pick the Plane or Extrude object type.
+	Graphics map onto the Plane, Extrude and Revolve object types.
+	Gray Gamma 2.2
+	Greek & Cyrillic
+	Grid view
+	Grids In Back
+	Group Selection
+	Group with
+	Harmony Rules:
+	Head:
+	Help › Safe Mode…
+	Hidden text
+	Hide All
+	Hide Corner Widget for angles greater than
+	Hide Sample
+	Highlight anchors on mouse over
+	Holding a key runs the tool or command in its Hold column in Keyboard Shortcuts; a quick press runs its usual shortcut.
+	Holding a tool's shortcut key chooses the tool until you let go, and then the previous tool is chosen again.
+	Horizontal Scale %
+	Horizontally
+	How hold shortcuts work
+	How many instructions each run of a plug-in object filter may use; Large allows more than Normal with the same 60-second limit. Heavy filters keep their own budget.
+	How many worker threads draw the artwork; -1 uses one fewer than the cores VectorCraft may use, at most 8, and 0 uses none. The web version always uses none.
+	Hue Jitter:
+	Hue ring
+	ICC Profile
+	Ignore White
+	Imported {what}: {}
+	Imported. Press OK to keep the imported set.
+	In Pixel Preview, images are drawn smoothed; off, their pixels show with hard edges. Outside Pixel Preview, images are always smoothed.
+	In VectorCraft
+	In paragraphs with Hyphenate on, a listed word breaks only at the hyphens typed in it, or nowhere when it has none, whatever its language or case.
+	In paragraphs with Hyphenate on, a listed word is hyphenated only at the hyphens typed in it, or never when it has none, whatever its language or case.
+	In the File
+	In the menu bar: {path}
+	In the {group} group: press and hold to open it
+	In:
+	Include detail
+	Interface Theme
+	Interface language
+	Items that open a dialog, and File, Window and Help menu items, are not listed.
+	Join the ArtCraft Discord
+	Join the ArtCraft Discord…
+	Joins:
+	Keep Tools Beside the Canvas
+	Keep this row's colors (exclude)
+	Keeps the document editable: VectorCraft reopens the PDF with nothing lost. For files you'll edit again.
+	Kerning (0 = Auto)
+	Key Color:
+	Korean
+	Language packs add spelling and hyphenation for languages other than English. They are shared with the other Craft apps.
+	Large gives each filter or command plug-in run at least 250 million instructions, with the same time limit; Normal keeps the plug-in's own budget. Live effects, exporters and importers keep theirs.
+	Latin Extended
+	Latin-1 Supplement
+	Leave as is
+	Left-to-Right Paragraph Direction
+	Legacy vector clipboard
+	Legacy vector clipboard (no transparency)
+	Level 1
+	Level 2
+	Level 3
+	Level 4
+	Light gray
+	Limit:
+	Line Angle:
+	Line Length:
+	Line Type:
+	Line Weight:
+	Line {line}: {name}: {status}
+	Link start and end arrowhead scales
+	List view
+	Load Texture…
+	Lock (⌘2)
+	Lossless (lossy WebP isn't available yet)
+	Lossy:
+	Magnification
+	Make all bleed settings the same
+	Make the bleed values differ
+	Makes the document tabs taller and their names larger.
+	Manage Presets
+	Material added to the drawing. Could not save it to the User Library.
+	Maximum angle
+	Measures objects with their strokes and shape-changing effects for size, position and alignment; shadows, glows and blurs are not measured.
+	Metadata:
+	Minimum angle
+	Miter Join
+	Monospaced
+	N pt per
+	N slices …, evenly spaced
+	Name 40%
+	Name* @ 66.67 % (RGB/Preview)
+	Name* @ 66.67% (RGB/Preview)
+	Needs Attention Only
+	Needs a choice
+	Needs a key
+	New Print Preset
+	New document
+	New type takes this language while Document Setup's language is English: USA; type already in a document keeps its own language.
+	New {kind} Style…
+	Next Change
+	No Change
+	No Overprint
+	No Stroke
+	No actions.
+	No actions. Press ● to record.
+	No assets yet. Collect art with Object › Collect for Export, or drag it into the Asset Export panel.
+	No commands match
+	No graphic styles
+	No limit
+	No matching fonts
+	No matching objects
+	No printer settings to open here
+	No recent commands
+	No setting tried fits in {target}; the smallest is {size}
+	No settings found
+	None (/)
+	Normal keeps each plug-in's own limits; with Large, a plug-in filter or command may run at least 250 million instructions besides those for its input. The time limit stays the same.
+	Nothing is selected. Select the art to export, then open this tab again.
+	Number of Artboards:
+	Object Type:
+	On Windows, Copy and Cut also give other apps a PDF of the art; the other platforms do not copy a PDF yet.
+	On the desktop, exports to files and packages are written in the background while you keep editing, except 3D exports; off, you wait for them.
+	On the desktop, the .wasm plug-ins in this folder load at startup and when you click OK with a new folder here, except in Safe Mode; the web version does not load them.
+	One File of the Selection
+	Opacity: 50% Multiply
+	Opacity: Default
+	Open a document to search and replace art attributes.
+	Open link
+	Open password:
+	Open this setting's help page
+	Opened with {} note(s): {}
+	Original: click to restore
+	Out:
+	Output All Blacks as Rich Black draws pure CMYK black as RGB black in RGB and grayscale raster exports and Print as Bitmap; it does not change vector exports, CMYK JPEG, TIFF and PSD, or other printing.
+	Output condition:
+	Output intent profile:
+	Output › Mode
+	PDF Text
+	PRESET DETAILS
+	Packaged {n} file(s)
+	Packaged {n} file(s) in {folder}
+	Packaged {n} file(s) in {folder} {note}
+	Packaged {n} file(s) in {folder}{note}
+	Packaged {n} file(s) {note}
+	Packaged {n} file(s){note}
+	Page {page} of {pages}
+	Paint Stops At:
+	Part of ArtCraft. MIT OR Apache-2.0. Fonts: Source Sans 3, Inter, JetBrains Mono, Noto Sans SC (OFL). Icons: Lucide (ISC) + VectorCraft.
+	Paste Special
+	Path type:
+	Percent:
+	Performance & Storage
+	Perimeter
+	Permissions password:
+	Phone 375×812
+	Photo Low Fidelity
+	Pick Color From:
+	Pie End Angle:
+	Pie Start Angle:
+	Place the pages with the placement again
+	Platform:
+	Point:
+	Polygonal Lasso
+	Precise Cursors
+	Preset {number}
+	Preset {}
+	Presets you save with the Save Preset button appear here.
+	Press a key…
+	Press keys…
+	Previous Change
+	Print & Proof
+	Printer mark type:
+	Printing & Proofing
+	Printing allowed:
+	Profile inclusion:
+	Projecting Cap
+	Protect
+	Put back in the dock
+	Put back in the toolbar
+	Pyramid
+	Quality {quality}
+	RECENT
+	RECENT (1)
+	Raster resolution: {line_ppi} ppi line art and text, {grad_ppi} ppi gradient and mesh
+	Real-time Drawing and Editing
+	Recent Commands
+	Recent URLs
+	Recover Documents
+	Rectangle: Sunshine
+	Redefine Character Style
+	Redefine Paragraph Style
+	Redefine {kind} Style
+	Reduction:
+	Registry name:
+	Relaxed
+	Relinked {n} image(s)
+	Relinked {n} image(s); not in that folder: {}
+	Relinked {} image(s)
+	Reload
+	Remember My Choices
+	Remove Condition
+	Remove the shortcut
+	Remove “{keyword}”
+	Rename Character Style
+	Rename Paragraph Style
+	Rename Preset
+	Render Threads (-1 = Automatic)
+	Repeater Adjustment
+	Repeater Style
+	Replace With:
+	Replace the current actions with the default set?
+	Replaces the saved preset of that name.
+	Report copied
+	Reset Automation
+	Reset Essentials Classic
+	Reset Layout
+	Reset Painting
+	Reset Printing and Proofing
+	Reset Tracing
+	Reset Typography
+	Reset Web
+	Reset to Defaults
+	Restore every preference to its default (applied on OK)
+	Restored documents open unsaved: save them to keep them.
+	Restored {} recovered document(s): save them to keep them
+	Restricted Colors
+	Reveal in Finder
+	Right-click an item to move it into this group.
+	Right-to-Left Paragraph Direction
+	Rotation by Tone
+	Rotation relative to:
+	SAVED
+	Same item as a later row
+	Sans Serif / Gothic
+	Save as preset:
+	Save the applied preferences to a JSON file
+	Save the current layout under this name
+	Save the settings as a preset
+	Save these settings as a print preset
+	Saved {path} with {} note(s): {first}
+	Saves the current bars, toolbar and panel layout.
+	Saving Poster.vectorcraft
+	Scale Max:
+	Scale Min:
+	Scale Presets
+	Scale X:
+	Scale Y:
+	Scissors
+	Script / Brush
+	Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.
+	Search commands and tools
+	Search commands and tools…
+	Select All Art on Layer
+	Select and zoom to affected artwork
+	Select outlined text, then Find Matching Fonts.
+	Select text
+	Selected Styles Only (0)
+	Selected Swatches Only (0)
+	Sent to {printer}
+	Separate several keywords with commas.
+	Serif / Mincho
+	Set Geometry to Random, Dispersed, Halton, Hammersley or Scattered to use this option.
+	Set base color
+	Shaft:
+	Shapes past the first 2,048, or more than 16 groups deep, were not compared.
+	Show Centerline Command
+	Show Grid (⌘')
+	Show Pixel Grid (Above 600% Zoom)
+	Show Properties Panel
+	Show Rulers (⌘R)
+	Show The Home Screen When No Documents Are Open
+	Show all open documents
+	Show handles when multiple anchors are selected
+	Show samples on white
+	Show/hide plate (Alt-click: only this plate)
+	Shown with the optimised preview.
+	Shows Centerline in the Path Precision Tools menu; automation can still use the command while it is hidden.
+	Shows a line along the edge or center that art lines up with; off, art still lines up without the line, and Snap to Glyph does not apply.
+	Shows direction handles when more than one anchor is selected; off, they show only while a single anchor is selected.
+	Shows document tab names in the regular semibold interface face instead of the narrower condensed face. Large Tabs are not affected.
+	Side 1:
+	Side 2:
+	Side Length:
+	Simplified Chinese
+	Single-line Composer
+	Slice Type:
+	Small Caps (on the roadmap)
+	Smaller ↔ Larger
+	Smart Guides (⌘U)
+	Snap to Unit
+	Spot Colors (0)
+	Standard:
+	Start With:
+	Start from VectorCraft Defaults
+	Step up or down
+	Stop editing the opacity mask
+	Stray Point
+	Stretch
+	Stroke (X), double-click for the Color Picker
+	Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?
+	Subscript (on the roadmap)
+	Subset fonts below:
+	Subtitle
+	Superscript (on the roadmap)
+	Swap Fill and Stroke (Shift+X)
+	Swap Find and Replace Colors
+	Swatch Tiles
+	Switch workspace
+	Symbol Libraries (on the roadmap)
+	System Title Bar takes precedence over this option while it is on.
+	Table style
+	Tablet 1024×768
+	Tail:
+	Tap
+	Templates…
+	Text Displayed in Cell
+	Text Displayed in Cell:
+	Text Overflow
+	Texture Image
+	The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.
+	The PDF preset keeps the flattener preset but not the Custom… settings.
+	The Print Tiling tool placed the pages.
+	The cell shows the type object's text as HTML.
+	The dialog was closed before its file dialog answered
+	The file is too large to read in full, so only its first part is listed.
+	The file writes keys and modifiers as codes. Check the proposed meanings and answer the codes that are not known yet.
+	The largest chroma sRGB holds at this lightness and hue
+	The name in the save panel was “{typed}”; VectorCraft added the file type's extension. Replacing the file overwrites its contents.
+	The page as it prints
+	The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current.
+	The spell check is complete.
+	The system's settings of this printer
+	The unit for East Asian type measurements, which no field uses yet.
+	This PDF can also open with its text as outlines, which keep the shapes of the fonts it embeds (Preferences › File Handling › PDF Text).
+	This desktop draws the window's title bar with this option on or off while VectorCraft Title Bar on Every Desktop is off.
+	This document has no bookmarks.
+	This document uses no available fonts
+	This system has no screen color sampler
+	Tip:
+	Toggle single/double column
+	Tools take a single key (optionally with Shift)
+	Tooth Height:
+	Total Width:
+	Total of All Slices
+	Translate
+	Trim mark weight:
+	Turn off Data Recovery for complex documents
+	Type sizes, leading and baseline shift show in this unit, and numbers typed for them are read in it.
+	Type to search commands, tools, panels and effects
+	Undo {action}
+	Unshift
+	Updated {} image(s)
+	Use fonts embedded in imported PDFs
+	Use the embedded profile
+	Uses higher contrast for interface text, keyboard focus indicators, and outlines of selected controls.
+	VectorCraft Default
+	VectorCraft didn't quit normally last time. These documents had unsaved changes:
+	VectorCraft documents: one locked object, updated when the file changes.
+	VectorCraft stores this choice, but Copy and Cut do not use a legacy vector clipboard format yet.
+	Version {version} — open-source vector illustration in pure Rust.
+	Vertical Area Type
+	Vertical Scale %
+	Vertical Type
+	Vertical Type on a Path
+	Vertically
+	Video 1920×1080
+	Video 3840×2160
+	View Artboard Only
+	Web 1280×720
+	Web Shift
+	Web Snap:
+	When pasting text
+	While Zoom with Mouse Wheel is off, the mouse wheel with Cmd/Ctrl held scrolls the canvas sideways.
+	While you rotate art or guides by dragging, shows a tick every 5° around the pivot and snaps the turn to a tick the pointer comes near.
+	With Don't include profiles and a CMYK output intent, every CMYK color is written as DeviceCMYK unless it is converted to a CMYK destination of another profile.
+	Working RGB
+	Write pages longer than 200 in at full size in points
+	Your changes will be lost if you don't save them.
+	[High Quality Print]
+	[High Resolution]
+	[Low Resolution]
+	[Medium Resolution]
+	[PDF/X-1a:2001]
+	[PDF/X-3:2002]
+	[PDF/X-4:2010]
+	[Press Quality]
+	[Smallest File Size]
+	[VectorCraft Default]
+	e.g. 1-3, 5
+	from the format's public description
+	from your earlier imports
+	hyphens
+	just now
+	letters
+	not known yet
+	slices across, evenly spaced
+	slices down, evenly spaced
+	the preset
+	yesterday
+	{count} file(s) in {folder} {note}. Show the package folder?
+	{count} file(s) in {folder}. Show the package folder?
+	{count} file(s) in {folder}{note}. Show the package folder?
+	{count} folder(s) or file(s) couldn't be read
+	{count} folder(s) skipped, such as other apps' and the system's folders and hidden ones
+	{count} linked file(s) not found
+	{count} linked image(s) changed on disk. Show the new versions?
+	{count} linked image(s) changed since this document was saved. Show the new versions?
+	{count} more rules: Export writes every one.
+	{count} unnamed objects left out: name them, or turn on Unnamed Objects in the panel menu.
+	{folders} folder(s) and {files} file(s) searched
+	{home}, not shown now
+	{kind} Style Options…
+	{name1} {value1}, {name2} {value2}
+	{n} objects selected
+	{page} of {count}
+	{people} contributors · {commits} commits
+	{pos} of {total}: {name}
+	{ready} of {total} ready
+	{secs} sec
+	{size}, within {target}
+	{warning}: click to correct to the closest color ({hex})
+	“{file}” is protected by a password.
+	“{name}” is not tagged with a {model} profile.
+	“{name}” is tagged with the {model} profile “{profile}”, which is not the {model} working space “{working}”.
+	▾ Default Actions
+	⚠ {chord} was already used by {names} — it has been removed there.
+@plural	Color Table ({n} color)|Color Table ({n} colors)
+@plural	Delete this {n} brush?|Delete these {n} brushes?
+@plural	agrees with {n} default shortcut|agrees with {n} default shortcuts
+@plural	{n} color|{n} colors
+@plural	{n} object matches|{n} objects match
+@plural	{n} part of the file wasn't read|{n} parts of the file weren't read
+@plural	{shown} of {n} result. Keep typing to narrow them.|{shown} of {n} results. Keep typing to narrow them.

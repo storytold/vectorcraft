@@ -62,6 +62,8 @@ commands:
                   and on a params text that cannot be read
   catalog-rows    check the language catalogs for the rows that tests need: fail on a string in a list such as
                   UI_STRINGS that a catalog has no row for (xtask/src/test_lint/catalog_rows.rs)
+                  and on a row whose English text is in no string of the code any more, with the closest
+                  texts that have no row (xtask/src/test_lint/catalog_texts.rs)
   icons           check the icons of the command buttons a toolbar can hold, the panels, the effects and the option
                   buttons: fail on a button without one, on an icon that is missing, unused or shared, and on a
                   drawing in assets/icons that is too small or larger than its box (xtask/src/test_lint/icons.rs)
@@ -193,7 +195,7 @@ fn main() -> ExitCode {
         Some("grant-sites") => grant_sites::run(&root()),
         Some("test-lint") => test_lint::run(&root(), &rest),
         Some("command-params") => test_lint::command_reads::run(&root()),
-        Some("catalog-rows") => test_lint::catalog_rows::run(&root()),
+        Some("catalog-rows") => cmd_catalog_rows(),
         Some("icons") => test_lint::icons::run(&root()),
         Some("script-tests") => cmd_script_tests(),
         Some("i18n-report") => cmd_i18n_report(),
@@ -1211,7 +1213,7 @@ fn ci_steps() -> Vec<Step> {
         ("cursors", Box::new(|| cursors::run(&root()))),
         ("test-lint", Box::new(|| test_lint::run(&root(), &[]))),
         ("command-params", Box::new(|| test_lint::command_reads::run(&root()))),
-        ("catalog-rows", Box::new(|| test_lint::catalog_rows::run(&root()))),
+        ("catalog-rows", Box::new(cmd_catalog_rows)),
         ("icons", Box::new(|| test_lint::icons::run(&root()))),
         ("script-tests", Box::new(cmd_script_tests)),
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
@@ -1220,6 +1222,13 @@ fn ci_steps() -> Vec<Step> {
         ("shards", Box::new(cmd_shards)),
         ("wasm", Box::new(cmd_wasm)),
     ]
+}
+
+/// `cargo xtask catalog-rows`: both checks of the language catalogs, with the errors of each.
+fn cmd_catalog_rows() -> Result<(), String> {
+    let checks = [test_lint::catalog_rows::run(&root()), test_lint::catalog_texts::run(&root())];
+    let errors: Vec<String> = checks.into_iter().filter_map(Result::err).collect();
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 const NO_PYTHON: &str = "the scripts in .github/scripts need Python 3.10 or newer as `python3` or `python`";

@@ -10,7 +10,11 @@
 use std::collections::{HashMap, HashSet};
 
 use super::flow::{Span, arguments, callables, unborrowed};
-use super::{Lines, calls_at, contains, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end, unescape, words};
+use super::loops::test_only;
+use super::{
+    Lines, calls_at, cfg_spans_of, contains, in_regions, is_ident, item_at, macro_args, mask, matching, skip_ws, split_args, statement_end,
+    test_regions, tests_in, unescape, words,
+};
 
 /// How many constants and `concat!`s a text is followed through.
 const STEPS: usize = 8;
@@ -22,6 +26,32 @@ pub(super) struct Code {
     pub(super) used_at: Option<usize>,
     pub(super) src: String,
     pub(super) m: Vec<u8>,
+    /// Its test code. What a use of a macro in test code stands for is all test code.
+    pub(super) tests: Vec<Span>,
+    /// The bodies of its macros that declare commands and that only its test code uses.
+    for_tests: Vec<Span>,
+}
+
+impl Code {
+    /// The code `src` of the file `path`.
+    pub(super) fn of_file(path: &str, src: &str) -> Code {
+        let m = mask(src);
+        let mut tests = test_regions(path, &m, &tests_in(&m));
+        // Also a statement, which needs no block of its own.
+        let gated = cfg_spans_of(&m, src.as_bytes(), true).into_iter().filter(|cfg| test_only(&cfg.pred));
+        tests.extend(gated.map(|cfg| cfg.span));
+        Code { path: path.to_owned(), used_at: None, src: src.to_owned(), m, tests, for_tests: vec![] }
+    }
+
+    /// Whether `at` is in test code.
+    pub(super) fn is_test(&self, at: usize) -> bool {
+        in_regions(&self.tests, at)
+    }
+
+    /// Whether a command that is declared at `at` can be in a build that ships.
+    pub(super) fn ships(&self, at: usize) -> bool {
+        !self.is_test(at) && !in_regions(&self.for_tests, at)
+    }
 }
 
 pub(super) struct Spec {
@@ -97,27 +127,49 @@ pub(super) fn declared_in(files: &[(String, String)]) -> (Vec<Code>, Vec<(usize,
         if !declares(path) || !(src.contains("cmd!") || src.contains("-> CommandSpec")) {
             continue;
         }
-        let m = mask(src);
-        let makers = if contains(&m, b"-> CommandSpec") { makers(&m) } else { vec![] };
-        let consts = constants(src, &m);
-        let mut uses = vec![];
-        if !makers.is_empty() {
-            for made in macros(src, &m).into_iter().filter(|made| declared(&m[made.body.0..made.body.1], &makers)) {
-                let used = calls_at(&m, 0, m.len()).into_iter().filter(|(_, name, _)| name.strip_suffix('!') == Some(made.name.as_str()));
-                for (at, _, _) in used {
-                    if let Some(expanded) = expand(src, &m, &made, at) {
-                        uses.push((Some(Lines::new(src).of(at)), mask(&expanded), expanded));
-                    }
-                }
-            }
-        }
-        for (used_at, m, src) in std::iter::once((None, m, src.clone())).chain(uses) {
-            let code = Code { path: path.clone(), used_at, src, m };
+        let mut file = Code::of_file(path, src);
+        let makers = if contains(&file.m, b"-> CommandSpec") { makers(&file.m) } else { vec![] };
+        let consts = constants(src, &file.m);
+        // A module below the macro can use it in a file of its own.
+        let elsewhere = |name: &str| {
+            files.iter().filter(|(other, src)| other != path && src.contains(name)).any(|(other, src)| {
+                let other = Code::of_file(other, src);
+                calls_at(&other.m, 0, other.m.len()).iter().any(|(at, call, _)| call.strip_suffix('!') == Some(name) && !other.is_test(*at))
+            })
+        };
+        let (uses, for_tests) = if makers.is_empty() { (vec![], vec![]) } else { uses(&file, &makers, &elsewhere) };
+        file.for_tests = for_tests;
+        for code in std::iter::once(file).chain(uses) {
             found.extend(in_code(&code, &makers, &consts).into_iter().map(|declared| (codes.len(), declared)));
             codes.push(code);
         }
     }
     (codes, found)
+}
+
+/// What each use of a macro of `file` that declares commands stands for, and the bodies of the macros that only test code
+/// of the file uses. `elsewhere` tells whether code that ships uses a macro of a name in another file.
+fn uses(file: &Code, makers: &[Maker], elsewhere: &dyn Fn(&str) -> bool) -> (Vec<Code>, Vec<Span>) {
+    let (src, m) = (file.src.as_str(), file.m.as_slice());
+    let (lines, calls) = (Lines::new(src), calls_at(m, 0, m.len()));
+    let (mut found, mut for_tests) = (vec![], vec![]);
+    for made in macros(src, m).into_iter().filter(|made| declared(&m[made.body.0..made.body.1], makers)) {
+        let used = calls.iter().filter(|(_, name, _)| name.strip_suffix('!') == Some(made.name.as_str()));
+        let used: Vec<usize> = used.map(|&(at, ..)| at).collect();
+        if !used.is_empty() && used.iter().all(|&at| file.is_test(at)) && !elsewhere(&made.name) {
+            for_tests.push(made.body);
+        }
+        for at in used {
+            let Some(expanded) = expand(src, m, &made, at) else { continue };
+            let mut code = Code::of_file(&file.path, &expanded);
+            code.used_at = Some(lines.of(at));
+            if file.is_test(at) {
+                code.tests = vec![(0, code.m.len())];
+            }
+            found.push(code);
+        }
+    }
+    (found, for_tests)
 }
 
 /// The commands that `code` declares, less the ones whose id cannot be read.
