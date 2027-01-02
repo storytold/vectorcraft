@@ -190,7 +190,7 @@ impl Target {
         let replaced = match self {
             Self::GradientStop { index, stops, starts, .. } => {
                 let now = stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index);
-                stop_runs_replaced(stops, &now, *starts == starts_without_preview(app, stops))
+                stop_runs_replaced(stops, &now, *starts == starts_without_preview(app, stops, characters))
             }
             Self::FreeformPoint { index, points, added, .. } => {
                 let tag = added.as_ref().map(|(tag, _)| *tag);
@@ -601,7 +601,7 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
             let color = g.gradient.stops[index].color;
             let stops = stops_at(app, stroke, owner, !type_paths.is_empty(), characters.is_some(), defaults_only, index);
             let objects = selected_objects(app);
-            let starts = starts_without_preview(app, &stops);
+            let starts = starts_without_preview(app, &stops, characters);
             (
                 Target::GradientStop { document, reverts, stroke, owner, objects, type_paths, characters, defaults_only, index, stops, starts },
                 color,
@@ -1973,13 +1973,16 @@ fn run_at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
     runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
 }
 
-/// Where the runs of each type object in `runs` start in the document without the preview on show.
-fn starts_without_preview(app: &VectorcraftApp, runs: &RunSnapshots<StopLook>) -> BTreeMap<NodeId, Vec<usize>> {
+/// Where the runs of each type object in `runs` start in the document without the preview on show. Of a type object in
+/// which the picker edits `characters`, only the starts between these.
+fn starts_without_preview(app: &VectorcraftApp, runs: &RunSnapshots<StopLook>, characters: Characters) -> BTreeMap<NodeId, Vec<usize>> {
     let Some(st) = app.session.active() else { return BTreeMap::new() };
     let doc = st.history_document();
+    let edited = |start: &usize| characters.is_none_or(|(_, from, to, story)| story || (from < *start && *start < to));
     let starts = |id| -> Option<Vec<usize>> {
         let NodeKind::Text(text) = &doc.node(id)?.kind else { return None };
-        Some(text.runs.iter().scan(0, |end, run| Some(std::mem::replace(end, *end + run.text.len()))).collect())
+        let starts = text.runs.iter().scan(0, |end, run| Some(std::mem::replace(end, *end + run.text.len())));
+        Some(starts.filter(edited).collect())
     };
     let ids: BTreeSet<NodeId> = runs.keys().map(|(id, _)| *id).collect();
     ids.into_iter().filter_map(|id| Some((id, starts(id)?))).collect()

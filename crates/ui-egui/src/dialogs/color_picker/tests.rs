@@ -1743,12 +1743,26 @@ fn a_gradient_picker_checks_every_selected_run_after_a_preview_merge() {
     assert!(target.paint_row_problem(&app).is_some(), "the second run lost its stop");
 }
 
+/// Give the characters of run `run` of type object `id` after its first one another size, which makes them a run of their own.
+fn split_run(app: &mut VectorcraftApp, id: u64, run: usize) {
+    let split = app.session.edit("Split", |doc, _| {
+        let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let mut second = text.runs[run].clone();
+        second.text = text.runs[run].text.split_off(1);
+        second.style.size = 30.0;
+        text.runs.insert(run + 1, second);
+        Ok(())
+    });
+    split.unwrap();
+}
+
 /// The picker's stop has another index in the second run. A color that makes the two runs equal merges them, and OK applies it
-/// in one undo step. A second run that took the stops of the first one in another way stops the picker.
+/// in one undo step, also after an edit beside the picker that splits the run behind the selected characters. A second run that
+/// took the stops of the first one in another way stops the picker.
 #[test]
 fn a_gradient_picker_merges_runs_whose_stops_have_different_indices() {
     let (mut app, ctx) = app();
-    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABB"})).unwrap()["id"].as_u64().unwrap();
+    let id = app.run("text.create", json!({"x": 20, "y": 100, "text": "AABBCC"})).unwrap()["id"].as_u64().unwrap();
     app.select_tool("type");
     let select = |app: &mut VectorcraftApp, start, end| {
         app.session.set_tool_option("textSelection", &json!({"id": id, "start": start, "end": end}));
@@ -1786,6 +1800,7 @@ fn a_gradient_picker_merges_runs_whose_stops_have_different_indices() {
     };
 
     let target = open(&mut app);
+    split_run(&mut app, id, 2);
     let steps = undo_len(&app);
     set_hex(&mut app, &ctx, "#00ff00");
     assert_eq!(paints(&app).len(), 1, "the preview merged the runs");
@@ -1866,16 +1881,7 @@ fn a_gradient_picker_goes_on_when_runs_merge_beside_one_without_its_stop() {
 
     let target = open(&mut app);
     let selection = app.session.proxy_text_selection();
-    app.session
-        .edit("Split", |doc, _| {
-            let NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
-            let mut second = text.runs[0].clone();
-            second.text = text.runs[0].text.split_off(1);
-            second.style.size = 30.0;
-            text.runs.insert(1, second);
-            Ok(())
-        })
-        .unwrap();
+    split_run(&mut app, id, 0);
     assert_eq!(app.session.proxy_text_selection(), selection);
     let split = [before[0].clone(), before[0].clone(), before[1].clone(), before[2].clone()];
     assert_eq!(paints(&app), split);
