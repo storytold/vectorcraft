@@ -18,8 +18,7 @@ use vectorcraft_doc::{RubySpan, TextObject};
 use vectorcraft_js::{Data, HostError};
 use vectorcraft_text::edit;
 
-use super::super::{Answer, Host, Item, STALE_ITEM, with_doc};
-use super::edits::one_step;
+use super::super::{Answer, Host, Item, STALE_ITEM, one_step, with_doc};
 use super::threads::{self, StorySpan};
 use super::{How, Index, STALE_RANGE, Span, edit_text, record, refuse_protected, resolve, text_of, touched};
 use crate::NodeId;

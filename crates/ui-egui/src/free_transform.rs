@@ -69,21 +69,23 @@ pub(crate) fn mode_buttons(ui: &mut Ui, mode: &str) -> Option<&'static str> {
     picked
 }
 
-/// Show the widget at the top left of the canvas while the Free Transform tool is active.
-pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
-    let Some((mode, constrain)) = options(app) else { return };
+/// Show the widget at the top left of the canvas while the Free Transform tool is active. Returns the widget's rect on
+/// screen when it showed.
+pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+    let (mode, constrain) = options(app)?;
     let canvas = crate::canvas::clear_of_scroll_bars(app, ui, space.view.rect);
     // A canvas this small has no room for the toolbar.
     if !canvas.is_positive() {
-        return;
+        return None;
     }
     let at = canvas.min + Vec2::splat(Env::of(ui).tokens.space.gap.section);
     let mut set: Option<(&str, Value)> = None;
+    let mut shown_at = None;
     let _ = Popover::new(tl!("Free Transform"), Bind::given(true))
         .content_surface()
         .overlay(|_| Overlay::floating().modeless().bounds(canvas).placed_at(at))
         .show(ui, |ui, _| {
-            let _ = Bar::new(tl!("Free Transform"), BarKind::Tool).surface(SurfaceKind::Floating).rows(NonZeroU8::MIN.saturating_add(3)).show(
+            let bar = Bar::new(tl!("Free Transform"), BarKind::Tool).surface(SurfaceKind::Floating).rows(NonZeroU8::MIN.saturating_add(3)).show(
                 ui,
                 |ui, _| {
                     if let Some(on) = constrain_toggle(ui, constrain, &mode) {
@@ -95,10 +97,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) {
                     }
                 },
             );
+            shown_at = Some(bar.output.response.rect);
         });
     if let Some((key, value)) = set
         && let Err(e) = app.run("tool.setOption", json!({ "key": key, "value": value }))
     {
         app.status(e);
     }
+    shown_at
 }

@@ -196,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make/Release Clipping Mask",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too; a Shaper group is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
+            "{id?: layer or group (default: the one highlighted layer or group row, else the one selected group, else the current layer)} make: its top object (a path, compound path or text, which loses its paint) clips the rest and stays on top (new art added over it is clipped too; a container that cannot take new art is refused and changes nothing); release: it stops clipping, the clipping path stays unpainted → {clip, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_doc,
             clip_toggle
         ),
@@ -561,7 +561,9 @@ fn top_clip_object(n: &Node) -> Option<&Node> {
 pub fn can_toggle_layer_clip(st: &crate::DocState) -> bool {
     default_clip_target(st).and_then(|id| st.doc.node(id)).is_some_and(|n| {
         matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })
-            && (n.clips() || (n.extras().shaper.is_none() && top_clip_object(n).is_some_and(super::object::is_clipping_path_kind)))
+            && (n.clips()
+                || (top_clip_object(n).is_some_and(super::object::is_clipping_path_kind)
+                    && super::create::refuses_art(&st.doc, n.id, false).is_none()))
     })
 }
 
@@ -575,10 +577,11 @@ fn clip_toggle(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let id = given.or_else(|| default_clip_target(st)).ok_or_else(|| bad("layer.clippingMask.toggle", "no layer"))?;
-    // A Shaper group keeps its source art first; a clipping path there would replace it. The
-    // check comes before the edit so that a refused call leaves any typing as it is.
-    if st.doc.node(id).is_some_and(|n| !n.clips() && n.extras().shaper.is_some()) {
-        return Err(bad("layer.clippingMask.toggle", format!("{} is a Shaper group, whose contents are made from its source art", id.0)));
+    // A refused mask leaves any typing as it is.
+    if st.doc.node(id).is_some_and(|n| !n.clips() && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }))
+        && let Some(why) = super::create::refuses_art(&st.doc, id, false)
+    {
+        return Err(EngineError::Other(format!("Cannot clip GroupItem {}: {why}", id.0)));
     }
     let toggle = |d: &mut Document| -> Result<bool> {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;

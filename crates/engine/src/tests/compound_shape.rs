@@ -16,6 +16,33 @@ fn node_area(n: &Node) -> f64 {
     area(&crate::cmd::pathops::node_path(n).unwrap().0)
 }
 
+/// A compound shape refuses a new clipping mask and can release one it already has.
+#[test]
+fn layer_clipping_toggle_refuses_to_mask_a_compound_shape_and_can_release_it() {
+    let (mut s, _, front) = two_squares();
+    let id = make(&mut s, "add");
+    let params = json!({"id": id.0});
+    let command = "layer.clippingMask.toggle";
+    let paint = node(&s, front).appearance.items.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let err = s.execute(command, &params).unwrap_err();
+    let message = format!("Cannot clip GroupItem {}: {} is a compound shape, which draws the shapes of its members only", id.0, id.0);
+    assert_eq!(err.to_string(), message);
+    let batch = json!({"commands": [{"command": command, "params": params}]});
+    assert!(s.execute("command.batch", &batch).unwrap_err().to_string().contains(&message));
+    assert!(!node(&s, id).clips());
+    assert_eq!(node(&s, front).appearance.items, paint);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.node_mut(front).unwrap().set_clipping_path(true);
+    d.node_mut(id).unwrap().set_clips(true);
+    assert_eq!(node(&s, id).clipping_path().map(|path| path.id), Some(front));
+    assert_eq!(run(&mut s, command, params)["clip"], false);
+    assert!(!node(&s, id).clips());
+    assert!(!node(&s, front).is_clipping_path());
+}
+
 /// Make Compound Shape (Alt-clicking a Shape Mode gives its mode) keeps both squares as members in
 /// the mode, takes the paint of the topmost member not subtracting, draws the area the modes make,
 /// and Expand turns it into that area as one path; Undo brings each step back.

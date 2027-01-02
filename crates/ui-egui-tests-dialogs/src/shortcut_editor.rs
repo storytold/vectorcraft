@@ -188,7 +188,7 @@ mod tests {
         let [(path, text)] = files.as_slice() else { panic!("{} files", files.len()) };
         assert_eq!(path, "/sets/Studio.txt");
         let text = String::from_utf8_lossy(text);
-        assert!(text.lines().next().is_some_and(|title| title.contains("Studio")), "{text}");
+        assert_eq!(text.lines().nth(1), Some("Set: Studio"), "{text}");
     }
 
     /// `format` picks the file: text (the default) or the PDF sheet. A given path is written as

@@ -906,6 +906,7 @@ fn run_steps(
         if id == "prefs.import" {
             return Err(bad("command.batch", "`prefs.import` runs on its own, not as a batch step"));
         }
+        crate::script::keep_batch_ids(s);
         if s.active().is_some() {
             s.begin_interaction(label)?;
         }
@@ -964,6 +965,7 @@ fn run_steps(
             Ok(done) => {
                 s.follow_bookmarks();
                 crate::script::note_selecting_step(s, &id, &params, &done.0);
+                crate::script::note_clipping_step(s);
                 done
             }
             Err(e) => match restored.then(|| skipped_restoration(&e)).flatten() {

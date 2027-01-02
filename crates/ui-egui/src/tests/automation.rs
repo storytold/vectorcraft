@@ -2608,6 +2608,89 @@ fn request_drawn(h: &mut super::plugins::Window, tx: &std::sync::mpsc::Sender<Co
     reply.try_recv().unwrap()
 }
 
+/// `ui.wheel` takes its unit in the singular and in the plural. Lines scroll the canvas further than as many points.
+#[test]
+fn a_wheel_turn_takes_its_unit_in_the_singular_and_the_plural() {
+    let scrolled = |unit: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        let mut h = super::plugins::window(app);
+        h.run_steps(2);
+        let before = h.state().canvas_view().expect("the canvas shows");
+        let at = before.rect.center();
+        let r = request_drawn(&mut h, &tx, "ui.wheel", json!({"x": at.x, "y": at.y, "dy": -2, "unit": unit}));
+        assert_eq!(r["ok"], true, "{unit}: {r}");
+        h.run_steps(12);
+        let after = h.state().canvas_view().expect("the canvas shows");
+        (after.to_doc(at).y - before.to_doc(at).y).abs()
+    };
+    let [line, lines, point, points] = ["line", "lines", "point", "points"].map(scrolled);
+    assert_eq!((line, point), (lines, points), "the singular turns as far as the plural");
+    assert!(points > 0.0 && lines > 2.0 * points, "two lines scroll {lines}, two points {points}");
+}
+
+/// The app answers each method that the table of docs/control-protocol.md names. `.confirm` after `ui.dialog.set` stands
+/// for `ui.dialog.confirm`. A row with other text in its first cell describes params of a method that has its own row.
+#[test]
+fn every_method_in_the_protocols_table_is_answered() {
+    let doc = include_str!("../../../../docs/control-protocol.md");
+    let rows = doc.lines().skip_while(|line| !line.starts_with("| Method |")).skip(2).take_while(|line| line.starts_with('|'));
+    let named = |name: &'static str| name.strip_prefix('`')?.strip_suffix('`').filter(|name| !name.contains('`'));
+    let mut names: Vec<String> = vec![];
+    for cell in rows.filter_map(|row| row.split('|').nth(1)) {
+        let Some(row) = cell.trim().split(" / ").map(named).collect::<Option<Vec<_>>>() else { continue };
+        for name in row {
+            let base = names.last().and_then(|last| last.rsplit_once('.')).map_or("", |(base, _)| base);
+            let name = if name.starts_with('.') { format!("{base}{name}") } else { name.to_string() };
+            names.push(name);
+        }
+    }
+    assert!(names.contains(&"ui.dialog.cancel".to_string()), "{names:?}");
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let ctx = crate::testing::ui_context();
+    let mut refusal = |name: &str| match crate::control::handle(&mut app, &ctx, &ControlRequest::new(name, json!({})).0) {
+        Reply::Done(reply) => reply["error"].as_str().map(str::to_string),
+        _ => None,
+    };
+    let unknown = refusal("ui.none").expect("a method the app does not have is refused");
+    for name in names {
+        assert_ne!(refusal(&name), Some(unknown.replace("ui.none", &name)), "{name}");
+    }
+}
+
+/// A key pressed between the `ui.pointer` requests of one drag leaves the press to the tool while the window's own
+/// pointer is over the canvas. The rectangle spans from the press to the release: the tool does not snap to the
+/// rectangle that the drag showed before.
+#[test]
+fn a_key_between_the_requests_of_a_drag_leaves_the_press_to_the_tool() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("tool.select", json!({"tool": "rectangle"})).unwrap();
+    let mut h = super::plugins::window(app);
+    h.run_steps(2);
+    let over = h.state().canvas_view().expect("the canvas shows").rect.center();
+    let send = |h: &mut super::plugins::Window, method: &str, params: Value| {
+        let r = request_drawn(h, &tx, method, params);
+        assert_eq!(r["ok"], true, "{method}: {r}");
+    };
+    send(&mut h, "ui.move", json!({"x": over.x, "y": over.y}));
+    let drag = json!([{"kind": "down", "x": 400, "y": 330}, {"kind": "drag", "x": 430, "y": 350}, {"kind": "drag", "x": 470, "y": 390}]);
+    send(&mut h, "ui.pointer", json!({"events": drag}));
+    send(&mut h, "ui.key", json!({"key": "F13"}));
+    h.run_steps(2);
+    assert!(h.state().session.tool_holds_press(), "the key does not end the press");
+    let end = json!([{"kind": "drag", "x": 472, "y": 391}, {"kind": "up", "x": 472, "y": 391}]);
+    send(&mut h, "ui.pointer", json!({"events": end}));
+    assert!(!h.state().session.tool_holds_press(), "the release ends it");
+    let document = h.state().session.active().unwrap();
+    let drawn = *document.selection.objects.last().expect("the rectangle drawn on release");
+    let b = document.doc.node(drawn).unwrap().geometric_bounds().unwrap();
+    assert_eq!((b.x0, b.y0, b.x1, b.y1), (400.0, 330.0, 472.0, 391.0), "from the press to the release");
+}
+
 /// Keys and pointer input sent through the control path approve nothing at the install approval a
 /// person asked for: Enter and Space press nothing with no button focused, and with OK focused they
 /// and a `ui.click` on it press it and are refused. `ui.pointer` drives the canvas. A person's click

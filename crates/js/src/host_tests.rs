@@ -505,6 +505,23 @@ fn an_evaluator_with_site_is_told_where_it_is_called() {
     assert_eq!(given[1], vec![Data::String("y".into())]);
 }
 
+/// The arguments of an evaluator hold a `File` as its path and an object of a host class as its
+/// class and handle.
+#[test]
+fn an_evaluator_is_given_a_file_as_its_path() {
+    let (mut r, _) = file_property_realm();
+    let given: Rc<RefCell<Vec<Data>>> = Rc::default();
+    let log = given.clone();
+    let source: HostFunction = Rc::new(move |a| {
+        log.borrow_mut().extend(a);
+        Ok(Data::String("7".into()))
+    });
+    let load = HostItem::Evaluator { source, end: Rc::new(|| {}), strict_writes: Rc::new(|| None), site: false };
+    r.define_host_object("host", vec![("load".into(), load)]).unwrap();
+    assert_eq!(r.run("host.load(new File('/a'), it, 'b')"), Ok(JsValue::Number(7.0)));
+    assert_eq!(*given.borrow(), [file_ref("/a"), host_ref("Child", &[1.0]), Data::String("b".into())]);
+}
+
 #[test]
 fn a_text_function_takes_each_argument_as_string_gives_it() {
     let mut r = realm(1_000_000);

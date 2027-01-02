@@ -148,6 +148,47 @@ fn window_menu_panel_rows_show_their_panels_shortcuts() {
     assert!(with_keys > 0, "some listed panels have a default key");
 }
 
+/// The shortcuts that the row running `id` shows in the menu bar, as the last frame left it, and in the canvas menu opened
+/// now: the one its command has in the window's keymap, else the row's own.
+fn menu_shortcuts(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> [Option<String>; 2] {
+    let shown = |item: &craft::menu::Item| craft::ui::runtime::commands::chord(ctx, &item.command).or(item.shortcut).map(|chord| chord.to_string());
+    let bar = app.menus.bar.items().into_iter().find(|item| item.command.id == id).map(shown);
+    let mut nodes = crate::menus::context_items(app);
+    crate::menus::shown_labels(app, &mut nodes);
+    let row = nodes.iter().find_map(|node| match node {
+        craft::menu::Node::Item(item) if item.command.id == id => Some(shown(item)),
+        _ => None,
+    });
+    [bar.expect("a row in the menu bar"), row.expect("a row in the canvas menu")]
+}
+
+/// Edit > Clear and Select > All show the shortcut `shortcuts.list` gives their command, and so do their rows in the
+/// canvas menu: the default, then each one `shortcuts.set` gives the command, from that call on.
+#[test]
+fn clear_and_select_all_show_their_shortcuts() {
+    let mut app = app_with_a_selected_rectangle();
+    app.select_tool(vectorcraft_tools::quickpen::ID);
+    let ctx = ready(&mut app);
+    // The canvas menu has Delete with the Quick Pen and a selection, and Select All with nothing selected.
+    for (id, select) in [("edit.clear", "select.all"), ("select.all", "select.none")] {
+        app.session.execute(select, &json!({})).unwrap();
+        for given in [None, Some(json!("Cmd+Alt+Shift+F10")), Some(json!("")), Some(Value::Null)] {
+            if let Some(shortcut) = &given {
+                app.run("shortcuts.set", json!({"id": id, "shortcut": shortcut})).unwrap();
+            }
+            let key = listed(&mut app, id).into_iter().find(|(row, _)| row == id).expect("a row in the list").1;
+            let key = key.as_str().map(str::to_string);
+            match &given {
+                Some(Value::String(text)) => assert_eq!(key.as_deref().unwrap_or_default(), text, "{id}"),
+                _ => assert!(key.is_some(), "{id} has a default shortcut"),
+            }
+            assert_eq!(item_shortcut(&app, id, Value::Null), key, "{id} right after {given:?}");
+            idle(&mut app, &ctx, 2);
+            assert_eq!(menu_shortcuts(&app, &ctx, id), [key.clone(), key], "{id} in the frames after {given:?}");
+        }
+    }
+}
+
 /// A click on a Window menu row toggles its panel: it puts a showing panel away and shows it again. Libraries is
 /// docked in front with no function key, so neither its flyout nor its shortcut toggles it.
 #[test]

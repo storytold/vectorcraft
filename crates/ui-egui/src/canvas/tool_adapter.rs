@@ -795,6 +795,8 @@ impl CanvasTool for SessionTool<'_> {
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let mut app = self.app();
         if app.ui.screen_mode == 3 {
+            // No tool gets this release, so a press that a tool took before the mode began ends here.
+            app.session.forget_tool_press();
             // Presentation Mode: a click steps to the next artboard, a drag does nothing; a modal blocks it. A press
             // that becomes a touch gesture is cancelled, so a tap of two fingers steps nowhere.
             if app.canvas.last_drag.take().is_none() && !app.any_dialog_open() {
@@ -877,6 +879,13 @@ impl CanvasTool for SessionTool<'_> {
         if app.ui.screen_mode == 3 && plugin_tool(&app) {
             return;
         }
+        // A press that `ui.pointer` sent holds the tool between its requests. A hover at the window's own pointer
+        // would end that drag's snapping and let the tool snap to what the drag shows. [`run`] sends the hover once
+        // the press is over.
+        if app.session.tool_holds_press() {
+            app.canvas.tool_hover = ToolHover::Pending;
+            return;
+        }
         if hover_withheld(&app, &self.ctx) {
             app.canvas.tool_hover = ToolHover::Pending;
             // No code of the plug-in runs while a button is held.
@@ -897,8 +906,9 @@ impl CanvasTool for SessionTool<'_> {
         self.send_samples();
         let mut app = self.app();
         if app.ui.screen_mode == 3 {
-            // The tool had no press of Presentation Mode's.
+            // The tool had no press of Presentation Mode's, and one that it took before the mode began ends here.
             app.canvas.last_drag = None;
+            app.session.forget_tool_press();
             return;
         }
         app.canvas.grab = None;
@@ -1413,13 +1423,20 @@ fn follow_color_field(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     }
 }
 
-/// Tells the tool that the pointer left the canvas. No code of a plug-in runs while a button is held.
-fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
-    if button_down && plugin_tool(app) {
+/// Tells the tool that the pointer left the canvas, and asks for the next pass. No code of a plug-in runs while a button is
+/// held. The drag of a tool that a press from `ui.pointer` holds goes on wherever the window's own pointer is, so that tool
+/// is told once the press is over ([`ToolHover::Ending`]).
+fn end_tool_hover(app: &mut VectorcraftApp, ctx: &egui::Context, view: ViewInfo) {
+    if app.session.tool_holds_press() {
+        app.canvas.tool_hover = ToolHover::Ending;
+        return;
+    }
+    if plugin_tool(app) && ctx.input(|i| i.pointer.any_down()) {
         app.session.tool_press_elsewhere();
     } else {
         app.session.tool_hover_ended(view);
     }
+    ctx.request_repaint();
 }
 
 /// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
@@ -1598,10 +1615,10 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     }
     let free = app.canvas.grab.is_none() && !ToolHost::in_gesture(ui.ctx(), pass.id);
     if app.hover_doc.is_none() || !pointer.zip(view).is_some_and(|(at, view)| view.rect.contains(at)) {
+        let left = app.hover_doc.is_none() && free && (was_over || app.canvas.tool_hover == ToolHover::Ending);
         app.canvas.tool_hover = ToolHover::None;
-        if was_over && app.hover_doc.is_none() && free {
-            end_tool_hover(app, view_info, ui.input(|i| i.pointer.any_down()));
-            ui.ctx().request_repaint();
+        if left {
+            end_tool_hover(app, ui.ctx(), view_info);
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
@@ -1923,6 +1940,10 @@ pub fn dispatch(app: &mut VectorcraftApp, ev: &PointerEvent, view: ViewInfo) {
     }
     let before = (ev.kind == PointerKind::Down).then(|| app.session.active().map(|d| (d.uid, d.selection.objects.clone()))).flatten();
     let r = app.session.pointer(ev, view);
+    // A move that `ui.pointer` sends ends the press it had sent, and is a hover of its own, which the tool keeps.
+    if ev.kind == PointerKind::Move && app.canvas.tool_hover == ToolHover::Ending && !app.session.tool_holds_press() {
+        app.canvas.tool_hover = ToolHover::None;
+    }
     // This press began a stroke that takes the time held; the canvas marks its own after this. The stroke before goes on
     // when a running script refused the press or its Alt sizes the brush.
     if ev.kind == PointerKind::Down && app.session.tool_wants_ticks() && !app.session.script_running() {
