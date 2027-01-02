@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 
 use super::flow::{Callable, Span, bare, callables, is_declared, plain_let};
 use super::loops::{Loop, is_word, label, label_before, labeled_blocks, loops};
-use super::os_paths::{Branches, cfg_branches, closure_bodies, grouping_paren, listed_items, return_operand_end};
+use super::os_paths::{Branches, cfg_branches, closure_bodies, grouping_paren, is_group, listed_items, return_operand_end};
 use super::short_limit::arms;
 use super::{
     File, Hit, Rule, Target, WINDOWS_TARGET, annotation_start, assignment_reaches, blank, block_close, block_tail, block_tail_start, calls_at,
@@ -40,6 +40,9 @@ const PARTS: &[&[u8]] = &[b"all", b"any", b"contains", b"ends_with", b"filter", 
 
 /// What ends a branch without the code after it.
 const LEAVES: &[&[u8]] = &[b"break", b"continue", b"panic", b"return", b"todo", b"unimplemented", b"unreachable"];
+
+/// Macros that only put a text or a list together, for the command that gets it.
+const MAKES_VALUE: &[&[u8]] = &[b"concat!", b"format!", b"vec!"];
 
 /// What leaves a loop, or only the pass.
 const LOOP_EXITS: &[&[u8]] = &[b"break", b"continue"];
@@ -269,8 +272,9 @@ impl Code<'_> {
             }
         }
         if given.is_empty() {
-            // The result comes from the list in a way that is not followed.
+            // The result comes from the list in a way that is not followed, also out of a block with a label.
             given.extend(reads.last());
+            given.extend(blocks.iter().flat_map(|&block| self.exits(block)).flat_map(|span| used(&reads, span)));
         }
         let runs = given.into_iter().flat_map(|at| self.last_runs(body.0, at, body.1));
         runs.into_iter().any(|at| !self.is_protected(protections, body.0, (at, command_end(m, at))))
@@ -402,7 +406,7 @@ fn calls_of(m: &[u8], (from, to): (usize, usize), names: &BTreeSet<&str>) -> Vec
 }
 
 /// The parentheses of the call that the code at `at` belongs to: those after the name of a called function, or those
-/// of the function that gets the name or the literal as an argument. A macro that only makes a text is passed over.
+/// of the function or the macro that gets the name or the literal as an argument. One of [`MAKES_VALUE`] is passed over.
 fn call_around(m: &[u8], at: usize) -> Option<Span> {
     let end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
     let own = skip_turbofish(m, skip_ws(m, end));
@@ -410,7 +414,8 @@ fn call_around(m: &[u8], at: usize) -> Option<Span> {
         own
     } else {
         let around = std::iter::successors(enclosing_open(m, at), |&outer| enclosing_open(m, outer));
-        let is_call = |open: usize| m[open] == b'(' && !grouping_paren(m, open) && !m[..open].trim_ascii_end().ends_with(b"!");
+        let makes_value = |open: usize| MAKES_VALUE.iter().any(|name| m[..open].trim_ascii_end().ends_with(name));
+        let is_call = |open: usize| m[open] == b'(' && !is_group(m, open) && !makes_value(open);
         around.take_while(|&open| m[open] != b'{').find(|&open| is_call(open))?
     };
     Some((open, matching(m, open)?))
@@ -705,6 +710,7 @@ mod tests {
             "        fn lock(path: &Path, list: String) -> String {\n            make_private(path);\n            list\n        }\n        let own = lock(&path, access(&path));\n        assert_eq!(own, before);",
             "        let lock = |list: String| {\n            make_private(&path);\n            list\n        };\n        let own = lock(access(&path));\n        assert_eq!(own, before);",
             "        let own = set_list(&path, \"D:P(A;;FA;;;OW)\", access(&path));\n        assert_eq!(own, before);",
+            "        assert_eq!(\"D:P(A;;FA;;;OW)\", access(&path));",
             // The list goes through a second local.
             "        let own = access(&path);\n        let expected = &own;\n        assert_eq!(now, *expected);",
             "        assert_eq!(access(&path).trim().to_owned(), before);",
@@ -815,12 +821,15 @@ mod tests {
             // The value of a block that the function does not return gives no result.
             (format!("let old = 'old: {{ if on {{ break 'old text({read}); }} String::new() }}; keep(old); {protect} text({read})"), 0),
             (format!("let out = 'out: {{ let now = 'now: {{ if on {{ break 'now text({read}); }} String::new() }}; {protect} now }}; out"), 1),
+            // What the function makes of the value of the block is not followed.
+            (format!("let out = 'out: {{ if on {{ break 'out text({read}); }} {protect} text({read}) }}; let all = Some(out); all.unwrap()"), 1),
             // The block is the result of the function itself.
             (format!("'all: {{ let old = {read}; keep(old); {protect} text({read}) }}"), 0),
             (format!("'all: {{ if on {{ break 'all text({read}); }} {protect} text({read}) }}"), 1),
             // The arguments of the call that protects the file run before it, and one command can do both.
             (format!("make_private(file, text({read}))"), 1),
             (format!("change(file, &[\"/inheritance:r\"], text({read}))"), 1),
+            (format!("first(lock!(file, \"/inheritance:r\"), text({read}))"), 0),
             ("powershell(\"$list.SetAccessRuleProtection($true); (Get-Acl .).Sddl\")".to_owned(), 0),
             ("run(&[\"D:P\", &format!(\"(Get-Acl {}).Sddl\", 3)])".to_owned(), 0),
             ("text(Command::new(\"icacls\").arg(file).args([\"/inheritance:r\"]).output().unwrap())".to_owned(), 0),
