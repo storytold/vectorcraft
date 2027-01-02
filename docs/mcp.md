@@ -13391,8 +13391,10 @@ act on several fills/strokes at once, and `appearance.showAllHidden` makes every
 visible again. In remote mode, `effect.dialog {effect, index, item}` opens an applied effect's dialog prefilled
 (`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question. OK of
 such a dialog, Apply SVG Filter excepted, is refused with a request to reopen it when what the dialog read in its
-objects is no longer what the confirmed drawing has, and so is `ui.dialog.confirm` of Edit on the question (control
-protocol, Effect dialogs).
+objects is no longer what the confirmed drawing has, or after an undo or a redo while it was open, or once
+`symbol.exitEditing` or `text.discardEmpty` took back a step, and so is `ui.dialog.confirm` of Edit on the question
+(control protocol, Effect dialogs). The Color Picker of an effect's color in the Appearance panel or the 3D and Materials
+panel is refused in the same cases.
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
 value that is not a boolean. With `aligned: true`, objects with different appearances can reorder effects within object
 effect lists that are identical or differ only in `onArt`, or within a shared fill or stroke. Copies and moves between
@@ -13462,7 +13464,8 @@ has a paper white that knocks out. An object in the art with a blend mode of its
 one blends as a whole. Both previews darken any other symbol, image or mesh in that art as one picture, and without such
 a white in it also any other type with its inline graphics, and object with a 3D effect or an effect
 that makes pixels, such as Gaussian Blur or Rasterize. An isolated or knockout group darkens as one picture in a brush
-without such a white; with one anywhere in the brush, an isolated group covers the ink below it. A white at 0%
+without such a white; with one anywhere in the brush, also as the own fill or stroke of a group with a visible shape to
+paint, an isolated group covers the ink below it. A white at 0%
 opacity is no such white, nor is a white character fill or stroke at 0%. The faces
 that a 3D effect makes from an overprinting fill or stroke, and overprinting art in a symbol mapped onto them, knock
 out in both previews, as they do in exported and printed art; this rule is VectorCraft's own. A colorized

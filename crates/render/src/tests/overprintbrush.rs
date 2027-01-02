@@ -642,8 +642,9 @@ fn magenta_plate(d: &Document) -> [f64; 3] {
     [10, 35, 65].map(|x| (f64::from(255 - shown.pixel(x, 50)[0]) * 100.0 / 255.0).round())
 }
 
-/// A white that knocks out anywhere in the brush, also in an object in Multiply, makes an isolated group of it cover
-/// the inks below, as on the plates of separations to PDF. A knockout group that isn't isolated leaves them.
+/// A white that knocks out anywhere in the brush, also in an object in Multiply or as a group's own fill, makes an
+/// isolated group of it cover the inks below, as on the plates of separations to PDF. A knockout group that isn't
+/// isolated leaves them.
 #[test]
 fn a_group_beside_a_white_in_overprinting_brush_art_shows_as_it_prints() {
     let beside = |n: &mut Node, change: fn(&mut Node)| {
@@ -664,10 +665,22 @@ fn a_group_beside_a_white_in_overprinting_brush_art_shows_as_it_prints() {
         multiply(n);
         beside(n, isolate);
     };
+    // The white as the own fill of a group, whose member has no paint.
+    let beside_group_fill = |n: &mut Node| {
+        beside(n, isolate);
+        let top = &mut n.children_mut().unwrap()[1];
+        let mut member = Node::clone(top);
+        let fill = member.appearance.fill().unwrap().clone();
+        member.appearance.items.clear();
+        let mut group = Node::group(NodeId(906), vec![Arc::new(member)]);
+        group.appearance.items.push(AppearanceItem::Fill(fill));
+        *top = Arc::new(group);
+    };
     let cases: [(&str, Change, [f64; 3]); _] = [
         ("an isolated group", &|n| beside(n, isolate), [0.0; 3]),
         ("a knockout group", &|n| beside(n, knockout), [100.0, 0.0, 0.0]),
         ("an isolated group beside a white in Multiply", &multiplied_beside, [0.0; 3]),
+        ("an isolated group beside a white fill of a group", &beside_group_fill, [0.0; 3]),
         ("an isolated group with a white in Multiply", &|n| multiplied(n, isolate), [0.0; 3]),
         ("a knockout group with a white in Multiply", &|n| multiplied(n, knockout), [100.0, 100.0, 0.0]),
     ];

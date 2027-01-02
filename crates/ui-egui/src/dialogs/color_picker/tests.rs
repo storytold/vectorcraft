@@ -698,7 +698,7 @@ fn a_changed_ink_gives_a_screen_color_through_the_document_s_cmyk_profile() {
                     custom_of(&mut panel, opener);
                 }
                 _ => {
-                    let row = ColorRow::Setting { targets: vec![], key: "lightColor".into(), opened: None };
+                    let row = ColorRow::Setting { targets: vec![], steps_undone: 0, key: "lightColor".into(), opened: None };
                     open_for_panel(&mut panel.app(), ColorRequest::new("lightColor", Srgba::rgb(1.0, 1.0, 1.0)), row);
                 }
             }
