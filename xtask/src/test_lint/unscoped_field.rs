@@ -275,7 +275,34 @@ impl Code<'_> {
         let calls = calls_at(m, span.0, span.1).into_iter().filter(|(_, _, method)| !method).map(|(at, name, _)| (at, name));
         let named = locals(m, span).into_iter().chain(calls).filter(|(at, name)| names.contains(name) && !is_set(*at));
         let own_names = named.filter(|(at, name)| binding(m, &self.all, name, *at).is_some_and(|(from, _)| from == own));
-        own_names.map(|(at, name)| (at, at + name.len())).collect()
+        let ends: Vec<_> = names.iter().map(|name| (name, self.replaced_at(name, own, span))).collect();
+        own_names.filter(|(at, name)| ends.iter().any(|&(local, end)| local == name && *at < end)).map(|(at, name)| (at, at + name.len())).collect()
+    }
+
+    /// Finds the first standalone assignment that replaces the value in the binding or starting block.
+    fn replaced_at(&self, name: &str, own: usize, (from, to): Span) -> usize {
+        let m = &self.m;
+        let binding_block = enclosing_open(m, own);
+        let start_block = if m.get(from) == Some(&b'{') { Some(from) } else { enclosing_open(m, from) };
+        words(m, name.as_bytes(), from, to)
+            .into_iter()
+            .find(|&at| {
+                let equals = skip_ws(m, at + name.len());
+                if !is_assignment(m, equals) {
+                    return false;
+                }
+                let Some(block) = enclosing_open(m, at).filter(|&open| m[open] == b'{') else { return false };
+                if Some(block) != binding_block && Some(block) != start_block {
+                    return false;
+                }
+                let (start, end) = statement(m, block + 1, at);
+                first_word(m, start) == at
+                    && m.get(end) == Some(&b';')
+                    && binding(m, &self.all, name, at).is_some_and(|(bound, _)| bound == own)
+                    && !locals(m, (equals + 1, end)).iter().any(|(_, local)| local == name)
+                    && !calls_at(m, equals + 1, end).iter().any(|(_, call, method)| !*method && call == name)
+            })
+            .unwrap_or(to)
     }
 
     /// Whether the code at `at` is in the branch that waits for the edit to end, or follows a guard that returns early.
@@ -393,6 +420,11 @@ impl Code<'_> {
     /// Identifies whether a single test checks for an edit that has ended or is still in progress.
     fn end_test(&self, (from, to): Span) -> Option<bool> {
         let m = &self.m;
+        let mentions = |word: &str| !words(m, word.as_bytes(), from, to).is_empty();
+        let checks_phase = mentions("phase") || mentions("GesturePhase");
+        if checks_phase && (!mentions("Commit") || ["Begin", "Update", "_"].into_iter().any(mentions)) {
+            return None;
+        }
         let (at, name) =
             ENDS.into_iter().flat_map(|name| words(m, name.as_bytes(), from, to).into_iter().map(move |at| (at, name))).min_by_key(|x| x.0)?;
         let (start, _) = receiver(m, at);
@@ -400,7 +432,8 @@ impl Code<'_> {
         let after = if m.get(after) == Some(&b'(') { matching(m, after).map_or(after, |close| close + 1) } else { after };
         let suffix = m.get(after..to).unwrap_or_default().trim_ascii_start();
         let negated = m[from..start.max(from)].trim_ascii_end().ends_with(b"!") || self.in_negation(at, from);
-        Some(!(negated ^ (suffix.starts_with(b".is_none()") || suffix.starts_with(b"!="))))
+        let unequal = if checks_phase { !top_level_at(std::str::from_utf8(&m[from..to]).ok()?, "!=").is_empty() } else { suffix.starts_with(b"!=") };
+        Some(!(negated ^ (suffix.starts_with(b".is_none()") || unequal)))
     }
 
     /// Whether the name is inside a negated group or macro call.
@@ -533,6 +566,13 @@ mod tests {
             "let mut wanted = None;\n    row(ui, |ui, _| wanted = field.show(ui).value());\n    if let Some(v) = wanted { RUN; }",
             "let wanted = row(ui, |ui, _| field.show(ui).value());\n    if let Some(v) = wanted { RUN; }",
             "let wanted = row(ui, |ui, _| {\n        ui.space();\n        field.show(ui).value()\n    });\n    if let Some(v) = wanted { RUN; }",
+            "let mut v = field.show(ui).value(); v = normalize(v); if clicked { RUN; }",
+            "let mut v = field.show(ui).value(); if reset { v = 1.0; } if clicked { RUN; }",
+            "let mut v = field.show(ui).value(); for _ in items { v = 1.0; } if clicked { RUN; }",
+            "let mut v = field.show(ui).value(); let reset = || { v = 1.0; }; if clicked { RUN; }",
+            "let mut v = field.show(ui).value(); let reset = || v = 1.0; if clicked { RUN; }",
+            "let mut v = field.show(ui).value(); if clicked { RUN; } v = 1.0;",
+            "let mut v = field.show(ui).value(); let saved = v; v = 1.0; if let Some(v) = saved { RUN; }",
         ] {
             assert_reported(code);
         }
@@ -544,6 +584,13 @@ mod tests {
             "let edit = field.show(ui).edit; if !edit.ended() { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.events.committed().is_none() && let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if edit.phase() != Some(GesturePhase::Commit) { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.phase() == Some(GesturePhase::Update) { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.phase() != Some(GesturePhase::Update) { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if matches!(edit.phase(), Some(GesturePhase::Commit | GesturePhase::Begin)) {\n    \
+             if let Some(v) = edit.value() { RUN; }\n}",
+            "let edit = field.show(ui).edit; if matches!(edit.events.ended().and(edit.phase()), Some(GesturePhase::Update)) {\n    \
+             if let Some(v) = edit.value() { RUN; }\n}",
+            "let edit = field.show(ui).edit; if matches!(edit.phase(), Some(GesturePhase::Commit) | _) { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.ended() {} else if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if edit.events.committed().is_some() {} else { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.events.committed().is_some() && edit.value().is_none() {} else { RUN; }",
@@ -593,6 +640,7 @@ mod tests {
             "let edit = field.show(ui).edit; if !edit.ended() {} else { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.events.committed().is_none() {} else { if let Some(v) = edit.value() { RUN; } }",
             "let edit = field.show(ui).edit; if edit.phase() != Some(GesturePhase::Commit) {} else { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if Some(GesturePhase::Commit) != edit.phase() { return; } if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if !edit.ended() { return; } if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if !edit.ended() || other { return; } if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if ready && edit.ended() && let Some(v) = edit.value() { RUN; }",
@@ -626,6 +674,9 @@ mod tests {
              if clicked { run(app, \"stroke.set\", json!({})); }\n}",
             // The name gets another value.
             "let v = field.show(ui).value();\n    app.ui.width = v;\n    let v = 1.0;\n    RUN;",
+            "let mut v = field.show(ui).value(); preview(v); v = 1.0; if clicked { RUN; }",
+            "let mut v = None; v = field.show(ui).value(); preview(v); v = 1.0; if clicked { RUN; }",
+            "let mut v = None; if hover { v = field.show(ui).value(); preview(v); v = None; if clicked { RUN; } }",
             "let mut done = field.show(ui).value().is_some();\n    app.ui.done = done;\n    done = run(app, \"stroke.set\", json!({}));",
             "let wide = match kind { Kind::Width => field.show(ui).value(), Kind::Gap => { RUN; None } };\n    app.ui.width = wide;",
             "let wide = field.show(ui).value().map_or(0.0, |v| if v > 1.0 { v } else { 1.0 });\n    app.ui.width = wide;\n    RUN;",

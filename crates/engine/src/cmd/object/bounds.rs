@@ -1312,13 +1312,19 @@ fn size_tolerance(longest: f64) -> f64 {
     (2e-9 * longest.max(1.0)).min(1e-4)
 }
 
-/// `xf`, or the identity when `xf` moves no corner of the box `v` in `frame` farther than [`size_tolerance`]. A size
-/// that the art cannot take is fitted on every request, and the fit of art that it changed before gives the scale 1 and
-/// the same place with a rounding error. A transform that flattens the box or turns it over always stays.
+/// Returns the identity when `xf` preserves the corners and side lengths of `v` in `frame` within [`size_tolerance`].
+/// Returns `xf` for any larger change or for a transform that flattens the box or turns it over.
 fn settled(xf: Affine, frame: OrientedBox, v: Rect) -> Affine {
-    let tolerance = size_tolerance(v.width().max(v.height()));
+    let (width, height) = (v.width(), v.height());
+    let tolerance = size_tolerance(width.max(height));
     let stays = OrientedBox { rect: v, ..frame }.corners().iter().all(|&corner| (xf * corner - corner).hypot() <= tolerance);
-    if stays && xf.determinant() > 0.0 { Affine::IDENTITY } else { xf }
+    let linear = xf.with_translation(Vec2::ZERO);
+    let to_doc = frame.to_doc();
+    let sides_stay = [Point::new(width, 0.0), Point::new(0.0, height)]
+        .into_iter()
+        .map(|side| to_doc * side)
+        .all(|side| ((linear * side).to_vec2().hypot() - side.to_vec2().hypot()).abs() <= tolerance);
+    if stays && sides_stay && xf.determinant() > 0.0 { Affine::IDENTITY } else { xf }
 }
 
 /// The area text that a direct transform can reshape.
@@ -2029,8 +2035,7 @@ mod tests {
         }
     }
 
-    /// A transform that leaves the corners of the box in place but for rounding is none. A move, a scale or a flip that
-    /// moves a corner stays as it is, in a box at any angle.
+    /// A transform counts when it moves a corner or changes a side length beyond the tolerance, or when it flips the box.
     #[test]
     fn a_fit_that_leaves_the_box_in_place_is_no_transform() {
         let v = Rect::new(0.0, 0.0, 100.0, 50.0);
@@ -2046,6 +2051,13 @@ mod tests {
                 let want = if stays { Affine::IDENTITY } else { xf };
                 assert_eq!(settled(xf, frame, v), want, "{xf:?} at {angle}°");
             }
+        }
+        let wide = Rect::new(-50_000.0, -25.0, 50_000.0, 25.0);
+        for (angle, change, stays) in [(0.0, 0.00015, false), (31.0, 0.00015, false), (31.0, 0.000075, true)] {
+            let frame = OrientedBox { angle, rect: wide };
+            let xf = frame.conjugate(Affine::scale_non_uniform(1.0 + change / wide.width(), 1.0));
+            let want = if stays { Affine::IDENTITY } else { xf };
+            assert_eq!(settled(xf, frame, wide), want, "width change {change} at {angle}°");
         }
         // A long side hides no change of the short one, and a flip always counts.
         let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.01), Rect::new(0.0, 0.0, 1e5, 4e-5));

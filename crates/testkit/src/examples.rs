@@ -85,8 +85,9 @@ fn described(doc: &str, files: &[&str], ids: &[u64]) -> Vec<Value> {
     let mut out = vec![json!({})];
     while let Ok((body, after)) = object_body(rest) {
         described_object(body, files, ids, &mut out);
-        let Some(next) = after.trim_start().strip_prefix("or ") else { break };
-        rest = next.trim_start();
+        let after = after.trim_start();
+        let Some(next) = after.strip_prefix("or ").or_else(|| after.strip_prefix("| ")) else { break };
+        rest = next;
     }
     let mut seen = HashSet::new();
     out.retain(|params| seen.insert(params.to_string()));
@@ -240,6 +241,10 @@ mod tests {
         assert_eq!(
             described("{start: [x, y], end: [x, y]} or {rect: [x, y, w, h] | trim}", &[], &[]),
             [json!({}), json!({"start": [60, 60], "end": [190, 145]}), json!({"rect": [60, 60, 130, 85]})],
+        );
+        assert_eq!(
+            described("{index, pos: pt} | {dx?: pt, dy?: pt} or {copy: bool} → {moved} | {ignored: pt}", &[], &[]),
+            [json!({}), json!({"index": 0, "pos": 40}), json!({"dx": 40}), json!({"dy": 40}), json!({"copy": true}), json!({"copy": false})],
         );
     }
 
