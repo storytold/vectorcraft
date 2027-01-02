@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Slice"],
             None,
-            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group (in isolation mode the outermost such group inside the isolated object, or else the object), for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects and those on a template layer are not selected; in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
+            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for an object in a group with its crop marks that group (in isolation mode the outermost such group inside the isolated object, or else the object), for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); hidden and locked objects and those on a template layer are not selected, except that a targeted layer has its art selected even when it is a template layer or is in one (not the art of template sublayers in it); in isolation mode a layer that is not inside the isolated layer is not targeted, and neither art outside the isolated object nor an isolated group itself is selected → {ids}",
             slices_targeted,
             release
         ),
@@ -402,9 +402,11 @@ fn released_object(d: &Document, isolation: Option<NodeId>, id: NodeId) -> NodeI
 }
 
 /// Select the released objects `ids`: a layer released alone is targeted, and one released with
-/// others has its art selected. Hidden and locked objects are left out. In isolation mode a layer
-/// that is not inside the isolated object is not targeted, and what the isolation leaves out, the
-/// isolated group itself included, is not selected.
+/// others has its art selected. Hidden and locked objects are left out, and so are those on a
+/// template layer, except that a targeted layer has its art selected even when it is a template or
+/// is in one (not the art of template sublayers in it). In isolation mode a layer that is not inside
+/// the isolated object is not targeted, and what the isolation leaves out, the isolated group itself
+/// included, is not selected.
 fn select_released(d: &Document, sel: &mut vectorcraft_doc::Selection, isolation: Option<NodeId>, ids: &[NodeId]) {
     let is_layer = |id: NodeId| d.node(id).is_some_and(Node::is_layer);
     match ids {

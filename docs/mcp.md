@@ -7207,8 +7207,8 @@ through `$`:
   layer above every top-level layer; on a layer it runs `layer.newSublayer` and makes a sublayer on top of that
   layer's contents. The new layer becomes the current one. `removeAll()` runs `layer.delete`; on the document's
   layers it throws, since a document keeps at least one layer. `removeAll()` and a layer's `remove()` throw `cannot
-  delete objects on a locked artboard` and delete nothing when a layer they would delete has art on one, hidden art too; guides, and new art there that is still
-  selected, don't count. Assigning a layer to `activeLayer` runs
+  delete objects on a locked artboard` and delete nothing when a layer they would delete has art on one, hidden art too; an object in a group, a guide too, counts as
+  its outermost group does; guides outside groups, and new art there that is still selected, don't count. Assigning a layer to `activeLayer` runs
   `layer.setCurrent`. A `Layer` (https://ai-scripting.docsforadobe.dev/jsobjref/Layer/) has `typename`, `name`,
   `visible`, `locked`, `printable`, `preview`, `dimPlacedImages`, `opacity` (0 to 100), `color`, `parent`,
   `layers`, `pageItems`, `groupItems`, `compoundPathItems`, `pathItems`, `symbolItems`, `placedItems`,
@@ -25567,7 +25567,9 @@ one. `object.slice.move` moves the layer's visible, unlocked art, without the pa
 is on; one in a group moves with its group. `object.slice.release` of one visible, unlocked layer leaves the layer
 targeted. In isolation mode a layer that is not inside the isolated layer is not targeted: only its visible, unlocked art
 inside the isolated layer ends up selected, and nothing does when a group is isolated. A released object that is hidden,
-locked, on a template layer or outside the isolated object is not selected, and neither is the isolated group itself. The slice of a symbol
+locked, on a template layer or outside the isolated object is not selected, and neither is the isolated group itself.
+A layer that is released alone and targeted has its art selected even when it is a template layer or is in one; the
+art of template sublayers in it is not selected. The slice of a symbol
 instance, or of a layer that holds one, covers the symbol's art.
 
 The slice of an object inside another object covers the object as that one draws it, which is VectorCraft's own rule. A

@@ -2760,6 +2760,43 @@ fn layers_with_art_on_a_locked_artboard_stay() {
     assert_eq!(out, vec![json!(1)]);
 }
 
+/// A guide on a locked artboard keeps its layer from `remove()` and `removeAll()` only when it is in
+/// a group, which counts with the bounds of its guides.
+#[test]
+fn layers_with_a_grouped_guide_on_a_locked_artboard_stay() {
+    let (mut s, _, _) = doc();
+    for (name, grouped) in [("Loose", false), ("Grouped", true)] {
+        let layer = s.execute("layer.new", &json!({"name": name, "top": true})).unwrap()["id"].clone();
+        for sublayer in [false, true] {
+            if sublayer {
+                s.execute("layer.newSublayer", &json!({"parent": layer})).unwrap();
+            }
+            let guide = rect(&mut s, 200.0, 200.0, 30.0, 30.0);
+            s.execute("view.guides.make", &json!({})).unwrap();
+            if grouped {
+                // Only the guide of the group lies on the artboard.
+                let off = rect(&mut s, 1000.0, 200.0, 30.0, 30.0);
+                s.execute("select.set", &json!({"ids": [guide.0, off.0]})).unwrap();
+                s.execute("object.group", &json!({})).unwrap();
+            }
+        }
+    }
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let steps = undo_steps(&s);
+    for call in ["remove()", "layers.removeAll()"] {
+        let e = failure(&mut s, &format!("app.activeDocument.layers.getByName('Grouped').{call};"));
+        assert!(e.contains("cannot delete objects on a locked artboard"), "{call}: {e}");
+    }
+    assert_eq!(undo_steps(&s), steps);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, l = d.layers.getByName('Loose'); l.layers.removeAll(); vc.log(l.layers.length);\
+         l.remove(); vc.log([d.layers.length, d.layers[0].name, d.layers[0].layers.length]);",
+    );
+    assert_eq!(out, vec![json!(0), json!([2, "Grouped", 1])]);
+}
+
 /// The `removeAll()` of a layer's or group's collections, and of `groupItems` and
 /// `compoundPathItems`, refuses art on a locked artboard as the document's `pageItems.removeAll()`
 /// does, and deletes nothing.
