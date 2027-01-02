@@ -4014,7 +4014,7 @@ impl Drop for OnDeepStack {
 /// Runs the work of an export of `doc` on a deep stack when `doc` draws deeper than a small stack is
 /// sized for ([`vectorcraft_doc::depth::draws_past_max_depth`]): the recursion of such a document needs the
 /// room of a thread of its own. Any other document runs where it is asked for, as it always has.
-fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+pub(super) fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
     let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
     on_deep_stack_if(deep, work)
 }

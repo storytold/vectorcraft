@@ -320,8 +320,19 @@ fn can_draw_image(n: &Node) -> bool {
         })
 }
 
-/// How deep symbols may sit in one another's art (deeper instances are left out).
-pub(super) const MAX_SYMBOL_NEST: u32 = 8;
+/// How deep symbols may sit in one another's art. Deeper instances are left out, with a warning
+/// ([`NESTED_SYMBOLS`]). Each level adds three elements inside one another, such as a `<use>`, its
+/// `<symbol>` and a group, or more with filters and masks. SVG import refuses a file with more than
+/// [`crate::import::MAX_ELEMENT_DEPTH`], which is lower in the web app, and so is this. The text and the
+/// objects of the copies have limits of their own ([`MAX_SYMBOL_TEXT`]).
+const MAX_SYMBOL_NEST: u32 = if cfg!(target_arch = "wasm32") { 8 } else { 48 };
+
+/// What an export leaves out past [`MAX_SYMBOL_NEST`].
+const NESTED_SYMBOLS: &str = "symbols nested too deep in one another are left out";
+
+/// How deep inline graphics may sit in the type of one another's art. The canvas draws fewer of them
+/// ([`vectorcraft_doc::MAX_INLINE_DEPTH`]).
+pub(super) const MAX_INLINE_NEST: u32 = 8;
 
 /// How many symbol defs an export writes for a size or turn of their own because the symbol holds a
 /// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
@@ -732,14 +743,17 @@ fn brushed(n: &Node) -> bool {
 
 /// Whether symbol art `art`, which the instances around it place by `xf`, must be placed before it
 /// is written, as the canvas places all symbol art: a brush then follows the placed path at its
-/// own size, and a contour gradient's image keeps its falloff.
+/// own size, a contour gradient's image keeps its falloff, and the effects and stroke weights in a
+/// placed document have the size that its whole placement gives them.
 fn placed_first(art: &Node, xf: Affine) -> bool {
-    let holds_brush = || {
+    let follows_placement = || {
         let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found = found || brushed(n));
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            found = found || matches!(n.kind, NodeKind::PlacedDocument(_)) || brushed(n);
+        });
         found
     };
-    (!Reuse::RIGID.allows(xf) && contour_art(art)) || (!Reuse::MOVES.allows(xf) && holds_brush())
+    (!Reuse::RIGID.allows(xf) && contour_art(art)) || (!Reuse::MOVES.allows(xf) && follows_placement())
 }
 
 /// The editable path marker for the first element that `allowed` lets carry it.
@@ -1897,8 +1911,9 @@ impl Writer<'_> {
 
     /// An object with an opacity mask: `<g mask="url(#…)">` around the unmasked object. The mask
     /// art goes in `<defs>`; no-clip adds a white backdrop and invert a colour-inverting filter.
-    /// `isolated`: `n` has nothing below it ([`Writer::wrapped`]).
-    fn masked(&mut self, n: &Node, m: &OpacityMask, isolated: bool) {
+    /// `isolated`: `n` has nothing below it ([`Writer::wrapped`]), and `on_import`: it does once the file
+    /// is imported ([`Writer::blends_on_import`]).
+    fn masked(&mut self, n: &Node, m: &OpacityMask, isolated: bool, on_import: bool) {
         if self.tiny() {
             self.warn(TINY_MASKS);
             let mut bare = n.clone();
@@ -1924,7 +1939,9 @@ impl Writer<'_> {
         self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
-        self.wrapped = true;
+        // Import lets the blend modes in an object with a mask through to the art below it ([`MIXES`]).
+        let has_art_below = on_import || !(isolated || self.over_nothing());
+        (self.wrapped, self.blends_on_import) = (true, mixes && has_art_below);
         self.node_body(&bare);
         self.depth -= 1;
         self.line("</g>");
@@ -3013,8 +3030,14 @@ impl Writer<'_> {
     /// would look different: an element that blends over others and is partly transparent, or one that
     /// blends under an element that hides it, when its blend mode can't go on its mask's group or it
     /// shares a mask with others.
-    fn blending_knockout(&mut self, n: &Node, children: &[Arc<Node>], wrapped: bool) -> Option<BlendingKnockout> {
-        let isolated = wrapped || n.isolate || n.opacity < 1.0 || n.blend != BlendMode::Normal || self.over_nothing();
+    ///
+    /// `on_import`: once the file is imported, the elements blend with what the group around `n` isolates
+    /// them from ([`Writer::blends_on_import`]). The group then only needs this where import can't make it
+    /// again from the marks on its elements ([`Self::marks_restore`]): import keeps the isolation of an
+    /// unmarked group.
+    fn blending_knockout(&mut self, n: &Node, children: &[Arc<Node>], wrapped: bool, on_import: bool) -> Option<BlendingKnockout> {
+        let isolated = !on_import && (wrapped || n.isolate || self.over_nothing());
+        let isolated = isolated || n.opacity < 1.0 || n.blend != BlendMode::Normal;
         if isolated || !n.knocks_out(self.knockout) || self.tiny() || !self.blends_in(n).written {
             return None;
         }
@@ -3029,6 +3052,9 @@ impl Writer<'_> {
         let inside = |c: &Arc<Node>| !c.isolate && (self.blends_of(c).written || self.holds_blend(&[c]));
         let blends: Vec<bool> = elements.iter().map(|c| !c.is_guide() && (c.blend != BlendMode::Normal || inside(c))).collect();
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        if on_import && self.marks_restore(n, &all) {
+            return None;
+        }
         let opacities = self.knockout_opacities(&all);
         let plan = self.knockout_plan(&all, &blends, opacities)?;
         let enclosing = std::mem::replace(&mut self.knockout, true);
@@ -3049,6 +3075,14 @@ impl Writer<'_> {
         }
         self.knockout = enclosing;
         fits.then_some(BlendingKnockout { plan, lifted })
+    }
+
+    /// Whether import makes knockout group `n` again from the marks on its elements `all`
+    /// ([`Self::mark_knockout`]) when its elements are written as an isolated group's. One that knocks out
+    /// only because an unmarked group around it does has no marks unless an element over another blends.
+    fn marks_restore(&self, n: &Node, all: &[&Node]) -> bool {
+        let unmarked = n.knockout == Knockout::Neutral && !self.knockout_restores && !all.get(1..).is_some_and(|above| self.holds_blend(above));
+        !unmarked && self.restores_elements(all)
     }
 
     /// Writes `n` when it is a mesh-warped image whose pieces all blend in one way
@@ -3894,7 +3928,9 @@ impl Writer<'_> {
         }
         // What paints nothing beside the one member a group paints leaves `wrapped` to that one
         // ([`sole_member`]).
-        let kept = paints_nothing(n).then_some(self.wrapped);
+        let kept = paints_nothing(n).then_some((self.wrapped, self.blends_on_import));
+        // What is in an isolated object blends with nothing around it, in the file and on import.
+        self.blends_on_import &= !n.isolate && n.opacity >= 1.0 && n.blend == BlendMode::Normal;
         let (hidden, lowest) = (self.hidden, self.lowest);
         self.hidden |= !n.visible || n.is_guide() || n.opacity <= 0.0;
         let layer = usize::from(n.is_layer());
@@ -3914,7 +3950,7 @@ impl Writer<'_> {
         self.layer_nest -= layer;
         (self.hidden, self.lowest) = (hidden, lowest);
         if let Some(kept) = kept {
-            self.wrapped = kept;
+            (self.wrapped, self.blends_on_import) = kept;
         }
     }
 
@@ -4065,9 +4101,10 @@ impl Writer<'_> {
     }
 
     /// Group or layer `n` of `children`, which doesn't clip them. `isolated`: it has nothing below it
-    /// ([`Writer::wrapped`]).
-    fn unclipped_group(&mut self, n: &Node, children: &[Arc<Node>], isolated: bool) {
-        let blending = self.blending_knockout(n, children, isolated);
+    /// ([`Writer::wrapped`]). `on_import`: what it blends with is back once the file is imported
+    /// ([`Writer::blends_on_import`]).
+    fn unclipped_group(&mut self, n: &Node, children: &[Arc<Node>], isolated: bool, on_import: bool) {
+        let blending = self.blending_knockout(n, children, isolated, on_import);
         if blending.is_none() {
             self.warn_lost_blends(n, isolated);
         }
@@ -4077,7 +4114,8 @@ impl Writer<'_> {
         let a = self.attrs(&props);
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
-        self.wrapped = member_over_nothing(n, isolated, &self.clip_regions);
+        self.wrapped = blending.is_none() && member_over_nothing(n, isolated, &self.clip_regions);
+        self.blends_on_import = self.wrapped && on_import && !n.knocks_out(self.knockout);
         // The elements of a knockout group don't blend with each other.
         self.lowest &= blending.is_some() || sole_member(n, &self.clip_regions).is_some();
         // A group's pieces can share its source id, as a type frame does with its effects wrapper.
@@ -4086,7 +4124,7 @@ impl Writer<'_> {
         if shared_id {
             self.identified_elsewhere.remove(&n.id);
         }
-        self.wrapped = false;
+        (self.wrapped, self.blends_on_import) = (false, false);
         self.depth -= 1;
         self.line("</g>");
     }
@@ -4180,6 +4218,7 @@ impl Writer<'_> {
 
     fn write_node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
+        let on_import = std::mem::take(&mut self.blends_on_import);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.
         if !(n.visible || self.opts.hidden_layers) {
@@ -4193,7 +4232,7 @@ impl Writer<'_> {
         if let Some(m) = n.extras().mask.as_deref()
             && !m.disabled
         {
-            return self.masked(n, m, isolated);
+            return self.masked(n, m, isolated, on_import);
         }
         if has_raster(&n.appearance.effects) {
             return self.filtered(n, isolated);
@@ -4210,7 +4249,7 @@ impl Writer<'_> {
         match &n.kind {
             NodeKind::Layer { template: true, .. } => {}
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                self.unclipped_group(n, children, isolated);
+                self.unclipped_group(n, children, isolated, on_import);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
@@ -4303,6 +4342,7 @@ impl Writer<'_> {
                 let inline = std::mem::take(&mut self.inline_graphic);
                 let Some(sym) = self.symbol_lookup.symbol(symbol) else { return };
                 if self.symbol_nest > MAX_SYMBOL_NEST {
+                    self.warn(NESTED_SYMBOLS);
                     return;
                 }
                 // Whether the symbol's art has nothing below it.
@@ -4338,9 +4378,9 @@ impl Writer<'_> {
                         self.depth += 1;
                         let knockout = std::mem::take(&mut self.knockout);
                         self.symbol_nest += 1;
-                        self.wrapped = isolated;
+                        (self.wrapped, self.blends_on_import) = (isolated, on_import);
                         self.node(&art);
-                        self.wrapped = false;
+                        (self.wrapped, self.blends_on_import) = (false, false);
                         self.symbol_nest -= 1;
                         self.knockout = knockout;
                         self.depth -= 1;
@@ -4398,9 +4438,9 @@ impl Writer<'_> {
                     // The symbol's art is the instance's own picture, outside any knockout around it.
                     let knockout = std::mem::take(&mut self.knockout);
                     self.symbol_nest += 1;
-                    self.wrapped = isolated;
+                    (self.wrapped, self.blends_on_import) = (isolated, on_import);
                     self.node(&art);
-                    self.wrapped = false;
+                    (self.wrapped, self.blends_on_import) = (false, false);
                     self.symbol_nest -= 1;
                     self.knockout = knockout;
                     self.depth -= 1;
@@ -4427,7 +4467,7 @@ impl Writer<'_> {
                     g.knockout = vectorcraft_doc::live::group_knockout(n, self.knockout);
                 }
                 g.stand_in_for(n);
-                self.wrapped = isolated;
+                (self.wrapped, self.blends_on_import) = (isolated, on_import);
                 match self.links.passed.take() {
                     Some(url) => self.linked(&g, &url, false),
                     None => self.node_body(&g),
@@ -4988,6 +5028,30 @@ mod path_format_tests {
             let mask = &art.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
             let x = if in_graph { 0.0 } else { -40.0 };
             assert_eq!(mask.geometric_bounds(), Some(Rect::new(x, 0.0, x + 10.0, 10.0)), "in a graph {in_graph}");
+        }
+    }
+
+    /// Symbols in one another's art are written down to [`MAX_SYMBOL_NEST`], with `<use>` and as copies,
+    /// which a scaled instance around a stroke needs. An export without the innermost art says so.
+    #[test]
+    fn symbols_nested_up_to_the_limit_are_written_and_deeper_ones_reported() {
+        let limit = MAX_SYMBOL_NEST as usize + 1;
+        for (scale, levels) in [(1.0, 9), (1.0, 10), (1.0, limit), (1.0, limit + 1), (1.1, 10), (1.1, 40)] {
+            let written = levels <= limit;
+            let mut doc = Document::new(100.0, 100.0);
+            let look = Appearance::basic(Paint::solid(Color::rgb8(18, 171, 52)), Paint::solid(Color::BLACK), 2.0);
+            let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look);
+            for level in 0..levels {
+                let symbol = format!("Level {level}");
+                doc.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+                art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Affine::scale(scale) });
+            }
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), usize::MAX, art).unwrap();
+            let (svg, warnings) = vectorcraft_doc::depth::with_deep_stack(|| crate::export_with_report(&doc, &crate::ExportOptions::default()));
+            assert_eq!(svg.contains("#12ab34"), written, "{levels} levels at {scale}: {svg}");
+            let want: &[&str] = if written { &[] } else { &[NESTED_SYMBOLS] };
+            assert_eq!(warnings, want, "{levels} levels at {scale}");
         }
     }
 

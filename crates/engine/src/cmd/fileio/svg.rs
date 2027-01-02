@@ -295,12 +295,21 @@ fn baked_as_written(doc: &Document, opts: &ExportOptions) -> Document {
 }
 
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
-/// link to and the writer's warnings.
+/// link to and the writer's warnings. A deeply nested document gets the room that its recursion needs
+/// ([`crate::cmd::rasterfx::on_deep_stack`]).
 pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>) -> Result<Encoded, String> {
     use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_raster_lobe_fallbacks};
 
-    let encode = || encode_flattening(doc, p, compressed, base, crate::cmd::rasterfx::flatten_pixel_effects_for);
-    if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
+    let encode = |base: LinkBase<'_>| {
+        let encode = || encode_flattening(doc, p, compressed, base, crate::cmd::rasterfx::flatten_pixel_effects_for);
+        if trims_inner_lobes() { with_raster_lobe_fallbacks(encode) } else { encode() }
+    };
+    // The search for alternate paths of a placed document stays on the thread that started it.
+    if base.alternate.is_some() {
+        return encode(base);
+    }
+    let LinkBase { doc: file, relative, .. } = base;
+    crate::cmd::rasterfx::on_deep_stack(doc, || encode(LinkBase { doc: file, relative, alternate: None }))
 }
 
 /// Encode SVG files with prepared raster effects and warnings for the artwork they contain.

@@ -2,7 +2,7 @@ use super::drawn::{DrawnPlace, DrawnSearch};
 use super::filter_box::{instance_brush_box, raster_paint_box, type_brush_box, with_live_brush_art, without_template_layers};
 use super::glow::inner_glow_filter;
 use super::nodes::{
-    MASK, MAX_SYMBOL_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
+    MASK, MAX_INLINE_NEST, UNDECODED, doc_path, holds_warp_pieces, keeps_page_axes, node_appearances, paints_nothing, preserves_stroke_width,
 };
 use super::outlined::{EffectGroup, ListedFx};
 use super::output::sanitize_id;
@@ -862,7 +862,7 @@ impl<'a> Writer<'a> {
             // and some others that way (see [`Self::text_node`]).
             type_outlines: true,
             type_strokes: TypeStrokes::InType,
-            inline_depth: MAX_SYMBOL_NEST,
+            inline_depth: MAX_INLINE_NEST,
             clear: true,
             trimmed_outlines: true,
             clipped_strokes: true,
@@ -1747,7 +1747,7 @@ impl<'a> Writer<'a> {
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
-        self.wrapped = isolated || isolates;
+        (self.wrapped, self.blends_on_import) = (isolated || isolates, isolates);
         self.node_body(&inner);
         if let Some(context) = enclosing_filter {
             self.filter_context = context;

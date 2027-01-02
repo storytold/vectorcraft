@@ -281,6 +281,7 @@ fn write(
         knockout_levels: 0,
         knockout_through: false,
         wrapped: false,
+        blends_on_import: false,
         hidden: false,
         lowest: false,
         definition_blends: None,
@@ -332,6 +333,7 @@ fn write(
         symbol_text: 0,
         symbol_objects: 0,
         inline_graphic: None,
+        inline_nest: 0,
         fonts: Vec::new(),
         font_places: HashMap::new(),
         layout_fonts: Default::default(),
@@ -833,6 +835,10 @@ struct Writer<'a> {
     /// Whether a group that SVG isolates, such as a `<g mask>`, was opened only for the object
     /// written next, which then has nothing below it. [`Writer::node_body`] takes it.
     wrapped: bool,
+    /// Set with [`Writer::wrapped`]: whether the object written next blends again once the file is
+    /// imported, with the art below the group or with a shadow that the group's filter draws. SVG alone
+    /// isolates it then. [`Writer::node_body`] takes it.
+    blends_on_import: bool,
     /// Whether the object being written is hidden, a guide or at 0% opacity, or in one that is. The art of a shared
     /// definition starts as visible ([`Writer::shared_art`]).
     hidden: bool,
@@ -960,6 +966,9 @@ struct Writer<'a> {
     /// this ([`vectorcraft_doc::InlinePlacement::stroke_scale`]). Its symbol's 9-slice guides do not
     /// apply, as on the canvas.
     inline_graphic: Option<f64>,
+    /// Inline graphics being written in the type of one another's art, at most
+    /// [`nodes::MAX_INLINE_NEST`].
+    inline_nest: u32,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
     /// Where each face and description is in [`Self::fonts`].

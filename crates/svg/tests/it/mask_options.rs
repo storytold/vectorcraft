@@ -613,6 +613,47 @@ fn a_masked_or_shadowed_knockout_group_keeps_its_isolation_setting() {
     }
 }
 
+/// The elements of a knockout group blend with the group's shadow, also in a group set to isolate
+/// blending, and those of a masked one with the art below the group. They still do when the file is opened
+/// again and an outside stroke keeps import from making the knockout group again from its marks.
+#[test]
+fn a_knockout_group_that_stays_in_masks_blends_with_its_shadow_as_on_the_canvas() {
+    let over_backdrop = [0, 157, 39];
+    for (case, isolate, overlap) in [
+        ("shadow", false, [0; 3]),
+        ("shadow", true, [0; 3]),
+        ("shadow of the group around it", false, [0; 3]),
+        ("mask", false, over_backdrop),
+        ("mask", true, [0, 200, 200]),
+    ] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = blending_pair(&mut d);
+        let look = Appearance::basic(Paint::solid(Color::rgb8(0, 200, 200)), Paint::solid(Color::BLACK), 4.0);
+        children[1].appearance = look.into();
+        children[1].appearance.stroke_mut().unwrap().align = StrokeAlign::Outside;
+        let mut group = knockout_group(&mut d, children);
+        group.isolate = isolate;
+        if case == "mask" {
+            let mut art = glass(&mut d, 0.0, [255; 3]);
+            art.opacity = 1.0;
+            group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        } else {
+            if case != "shadow" {
+                group = Node::group(d.alloc_id(), vec![group.into()]);
+            }
+            let params = serde_json::json!({"x": 15, "y": 15, "blur": 0, "opacity": 100});
+            group.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        let d = page(d, group);
+        let canvas = render_artboard(&d).over_white(50, 50);
+        let near = canvas.iter().zip(overlap).filter(|(c, want)| c.abs_diff(*want) <= 3).count();
+        assert_eq!(near, 3, "{case}, isolate {isolate}: the canvas shows {canvas:?}");
+        let svg = export(&d, &ExportOptions::default());
+        let (back, _) = import_with_report(&svg).unwrap();
+        assert_same_picture(&d, &back, &svg);
+    }
+}
+
 /// A path that paints nothing keeps its blend mode in the file, where import looks for blend modes: a
 /// translucent or masked group with one comes back with its own setting to isolate blending, and a
 /// knockout group with one is isolated in the file only when it has that setting.

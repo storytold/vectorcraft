@@ -1,4 +1,4 @@
-use super::nodes::OutlineScale;
+use super::nodes::{MAX_INLINE_NEST, OutlineScale};
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeMap, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, ImageTag,
@@ -393,7 +393,9 @@ impl Writer<'_> {
         (bare.opacity, bare.blend, bare.isolate) = (fade, BlendMode::Normal, false);
         let anonymous = std::mem::replace(&mut self.anonymous, true);
         chars(self, &bare);
-        for ig in &lay.inlines {
+        let inlines = if self.inline_nest < MAX_INLINE_NEST { &lay.inlines[..] } else { &[] };
+        self.inline_nest += 1;
+        for ig in inlines {
             let Some(art) = t.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { continue };
             let placement = doc.inline_placement(&art.symbol, t.xf * ig.xf);
             let inst = Node::new(NodeId(u64::MAX), NodeKind::SymbolInstance { symbol: art.symbol.clone(), xf: placement.xf });
@@ -401,6 +403,7 @@ impl Writer<'_> {
             self.node(&inst);
             self.inline_graphic = inline;
         }
+        self.inline_nest -= 1;
         glyphs(self, above);
         self.anonymous = anonymous;
         self.depth -= 1;

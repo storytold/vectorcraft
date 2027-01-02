@@ -10176,6 +10176,11 @@ a plain group with masks, so that its elements blend with the art below it, when
 - the masks stay within the limits above on elements, shapes and nesting, and none has to go around several elements of
   which one blends.
 
+A knockout group without its mark is written this way too inside the filter of a raster effect, such as a drop shadow, or
+inside an opacity mask. When the file is opened, its elements then blend with the group's shadow, also with Isolate
+Blending on, or with the art below the masked group when Isolate Blending is off. SVG viewers isolate such a group, and
+the export reports the blend modes that they lose.
+
 An object with an opacity mask has its blend mode written on the mask's group. When that is Normal and the object isn't
 isolated, the group gets the blend mode of the only fill or stroke that a path or compound path paints, if neither the
 object nor that fill or stroke has a visible effect. For a group, it gets the one of the only member that the group paints, or the one found
@@ -17875,6 +17880,10 @@ For SVG saves, Show Code and Show in Browser use the output units resolved by th
 
 SVG and SVGZ export preserve the sides of an uneven width profile when a symbol instance is mirrored.
 An instance whose stroke needs this correction is written as its own art so SVG viewers draw it as on the canvas.
+So is a scaled, turned or mirrored instance whose symbol holds a placed document, so that the document's effects and
+stroke weights have the size that they have on the canvas.
+SVG and SVGZ export write symbols nested up to 49 deep in one another (9 in the web app, which opens less deeply
+nested files), with a warning when deeper ones are left out.
 
 After an SVG or SVGZ file opens with a warning about something the document left out or changed (an image, a color, a
 linked file that wasn't found, a script, a filter, editing or variable data…), a save or export to its own path needs
