@@ -243,24 +243,10 @@ impl App {
         BEACON.enter(stage);
     }
 
-    /// Keeps recovery copies of the unsaved changes when Windows has said that the session or the app
-    /// ends → whether the app closes now.
-    #[cfg(windows)]
-    fn session_ended(&mut self, ctx: &egui::Context) -> bool {
-        use super::windows_session_end::{Ends, take};
-        let Some(ends) = take() else { return false };
-        self.app.session_ends(ends == Ends::Session);
-        let closes = self.app.quits();
-        if closes {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        closes
-    }
-
     fn logic_frame(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frames = ctx.cumulative_frame_nr();
         #[cfg(windows)]
-        if self.session_ended(ctx) {
+        if super::windows_session_end::in_frame(&mut self.app, ctx) {
             return;
         }
         if let Some(why) = self.graphics_loss.take() {

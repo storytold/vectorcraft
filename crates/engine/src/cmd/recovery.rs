@@ -1411,16 +1411,20 @@ static WRITES: Mutex<()> = Mutex::new(());
 const TURN_POLL: Duration = Duration::from_millis(5);
 
 /// The turn to write ([`WRITES`]), or an error when another writer still has it after about `wait`.
-fn turn_within(wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
-    let mut waited = Duration::ZERO;
+fn turn_within(mut wait: Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
+    turn_from(&mut wait)
+}
+
+/// [`turn_within`], which takes the time that it waited off `left`. With nothing left it takes a turn that is free.
+fn turn_from(left: &mut Duration) -> std::result::Result<MutexGuard<'static, ()>, String> {
     loop {
         match WRITES.try_lock() {
             Ok(turn) => return Ok(turn),
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
-            Err(TryLockError::WouldBlock) if waited >= wait => return Err("an earlier recovery copy is still being written".into()),
+            Err(TryLockError::WouldBlock) if left.is_zero() => return Err("an earlier recovery copy is still being written".into()),
             Err(TryLockError::WouldBlock) => {
                 std::thread::sleep(TURN_POLL);
-                waited += TURN_POLL;
+                *left = left.saturating_sub(TURN_POLL);
             }
         }
     }
@@ -1979,16 +1983,17 @@ pub(crate) fn save_copies(s: &mut Session) -> Result<()> {
 }
 
 /// Writes a copy of every document that needs one now, for an app that is about to close: a copy that
-/// another thread is writing holds it for about `wait` at most, and then this is an error. A copy that
-/// can't be written leaves the other documents theirs, and the first such error comes back.
-pub fn save_within(s: &mut Session, wait: Duration) -> std::result::Result<(), String> {
+/// another thread is writing holds it for about `left` at most, and then this is an error. All its waits
+/// together take their time off `left`, so that several calls can share one limit. A copy that can't be
+/// written leaves the other documents theirs, and the first such error comes back.
+pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<(), String> {
     let store = store(s).ok_or("no recovery store")?;
     // Nothing is asked of a store that does not answer the other writer.
-    drop(turn_within(wait)?);
+    drop(turn_from(left)?);
     let (jobs, _) = jobs(s, &store).map_err(|e| e.to_string())?;
     let (mut result, mut held) = (Ok(()), false);
     for job in jobs {
-        let written = job.write_in(|| turn_within(wait).inspect_err(|_| held = true));
+        let written = job.write_in(|| turn_from(left).inspect_err(|_| held = true));
         if held {
             return written.map(|_| ());
         }

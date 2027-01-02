@@ -573,7 +573,9 @@ mod tests {
         let later = std::thread::spawn({
             let (path, file) = (path.clone(), file.clone());
             move || {
-                let waits = move || drop(waits.send(()));
+                let waits = move || {
+                    let _ = waits.send(());
+                };
                 matches!(start_in_turn(&path, PATIENT, false, false, &[file], &[], waits), Start::Forwarded)
             }
         });

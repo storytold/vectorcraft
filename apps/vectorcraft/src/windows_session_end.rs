@@ -6,8 +6,8 @@
 //! default answer, and asks nothing. Once the session ends, the process can be stopped as soon as the
 //! window has returned from `WM_ENDSESSION`. The window procedure here therefore runs a frame of the
 //! app before it returns, and that frame writes the recovery copies
-//! ([`VectorcraftApp::session_ends`](vectorcraft_ui_egui::VectorcraftApp::session_ends)). When the
-//! sign-out is canceled, the message says so and the app goes on.
+//! ([`VectorcraftApp::session_ends`]). When the sign-out is canceled, the message says so and the app
+//! goes on.
 //!
 //! Windows calls the window procedure directly for these messages. They are never in the thread's
 //! message queue, so a hook on the event loop's messages does not see them.
@@ -15,6 +15,8 @@
 //! Window procedures have no safe API, hence the scoped `unsafe_code` allowance in `window`.
 
 use std::cell::Cell;
+
+use vectorcraft_ui_egui::VectorcraftApp;
 
 /// `WM_ENDSESSION` (`winuser.h`): whether the session ends (`wParam`) and why (`lParam`).
 const WM_ENDSESSION: u32 = 0x0016;
@@ -38,8 +40,20 @@ thread_local! {
 }
 
 /// What ends, when Windows has said so since the last call.
-pub(crate) fn take() -> Option<Ends> {
+fn take() -> Option<Ends> {
     TOLD.take()
+}
+
+/// The part of a frame that keeps recovery copies of the unsaved changes when Windows has said that the
+/// session or the app ends → whether the app closes now.
+pub(crate) fn in_frame(app: &mut VectorcraftApp, ctx: &egui::Context) -> bool {
+    let Some(ends) = take() else { return false };
+    app.session_ends(ends == Ends::Session);
+    let closes = app.quits();
+    if closes {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    closes
 }
 
 /// What a window message says ends, if it says so.
@@ -152,6 +166,31 @@ mod tests {
             let runs = redraws || paints;
             assert_eq!((count.map(Cell::into_inner), taken.get()), (calls, runs.then_some(Ends::Session)), "{redraws} {paints}");
             assert_eq!(take(), (!runs).then_some(Ends::Session), "{redraws} {paints}: the next frame");
+        }
+    }
+
+    /// The frame that runs for the message writes the copy of an unsaved drawing. It closes the window at the end of
+    /// the session and leaves it open for an installer. A frame without a message does neither.
+    #[test]
+    fn the_frame_for_the_message_keeps_a_copy_and_closes_the_window_with_the_session() {
+        use serde_json::json;
+        use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore as _};
+        for (lparam, closes) in [(0, true), (1, false)] {
+            let store = std::sync::Arc::new(MemoryStore::default());
+            let copies = || store.list().unwrap().iter().filter(|name| name.ends_with(".vectorcraft")).count();
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.recovery.set_store(store.clone());
+            app.session.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+            app.session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+            let ctx = egui::Context::default();
+            let close_sent = || ctx.viewport(|window| window.commands.contains(&egui::ViewportCommand::Close));
+            assert!(!in_frame(&mut app, &ctx), "{lparam}: no message");
+            assert_eq!((copies(), close_sent()), (0, false), "{lparam}: no message");
+
+            let (app, closed) = (std::cell::RefCell::new(app), Cell::new(None));
+            let frame = || closed.set(Some(in_frame(&mut app.borrow_mut(), &ctx)));
+            received(WM_ENDSESSION, 1, lparam, [&frame, &frame]);
+            assert_eq!((copies(), close_sent(), closed.get()), (1, closes, Some(closes)), "{lparam}");
         }
     }
 
