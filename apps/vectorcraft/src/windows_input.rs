@@ -144,7 +144,7 @@ mod tests {
         let mut windows = InputWindows::default();
         windows.created(ViewportId::ROOT, 1);
         windows.created(floating, 2);
-        assert!(windows.keyboard(floating, &ctx).is_some());
+        windows.keyboard(floating, &ctx).expect("the window was made");
         for (handle, unit) in [(2, 0xD83D), (1, 0xDE00), (2, 0xDE00)] {
             assert!(!ctx.has_requested_repaint_for(&floating), "no character is whole yet");
             windows.message(handle, WM_KEYDOWN, VK_PACKET, 0);

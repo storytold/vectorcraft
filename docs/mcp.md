@@ -24987,6 +24987,9 @@ When another app's copy is on the clipboard but can't be read (a bitmap over the
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
 nothing and records no undo step. The status-bar message depends on the failure reason, for example
 `Couldn't paste from the clipboard: what was copied could not be read` for an unreadable bitmap.
+When files are copied in a file manager and neither they nor another format on the clipboard can be pasted, Paste also inserts
+nothing and records no undo step, art that was copied or pasted earlier included. It reports
+`Couldn't paste from the clipboard: none of the copied files can be pasted`.
 On Linux and BSD, a text read through the arboard library fails when the other app does not answer within
 2 seconds. A bitmap read through arboard gets at most 10 seconds for a synchronous `edit.paste*` command; on the
 paste worker only arboard's own time limits apply. Paste does not wait for an earlier read that timed out. While that read still
