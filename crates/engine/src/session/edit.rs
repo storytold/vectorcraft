@@ -2934,7 +2934,7 @@ impl Session {
         let stroke_before = cmd::actionstudio::StrokeSelectionSnapshot::capture(st, &it.doc, &it.selection, &preview.0);
         let stroke_art = it.preview_stroke_art;
         let origins = std::mem::take(&mut it.origins);
-        let replaced_effects = std::mem::take(&mut it.replaced_effects);
+        let mut replaced_effects = std::mem::take(&mut it.replaced_effects);
         st.keep_interaction(it);
         // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
         // held: the plane is back in its place now, as view state (undoing the drag holds it again).
@@ -2979,6 +2979,8 @@ impl Session {
             self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
+        // A commit that changed nothing makes no undo step, and an effect that is not watched is noted only for one.
+        replaced_effects.retain(|slot| edited || self.watched_effects.contains_key(slot));
         self.unwatch_effects(&replaced_effects);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let mut entry = preview_with_direct(preview, direct);

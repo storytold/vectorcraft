@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Effect, Node, NodeId};
 
-use crate::{Session, UndoGroup};
+use crate::{DocState, HistoryEntry, Session, UndoGroup};
 
 /// The place of an effect: the document's [`crate::DocState::uid`], the object's id, the row of its appearance
 /// (`None`: the object's own effects) and the index in that row's list.
@@ -90,11 +90,15 @@ fn replaces_effects(command: &str) -> bool {
     )
 }
 
-/// The active document, by its [`crate::DocState::uid`], before a command that can replace an effect runs, and how
-/// many places [`Session::replaced_effects`] held.
+/// What a command that runs found before it.
 pub(crate) struct CommandWatch {
+    /// The active document, by its [`crate::DocState::uid`], when the command can replace an effect.
     before: Option<(u64, Arc<Document>)>,
+    /// How many places [`Session::replaced_effects`] held.
     replaced: usize,
+    /// The newest undo step of each document ([`crate::HistoryEntry::serial`]), for a command that is no step of
+    /// another one.
+    steps: Vec<(u64, Option<u64>)>,
 }
 
 impl UndoGroup {
@@ -195,7 +199,17 @@ impl Session {
     /// What [`Session::note_replaced_effects`] compares with after `command` ran.
     pub(crate) fn watch_command(&self, command: &str) -> CommandWatch {
         let before = self.active().filter(|_| replaces_effects(command)).map(|st| (st.uid, st.doc.clone()));
-        CommandWatch { before, replaced: self.replaced_effects.len() }
+        let newest = |st: &DocState| (st.uid, st.history.undo.last().map(HistoryEntry::serial));
+        let steps = if self.depth == 0 { self.docs.iter().map(newest).collect() } else { vec![] };
+        CommandWatch { before, replaced: self.replaced_effects.len(), steps }
+    }
+
+    /// Whether the command that began with the newest undo steps `steps` made one in document `uid`, or ran in an undo
+    /// group that has one.
+    fn made_step(&self, uid: u64, steps: &[(u64, Option<u64>)]) -> bool {
+        let Some(st) = self.docs.iter().find(|st| st.uid == uid) else { return false };
+        let before = steps.iter().find(|(doc, _)| *doc == uid).and_then(|(_, step)| *step);
+        st.history.undo.last().map(HistoryEntry::serial) != before || st.undo_group.as_ref().is_some_and(|g| g.has_undo_step(&st.history))
     }
 
     /// Notes the effects that the command which just ran replaced, watched or not, and stops watching them when it
@@ -210,7 +224,7 @@ impl Session {
             && let Some(now) = self.docs.iter().find(|st| st.uid == uid).map(|st| st.doc.clone())
         {
             if Arc::ptr_eq(&before, &now) {
-                // The command made no undo step, and an effect that is not watched is noted only for its step.
+                // The command changed nothing, and an effect that is not watched is noted only for an undo step.
                 let noted = self.replaced_effects.split_off(watch.replaced.min(self.replaced_effects.len()));
                 self.replaced_effects.extend(noted.into_iter().filter(|slot| self.watched_effects.contains_key(slot)));
             } else {
@@ -220,10 +234,12 @@ impl Session {
         if self.previewing || self.depth > 0 {
             return;
         }
-        let replaced = std::mem::take(&mut self.replaced_effects);
+        let mut replaced = std::mem::take(&mut self.replaced_effects);
         if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.replaced_effects.extend(replaced);
         } else {
+            // A batch whose steps put everything back makes no undo step.
+            replaced.retain(|slot| self.watched_effects.contains_key(slot) || self.made_step(slot.0, &watch.steps));
             self.unwatch_effects(&replaced);
         }
     }

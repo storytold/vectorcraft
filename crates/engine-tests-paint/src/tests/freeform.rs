@@ -1155,7 +1155,7 @@ fn a_point_edit_that_skips_some_characters_ends_the_typing_only_when_it_edits_ot
         let Paint::Gradient(g) = last else { panic!("expected a gradient fill") };
         (first.clone(), g.freeform_on(t.local_bounds()).points[0].opacity)
     };
-    let red = Paint::Solid(Color::rgb8(255, 0, 0));
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
     let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
     assert_eq!(paints(&s), (red.clone(), 1.0));
     assert!(s.typing_in_progress());

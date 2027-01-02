@@ -557,28 +557,33 @@ impl StrokeSelectionSnapshot {
         if toggle {
             self.open_around(pick, id);
         }
-        // An edit may have changed the anchors of the object.
-        let doc = self.doc.as_deref().filter(|_| !pick.edited);
-        self.pick_anchors(doc, &mut pick.selection, id, refs("anchors"), toggle);
+        self.pick_anchors(&mut pick.selection, id, refs("anchors"), toggle);
     }
 
     /// Adds the anchors `refs` of `id` to `selection`, or turns each of them over with `toggle`, as `select.anchors`
     /// does. All the anchors of an object selected whole are selected, when nothing else is selected or, for a toggle,
-    /// when the object is in a group. `doc` has the object as it is, when that is known.
-    fn pick_anchors(&self, doc: Option<&Document>, selection: &mut StrokeSelection, id: NodeId, refs: Vec<AnchorRef>, toggle: bool) {
+    /// when the object is in a group. Paths and groups are known here as they were before the batch. An object that a
+    /// step made stays selected whole.
+    fn pick_anchors(&self, selection: &mut StrokeSelection, id: NodeId, refs: Vec<AnchorRef>, toggle: bool) {
+        let own = selection.objects.contains(&id) && !selection.is_partial(id);
+        let doc = self.doc.as_deref();
+        let node = doc.and_then(|d| d.node(id));
+        if own && node.is_none() {
+            return;
+        }
         let alone = selection.anchors.is_empty() && !selection.unlisted && selection.objects.len() <= 1;
         let in_group = || {
             let holder = doc.and_then(|d| d.ancestry(id)).and_then(|holders| holders.len().checked_sub(2).map(|at| holders[at]));
             doc.zip(holder).and_then(|(d, holder)| d.node(holder)).is_some_and(|n| !n.is_layer())
         };
-        let whole = selection.objects.contains(&id) && !selection.is_partial(id) && (alone || (toggle && in_group()));
+        let whole = own && (alone || (toggle && in_group()));
         let mut anchors = selection.anchors.remove(&id).unwrap_or_default();
         // The ends of the selected segments are not selected anchors.
         if let Some(segments) = selection.segments.remove(&id) {
             let ends = self.segment_ends(id, &segments);
             anchors.retain(|anchor| !ends.contains(anchor));
         }
-        if whole && let Some(path) = doc.and_then(|d| d.node(id)).and_then(|n| n.path_data()) {
+        if whole && let Some(path) = node.and_then(|n| n.path_data()) {
             anchors.extend(path.anchors().map(|(subpath, anchor, _)| (subpath, anchor)));
         }
         for anchor in refs {

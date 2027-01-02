@@ -1138,6 +1138,8 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         (&[], &[Set(&[Seed]), Parts(SEGMENTS, "add", Stroke, false), Parts(SEGMENTS, "toggle", Stroke, false)], false, false),
         (&[], &[Set(&[Seed]), Parts(SEGMENTS, "add", Stroke, false), Parts(SEGMENTS, "add", Stroke, false)], true, false),
         (&[], &[Set(&[Stroke]), NoAnchors(Stroke), Add(Seed)], false, false),
+        // After an edit of another object, a path selected whole still starts from all its anchors.
+        (&[], &[Move(Seed), Set(&[Stroke]), Parts(ANCHORS, "toggle", Stroke, false), Parts(ANCHORS, "toggle", Stroke, false)], true, true),
         // The picked anchors stay picked after an edit.
         (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], false, false),
     ];

@@ -751,7 +751,8 @@ fn a_group_canceled_after_undo_of_an_older_step_leaves_none_of_its_3d_settings()
 /// place, also when the step ran before the panel remembered any. Undo of a step that replaced no effect keeps them.
 #[test]
 fn an_undone_replacement_from_before_any_remembered_settings_leaves_none() {
-    let cases = [("one by one", 50.0), ("in a group", 50.0), ("copied", 50.0), ("equal", 50.0), ("moved", 30.0), ("given again", 30.0)];
+    let cases =
+        [("one by one", 50.0), ("in a group", 50.0), ("copied", 50.0), ("equal", 50.0), ("moved", 30.0), ("given again", 30.0), ("put back", 30.0)];
     for (way, depth) in cases {
         // Undone on its own, and in an undo group that is canceled afterwards.
         for in_a_group in [false, true] {
@@ -782,9 +783,17 @@ fn an_undone_replacement_from_before_any_remembered_settings_leaves_none() {
                 }
                 _ => {
                     app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
-                    // The object has this look already, so this makes no undo step.
-                    give(&mut app);
-                    assert_eq!(undo_len(&app), steps + 1);
+                    // The object has this look already or gets it back, so this makes no undo step.
+                    if way == "given again" {
+                        give(&mut app);
+                    } else {
+                        let steps = json!([
+                            {"command": "effect.remove", "params": {"index": 0, "item": null}},
+                            {"command": "effect.apply", "params": {"effect": "threeD.rotate", "item": null}},
+                        ]);
+                        app.run("command.batch", json!({"commands": steps})).unwrap();
+                    }
+                    assert_eq!(undo_len(&app), steps + 1, "{way}");
                 }
             }
             app.run("select.set", json!({"ids": [selected]})).unwrap();
