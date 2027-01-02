@@ -5,12 +5,13 @@
 //! objects that hold more turned images than an export makes.
 
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::Rect;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
-use vectorcraft_doc::{Document, ImageBlob, Node};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
@@ -42,6 +43,8 @@ pub(in crate::cmd) struct LostImages {
     /// The objects with more turned images than staging makes, each once, listed as those of `by_object`
     /// are, without lost images.
     unturned: Vec<ObjectLoss>,
+    /// The objects that keep their own art because no image could be made in its place, with the objects in them.
+    pub unmade: HashSet<NodeId>,
     /// The images that a size limit made coarser than they were asked for.
     reductions: Vec<Reduction>,
     /// Whether the writer uses a solid color for patterns outside raster effects.
@@ -70,6 +73,7 @@ impl LostImages {
             inks_mixed: report.inks_mixed.clone(),
             members_left: std::mem::take(&mut report.members_left),
             unturned: report.take_unturned(),
+            unmade: report.take_unmade_images(),
             reductions: report.reductions.clone(),
             omit_pattern_tiles: false,
             unsized_symbols: report.unsized_symbols,

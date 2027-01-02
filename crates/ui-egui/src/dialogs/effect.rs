@@ -749,8 +749,8 @@ pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: 
 /// edit what the dialog shows. The command finds its effects by position: in the first object by the index, and in each
 /// other object through the first one's, by equal effects for an object's own effects and by equal fills and strokes
 /// for a row's. So an edit of the objects' own effects keeps those lists, and an edit of a row's effects keeps the
-/// fills and strokes with their effects; what the edit does not look at may change. After a step was undone, redone or
-/// taken back, an id can name another object with equal effects, so the edit does not go on then.
+/// fills and strokes with their effects; what the edit does not look at may change. Once an undone step had removed an
+/// object, its id can name another object with equal effects, so the edit does not go on then.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReadEffects {
     /// The [`steps_undone`](vectorcraft_engine::DocState::steps_undone) of the document. `None` when a named object was only
@@ -787,15 +787,16 @@ impl ReadEffects {
     /// Whether the objects are all in the confirmed drawing with what was read as it was. While a preview runs, the
     /// drawing on show has the preview's edit, the dialog's own included: the confirmed drawing is the one the
     /// interaction began with. A preview that another dialog showed when this one read its rows, and that opening
-    /// this one canceled, is a change too, and so is a step undone, redone or taken back.
+    /// this one canceled, is a change too, and so is an undone step that had removed an object
+    /// ([`names_same_object`](vectorcraft_engine::DocState::names_same_object)).
     fn unchanged(&self, app: &VectorcraftApp, edit_target: &Value) -> bool {
-        let Some(state) = app.session.active() else { return false };
-        let doc = state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc);
+        let (Some(state), Some(steps_undone)) = (app.session.active(), self.steps_undone) else { return false };
+        let doc = state.history_document();
         let ids = edit_target["ids"].as_array().map_or(&[][..], Vec::as_slice);
-        self.steps_undone == Some(state.steps_undone())
-            && ids.len() == self.objects.len()
+        ids.len() == self.objects.len()
             && ids.iter().zip(&self.objects).all(|(id, read)| {
-                let now = id.as_u64().and_then(|id| doc.node(vectorcraft_doc::NodeId(id)));
+                let id = id.as_u64().map(vectorcraft_doc::NodeId).filter(|id| state.names_same_object(*id, steps_undone));
+                let now = id.and_then(|id| doc.node(id));
                 now.is_some_and(|now| if self.rows { now.appearance.items == read.items } else { now.appearance.effects == read.effects })
             })
     }

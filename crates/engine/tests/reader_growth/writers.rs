@@ -907,7 +907,13 @@ fn clips_in_unused_symbols_do_not_make_a_size_approximate() {
     d.insert(Some(layer), 1, shown).unwrap();
     assert_eq!(opened(&d), (true, 1));
 
-    assert_eq!(opened(&linked_copied_clips(4)), (true, 1), "the clips of a placed file");
+    // A placed file counts as far as it is read, so its art is read before it is measured, by the reader that
+    // a session sets.
+    let _session = Session::new();
+    let linked = linked_copied_clips(4);
+    let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
+    vectorcraft_render::placed_document::read_drawn_files(&linked);
+    assert_eq!(opened(&linked), (true, 1), "the clips of a placed file");
 
     // Below an effect that places the art by its box a group keeps clipping: by its path when that is painted,
     // and by the outline of a path without paint.

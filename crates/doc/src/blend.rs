@@ -5578,10 +5578,32 @@ pub(crate) fn has_letter_shapes(t: &TextObject, bars: bool) -> bool {
     let bars = bars && !t.vertical && !matches!(t.kind, crate::TextKind::OnPath { .. });
     // Only ordinary, nonbreaking, and ideographic spaces, line feeds, and carriage returns are blank.
     // Tabs can draw leaders, and a font can draw other whitespace characters.
-    let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}');
+    let draws = |c: char| !matches!(c, ' ' | '\n' | '\r' | '\u{00a0}' | '\u{3000}') && !never_draws(c);
     let marked = !t.ruby.is_empty() || std::iter::once(&t.para).chain(&t.paras).any(|p| p.list.is_some());
-    let shows_spaces = |r: &crate::TextRun| marked || (bars && (r.style.underline || r.style.strikethrough));
-    t.runs.iter().any(|r| r.text.chars().any(draws) || (!r.text.is_empty() && shows_spaces(r)))
+    // A bar under characters without width has no length.
+    let barred = |r: &crate::TextRun| bars && (r.style.underline || r.style.strikethrough) && !r.text.chars().all(never_draws);
+    t.runs.iter().any(|r| r.text.chars().any(draws) || (!r.text.is_empty() && marked) || barred(r))
+}
+
+/// Is `c` a format control that is drawn with no width and no glyph, such as a zero-width space or a byte order
+/// mark? These are the characters of `vectorcraft_text::is_format_control` without the soft hyphen, which shows a
+/// hyphen where a line breaks after it.
+pub fn never_draws(c: char) -> bool {
+    matches!(
+        c,
+        '\u{034F}'
+            | '\u{061C}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// The modes of the members of compound shape `n`. The first one that gives a shape starts the area,

@@ -2080,13 +2080,14 @@ impl Node {
     /// Whether the members of this group or layer give its fills and strokes a shape to paint. The visible ones
     /// do, at any depth of the groups in it, and for one that clips its clipping path, shown or hidden. Effects, and the
     /// fills and strokes of groups in it, give no shape of their own. Paths and compound paths without points, type of
-    /// spaces alone that draws no underline, strikethrough, ruby or list marker, images, symbol instances and guides give
-    /// none, but an instance in a compound shape does, and so does an image in a clipping path. Underlines and
-    /// strikethroughs give none in a clipping path, in vertical type and in type on a path. An envelope, a Repeat and an
-    /// Intertwine group give the shapes of the visible art in them, and a blend with steps those of hidden art and guides
-    /// too. Images, symbol instances and clip groups count in these live objects as they do outside them. Outside a
-    /// clipping path, the painted frame or path of type in such a live object is a shape as well. A clipped Repeater with
-    /// art to copy gives its boundary, and an Intertwine group its raised areas.
+    /// spaces and zero-width format controls alone that draws no underline, strikethrough, ruby or list marker, images,
+    /// symbol instances and guides give none, but an instance in a compound shape does, and so does an image in a
+    /// clipping path. Underlines and strikethroughs give none in a clipping path, in vertical type and in type on a path.
+    /// An envelope, a Repeat, a blend and an Intertwine group give the shapes of the visible art in them, and the steps
+    /// that a blend makes between two keys those of hidden art and guides in the two keys too. Images, symbol instances
+    /// and clip groups count in these live objects as they do outside them. Outside a clipping path, the painted frame or
+    /// path of type in such a live object is a shape as well. A clipped Repeater with art to copy gives its boundary, and
+    /// an Intertwine group its raised areas.
     pub fn has_member_shapes(&self) -> bool {
         /// Whether type `n` in a live object gives a shape by what it draws: its characters, underlines and
         /// strikethroughs, or its painted frame or path. Crop Marks alone do not paint the frame.
@@ -2130,6 +2131,14 @@ impl Node {
                 _ => true,
             }
         }
+        /// Whether the steps that `keys` blended with `spec` make give a shape at the place `at`: where there are steps
+        /// between two keys and one of the two gives one, shown or hidden.
+        fn steps_give(keys: &[Arc<Node>], spec: &crate::BlendSpec, at: Place) -> bool {
+            let given: Vec<bool> = keys.iter().map(|key| gives(key, at)).collect();
+            // Counting the steps measures the keys.
+            given.contains(&true)
+                && crate::blend::blend_steps(keys, spec).iter().zip(given.windows(2)).any(|(steps, pair)| *steps > 0 && pair.contains(&true))
+        }
         /// Whether `n` gives a shape at the place `at`. Its own visibility does not count.
         fn gives(n: &Node, at: Place) -> bool {
             let inside = Place { live: true, steps: false, ..at };
@@ -2143,7 +2152,11 @@ impl Node {
                 NodeKind::Image(_) => at.role == Role::ClippingPath,
                 NodeKind::SymbolInstance { .. } => at.role == Role::CompoundMember,
                 NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, at),
-                NodeKind::Blend { children, .. } if children.len() > 1 => children.iter().any(|c| gives(c, Place { steps: true, ..inside })),
+                NodeKind::Blend { children, spec } if children.len() > 1 => {
+                    let in_steps = Place { steps: true, ..inside };
+                    // The steps of a blend around this one draw its hidden keys too.
+                    if at.steps { children.iter().any(|c| gives(c, in_steps)) } else { shown(children) || steps_give(children, spec, in_steps) }
+                }
                 NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => shown(children),
                 NodeKind::Intertwine { children } => {
                     shown(children) || children.iter().any(|c| c.visible && crate::intertwine::tier_areas(c).next().is_some())

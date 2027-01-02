@@ -1562,6 +1562,9 @@ fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
     let narrow = r#"filterUnits="userSpaceOnUse" x="0" y="0" width="11000" height="120""#;
     let chain = r#"<feGaussianBlur in="SourceAlpha" stdDeviation="2"/><feOffset dx="12000" dy="0" result="moved"/><feFlood flood-color="red"/>
         <feComposite in2="moved" operator="in" result="shadow"/><feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/></feMerge>"#;
+    let transfer = |alpha: &str| format!(r#"<feOffset dx="12000" dy="0"/><feComponentTransfer><feFuncA {alpha}/></feComponentTransfer>"#);
+    // The art alone, as the cell that a tile repeats.
+    let cell = r#"<feOffset x="50" y="30" width="60" height="40" dx="10" dy="0"/>"#;
     for (what, region, primitive, scale, warns) in [
         ("a chain that makes a far shadow", wide, chain, 1, true),
         ("art moved far in two steps", wide, r#"<feOffset dx="6000" dy="0"/><feOffset dx="6000" dy="0"/>"#, 1, true),
@@ -1574,6 +1577,77 @@ fn a_shadow_past_the_reach_of_a_filter_gives_a_warning() {
         ("a far shadow that the region cuts", narrow, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2"/>"#, 1, false),
         ("a far shadow without opacity", wide, r#"<feDropShadow dx="12000" dy="0" stdDeviation="2" flood-opacity="0"/>"#, 1, false),
         ("art moved a little in a large region", wide, r#"<feOffset dx="120" dy="0"/>"#, 1, false),
+        (
+            "far art that a matrix clears",
+            wide,
+            r#"<feOffset dx="12000" dy="0"/><feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 0"/>"#,
+            1,
+            false,
+        ),
+        (
+            "far art that a matrix fades",
+            wide,
+            r#"<feOffset dx="12000" dy="0"/><feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.5 0"/>"#,
+            1,
+            true,
+        ),
+        ("far art that a table clears", wide, transfer(r#"type="table" tableValues="0 0""#).as_str(), 1, false),
+        ("far art that a table fades", wide, transfer(r#"type="table" tableValues="0 0.5""#).as_str(), 1, true),
+        ("far art that steps clear", wide, transfer(r#"type="discrete" tableValues="0 0""#).as_str(), 1, false),
+        ("far art that a line clears", wide, transfer(r#"type="linear" slope="-1" intercept="0""#).as_str(), 1, false),
+        ("far art that a line turns over", wide, transfer(r#"type="linear" slope="-1" intercept="1""#).as_str(), 1, true),
+        ("far art that a gamma clears", wide, transfer(r#"type="gamma" amplitude="0" exponent="2" offset="0""#).as_str(), 1, false),
+        ("far art that a gamma lifts", wide, transfer(r#"type="gamma" amplitude="-1" exponent="2" offset="0.5""#).as_str(), 1, true),
+        (
+            "far art that arithmetic clears",
+            wide,
+            r#"<feOffset dx="12000" dy="0"/><feComposite in2="SourceGraphic" operator="arithmetic" k1="0" k2="-1" k3="0" k4="0"/>"#,
+            1,
+            false,
+        ),
+        (
+            "far art in the alpha of a clear result",
+            wide,
+            r#"<feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 0" result="clear"/>
+            <feOffset in="SourceGraphic" dx="12000" dy="0"/><feComposite in2="clear" operator="in"/>"#,
+            1,
+            false,
+        ),
+        (
+            "far art under a clear result",
+            wide,
+            r#"<feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0 0" result="clear"/>
+            <feOffset in="SourceGraphic" dx="12000" dy="0" result="moved"/><feComposite in="clear" in2="moved" operator="xor"/>"#,
+            1,
+            true,
+        ),
+        // The cell is narrow beside the numbers that place it, so that rounding matters more.
+        (
+            "a narrow tile in a very wide region",
+            r#"filterUnits="userSpaceOnUse" x="0" y="0" width="2000000" height="120""#,
+            r#"<feOffset x="12020" y="30" width="2" height="40" dx="11960" dy="0"/><feTile/>"#,
+            1,
+            true,
+        ),
+        ("a tile repeated across a large region", wide, format!("{cell}<feTile/>").as_str(), 1, true),
+        // An offset of a result keeps the cell of that result.
+        (
+            "a tile moved before it is repeated",
+            wide,
+            format!(r#"{cell}<feOffset x="-20000" y="-20000" width="40000" height="40000" dx="5" dy="0"/><feTile/>"#).as_str(),
+            1,
+            true,
+        ),
+        ("a tile repeated across a small area", wide, format!(r#"{cell}<feTile x="0" y="0" width="500" height="120"/>"#).as_str(), 1, false),
+        ("a tile as large as the region", wide, r#"<feOffset dx="120" dy="0"/><feTile/>"#, 1, false),
+        // The cell is 12,000 points wide, and the second copy is past the area.
+        (
+            "a tile whose next copy is past the area",
+            wide,
+            r#"<feOffset x="50" y="30" width="12000" height="40" dx="10" dy="0"/><feTile x="0" y="0" width="11000" height="120"/>"#,
+            1,
+            false,
+        ),
     ] {
         let (d, warnings) = open(&format!(
             r#"<defs><filter id="s" {region}>{primitive}</filter></defs><rect x="50" y="30" width="60" height="40" transform="scale({scale})" filter="url(#s)"/>"#

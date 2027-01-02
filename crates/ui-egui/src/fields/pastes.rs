@@ -124,7 +124,8 @@ impl VectorcraftApp {
             let checked = raw.events.iter().filter(|event| has_text(event)).count();
             ctx.data_mut(|data| data.insert_temp(FailedCopy::id(), CheckedPastes(checked)));
         }
-        self.drop_replaced_copy();
+        // Only a copy that left text is kept for the input hooks, so this asks for no list of formats with each input.
+        self.drop_counted_copy();
         FailedCopy::publish(self, ctx);
     }
 
@@ -139,7 +140,7 @@ impl VectorcraftApp {
         let unchanged = self.unwritten_copy_unchecked().and_then(|copy| copy.held).is_some_and(|held| is_held(&delivered, held));
         self.event_paste_text(Some(delivered.clone()))?;
         // Another app can copy the same text between the check of the change counter and the read.
-        self.drop_replaced_copy();
+        self.drop_counted_copy();
         let Some(copy) = self.unwritten_copy_unchecked() else { return Ok(Some(delivered)) };
         if unchanged {
             return Ok(copy.text.map(str::to_owned));

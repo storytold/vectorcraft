@@ -5201,6 +5201,22 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         let children = vec![Arc::new(first), Arc::new(second)];
         Node::new(NodeId(15), NodeKind::Blend { children, spec: Box::default() })
     };
+    // A blend with a step every 10 pt along the way between its keys.
+    let spaced = |first: Node, second: Node| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Distance(10.0), ..Default::default() };
+        Node::new(NodeId(18), NodeKind::Blend { children: vec![Arc::new(first), Arc::new(second)], spec: Box::new(spec) })
+    };
+    let far = || Node::path(NodeId(19), shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let guide = || {
+        let mut n = bare();
+        let NodeKind::Path { guide, .. } = &mut n.kind else { panic!("a path") };
+        *guide = true;
+        n
+    };
+    let underlined = |s: &str| {
+        let style = CharStyle { underline: true, ..Default::default() };
+        Node::new(NodeId(20), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, s, style))))
+    };
     let intertwined = |n: Node| Node::new(NodeId(16), NodeKind::Intertwine { children: vec![Arc::new(n)] });
     // Area type of spaces in a painted frame: the frame has its own paint, which the group's fill does not take.
     let framed_spaces = || {
@@ -5230,6 +5246,7 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("underlined spaces", decorated(true, false), false),
         ("struck through spaces", decorated(false, true), false),
         ("type", text("A"), true),
+        ("zero-width format controls", text("\u{200B}\u{FEFF}"), false),
         ("a group of spaces", group(vec![text("  ")]), false),
         ("bent spaces", bent(text("  ")), false),
         ("an image", image(), true),
@@ -5275,6 +5292,12 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a compound path with one drawn path", compound(vec![empty(), bare()]), true),
         ("type of spaces", text("  "), false),
         ("type of spaces and line breaks", text(" \n\u{a0}\u{3000}"), false),
+        ("type of a zero-width space", text("\u{200B}"), false),
+        ("type of a byte order mark after a space", text(" \u{FEFF}"), false),
+        ("type with a letter after a zero-width space", text("\u{200B}A"), true),
+        ("type of a soft hyphen", text("\u{AD}"), true),
+        ("underlined zero-width spaces", underlined("\u{200B}\u{200B}"), false),
+        ("an underlined space after a zero-width space", underlined("\u{200B} "), true),
         ("type with a letter after a space", text(" A"), true),
         ("underlined spaces", decorated(true, false), true),
         ("struck through spaces", decorated(false, true), true),
@@ -5316,6 +5339,11 @@ fn a_group_s_own_white_knocks_out_for_the_whole_brush() {
         ("a blend of underlined spaces", blend(decorated(true, false), decorated(true, false)), true),
         ("a blend of spaces in painted frames", blend(framed_spaces(), framed_spaces()), true),
         ("a blend of hidden paths", blend(hidden(bare()), hidden(bare())), true),
+        ("a blend of hidden paths without steps", spaced(hidden(bare()), hidden(bare())), false),
+        ("a blend of hidden paths with steps", spaced(hidden(bare()), hidden(far())), true),
+        ("a blend of a path and a hidden one without steps", spaced(bare(), hidden(bare())), true),
+        ("a blend of groups of hidden paths without steps", spaced(group(vec![hidden(bare())]), group(vec![hidden(bare())])), false),
+        ("a blend of guides without steps", spaced(guide(), guide()), false),
         ("a blend of images", blend(image(), image()), false),
         ("a blend of instances", blend(instance(), instance()), false),
         ("a blend of an image to a path", blend(image(), bare()), true),

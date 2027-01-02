@@ -504,7 +504,7 @@ fn encode_flattening(
     enc.warnings.extend(uncut.map(str::to_owned));
     if !opts.outline_text {
         let over = regions.as_deref().unwrap_or_default();
-        let draws_image = |n: &Node| crate::cmd::rasterfx::svg_draws_image(source, n, filters);
+        let draws_image = |n: &Node| !lost.unmade.contains(&n.id) && crate::cmd::rasterfx::svg_draws_image(source, n, filters);
         enc.warnings.extend(super::export::outlined_type_warning(source, over, hidden, &draws_image));
     }
     let members = member_effects_warning(doc, regions.as_deref().unwrap_or_default(), &opts, &lost.members_left);
@@ -617,6 +617,42 @@ fn svg_warns_of_member_effects_past_the_image_limit_and_in_masks() {
             out.warnings.iter().any(|w| w == MEMBER_EFFECTS_LOST)
         });
         assert_eq!(found, warned, "{what}");
+    }
+}
+
+/// Warped type with a pixel effect is an image in SVG and PDF files. Where no image could be made for it, the files hold
+/// its outlines, and the warning counts them.
+#[cfg(test)]
+#[test]
+fn reshaped_type_counts_as_outlines_when_its_image_could_not_be_made() {
+    use craft_geom::Point;
+    use serde_json::json;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_render::effects::{
+        new_effect,
+        render_allowance::{Allowance, with_allowance},
+    };
+
+    for grouped in [false, true] {
+        let mut doc = Document::new(160.0, 160.0);
+        doc.raster_effects_ppi = 72.0;
+        let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(30.0, 80.0), "Test", style))));
+        n.appearance.effects.push(new_effect("warp.arc", &json!({"bend": 30})).unwrap());
+        if grouped {
+            n = Node::group(doc.alloc_id(), vec![Arc::new(n)]);
+        }
+        n.appearance.effects.push(new_effect("pixelate.crystallize", &json!({"cellSize": 4})).unwrap());
+        doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+        let counted = |refused: bool| {
+            let count = |warnings: Vec<String>| warnings.iter().filter(|w| w.contains("exported as outlines")).count();
+            let allowance = Allowance { images: u32::MAX, pixels: u64::MAX, refused };
+            let svg = with_allowance(allowance, || encode(&doc, &json!({}), false, LinkBase::default()).unwrap().warnings).0;
+            let pdf = with_allowance(allowance, || super::pdf::encode("test", &doc, &json!({"preserveEditing": false})).unwrap().1).0;
+            [count(svg), count(pdf.into_iter().map(|note| note.text).collect())]
+        };
+        assert_eq!([counted(false), counted(true)], [[0, 0], [1, 1]], "on a group: {grouped}");
     }
 }
 

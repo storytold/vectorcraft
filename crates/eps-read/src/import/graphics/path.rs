@@ -1,5 +1,5 @@
 use super::paint::{Ends, Part, ends_key, shading_area};
-use super::state::{GState, ccw_turn, turn};
+use super::state::{GState, LostClips, ccw_turn, turn};
 use super::transfer::Shown;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, ColorCounts, Dash, FillLayer, FillRule, HAIRLINE, Interp, Key, LineJoin, MAX_GSAVE,
@@ -715,9 +715,13 @@ impl Interp<'_> {
             Some(c) if self.g.clips.len() < MAX_NEST => {
                 self.out.unsure_clip(&c, unsure);
                 self.g.clips.push(c);
+                self.g.lost_clips = LostClips::default();
             }
-            // On the null device no art is drawn in the clip.
-            _ if self.g.null => {}
+            // On the null device no art is drawn in the clip, but the program can read its bounds.
+            lost if self.g.null => {
+                self.g.lost_clips.deep |= lost.is_some();
+                self.g.lost_clips.unsure.include(unsure);
+            }
             // A clip that isn't kept warns here, as the art drawn in it can't.
             Some(_) => {
                 self.out.warn(&deep_clips());
@@ -726,6 +730,12 @@ impl Interp<'_> {
             None => self.out.warn_unsure(unsure),
         }
         self.out.clipped(&self.g.clips);
+    }
+
+    /// No clip is in force any more.
+    pub(super) fn clear_clips(&mut self) {
+        self.g.clips.clear();
+        self.g.lost_clips = LostClips::default();
     }
 
     /// The area the clip leaves, in document space (the page without a clip). The clip path read
@@ -737,9 +747,11 @@ impl Interp<'_> {
         Ok(bounds)
     }
 
-    /// Which of the characters whose outlines give [`Self::clip_bounds`] may differ from the file's.
+    /// Which of the characters whose outlines give [`Self::clip_bounds`] may differ from the file's, those of
+    /// the clips that the null device didn't keep included.
     pub(super) fn clip_unsure(&self) -> Unsure {
-        self.g.clips.iter().rev().find(|c| c.region.is_some()).map_or(Unsure::default(), |c| self.out.unsure_of(c))
+        let kept = self.g.clips.iter().rev().find(|c| c.region.is_some()).map_or(Unsure::default(), |c| self.out.unsure_of(c));
+        Unsure::together(&[kept, self.g.lost_clips.unsure])
     }
 }
 

@@ -5338,6 +5338,10 @@ pub struct OutputNotes {
     pub live_strokes: bool,
     /// Such type or strokes are left, wherever the instance is.
     pub live_anywhere: bool,
+    /// The source objects, with the objects in them, of which the flattened art has no vector regions, on and off the
+    /// output pages: they are in an image, or draw nothing. Objects flattened together with others are not among
+    /// them when any part of that art stays vector art.
+    pub without_regions: HashSet<NodeId>,
     /// Clipping type that shows on the output pages stays type.
     unoutlined_clipping_text: bool,
     /// Where the images are that were to hold ink amounts ([`FlattenOptions::ink_images`]) and are
@@ -6502,6 +6506,25 @@ fn enters(curve: CubicBez, rect: Rect, halvings: u32) -> bool {
     enters(first, rect, halvings) || enters(second, rect, halvings)
 }
 
+/// The objects of `d` that `plan` flattens into no vector region ([`OutputNotes::without_regions`]).
+fn objects_without_regions(d: &Document, plan: &Plan) -> HashSet<NodeId> {
+    let roots: HashSet<NodeId> = plan.flat.iter().filter(|f| f.regions.is_empty()).flat_map(|f| f.roots.iter().copied()).collect();
+    let mut found = HashSet::new();
+    if roots.is_empty() {
+        return found;
+    }
+    for layer in &d.layers {
+        layer.walk(&mut |n| {
+            if roots.contains(&n.id) {
+                n.walk(&mut |c| {
+                    found.insert(c.id);
+                });
+            }
+        });
+    }
+    found
+}
+
 /// The most pairs of an image and an object that [`keeps_images_over_paper`] compares.
 const PAPER_CHECKS: usize = if cfg!(test) { 8 } else { 1 << 24 };
 
@@ -6637,6 +6660,7 @@ fn flatten_expanded_with(
     notes.gradients = areas().any(|a| shown_on(&a.gradients, regions, MAX_PAGE_WORK));
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.spots = plan.mixes_spots(regions);
+    notes.without_regions = objects_without_regions(&d, &plan);
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
     notes.undecoded_anywhere = areas().any(|a| a.undecoded_anywhere);
     if o.makes_ink_images(&d) {

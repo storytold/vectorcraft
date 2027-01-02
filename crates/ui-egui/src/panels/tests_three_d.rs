@@ -1964,7 +1964,8 @@ fn refuses(panel: &mut crate::tests::panel_harness::Panel, picker: craft::ui::di
 const EFFECT_CHANGED: &str = "The 3D effect changed while the Color Picker was open. Open it again to continue.";
 
 /// The light's Color Picker records one undo step for a changed color. Cancel and OK on the opening color record none.
-/// OK refuses a changed effect, including a same-type replacement that differs only in depth.
+/// OK refuses a changed effect, including a same-type replacement that differs only in depth, and takes one whose change
+/// was undone.
 #[test]
 fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
     let mut app = app();
@@ -1997,6 +1998,13 @@ fn the_lights_color_swatch_sets_the_single_lights_color_in_one_undo_step() {
     panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightColor": "#abcdef"}})).unwrap();
     refuses(&mut panel, picker, EFFECT_CHANGED);
     assert_eq!(setting(&panel, "lightColor").0, json!("#abcdef"), "a color set under the open picker stays");
+
+    let history = undo_len(&panel.app());
+    let picker = press_well(&mut panel, "Color");
+    panel.app().run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightColor": "#000000"}})).unwrap();
+    panel.app().run("edit.undo", json!({})).unwrap();
+    close_picker(&mut panel, picker, "#ff8040", true);
+    assert_eq!(setting(&panel, "lightColor"), (json!("#ff8040"), history + 1), "OK after the change was undone");
 }
 
 /// In a list of lights the picker colors the light selected when it opened and leaves the others. A list that changed

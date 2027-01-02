@@ -10,7 +10,10 @@ use vectorcraft_doc::NodeKind;
 use vectorcraft_engine::Session;
 use vectorcraft_engine::cmd::clipboard::{PNG, TEXT};
 
-use crate::tests_sysclip::{UNDECODED, app, app_with_busy_worker, copy_elsewhere, copy_rect, count, cut_short_png, frame, pasted, run, written};
+use crate::tests_sysclip::{
+    UNDECODED, app, app_with_busy_worker, blue_png, copy_during_next_write, copy_elsewhere, copy_rect, count, cut_short_png,
+    fail_writes_after_emptying, frame, has_text_only, pasted, run, written,
+};
 use crate::{Services, VectorcraftApp, background};
 
 fn guides(app: &VectorcraftApp) -> usize {
@@ -63,6 +66,69 @@ fn what_another_app_copies_after_a_guides_only_copy_is_pasted() {
     let NodeKind::Text(t) = &pasted(&app)[0].kind else { panic!("not type") };
     assert_eq!(t.plain_text(), "Copied later");
     assert_eq!(guides(&app), 1, "no guide pasted");
+}
+
+/// A Copy whose write empties the clipboard and fails pastes until another app copies. A picture with no text beside it
+/// is such a copy too, after the write or during it, also on a host without a change counter that lists the picture but
+/// finds only text when it is asked for a format.
+#[test]
+fn a_picture_copied_after_a_write_that_emptied_the_clipboard_is_pasted() {
+    for (counter, during, art) in
+        [(true, false, false), (false, false, false), (false, false, true), (true, true, false), (false, true, false), (false, true, true)]
+    {
+        let case = format!("counter {counter}, during the write {during}, art {art}");
+        let (mut app, board) = app();
+        copy_elsewhere(&board, vec![(TEXT, b"Older words".to_vec())]);
+        if !counter {
+            app.services.clipboard_changes = None;
+            has_text_only(&board);
+        }
+        if during {
+            copy_during_next_write(&board, PNG, blue_png(), false);
+        } else {
+            fail_writes_after_emptying(&board, false);
+        }
+        if art {
+            copy_rect(&mut app);
+            background::wait_all(&mut app);
+        } else {
+            copy_guide(&mut app, 120.0);
+        }
+        let objects = |app: &VectorcraftApp| (guides(app), count(app));
+        let (made_guides, made_art) = objects(&app);
+        if !during {
+            run(&mut app, "edit.paste", json!({}));
+            let kept = if art { (made_guides, made_art + 1) } else { (made_guides + 1, made_art) };
+            assert_eq!(objects(&app), kept, "{case}: the kept copy");
+            copy_elsewhere(&board, vec![(PNG, blue_png())]);
+        }
+        let (before_guides, before_art) = objects(&app);
+        run(&mut app, "edit.paste", json!({}));
+        assert_eq!(objects(&app), (before_guides, before_art + 1), "{case}: one object, and no guide");
+        assert!(matches!(pasted(&app)[0].kind, NodeKind::Image { .. }), "{case}: the picture");
+    }
+}
+
+/// On a host without a change counter, a Copy whose write fails and leaves only its picture still pastes as the copied
+/// art when the formats on offer can't be listed after the write and can be at the paste.
+#[test]
+fn a_copy_that_left_only_its_picture_pastes_as_the_art_once_the_formats_are_listed() {
+    let (mut app, board) = app();
+    app.services.clipboard_changes = None;
+    copy_elsewhere(&board, vec![(TEXT, b"Older words".to_vec())]);
+    fail_writes_after_emptying(&board, true);
+    board.lock().unwrap().unlisted = true;
+    copy_rect(&mut app);
+    background::wait_all(&mut app);
+    {
+        let mut board = board.lock().unwrap();
+        board.flavours.retain(|flavour| flavour.mime == PNG);
+        board.unlisted = false;
+    }
+    assert_eq!((written(&board), count(&app)), (vec![PNG], 1));
+    run(&mut app, "edit.paste", json!({}));
+    assert_eq!(count(&app), 2);
+    assert!(matches!(pasted(&app)[0].kind, NodeKind::Path { .. }), "the copied art, not its picture");
 }
 
 #[test]

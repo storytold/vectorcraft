@@ -109,7 +109,7 @@ impl Interp<'_> {
             NullDevice => {
                 self.g.null = true;
                 self.g.ctm = Affine::IDENTITY;
-                self.g.clips.clear();
+                self.clear_clips();
             }
             ExecForm => self.exec_form()?,
             StrokePath => self.replace_path_with_stroke_outline()?,
@@ -470,24 +470,27 @@ impl Interp<'_> {
             }
             ClipPath => {
                 let b = self.clip_bounds()?;
+                if self.g.lost_clips.deep {
+                    self.out.warn(&deep_clips());
+                }
                 self.take_path();
                 self.g.path = b.to_path(0.1);
                 self.g.path_unsure = self.clip_unsure();
                 self.g.cur = Some(b.origin());
                 self.g.start = self.g.cur;
             }
-            InitClip => self.g.clips.clear(),
+            InitClip => self.clear_clips(),
             ClipSave => {
                 if self.g.saved_clips.len() >= MAX_GSAVE {
                     return Err(PsError::Limit("too many saved clips"));
                 }
                 self.alloc(std::mem::size_of_val(self.g.clips.as_slice()))?;
                 let clips = self.g.clips.as_slice().into();
-                self.g.saved_clips.push(clips);
+                self.g.saved_clips.push((clips, self.g.lost_clips));
             }
             ClipRestore => {
-                if let Some(clips) = self.g.saved_clips.pop() {
-                    self.g.clips = clips.to_vec();
+                if let Some((clips, lost)) = self.g.saved_clips.pop() {
+                    (self.g.clips, self.g.lost_clips) = (clips.to_vec(), lost);
                 }
             }
             Clip | EoClip => {

@@ -3723,10 +3723,12 @@ styles and brushes.
 The folders are `%SystemRoot%\System32\spool\drivers\color` on Windows, the `ColorSync/Profiles` folders of `/System/Library`,
 `/Library` and `~/Library` on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and
 `~/.color/icc` on Linux, each with up to 3 levels of subfolders. They are read at most every 5 seconds, or at once with `rescan: true`,
-which reads every file again. One reading looks at 100,000 entries and 1,000 files of up to 32 MB each; `warnings` says what was left
-out or could not be read, and the Separations Preview panel shows the same warnings. Edit › Color Settings, Assign Profile, Document
+which reads every file again. One reading looks at 100,000 entries and 1,000 files of up to 32 MB each. `warnings` names the folders and
+files that could not be read and says when a reading reached one of the two counts or, on Windows, the limit on checks for two paths
+of one file, and the Separations Preview panel shows the same warnings. A larger file, a file without a usable RGB or CMYK profile, a profile with the name of a built-in one or of another
+installed one, and deeper subfolders are left out without a warning. Edit › Color Settings, Assign Profile, Document
 Setup, Proof Setup and the profile lists of the export dialogs offer these profiles, and every command that takes a profile
-name accepts them. `edit.colorSettings` marks them with `"system": true`. A built-in profile or one of `color.loadProfile` keeps its name over an
+name accepts them, except `color.removeProfile`: the file of an installed profile is removed in the operating system. `edit.colorSettings` marks them with `"system": true`. A built-in profile or one of `color.loadProfile` keeps its name over an
 installed one. A profile that is in use stays as it was first read until the app starts again. A native file that carries a
 profile with the name of an installed one, but other contents, keeps its own. Installed profiles are not listed in the web build,
 in an `mcp` session that runs without a window, in an app started with `--control`, and in a window that agents may use; that
@@ -11775,7 +11777,9 @@ already walks Image Trace. Short agent entry points:
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
   `symbolPart` true, the selected object's own overprint values, and no value for Show Center, the fill rule and the
-  path direction. The panel dims the overprint boxes and those controls. `appearance.copyFrom` takes the source's
+  path direction. The panel dims the overprint boxes and those controls. `svgInteractivity.setEvent`, `removeEvent` and
+  `clearEvents` without `ids` or `id` change the instance's events, which `svgInteractivity.info` and the SVG
+  Interactivity panel show. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -13430,8 +13434,8 @@ act on several fills/strokes at once, and `appearance.showAllHidden` makes every
 visible again. In remote mode, `effect.dialog {effect, index, item}` opens an applied effect's dialog prefilled
 (`ui.dialog.confirm` runs `effect.setParams`); see the control protocol for the "already applied" question. OK of
 such a dialog, Apply SVG Filter excepted, is refused with a request to reopen it when what the dialog read in its
-objects is no longer what the confirmed drawing has, or after an undo or a redo while it was open, or once
-`symbol.exitEditing` or `text.discardEmpty` took back a step, and so is `ui.dialog.confirm` of Edit on the question
+objects is no longer what the confirmed drawing has, or once `undo`, `symbol.exitEditing` or `text.discardEmpty` took
+back the step that made one of the objects while it was open, also after a `redo`, and so is `ui.dialog.confirm` of Edit on the question
 (control protocol, Effect dialogs). The Color Picker of an effect's color in the Appearance panel or the 3D and Materials
 panel is refused in the same cases.
 `effect.move` rejects a `copy` value that is not a boolean, and every command that takes `aligned` rejects an `aligned`
@@ -14598,8 +14602,13 @@ path. On type that holds inline graphics, those effects are drawn and exported o
 or perspective of its own. A geometry or Pathfinder effect or perspective that reshapes the characters of the type, set on
 the type itself or on the group, layer or symbol instance that holds it, makes its characters paths. The `warnings` of
 an SVG or PDF export then give the number of type objects that are exported as outlines, unless `outlineText` is on.
+A raster effect on the fill or stroke of a symbol instance, such as a Drop Shadow, makes the type in the symbol paths
+too, and so does the scale of an instance when Transform effects move type with character strokes in the symbol. Type of
+blank characters counts when it draws an underline, a strikethrough or a tab leader.
 Type that the file holds only as an image does not count, and neither does such hidden type in an SVG with
-`hiddenLayers`. Where no visible character has a paint and raster effects make each fill and stroke of the type an image,
+`hiddenLayers`. That includes type that the transparency flattener of a PDF draws into an image, when no part of the art
+it flattens with that type stays vector art. Type whose image could not be made is exported as outlines and counts.
+Where no visible character has a paint and raster effects make each fill and stroke of the type an image,
 the type still counts when it has visible color glyphs made of vector art. A painted space or tab counts there only for
 its underline, strikethrough or tab leader.
 Type that Transform effects only move or copy can stay text. Its characters become paths when they have gradients,
@@ -17995,12 +18004,14 @@ alone. For all of these commands, null is the same as leaving the key out.
 
 ## SVG interactivity
 
-The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
+The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?|id?}`:
 `events` (`[{event, script}]` in the panel's order, null where the objects differ), `files` (the linked JavaScript
 files) and `eventNames` (the 19 events the panel lists, from `onfocusin` to `onscroll`).
-`svgInteractivity.setEvent {event, script, ids?}` sets the JavaScript an event runs on the objects, replacing the
-event's script where they have one (an empty `script` removes it); `svgInteractivity.removeEvent {event, ids?}` and
-`svgInteractivity.clearEvents {ids?}` remove one event or all of them. Each is one undo step.
+`svgInteractivity.setEvent {event, script, ids?|id?}` sets the JavaScript an event runs on the objects, replacing the
+event's script where they have one (an empty `script` removes it); `svgInteractivity.removeEvent {event, ids?|id?}` and
+`svgInteractivity.clearEvents {ids?|id?}` remove one event or all of them. Each is one undo step. These commands act on
+the objects that `ids` or `id` names, and on the selection when neither is given. While an object of a dynamic symbol
+instance's art is selected, the selection is the instance.
 `svgInteractivity.addFile {file}` and `svgInteractivity.removeFile {file}` link and unlink a JavaScript file (a path
 or a URL, kept as given without surrounding spaces); a document links at most 64 files. `addFile` takes a file as
 already linked only when the same text is linked. With automation read roots in force, `info`, `addFile` and
@@ -25047,7 +25058,8 @@ also before its formats are published. When the formats could not be written (an
 or refused the write), Paste uses the internal clipboard while the saved clipboard text still matches. A paste
 into a text field or type takes the copy's text, or nothing when the formats have no text. On macOS a later copy of the
 same text is noticed too, by the pasteboard's change count. Elsewhere the app notices a later
-copy only when it changes the clipboard's text. Paste reads the system clipboard when it held only a picture, or
+copy only when it changes the clipboard's text or, after a failed write that emptied the clipboard, when it puts
+other formats there, such as a picture alone. Paste reads the system clipboard when it held only a picture, or
 nothing that could be read, at the failed write. Once a paste has read the changed text, the older text coming back
 does not restore the copy. While a
 text field or the Type tool has the keyboard, the app waits for them. On Windows, editor paste shortcuts read

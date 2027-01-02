@@ -207,6 +207,51 @@ mod tests {
         assert_eq!(events(&mut panel.app()), json!([{"event": SVG_EVENTS[0], "script": "1;\n2;"}]));
     }
 
+    /// With an object of a dynamic symbol instance's art selected, the panel lists the instance's events, and the
+    /// JavaScript field, Remove Event and Clear Events change them, each in one undo step.
+    #[test]
+    fn a_selected_object_of_a_symbol_instance_shows_and_edits_the_instances_events() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+        let left = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let right = run(&mut app, "shape.rectangle", json!({"x": 50, "y": 0, "width": 30, "height": 30}))["id"].clone();
+        let instance = run(&mut app, "symbol.new", json!({"name": "Pair", "ids": [left, right], "type": "dynamic"}))["id"].as_u64().unwrap();
+        for (event, script) in [("onclick", "1;"), ("onmouseover", "2;")] {
+            run(&mut app, "svgInteractivity.setEvent", json!({"ids": [instance], "event": event, "script": script}));
+        }
+        run(&mut app, "symbol.instance.selectPart", json!({"id": instance, "path": [0]}));
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(panel.shows("onclick: 1;") && panel.shows("onmouseover: 2;"), "the instance's events are listed");
+        let (field, multiline) = (caption("JavaScript:"), craft::ui::contract::Role::MULTILINE_TEXT_INPUT);
+        assert!(panel.enabled_role(field, multiline), "a script can be typed");
+
+        let events = |panel: &Panel| run(&mut panel.app(), "svgInteractivity.info", json!({"ids": [instance]}))["events"].clone();
+        let undo = undo_len(&panel);
+        panel.click_role(field, multiline);
+        panel.type_text("3;");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        let added = json!([
+            {"event": "onclick", "script": "1;"},
+            {"event": "onmouseover", "script": "2;"},
+            {"event": SVG_EVENTS[0], "script": "3;"},
+        ]);
+        assert_eq!((events(&panel), undo_len(&panel)), (added, undo + 1), "the typed script goes on the instance");
+
+        panel.secondary_click("onclick: 1;");
+        panel.click_menu_item(tl!("Remove Event"));
+        panel.frame();
+        let kept = json!([{"event": "onmouseover", "script": "2;"}, {"event": SVG_EVENTS[0], "script": "3;"}]);
+        assert_eq!((events(&panel), undo_len(&panel)), (kept, undo + 2), "Remove Event removes the instance's event");
+
+        panel.secondary_click("onmouseover: 2;");
+        panel.click_menu_item(tl!("Clear Events"));
+        panel.frame();
+        assert_eq!((events(&panel), undo_len(&panel)), (json!([]), undo + 3), "Clear Events removes the rest");
+        assert!(!panel.shows("onmouseover: 2;"), "the list is empty");
+        assert!(panel.app().session.active().unwrap().selection.symbol_part.is_some(), "the object stays selected");
+    }
+
     #[test]
     fn keyboard_selection_edits_and_removes_the_chosen_event() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());

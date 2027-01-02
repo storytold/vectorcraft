@@ -442,6 +442,9 @@ fn format_controls_are_the_zero_width_default_ignorables() {
     for ch in "a \u{2009}\u{3000}\u{2028}\u{3164}\u{FFA0}\u{301}".chars() {
         assert!(!is_format_control(ch), "U+{:04X}", ch as u32);
     }
+    // The document crate lists the same characters, but for the soft hyphen, which can show a hyphen.
+    let differ: Vec<char> = ('\0'..=char::MAX).filter(|&ch| is_format_control(ch) != vectorcraft_doc::blend::never_draws(ch)).collect();
+    assert_eq!(differ, ['\u{AD}']);
 }
 
 /// A zero-width space is a line break opportunity but not a word separator: a justified line

@@ -1544,6 +1544,8 @@ fn an_idle_canvas_with_a_failing_proof_device() {
     view.setup.target = cms::ProofTarget::Cmyk(name.into());
     view.proof_colors = true;
     vectorcraft_render::proof::set_view(view);
+    // What sets the proof view in the app counts up the documents' revisions, so that they are drawn again.
+    app.session.active_mut().unwrap().revision += 1;
     assert_eq!(cms::installed::retry_after(), None, "the device was not read yet");
     let delay = wait(&mut app);
     assert!(cms::installed::retry_after().is_some(), "drawing found that it is gone");

@@ -129,6 +129,115 @@ fn type_stays_between_the_paths_of_its_fills_with_effects() {
     assert_eq!(contents, Some((4, "HI".to_string(), false, 1.0)), "the characters are above the third fill");
 }
 
+/// How many type objects the layers of `doc` hold once the document is baked as a writer of each instance's art does,
+/// with the symbol instances that stay.
+fn type_left(doc: &Document) -> usize {
+    let baked = bake_document_placing_symbols(doc, true, WrittenLayers { non_printing: true, masks: true, tiles: true, ..Default::default() });
+    let mut left = 0;
+    for layer in &baked.as_ref().unwrap_or(doc).layers {
+        layer.walk(&mut |n| left += usize::from(matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. })));
+    }
+    left
+}
+
+/// Reshaped type of blank characters counts when it draws an underline, a strikethrough or a tab leader.
+#[test]
+fn reshaped_blanks_count_by_what_they_draw() {
+    let bent = |text: &str, change: &dyn Fn(&mut TextObject)| {
+        let style = CharStyle { fill: Paint::solid(Color::BLACK), ..Default::default() };
+        let mut t = TextObject::point(Point::new(50.0, 50.0), text, style);
+        change(&mut t);
+        let mut n = Node::new(NodeId(50), NodeKind::Text(Box::new(t)));
+        n.appearance.effects = vec![Effect { id: "warp.arc".into(), params: json!({"bend": 30}), visible: true }];
+        holding(vec![n])
+    };
+    let tab =
+        |leader: &str| vectorcraft_doc::TabStop { position: 80.0, align: vectorcraft_doc::TabAlign::Left, leader: leader.into(), align_on: '.' };
+    type Change<'a> = &'a dyn Fn(&mut TextObject);
+    let cases: [(&str, &str, Change<'_>, usize); 7] = [
+        ("spaces", "   ", &|_| {}, 0),
+        ("underlined spaces", "   ", &|t| t.runs[0].style.underline = true, 1),
+        ("struck through spaces", "   ", &|t| t.runs[0].style.strikethrough = true, 1),
+        ("a tab", " \t ", &|t| t.para.tabs = vec![tab("")], 0),
+        ("a tab with a leader", " \t ", &|t| t.para.tabs = vec![tab(".")], 1),
+        ("zero-width format controls", "\u{200B}\u{FEFF}", &|_| {}, 0),
+        ("a letter after a zero-width space", "\u{200B}A", &|_| {}, 1),
+    ];
+    for (what, text, change, want) in cases {
+        let doc = bent(text, change);
+        assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
+        if want == 1 {
+            assert_eq!(type_left(&doc), 0, "{what}, baked");
+        }
+    }
+}
+
+/// Type in a symbol counts when the scale of an instance, or a raster effect on the active fill of one, makes paths of it.
+/// Baking makes paths of the same type.
+#[test]
+fn type_in_a_symbol_counts_as_its_instances_place_and_paint_it() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let moved = || effect("distort.transform", json!({"moveH": 10}));
+    let type_of = |stroke_width: f64, effects: Vec<Effect>| {
+        let stroke = if stroke_width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+        let style = CharStyle { fill: Paint::solid(Color::BLACK), stroke, stroke_width, ..Default::default() };
+        let mut n = Node::new(NodeId(50), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), "A", style))));
+        n.appearance.effects = effects;
+        n
+    };
+    let instance = |id: u64, symbol: &str, xf: Affine| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+    let with_symbol = |own: Node, art: Vec<Node>| {
+        let mut doc = holding(art);
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(own) });
+        // An instance of the first symbol alone, as the symbol has it.
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(instance(55, "S", Affine::IDENTITY)) });
+        doc
+    };
+    let (half, turned, sheared) = (Affine::scale(0.5), Affine::rotate(0.5), Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]));
+    // Type with character strokes stays type where a Transform effect moves it, unless it is scaled or sheared.
+    for (what, symbol, xf, stroke_width, want) in [
+        ("as it is", "S", Affine::IDENTITY, 2.0, 0),
+        ("moved", "S", Affine::translate((30.0, 0.0)), 2.0, 0),
+        ("turned", "S", turned, 2.0, 0),
+        ("scaled", "S", half, 2.0, 1),
+        ("sheared", "S", sheared, 2.0, 1),
+        ("scaled, without strokes", "S", half, 0.0, 0),
+        ("scaled, in another symbol", "Outer", half, 2.0, 1),
+    ] {
+        let doc = with_symbol(type_of(stroke_width, vec![moved()]), vec![instance(60, symbol, xf)]);
+        assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
+        assert_eq!(type_left(&doc), 1 - want, "{what}, baked");
+    }
+    // One scaled instance is enough, whichever comes first.
+    for scales in [[Affine::IDENTITY, half], [half, Affine::IDENTITY]] {
+        let [first, second] = scales;
+        let doc = with_symbol(type_of(2.0, vec![moved()]), vec![instance(60, "S", first), instance(61, "S", second)]);
+        assert_eq!(type_outlined_by_effects(&doc), 1, "{scales:?}");
+    }
+    // A symbol that holds a smaller instance of itself ends.
+    let mut within = Node::group(NodeId(56), vec![Arc::new(type_of(2.0, vec![moved()])), Arc::new(instance(57, "S", half))]);
+    within.name = Some("Within".into());
+    let doc = with_symbol(within, vec![instance(60, "S", Affine::IDENTITY)]);
+    assert_eq!(type_outlined_by_effects(&doc), 1, "a symbol in itself");
+
+    let painted = |rows: Vec<Vec<Effect>>| {
+        let mut n = instance(60, "S", Affine::IDENTITY);
+        n.appearance.items = rows.into_iter().map(|effects| AppearanceItem::Fill(FillLayer { effects, ..FillLayer::new(Paint::None) })).collect();
+        n
+    };
+    let shadow = || effect("stylize.dropShadow", json!({}));
+    for (what, rows, want) in [
+        ("a fill without effects", vec![vec![]], 0),
+        ("a shadow on the fill", vec![vec![shadow()]], 1),
+        ("a hidden shadow on the fill", vec![vec![Effect { visible: false, ..shadow() }]], 0),
+        ("a shadow on a lower fill", vec![vec![shadow()], vec![]], 0),
+    ] {
+        let doc = with_symbol(type_of(0.0, vec![]), vec![painted(rows)]);
+        assert_eq!(type_outlined_by_effects(&doc), want, "{what}");
+        assert_eq!(type_left(&doc), 1 - want, "{what}, baked");
+    }
+}
+
 /// The type that effects turn into outlines is counted once each, and none of the type that baking keeps.
 #[test]
 fn the_type_that_effects_outline_is_counted() {
@@ -136,6 +245,7 @@ fn the_type_that_effects_outline_is_counted() {
     let moved = || Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
     let add = || Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
     let trap = || Effect { id: "pathfinder.trap".into(), params: json!({}), visible: true };
+    let rasterize = || Effect { id: RASTERIZE.into(), params: json!({}), visible: true };
     let type_of = |id: u64, text: &str, effects: Vec<Effect>| {
         let style = CharStyle { fill: Paint::solid(Color::BLACK), ..Default::default() };
         let mut n = Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(50.0, 50.0), text, style))));
@@ -157,6 +267,7 @@ fn the_type_that_effects_outline_is_counted() {
         ("moved", vec![type_of(50, "A", vec![moved()])], 0),
         ("bent", vec![type_of(50, "A", vec![bent()]), type_of(51, "B", vec![])], 1),
         ("combined letters", vec![type_of(50, "AB", vec![add()])], 1),
+        ("bent under a Rasterize effect", vec![type_of(50, "A", vec![bent(), rasterize()])], 1),
         ("blanks", vec![type_of(50, "  ", vec![bent()])], 0),
         ("in a bent group", vec![group_of(vec![bent()], vec![type_of(50, "A", vec![]), type_of(51, "B", vec![bent()])])], 2),
         ("in a moved group", vec![group_of(vec![moved()], vec![type_of(50, "A", vec![]), row(type_of(51, "B", vec![]))])], 1),

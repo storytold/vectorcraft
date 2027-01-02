@@ -18,11 +18,21 @@
 //!
 //! The rule reads the type of the other list in the same file: from the type of a function, a closure, a parameter or a
 //! `let`, through `clone`, `to_vec`, `unwrap` and `expect`, and through a chain of iterator methods that ends with
-//! `collect`, in which `map` takes the item or a field of a tuple. It does not report a list whose type the file does not
-//! write, such as a field of a struct or the result of a function in another file.
+//! `collect`, in which `map` takes the item or a field of a tuple. It follows a `&` and a `*` in front of a list: `iter` and
+//! the `into_iter` of a reference to a list give references, and the `into_iter` of an owned list gives its items.
+//!
+//! It does not report a list whose type the file does not write, such as a field of a struct or the result of a function in
+//! another file. An item type counts as one of the standard library when its path starts with `std`, `core` or `alloc`, written
+//! out or through an import, and when it is a bare name that no `use` in the file names, as with `use super::*`. So a type of
+//! the app with the name `String` is not reported when the file imports it or writes its path. The rule looks at the
+//! imports of the whole file together, and it follows no `use` with an `as`, no type alias and no import from a module that
+//! gives a type of the standard library another path: such an item is not reported. A `Vec`, a `VecDeque`, an `Option` and a
+//! `Result` that hold the items are known by their names alone. `clone` and `to_owned` are taken to give an owned list, so the
+//! rule misses the references that `into_iter` gives for the clone of a slice.
 //!
 //! When a change of a `Cargo.toml` brings `serde_json` into the tests of a crate, the files of the crate that the change does
-//! not touch are read too, for the comparisons that are ambiguous only with `serde_json`.
+//! not touch are read too, for the comparisons that are ambiguous only with `serde_json`. In a changed file, a hit on an
+//! unchanged line counts when the base did not have it, for example after a change of an import alone.
 //!
 //! <https://doc.rust-lang.org/std/cmp/trait.PartialEq.html> and <https://doc.rust-lang.org/std/borrow/enum.Cow.html> list
 //! the impls of the standard library, and <https://docs.rs/serde_json/latest/serde_json/enum.Value.html> lists the types
@@ -130,9 +140,26 @@ fn is_open(m: &[u8], item: &str, json: bool) -> bool {
     let is_type = |ty: &str| path == ty || path == name && ty.rsplit("::").next() == Some(name) && imports_at(m).any(|(_, import)| import == ty);
     if name == "Cow" {
         // A lifetime can be before the type.
-        return types(arguments.strip_suffix('>').unwrap_or_default()).last().is_some_and(|borrowed| is_open(m, borrowed, json));
+        let borrowed = types(arguments.strip_suffix('>').unwrap_or_default()).last().copied();
+        return borrowed.is_some_and(|borrowed| is_open(m, borrowed, json)) && is_of_std(m, path);
     }
-    WITH_SEVERAL.contains(&name) || is_type("std::path::Path") || json && (WITH_JSON.contains(&name) || is_type("serde_json::Value"))
+    WITH_SEVERAL.contains(&name) && is_of_std(m, path)
+        || is_type("std::path::Path")
+        || json && (WITH_JSON.contains(&name) || is_type("serde_json::Value"))
+}
+
+/// Whether `path`, which ends with the name of a type of the standard library, is that type: its path is written out, or the
+/// imports of the file give its first name from there. A bare name that no import gives is that type too.
+fn is_of_std(m: &[u8], path: &str) -> bool {
+    let first = |path: &str| path.trim_start_matches("::").split("::").next().unwrap_or_default().to_owned();
+    let is_std = |path: &str| matches!(first(path).as_str(), "std" | "core" | "alloc");
+    if is_std(path) {
+        return true;
+    }
+    let name = first(path);
+    let gives = |import: &String| import.strip_suffix("::self").unwrap_or(import).rsplit("::").next() == Some(name.as_str());
+    let imports: Vec<String> = imports_at(m).map(|(_, import)| import).filter(gives).collect();
+    if imports.is_empty() { path == name } else { imports.iter().all(|import| is_std(import)) }
 }
 
 /// Reads the type of an expression where the file writes it. A `_` stands for a part that it does not write.
@@ -144,11 +171,18 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// The type of the expression in `span`.
+    /// The type of the expression in `span`, with the `&` and the `*` in front of it.
     fn ty(&mut self, span: Span, steps: usize) -> Option<String> {
+        let m = &self.file.m;
+        let inner = value(m, span);
+        let ty = self.plain(inner, steps)?;
+        Some(signed(m, (span.0, inner.0), ty))
+    }
+
+    /// The type of the expression in `span`, which has no sign in front of it ([`value`]).
+    fn plain(&mut self, (from, to): Span, steps: usize) -> Option<String> {
         let steps = steps.checked_sub(1)?;
         let m = &self.file.m;
-        let (from, to) = value(m, span);
         let text = &m[from..to];
         if from < to && text.iter().all(|&c| name_byte(c)) {
             return self.local(&String::from_utf8_lossy(text), from, steps);
@@ -158,7 +192,8 @@ impl Reader<'_> {
         }
         let (at, name, before) = method(m, (from, to))?;
         match name {
-            b"as_slice" | b"clone" | b"to_owned" | b"to_vec" => self.ty(before, steps),
+            b"as_slice" => Some(format!("&{}", referred(&self.ty(before, steps)?))),
+            b"clone" | b"to_owned" | b"to_vec" => Some(referred(&self.ty(before, steps)?).to_owned()),
             b"expect" | b"unwrap" => first_argument(&self.ty(before, steps)?, &["Option", "Result"]).map(str::to_owned),
             b"collect" => {
                 let open = skip_ws(m, at + name.len());
@@ -177,7 +212,16 @@ impl Reader<'_> {
         let m = &self.file.m;
         let (at, name, before) = method(m, value(m, span))?;
         match name {
-            b"into_iter" => item_of(&self.ty(before, steps)?).map(str::to_owned),
+            b"into_iter" => {
+                let ty = self.ty(before, steps)?;
+                let item = item_of(&ty)?;
+                // The items of a list behind a reference are references too.
+                Some(match ty[..ty.len() - referred(&ty).len()].trim_end() {
+                    "" => item.to_owned(),
+                    reference if reference.ends_with("mut") => format!("&mut {item}"),
+                    _ => format!("&{item}"),
+                })
+            }
             b"iter" => item_of(&self.ty(before, steps)?).map(|item| format!("&{item}")),
             b"iter_mut" => item_of(&self.ty(before, steps)?).map(|item| format!("&mut {item}")),
             b"cloned" | b"copied" => self.item(before, steps).map(|item| pointee(&item).to_owned()),
@@ -258,6 +302,18 @@ fn value(m: &[u8], mut span: Span) -> Span {
     }
 }
 
+/// The type `ty` of an expression with the signs in `span`, the code in front of it: a `&` makes a reference, and a `*` takes
+/// one away. The statements of a block before the expression do not count.
+fn signed(m: &[u8], (from, to): Span, ty: String) -> String {
+    let signs = (from..to).rev().take_while(|&at| !matches!(m[at], b';' | b'}'));
+    signs.fold(ty, |ty, at| match m[at] {
+        b'&' if is_word(m, skip_ws(m, at + 1), b"mut") => format!("&mut {ty}"),
+        b'&' => format!("&{ty}"),
+        b'*' => pointee(&ty).to_owned(),
+        _ => ty,
+    })
+}
+
 /// The method that the expression in `span` ends with a call of: where its name starts, the name, and what it is called on.
 fn method(m: &[u8], span: Span) -> Option<(usize, &[u8], Span)> {
     let at = last_method(m, span)?;
@@ -286,12 +342,7 @@ fn mapped(m: &[u8], span: Span, ty: &str) -> Option<String> {
         // The sum of a number and a reference to one is a number.
         return Some(referred(&ty).to_owned());
     }
-    let signs = m[body..from].iter().rev().take_while(|&&c| !matches!(c, b';' | b'}'));
-    Some(signs.fold(ty, |ty, sign| match sign {
-        b'&' => format!("&{ty}"),
-        b'*' => pointee(&ty).to_owned(),
-        _ => ty,
-    }))
+    Some(signed(m, (body, from), ty))
 }
 
 /// The type of `name` in the pattern in `span`, which takes a value of the type `ty`. A `&` in the pattern takes one off the
@@ -361,7 +412,7 @@ fn pointee(ty: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, is_scanned, lint_file, places, touches};
+    use super::super::{Ctx, finish, hits_since, is_scanned, lint_file, places, touches};
     use super::*;
 
     const PATH: &str = "crates/x/src/tests.rs";
@@ -465,6 +516,9 @@ where
             "Row",
             "Strings",
             "row::Value",
+            "row::String",
+            "crate::row::Vec<char>",
+            "row::Cow<'static, str>",
             "fn() -> Vec<usize>",
             "Cow<'static, char>",
             "Cow<'static, Row>",
@@ -485,13 +539,39 @@ where
             let src = format!("{import}\nfn t(values: &[Value]) {{\n    assert_eq!(values, []);\n}}\n");
             assert_eq!(reported(&src, &with("serde_json")).len(), count, "{import}");
         }
+        // So can a type with the name of one of the standard library.
+        for (import, item, count) in [
+            ("use super::*;", "String", 1),
+            ("use super::row::String;", "String", 0),
+            ("use super::row::{Row, String as Text};", "String", 1),
+            ("use std::path::{self, PathBuf};", "PathBuf", 1),
+            ("use std::path::{self, PathBuf};", "path::PathBuf", 1),
+            ("use ::std::ffi;", "ffi::OsString", 1),
+            ("use super::path;", "path::PathBuf", 0),
+            ("use super::row::Cow;", "Cow<'static, str>", 0),
+        ] {
+            let src = format!("{import}\nfn t(values: &[{item}]) {{\n    assert_eq!(values, []);\n}}\n");
+            assert_eq!(reported(&src, &with("serde")).len(), count, "{import} {item}");
+        }
     }
 
     /// A reference compares with `&B` and with `&mut B`, and a `char` compares with a `char` alone.
     #[test]
     fn a_chain_of_methods_tells_whether_the_items_are_references() {
-        let chars = "fn t(all: &[char], pairs: &[(char, &char)]) {\n    assert_eq!(LIST.collect::<Vec<_>>(), []);\n}\n";
+        let chars = "fn t(all: &[char], own: Vec<char>, pairs: &[(char, &char)]) {\n    let lent = &own;\n    \
+                     assert_eq!(LIST.collect::<Vec<_>>(), []);\n}\n";
         for (list, item) in [
+            ("all.into_iter()", Some("&char")),
+            ("lent.into_iter()", Some("&char")),
+            ("(&own).into_iter().rev()", Some("&char")),
+            ("(&mut own).into_iter()", Some("&mut char")),
+            ("own.as_slice().into_iter()", Some("&char")),
+            ("pairs.into_iter().map(|(first, _)| first)", Some("&char")),
+            ("own.into_iter()", None),
+            ("(*lent).into_iter()", None),
+            ("lent.clone().into_iter()", None),
+            ("all.into_iter().copied()", None),
+            ("all.into_iter().map(|&c| c)", None),
             ("all.iter()", Some("&char")),
             ("all.iter_mut()", Some("&mut char")),
             ("all.iter().rev().filter(|c| c.is_ascii())", Some("&char")),
@@ -640,6 +720,41 @@ where
         let allowed = src.replace("    assert_eq!(", "    // test-lint: allow untyped-empty the macro of this crate gives the type\n    assert_eq!(");
         assert_ne!(allowed, src);
         assert_eq!(reported(&allowed, &with("serde_json")).len(), 0);
+    }
+
+    #[test]
+    fn a_change_of_an_import_alone_counts() {
+        let repo = tempfile::Builder::new().prefix("test-lint-untyped-empty-import-").tempdir().unwrap();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(PATH).parent().unwrap()).unwrap();
+        std::fs::write(root.join("crates/x/Cargo.toml"), "[package]\nname = \"x\"\n[dependencies]\nserde_json = \"1\"\n").unwrap();
+        git(root, &["init", "--quiet"]).unwrap();
+        for (item, before, after, lines) in [
+            ("String", "use row::String;\n", "use std::string::String;\n", vec![8]),
+            // A bare name without an import is the type of the standard library.
+            ("String", "use row::String;\n", "", vec![7]),
+            ("Value", "use row::Value;\n", "use serde_json::Value;\n", vec![8]),
+            ("String", "use std::string::String;\n", "use row::String;\n", vec![]),
+            // The base had these hits, the last one on another line.
+            ("String", "use std::string::String;\n", "use alloc::string::String;\n", vec![]),
+            ("String", "", "use std::string::String;\n", vec![]),
+        ] {
+            let write = |import: &str| {
+                // The second import keeps the changed line away from the function, whose lines count too.
+                let head = format!("{import}use super::make;\nfn made() -> Vec<{item}> {{\n    make()\n}}\n");
+                let src = format!("{head}#[test]\nfn t() {{\n    assert_eq!(made(), []);\n}}\n");
+                std::fs::write(root.join(PATH), src).unwrap();
+            };
+            write(before);
+            git(root, &["add", "-A"]).unwrap();
+            let base = git(root, &["write-tree"]).unwrap();
+            write(after);
+            let files = [PATH.to_owned()];
+            let mut counted = hits_since(root, &base, &files, Default::default(), &Default::default()).unwrap().counted;
+            counted.retain(|hit| hit.rule == Rule::UntypedEmpty);
+            let found: Vec<usize> = counted.iter().map(|hit| hit.line).collect();
+            assert_eq!(found, lines, "{item}: {before:?} to {after:?}");
+        }
     }
 
     #[test]
