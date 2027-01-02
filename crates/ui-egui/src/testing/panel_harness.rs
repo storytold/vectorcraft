@@ -194,9 +194,20 @@ pub struct Panel {
     app: Rc<RefCell<VectorcraftApp>>,
     /// The announcements the frames made since the last [`Panel::take_said`], in order.
     said: Vec<String>,
+    /// Held by a panel whose runs are counted ([`Panel::steady`]). The last field, so that the app is dropped first.
+    _steady: Option<super::SteadyInputs>,
 }
 
 impl Panel {
+    /// The panel, holding [`super::steady_inputs`] until it is dropped: the scan of the installed fonts has ended, and
+    /// only this thread changes the fonts and the plug-ins. A test that counts the runs of a view calls it before the
+    /// frames that settle the panel, because the views can run once more after the scan's end.
+    #[must_use]
+    pub fn steady(mut self) -> Self {
+        self._steady = Some(super::steady_inputs());
+        self
+    }
+
     /// Draws `draw` over `app` and settles its first frames.
     pub fn new(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
         Self::showing(app, draw)
@@ -242,7 +253,7 @@ impl Panel {
         }
         // The fixture's context is the app's window, as a host's is.
         app.borrow_mut().ui_ctx = Some(fixture.ctx().clone());
-        let mut panel = Panel { fixture, app, said: Vec::new() };
+        let mut panel = Panel { fixture, app, said: Vec::new(), _steady: None };
         panel.frame();
         panel.frame();
         panel

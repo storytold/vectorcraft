@@ -179,8 +179,7 @@ pub(crate) fn font_change() -> FontChange {
     }
     let holder = STEADY.with(std::cell::Cell::get) > 0;
     let mut s = steadiness();
-    #[cfg(test)]
-    font_changers().push(std::thread::current().id());
+    *font_changers().entry(std::thread::current().id()).or_default() += 1;
     s.waiting += 1;
     s.holders_waiting += usize::from(holder);
     let waits = |s: &Steadiness| s.changing || if holder { s.holders > s.holders_waiting } else { s.holders > 0 };
@@ -204,11 +203,22 @@ pub(crate) fn font_changes_held_back() -> bool {
     s.holders > 0 || s.changing
 }
 
-/// The threads that have asked to change a font database's generation ([`font_change`]).
-#[cfg(test)]
-pub(crate) fn font_changers() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>> {
-    static CHANGERS: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
+/// The threads that have asked to change a font database's generation ([`font_change`]), each with how often it has.
+fn font_changers() -> std::sync::MutexGuard<'static, std::collections::HashMap<std::thread::ThreadId, usize>> {
+    static CHANGERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>> =
+        std::sync::LazyLock::new(Default::default);
     CHANGERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How often the thread `id` has asked for one of the changes of [`font_change_asked`].
+pub(crate) fn font_changes_asked(id: std::thread::ThreadId) -> usize {
+    font_changers().get(&id).copied().unwrap_or_default()
+}
+
+/// Whether the thread `id` has asked to change the fonts, the hyphenation exceptions or the Language
+/// packs: the change has been made, or waits for the [`SteadyFonts`] that other threads hold.
+pub fn font_change_asked(id: std::thread::ThreadId) -> bool {
+    font_changes_asked(id) > 0
 }
 
 /// What a thread asked the gate for: its first [`SteadyFonts`] or a [`FontChange`].

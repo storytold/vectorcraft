@@ -59,9 +59,10 @@ fn new_app() -> VectorcraftApp {
     app
 }
 
-/// The Properties panel as the dock shows it over `app`, after the frames that settle it.
+/// The Properties panel as the dock shows it over `app`, after the frames that settle it. While it lasts, no other
+/// thread's font or plug-in runs a section ([`Panel::steady`]).
 fn docked(app: VectorcraftApp) -> Panel {
-    let mut panel = Panel::showing(app, |app, ui| crate::dock::panel_body(app, ui, "properties"));
+    let mut panel = Panel::showing(app, |app, ui| crate::dock::panel_body(app, ui, "properties")).steady();
     panel.room(egui::vec2(400.0, 1600.0));
     runs_in(&mut panel, 10);
     assert_eq!(runs_in(&mut panel, 5), [0; 5], "idle frames replay every section");
@@ -273,6 +274,30 @@ fn the_pointer_over_an_align_button_runs_the_align_section_alone() {
     assert!(runs[Section::Align as usize] > 0, "the pointer runs the Align section: {runs:?}");
     assert_eq!(runs[Section::Transform as usize], 0, "no frame runs the Transform section");
     assert_eq!(runs.iter().sum::<u64>(), runs[Section::Align as usize], "no frame runs another section: {runs:?}");
+}
+
+/// A change of the fonts' inputs that another thread makes while the sections' runs are counted runs none of them: it
+/// waits until the panel is dropped. The Transform section's inputs hold those of the fonts. It runs in a process of its
+/// own ([`crate::testing::in_own_process`]): the Language packs are the whole process's.
+#[test]
+fn a_font_change_on_another_thread_waits_for_the_counted_panel() {
+    if !crate::testing::in_own_process("panels::properties::selection_sections::tests::a_font_change_on_another_thread_waits_for_the_counted_panel") {
+        return;
+    }
+    use vectorcraft_text::{FontDb, test_fonts};
+    let mut panel = one_rectangle();
+    let before = vectorcraft_text::layout_inputs();
+    let changing = std::thread::spawn(|| vectorcraft_text::hyphen::change_language_packs(|| ()));
+    let asked = || test_fonts::font_change_asked(changing.thread().id()) || changing.is_finished();
+    vectorcraft_testkit::wait_until("the thread to ask for its change", asked);
+    // A thread's first guard waits for a change that can start, so a change the panel did not hold back has ended here.
+    let guard = test_fonts::steady_fonts(FontDb::global());
+    let runs = runs_in(&mut panel, 5);
+    drop(guard);
+    drop(panel);
+    changing.join().unwrap();
+    assert_eq!(runs, [0; 5], "the change waits, and every section replays");
+    assert_ne!(vectorcraft_text::layout_inputs(), before, "the change is made once the panel is dropped");
 }
 
 /// The menu of More Align options sets how Align measures objects: each row shows whether its preference is on and turns

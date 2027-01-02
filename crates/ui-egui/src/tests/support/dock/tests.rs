@@ -9,7 +9,8 @@ fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::panel_body(app, ui, SHOWN.with(|s| *s.borrow()));
 }
 
-/// Panel `id` over a document with a rectangle selected, after its first frames.
+/// Panel `id` over a document with a rectangle selected, after its first frames. While it lasts, no other thread's font
+/// or plug-in runs its body ([`Panel::steady`]).
 fn panel(id: &'static str) -> Panel {
     panel_with_paint(id, false)
 }
@@ -17,7 +18,8 @@ fn panel(id: &'static str) -> Panel {
 fn panel_with_paint(id: &'static str, record: bool) -> Panel {
     SHOWN.with(|s| *s.borrow_mut() = id);
     let app = properties_app();
-    let mut panel = if record { Panel::recording(app, draw) } else { Panel::new(app, draw) };
+    let panel = if record { Panel::recording(app, draw) } else { Panel::new(app, draw) };
+    let mut panel = panel.steady();
     panel.frame();
     panel.frame();
     panel

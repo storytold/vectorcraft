@@ -1489,7 +1489,7 @@ mod tests {
         test_readout_region(&mut app, "en-US");
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
-        let mut panel = Panel::new(app, shell_status_bar);
+        let mut panel = Panel::new(app, shell_status_bar).steady();
         panel.room(egui::vec2(1600.0, 300.0));
         panel.frame();
         panel.frame();
@@ -2033,7 +2033,7 @@ mod tests {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
-        let mut panel = Panel::new(app, status_bar);
+        let mut panel = Panel::new(app, status_bar).steady();
         panel.room(egui::vec2(1200.0, 300.0));
         panel.frame();
         panel.frame();
@@ -2067,7 +2067,7 @@ mod tests {
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-        let mut panel = Panel::new(app, status_bar);
+        let mut panel = Panel::new(app, status_bar).steady();
         panel.room(egui::vec2(1200.0, 300.0));
         panel.frame();
         panel.frame();
@@ -2093,7 +2093,7 @@ mod tests {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
         app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
-        let mut panel = Panel::new(app, status_bar);
+        let mut panel = Panel::new(app, status_bar).steady();
         panel.room(egui::vec2(1200.0, 300.0));
         panel.frame();
         panel.frame();

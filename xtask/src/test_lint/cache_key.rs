@@ -31,7 +31,7 @@ use super::{
 const STEPS: usize = 8;
 
 /// Calls that keep the text of a key.
-const SAME_TEXT: &[&[u8]] = &[b".into()", b".to_owned()", b".to_string()", b".clone()", b".as_str()"];
+const SAME_TEXT: &[&[u8]] = &[b"into", b"to_owned", b"to_string", b"clone", b"as_str"];
 
 /// Tests by their index, each with the locks that it holds where it uses a key.
 type Tests = BTreeMap<usize, BTreeSet<String>>;
@@ -446,13 +446,38 @@ fn keeps(m: &[u8], from: usize, (start, call): Span, to: usize) -> bool {
 }
 
 /// The expression without the calls at its end that keep its text.
-fn without_conversions(m: &[u8], (from, to): Span) -> Span {
+pub(super) fn without_conversions(m: &[u8], (from, to): Span) -> Span {
     let mut end = from + m[from..to].trim_ascii_end().len();
-    while let Some(call) = SAME_TEXT.iter().find(|call| m[from..end].ends_with(call)) {
-        end -= call.len();
-        end = from + m[from..end].trim_ascii_end().len();
+    while let Some(dot) = m[from..end].iter().rposition(|&c| c == b'.').map(|dot| from + dot)
+        && conversion_end(m, dot) == Some(end)
+    {
+        end = from + m[from..dot].trim_ascii_end().len();
     }
     (from, end)
+}
+
+/// Where the calls that keep the text of the expression before `at` end.
+pub(super) fn after_conversions(m: &[u8], mut at: usize) -> usize {
+    loop {
+        at = skip_ws(m, at);
+        let Some(end) = conversion_end(m, at) else { return at };
+        at = end;
+    }
+}
+
+/// The end of a call from `SAME_TEXT` at the dot, including whitespace and masked comments between its tokens.
+fn conversion_end(m: &[u8], dot: usize) -> Option<usize> {
+    if m.get(dot) != Some(&b'.') || dot.checked_sub(1).and_then(|before| m.get(before)) == Some(&b'.') {
+        return None;
+    }
+    let name = skip_ws(m, dot + 1);
+    let end = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
+    let open = skip_ws(m, end);
+    if !SAME_TEXT.contains(&&m[name..end]) || m.get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = skip_ws(m, open + 1);
+    (m.get(close) == Some(&b')')).then_some(close + 1)
 }
 
 #[cfg(test)]
@@ -477,6 +502,21 @@ mod tests {
     /// How many hits two tests have, one with each of these bodies.
     fn pair(helpers: &str, a: &str, b: &str) -> usize {
         hits(&format!("{helpers}#[test]\nfn a() {{\n{a}\n}}\n#[test]\nfn b() {{\n{b}\n}}\n")).len()
+    }
+
+    #[test]
+    fn conversions_with_comments_keep_the_text_in_both_directions() {
+        let key = "key".len();
+        for (src, preserved) in [
+            ("key.to_owned(/* keep the text */)", true),
+            ("key /* before the dot */ . /* after the dot */ as_str ()\n.to_owned(/* keep the text */)", true),
+            ("key.to_owned(/* argument */ value)", false),
+        ] {
+            let m = super::super::mask(src);
+            let (base, after) = if preserved { (key, m.len()) } else { (m.len(), key) };
+            assert_eq!(super::without_conversions(&m, (0, m.len())), (0, base), "{src}");
+            assert_eq!(super::after_conversions(&m, key), after, "{src}");
+        }
     }
 
     #[test]

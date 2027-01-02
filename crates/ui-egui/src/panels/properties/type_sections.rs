@@ -243,7 +243,7 @@ mod tests {
         app.run("select.set", json!({"ids": [text]})).unwrap();
         app.select_tool("type");
         app.session.set_tool_option("textSelection", &json!({"editing": text, "anchor": 12, "caret": 12}));
-        let mut panel = Panel::new(app, super::super::show);
+        let mut panel = Panel::new(app, super::super::show).steady();
         panel.room(egui::vec2(400.0, 2000.0));
         runs_in(&mut panel, 4);
         panel
@@ -434,7 +434,7 @@ mod tests {
         if block {
             app.run("type.dynamicText", json!({"on": true})).unwrap();
         }
-        let mut panel = Panel::new(app, super::super::show);
+        let mut panel = Panel::new(app, super::super::show).steady();
         panel.room(egui::vec2(400.0, 2000.0));
         runs_in(&mut panel, 10);
         panel

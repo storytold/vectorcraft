@@ -8,18 +8,18 @@
 //! integration test, `i18n::set_current` with another language than English. The app's unit tests
 //! each have a language of their own.
 //!
-//! In a unit test of an engine crate it also reads the changes of the fonts and the Language packs:
-//! the calls of [`RAISERS`] and [`USE_FONTS`], the commands of [`FONT_COMMANDS`], the `fontsFolder`
-//! and `loadDocumentFonts` preferences, and an open with `loadDocumentFonts` or with
-//! `LoadOptions { load_document_fonts: true, … }`. `loadDocumentFonts` set to `false` loads no font
-//! and passes. After another of these changes, the documents of every
-//! session in the process are laid out again and get a new revision. The tests that compare revisions
-//! take no lock. Only a process of its own keeps the change from them.
+//! In a unit test of an engine crate or of the interface ([`SESSION_CRATES`]) it also reads the changes
+//! of the fonts and the Language packs: the calls of [`RAISERS`] and [`USE_FONTS`], the commands of
+//! [`FONT_COMMANDS`], the `fontsFolder` and `loadDocumentFonts` preferences, and an open with
+//! `loadDocumentFonts` or with `LoadOptions { load_document_fonts: true, … }`. `loadDocumentFonts` set
+//! to `false` loads no font and passes. After another of these changes, the documents of every session
+//! in the process are laid out again and get a new revision. The tests that compare revisions take no
+//! lock. Only a process of its own keeps the change from them.
 //!
 //! These are not reported:
 //!
 //! - A test that holds a lock or a guard at the change of another setting than the fonts and the
-//!   Language packs of an engine crate: a local with what a call with the word `steady`, `serial`,
+//!   Language packs in those crates: a local with what a call with the word `steady`, `serial`,
 //!   `lock` or `turn` in its name gives, or a local that starts with `_` with what another function
 //!   gives (`let _adding = adding_fonts();`). A function in the file has to give a `…Guard` or
 //!   lock and give a type of its own. A function from another file must not be named after a folder
@@ -30,7 +30,7 @@
 //! - A test that runs in a process of its own (`in_own_process` with the name of that test), as
 //!   `shared-color` reads it, an ignored one, and the only test of a file in the `tests` folder itself.
 //! - A call that sets the value in use again, such as
-//!   `set_hyphenation_exceptions(&hyphenation_exceptions())`. In an engine crate,
+//!   `set_hyphenation_exceptions(&hyphenation_exceptions())`. In those crates,
 //!   `packs::set_backend` counts a change also then.
 //! - A call that the test never runs: in a function or closure that it does not call, a `Drop` of a
 //!   type that it does not make, or `stringify!`.
@@ -64,9 +64,13 @@ const LANGUAGE: &str = "i18n::set_current";
 /// starts with, both written with their quotes.
 const PREFERENCES: &[(&[u8], &str)] = &[(b"\"hyphenationExceptions\"", "\"\""), (b"\"blackOnScreen\"", "\"rich\"")];
 
-/// The functions of the engine that count a change of the fonts or the Language packs. The documents
+/// How the paths of the crates start whose unit tests open documents in sessions: the engine's crates
+/// and the interface's.
+const SESSION_CRATES: &[&str] = &["crates/engine", "crates/ui-egui"];
+
+/// The functions of the engine and of the text crate that count a change of the fonts or the Language packs. The documents
 /// of every session in the process are laid out again after it.
-const RAISERS: &[&str] = &["fonts_changed", "packs_changed", "packs::set_backend"];
+const RAISERS: &[&str] = &["fonts_changed", "packs_changed", "packs::set_backend", "change_language_packs"];
 
 /// The method of the font database that adds fonts for a document. The engine counts a change when
 /// that document lets go of them.
@@ -95,14 +99,14 @@ const LOAD_FIELD: &[u8] = b"load_document_fonts";
 pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
     let last = |path: &str| contains(&file.m, path.rsplit("::").next().unwrap_or(path).as_bytes());
     let unit = file.path.contains("/src/");
-    let engine = unit
-        && file.path.starts_with("crates/engine")
+    let sessions = unit
+        && SESSION_CRATES.iter().any(|krate| file.path.starts_with(krate))
         && (RAISERS.iter().any(|path| last(path))
             || [USE_FONTS, LOAD_FIELD].iter().any(|name| contains(&file.m, name))
             || FONT_COMMANDS.iter().any(|command| contains(file.src, command))
             || [FONTS_FOLDER, LOAD_FONTS].iter().any(|key| contains(file.src, key)));
     let sets = || SETTERS.iter().any(|(setter, _)| last(setter)) || PREFERENCES.iter().any(|(key, _)| contains(file.src, key));
-    if !engine && !last(LANGUAGE) && !sets() {
+    if !sessions && !last(LANGUAGE) && !sets() {
         return vec![];
     }
     // A file in the `tests` folder itself is a program of its own, unless it has modules in other files.
@@ -127,7 +131,7 @@ pub(super) fn hits(file: &File, allows: &[(usize, Rule)]) -> Vec<Hit> {
                 && !runs_alone(file, t, t, at)
                 && (idle(at) || runs(file, t, at, false, locks, FUEL).iter().any(open))
         };
-        let fonts = if engine { font_changes(file, t) } else { vec![] };
+        let fonts = if sessions { font_changes(file, t) } else { vec![] };
         let (at, note) = if let Some(at) = fonts.into_iter().filter(|&at| shared(at, false)).min() {
             (at, "changes the fonts or Language packs of the whole process, which gives the documents of the tests beside it a new revision")
         } else if let Some(at) = changes.filter(|&at| shared(at, true)).min() {
@@ -305,7 +309,7 @@ fn starts_with_literal(value: &str, off: &str) -> bool {
     value.strip_prefix(off).is_some_and(|rest| off.ends_with('"') || rest.is_empty() || rest.starts_with([',', ')', '}']))
 }
 
-/// The places in `t`, a unit test of an engine crate, that change the fonts or the Language packs
+/// The places in `t`, a unit test of one of [`SESSION_CRATES`], that change the fonts or the Language packs
 /// which every document of the process is laid out in: a call of [`RAISERS`], a run of a command of
 /// [`FONT_COMMANDS`], also in a batch, the Additional Fonts Folder, and a document opened with the
 /// fonts beside it.
@@ -807,6 +811,8 @@ mod tests {
             ("let _steady = steady_fonts(db);\ns.execute(\"text.rescanFonts\", &json!({})).unwrap();", 4),
             ("let _turn = packs_lock();\npacks::set_backend(Some(fake));", 4),
             ("let _turn = packs_lock();\npacks::set_backend(packs::backend());", 4),
+            ("let changing = std::thread::spawn(|| vectorcraft_text::hyphen::change_language_packs(|| ()));", 3),
+            ("use vectorcraft_text::hyphen::change_language_packs;\nchange_language_packs(|| ());", 4),
             ("let loaded = run(&mut s, \"text.useDocumentFonts\", json!({}));", 3),
             ("s.execute(\"command.batch\", &json!({\"commands\": [{\"command\": \"text.rescanFonts\"}]})).unwrap();", 3),
             ("s.execute(\"prefs.set\", &json!({\"key\": \"fontsFolder\", \"value\": dir})).unwrap();", 3),
@@ -954,9 +960,28 @@ json!({\"command\": \"text.rescanFonts\"})
             assert!(engine(body).is_empty(), "{body}");
         }
         let rescan = "#[test]\nfn t() {\ns.execute(\"text.rescanFonts\", &json!({})).unwrap();\n}\n";
-        assert_eq!(found("crates/engine/src/tests.rs", rescan), [(3, "t".to_owned())]);
-        assert_eq!(found("crates/ui-egui/src/tests.rs", rescan), [], "each test of the app has a process of its own");
+        for path in ["crates/engine/src/tests.rs", "crates/ui-egui/src/tests.rs", "crates/ui-egui-tests-panels/src/fonts.rs"] {
+            assert_eq!(found(path, rescan), [(3, "t".to_owned())], "{path}");
+        }
+        assert_eq!(found("crates/render/src/tests.rs", rescan), [], "a crate without sessions");
         assert_eq!(found("crates/engine/tests/it/fonts.rs", rescan), [], "an integration test");
+    }
+
+    #[test]
+    fn a_font_scan_in_a_test_of_the_interface_needs_its_own_process() {
+        const PATH: &str = "crates/ui-egui/src/tests/autosave.rs";
+        let guard = "if !crate::testing::in_own_process(\"tests::autosave::t\") {\nreturn;\n}";
+        for (body, line) in [
+            ("app.session.begin_interaction(\"Typing\").unwrap();\nSession::new().execute(\"text.rescanFonts\", &json!({})).unwrap();", 4),
+            ("round_waits_for(\"typing\", |_| {\nSession::new().execute(\"text.rescanFonts\", &json!({})).unwrap();\n}, |app| cancel(app));", 4),
+            ("let scanned = |panel: &Panel| {\npanel.app().run(\"text.rescanFonts\", json!({})).unwrap();\n};\nscanned(&panel);", 4),
+        ] {
+            let test = |body: &str| format!("#[test]\nfn t() {{\n{body}\n}}\n");
+            assert_eq!(found(PATH, &test(body)), [(line, "t".to_owned())], "{body}");
+            assert_eq!(found(PATH, &test(&format!("{guard}\n{body}"))), [], "{body}");
+        }
+        let params = "#[test]\nfn t() {\nlet params = json!({\"commands\": [{\"command\": \"text.rescanFonts\"}]});\napp.report(\"command.batch\", &params);\n}\n";
+        assert_eq!(found(PATH, params), [], "a command that does not run");
     }
 
     #[test]

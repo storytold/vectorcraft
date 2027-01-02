@@ -66,11 +66,14 @@ fn hidden_characters_lay_out_only_type_that_changed() {
     assert!(kept_hidden(&app, &ids).iter().zip(&after).all(|(a, b)| !Arc::ptr_eq(a, b)), "other fonts lay all type out again");
 }
 
-/// A change of the Language packs lays the hidden characters of every type object out again. Other
-/// tests change the fonts and the hyphenation exceptions, which do the same, so the change is tried
-/// again until both stay the same around it.
+/// A change of the Language packs lays the hidden characters of every type object out again, and the type in the documents
+/// of every session, so the test runs in a process of its own. The end of the installed fonts' scan does the same, so
+/// the change is tried again until the fonts stay the same around it.
 #[test]
 fn hidden_characters_are_laid_out_again_when_the_language_packs_change() {
+    if !crate::testing::in_own_process("canvas::marks::tests::hidden_characters_are_laid_out_again_when_the_language_packs_change") {
+        return;
+    }
     use vectorcraft_text::{FontDb, hyphen::change_language_packs, hyphenation_exceptions, layout_inputs};
     let others = || (FontDb::global().generation(), hyphenation_exceptions());
     let mut app = app();

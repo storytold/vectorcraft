@@ -455,7 +455,7 @@ mod tests {
 
     /// The whole Properties panel showing `app`, after the frames that settle it.
     fn panel(app: VectorcraftApp) -> Panel {
-        let mut panel = Panel::new(app, super::super::show);
+        let mut panel = Panel::new(app, super::super::show).steady();
         panel.room(egui::vec2(400.0, 1000.0));
         for _ in 0..3 {
             panel.frame();

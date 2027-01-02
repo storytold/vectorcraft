@@ -701,6 +701,7 @@ pub(crate) mod tests {
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();
+        let _steady = crate::testing::steady_inputs();
         let mut panel = Panel::showing(properties_app(), move |app, ui| {
             if let Some((what, change)) = before_draw.take() {
                 let revision = app.session.active().unwrap().revision;
@@ -734,6 +735,7 @@ pub(crate) mod tests {
     /// the Artboard tool's Preset menu button in the frames after without input.
     #[test]
     fn a_saved_artboard_preset_added_without_a_command_shows_in_the_properties_panel() {
+        let _steady = crate::testing::steady_inputs();
         let mut app = properties_app();
         app.select_tool("artboard");
         let save = std::rc::Rc::new(Cell::new(false));
@@ -762,6 +764,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, SystemTime};
 
+        let _steady = crate::testing::steady_inputs();
         let mut app = properties_app();
         let fonts = vectorcraft_text::FontDb::global();
         let now = SystemTime::now();
@@ -791,6 +794,7 @@ pub(crate) mod tests {
         use std::sync::Arc;
         use std::time::{Duration, SystemTime};
 
+        let _steady = crate::testing::steady_inputs();
         let mut app = properties_app();
         let fonts = vectorcraft_text::FontDb::global();
         let now = SystemTime::now();

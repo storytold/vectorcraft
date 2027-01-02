@@ -399,6 +399,7 @@ pub(super) mod tests {
         DIRECT.with(|d| d.set(direct));
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        let _steady = crate::testing::steady_inputs();
         let mut panel = Panel::new(app, super::super::show);
         panel.frame();
         let before = runs();
@@ -512,7 +513,7 @@ pub(super) mod tests {
     fn idle_frames_replay_the_document_sections() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-        let mut panel = Panel::new(app, document_sections);
+        let mut panel = Panel::new(app, document_sections).steady();
         panel.room(egui::vec2(400.0, 1000.0));
         panel.frame();
         panel.frame();

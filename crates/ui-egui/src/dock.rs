@@ -1435,7 +1435,7 @@ pub(crate) mod tests {
     fn settled_layers_panel_replays_after_a_thumbnail_job_lands() {
         let jobs = std::sync::Arc::new(craft::host::ManualJobs::new());
         SHOWN.with(|s| *s.borrow_mut() = "layers");
-        let mut panel = Panel::new(properties_app_with_jobs(jobs.clone()), draw);
+        let mut panel = Panel::new(properties_app_with_jobs(jobs.clone()), draw).steady();
         jobs.run_all();
         finish_requested_frames(&mut panel, "layers");
         assert_eq!(jobs.waiting(), 0, "no job waits before the edit");
@@ -1577,6 +1577,7 @@ pub(crate) mod tests {
     /// the Status Bar leaves the panel alone.
     #[test]
     fn hiding_snap_options_removes_only_that_section_from_properties() {
+        let _steady = crate::testing::steady_inputs();
         let mut app = properties_app();
         app.run("select.none", json!({})).unwrap();
         let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
@@ -1703,6 +1704,7 @@ pub(crate) mod tests {
     /// after it, so the dock replays the column there.
     #[test]
     fn the_properties_column_keeps_its_version_between_characters() {
+        let _steady = crate::testing::steady_inputs();
         let mut app = properties_app();
         edit_type(&mut app);
         let versions = std::rc::Rc::new(RefCell::new(Vec::new()));
