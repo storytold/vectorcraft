@@ -11632,7 +11632,7 @@ font-script	Japanese	일본어
 	spelling dictionary hyphenation language download install remove	맞춤법 사전 하이픈 언어 다운로드 설치 제거
 	Spelling Suggestions	맞춤법 제안
 	Status Pips	상태 점
-	Step and Repeat…	스텝 앤드 리피트…
+	Step and Repeat…	단계 및 반복…
 	Step:	증가값:
 	Stroke Weight Down	선 두께 줄이기
 	Stroke Weight Up	선 두께 늘리기
@@ -11778,7 +11778,7 @@ font-script	Japanese	일본어
 @msg	unknown parameter `{within}settings.{format}`; {why}	알 수 없는 매개변수 `{within}settings.{format}`: {why}
 @msg	angle and roundness must be finite	angle과 roundness는 유한한 값이어야 합니다
 @msg	column {column}: `{cell}` is a `%` column of graph data files, which are not read	열 {column}: `{cell}`은(는) 그래프 데이터 파일의 `%` 열이며, 이 열은 읽지 않습니다
-@msg	composer must be "singleLine" or "everyLine"	composer는 "singleLine" 또는 "everyLine"이어야 합니다
+@msg	composer must be "singleLine", "everyLine", "balanced", "standardSingleLine", "standardEveryLine" or "standardBalanced"	composer는 "singleLine", "everyLine", "balanced", "standardSingleLine", "standardEveryLine" 또는 "standardBalanced"여야 합니다
 	Best of VectorCraft	VectorCraft 추천 기능
 	Draw and color a shape	모양 그리고 색칠하기
 	Choose the [Rectangle tool] in the toolbar.	도구 모음에서 [사각형 도구]를 선택하세요.
@@ -12295,11 +12295,11 @@ font-script	Japanese	일본어
 @msg	cannot declare variable {ident}	변수 {ident}을(를) 선언할 수 없습니다
 @msg	cannot define property '{name}' of a typed array	형식화 배열의 속성 '{name}'을(를) 정의할 수 없습니다
 @msg	cannot delete a clipping path while its group or layer keeps other objects; release the clipping mask first: {list}	그룹이나 레이어에 다른 개체가 남아 있으면 클리핑 패스를 삭제할 수 없습니다. 먼저 클리핑 마스크를 해제하세요: {list}
-@msg	cannot delete hidden or locked objects: {_1}	숨겨졌거나 잠긴 개체은(는) 삭제할 수 없습니다: {_1}
-@msg	cannot delete hidden or locked objects: {list}	숨겨졌거나 잠긴 개체은(는) 삭제할 수 없습니다: {list}
-@msg	cannot delete hidden or locked paths: {list}	숨겨졌거나 잠긴 패스은(는) 삭제할 수 없습니다: {list}
-@msg	cannot delete hidden or locked symbol instances: {list}	숨겨졌거나 잠긴 심볼 인스턴스은(는) 삭제할 수 없습니다: {list}
-@msg	cannot delete hidden or locked type: {list}	숨겨졌거나 잠긴 문자 개체은(는) 삭제할 수 없습니다: {list}
+@msg	cannot delete hidden or locked objects: {_1}	숨겨졌거나 잠긴 개체는 삭제할 수 없습니다: {_1}
+@msg	cannot delete hidden or locked objects: {list}	숨겨졌거나 잠긴 개체는 삭제할 수 없습니다: {list}
+@msg	cannot delete hidden or locked paths: {list}	숨겨졌거나 잠긴 패스는 삭제할 수 없습니다: {list}
+@msg	cannot delete hidden or locked symbol instances: {list}	숨겨졌거나 잠긴 심볼 인스턴스는 삭제할 수 없습니다: {list}
+@msg	cannot delete hidden or locked type: {list}	숨겨졌거나 잠긴 문자 개체는 삭제할 수 없습니다: {list}
 @msg	cannot delete PathItem {_1}: its id also names another object	PathItem {_1}을(를) 삭제할 수 없습니다: 다른 개체도 같은 id를 사용합니다
 @msg	cannot delete property '{key}' of a typed array	형식화 배열의 속성 '{key}'을(를) 삭제할 수 없습니다
 @msg	cannot delete property '{key}': the proxy's deleteProperty trap returned false	속성 '{key}'을(를) 삭제할 수 없습니다: 프록시의 deleteProperty 트랩이 false를 반환했습니다
@@ -12774,8 +12774,8 @@ font-script	Japanese	일본어
 @msg	no arc fits these points	이 점들에 맞는 호가 없습니다
 	No available workspace name	사용할 수 있는 작업 영역 이름이 없습니다
 @msg	no bevels file here	여기에는 베벨 파일이 없습니다
-@msg	no category `{name}`	이름이 `{name}`인 카테고리이(가) 없습니다
-@msg	no colour group `{n}`	이름이 `{n}`인 색상 그룹이(가) 없습니다
+@msg	no category `{name}`	이름이 `{name}`인 카테고리가 없습니다
+@msg	no colour group `{n}`	이름이 `{n}`인 색상 그룹이 없습니다
 @msg	no Concept to Vector job {job}: it was never made, or was dropped (see conceptVector.results)	“콘셉트를 벡터로” 작업 {job}이(가) 없습니다: 만들어진 적이 없거나 삭제되었습니다(conceptVector.results 참조)
 @msg	no Concept to Vector provider `{name}` (see conceptVector.providers)	“콘셉트를 벡터로” 공급자 `{name}`이(가) 없습니다(conceptVector.providers 참조)
 @msg	no custom bevel {name} (see threeD.bevels.list)	사용자 지정 베벨 {name}이(가) 없습니다(threeD.bevels.list 참조)
@@ -12794,7 +12794,7 @@ font-script	Japanese	일본어
 	No JavaScript files linked	연결된 JavaScript 파일 없음
 @msg	no key object: set one with select.key	키 개체가 없습니다: select.key로 설정하세요
 @msg	no Kinsoku set is picked	선택한 긴소쿠 세트가 없습니다
-@msg	no Kinsoku set named `{from}`	이름이 `{from}`인 긴소쿠 세트이(가) 없습니다
+@msg	no Kinsoku set named `{from}`	이름이 `{from}`인 긴소쿠 세트가 없습니다
 @msg	no Kinsoku set to base the new one on	새 긴소쿠 세트의 기준으로 삼을 세트가 없습니다
 @msg	no layer or group {_1}	레이어 또는 그룹 {_1}이(가) 없습니다
 @msg	no map value {key}	맵 값 {key}이(가) 없습니다
@@ -12805,31 +12805,31 @@ font-script	Japanese	일본어
 @msg	no options	옵션이 없습니다
 @msg	no Package dialog open	열려 있는 패키지 대화 상자가 없습니다
 @msg	no params	매개변수가 없습니다
-@msg	no perspective grid preset called {name}	이름이 {name}인 원근 격자 사전 설정이(가) 없습니다
+@msg	no perspective grid preset called {name}	이름이 {name}인 원근 격자 사전 설정이 없습니다
 	No plug-in failed to load	불러오지 못한 플러그인 없음
 @msg	no plug-in filter to repeat: run one from Object › Plug-ins first	반복할 플러그인 필터가 없습니다: 먼저 개체 › 플러그인에서 필터를 실행하세요
-@msg	no preset named `{name}`	이름이 `{name}`인 사전 설정이(가) 없습니다
-@msg	no preset named {from}	이름이 {from}인 사전 설정이(가) 없습니다
-@msg	no print preset named `{key}`	이름이 `{key}`인 인쇄 사전 설정이(가) 없습니다
+@msg	no preset named `{name}`	이름이 `{name}`인 사전 설정이 없습니다
+@msg	no preset named {from}	이름이 {from}인 사전 설정이 없습니다
+@msg	no print preset named `{key}`	이름이 `{key}`인 인쇄 사전 설정이 없습니다
 @msg	no row in the range is visible, unlocked and inside the isolated group	범위 안에 보이고 잠기지 않았으며 격리된 그룹 안에 있는 행이 없습니다
 @msg	no row is highlighted	강조 표시된 행이 없습니다
-@msg	no saved preset named `{n}`	이름이 `{n}`인 저장된 사전 설정이(가) 없습니다
+@msg	no saved preset named `{n}`	이름이 `{n}`인 저장된 사전 설정이 없습니다
 @msg	no saved profiles, and the list is in its first order	저장된 프로파일이 없고 목록이 처음 순서 그대로입니다
 @msg	no saved tracing presets to export	내보낼 저장된 추적 사전 설정이 없습니다
 @msg	no script dialog waits	대기 중인 스크립트 대화 상자가 없습니다
 @msg	no sheet to fill	채울 용지가 없습니다
-@msg	no startup preset called {name}	이름이 {name}인 시작 사전 설정이(가) 없습니다
+@msg	no startup preset called {name}	이름이 {name}인 시작 사전 설정이 없습니다
 @msg	no such Kinsoku set	해당 긴소쿠 세트가 없습니다
 @msg	no such object id {_1}	개체 id {_1}이(가) 없습니다
 @msg	no such toolbar	해당 도구 모음이 없습니다
-@msg	no swatch named `{name}`	이름이 `{name}`인 색상 견본이(가) 없습니다
+@msg	no swatch named `{name}`	이름이 `{name}`인 색상 견본이 없습니다
 @msg	no symbol named `{name}` in the document it came from	원본 문서에 이름이 `{name}`인 심볼이 없습니다
 @msg	no symbol set selected	선택한 심볼 세트가 없습니다
 @msg	no tab stop to delete	삭제할 탭 정지가 없습니다
 @msg	no tab stop to repeat	반복할 탭 정지가 없습니다
 @msg	no text	텍스트가 없습니다
-@msg	No tool is named "{name}"	이름이 "{name}"인 도구이(가) 없습니다
-@msg	no toolbar named `{bar}`	이름이 `{bar}`인 도구 모음이(가) 없습니다
+@msg	No tool is named "{name}"	이름이 "{name}"인 도구가 없습니다
+@msg	no toolbar named `{bar}`	이름이 `{bar}`인 도구 모음이 없습니다
 @msg	no width profile called {name} (see stroke.widthProfile.list)	이름이 {name}인 너비 프로파일이 없습니다(stroke.widthProfile.list 참조)
 	no window	창이 없습니다
 	No window	창이 없습니다
@@ -13034,15 +13034,15 @@ file-filter	Perspective grid presets	원근 격자 사전 설정
 	Rename Button…	버튼 이름 바꾸기…
 	Rename Profile	프로파일 이름 바꾸기
 	Rendered	렌더링됨
-	Reopen Apply SVG Filter after reverting the drawing	문서를 되돌린 후에는 SVG 필터 적용을(를) 다시 여세요
-	Reopen Convert to Indexed Color after reverting the drawing	문서를 되돌린 후에는 인덱스 색상으로 변환을(를) 다시 여세요
-	Reopen Create Object Mosaic after Undo, Redo or a canceled edit.	실행 취소, 다시 실행 또는 편집 취소 후에는 개체 모자이크 만들기을(를) 다시 여세요.
-	Reopen Document Setup after reverting the drawing.	문서를 되돌린 후에는 문서 설정을(를) 다시 여세요.
-	Reopen File Info after reverting the drawing	문서를 되돌린 후에는 파일 정보을(를) 다시 여세요
-	Reopen Placement Options after Undo, Redo or a canceled edit.	실행 취소, 다시 실행 또는 편집 취소 후에는 배치 옵션을(를) 다시 여세요.
-	Reopen Raster Settings after Undo, Redo or a canceled edit.	실행 취소, 다시 실행 또는 편집 취소 후에는 래스터 설정을(를) 다시 여세요.
-	Reopen Rearrange Artboards after reverting the drawing	문서를 되돌린 후에는 아트보드 재정렬을(를) 다시 여세요
-	Reopen Symbolism Tools Options after reverting the drawing	문서를 되돌린 후에는 심볼 도구 옵션을(를) 다시 여세요
+	Reopen Apply SVG Filter after reverting the drawing	문서를 되돌린 후에는 SVG 필터 적용을 다시 여세요
+	Reopen Convert to Indexed Color after reverting the drawing	문서를 되돌린 후에는 인덱스 색상으로 변환을 다시 여세요
+	Reopen Create Object Mosaic after Undo, Redo or a canceled edit.	실행 취소, 다시 실행 또는 편집 취소 후에는 개체 모자이크 만들기를 다시 여세요.
+	Reopen Document Setup after reverting the drawing.	문서를 되돌린 후에는 문서 설정을 다시 여세요.
+	Reopen File Info after reverting the drawing	문서를 되돌린 후에는 파일 정보를 다시 여세요
+	Reopen Placement Options after Undo, Redo or a canceled edit.	실행 취소, 다시 실행 또는 편집 취소 후에는 배치 옵션을 다시 여세요.
+	Reopen Raster Settings after Undo, Redo or a canceled edit.	실행 취소, 다시 실행 또는 편집 취소 후에는 래스터 설정을 다시 여세요.
+	Reopen Rearrange Artboards after reverting the drawing	문서를 되돌린 후에는 아트보드 재정렬을 다시 여세요
+	Reopen Symbolism Tools Options after reverting the drawing	문서를 되돌린 후에는 심볼 도구 옵션을 다시 여세요
 	Reopen the color adjustment after reverting the drawing	문서를 되돌린 후에는 색상 조정을 다시 여세요
 @msg	Reordering a path inside a compound path is not available yet	컴파운드 패스 안에 있는 패스의 순서 변경은 아직 사용할 수 없습니다
 	Replace Image	이미지 바꾸기
@@ -13198,7 +13198,7 @@ preflight-output	Screen	화면
 	Side 2	면 2
 @msg	side is left or right, not `{other}`	side는 `{other}`이(가) 아니라 left 또는 right여야 합니다
 	Side Length	변 길이
-	Sides	변의 수
+	Sides	변
 	Size by Edge Length	변 길이로 크기 지정
 @msg	size must be from 0.1 to 1296 points	size은(는) 0.1~1296포인트 범위여야 합니다
 @msg	sizeMode is {MODES}, not `{other}`	sizeMode은(는) `{other}`이(가) 아니라 {MODES}여야 합니다
@@ -13658,8 +13658,8 @@ preflight-output	Screen	화면
 	Toolbar: Remove Command	도구 모음: 명령 제거
 	Toolbar: Rename Button	도구 모음: 단추 이름 바꾸기
 	Toolpaths on the media	미디어 위의 도구 경로
-	Top Left Corner	왼쪽 위 모퉁이
-	Top Right Corner	오른쪽 위 모퉁이
+	Top Left Corner	왼쪽 위 모서리
+	Top Right Corner	오른쪽 위 모서리
 @msg	top scope out of range	최상위 스코프가 범위를 벗어났습니다
 @msg	toSource: a Symbol cannot be written as source	toSource: Symbol은 소스로 쓸 수 없습니다
 @msg	toSource: an object with a Symbol property cannot be written as source	toSource: Symbol 속성이 있는 객체는 소스로 쓸 수 없습니다
@@ -14044,12 +14044,11 @@ preflight-output	Screen	화면
 @msg	open's options must be a PDFFileOptions record	open의 옵션은 PDFFileOptions 레코드여야 합니다
 @msg	PrintJobOptions.artboardRange: {e}	PrintJobOptions.artboardRange: {e}
 @msg	Retype: no selected shape matches a glyph of an available font ({_1} checked)	리타입: 선택한 모양 중 사용 가능한 글꼴의 글리프와 일치하는 것이 없습니다({_1}개 확인)
-@msg	textFont: the font has no glyph for {kept} {noun} font because Missing Glyph Protection is on	textFont: 누락 글리프 보호가 켜져 있어 글꼴에 글리프가 없는 문자는 원래 글꼴을 유지합니다({kept} {noun})
+@msgplural	textFont: the font has no glyph for {n} character, which keeps its font because Missing Glyph Protection is enabled|textFont: the font has no glyph for {n} characters, which keep their font because Missing Glyph Protection is enabled	textFont: 글꼴에 문자 {n}개의 글리프가 없습니다. 누락 글리프 보호가 켜져 있어 이 문자는 원래 글꼴을 유지합니다
 @msg	textFont: {w}	textFont: {w}
 @msg	unknown shape `{v}` (circle|ellipse|square|diamond|line|euclidean|elliptical)	알 수 없는 모양 `{v}`(circle|ellipse|square|diamond|line|euclidean|elliptical)
 @msg	unknown style `{v}` (custom|grid|gridAngle|gridDots|gridDotsAngle)	알 수 없는 스타일 `{v}`(custom|grid|gridAngle|gridDots|gridDotsAngle)
 	{:.1}°	{:.1}°
-@msg	{_1} {note}	{_1} {note}
 	{a:.1}°	{a:.1}°
 @msg	{field}: {e}	{field}: {e}
 	{file}: {error}	{file}: {error}
@@ -14115,7 +14114,7 @@ preflight-output	Screen	화면
 	PostScript	PostScript
 	HTML	HTML
 	{percent}%	{percent}%
-	Copies	부수
+	Copies	복사본 수
 	Documents	문서
 	Full	전체
 	New Document	새 문서
