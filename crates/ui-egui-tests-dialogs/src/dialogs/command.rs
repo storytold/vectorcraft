@@ -1365,7 +1365,9 @@ mod tests {
         app.run("ui.paramDialog", json!({"command": "object.rotateBoundingBox", "params": {"angle": 0}})).unwrap();
         let id = id_of(&app);
         let (_, note_bounds) = locate(&mut app, NOTE, Role::Label);
+        let (_, ok_bounds) = locate(&mut app, "OK", Role::Button);
         assert!(note_bounds.width() > 0.0 && note_bounds.height() > 0.0, "note should be visible: {note_bounds:?}");
+        assert!(note_bounds.y1 <= ok_bounds.y0, "note ({note_bounds:?}) should sit above OK ({ok_bounds:?})");
 
         // Changing Angle and running Reset restores 0.
         set(&mut app, "angle", json!(30));

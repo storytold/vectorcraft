@@ -4,10 +4,12 @@
 
 use std::{ops::Range, sync::Arc};
 
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::DialogId;
+use craft::ui::display::{Shade, Text};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::style::TypeRole;
 use serde_json::{Map, Value};
 use vectorcraft_doc::{NodeId, NodeKind, RepeatKind};
 use vectorcraft_engine::file_access::ScopeHandle;
@@ -231,9 +233,14 @@ fn open_with_spacing(
                 .previews_on(previews, canvas)
                 .values(Bind::bound(fields));
             if key == ROTATE_BOUNDING_BOX {
-                dialog.footer_note(tl!(
-                    "To rotate the bounding box interactively, start rotating with the Rotate tool and press B while holding the mouse button."
-                ))
+                dialog.below(|ui, _| {
+                    Text::new(tl!(
+                        "To rotate the bounding box interactively, start rotating with the Rotate tool and press B while holding the mouse button."
+                    ))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                })
             } else {
                 dialog
             }
