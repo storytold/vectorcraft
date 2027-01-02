@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use inputs::{CLASSES, Class, Input, VARIANTS, Variant, inputs};
 use measure::{Metrics, measure};
-use vectorcraft_trace::{Raster, TraceParams, TraceResult, TracedPath, presets, trace_within};
+use vectorcraft_trace::{Raster, TraceError, TraceParams, TraceResult, TracedPath, presets, trace_within};
 
 /// The engine's limit (`MAX_TRACE_ANCHORS`): a trace past it is refused.
 const MAX_ANCHORS: usize = 8_000_000;
@@ -243,8 +243,11 @@ fn cost(img: &Raster, params: &TraceParams) -> String {
     match res {
         Ok(res) => format!("{secs:.2} s, {} paths, {} anchors, {mb:.0} MB", res.paths.len(), res.anchor_count()),
         Err(e) => {
-            let why = e.to_string();
-            let why = if why.contains("anchor points") { "over 8,000,000 anchors" } else { "not flat art" };
+            let why = match e {
+                TraceError::TooComplex { .. } => "over 8,000,000 anchors".to_string(),
+                TraceError::NotFlat { .. } => "not flat art".to_string(),
+                e => e.to_string(),
+            };
             format!("refused after {secs:.2} s ({why}), {mb:.0} MB")
         }
     }

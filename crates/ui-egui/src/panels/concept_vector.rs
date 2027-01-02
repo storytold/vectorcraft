@@ -726,7 +726,7 @@ fn show_results(app: &mut VectorcraftApp, ui: &mut Ui) {
                     Text::new(tl!("The preview leaves out part of this style")).shade(Shade::Muted).show(ui);
                 }
                 for w in &p.warnings {
-                    Text::new(w.clone()).shade(Shade::Muted).show(ui);
+                    Text::new(crate::i18n::msg(w)).shade(Shade::Muted).show(ui);
                 }
             });
         }

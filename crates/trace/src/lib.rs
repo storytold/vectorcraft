@@ -78,7 +78,7 @@ pub use level::{Cut, Level, LevelOutline};
 pub use mosaic::mosaic;
 pub use opaque::{ALPHA_MAX_DECODE_BYTES, OUTLINE_MAX_ANCHORS, OUTLINE_MAX_PIXELS, decode_alpha, opaque_outline};
 pub use quantize::{FULL_TONE_MAX, Quantized, TRANSPARENT, denoise, quantize};
-pub use seam::{SeamFills, seam_fills};
+pub use seam::{SeamFills, can_have_seam_fills, seam_fills};
 pub use shapes::TracedShape;
 use subpixel::Crack;
 

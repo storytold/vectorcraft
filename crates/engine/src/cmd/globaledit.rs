@@ -828,6 +828,39 @@ pub(crate) fn shares_paints(st: &crate::DocState, id: NodeId, selects: bool) -> 
     })
 }
 
+/// An object that takes the place of another in one of the matching groups goes to that place in the
+/// others too ([`propagate`]). Returns how many levels deeper than the object its deepest copy is, 0
+/// without a deeper one. `up` is the [`Document::ancestry`] of the object whose place it takes.
+pub(crate) fn copies_deeper_by(st: &crate::DocState, up: &[NodeId]) -> usize {
+    let (Some(ge), d) = (&st.global_edit, &st.doc) else { return 0 };
+    let Some(above) = up.iter().position(|id| ge.members.iter().any(|(m, _)| m == id)) else { return 0 };
+    let (Some(model), Some(slots @ [_, ..])) = (up.get(above).and_then(|id| d.node(*id)), up.get(above + 1..)) else { return 0 };
+    let takes = |id: NodeId| editable(d, id) && d.node(id).is_some_and(|peer| takes_replacement(model, peer, slots, ge.id));
+    let deepest = ge.members.iter().filter(|(m, _)| takes(*m)).filter_map(|(m, _)| d.ancestry(*m)).map(|up| up.len()).max();
+    deepest.unwrap_or(0).saturating_sub(above + 1)
+}
+
+/// Whether [`give`] puts an object that takes the place of another in the group `model` in the matching
+/// group `peer` too. `slots` are the objects from the one in `model` down to the replaced one.
+fn takes_replacement(model: &Node, peer: &Node, slots: &[NodeId], session_id: u64) -> bool {
+    let live_mesh = [model, peer].into_iter().any(contains_live_mesh);
+    let Some((slot, below)) = slots.split_first() else { return !live_mesh };
+    // A group with an expanded mesh, or with a mesh beside the replaced object, keeps the change to itself.
+    if [model, peer].into_iter().any(|n| group_holds_expanded(n, session_id)) || (live_mesh && below.is_empty()) {
+        return false;
+    }
+    match (model.children(), &peer.kind) {
+        // In groups of as many objects the change goes to the object at the same place.
+        (Some(own), NodeKind::Group { children, .. }) if own.len() == children.len() => own
+            .iter()
+            .zip(children)
+            .find(|(n, _)| n.id == *slot)
+            .is_some_and(|(n, at)| at.visible && !at.locked && takes_replacement(n, at, below, session_id)),
+        // Otherwise the whole group is replaced.
+        _ => !live_mesh,
+    }
+}
+
 /// After the document of `st` was put back to an earlier one (Undo, Redo, a cancelled interaction
 /// or undo group, a failed or panicked command, a preview starting again, Discard Empty Type): the
 /// members it lacks (or no longer supports) leave the Global Edit, so that an object made later

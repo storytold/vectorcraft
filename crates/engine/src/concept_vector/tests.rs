@@ -322,8 +322,9 @@ fn a_stopped_script_stops_generate_and_keeps_no_job() {
 }
 
 /// Seam fills are laid only in what the traced paths of every style leave of the limits, in the
-/// styles' order: a style whose seam fills do not fit goes without them, and a later trace never
-/// fails for an earlier style's seam fills.
+/// styles' order: a style whose seam fills do not fit goes without them and has a warning, and a
+/// later trace never fails for an earlier style's seam fills. A style that has no seam fills has no
+/// warning.
 #[test]
 fn seam_fills_fit_in_what_every_styles_paths_leave() {
     let line = |n: usize, fill: Option<[u8; 3]>, stroke: Option<([u8; 3], f64)>| VectorPath {
@@ -341,7 +342,17 @@ fn seam_fills_fit_in_what_every_styles_paths_leave() {
             .into_iter()
             .collect::<Vec<_>>()
     };
-    let seamed = |v: &[Variation]| v.iter().map(|v| v.paths.first().is_some_and(|p| p.stroke.is_some())).collect::<Vec<_>>();
+    // Whether each variation has its seam fills. One without them has the warning.
+    let seamed = |made: &[Variation]| {
+        made.iter()
+            .map(|v| {
+                let laid = v.paths.first().is_some_and(|p| p.stroke.is_some());
+                let warnings: &[&str] = if laid { &[] } else { &[offline::SEAMS_LEFT_OUT] };
+                assert_eq!(v.warnings, warnings, "style {}", v.style);
+                laid
+            })
+            .collect::<Vec<_>>()
+    };
     // 6 anchors traced: the first style's 2 seam anchors fit in 9, the second's do not.
     let v = offline::with_seams_within(made(), 9, 100);
     assert_eq!(seamed(&v), [true, false]);
@@ -351,6 +362,10 @@ fn seam_fills_fit_in_what_every_styles_paths_leave() {
     // Paths count too: 2 traced, one more fits in 3.
     assert_eq!(seamed(&offline::with_seams_within(made(), 100, 3)), [true, false]);
     assert_eq!(seamed(&offline::with_seams_within(made(), 100, 100)), [true, true]);
+    // A style without seam fills has nothing left out, also where the traced paths alone are over the limits.
+    let plain = made().into_iter().map(|m| offline::Made { seams: vec![], ..m }).collect();
+    let plain = offline::with_seams_within(plain, 5, 1);
+    assert_eq!(plain.iter().map(|v| (v.paths.len(), v.warnings.len())).collect::<Vec<_>>(), [(1, 0), (1, 0)]);
 }
 
 /// A raster fitted to a small pixel budget keeps seam fills inside the original image after
