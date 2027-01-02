@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Relink",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes; missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file; a link whose path isn't followed counts as missing unless its file is found by its relative path, or by its name or last folders from the document's folder) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
+            "{ids?: [image or placed document ids] (default: the selected ones; with folder and nothing selected, every missing link), path | folder, scope?: selected (default: ids) | all (ids and every other object linked to the same file as one of them, in the layers, opacity-mask art, symbols, graph designs, patterns and the art of stored brushes; missing files of one name that a drawing keeps in different folders are different files, and one missing file of placed drawings in different folders is the same file; a link whose path isn't followed counts as missing unless its file is found by its relative path, or by its name or last folders from the document's folder) | missingInFolder (with path: ids, then every other missing link whose file name is in path's folder, each to the file of its name there; names not there are in notFound; with copy, only images are looked for) | each (with paths), paths?: [{ids, path}] (with scope each, in place of ids, path and folder: each link to its own file; an id in two entries is an error), copy?: false (with path or paths, for images of a saved document: copy the file into the document's folder and link to the copy; the names Name.png, Name 2.png … Name 99.png are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is used; an error for a DCS file that reads plate files of its own), preserve?: transforms|bounds|fileDimensions|fit|fill (how the new file takes each image's place this time, as links.placementOptions describes; default: each image's Placement Options, whose clip holds with preserve too; fit keeps the new file's aspect ratio inside the old bounds: Replace)} link images (or placed documents, each showing the same artboard or page of the new file) to the file at path, or each to the file of its link's name in folder; embedded images become linked; each keeps its bounds. An image changed by Perspective Distort or Free Distort keeps its corners, with the new file's pixels between them, whatever preserve or its Placement Options say, and its clipping is handled as links.update handles it. One undo step → {relinked: [ids], notFound: [file names], copied?: [{from, to}], kept?: [{from, to}] (with copy; to is the file name alone when the document's folder is outside the automation read roots), warnings?: (as links.update's, one for each image file whose embedded CMYK profile can't be used, and, when preserve is given, one naming the distorted images it was not applied to)}",
             has_doc,
             relink
         ),
@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Placement Options",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Setting them also applies them at once to each linked image and placed document, from the file it already shows (nothing is read): fit and fill put a stretched or sheared image back in proportion inside or over its bounds, as align says, fileDimensions puts it at its file's 100% size, unrotated; bounds and transforms move nothing; with clip, art now larger than its bounds is clipped to them in a clip group of its own, which later options place the art in (transforms keeps it where it is) and which clip: false removes (a clip group the user made is never reshaped); embedded images, images changed by Perspective Distort or Free Distort, and objects outside the layers (in symbols, patterns or masks) keep their place. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step (none when nothing changes) → {ids, placement, applied: [ids that moved, changed size, or were clipped or let out], embedded?: [embedded image ids, left in place], previewing?: [linked image ids fileDimensions left in place: only their preview is loaded]}",
+            "{ids?: [image or placed document ids] (default: the selected ones), preserve?: transforms|bounds (default)|fileDimensions|fit|fill, align?: topLeft|top|topRight|left|center (default)|right|bottomLeft|bottom|bottomRight (where the new art sits; not for bounds), clip?: false (clip it to the old bounds where it is larger)} how a file read again (links.relink, links.update) takes each image's place: transforms keeps its scale (relative to each file's 100% size), rotation and position; bounds stretches it into the old bounds; fileDimensions puts it at 100%, unrotated; fit and fill scale it proportionally to fit inside or cover the old bounds. Setting them also applies them at once to each linked image and placed document, from the file it already shows (nothing is read): fit and fill put a stretched or sheared image back in proportion inside or over its bounds, as align says, fileDimensions puts it at its file's 100% size, unrotated; bounds and transforms move nothing; with clip, art now larger than its bounds is clipped to them in a clip group of its own, which later options place the art in (transforms keeps it where it is) and which clip: false removes (a clip group the user made is never reshaped); embedded images, images changed by Perspective Distort or Free Distort, and objects outside the layers (in symbols, patterns or masks) keep their place. Without options → {ids, placement, mixed?: [the options, of preserve, align and clip, that differ between the images]} (the images read, and the placement of the first); else one undo step (none when nothing changes) → {ids, placement, applied: [ids that moved, changed size, or were clipped or let out], embedded?: [embedded image ids, left in place], previewing?: [linked image ids fileDimensions left in place: only their preview is loaded], waiting?: [linked object ids outside the layers, which take the options when relinked or updated], distorted?: [distorted linked image ids, which keep their corners], warning?: what to know about these, warningDetails?: [each warning of it]}",
             has_doc,
             placement_options
         ),
@@ -2903,16 +2903,34 @@ fn read_page(f: &mut Found, g: &Group, cmd: &str) -> Result<Option<Read>> {
     Ok(Some(Read::Document(link, src)))
 }
 
+/// How the art that a file gives takes the place of what it replaces, other than as its Placement Options
+/// say.
+#[derive(Clone, Copy, Default)]
+struct Placing {
+    /// Placed as this Preserve choice says, whatever the options say.
+    preserve: Option<Preserve>,
+    /// Clip to Bounding Box's clip group stays also with Clip off.
+    keeps_clip: bool,
+}
+
+impl Placing {
+    /// Art that stays where it is, its clip with it: Embed, a data set's image, a preview made again.
+    /// As the options say without a `preserve`.
+    fn forced(preserve: impl Into<Option<Preserve>>) -> Self {
+        let preserve = preserve.into();
+        Self { preserve, keeps_clip: preserve.is_some() }
+    }
+
+    /// Where the user puts the new file (`links.relink {preserve}`): the clip is as the options say.
+    fn chosen(preserve: Option<Preserve>) -> Self {
+        Self { preserve, keeps_clip: false }
+    }
+}
+
 /// Objects `ids` show what was read (see [`install_with`], [`install_document`]), and with `also`, the
 /// objects outside the layer tree that show group `also`'s content (of placed documents, only those
 /// with one of its `matched` links when it has them). The result names any color loss.
-fn install_read(
-    d: &mut Document,
-    ids: &[NodeId],
-    read: Read,
-    force: Option<Preserve>,
-    also: Option<&Group>,
-) -> Result<Option<(String, &'static str)>> {
+fn install_read(d: &mut Document, ids: &[NodeId], read: Read, placing: Placing, also: Option<&Group>) -> Result<Option<(String, &'static str)>> {
     let shown = also.map(Group::showing);
     let matched = also.and_then(|g| g.matched.as_deref());
     match read {
@@ -2927,10 +2945,10 @@ fn install_read(
             } else {
                 BTreeMap::new()
             };
-            let loss = install_with(d, ids, (Some(&link), img), force, shown.as_ref(), &point_sizes, false)?;
+            let loss = install_with(d, ids, (Some(&link), img), placing, shown.as_ref(), &point_sizes, false)?;
             Ok(loss.map(|note| (link.path, note)))
         }
-        Read::Document(link, src) => install_document(d, ids, &link, &src, force, shown.as_ref(), matched).map(|()| None),
+        Read::Document(link, src) => install_document(d, ids, &link, &src, placing, shown.as_ref(), matched).map(|()| None),
     }
 }
 
@@ -3441,8 +3459,8 @@ impl Nested<'_> {
 }
 
 /// Placed documents `ids` (in the layers or outside them) show `src`, read from the file `link`
-/// points at, each placed as its Placement Options say (`force`: as that Preserve choice says,
-/// whatever they say); with `also`, so do the placed documents outside the layer tree that show it,
+/// points at, each placed as its Placement Options say (or as
+/// `placing` says); with `also`, so do the placed documents outside the layer tree that show it,
 /// of them only those whose link is in `matched` when it is given. Linked images among them become
 /// placed documents first ([`show_as_documents`]).
 fn install_document(
@@ -3450,7 +3468,7 @@ fn install_document(
     ids: &[NodeId],
     link: &LinkInfo,
     src: &super::place::document::Source,
-    force: Option<Preserve>,
+    placing: Placing,
     also: Option<&Showing>,
     matched: Option<&StoredLinks>,
 ) -> Result<()> {
@@ -3458,7 +3476,7 @@ fn install_document(
     let mut clips = vec![];
     let (w, h) = (src.frame.width(), src.frame.height());
     let placed = |p: &PlacedDocument, within: Option<Clip>| {
-        let o = PlacementOptions { preserve: force.unwrap_or(p.placement.preserve), ..p.placement };
+        let o = PlacementOptions { preserve: placing.preserve.unwrap_or(p.placement.preserve), ..p.placement };
         placed_xf(p.xf, (p.width, p.height), (1.0, 1.0), (w, h), (1.0, 1.0), o, within)
     };
     let nested = nested_ids(d, ids);
@@ -3482,11 +3500,11 @@ fn install_document(
             }
             (n, clip)
         };
-        Nested { pick: &pick, make: &mut make, next: 0, frame: None, lets_go: force.is_none(), held: false, let_go: false }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None, lets_go: !placing.keeps_clip, held: false, let_go: false }.run(d);
     }
     for id in ids {
         let Some(NodeKind::PlacedDocument(p)) = d.node(*id).map(|n| &n.kind) else { continue };
-        let o = PlacementOptions { preserve: force.unwrap_or(p.placement.preserve), ..p.placement };
+        let o = PlacementOptions { preserve: placing.preserve.unwrap_or(p.placement.preserve), ..p.placement };
         let (was, (xf, clip)) = (p.xf, placed(p, clip_frame(d, *id)));
         if let Some(n) = d.node_mut(*id)
             && let NodeKind::PlacedDocument(p) = &mut n.kind
@@ -3495,8 +3513,7 @@ fn install_document(
             (p.key, p.width, p.height, p.xf, p.link) = (key.clone(), w, h, xf, link.clone());
             turn_box(n, was, xf);
         }
-        // A Preserve forced on the file (Embed, a data set's image) keeps the clip as it is.
-        clips.push((*id, clip, o.clip || force.is_some()));
+        clips.push((*id, clip, o.clip || placing.keeps_clip));
     }
     super::place::document::store(d, src, (&key, shown));
     if key != src.key {
@@ -4024,7 +4041,7 @@ pub(crate) fn set_image_from_path(
             .inspect_err(|err| refuse_document(refused, err))?;
         let note = src.warnings.join("; ");
         let link = LinkInfo { page: Some(page), ..link_info(&path, &bytes) };
-        install_read(d, &[id], Read::Document(link, src), Some(Preserve::Bounds), None)?;
+        install_read(d, &[id], Read::Document(link, src), Placing::forced(Preserve::Bounds), None)?;
         if let Some(NodeKind::PlacedDocument(p)) = d.node_mut(id).map(|n| &mut n.kind) {
             (p.bounding, p.page_box) = (bounding, page_box);
         }
@@ -4040,7 +4057,7 @@ pub(crate) fn set_image_from_path(
         .or_else(|| LinkColors::of(&img, &spot_names(d)).first_loss(d, &[id]).map(str::to_owned));
     let note = joined_image_notes(img.note.as_deref(), note.as_deref());
     let link = LinkInfo { pixels, ..link_info(&path, &bytes) };
-    install_read(d, &[id], Read::Image((link, img)), Some(Preserve::Bounds), None)?;
+    install_read(d, &[id], Read::Image((link, img)), Placing::forced(Preserve::Bounds), None)?;
     if let Some(note) = note {
         notes.add(&path, note);
     }
@@ -4117,7 +4134,7 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     let kept_colors = kept_colors.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
     let loss = LinkColors::of(&img, &spot_names(doc)).first_loss(doc, &ids).map(str::to_owned);
     let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).chain(loss).collect();
-    s.edit("Replace Image", |d, _| install_with(d, &ids, (None, img), Some(Preserve::Fit), None, &BTreeMap::new(), false).map(|_| ()))?;
+    s.edit("Replace Image", |d, _| install_with(d, &ids, (None, img), Placing::forced(Preserve::Fit), None, &BTreeMap::new(), false).map(|_| ()))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -4294,14 +4311,14 @@ fn unembed_clip(to: ClipTo, held: bool) -> ClipTo {
 }
 
 /// Image objects `ids` (in the layers or outside them) show the pixels of `img`, with the link to
-/// their file, if any, each placed as its Placement Options say (`force`: as that Preserve choice
-/// says, whatever they say); with `also`, so do the images outside the layer tree that show it. With
+/// their file, if any, each placed as its Placement Options say (or as `placing`
+/// says); with `also`, so do the images outside the layer tree that show it. With
 /// `unembed`, each clip goes through [`unembed_clip`]. The result is the first color loss.
 fn install_with(
     d: &mut Document,
     ids: &[NodeId],
     (link, img): (Option<&LinkInfo>, RasterImage),
-    force: Option<Preserve>,
+    placing: Placing,
     also: Option<&Showing>,
     point_sizes: &BTreeMap<NodeId, (f64, f64)>,
     unembed: bool,
@@ -4350,7 +4367,7 @@ fn install_with(
                 return (n, keep(clip, held.is_some()));
             }
             if let NodeKind::Image(im) = &mut n.kind {
-                let o = PlacementOptions { preserve: force.unwrap_or(im.placement.preserve), ..im.placement };
+                let o = PlacementOptions { preserve: placing.preserve.unwrap_or(im.placement.preserve), ..im.placement };
                 let size = |w: u32, h: u32| (w as f64, h as f64);
                 let (old_pt, old_clip) = match old.get(&im.key) {
                     Some((pt, clip)) => (*pt, clip.as_ref()),
@@ -4368,7 +4385,7 @@ fn install_with(
             }
             (n, clip)
         };
-        Nested { pick: &pick, make: &mut make, next: 0, frame: None, lets_go: force.is_none(), held: false, let_go: false }.run(d);
+        Nested { pick: &pick, make: &mut make, next: 0, frame: None, lets_go: !placing.keeps_clip, held: false, let_go: false }.run(d);
     }
     let colors = LinkColors { img: &img, spots: spots.get().unwrap_or(&empty), source };
     for id in ids {
@@ -4387,7 +4404,7 @@ fn install_with(
             continue;
         }
         let Some(NodeKind::Image(im)) = d.node(*id).map(|n| &n.kind) else { continue };
-        let o = PlacementOptions { preserve: force.unwrap_or(im.placement.preserve), ..im.placement };
+        let o = PlacementOptions { preserve: placing.preserve.unwrap_or(im.placement.preserve), ..im.placement };
         let size = |w: u32, h: u32| (w as f64, h as f64);
         let old_pt = point_sizes.get(id).copied().unwrap_or_else(|| file_pt(d, &im.key));
         let (xf, clip) = placed_xf(im.xf, size(im.width, im.height), old_pt, size(img.width, img.height), new_pt, o, clip_frame(d, *id));
@@ -4410,8 +4427,7 @@ fn install_with(
             show_as_read(n, &img);
             loss = loss.or(colors.settle(n, awaited));
         }
-        // A Preserve forced on the file (Embed, a data set's image) keeps the clip as it is.
-        clips.push((*id, clip, o.clip || force.is_some(), file));
+        clips.push((*id, clip, o.clip || placing.keeps_clip, file));
     }
     // A DCS file's spot plates print on spot swatches of their inks.
     super::place::dcs::add_spot_swatches(d, &img.blob.spot_plates());
@@ -5262,7 +5278,7 @@ fn read_modified(d: &mut Document, f: &mut Found, g: &Group, out: &mut Resolved,
         let mut notes = spot_swatch_notes(d, std::iter::once(&read));
         notes.extend(file_notes(std::iter::once(&read)));
         notes.extend(new_document_notes(g.document.is_some(), &read));
-        if let Some((path, note)) = install_read(d, &g.ids, read, force, Some(g))? {
+        if let Some((path, note)) = install_read(d, &g.ids, read, Placing::forced(force), Some(g))? {
             read_notes.colors.add(&path, note.to_owned());
         }
         if let Some((path, note)) = profile {
@@ -5292,7 +5308,7 @@ fn read_lost_document(d: &mut Document, f: &mut Found, g: &Group, update: bool, 
     let Ok(read) = read_for(d, f, g, "document.open", &mut reads.images) else { return Listing::Missing };
     reads.room.count(g, &f.path, read.blob());
     let notes = no_preview_notes(&read);
-    match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(g)) {
+    match install_read(d, &g.ids, read, Placing::forced(Preserve::Bounds), Some(g)) {
         Ok(_) => {
             out.warn_of_file(&f.path, notes);
             Listing::Unlisted
@@ -5709,7 +5725,7 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 gray: false,
                 blob,
             };
-            install_read(d, &g.ids, Read::Image((link, img)), force, Some(g)).is_ok()
+            install_read(d, &g.ids, Read::Image((link, img)), Placing::forced(force), Some(g)).is_ok()
         }
         NodeKind::PlacedDocument(p) if g.document.is_some() || unread => {
             let Some(blob) = read_blob(first, &p.key, true).cloned() else { return false };
@@ -5718,7 +5734,7 @@ fn show_again(d: &mut Document, g: &Group, first: &Document, was: &Node, laid_ou
                 return true;
             }
             let src = super::place::document::Source::shown_by(p, blob, d.color_mode);
-            install_document(d, &g.ids, &p.link, &src, force, Some(&g.showing()), None).is_ok()
+            install_document(d, &g.ids, &p.link, &src, Placing::forced(force), Some(&g.showing()), None).is_ok()
         }
         _ => false,
     }
@@ -6304,7 +6320,7 @@ fn update_where(
                     if let Some((path, note)) = noted {
                         read_notes.profiles.add(path, note);
                     }
-                    if let Some((path, note)) = install_read(d, &g.ids, read, None, Some(&g))? {
+                    if let Some((path, note)) = install_read(d, &g.ids, read, Placing::default(), Some(&g))? {
                         read_notes.colors.add(&path, note.to_owned());
                     }
                 }
@@ -6738,7 +6754,7 @@ fn relink_with(s: &mut Session, p: &Value, ahead: Option<&RelinkRead>) -> Result
         let install = |d: &mut Document, _: &mut Selection| {
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
-                reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None).map(|_| ()))?;
+                reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, Placing::chosen(preserve), None).map(|_| ()))?;
                 note_given(d, before, |_, _| false);
                 Ok(())
             })
@@ -7870,7 +7886,7 @@ fn embed(s: &mut Session, p: &Value) -> Result<Value> {
             editing_brush_art(d, |d| {
                 for (ids, read) in reads {
                     let Read::Image((_, img)) = read else { continue };
-                    install_with(d, &ids, (None, img), Some(Preserve::Bounds), None, &BTreeMap::new(), false)?;
+                    install_with(d, &ids, (None, img), Placing::forced(Preserve::Bounds), None, &BTreeMap::new(), false)?;
                 }
                 for id in &done {
                     if let Some(n) = d.stored_node_mut(*id)
@@ -8141,7 +8157,7 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Embedded image `id` of `d` links to the file written for it (`link`), whose image is `img`.
 fn unembed_as(d: &mut Document, id: NodeId, link: &LinkInfo, img: RasterImage) -> Result<()> {
-    install_with(d, &[id], (Some(link), img), Some(Preserve::Bounds), None, &BTreeMap::new(), true)?;
+    install_with(d, &[id], (Some(link), img), Placing::forced(Preserve::Bounds), None, &BTreeMap::new(), true)?;
     note_new_links(d, id);
     Ok(())
 }

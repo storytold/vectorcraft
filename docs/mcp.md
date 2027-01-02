@@ -25106,7 +25106,7 @@ the old bounds; `clip` puts it in a clip group of its own, clipped to the old bo
 at once to each linked image and placed document from the file it already shows, reading nothing: `fit` and `fill` put a
 stretched or sheared image back in proportion, `fileDimensions` puts it at its file's 100% size, unrotated, `bounds` and
 `transforms` move nothing. Embedded images and objects outside the layers (in symbols, patterns or opacity masks) keep
-their place and clip until they are relinked or updated, and images changed by Perspective Distort or Free Distort keep
+their place and clip until they are relinked (also with `preserve`, which sets only the place) or updated, and images changed by Perspective Distort or Free Distort keep
 their corners then too. Art
 the clip group already holds is placed in its rectangle (`transforms` keeps it where it is), and with `clip: false` it leaves the group; a clip group the user made is
 never reshaped or taken away: the art gets its own inside it, also when the two have the same rectangle. Options set as they were, with nothing to move, change nothing (no undo step). It returns
