@@ -297,6 +297,121 @@ fn objects_go_on_sharing_an_opacity_mask() {
     assert!(Arc::ptr_eq(&before[0], &after[0]) && Arc::ptr_eq(&before[0], &after[1]));
 }
 
+/// What [`pinned_as_drawn`] gives for a group of `members`, and how many times it drew the effects of some art.
+fn pinned_counting(doc: &Document, members: &[Arc<Node>]) -> (Option<Node>, usize) {
+    let before = EFFECTS_DRAWN.get();
+    let pinned = pinned_as_drawn(doc, &Node::group(NodeId(10), members.to_vec()));
+    (pinned, EFFECTS_DRAWN.get() - before)
+}
+
+/// A copy of `n` in which no object is one of `n`.
+fn apart(n: &Arc<Node>) -> Arc<Node> {
+    let mut copy = Node::clone(n);
+    for child in copy.children_mut().into_iter().flatten() {
+        *child = apart(child);
+    }
+    Arc::new(copy)
+}
+
+/// After one of many objects changes, only its effects are drawn again, also when the change is undone or redone. The
+/// result is the one of art that was never pinned before.
+#[test]
+fn only_the_effects_of_a_changed_object_are_drawn_again() {
+    let doc = Document::new(400.0, 200.0);
+    for count in [100_u64, 400] {
+        let object = |i: u64| {
+            let (x, y) = ((i % 20) as f64 * 100.0, (i / 20) as f64 * 90.0);
+            Arc::new(with(filled(100 + i, Rect::new(x, y, x + 40.0, y + 60.0), ramp(GradientKind::Linear)), vec![offset(15.0)]))
+        };
+        let original: Vec<_> = (0..count).map(object).collect();
+        let mut edited = original.clone();
+        Arc::make_mut(&mut edited[40]).appearance.effects = vec![offset(20.0)];
+        // The effects of each object are drawn as they are and with the probes.
+        let (first, drawn) = pinned_counting(&doc, &original);
+        assert_eq!(drawn as u64, 2 * count, "{count} objects");
+        let steps = [("the same art", &original, 0), ("an edit", &edited, 2), ("undo", &original, 0), ("redo", &edited, 0)];
+        for (name, members, expected) in steps {
+            let (pinned, drawn) = pinned_counting(&doc, members);
+            assert_eq!(drawn, expected, "{name} of {count} objects");
+            let fresh: Vec<_> = members.iter().map(apart).collect();
+            assert!(pinned.is_some() && pinned == pinned_counting(&doc, &fresh).0, "{name} of {count} objects");
+        }
+        let at = |pinned: Option<Node>| vectors(&pinned.unwrap())[40];
+        assert_eq!(at(first), Some([-15.0, 210.0, 55.0, 210.0]), "{count} objects");
+        assert_eq!(at(pinned_counting(&doc, &edited).0), Some([-20.0, 210.0, 60.0, 210.0]), "{count} objects");
+    }
+}
+
+/// An object that is changed in place, with no other holder, gives its new result.
+#[test]
+fn an_object_that_changes_in_place_is_drawn_again() {
+    let doc = Document::new(400.0, 200.0);
+    let mut members = [Arc::new(with(left(), vec![offset(15.0)]))];
+    for (by, x) in [(15.0, 25.0), (20.0, 20.0), (15.0, 25.0), (30.0, 10.0)] {
+        Arc::make_mut(&mut members[0]).appearance.effects = vec![offset(by)];
+        let pinned = pinned_counting(&doc, &members).0.unwrap();
+        assert_eq!(vectors(&pinned), [Some([x, 80.0, 160.0 - x, 80.0])], "an offset of {by}");
+    }
+}
+
+/// Each kind of object gives the same result when it is pinned again. The effects of one that reads nothing else are
+/// not drawn again for it.
+#[test]
+fn objects_of_each_kind_are_pinned_alike_again() {
+    let doc = Document::new(400.0, 200.0);
+    let drawn_again = ["an image's stroke", "a group with a hidden 3D object", "an opacity mask"];
+    for (name, art, expected) in reshaped() {
+        // In a group without effects, the object is two levels deep.
+        let inner = Arc::new(art);
+        for members in [vec![inner.clone()], vec![Arc::new(Node::group(NodeId(20), vec![inner]))]] {
+            let members: Vec<_> = members.iter().map(apart).collect();
+            let (first, drawn) = pinned_counting(&doc, &members);
+            assert!(drawn > 0, "{name}: the effects are drawn once");
+            let (second, again) = pinned_counting(&doc, &members);
+            assert_eq!(again > 0, drawn_again.contains(&name), "{name}: drawn {again} times again");
+            assert_eq!(first, second, "{name}");
+            assert_eq!(vectors(&second.unwrap()), expected, "{name}");
+        }
+    }
+}
+
+/// The effects around a symbol instance or a brushed stroke are drawn again each time: what they show can change while
+/// the object stays the same.
+#[test]
+fn effects_around_art_of_the_document_are_drawn_again() {
+    let doc = Document::new(400.0, 200.0);
+    let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let mut brushed = Node::path(NodeId(2), shapes::rectangle(RIGHT), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+    brushed.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+    for (name, member) in [("an instance", instance), ("a brushed stroke", brushed)] {
+        let members = [Arc::new(with(group(vec![left(), member]), vec![offset(15.0)]))];
+        let (first, drawn) = pinned_counting(&doc, &members);
+        let (second, again) = pinned_counting(&doc, &members);
+        assert_eq!(vectors(&first.clone().unwrap())[0], GROWN, "{name}");
+        assert_eq!((again, second), (drawn, first), "{name}");
+        assert!(drawn > 0, "{name}");
+    }
+}
+
+/// A result that was made while the work was cancelled, or without room for the steps of the effects, is not given
+/// again.
+#[test]
+fn a_result_that_was_cut_short_is_not_kept() {
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+
+    let doc = Document::new(400.0, 200.0);
+    let member = || [Arc::new(with(left(), vec![offset(15.0)]))];
+    let [cancelled, limited] = [member(), member()];
+    let token = CancelToken::new();
+    token.cancel();
+    scope(&token, None, || pinned_counting(&doc, &cancelled));
+    vectorcraft_three_d::within_geometry_work(0, || pinned_counting(&doc, &limited));
+    for (name, members) in [("cancelled", cancelled), ("limited", limited)] {
+        let (pinned, drawn) = pinned_counting(&doc, &members);
+        assert_eq!((vectors(&pinned.unwrap()), drawn), (vec![GROWN], 2), "{name}");
+    }
+}
+
 /// A gradient stays fitted where effects leave it on the box of its object, and in an object whose effects are drawn with
 /// a 3D or a plug-in effect.
 #[test]

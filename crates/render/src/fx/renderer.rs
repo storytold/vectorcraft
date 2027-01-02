@@ -328,8 +328,10 @@ impl Renderer {
     /// object, the zoom/rotation and what the silhouette reads ([`Inputs`]) are unchanged (pans only
     /// move it), and while interacting after the object only moved ([`Self::move_shadow`]). The raster
     /// of content without a cache slot ([`Content::cache`]), or drawn from an image of what this frame
-    /// needs, is for this frame alone. A raster of the whole reach too large for the budget, or for
-    /// this frame alone and larger than what shows while interacting, is cropped to
+    /// needs, is for this frame alone. So is a cropped one of a symbol instance, or of placed images that
+    /// show one, while interacting. A
+    /// raster of the whole reach too large for the budget, or, while interacting, one for this frame
+    /// alone or of a symbol instance that is larger than what shows, is cropped to
     /// what can show in the `screen` (device pixels): the view, and around it the blur's spread and
     /// `around` (document units: how far the shadows and glows stacked over this one look), made
     /// coarser to fit the budget where the blur hides the coarser grid. Such a raster, and one
@@ -378,6 +380,22 @@ impl Renderer {
         let tile_side = self.tile_side;
         // Whether the raster is kept for later frames.
         let keeps = content.cache.is_some() && !content.part.cropped;
+        // Whether a raster made now holds no more than can show in the view: while interacting, one for
+        // this frame alone, and one of a symbol instance or of placed images that show one, whose symbol can
+        // change in every frame of an edit.
+        let of_instance = || {
+            let placed = || n.children().into_iter().flatten().any(|c| effects::is_piece_of(n, c));
+            matches!(n.kind, NodeKind::SymbolInstance { .. }) || (placed() && crate::node_checks::holds_instance(n))
+        };
+        let shown_part = interacting && (!keeps || of_instance());
+        // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
+        let grow = if matches!(fx, RasterFx::OuterGlow { .. }) { 18.0 / doc_raster_ppi(f.doc) } else { 0.0 };
+        let spread = (blur.max(0.0) * 1.5 + grow) / f.own_px() + 2.0;
+        let whole = f.view.transform_rect_bbox(reach + Vec2::new(dx, dy)).inflate(spread, spread);
+        let m = spread + around / f.own_px();
+        // A still frame makes all of a raster that fits the budget: a later change is drawn into a part of
+        // the frame only when no raster in the frame was cropped ([`crate::FrameStats::view_sized`]).
+        let fits = !shown_part || whole.area() <= screen.inflate(m, m).area();
         let exact = |e: &ShadowEntry| {
             keeps
                 && e.linear == linear
@@ -391,7 +409,8 @@ impl Renderer {
                 && e.view.is_none_or(|v| e.tile_side == tile_side && v.serves(f.view, screen, f.exact_pans))
                 && !e.warnings.has_more_room()
         };
-        if keeps && interacting && !self.shadows.get(&key).is_some_and(exact) {
+        // Comparing the silhouettes of a moved object draws all of its silhouette.
+        if keeps && interacting && fits && !self.shadows.get(&key).is_some_and(exact) {
             self.move_shadow(f, content, key, fx, reach + Vec2::new(dx, dy), owner, (&inputs, &short), paint);
         }
         let hit = self.shadows.get_mut(&key).filter(|e| exact(e));
@@ -416,11 +435,7 @@ impl Renderer {
                 hit
             }
             None => {
-                // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
-                let grow = if matches!(fx, RasterFx::OuterGlow { .. }) { 18.0 / doc_raster_ppi(f.doc) } else { 0.0 };
-                let spread = (blur.max(0.0) * 1.5 + grow) / f.own_px() + 2.0;
                 let reach = reach + Vec2::new(dx, dy);
-                let whole = f.view.transform_rect_bbox(reach).inflate(spread, spread);
                 // The raster's region and scale within `budget` pixels, coarser than 1 only with `coarser`,
                 // the least it may be: `None` when over the limits. Where that least is more than 1, the
                 // tiles of a picture share a grid, through the whole pixel at the view's origin.
@@ -449,11 +464,6 @@ impl Renderer {
                 #[cfg(not(test))]
                 let budget = PIXEL_BUDGET;
                 let coarser = matches!(fx, RasterFx::OuterGlow { .. }).then_some(1.0);
-                let m = spread + around / f.own_px();
-                // While interacting, a raster for this frame alone holds no more than can show in the view. A still
-                // frame makes all of it: a later change is drawn into a part of the frame only when no raster in the
-                // frame was cropped ([`crate::FrameStats::view_sized`]).
-                let fits = keeps || !interacting || whole.area() <= screen.inflate(m, m).area();
                 let full = region(whole, coarser, 4.0e6_f64.min(budget)).filter(|_| fits && over.is_none());
                 // Else it is cropped to what can show in the view, within the budget of the filter
                 // layer it would otherwise be drawn through, and made coarser in the same way. Made
@@ -464,6 +474,7 @@ impl Renderer {
                     Some(r) => (r, None),
                     None => {
                         let again = keeps
+                            && !shown_part
                             && band_request.is_none()
                             && self.shadows.get(&key).is_some_and(|e| e.linear == linear)
                             && !f.opts.dragging
@@ -594,8 +605,10 @@ impl Renderer {
                     stamp,
                 };
                 let band_work_fallback = band_work_fallbacks() != work_fallbacks;
-                // A cancelled export drew part of the silhouette: it is not kept for later frames.
+                // A cancelled export drew part of the silhouette: it is not kept for later frames. Nor is the part
+                // of a symbol instance's raster that shows while interacting, so a still frame makes all of it.
                 if keeps
+                    && !(shown_part && cropped.is_some())
                     && !vectorcraft_doc::cancel::is_cancelled()
                     && !band_work_fallback
                     && !effects::render_allowance::refused()
@@ -1553,10 +1566,9 @@ impl Renderer {
                         None => bounded.then(|| self.image_bounds(f, a, cache)).flatten(),
                     }
                 };
-                // A symbol's art can change while the instance doesn't: its shadows are not kept for
-                // later frames, nor are those of the group that an image of an instance is placed in.
-                let shows_symbol = matches!(a.kind, NodeKind::SymbolInstance { .. }) || (group && crate::node_checks::holds_instance(a));
-                let cache = (cache && !shows_symbol).then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
+                // The symbols that `a` shows are among the inputs that a kept raster is checked against
+                // ([`Self::raster_inputs`]), so it is made again when their art changes.
+                let cache = cache.then_some(self.fx_place << PLACEMENT_SLOT_SHIFT);
                 // These bounds hold the brush art already, and so does the reach of placed images.
                 let reach = match bounds {
                     Some(b) => reach.union(b),

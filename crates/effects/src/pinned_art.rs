@@ -1,11 +1,12 @@
 //! Art with the gradients that its effects fit to other shapes than its own pinned where the effects draw them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::color::{BlendMode, GradientGeom, GradientKind, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeKind};
+use vectorcraft_doc::kept_results::KeptResults;
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeKind};
 
 use crate::PieceBoxes;
 use crate::placement::{finite_placement, gradient, missing_placement};
@@ -23,6 +24,8 @@ use crate::placement::{finite_placement, gradient, missing_placement};
 /// pieces of its fill or stroke show it at different places, where nothing is drawn with it, and in an object whose
 /// effects are drawn with a 3D effect or a plug-in effect. So does the paint of type, symbol instances, blends,
 /// envelopes and repeats.
+///
+/// The effects of an object in `art` are not drawn again while the object stays the same one ([`KEPT`]).
 pub fn pinned_as_drawn(doc: &Document, art: &Node) -> Option<Node> {
     pinned_tree(doc, art, &mut MaskArt::default())
 }
@@ -48,7 +51,7 @@ fn pinned_tree(doc: &Document, n: &Node, masks: &mut MaskArt) -> Option<Node> {
         look.and_then(|look| with_own_items(n, &mut |i, item, own| look.items.get(i).filter(|pinned| lies_elsewhere(pinned, item, own)).cloned()));
     with_parts(n, out, &mut |art, is_mask| {
         if !is_mask {
-            return pinned_tree(doc, art, masks).map(Arc::new);
+            return pinned_member(doc, art, masks);
         }
         if let Some(known) = masks.alone.get(&Arc::as_ptr(art)) {
             return known.clone();
@@ -57,6 +60,53 @@ fn pinned_tree(doc: &Document, n: &Node, masks: &mut MaskArt) -> Option<Node> {
         masks.alone.insert(Arc::as_ptr(art), pinned.clone());
         pinned
     })
+}
+
+/// The most bytes that [`KEPT`] holds. The results used least recently make room for new ones.
+const BUDGET: usize = 16 << 20;
+
+/// What [`pinned_tree`] gives for the objects that [`depends_on_itself_alone`] is true for, by their address. An edit
+/// of symbol art asks again for every object in it, and most of them are the ones of the edit before. The weak
+/// reference keeps the address from being given to another object, and an object that it points to is moved to a new
+/// address before it changes ([`Arc::make_mut`]).
+static KEPT: KeptResults<Weak<Node>, Option<Arc<Node>>> = KeptResults::new(BUDGET);
+
+/// [`pinned_tree`] for `art`, an object in another one. What its effects draw is taken from [`KEPT`] when it is there.
+fn pinned_member(doc: &Document, art: &Arc<Node>, masks: &mut MaskArt) -> Option<Arc<Node>> {
+    let draws_effects = reshapes_paint(art) || (is_container(art) && art.appearance.items.iter().any(is_fitted));
+    if !draws_effects || !depends_on_itself_alone(art) {
+        return pinned_tree(doc, art, masks).map(Arc::new);
+    }
+    let make = || {
+        let refusals = vectorcraft_doc::live::generation_refusals();
+        let pinned = pinned_tree(doc, art, masks).map(Arc::new);
+        // A result that a cancellation or a limit on the work cut short is not kept.
+        let whole = !vectorcraft_doc::cancel::is_cancelled()
+            && vectorcraft_doc::live::reserve_placement_work(|| 0)
+            && vectorcraft_doc::live::generation_refusals() == refusals
+            && vectorcraft_three_d::spend_geometry_work(0);
+        // The weak reference keeps the memory of the object itself.
+        let bytes = if whole { size_of::<Node>() + pinned.as_deref().map_or(0, Node::held_bytes) } else { usize::MAX };
+        (pinned, bytes)
+    };
+    KEPT.get_or_make(Arc::as_ptr(art) as usize as u64, |of| of.as_ptr() == Arc::as_ptr(art), make, || Arc::downgrade(art))
+}
+
+/// Does [`pinned_tree`] give the same for `n` in every document, whatever else changes? Type, symbol instances, images
+/// and live objects can depend on other parts of the document, and so can brush art, color adjustments, and
+/// 3D and plug-in effects. Objects with an opacity mask are left out because they share its art with others ([`MaskArt`]).
+fn depends_on_itself_alone(n: &Node) -> bool {
+    fn steady(e: &Effect) -> bool {
+        let geometry = crate::is_geometry(&e.id) && vectorcraft_plugins::effect::plugin_id(&e.id).is_none();
+        !e.visible || geometry || crate::is_pathfinder(&e.id) || crate::is_raster(&e.id)
+    }
+    let brushed = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(stroke) if stroke.brush.is_some());
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && n.extras().mask.is_none()
+        && n.extras().measured_as.is_none()
+        && n.appearance.effects.iter().all(steady)
+        && n.appearance.items.iter().all(|item| !brushed(item) && item.effects().iter().all(steady))
+        && n.children().into_iter().flatten().all(|c| depends_on_itself_alone(c))
 }
 
 /// Do effects of `n` itself make other shapes of what it or its members paint?
@@ -240,8 +290,16 @@ fn draw_alike(a: &[Row], b: &[Row]) -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has drawn the effects of some art ([`drawn_rows`]).
+    static EFFECTS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The fills and strokes with a gradient in what `art` draws, also when it is hidden.
 fn drawn_rows(doc: &Document, art: Node) -> Vec<Row> {
+    #[cfg(test)]
+    EFFECTS_DRAWN.set(EFFECTS_DRAWN.get() + 1);
     fn collect(doc: &Document, n: &Node, settled: bool, rows: &mut Vec<Row>) {
         let settled = settled && !crate::has_geometry(&n.appearance.effects) && !crate::has_pathfinder(n);
         if draws_rows(n) && n.appearance.items.iter().any(|item| gradient(item).is_some()) {
