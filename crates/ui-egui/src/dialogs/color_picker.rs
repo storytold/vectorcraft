@@ -1971,7 +1971,7 @@ fn run_at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
 
 /// Whether [`stop_replaced`] finds another stop in a run of `now`, except in a run that [`merged_by_color`].
 fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) -> bool {
-    let kept = then.iter().filter(|(start, before)| now.contains_key(start) || !merged_by_color(before, run_at(now, **start)));
+    let kept = then.iter().filter(|(start, before)| now.contains_key(*start) || !merged_by_color(before, run_at(now, **start)));
     runs_replaced(&kept.map(|(start, before)| (*start, before.clone())).collect(), now, stop_replaced)
 }
 

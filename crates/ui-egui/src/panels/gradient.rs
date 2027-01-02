@@ -32,7 +32,7 @@ use std::sync::{Arc, Weak};
 use craft::behavior::{CancelReason, ColumnWidth, EditEvent, EditEvents, GestureId, IconId, Mixed};
 use craft::color_ui::gradient::stops::AltDrop;
 use craft::color_ui::ui::DropperButton;
-use craft::color_ui::ui::gradient::{ColorStop, GradientEditor, GradientStops, Sampler, StopDrop, StopRef, StopRow, StopRows, StopRules};
+use craft::color_ui::ui::gradient::{ColorStop, GradientEditor, GradientStops, StopDrop, StopRef, StopRow, StopRows, StopRules};
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
@@ -2581,12 +2581,12 @@ fn steps_before_ramp(app: &VectorcraftApp) -> (Value, Vec<Value>) {
     })
 }
 
-/// The colors between the stops of a gradient on the slider.
+/// What the colors of a changed stop on the slider come from.
 struct RampColors<'a> {
     /// The spot inks that the gradient's stops mix.
     spots: Option<&'a SpotInks>,
-    /// The color and opacity that the slider shows at a place.
-    sampler: &'a Sampler,
+    /// How the slider inserts a stop, with the color and opacity that it shows there.
+    inserter: ramp_edits::Inserter<'a>,
 }
 
 /// Write the slider's stops `s`, tagged against `base`, whose selected marker is `selected`. Each targeted paint moves,
@@ -2604,7 +2604,7 @@ fn write_ramp(
     let before = editor_stops(&shown_stops(app, base));
     if let Some((index, location)) = location_edit(&before, s, selected) {
         run_move(app, steps_before_ramp(app), base, index, location, phase);
-    } else if let Some(edits) = ramp_edits::stop_edits(base, &before, s, colors.sampler) {
+    } else if let Some(edits) = ramp_edits::stop_edits(base, &before, s, colors.inserter) {
         run_or_report_stop_edits(app, steps_before_ramp(app), edits, phase);
         keep_move(app, None);
     } else {
@@ -2633,6 +2633,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         None => shown_stop(app, stops).map(StopRef::Color),
     };
     let mut shared = selected;
+    let clicked = ui.input(|i| i.raw.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pressed: false, .. })));
     let midpoints = midpoint_selectable(app);
     let given = given_stops(&shown_stops(app, stops), app.ui.gradient_panel.previewed.as_ref());
     let out = GradientEditor::new(tl!("Gradient"), Bind::given(given.clone()))
@@ -2694,7 +2695,12 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
         // A diamond back at its place leaves the midpoint of every gradient as it was.
         let back = *s == editor_stops(&shown_stops(app, &base));
-        let colors = RampColors { spots: spots.as_ref(), sampler: &sampler };
+        let after = match selected {
+            Some(StopRef::Color(i) | StopRef::Midpoint(_, i)) => Some(i),
+            _ => None,
+        };
+        let inserter = ramp_edits::Inserter { sampler: &sampler, clicked, after };
+        let colors = RampColors { spots: spots.as_ref(), inserter };
         match midpoint_edit(&given, s, out.selected) {
             Some((index, midpoint)) if !back => edit_midpoint(app, index, midpoint, phase),
             _ => write_ramp(app, &g.gradient, &base, s, &colors, out.selected, phase),

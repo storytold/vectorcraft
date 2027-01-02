@@ -1252,7 +1252,7 @@ fn a_sample_recolors_freeform_art_as_its_params_say() {
 /// one and that one has another number of stops.
 #[test]
 fn a_saved_sample_without_a_count_checks_the_stop_in_the_first_gradient() {
-    for (ramps, want) in [([short(), grays()], None), ([grays(), short()], Some([vec![3], vec![]]))] {
+    for (ramps, want) in [([short(), grays()], None), ([grays(), short()], Some([vec![3_usize], vec![]]))] {
         let mut two = Two::new(Place::Fills, ramps);
         two.select(Some(0));
         two.edit(json!({"kind": "contour"}));
