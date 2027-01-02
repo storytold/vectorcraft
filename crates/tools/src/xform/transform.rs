@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
+use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox, SegmentRef};
 
 use super::target_overlays;
 use crate::bbox::{axis_snap_point, rotate_for_drag_axis, rotate_for_drag_ticked};
@@ -288,12 +288,13 @@ struct Axis {
     revision: (u64, u64),
 }
 
-/// The selection (objects, anchors and guides) whose bounding box stays shown after a `B`-toggle
-/// Rotate drag commits.
+/// The selection (objects, anchors, segments and guides) whose bounding box stays shown after a
+/// `B`-toggle Rotate drag commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ShownBox {
     objects: Vec<NodeId>,
     anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    segments: BTreeMap<NodeId, BTreeSet<SegmentRef>>,
     guides: Vec<NodeId>,
 }
 
@@ -913,11 +914,12 @@ impl TransformTool {
         actions
     }
 
-    /// Whether the kept post-release bounding box belongs to the current selection (objects, anchors and guides).
+    /// Whether the kept post-release bounding box belongs to the current selection (objects, anchors, segments and guides).
     fn shown_box_matches(&self, cx: &ToolContext) -> bool {
         self.shown_box.as_ref().is_some_and(|shown| {
             shown.objects == cx.selection.objects
                 && shown.anchors == cx.selection.anchors
+                && shown.segments == cx.selection.segments
                 && shown.guides == cx.selection.guides
                 && cx.selection.symbol_part.is_none()
                 && cx.selection.objects.iter().any(|&id| cx.doc.node(id).is_some_and(|n| !n.is_layer()))
@@ -977,6 +979,7 @@ impl TransformTool {
                 self.shown_box = Some(ShownBox {
                     objects: cx.selection.objects.clone(),
                     anchors: cx.selection.anchors.clone(),
+                    segments: cx.selection.segments.clone(),
                     guides: cx.selection.guides.clone(),
                 });
                 vec![preview_box(cx, d.turned), Action::Commit]
@@ -1112,7 +1115,10 @@ impl Tool for TransformTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        self.drop_stale_shown_box(cx);
+        // A transforming Alt drag temporarily selects its preview copy; wait until it ends or cancels.
+        if !self.drag.is_some_and(|d| d.transforming()) {
+            self.drop_stale_shown_box(cx);
+        }
         let p = ev.pos;
         match ev.kind {
             PointerKind::Down => {
@@ -4317,7 +4323,7 @@ mod tests {
         anchor_sel.add(id);
         anchor_sel.anchors.insert(id, [(0, 0)].into());
         let anchor_cx = cx(&d, &anchor_sel, &p);
-        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
         assert!(t.overlays(&anchor_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting an anchor hides the box");
         t.after_command(&anchor_cx);
         assert!(
@@ -4325,12 +4331,28 @@ mod tests {
             "re-selecting the whole path after an anchor selection does not bring the box back"
         );
 
+        // Selecting a segment between the same anchors counts as a selection change too.
+        let mut seg_sel = anchor_sel.clone();
+        seg_sel.anchors.insert(id, [(0, 0), (0, 1)].into());
+        let mut two_anchors = seg_sel.clone();
+        seg_sel.segments.insert(id, [(0, 0)].into());
+        two_anchors.segments.clear();
+        let two_anchor_cx = cx(&d, &two_anchors, &p);
+        let seg_cx = cx(&d, &seg_sel, &p);
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: two_anchors.anchors.clone(), segments: BTreeMap::new(), guides: vec![] });
+        assert!(t.overlays(&seg_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting a segment hides the box");
+        t.after_command(&seg_cx);
+        assert!(
+            t.overlays(&two_anchor_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })),
+            "returning to the same anchors after a segment selection does not bring the box back"
+        );
+
         // Adding or removing a selected guide counts as a selection change too.
         let mut guide_sel = Selection::default();
         guide_sel.add(id);
         guide_sel.guides.push(NodeId(99));
         let guide_cx = cx(&d, &guide_sel, &p);
-        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
         assert!(t.overlays(&guide_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "selecting a guide hides the box");
         t.after_command(&guide_cx);
         assert!(
@@ -4353,7 +4375,7 @@ mod tests {
         let with_child_cx = cx(&gd, &with_child, &p);
         assert_eq!(box_ids(&group_cx), vec![group_id]);
         assert_eq!(box_ids(&with_child_cx), vec![group_id]);
-        t.shown_box = Some(ShownBox { objects: vec![group_id], anchors: BTreeMap::new(), guides: vec![] });
+        t.shown_box = Some(ShownBox { objects: vec![group_id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
         assert!(t.overlays(&with_child_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "adding a descendant hides the box");
         t.after_command(&with_child_cx);
         assert!(
@@ -4362,7 +4384,7 @@ mod tests {
         );
 
         // Deactivate also clears it.
-        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), guides: vec![] });
+        t.shown_box = Some(ShownBox { objects: vec![id], anchors: BTreeMap::new(), segments: BTreeMap::new(), guides: vec![] });
         t.deactivate(&after_cx);
         assert!(t.overlays(&after_cx).iter().all(|o| !matches!(o, Overlay::Path { dashed: true, .. })), "deactivate hides the box");
     }

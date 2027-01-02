@@ -3166,3 +3166,30 @@ fn rotate_box_drag_forgets_shown_box_after_deselect_and_reselect() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     assert!(!has_dashed_box(&mut s, v), "re-selecting after select.none without a pointer event must not bring the box back");
 }
+
+/// With Real-time Drawing on, canceling an Alt copy drag (at least two drag events) with Escape
+/// restores the original selection and keeps the box retained by an earlier `B`-toggle drag.
+#[test]
+fn canceled_alt_rotate_drag_keeps_earlier_shown_box() {
+    use vectorcraft_tools::{Overlay, ToolKey};
+
+    let has_dashed_box = |s: &mut Session, v: ViewInfo| s.overlays(v).iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. }));
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "realTimeDrawing", "value": true})).unwrap();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("rotate", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 150.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 200.0, 200.0), v).unwrap();
+    s.tool_key(ToolKey::Letter('b'), Mods::default(), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 200.0, 200.0), v).unwrap();
+    assert!(has_dashed_box(&mut s, v), "the turned bounding box stays visible right after release");
+
+    let alt = Mods { alt: true, ..Mods::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 150.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 230.0, 175.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 210.0, 195.0).with_mods(alt), v).unwrap();
+    s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+    assert!(has_dashed_box(&mut s, v), "canceling an Alt copy drag with Escape keeps the earlier shown box");
+}
