@@ -3187,7 +3187,9 @@ fn set_enabled(s: &mut Session, p: &Value) -> Result<Value> {
     // The list is changed and saved in one turn on the plug-in store, so that an install in another
     // process doesn't change the store in between.
     let turn = s.plugin_store_turn().ok();
-    if enabled && !safe_mode::disabled().iter().any(|i| items.iter().any(|item| i.same(item))) {
+    // A plug-in that is on here, while the list that says so could not be saved, can be turned on again to save it.
+    let listed = || safe_mode::disabled().iter().any(|i| items.iter().any(|item| i.same(item)));
+    if enabled && !listed() && !items.iter().any(|item| safe_mode::enable_waits(item)) {
         return Err(bad(C, "that plug-in isn't disabled (see plugin.safeMode)"));
     }
     let mut changed = false;
@@ -3475,7 +3477,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Enable on Re-launch",
             [],
             None,
-            "{id | file: a plug-in as plugin.safeMode's disabled lists it or as plugin.list's source or failed names it (under automation read roots, a file outside them by the file name shown, when no other listed file has it), enabled: bool} turn a plug-in on or off for the next launch (Help › Safe Mode's Enable on Re-launch); nothing loads, unloads or is uninstalled now. Turning on by id also turns on the file the plug-in is stored in. Turning on one that isn't disabled is an error. plugin.install of a disabled plug-in turns it on → {changed, saved: false when the change isn't in the plug-in folder for the next launch (a session without one, or the list there can't be read or written or is full; it is saved with the next change that saves), disabled}",
+            "{id | file: a plug-in as plugin.safeMode's disabled lists it or as plugin.list's source or failed names it (under automation read roots, a file outside them by the file name shown, when no other listed file has it), enabled: bool} turn a plug-in on or off for the next launch (Help › Safe Mode's Enable on Re-launch); nothing loads, unloads or is uninstalled now. Turning on by id also turns on the file the plug-in is stored in. Turning on one that isn't disabled is an error, except one turned on earlier whose change isn't saved yet, which saves it. plugin.install of a disabled plug-in turns it on → {changed, saved: false when the change isn't in the plug-in folder for the next launch (a session without one, or the list there can't be read or written or is full; it is saved with the next change that saves), disabled}",
             always,
             set_enabled
         ),

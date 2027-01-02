@@ -405,6 +405,40 @@ fn repeating_a_disable_saves_it_once_the_later_version_file_is_gone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A plug-in turned on while the list could not be saved is on in this process, and turning it on again saves that.
+/// Once it is saved, there is nothing to turn on.
+#[test]
+fn repeating_an_enable_saves_it_once_the_list_can_be_written() {
+    let _f = fresh();
+    let dir = tmp_dir("retry-enable");
+    let path = dir.join(vectorcraft_engine::store::DISABLED_FILE);
+    let id = "test.sm.retry";
+    let mut s = launch(&dir);
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&filter(id))})).unwrap();
+    let off = s.execute("plugin.setEnabled", &json!({"id": id, "enabled": false})).unwrap();
+    assert_eq!(off["saved"], true);
+    let list = std::fs::read(&path).unwrap();
+    // A folder in the place of the list takes no save.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let on = json!({"id": id, "enabled": true});
+    for (changed, what) in [(true, "the first"), (false, "a repeat")] {
+        let r = s.execute("plugin.setEnabled", &on).unwrap();
+        assert_eq!((&r["changed"], &r["saved"]), (&json!(changed), &json!(false)), "{what}, without a save");
+    }
+    let other = s.execute("plugin.setEnabled", &json!({"id": "test.sm.other", "enabled": true})).unwrap_err().to_string();
+    assert!(other.contains("isn't disabled"), "{other}");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, &list).unwrap();
+    let r = s.execute("plugin.setEnabled", &on).unwrap();
+    assert_eq!((&r["changed"], &r["saved"]), (&json!(false), &json!(true)));
+    assert!(safe_mode::parse_disabled_file(&std::fs::read(&path).unwrap()).is_empty());
+    let again = s.execute("plugin.setEnabled", &on).unwrap_err().to_string();
+    assert!(again.contains("isn't disabled"), "{again}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another window filled the list after this one read it: a plug-in turned off here has no room in
 /// the file, and `saved` says so. A repeated disable of a plug-in already on disk reports it saved.
 #[test]

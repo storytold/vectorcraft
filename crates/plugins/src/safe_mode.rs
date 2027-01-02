@@ -310,6 +310,12 @@ pub fn disable(item: Item) -> bool {
     d.saved.iter().any(|s| s.same(&item))
 }
 
+/// Was `item` turned on in this process by a change that is not saved yet?
+pub fn enable_waits(item: &Item) -> bool {
+    let d = DISABLED.read().unwrap_or_else(|e| e.into_inner());
+    d.changes.iter().any(|change| matches!(change, Change::Enabled(i, true) if i.same(item)))
+}
+
 /// Turns `item` on or off for the next launch, leaving this launch as it is → whether the saved
 /// list changed.
 pub fn set_enabled(item: &Item, enabled: bool) -> bool {

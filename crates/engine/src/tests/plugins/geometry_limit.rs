@@ -157,6 +157,50 @@ fn a_filters_new_paths_of_3d_objects_build_a_limited_amount_of_geometry() {
     assert_eq!(ids.iter().filter(|id| node(&s, **id).appearance.fill_paint() == green).count(), ids.len());
 }
 
+/// A 3D effect counts the pieces that a plug-in effect before it paints with a swatch of the document: an effect whose
+/// swatch is not found draws nothing of its own.
+#[test]
+fn a_kept_3d_effect_counts_the_pieces_painted_with_a_swatch() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#00ff00", "global": true}));
+    let mut ink = serde_json::to_value(Paint::solid(Color::from_hex("#00ff00").unwrap())).unwrap();
+    ink["swatch"] = json!("Ink");
+    let pieces: Vec<Value> = [40.0, 80.0, 120.0]
+        .map(|x| {
+            let corners = [Point::new(x, 40.0), Point::new(x + 20.0, 40.0), Point::new(x + 20.0, 60.0), Point::new(x, 60.0)];
+            json!({"path": PathData::single(SubPath::polyline(&corners, true)), "fills": [ink]})
+        })
+        .into();
+    let painting = r#"{"id":"test.engine.inkpieces","name":"Ink pieces","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{}}"#;
+    install_wat(&mut s, &tpl::returning(painting, &json!({"objects": pieces}).to_string()));
+    let ids = [10.0, 50.0].map(|x| rect(&mut s, x, "#ff0000"));
+    for effect in ["plugin.test.engine.inkpieces", "threeD.extrude"] {
+        run(&mut s, "effect.apply", json!({"effect": effect, "ids": ids.map(|id| id.0), "item": null}));
+    }
+    let before = s.doc().unwrap().doc.clone();
+    // The steps that the solids of the new paths take, with the swatches of the document and without them.
+    set_key(&mut s, "test.engine.inkpaths", &ids, "path", &json!(triangle())).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let steps = |within: Option<&vectorcraft_doc::Document>| {
+        let start = effects::geometry_work();
+        for id in &ids {
+            let n = node(&s, *id);
+            let e = &n.appearance.effects[1];
+            effects::validate_three_d_at_in(within, &n, &e.id, &e.params, (None, 1)).unwrap();
+        }
+        effects::geometry_work() - start
+    };
+    let needed = steps(Some(&doc));
+    assert!(needed > steps(None) + 1, "the painted pieces take more steps than the shape: {needed}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+    let _limit = GeometryLimit::new(needed - 1);
+    let e = set_key(&mut s, "test.engine.inkpast", &ids, "path", &json!(triangle())).unwrap_err().to_string();
+    assert!(e.contains(&format!("object {}:", ids[1].0)) && e.contains(&format!("more than {} steps", needed - 1)), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
 /// A 3D effect an object keeps counts again when the output puts a geometry effect before it.
 #[test]
 fn a_kept_3d_effect_counts_after_a_new_geometry_effect() {

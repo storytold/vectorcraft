@@ -32355,7 +32355,7 @@ read (it is too large) or holds another format or version, it is left as it is; 
 `plugin.setEnabled` returns `saved: false` when its change isn't in the plug-in folder: the session has none (a server
 confined with `--automation-read-root` or `--automation-write-root`), the list there can't be read or written, or it
 already holds 1,000 plug-ins, as another window may have saved it. The
-change stays in the process and is saved with the next change that saves, and the app shows a status message. When
+change stays in the process and is saved with the next change that saves, or when the command is given again, and the app shows a status message. When
 Disable and Continue can't save the plug-in it turns off, this launch skips it and the next launch asks again.
 
 ```json
