@@ -137,6 +137,7 @@ fn an_option_set_on_new_art_ends_the_edit_of_a_stroke_field() {
         p.app().run("stroke.set", json!({"cap": "round"})).unwrap();
         let with_cap = p.app().session.new_art_stroke();
         assert_ne!(with_cap.cap, before.cap, "{name}: the cap set while the number was typed");
+        assert_eq!(read(&with_cap), Some(25.0), "{name}: the number typed before the command");
         p.key(Key::Escape, Modifiers::NONE);
         assert_eq!(p.app().session.new_art_stroke(), with_cap, "{name}: Escape after the command");
 
