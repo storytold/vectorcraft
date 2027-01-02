@@ -15,6 +15,9 @@ pub enum TraceError {
         "this trace would make more than {max} anchor points, more than the document can show smoothly: raise Noise, lower Paths or Colors, or pick a lower-fidelity preset"
     )]
     TooComplex { max: usize },
+    /// Flat Logo: one color has more outlines (above the noise threshold) than are fitted.
+    #[error("this logo has more than {max} outlines of one color, the most that Flat Logo traces: raise Noise, or use Color mode instead")]
+    TooManyOutlines { max: usize },
     /// Flat Logo: finding the outline that each hole belongs to would take too long.
     #[error("this logo has too many holes in detailed outlines to trace: raise Noise, or use Color mode instead")]
     TooManyHoles,

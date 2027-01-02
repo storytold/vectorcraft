@@ -592,10 +592,26 @@ fn too_many_outlines_are_refused_not_silently_truncated() {
     let specks =
         |x: f64, y: f64| (x.rem_euclid(5.0) >= 1.0 && x.rem_euclid(5.0) < 4.0 && y.rem_euclid(5.0) >= 1.0 && y.rem_euclid(5.0) < 4.0).then_some(RED);
     let img = render(200, 200, 0.0, specks);
-    assert!(matches!(trace_within(&img, &logo_params(), 1_000_000), Err(TraceError::TooComplex { .. })));
+    // The error names the limit on outlines, which the 1,600 specks pass, and not the one on anchor points.
+    assert!(matches!(trace_within(&img, &logo_params(), 1_000_000), Err(TraceError::TooManyOutlines { max: 500 })));
     // Specks under the noise threshold do not count towards the limit.
     let res = trace_within(&img, &TraceParams { noise: 200, ..logo_params() }, 1_000_000).expect("trace");
     assert!(res.paths.is_empty());
+}
+
+#[test]
+fn as_many_outlines_as_the_limit_are_traced_and_one_more_is_refused() {
+    // Specks of 3 × 3 pixels on a grid of 5 pixels, 20 in a row.
+    let trace = |specks: usize| {
+        let img = render(100, 130, 0.0, |x, y| {
+            let (col, row) = ((x / 5.0) as usize, (y / 5.0) as usize);
+            let (cx, cy) = (x.rem_euclid(5.0), y.rem_euclid(5.0));
+            ((1.0..4.0).contains(&cx) && (1.0..4.0).contains(&cy) && row * 20 + col < specks).then_some(RED)
+        });
+        trace_within(&img, &logo_params(), 1_000_000)
+    };
+    assert_eq!(trace(500).expect("trace").paths.len(), 500);
+    assert!(matches!(trace(501), Err(TraceError::TooManyOutlines { max: 500 })));
 }
 
 #[test]
@@ -613,7 +629,8 @@ fn holes_that_are_not_cut_do_not_count_towards_the_outline_limit() {
     let res = trace_within(&img, &logo_params(), 1_000_000).expect("trace");
     assert!(res.paths.iter().any(|p| near(p.color, BLUE, 3)), "the blue field is traced");
     // Under Ignore White the holes are cut, so they count.
-    assert!(matches!(trace_within(&img, &TraceParams { ignore_white: true, ..logo_params() }, 1_000_000), Err(TraceError::TooComplex { .. })));
+    let ignoring_white = trace_within(&img, &TraceParams { ignore_white: true, ..logo_params() }, 1_000_000);
+    assert!(matches!(ignoring_white, Err(TraceError::TooManyOutlines { max: 500 })));
 }
 
 #[test]

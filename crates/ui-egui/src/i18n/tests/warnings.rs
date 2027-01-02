@@ -811,6 +811,21 @@ fn untranslated_report_checks_import_and_export_warnings() {
         ("engine", "the linked image keeps its file's colors: {why}"),
         (
             "engine",
+            "The image is nested too deep for its tracing to have seam fills, so thin lines of the background can show where two colors meet.",
+        ),
+        (
+            "engine",
+            "The tracing has too many anchor points for seam fills. If colors in it touch, thin lines of the background can show between them.",
+        ),
+        (
+            "engine",
+            concat!(
+                "The limits on anchor points and paths leave no room for the seam fills of this style, ",
+                "so thin lines of the background can show where two colors meet.",
+            ),
+        ),
+        (
+            "engine",
             concat!(
                 "the linked image was converted with the rendering intent and black-point compensation of the document's color settings: ",
                 "its own could not be used",

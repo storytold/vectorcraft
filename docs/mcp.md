@@ -12885,10 +12885,23 @@ already walks Image Trace. Short agent entry points:
   transparent area or a color left out, its stroke can reach up to 0.75 image pixels into that area. Paths that
   became live shapes (`shapes`) take no part. The traced paths and their shared edges are the same with or without
   the group. A trace whose paths have more than about half of the trace's anchor limit (8,000,000,
-  2,000,000 on the web) has no seam fills. Both Expand commands keep the group, and `byColor` leaves it under every
-  color's group; `byColor` refuses a trace whose seam fills' group was moved above a path. The strokes are separate
-  objects, in a trace and after Expand: recoloring, moving or deleting a traced path leaves them as they are, and
-  deleting the group removes them. The reply's `paths` and `anchors` count the traced paths only.
+  2,000,000 on the web) has no seam fills. On an image stretched more one way than another, where the outlines have more
+  anchor points than the strokes, more than about a seventh of the limit can be too many. The trace of an image that is
+  itself nested 31 deep (see `autoGrouping` below) has none either. `warnings` says so when the trace could have had
+  some. Both Expand commands keep the group, and
+  `byColor` leaves it under every color's group; `byColor` refuses a trace whose seam fills' group was moved above a
+  path. The strokes are separate objects, in a trace and after Expand: recoloring, moving or deleting a traced path
+  leaves them as they are, and deleting the group removes them. The reply's `paths` and `anchors` count the traced
+  paths only.
+  With `autoGrouping: true` in `params`, each path that has others inside it is in a group with them. Objects can't be
+  nested more than 32 deep, counted from the top-level layer, so an image directly in a layer leaves 30 levels for the
+  paths and their groups. A path on the last level gets no group of its own: the paths inside it join the group around
+  it, in the order they are stacked, and `warnings` says that objects were merged into the group around them. In the art
+  of an opacity mask that is being edited, the levels are counted in the masked object where that is deeper. While
+  Global Edit gives the tracing to the groups that match the one around the image, they are counted in the deepest of
+  these groups. An image that is itself nested 31 deep leaves one level, for the paths alone, so `byColor` is refused
+  for it. Make keeps the image in the tracing, a level deeper, with the opacity mask the image has, so an image whose
+  mask already reaches the last level is refused; Make and Expand keeps no image, and traces it.
   With `keepColors` in `params`, the reply's `warnings` name each listed color that no traced color matches, and say
   when nothing was traced.
   `noise` (Color, Grayscale and Black and White, not Flat Logo) merges areas smaller than that many pixels into a
@@ -12949,7 +12962,8 @@ already walks Image Trace. Short agent entry points:
   image, every subpath with an anchor point, at most 250,000 paths (each subpath of a compound path counted as one)
   and 1,000,000 anchor points in all. The reply lists each variation's `style`, `label`,
   `paths`, `anchors`, `bounds` in the image's pixels and `warnings` (for example that a large image was traced scaled
-  down to 16 megapixels). `conceptVector.results {job}` returns the job again, and `conceptVector.cancel {job}` drops
+  down to 16 megapixels, or that the seam fills of `flatColor` do not fit within the limits).
+  `conceptVector.results {job}` returns the job again, and `conceptVector.cancel {job}` drops
   its variations. The session keeps the 4 newest jobs until their document closes. A `conceptVector.generate` in a
   script stops when the script is asked to stop, and keeps no job. A script that ends with an error,
   like a batch, leaves the jobs as they were: the jobs it made are dropped, and a job it canceled, or whose document it
