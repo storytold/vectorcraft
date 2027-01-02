@@ -310,6 +310,213 @@ fn an_unfinished_line_length_or_angle_does_not_reach_another_line() {
     check_field(app, crate::panels::transform::show, &a, &b, "Line Angle", "0°", "7°");
 }
 
+/// Two ellipses, the first one a pie from 30° to 200°.
+fn pies() -> (VectorcraftApp, Value, Value) {
+    let (mut app, a, b) = ellipses();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("object.setLiveShape", json!({"pieStart": 30, "pieEnd": 200})).unwrap();
+    (app, a, b)
+}
+
+/// A number in which the selected shapes differ is blank. A number typed there is set on each of them as it is typed,
+/// clearing the field gives each its own back, and the edit is one undo step, or none when the field stays blank.
+#[test]
+fn a_number_of_different_shapes_is_blank_and_one_typed_there_is_one_undo_step() {
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// Makes an app with two shapes, when its row is tested.
+    type Make = fn() -> (VectorcraftApp, Value, Value);
+    fn polygons_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
+        let polygon = |cx: u32, (sides, radius): (u32, u32)| json!({"cx": cx, "cy": 60, "radius": radius, "sides": sides});
+        two("shape.polygon", polygon(60, a), polygon(200, b))
+    }
+    fn stars_of([a, b]: [(u32, u32); 2]) -> (VectorcraftApp, Value, Value) {
+        let star = |cx: u32, (points, inner): (u32, u32)| json!({"cx": cx, "cy": 60, "radius1": 40, "radius2": inner, "points": points});
+        two("shape.star", star(60, a), star(200, b))
+    }
+    fn lines_of(x2: u32, y2: u32) -> (VectorcraftApp, Value, Value) {
+        two("shape.line", json!({"x1": 20, "y1": 20, "x2": 120, "y2": 20}), json!({"x1": 20, "y1": 200, "x2": x2, "y2": y2}))
+    }
+    let (transform, properties): (Draw, Draw) = (crate::panels::transform::show, crate::panels::properties::show);
+    let rows: [(Draw, &str, &str, Make); _] = [
+        (transform, "Sides", "11", || polygons_of([(5, 40), (7, 40)])),
+        (properties, "Sides", "11", || polygons_of([(5, 40), (7, 40)])),
+        (transform, "Radius", "11", || polygons_of([(5, 40), (5, 60)])),
+        (transform, "Side Length", "11", || polygons_of([(5, 40), (5, 60)])),
+        (transform, "Points", "11", || stars_of([(5, 20), (7, 20)])),
+        (transform, "Ratio", "0.7", || stars_of([(5, 20), (5, 10)])),
+        (transform, "Line Length", "11", || lines_of(80, 200)),
+        (transform, "Line Angle", "11", || lines_of(120, 260)),
+        (transform, "Pie Start Angle", "11", pies),
+        (transform, "Pie End Angle", "11", pies),
+    ];
+    for (draw, name, number, make) in rows {
+        let (mut app, a, b) = make();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let has_own = |p: &Panel| p.app().session.active().unwrap().doc == own;
+        let mut p = Panel::new(app, draw);
+        let shown = p.value_role(name, Role::SPIN_BUTTON);
+        assert!(shown.as_ref().is_none_or(String::is_empty), "{name}: {shown:?}");
+        for (last, added) in [("", 0), (number, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.type_text(number);
+            assert!(!has_own(&p), "{name}: {number} shows as it is typed");
+            p.key(Key::A, Modifiers::COMMAND);
+            p.key(Key::Backspace, Modifiers::NONE);
+            assert!(has_own(&p), "{name}: cleared");
+            p.type_text(last);
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(has_own(&p), added == 0, "{name}: {last:?} entered");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + added, "{name}: {last:?} entered");
+        }
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(has_own(&p), "{name}: Undo");
+    }
+}
+
+/// Corner Radius is blank while the selected rectangles differ in it, and with a field for each corner, only the one of a
+/// corner in which they differ. A typed radius is one undo step, and a field left blank puts back each rectangle's own.
+#[test]
+fn a_corner_radius_of_different_rectangles_is_blank_and_one_typed_there_is_one_undo_step() {
+    for (single, name) in [(true, "Corner Radius"), (false, "Top Left")] {
+        let rect = |x: u32| json!({"x": x, "y": 0, "width": 40, "height": 40, "radius": 5});
+        let (mut app, a, b) = two("shape.rectangle", rect(0), rect(100));
+        app.run("object.setLiveShape", json!({"radius": 9, "items": [{"id": b, "corners": [0]}]})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        app.session.prefs.single_corner_radius = single;
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let has_own = |p: &Panel| p.app().session.active().unwrap().doc == own;
+        let mut p = Panel::new(app, crate::panels::transform::show);
+        let shown = p.value_role(name, Role::SPIN_BUTTON);
+        assert!(shown.as_ref().is_none_or(String::is_empty), "{name}: {shown:?}");
+        if !single {
+            assert_eq!(p.value_role("Top Right", Role::SPIN_BUTTON), Some(pt(5.0)));
+        }
+        for (cleared, added) in [(true, 0), (false, 1)] {
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.type_text("12");
+            assert!(!has_own(&p), "{name}: 12 shows as it is typed");
+            if cleared {
+                p.key(Key::A, Modifiers::COMMAND);
+                p.key(Key::Backspace, Modifiers::NONE);
+            }
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(has_own(&p), cleared, "{name}: cleared {cleared}");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + added, "{name}: cleared {cleared}");
+        }
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(has_own(&p), "{name}: Undo");
+    }
+}
+
+/// A Corner select is mixed while the selected shapes differ in the kind of a corner it sets, also where the corners of
+/// the first shape are all of one kind. A kind picked there is set on that corner of each shape, as one undo step.
+#[test]
+fn a_corner_kind_of_different_shapes_is_mixed_and_one_picked_there_is_one_undo_step() {
+    use craft_geom::shapes::CornerKind;
+    use vectorcraft_doc::{LiveCorners, NodeId};
+    use vectorcraft_ui_egui::dialogs::corners::kind_label;
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// Makes an app with two shapes, when its row is tested.
+    type Make = fn() -> (VectorcraftApp, Value, Value);
+    fn polygon_and_rectangle() -> (VectorcraftApp, Value, Value) {
+        let (mut app, polygon, _) = polygons();
+        let rectangle = app.run("shape.rectangle", json!({"x": 300, "y": 0, "width": 30, "height": 30})).unwrap()["id"].clone();
+        (app, polygon, rectangle)
+    }
+    fn kinds(p: &Panel, id: &Value) -> Vec<CornerKind> {
+        let app = p.app();
+        let doc = &app.session.active().unwrap().doc;
+        let corners = LiveCorners::of(doc.node(NodeId(id.as_u64().unwrap())).unwrap()).unwrap();
+        corners.all().into_iter().map(|k| corners.kind(k)).collect()
+    }
+    let (transform, properties): (Draw, Draw) = (crate::panels::transform::show, crate::panels::properties::show);
+    // The panel, the select, the shapes, and the corners in which the second shape has another kind.
+    let rows: [(Draw, &str, Make, Value); _] = [
+        (transform, "Corner", polygons, json!([0, 1, 2, 3, 4])),
+        (transform, "Corner", polygons, json!([2])),
+        (properties, "Corner", polygons, json!([2])),
+        (transform, "Corner", polygon_and_rectangle, json!([0, 1, 2, 3])),
+        (transform, "Corner", rectangles, json!([0, 1, 2, 3])),
+        (transform, "Corner", rectangles, json!([2])),
+        (properties, "Corner", rectangles, json!([2])),
+        (transform, "Top Left Corner", rectangles, json!([0])),
+        (properties, "Top Left Corner", rectangles, json!([0])),
+    ];
+    for (draw, name, make, corners) in rows {
+        let (mut app, a, b) = make();
+        let single = name == "Corner";
+        app.session.prefs.single_corner_radius = single;
+        app.run("object.setLiveShape", json!({"ids": [a, b], "radius": 5})).unwrap();
+        app.run("object.setLiveShape", json!({"kind": "invertedRound", "items": [{"id": b, "corners": corners}]})).unwrap();
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let own = app.session.active().unwrap().doc.clone();
+        let count = app.session.active().unwrap().history.undo.len();
+        let mut p = Panel::new(app, draw);
+        let case = format!("{name}, {corners} of the second shape");
+        assert_eq!(kinds(&p, &a).iter().find(|k| **k != CornerKind::Round), None, "{case}: the first shape has one kind");
+        assert_eq!(p.value_role(name, Role::COMBO_BOX).as_deref(), Some("Mixed"), "{case}");
+        if !single {
+            let shared = p.value_role("Top Right Corner", Role::COMBO_BOX);
+            assert_eq!(shared.as_deref(), Some(kind_label(CornerKind::Round)), "{case}: a corner in which they do not differ");
+        }
+        let picked = [&a, &b].map(|id| {
+            let set = |(k, kind): (usize, CornerKind)| if single || k == 0 { CornerKind::Chamfer } else { kind };
+            kinds(&p, id).into_iter().enumerate().map(set).collect::<Vec<_>>()
+        });
+        p.click_role(name, Role::COMBO_BOX);
+        p.click_role(kind_label(CornerKind::Chamfer), Role::LIST_BOX_OPTION);
+        assert_eq!([kinds(&p, &a), kinds(&p, &b)], picked, "{case}: Chamfer picked");
+        assert_eq!(p.value_role(name, Role::COMBO_BOX).as_deref(), Some(kind_label(CornerKind::Chamfer)), "{case}");
+        assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + 1, "{case}: one undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert!(p.app().session.active().unwrap().doc == own, "{case}: Undo");
+        p.frame();
+        assert_eq!(p.value_role(name, Role::COMBO_BOX).as_deref(), Some("Mixed"), "{case}: Undo");
+    }
+}
+
+/// Make Sides Equal is enabled while any selected polygon has uneven sides, wherever it is in the selection. It makes the
+/// sides of each such polygon equal and leaves the others as they are, in one undo step. A stretched shape of another
+/// kind does not enable it.
+#[test]
+fn make_sides_equal_is_enabled_by_any_selected_polygon_with_uneven_sides() {
+    use vectorcraft_doc::{Node, NodeId};
+    const NAME: &str = "Make Sides Equal";
+    fn node(p: &Panel, id: &Value) -> Node {
+        p.app().session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().clone()
+    }
+    let even = |p: &Panel, id: &Value| node(p, id).live_shape().unwrap().polygon_sides_equal();
+    for draw in [crate::panels::transform::show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let (mut app, regular, stretched) = polygons();
+        let other = app.run("shape.rectangle", json!({"x": 10, "y": 200, "width": 50, "height": 50})).unwrap()["id"].clone();
+        app.run("object.scale", json!({"ids": [other], "sx": 200, "sy": 100})).unwrap();
+        app.run("select.set", json!({"ids": [regular, stretched, other]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        assert!(!p.enabled(NAME), "two regular polygons and a stretched rectangle");
+        p.app().run("object.scale", json!({"ids": [stretched], "sx": 200, "sy": 100})).unwrap();
+        assert_eq!([even(&p, &regular), even(&p, &stretched)], [true, false]);
+        let own = p.app().session.active().unwrap().doc.clone();
+        for ids in [[&regular, &stretched], [&stretched, &regular]] {
+            p.app().run("select.set", json!({"ids": ids})).unwrap();
+            let count = p.app().session.active().unwrap().history.undo.len();
+            p.frame();
+            assert!(p.enabled(NAME), "{ids:?}");
+            let kept = node(&p, &regular);
+            p.click(NAME);
+            assert_eq!([even(&p, &regular), even(&p, &stretched)], [true; 2], "{ids:?}");
+            assert!(node(&p, &regular) == kept, "{ids:?}: the regular polygon stays as it is");
+            assert_eq!(p.app().session.active().unwrap().history.undo.len(), count + 1, "{ids:?}: one undo step");
+            p.frame();
+            assert!(!p.enabled(NAME), "{ids:?}: no uneven sides are left");
+            p.app().run("edit.undo", json!({})).unwrap();
+            assert!(p.app().session.active().unwrap().doc == own, "{ids:?}: Undo");
+        }
+    }
+}
+
 /// A value typed for a rectangle and not finished is dropped when File Revert replaces the document's content or
 /// another document becomes active, even where the selection has the same ids and the same angle.
 #[test]

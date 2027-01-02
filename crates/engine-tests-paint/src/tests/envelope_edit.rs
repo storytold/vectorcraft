@@ -237,13 +237,18 @@ fn an_edited_warp_saves_resets_releases_and_expands_as_edited() {
     let d = s.doc().unwrap().doc.clone();
     let back = vectorcraft_format::load(&vectorcraft_format::save(&d, false)).unwrap();
     assert_eq!(back.node(e), d.node(e), "a save opens again as edited");
-    // Reset with Mesh, keeping the shape: the edited points.
-    let (_, _, points, _) = mesh(&s, e);
+    // Reset with Mesh, keeping the shape and the counts: the edited mesh, without an undo step.
+    let steps = undo_len(&s);
     s.execute("object.envelope.resetWithMesh", &json!({"maintainShape": true})).unwrap();
+    assert_eq!((node(&s, e), undo_len(&s)), (edited.clone(), steps));
+    // With twice the rows and columns: the edited points, on every second line.
+    let (_, _, points, _) = mesh(&s, e);
+    s.execute("object.envelope.resetWithMesh", &json!({"rows": 8, "cols": 8, "maintainShape": true})).unwrap();
     let (rows, cols, kept, _) = mesh(&s, e);
-    assert_eq!((rows, cols), (4, 4));
-    for (p, q) in points.iter().zip(&kept) {
-        assert!(p.distance(*q) < 1e-6, "{p:?} vs {q:?}");
+    assert_eq!((rows, cols, undo_len(&s)), (8, 8, steps + 1));
+    for (i, p) in points.iter().enumerate() {
+        let q = kept[i / 5 * 2 * 9 + i % 5 * 2];
+        assert!(p.distance(q) < 1e-6, "{p:?} vs {q:?}");
     }
     // Reset with Warp: the chosen style replaces the edit.
     s.execute("object.envelope.resetWithWarp", &json!({"style": "bulge", "bend": 30})).unwrap();

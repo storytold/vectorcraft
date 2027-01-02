@@ -350,10 +350,15 @@ pub(crate) fn art_page(resources: &Document, art: &Node) -> Option<Document> {
     Some(doc)
 }
 
-/// The brush the first selected object's top stroke draws with ([`vectorcraft_engine::cmd::drawn_brush`]).
-fn selected_brush(app: &VectorcraftApp) -> Option<String> {
+/// The brush the panel shows selected without a multi-selection: the one that the top strokes
+/// ([`vectorcraft_engine::cmd::drawn_brush`]) of all the selected objects that take a brush draw with, the `current` one
+/// when none of them draws with a brush, and none when they differ.
+pub(crate) fn selected_brush(app: &VectorcraftApp, current: Option<&str>) -> Option<String> {
     let st = app.session.active()?;
-    vectorcraft_engine::cmd::drawn_brush(&st.doc, *st.selection.objects.first()?).map(str::to_string)
+    let targets = vectorcraft_engine::cmd::brush_targets(&st.doc, &st.selection.objects);
+    let drawn: Vec<Option<&str>> = targets.into_iter().map(|id| vectorcraft_engine::cmd::drawn_brush(&st.doc, id)).collect();
+    let first = drawn.first().copied().flatten();
+    if drawn.iter().all(|brush| *brush == first) { first.or(current).map(str::to_string) } else { None }
 }
 
 /// Whether Remove or Expand can act on any resolved target, including a lower stroke row.
@@ -401,9 +406,17 @@ fn store_selection(app: &mut VectorcraftApp, sel: Selection<String>) {
 }
 
 /// The brushes Delete Brush and Duplicate Brush act on, which the panel shows selected: the multi-selection, else
-/// the selected path's brush, else the current one.
+/// the one of the selected objects ([`selected_brush`]).
 fn targets(app: &VectorcraftApp, list: &[(String, String)], current: Option<&str>) -> Vec<String> {
-    picked(app, list, current).map_or_else(|| selected_brush(app).or(current.map(str::to_string)).into_iter().collect(), |sel| sel.items)
+    picked(app, list, current).map_or_else(|| selected_brush(app, current).into_iter().collect(), |sel| sel.items)
+}
+
+/// The brush Brush Options opens on without a name: the one the panel shows selected ([`targets`]), and none when it
+/// shows several or none.
+pub(crate) fn options_brush(app: &VectorcraftApp) -> Option<String> {
+    let (list, current) = brushes(app);
+    let mut shown = targets(app, &list, current.as_deref());
+    if shown.len() == 1 { shown.pop() } else { None }
 }
 
 /// Runs `brush.delete` or `brush.duplicate` on `names`.
@@ -763,7 +776,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(sel) => store_selection(app, sel.clone()),
         None => app.ui.brush_selection = None,
     }
-    let highlighted = selected_brush(app).or_else(|| current.clone());
+    let highlighted = selected_brush(app, current.as_deref());
     let given = match &multi {
         Some(sel) => keys_of(sel, (uid, reverts)),
         None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
@@ -954,7 +967,7 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         row(DELETE_BRUSH),
         row("brush.remove"),
         row("object.expandBrush"),
-        // On the selected path's brush, else the current one.
+        // On the one brush that the panel highlights.
         row("ui.brushOptions"),
         // The selected brushed paths' own settings: the brush stays as it is.
         row("ui.brushObjectOptions"),

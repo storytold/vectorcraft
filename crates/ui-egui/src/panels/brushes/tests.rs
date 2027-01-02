@@ -428,10 +428,74 @@ fn a_selected_compound_member_shows_and_takes_the_compounds_brush() {
     t.click(&name, Modifiers::NONE);
     t.fixture.settle();
     assert_eq!(brush_of(&t.app(), compound).as_deref(), Some(name.as_str()));
-    assert_eq!(selected_brush(&t.app()).as_deref(), Some(name.as_str()));
+    assert_eq!(selected_brush(&t.app(), None).as_deref(), Some(name.as_str()));
     assert!(t.enabled(&t.target("Remove Brush Stroke")));
     t.click("Remove Brush Stroke", Modifiers::NONE);
     assert_eq!(brush_of(&t.app(), compound), None);
+}
+
+/// The panel shows the brush that all the selected objects draw with, in any order and inside a group, and none when
+/// they differ. Brush Options is then off. Objects without a brush leave the current brush shown.
+#[test]
+fn the_panel_shows_a_brush_only_when_every_selected_object_draws_with_it() {
+    let t = Trial::new();
+    let (a, b, plain) = (rect(&t, 10.0), rect(&t, 60.0), rect(&t, 110.0));
+    t.run("brush.remove", json!({"ids": [plain.0]}));
+    t.run("brush.apply", json!({"ids": [a.0], "name": "Charcoal"}));
+    t.run("brush.apply", json!({"ids": [b.0], "name": "3 pt. Round"}));
+    let current = brushes(&t.app()).1.expect("a current brush");
+    assert_eq!(current, "3 pt. Round");
+    let shown = |ids: &[NodeId]| {
+        t.run("select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        let available = brush_options::available(&t.app());
+        (t.shown_selected(), available)
+    };
+    let none = (Vec::<String>::new(), false);
+    assert_eq!(shown(&[a]), (vec!["Charcoal".to_string()], true));
+    assert_eq!(shown(&[plain]), (vec![current.clone()], true));
+    for ids in [[a, b], [b, a], [a, plain], [plain, a]] {
+        assert_eq!(shown(&ids), none, "{ids:?}");
+    }
+    t.run("brush.apply", json!({"ids": [b.0], "name": "Charcoal"}));
+    t.run("brush.apply", json!({"ids": [plain.0], "name": "3 pt. Round"}));
+    assert_eq!(shown(&[a, b]), (vec!["Charcoal".to_string()], true), "both draw with one brush, which is not the current one");
+    t.run("object.group", json!({}));
+    let group = t.app().session.active().unwrap().selection.objects.clone();
+    assert_eq!(group.len(), 1);
+    assert_eq!(shown(&group), (vec!["Charcoal".to_string()], true));
+    t.run("brush.apply", json!({"ids": [b.0], "name": "3 pt. Round"}));
+    assert_eq!(shown(&group), none, "the members of the group differ");
+}
+
+/// Brush Options and its panel menu entry are on with one brush highlighted and open that brush. With several highlighted,
+/// or none after a Cmd/Ctrl-click takes the last one out, they are off, whatever the selected art draws with.
+#[test]
+fn brush_options_opens_only_the_one_brush_highlighted() {
+    let mut t = Trial::new();
+    let a = rect(&t, 10.0);
+    let options = CommandRef::new("ui.brushOptions");
+    let menu = |t: &Trial| {
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        states.get(&options).is_some_and(CommandState::is_enabled)
+    };
+    let three = select_three(&mut t, a);
+    assert_eq!(selected_brush(&t.app(), None).as_deref(), Some(three[0].as_str()), "the art draws with a highlighted brush");
+    for (clicked, shown) in [(None, 3), (Some(&three[1]), 2), (Some(&three[0]), 1), (Some(&three[2]), 0)] {
+        if let Some(name) = clicked {
+            t.click(name, Modifiers::COMMAND);
+        }
+        let highlighted = t.shown_selected();
+        assert_eq!(highlighted.len(), shown, "{highlighted:?}");
+        assert_eq!(menu(&t), shown == 1, "{highlighted:?}");
+        let opened = t.app().run("ui.brushOptions", json!({}));
+        assert_eq!(opened.is_ok(), shown == 1, "{highlighted:?}: {opened:?}");
+        let dialog = t.dialog().map(|(_, fields)| fields["name"].clone());
+        assert_eq!(dialog, (shown == 1).then(|| json!(three[2])), "{highlighted:?}");
+        if shown == 1 {
+            t.answer(false);
+        }
+    }
 }
 
 /// After other art is selected, a Shift-click selects the range from that art's brush, not from
@@ -1129,7 +1193,7 @@ fn a_brushs_menu_acts_on_it_or_on_the_selection_it_is_in() {
     // One brush: its three rows, on.
     t.right_click("Charcoal");
     assert_eq!(brushes(&t.app()).1.as_deref(), Some("Charcoal"));
-    assert_eq!(selected_brush(&t.app()).as_deref(), Some("Tapered Stroke"), "a secondary click applies nothing");
+    assert_eq!(selected_brush(&t.app(), None).as_deref(), Some("Tapered Stroke"), "a secondary click applies nothing");
     assert_eq!(t.shown_selected(), ["Charcoal"]);
     assert_eq!(rows_of(&t, &["Brush Options…", "Duplicate Brush", "Delete Brush"]), [true, true, true]);
     let duplicate = t.menu_row("Duplicate Brush");
@@ -1139,6 +1203,19 @@ fn a_brushs_menu_acts_on_it_or_on_the_selection_it_is_in() {
     let options = t.menu_row("Brush Options…");
     t.fixture.click(&options);
     assert_eq!(t.dialog_key().as_deref(), Some(brush_options::KIND));
+    assert_eq!(t.dialog().unwrap().1["name"], json!("Charcoal"));
+    t.answer(false);
+    // Without a name, Brush Options opens the brush picked, here with art that draws with two others.
+    let first = t.app().session.active().unwrap().selection.objects[0];
+    let second = rect(&t, 100.0);
+    t.run("brush.apply", json!({"ids": [second.0], "name": "3 pt. Round"}));
+    t.run("select.set", json!({"ids": [first.0, second.0]}));
+    t.fixture.settle();
+    assert!(!brush_options::available(&t.app()), "the two objects draw with different brushes");
+    t.right_click("Charcoal");
+    assert_eq!(t.shown_selected(), ["Charcoal"]);
+    assert!(brush_options::available(&t.app()));
+    t.run("ui.brushOptions", json!({}));
     assert_eq!(t.dialog().unwrap().1["name"], json!("Charcoal"));
     t.answer(false);
 
@@ -1184,7 +1261,7 @@ fn brush_actions_find_lower_rows_across_all_selected_targets() {
     t.run("brush.remove", json!({"ids": [loose.0]}));
     t.run("select.set", json!({"ids": [loose.0, a.0]}));
     t.fixture.settle();
-    assert_eq!(selected_brush(&t.app()), None, "highlighting still follows the top stroke");
+    assert_eq!(selected_brush(&t.app(), None), None, "highlighting still follows the top stroke");
     for label in ["Remove Brush Stroke", "Expand Brush Strokes"] {
         assert!(t.enabled(&t.target(label)), "{label} accepts a lower brushed row");
     }

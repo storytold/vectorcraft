@@ -11,6 +11,7 @@ use super::super::actionstudio::{StepOrigins, record_step, take_origin};
 use super::super::prefscmds::SavedPrefs;
 use super::super::relative_point::RelativePoint;
 use super::super::{Result, Session, bad};
+use crate::history::{BatchBegan, Holds};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
 
@@ -57,6 +58,63 @@ fn note_continued_action(entry: &mut Value, continues: bool) {
         entry[CONTINUES_ACTION] = json!(true);
     } else if let Some(o) = entry.as_object_mut() {
         o.remove(CONTINUES_ACTION);
+    }
+}
+
+/// The index of the last step in `cmds` that goes through the undo history ([`moves_history`]). `None` in a preview,
+/// which records no undo step.
+fn last_history_move(s: &Session, cmds: &[Value]) -> Option<usize> {
+    if s.previewing {
+        return None;
+    }
+    cmds.iter().rposition(moves_history)
+}
+
+/// Whether the batch step `step` is an Undo or Redo, or an `action.batch` that has one among its own steps.
+fn moves_history(step: &Value) -> bool {
+    match step["command"].as_str() {
+        Some("edit.undo" | "edit.redo") => true,
+        Some("action.batch") => step["params"]["commands"].as_array().is_some_and(|steps| steps.iter().any(moves_history)),
+        _ => false,
+    }
+}
+
+/// Before step `index` of a batch, as long as that is not after its last Undo or Redo step, `until`
+/// ([`last_history_move`]): keeps what the step before it changed as an undo step of its own, so that Undo takes back one
+/// step at a time.
+fn keep_step_apart(s: &mut Session, until: Option<usize>, index: usize) {
+    if until.is_none_or(|until| index > until) {
+        return;
+    }
+    let paint = s.paint.clone();
+    for st in &mut s.docs {
+        if let Some(it) = st.interaction.take() {
+            st.keep_batch_steps(it, &paint);
+        }
+    }
+}
+
+/// Before a step of a batch: holds the undo histories of the open documents, also of one that the step before it opened.
+/// No undo step is let go until the batch joins its steps at its end ([`join_steps`]). A preview records no undo step.
+fn hold_histories(s: &mut Session) {
+    if s.previewing {
+        return;
+    }
+    let Some(stash) = &mut s.batch_stash else { return };
+    stash.held.extend(s.docs.iter_mut().filter_map(|st| st.history.hold().then_some(st.uid)));
+}
+
+/// Joins the undo steps that the batch named `label` made in each document, those numbered after `since`, into one
+/// ([`DocState::join_batch_steps`]), and applies the limits again to the histories it `held`. The document `restored`
+/// gets its history from before the batch back.
+fn join_steps(s: &mut Session, label: &str, since: u64, held: &[u64], began: &BatchBegan<'_>, restored: Option<u64>) {
+    for st in &mut s.docs {
+        if restored != Some(st.uid) {
+            st.join_batch_steps(since, label, began, &mut s.batch_paint_docs);
+        }
+        if held.contains(&st.uid) {
+            st.history.let_go(Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
+        }
     }
 }
 
@@ -302,6 +360,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
+    // The undo steps that the batch makes have higher numbers.
+    let since = crate::history::next_serial();
     let graphic_saves = s.libraries.saves();
     let active = s.active;
     let continues = continues_action(s, p);
@@ -331,7 +391,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let (r, panic) = run_unwinding(s, |s| {
         crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_steps.as_mut(), hook))
     });
-    let stash = s.batch_stash.take().unwrap_or_default();
+    let mut stash = s.batch_stash.take().unwrap_or_default();
+    let held = std::mem::take(&mut stash.held);
     if r.is_ok() {
         s.prune_concept_jobs();
     }
@@ -426,7 +487,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 s.batch_paint_docs.extend((edited && it.color_mode_paints.is_some() && restored != Some(st.uid)).then_some(st.uid));
                 let perspective_again = it.perspective_again.take();
                 let artboards = it.artboards_again.take().filter(|_| committed_artboards);
-                st.keep_interaction(it);
+                st.keep_batch_edits(it);
                 let artboards = artboards.map(|again| crate::LastTransform::Artboards(Box::new(again)));
                 if Some(st.uid) == committed_doc
                     && batch_replaced_doc
@@ -436,6 +497,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 }
             }
         }
+        let began = BatchBegan { docs: &start, gradient_marks, appearance_item: &appearance_item };
+        join_steps(s, &label, since, &held, &began, restored);
         // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
         if !discarded && cmds.iter().any(|step| step["command"] == "select.none") {
             s.notify_deselection();
@@ -478,6 +541,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 st.layer_rows.clone_from(&before.layer_rows);
                 st.variables_highlight.clone_from(&before.variables_highlight);
                 st.new_type_attrs.clone_from(&before.new_type_attrs);
+                st.watched_tab_stops.clone_from(&before.watched_tab_stops);
                 st.isolation = before.isolation;
                 st.isolation_changes = before.isolation_changes;
                 st.revision += 1;
@@ -898,6 +962,7 @@ fn run_steps(
     let links_steps = !s.previewing && live.is_some() && crate::action_art::links_own_steps(cmds);
     let mut results = Vec::with_capacity(cmds.len());
     let mut resolved: Vec<ResolvedStep> = Vec::with_capacity(cmds.len());
+    let until = last_history_move(s, cmds);
     for mut c in std::mem::take(cmds) {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
@@ -906,7 +971,9 @@ fn run_steps(
         if id == "prefs.import" {
             return Err(bad("command.batch", "`prefs.import` runs on its own, not as a batch step"));
         }
+        hold_histories(s);
         if s.active().is_some() {
+            keep_step_apart(s, until, results.len());
             s.begin_interaction(label)?;
         }
         hook(Step::Prepare(s, &mut c));

@@ -8,6 +8,7 @@ mod tests {
     use super::*;
     use crate::panel_docking::PANEL_MIN_WIDTH;
     use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
 
@@ -204,6 +205,125 @@ mod tests {
         panel.frame();
         assert_eq!(panel.value("Opacity").as_deref(), Some("100%"), "a percent field reads its number and its unit");
         assert!(panel.shows("No Selection") && !panel.enabled("Opacity"));
+    }
+
+    /// The check boxes of the options that every selected object has.
+    const OPTIONS: [&str; 4] = ["Clip", "Invert Mask", "Isolate Blending", "Opacity & Mask Define Knockout Shape"];
+
+    /// What each box of [`OPTIONS`] shows, and whether it is enabled.
+    fn options(panel: &Panel) -> [(Option<Mixed<bool>>, bool); 4] {
+        OPTIONS.map(|name| (panel.toggled_role(name, Role::CHECK_BOX), panel.enabled_role(name, Role::CHECK_BOX)))
+    }
+
+    /// A 20 pt square at `x` with an opacity mask that clips.
+    fn masked(app: &mut VectorcraftApp, x: f64) -> Value {
+        let object = run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let art = run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 10, "height": 10}))["id"].clone();
+        run_cmd(app, "transparency.makeOpacityMask", json!({"ids": [object, art], "clip": true, "invert": false}));
+        object
+    }
+
+    /// The boxes of Clip, Invert Mask, Isolate Blending and Opacity & Mask Define Knockout Shape are mixed while the
+    /// selected objects differ. A click on a mixed box turns the option on for all of them in one undo step.
+    #[test]
+    fn options_that_differ_are_mixed_and_a_click_turns_them_on_for_every_object() {
+        let mut app = new_app();
+        let (a, b) = (masked(&mut app, 10.0), masked(&mut app, 50.0));
+        run_cmd(&mut app, "transparency.set", json!({"ids": [a], "isolate": true, "knockoutShape": true}));
+        run_cmd(&mut app, "transparency.setOpacityMask", json!({"ids": [b], "clip": false, "invert": true}));
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        let same = |on: [bool; 4]| on.map(|on| (Some(Mixed::Same(on)), true));
+        let mut panel = Panel::new(app, show);
+        assert_eq!(options(&panel), same([true, false, true, true]));
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [b]}));
+        panel.frame();
+        assert_eq!(options(&panel), same([false, true, false, false]));
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [a, b]}));
+        panel.frame();
+        assert_eq!(options(&panel), [(Some(Mixed::Mixed), true); 4]);
+
+        let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+        let before = panel.app().session.active().unwrap().doc.clone();
+        for name in OPTIONS {
+            let undo = steps(&panel);
+            panel.click_role(name, Role::CHECK_BOX);
+            panel.frame();
+            assert_eq!(panel.toggled_role(name, Role::CHECK_BOX), Some(Mixed::Same(true)), "{name}");
+            assert_eq!(steps(&panel), undo + 1, "{name}: one undo step");
+        }
+        for id in [&a, &b] {
+            run_cmd(&mut panel.app(), "select.set", json!({"ids": [id]}));
+            panel.frame();
+            assert_eq!(options(&panel), same([true; 4]), "object {id}");
+        }
+        for _ in OPTIONS {
+            run_cmd(&mut panel.app(), "edit.undo", json!({}));
+        }
+        assert!(panel.app().session.active().unwrap().doc == before, "each object has its own options back");
+    }
+
+    /// Clip and Invert Mask edit every mask of the selection, so they are enabled while the first object has no mask.
+    /// Without any mask they show what a new mask starts with, and with nothing selected every option is off.
+    #[test]
+    fn mask_options_are_enabled_by_any_selected_mask() {
+        let mut app = new_app();
+        let plain = run_cmd(&mut app, "shape.rectangle", json!({"x": 80, "y": 10, "width": 10, "height": 10}))["id"].clone();
+        let object = masked(&mut app, 10.0);
+        run_cmd(&mut app, "transparency.setOpacityMask", json!({"ids": [object], "clip": false, "invert": true}));
+        run_cmd(&mut app, "select.set", json!({"ids": [plain, object]}));
+        let mut panel = Panel::new(app, show);
+        let (off, on) = (Some(Mixed::Same(false)), Some(Mixed::Same(true)));
+        assert_eq!(options(&panel), [(off, true), (on, true), (off, true), (off, true)]);
+        panel.click_role("Clip", Role::CHECK_BOX);
+        panel.frame();
+        assert_eq!(options(&panel)[0], (on, true));
+        run_cmd(&mut panel.app(), "select.set", json!({"ids": [plain]}));
+        panel.frame();
+        assert_eq!(options(&panel), [(on, false), (off, false), (off, true), (off, true)], "a new mask clips");
+        run_cmd(&mut panel.app(), "select.none", json!({}));
+        panel.frame();
+        assert_eq!(options(&panel), [(on, false), (off, false), (off, false), (off, false)]);
+    }
+
+    /// The active Appearance row of several type paths stands for the matching row of each. Opacity and Blend Mode are
+    /// mixed while those rows differ, and an edit sets every row in one undo step.
+    #[test]
+    fn active_rows_of_type_paths_that_differ_are_mixed_and_edited_together() {
+        use egui::{Key, Modifiers};
+        let mut app = new_app();
+        let ids = [(0, 40, "Multiply"), (50, 60, "Normal")].map(|(y, opacity, blend)| {
+            let id = run_cmd(&mut app, "text.create", json!({"x": 0, "y": y, "text": "Hi", "area": {"width": 80, "height": 40}}))["id"].clone();
+            run_cmd(&mut app, "select.typePath", json!({"ids": [id]}));
+            run_cmd(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+            run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+            run_cmd(&mut app, "transparency.set", json!({"opacity": opacity, "blend": blend}));
+            id
+        });
+        run_cmd(&mut app, "select.typePath", json!({"ids": ids}));
+        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+        let mut panel = Panel::new(app, show);
+        let shown =
+            |panel: &Panel| (panel.value_role("Opacity", Role::SPIN_BUTTON).unwrap_or_default(), panel.value("Blend Mode").unwrap_or_default());
+        assert_eq!(shown(&panel), (String::new(), "Mixed".to_owned()));
+        assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON) && panel.enabled("Blend Mode"));
+
+        let steps = |panel: &Panel| panel.app().session.active().unwrap().history.undo.len();
+        let undo = steps(&panel);
+        panel.click_role("Opacity", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        panel.key(Key::Enter, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(shown(&panel), ("30%".to_owned(), "Mixed".to_owned()));
+        assert_eq!(steps(&panel), undo + 1);
+        let app = panel.app();
+        let doc = &app.session.active().unwrap().doc;
+        let rows = ids.map(|id| {
+            let vectorcraft_doc::NodeKind::Text(t) = &doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+            let fill = t.type_path_paint.as_ref().unwrap().fill().unwrap();
+            (fill.opacity, fill.blend.label())
+        });
+        assert_eq!(rows, [(0.3, "Multiply"), (0.3, "Normal")]);
     }
 
     /// An unfinished Opacity expression belongs to the object or Appearance row it was typed for: after the selection

@@ -107,14 +107,15 @@ use craft::ui::text::{NumberField, link_toggle};
 use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{LiveCorners, LiveShape, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_engine::inspect::StrokeMixed;
 use vectorcraft_tools::addons::corner_tool;
 
 use crate::VectorcraftApp;
+use crate::caches::{SharedCorners, SharedRectangles};
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{EditPath, apply_event, settle_other_preview};
+use crate::edits::{EditPath, apply_event, blank_commit, settle_other_preview};
 use crate::paint_preview::well_paint;
 use crate::panel_drag::PanelDrag;
 
@@ -140,6 +141,13 @@ pub(crate) fn corner_style(app: &VectorcraftApp, n: &Node) -> (Option<f64>, Opti
     let mut radii = corners.iter().map(|k| corner_length(&c, *k));
     let radius = radii.next().filter(|first| radii.all(|r| (r - first).abs() < 1e-9));
     (radius, c.style(&corners).1)
+}
+
+/// The kind that a polygon's Corner select shows: that of the corners of `n` that [`corner_radius`] reads, and None while
+/// they or another corner of the selection that the select sets differ.
+pub(crate) fn shared_corner_kind(app: &mut VectorcraftApp, n: &Node) -> Option<CornerKind> {
+    let shared = radius_corners(app).kind;
+    corner_style(app, n).1.filter(|_| shared)
 }
 
 /// The radius asked for at corner `k`, as a document length, even where it draws smaller. A
@@ -202,13 +210,15 @@ pub(crate) fn corner_radius_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node)
 }
 
 /// The Corner select of a live rectangle whose corners share one radius field: the kind of all
-/// four corners, also while some of them are Direct-Selected, blank when they differ. It is as
-/// wide as its widest kind, so each kind's name shows whole. A pick sets it on every corner of each
-/// selected live rectangle ([`set_rectangle_kinds`]).
+/// four corners, also while some of them are Direct-Selected, and mixed when they or the corners of
+/// another selected live rectangle differ. It is as wide as its widest kind, so each kind's name
+/// shows whole. A pick sets it on every corner of each selected live rectangle
+/// ([`set_rectangle_kinds`]).
 fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let entries = corner_entries();
-    let current = lc.style(&lc.all()).1.map_or(Mixed::Mixed, Mixed::Same);
+    let shared = selected_rectangles(app).kinds == [true; 4];
+    let current = lc.style(&lc.all()).1.filter(|_| shared).map_or(Mixed::Mixed, Mixed::Same);
     let picked = Field::new(tl!("Corner"))
         .show(ui, |ui, _| Select::new(tl!("Corner"), Bind::given(current), &entries).sizing(Sizing::Content).show(ui).events.committed().copied())
         .inner
@@ -218,7 +228,7 @@ fn corner_kind_row(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     }
 }
 
-/// A select of the corner kinds named `name`, showing `current` (blank for None), as wide as its
+/// A select of the corner kinds named `name`, showing `current` (mixed for None), as wide as its
 /// widest kind, so it fits beside a corner's radius field. Returns the kind chosen, not one only
 /// highlighted in the open list.
 fn corner_select(ui: &mut Ui, name: &'static str, current: Option<CornerKind>, entries: &[Entry<CornerKind>]) -> Option<CornerKind> {
@@ -275,13 +285,15 @@ fn rectangle_corners() -> [(usize, &'static str, &'static str); 4] {
 
 /// One Corner Radius field and one Corner select per corner of a live rectangle, each pair on its
 /// own row after the corner's label, the labels in one column at its start; in a panel too narrow
-/// for that, each select wraps under its field. A value typed or a kind picked is set on that
-/// corner alone, of each selected live rectangle ([`set_rectangle_corners`]).
+/// for that, each select wraps under its field. While the selected live rectangles differ in a
+/// corner's radius, its field is blank, and while they differ in its kind, its select is mixed. A
+/// value typed or a kind picked is set on that corner alone, of each of them
+/// ([`set_rectangle_corners`]).
 fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     let Some(lc) = LiveCorners::of(n) else { return };
     let lengths = general_lengths(app);
-    let rectangles = selected_rectangles(app);
-    let target = corner_target(app, rectangles);
+    let shared = selected_rectangles(app);
+    let target = corner_target(app, shared.rectangles);
     let entries = corner_entries();
     let mut radii = Vec::new();
     let mut kinds = Vec::new();
@@ -297,10 +309,10 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
                 for (k, label, corner) in rectangle_corners() {
                     Field::new(label).show(ui, |ui, _| {
                         Row::new().wrap(true).show(ui, |ui, _| {
-                            let field = NumberField::length(label, Bind::given(Some(corner_length(&lc, k))), lengths).edit_target(target);
-                            let out = field.show(ui);
+                            let shown = shared.radii[k].then(|| corner_length(&lc, k));
+                            let out = NumberField::length(label, Bind::given(shown), lengths).edit_target(target).show(ui);
                             radii.push((k, out.invalid, out.edit));
-                            if let Some(kind) = corner_select(ui, corner, Some(lc.kind(k)), &entries) {
+                            if let Some(kind) = corner_select(ui, corner, shared.kinds[k].then(|| lc.kind(k)), &entries) {
                                 kinds.push((k, kind));
                             }
                         });
@@ -318,11 +330,13 @@ fn corner_fields(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
     }
 }
 
-/// [`corner_radius_row`]'s field: [`corner_radius`], which a new value sets on those corners.
+/// [`corner_radius_row`]'s field: the [`corner_radius`] of `n`, blank while another corner of the
+/// selection that the field sets has a different one. A new value is set on all of those corners.
 pub(crate) fn corner_radius_field(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node) {
-    let corners = radius_corners(app);
-    let target = corner_target(app, corners);
-    let out = NumberField::length(tl!("Corner Radius"), Bind::given(corner_radius(app, n)), general_lengths(app)).edit_target(target).show(ui);
+    let shared = radius_corners(app);
+    let target = corner_target(app, shared.corners);
+    let shown = corner_radius(app, n).filter(|_| shared.radius);
+    let out = NumberField::length(tl!("Corner Radius"), Bind::given(shown), general_lengths(app)).edit_target(target).show(ui);
     apply_radius_edits(app, &out.edit, |app, r| app.run("object.setLiveShape", json!({"radius": r})).is_ok());
     note_radius_draft(app, out.edit.response.id, out.invalid);
 }
@@ -362,10 +376,7 @@ pub(crate) fn apply_corner_kind(
 /// radius on the field's corners and returns whether it did. A field left blank puts back the radii
 /// the edit began with, and a negative radius typed in is 0, as the command takes 0 or more.
 fn apply_corner_radius(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, mut set: impl FnMut(&mut VectorcraftApp, f64) -> bool) {
-    let blank = match event {
-        EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
-        _ => None,
-    };
+    let blank = blank_commit(event);
     let event = blank.as_ref().unwrap_or(event);
     apply_corner_edit(app, event, "radius", |app, v| v.map(|r| r.max(0.0)).filter(|r| set(app, *r)).map(|r| json!(r)));
     if let EditEvent::Update { id, value, .. } = event
@@ -573,55 +584,73 @@ fn corner_places(n: &Node, lc: &LiveCorners, corners: &BTreeSet<usize>) -> Vec<C
     places
 }
 
-/// The selected live rectangles, as one hash, for (document uid, File › Revert count, revision).
-fn selected_rectangles(app: &mut VectorcraftApp) -> u64 {
-    let Some(st) = app.session.active() else { return 0 };
+/// The selected live rectangles, as one hash, and for each of their four corners whether they all
+/// have the same radius and the same kind there. Measured once per (document uid, File › Revert
+/// count, revision).
+fn selected_rectangles(app: &mut VectorcraftApp) -> SharedRectangles {
+    let Some(st) = app.session.active() else { return SharedRectangles { rectangles: 0, radii: [true; 4], kinds: [true; 4] } };
     let key = (st.uid, st.reverts, st.revision);
-    if let Some((k, id)) = app.canvas.selected_rectangles
+    if let Some((k, found)) = app.canvas.selected_rectangles
         && k == key
     {
-        return id;
+        return found;
     }
     // The live rectangles among the selected objects, the ones `set_rectangle_corners` sets.
     let mut hasher = DefaultHasher::new();
     let mut objects = st.selection.objects.to_vec();
     objects.sort_unstable();
+    let (mut first, mut radii, mut kinds) = (None::<[(f64, CornerKind); 4]>, [true; 4], [true; 4]);
     for id in objects {
-        if st.doc.node(id).is_some_and(|n| matches!(n.live_shape(), Some(LiveShape::Rectangle { .. }))) {
-            id.hash(&mut hasher);
+        let Some(n) = st.doc.node(id).filter(|n| matches!(n.live_shape(), Some(LiveShape::Rectangle { .. }))) else { continue };
+        id.hash(&mut hasher);
+        let Some(lc) = LiveCorners::of(n) else { continue };
+        let corners = std::array::from_fn(|k| (corner_length(&lc, k), lc.kind(k)));
+        let start = first.get_or_insert(corners);
+        for (k, ((radius, kind), (first_radius, first_kind))) in corners.iter().zip(start.iter()).enumerate() {
+            radii[k] &= (radius - first_radius).abs() < 1e-9;
+            kinds[k] &= kind == first_kind;
         }
     }
-    let rectangles = hasher.finish();
-    app.canvas.selected_rectangles = Some((key, rectangles));
-    rectangles
+    let found = SharedRectangles { rectangles: hasher.finish(), radii, kinds };
+    app.canvas.selected_rectangles = Some((key, found));
+    found
 }
 
-/// The corners that `object.setLiveShape` with a `radius` and no `items` sets, as one hash: each
-/// selected object with Live Corners and its [`LiveCorners::picked`] corners. Measured once per
-/// (document uid, File › Revert count, revision): the panels read it every frame, and Select All
-/// can select hundreds of thousands of shapes.
-fn radius_corners(app: &mut VectorcraftApp) -> u64 {
-    let Some(st) = app.session.active() else { return 0 };
+/// The corners that `object.setLiveShape` with a `radius` or a `kind` and no `items` sets, as one
+/// hash: each selected object with Live Corners and its [`LiveCorners::picked`] corners. Also
+/// whether they all have the same radius, and whether they all have the same kind. Measured once per
+/// (document uid, File › Revert count, revision): the panels read it every frame, and Select All can
+/// select hundreds of thousands of shapes.
+fn radius_corners(app: &mut VectorcraftApp) -> SharedCorners {
+    let Some(st) = app.session.active() else { return SharedCorners { corners: 0, radius: true, kind: true } };
     let key = (st.uid, st.reverts, st.revision);
-    if let Some((k, id)) = app.canvas.radius_corners
+    if let Some((k, found)) = app.canvas.radius_corners
         && k == key
     {
-        return id;
+        return found;
     }
     let mut hasher = DefaultHasher::new();
     let mut objects = st.selection.objects.to_vec();
     objects.sort_unstable();
+    let (mut first_radius, mut first_kind) = (None::<f64>, None::<CornerKind>);
+    let (mut radius, mut kind) = (true, true);
     for id in objects {
         let Some(n) = st.doc.node(id) else { continue };
         let Some(lc) = LiveCorners::of(n) else { continue };
         let corners = lc.picked(st.selection.partial(id));
         if !corners.is_empty() {
             (id, corner_places(n, &lc, &corners)).hash(&mut hasher);
+            radius = radius
+                && corners.iter().all(|k| {
+                    let length = corner_length(&lc, *k);
+                    (length - *first_radius.get_or_insert(length)).abs() < 1e-9
+                });
+            kind = kind && corners.iter().all(|k| lc.kind(*k) == *first_kind.get_or_insert(lc.kind(*k)));
         }
     }
-    let corners = hasher.finish();
-    app.canvas.radius_corners = Some((key, corners));
-    corners
+    let found = SharedCorners { corners: hasher.finish(), radius, kind };
+    app.canvas.radius_corners = Some((key, found));
+    found
 }
 
 /// The picked corners of the selection: for each selected path with Live Corners, the corners
@@ -1226,15 +1255,10 @@ pub(crate) fn current_stroke(app: &VectorcraftApp) -> Option<StrokeLayer> {
 
 /// Returns which Stroke panel values the edited strokes do not share and whether Align Stroke applies
 /// ([`vectorcraft_engine::Session::stroke_mixed`]), cached by document revision and active Appearance row.
-/// While the Type tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
-/// While the Live Paint Bucket is active, the panel shows the one stroke it paints with, as it does
-/// with nothing selected.
+/// [`one_stroke_shown`] says when the panel shows one stroke instead.
 pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeMixed {
-    if character::text_editing(app).is_some() {
-        return StrokeMixed { can_align: true, ..Default::default() };
-    }
-    if app.session.tool_paints(true) {
-        return StrokeMixed { can_align: true, ..Default::default() };
+    if let Some(one) = one_stroke_shown(app) {
+        return one;
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };
     let key = (st.uid, st.revision, app.session.appearance_item());
@@ -1248,55 +1272,21 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
     }
 }
 
-/// Opacity and blend mode as the Transparency panel and Control bar show them. The masked object
-/// takes precedence during mask editing, and a selected symbol part's values come next (`None` when they differ).
-/// Type paths without
-/// an active row have no object transparency to edit. Otherwise: the Appearance
-/// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
-/// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
-pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
-    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some() || st.selection.symbol_part.is_some()) {
-        let info = app.session.transparency_info();
-        return info.opacity.zip(info.blend).map(|(opacity, blend)| ((opacity / 100.0) as f32, blend));
+/// [`stroke_mixed`] for readers without a `Ui`, such as the Stroke panel menu's states: from the same cache while the
+/// app has its interface context, else from a walk of the selection.
+pub(crate) fn stroke_mixed_now(app: &VectorcraftApp) -> StrokeMixed {
+    match &app.ui_ctx {
+        Some(ctx) => stroke_mixed(app, ctx),
+        None => one_stroke_shown(app).unwrap_or_else(|| app.session.stroke_mixed()),
     }
-    if let Some(values) = app.session.appearance_item_transparency() {
-        return Some(values);
-    }
-    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_none() && st.selection.is_type_paths()) {
-        return None;
-    }
-    let n = first_node(app)?;
-    let picked = app.session.mesh_points_picked().and_then(|points| {
-        let (id, v) = points.first()?;
-        let d = &app.session.active()?.doc;
-        let m = match &d.node(*id)?.kind {
-            NodeKind::Mesh(m) => m,
-            _ => return None,
-        };
-        Some((m.points.get(*v.first()?)?.opacity, d.node(*id)?.blend))
-    });
-    Some(picked.unwrap_or((n.opacity, n.blend)))
 }
 
-/// [`current_transparency`] for the Control bar, which draws on every frame. A selected symbol part's values come from
-/// a copy of its symbol's art with the instance's appearance changes applied, so they are worked out again only when
-/// the document, its revision or the selected part changes.
-pub(crate) fn bar_transparency(app: &VectorcraftApp, ctx: &egui::Context) -> Option<(f32, BlendMode)> {
-    type Key = (std::sync::Weak<vectorcraft_doc::Document>, u64, NodeId, Vec<u32>);
-    let Some((st, part)) = app.session.active().filter(|st| st.doc.mask_edit.is_none()).and_then(|st| Some((st, st.selection.symbol_part.as_ref()?)))
-    else {
-        return current_transparency(app);
-    };
-    let doc = Arc::downgrade(&st.doc);
-    let fresh = |k: &Key| k.0.ptr_eq(&doc) && k.1 == st.revision && k.2 == part.instance && k.3 == part.path;
-    if let Some((key, values)) = pstate::<Option<(Key, Option<(f32, BlendMode)>)>>(ctx, "bar-part-transparency")
-        && fresh(&key)
-    {
-        return values;
-    }
-    let values = current_transparency(app);
-    set_pstate(ctx, "bar-part-transparency", Some(((doc.clone(), st.revision, part.instance, part.path.clone()), values)));
-    values
+/// The [`StrokeMixed`] of a panel that shows one stroke: no value differs and Align Stroke applies. While the Type tool
+/// edits text, the selected characters' stroke shows as it is, and aligns to their glyphs. While the Live Paint Bucket
+/// is active, the panel shows the one stroke it paints with, as it does with nothing selected.
+fn one_stroke_shown(app: &VectorcraftApp) -> Option<StrokeMixed> {
+    let one = character::text_editing(app).is_some() || app.session.tool_paints(true);
+    one.then(|| StrokeMixed { can_align: true, ..Default::default() })
 }
 
 /// The objects a selection field edits, as a field's edit target: the document with how many times File › Revert,
@@ -1317,7 +1307,7 @@ pub(crate) fn selection_target(app: &VectorcraftApp) -> SelectionTarget {
 
 /// What the Transparency panel's and the Control bar's Opacity fields edit, as their edit target: the
 /// [`SelectionTarget`], the masked object while its mask is edited, the Appearance panel's active item with the first
-/// selected object, whose stack holds it, and the picked gradient mesh points (see [`current_transparency`]).
+/// selected object, whose stack holds it, and the picked gradient mesh points (see [`transparency::shown`]).
 pub(crate) type TransparencyTarget = (SelectionTarget, Option<NodeId>, Option<(NodeId, usize)>, Option<Vec<(NodeId, Vec<usize>)>>);
 
 /// The [`TransparencyTarget`] of the active document.

@@ -16,6 +16,11 @@ fn stroke_of(app: &VectorcraftApp, id: NodeId) -> vectorcraft_doc::StrokeLayer {
     app.session.active().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone()
 }
 
+/// How many undo steps the document has.
+fn undo_steps(app: &VectorcraftApp) -> usize {
+    app.session.active().unwrap().history.undo.len()
+}
+
 /// Starts an unfinished value in the number field `name`: selects its text and types `3+`.
 fn start_typing(p: &mut Panel, name: &str) {
     p.click_role(name, Role::SPIN_BUTTON);

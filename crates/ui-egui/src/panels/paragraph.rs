@@ -34,7 +34,7 @@ use vectorcraft_doc::{
 };
 use vectorcraft_engine::cmd::type_selection::TYPE_SELECTION;
 
-use super::character::{Metric, Shared, apply_text_event, doc_unit, edited_doc, paragraph_target, text_style};
+use super::character::{Metric, Shared, apply_text_event, apply_text_number, doc_unit, edited_doc, paragraph_target, text_style};
 use super::option_rows;
 use crate::VectorcraftApp;
 
@@ -904,11 +904,7 @@ fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         if let Some(response) = out.inner {
             for event in response.events.iter() {
-                apply_text_event(app, event, |app, value: &Option<f64>| {
-                    if let Some(percent) = value {
-                        format(app, json!({(key): percent}));
-                    }
-                });
+                apply_text_number(app, event, |app, percent| format(app, json!({(key): percent})));
             }
         }
     }

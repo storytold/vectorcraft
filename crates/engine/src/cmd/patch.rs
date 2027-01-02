@@ -173,7 +173,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = ids?;
     if extending {
         // An edit, though it records no step of its own: what was undone before it is gone.
-        s.doc_mut()?.clear_redo();
+        s.doc_mut()?.clear_redo(false);
     }
     // A patch that changed nothing recorded no step: the newest is another edit's.
     let after = s.doc()?.history.step().0;
@@ -761,9 +761,9 @@ fn beneath_interaction(s: &mut Session, ops: &mut Ops, mut keep: Touched) -> Res
     // An edit: what was undone before it would bring back a document without it. Canceling an open
     // undo group brings that back only with the group's own step, before which there was no patch.
     if st.undo_group.as_ref().is_some_and(|group| group.has_undo_step(&st.history)) {
-        st.clear_redo();
+        st.clear_redo(false);
     } else {
-        st.history.clear_redo(None);
+        st.history.clear_redo(false, None);
         // The layer target that only those steps could bring back for Reselect goes with them.
         if let Some(last) = &mut st.last_selection_cmd {
             last.undone_target = None;

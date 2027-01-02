@@ -3,19 +3,20 @@
 // PLAN: import paths of craft_ui / craft_draw items are assumed from the crates' own module layout (craft_draw is
 // not yet a dependency of ui-egui; its owner adds it to Cargo.toml).
 
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
 use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
 use vectorcraft_ui_dialogs::panels::stroke::profile_picker;
 
-use craft::behavior::{CancelReason, Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
+use craft::behavior::{CancelReason, Codec, ColumnWidth, EditEvent, EditEvents, GestureId, IconId, Mixed, NumberCodec};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{
-    Bind, EditResponse, Entry, FieldLabelRole, Inner, LeastWidth, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
+    Bind, Entry, FieldLabelRole, Inner, LeastWidth, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, TooltipSpec,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
@@ -42,7 +43,7 @@ use vectorcraft_tools::PaintDefaults;
 use super::{Live, character, current_stroke, live_run, stroke_mixed};
 use crate::VectorcraftApp;
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16).
-use crate::edits::{EditPath, apply_event, apply_number};
+use crate::edits::{EditPath, apply_event, apply_number, blank_commit, restart_scope};
 
 /// The Arrowheads row's columns: the start and end heads share the width, and Swap keeps its own.
 const ARROWHEAD_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0), ColumnWidth::fill(1.0), ColumnWidth::Content];
@@ -85,8 +86,10 @@ pub(crate) struct StrokePanel {
     pub scale_linked: bool,
     /// The cache of [`brush_keeps_size`], keyed by (document uid, revision, active Appearance row).
     pub brushed: Option<(BrushedKey, Option<bool>)>,
-    /// The running gesture of a Stroke panel select.
-    pub select_gesture: Option<SelectGesture>,
+    /// The cache of [`selected_strokes_flip`], with the same key.
+    flips: Option<(BrushedKey, Option<bool>)>,
+    /// The running gesture of a Stroke panel control that edits the strokes in an undo scope.
+    pub control_gesture: Option<ControlGesture>,
     /// A Profile list gesture runs that no document's edit scope holds: the last document closed under it, or it began
     /// with no document open.
     profile_orphaned: bool,
@@ -217,9 +220,44 @@ const ARROW_ALIGN: [(ArrowAlign, &str, &str, &str); 2] = [
     (ArrowAlign::Tip, "tip", "dc-arrow-tip", tl_later!("Tip on the end point")),
 ];
 
-/// Which Align button is on, and whether they are usable (only a stroke with a head can be aligned).
-fn arrow_align_state(st: Option<&StrokeLayer>) -> (ArrowAlign, bool) {
-    st.map_or((ArrowAlign::default(), false), |s| (s.arrow_align, s.start_arrow.is_some() || s.end_arrow.is_some()))
+/// Whether any edited stroke has an arrowhead at an end.
+fn any_arrowhead(mixed: &StrokeMixed) -> bool {
+    mixed.has_arrowhead.0 || mixed.has_arrowhead.1
+}
+
+/// Whether the first selected object has no stroke and another selected one has a stroke with an arrowhead. The
+/// alignment and the scales of that arrowhead then show no value.
+fn head_without_shown_stroke(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> bool {
+    st.is_none() && any_arrowhead(mixed)
+}
+
+/// The start and end arrowhead that the selects show, each mixed while the edited strokes differ in it or only an
+/// object after the first, which has no stroke, has one there.
+fn shown_arrowheads(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> [Mixed<Option<Arrowhead>>; 2] {
+    let start = (mixed.start_arrow, mixed.has_arrowhead.0, st.and_then(|s| s.start_arrow.clone()));
+    let end = (mixed.end_arrow, mixed.has_arrowhead.1, st.and_then(|s| s.end_arrow.clone()));
+    [start, end].map(|(differs, any, head)| if differs || (any && st.is_none()) { Mixed::Mixed } else { Mixed::Same(head) })
+}
+
+/// Which Align button is on (none while the edited strokes differ in it or [`head_without_shown_stroke`] holds), and
+/// whether the Align buttons and the Scale fields are usable. Only a stroke with a head can be scaled and aligned: the
+/// shown stroke `st`, or another edited one.
+fn arrow_align_state(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> (Mixed<ArrowAlign>, bool) {
+    let align = if mixed.arrow_align || head_without_shown_stroke(st, mixed) {
+        Mixed::Mixed
+    } else {
+        Mixed::Same(st.map(|s| s.arrow_align).unwrap_or_default())
+    };
+    let has_head = any_arrowhead(mixed) || st.is_some_and(|s| s.start_arrow.is_some() || s.end_arrow.is_some());
+    (align, has_head)
+}
+
+/// The start and end scale that the Scale fields show, each blank while the edited strokes differ in it or
+/// [`head_without_shown_stroke`] holds.
+fn shown_arrow_scales(st: Option<&StrokeLayer>, mixed: &StrokeMixed) -> [Mixed<Option<f64>>; 2] {
+    let (scale, differs) = (st.map_or((100.0, 100.0), |s| s.arrow_scale), mixed.arrow_scale);
+    let blank = head_without_shown_stroke(st, mixed);
+    [(scale.0, differs.0), (scale.1, differs.1)].map(|(scale, differs)| if differs || blank { Mixed::Mixed } else { Mixed::Same(Some(scale)) })
 }
 
 /// The full pattern and alignment the Dashed Line section shows: the stroke's dashes, or with
@@ -286,12 +324,13 @@ fn set(app: &mut VectorcraftApp, p: Value) {
     }
 }
 
-/// A running gesture of a Stroke panel select.
+/// A running gesture of a Stroke panel control that edits the strokes in an undo scope: a select, a number field of the
+/// stroke editor or an arrowhead scale.
 #[derive(Clone, Debug)]
-pub(crate) struct SelectGesture {
+pub(crate) struct ControlGesture {
     id: GestureId,
-    /// The select's name.
-    select: &'static str,
+    /// The stroke option the control edits: `profile`, `startArrow`, `endArrow`, `arrowScale`, `miterLimit` or `dash`.
+    control: &'static str,
     /// The new-art defaults from before the gesture.
     before: PaintDefaults,
     /// The new-art defaults after the gesture last changed them.
@@ -302,6 +341,91 @@ pub(crate) struct SelectGesture {
     template_moved: bool,
     /// What [`brush_keeps_size`] answered when the gesture began.
     brushed: Option<bool>,
+    /// The parts of the new-art stroke's option that the gesture changed.
+    edited: EditedParts,
+}
+
+impl ControlGesture {
+    /// Notes whether something else changed the new-art defaults since the gesture last did. `was` holds them just before
+    /// the gesture applies a value.
+    fn note_others(&mut self, was: &PaintDefaults) {
+        let left = self.applied.as_ref().unwrap_or(&self.before);
+        let moved = was != left;
+        self.template_moved |= moved && !same_template(was, left);
+        self.moved |= moved;
+    }
+
+    /// Notes that a value of the gesture turned the new-art defaults `was` into `now`.
+    fn note_own(&mut self, was: &PaintDefaults, now: &PaintDefaults) {
+        if was != now {
+            self.edited.note(&template_stroke(was), &template_stroke(now));
+            self.applied = Some(now.clone());
+        }
+    }
+}
+
+/// The parts of a stroke's arrowhead scale and dashes that a gesture changed. A command can change another part of the same
+/// option while the gesture runs.
+#[derive(Clone, Debug, Default)]
+struct EditedParts {
+    /// The scale of the start and the end arrowhead.
+    scales: (bool, bool),
+    /// The places of the changed, added and removed lengths in the dash pattern.
+    lengths: BTreeSet<usize>,
+    offset: bool,
+    align_corners: bool,
+}
+
+impl EditedParts {
+    /// Adds the parts in which `was` and `now` differ.
+    fn note(&mut self, was: &StrokeLayer, now: &StrokeLayer) {
+        self.scales.0 |= was.arrow_scale.0 != now.arrow_scale.0;
+        self.scales.1 |= was.arrow_scale.1 != now.arrow_scale.1;
+        let (was, now) = (was.dash.clone().unwrap_or_default(), now.dash.clone().unwrap_or_default());
+        let (old, new) = (&was.pattern, &now.pattern);
+        self.lengths.extend((0..old.len().max(new.len())).filter(|&at| old.get(at) != new.get(at)));
+        self.offset |= was.offset != now.offset;
+        self.align_corners |= was.align_corners != now.align_corners;
+    }
+
+    /// Puts the changed parts of `dash` that are still as in `last`, the gesture's last dashes, back to those in `held`, the
+    /// dashes from before it. A length that the gesture added stays when one of a command comes after it. The lengths that the
+    /// gesture removed from the end come back unless a command changed how many there are. Dashed lengths stay as they are
+    /// when the lengths put back would mix with a command's to a pattern that draws solid.
+    fn restore_dash(&self, dash: &mut Dash, last: &Dash, held: &Dash) {
+        let mut mixed = Dash { pattern: dash.pattern.clone(), ..*dash };
+        for at in (held.pattern.len()..dash.pattern.len()).rev() {
+            if !self.lengths.contains(&at) || dash.pattern.get(at) != last.pattern.get(at) {
+                break;
+            }
+            mixed.pattern.truncate(at);
+        }
+        if dash.pattern.len() == last.pattern.len() {
+            let after = held.pattern.iter().enumerate().skip(last.pattern.len());
+            mixed.pattern.extend(after.take_while(|(at, _)| self.lengths.contains(at)).map(|(_, length)| *length));
+        }
+        for &at in &self.lengths {
+            if let (Some(length), Some(last), Some(held)) = (mixed.pattern.get_mut(at), last.pattern.get(at), held.pattern.get(at))
+                && *length == *last
+            {
+                *length = *held;
+            }
+        }
+        if mixed.is_drawn() || !dash.is_drawn() || mixed.pattern == held.pattern {
+            dash.pattern = mixed.pattern;
+        }
+        if self.offset && dash.offset == last.offset {
+            dash.offset = held.offset;
+        }
+        if self.align_corners && dash.align_corners == last.align_corners {
+            dash.align_corners = held.align_corners;
+        }
+    }
+}
+
+/// The top stroke of the new-art template `p` holds, in use or not, or a new stroke without one.
+fn template_stroke(p: &PaintDefaults) -> StrokeLayer {
+    p.appearance.as_ref().and_then(Appearance::stroke).cloned().unwrap_or_else(|| StrokeLayer::new(Paint::None, 1.0))
 }
 
 /// The top stroke of the new-art template `p` holds, in use or not.
@@ -321,9 +445,10 @@ fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
 
 /// Puts back the new-art defaults that the canceled `gesture` changed: all of them while they are still as the gesture
 /// left them; all but the fill, stroke and weight while only those changed otherwise, so a look inherited from a
-/// selection comes back; else only the select's own field of the new-art stroke, and that only while it still holds the
-/// gesture's value. A template that replaced one inherited from a selection takes none of the inherited one's fields.
-fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
+/// selection comes back; else only the option of the new-art stroke that the control edits, and that only while it still
+/// holds the gesture's value. Of the arrowhead scales and the dashes, each part that the gesture changed comes back on its
+/// own ([`EditedParts`]). A template that replaced one inherited from a selection takes none of the inherited one's options.
+fn restore_defaults(paint: &mut PaintDefaults, gesture: &ControlGesture) {
     let Some(applied) = &gesture.applied else { return };
     let before = &gesture.before;
     let replaced = before.inherited && !paint.inherited;
@@ -347,64 +472,114 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
         }
         return;
     }
-    fn stroke(p: &PaintDefaults) -> Option<&StrokeLayer> {
-        p.appearance.as_ref().and_then(Appearance::stroke)
-    }
-    let (old, last) = (stroke(before).filter(|_| !replaced), stroke(applied));
-    let Some(st) = template_stroke_mut(paint) else { return };
-    match gesture.select {
-        "profile" if st.profile == last.and_then(|s| s.profile.clone()) => st.profile = old.and_then(|s| s.profile.clone()),
-        "startArrow" if st.start_arrow == last.and_then(|s| s.start_arrow.clone()) => st.start_arrow = old.and_then(|s| s.start_arrow.clone()),
-        "endArrow" if st.end_arrow == last.and_then(|s| s.end_arrow.clone()) => st.end_arrow = old.and_then(|s| s.end_arrow.clone()),
+    // A template without a stroke from before gives a new stroke's option.
+    let held = template_stroke(before);
+    let old = if replaced { StrokeLayer::new(Paint::None, 1.0) } else { held.clone() };
+    let (Some(last), Some(st)) = (applied.appearance.as_ref().and_then(Appearance::stroke), template_stroke_mut(paint)) else { return };
+    let edited = &gesture.edited;
+    // A scale that still is the one of a replaced template becomes that of a new stroke.
+    let scale = |now: &mut f64, edited: bool, last: f64, held: f64, old: f64| {
+        if (edited && *now == last) || *now == held {
+            *now = old;
+        }
+    };
+    match gesture.control {
+        "profile" if st.profile == last.profile => st.profile = old.profile,
+        "startArrow" if st.start_arrow == last.start_arrow => st.start_arrow = old.start_arrow,
+        "endArrow" if st.end_arrow == last.end_arrow => st.end_arrow = old.end_arrow,
+        "arrowScale" => {
+            scale(&mut st.arrow_scale.0, edited.scales.0, last.arrow_scale.0, held.arrow_scale.0, old.arrow_scale.0);
+            scale(&mut st.arrow_scale.1, edited.scales.1, last.arrow_scale.1, held.arrow_scale.1, old.arrow_scale.1);
+        }
+        "miterLimit" if st.miter_limit == last.miter_limit => st.miter_limit = old.miter_limit,
+        "dash" => {
+            if let (Some(dash), Some(last), Some(held)) = (&mut st.dash, &last.dash, &held.dash) {
+                edited.restore_dash(dash, last, held);
+            } else if st.dash == last.dash {
+                st.dash.clone_from(&held.dash);
+            }
+            if st.dash == held.dash {
+                st.dash = old.dash;
+            }
+        }
         _ => {}
     }
 }
 
-/// Applies the events of the Stroke panel select named `select` through `apply`. Each row the keys preview is applied,
-/// and the gesture is one undo step. A cancel takes back what the gesture applied to the document and to the new-art
-/// defaults ([`restore_defaults`]), so a value no row lists comes back too. A cancel whose reason reports
-/// `document_moved()` keeps both.
-fn apply_select<V: Clone>(app: &mut VectorcraftApp, select: &'static str, out: &EditResponse<V>, mut apply: impl FnMut(&mut VectorcraftApp, &V)) {
-    for event in out.events.iter() {
-        match event {
-            EditEvent::Begin { id, .. } => {
-                let shown = current_stroke(app);
-                let brushed = brush_keeps_size(app, shown.as_ref());
-                let before = app.session.paint.clone();
-                app.ui.stroke_panel.select_gesture =
-                    Some(SelectGesture { id: *id, select, before, applied: None, moved: false, template_moved: false, brushed });
-            }
-            EditEvent::Commit { .. } => app.ui.stroke_panel.select_gesture = None,
-            _ => {}
-        }
-        apply_event(app, event, &EditPath::Scope, &mut |app, value: &V, _| {
-            let was = app.session.paint.clone();
-            if let Some(gesture) = app.ui.stroke_panel.select_gesture.as_mut() {
-                let left = gesture.applied.as_ref().unwrap_or(&gesture.before);
-                let moved = was != *left;
-                gesture.template_moved |= moved && !same_template(&was, left);
-                gesture.moved |= moved;
-            }
-            apply(app, value);
-            if app.session.paint != was
-                && let Some(gesture) = app.ui.stroke_panel.select_gesture.as_mut()
-            {
-                gesture.applied = Some(app.session.paint.clone());
-            }
-        });
-        if let EditEvent::Cancel { id, reason, .. } = event
-            && let Some(gesture) = app.ui.stroke_panel.select_gesture.take_if(|gesture| gesture.id == *id)
-            && !reason.document_moved()
-        {
-            restore_defaults(&mut app.session.paint, &gesture);
-        }
+/// Applies `events` of a Stroke panel control through `apply`, each as [`apply_control_event`] does.
+fn apply_control<V: Clone>(app: &mut VectorcraftApp, control: &'static str, events: &EditEvents<V>, mut apply: impl FnMut(&mut VectorcraftApp, &V)) {
+    for event in events {
+        apply_control_event(app, control, event, &mut apply);
     }
 }
 
-/// A gesture of the Stroke panel select named `select` is running: begun, and neither ended nor dropped with its
-/// undo step.
-fn select_running(app: &VectorcraftApp, select: &str) -> bool {
-    app.ui.stroke_panel.select_gesture.as_ref().is_some_and(|gesture| gesture.select == select && app.edit_scopes.contains_key(&gesture.id))
+/// Applies one event of the Stroke panel control that edits the stroke option `control` through `apply`. Each row the
+/// keys preview in a list, each digit typed and each step of a scrub is applied, and the gesture is one undo step. A
+/// cancel takes back what the gesture applied to the document and to the new-art defaults ([`restore_defaults`]), so a
+/// value no row lists comes back too. A cancel whose reason reports `document_moved()` keeps both, and so does the cancel
+/// of a gesture that another edit has settled ([`crate::edits::settle_other_preview`]).
+fn apply_control_event<V: Clone>(
+    app: &mut VectorcraftApp,
+    control: &'static str,
+    event: &EditEvent<V>,
+    apply: &mut impl FnMut(&mut VectorcraftApp, &V),
+) {
+    let id = event.id();
+    let settled = id.is_some_and(|id| app.settled_previews.contains(&id));
+    match event {
+        EditEvent::Begin { id, .. } => {
+            let shown = current_stroke(app);
+            let brushed = brush_keeps_size(app, shown.as_ref());
+            let before = app.session.paint.clone();
+            app.ui.stroke_panel.control_gesture = Some(ControlGesture {
+                id: *id,
+                control,
+                before,
+                applied: None,
+                moved: false,
+                template_moved: false,
+                brushed,
+                edited: EditedParts::default(),
+            });
+        }
+        EditEvent::Commit { id, .. } if app.ui.stroke_panel.control_gesture.as_ref().is_some_and(|gesture| gesture.id == *id) => {
+            app.ui.stroke_panel.control_gesture = None;
+        }
+        _ => {}
+    }
+    apply_event(app, event, &EditPath::Scope, &mut |app, value: &V, _| {
+        let was = app.session.paint.clone();
+        if let Some(gesture) = app.ui.stroke_panel.control_gesture.as_mut().filter(|gesture| Some(gesture.id) == id) {
+            gesture.note_others(&was);
+        }
+        apply(app, value);
+        if let Some(gesture) = app.ui.stroke_panel.control_gesture.as_mut().filter(|gesture| Some(gesture.id) == id) {
+            gesture.note_own(&was, &app.session.paint);
+        }
+    });
+    if let EditEvent::Cancel { id, reason, .. } = event
+        && let Some(gesture) = app.ui.stroke_panel.control_gesture.take_if(|gesture| gesture.id == *id)
+        && !settled
+        && !reason.document_moved()
+    {
+        restore_defaults(&mut app.session.paint, &gesture);
+    }
+}
+
+/// Takes back what gesture `id` of a Stroke panel field has applied, for a field that is blank while it is typed in: the
+/// strokes and the new-art defaults are as they were when the gesture began, and the gesture goes on.
+fn take_back_control(app: &mut VectorcraftApp, id: GestureId) {
+    if restart_scope(app, id)
+        && let Some(gesture) = app.ui.stroke_panel.control_gesture.as_ref().filter(|gesture| gesture.id == id)
+    {
+        restore_defaults(&mut app.session.paint, gesture);
+    }
+}
+
+/// A gesture of the Stroke panel select for the stroke option `control` is running: begun, and neither ended nor dropped
+/// with its undo step.
+fn select_running(app: &VectorcraftApp, control: &str) -> bool {
+    app.ui.stroke_panel.control_gesture.as_ref().is_some_and(|gesture| gesture.control == control && app.edit_scopes.contains_key(&gesture.id))
 }
 
 /// The weight the Stroke panel, Control bar and Properties panel show: blank where the selected
@@ -879,8 +1054,11 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         .host_labels(true)
         .edit_target(&editor_target);
     let output = dimmed(ui, on, |ui| editor.show(ui));
-    if let (Some(new), Some(field)) = (output.events.landed(), output.field) {
-        apply_style(app, &style, new.clone(), field);
+    if let Some(field) = output.field {
+        // The Miter limit, the dashes and their offset run gestures; each other control sets one value. A field that is
+        // emptied proposes the number from before the typing, so the strokes have it again before the commit.
+        let control = if matches!(field, StrokeField::MiterLimit) { "miterLimit" } else { "dash" };
+        apply_control(app, control, &output.events, |app, new| apply_style(app, &style, new.clone(), field));
         target = edit_target(app, ui.ctx());
     }
     remember_gesture(&mut gesture, &editor_target, &output.events, target.clone());
@@ -888,7 +1066,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.stroke_panel.editor_gesture = gesture;
     }
     Divider::horizontal().show(ui);
-    dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), target));
+    dimmed(ui, on, |ui| arrow_rows(app, ui, st.as_ref(), &mixed, target));
     Divider::horizontal().show(ui);
     Field::new(tl!("Profile")).show(ui, |ui, _| {
         Row::new().wrap(true).show(ui, |ui, _| {
@@ -898,9 +1076,19 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
 }
 
-/// The arrowhead rows: the start and end heads with Swap, the two scales with their link, and the alignment. `target`
-/// is the current edit target used to track scale gestures.
-fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
+/// The scales that an edit of the Scale fields sets, as `stroke.setAdvanced` takes them: none for an end without a number,
+/// where each stroke keeps its own. `None` when neither end has one. A field that is emptied proposes the number from
+/// before the typing, so the strokes have it again before the commit, where the end has no number.
+fn typed_scales(ends: [Mixed<Option<f64>>; 2]) -> Option<[Option<f64>; 2]> {
+    let ends = ends.map(|end| end.same().copied().flatten().map(|scale| scale.clamp(1.0, 1000.0)));
+    ends.iter().any(Option::is_some).then_some(ends)
+}
+
+/// The arrowhead rows for the shown stroke `st`: the start and end heads with Swap, the two scales with their link, and
+/// the alignment. A head and the alignment show mixed, and a scale shows blank, while `mixed` says that the edited
+/// strokes differ in it, or that one has a head while `st` is `None`. `target` is the current edit target used to track
+/// scale gestures.
+fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, mixed: &StrokeMixed, target: EditTarget) {
     let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
     let scale_target = gesture_target(&mut gesture, target.clone());
     let mut updated = false;
@@ -912,10 +1100,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
             Entry::new(a, name)
         })
         .collect();
-    let heads = [
-        (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
-        (st.and_then(|s| s.end_arrow.clone()), false, tl!("End arrowhead"), "endArrow"),
-    ];
+    let [start_head, end_head] = shown_arrowheads(st, mixed);
+    let heads = [(start_head, true, tl!("Start arrowhead"), "startArrow"), (end_head, false, tl!("End arrowhead"), "endArrow")];
     Field::new(tl!("Arrowheads")).show(ui, |ui, _| {
         // The two heads share the width the Swap button leaves, on one line.
         Grid::new(&ARROWHEAD_COLUMNS).sizing(Sizing::FillWidth).show(ui, |ui, _| {
@@ -933,8 +1119,11 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
                         })
                     });
                 // A head outside the list (one an opened file brought) is drawn and named on the face, not listed.
-                let listed = entries.iter().any(|entry| entry.value() == Some(head));
-                let select = if listed { select } else { select.unlisted_label(unlisted_arrow_name(head.as_ref())) };
+                let unlisted = head.same().filter(|head| !entries.iter().any(|entry| entry.value() == Some(*head)));
+                let select = match unlisted {
+                    Some(head) => select.unlisted_label(unlisted_arrow_name(head.as_ref())),
+                    None => select,
+                };
                 let out = with_values(
                     ui,
                     |values| {
@@ -943,23 +1132,24 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
                     |ui| select.show(ui),
                 );
                 // A custom head goes with its art, as document.inspect reports it.
-                apply_select(app, key, &out, |app, a| set(app, json!({ key: a })));
+                apply_control(app, key, &out.events, |app, a| set(app, json!({ key: a })));
                 updated |= out.events.iter().next().is_some();
             }
-            let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(st.is_some()).show(ui);
+            let can_swap = st.is_some() || any_arrowhead(mixed);
+            let swap = IconButton::new(IconId::new("arrow-left-right")).label(tl!("Swap start and end arrowheads")).enabled(can_swap).show(ui);
             if swap.clicked() {
                 super::run_or_report(app, "stroke.setAdvanced", json!({"swapArrows": true}));
                 updated = true;
             }
         });
     });
-    let (arrow_align, has_head) = arrow_align_state(st);
-    let scale = st.map_or((100.0, 100.0), |s| s.arrow_scale);
+    let (arrow_align, has_head) = arrow_align_state(st, mixed);
+    let shown = shown_arrow_scales(st, mixed);
     let linked = app.ui.stroke_panel.scale_linked;
     let out = Field::new(tl!("Scale"))
         .enabled(has_head)
         .show(ui, |ui, _| {
-            LinkedFields::new(tl!("Scale"), Bind::given(Mixed::each([Some(scale.0), Some(scale.1)])), Bind::given(linked))
+            LinkedFields::new(tl!("Scale"), Bind::given(shown), Bind::given(linked))
                 .mode(LinkMode::Equal)
                 .unit_kind(UnitKind::Percent)
                 .enabled(has_head)
@@ -970,12 +1160,17 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     if let Some(on) = out.as_ref().and_then(|out| out.link.landed()) {
         app.ui.stroke_panel.scale_linked = *on;
     }
-    if let Some([a, b]) = out.as_ref().and_then(|out| out.edit.events.landed()).map(|p| (*p).map(|m| m.same().copied().flatten())) {
-        let scales = [a.unwrap_or(scale.0), b.unwrap_or(scale.1)].map(|v| v.clamp(1.0, 1000.0));
-        super::run_or_report(app, "stroke.setAdvanced", json!({ "arrowScale": scales }));
-        updated = true;
-    }
     if let Some(out) = &out {
+        for event in out.edit.events.clone().map(typed_scales) {
+            let event = blank_commit(&event).unwrap_or(event);
+            let id = event.id();
+            apply_control_event(app, "arrowScale", &event, &mut |app, scales: &Option<[Option<f64>; 2]>| match (scales, id) {
+                (Some(scales), _) => super::run_or_report(app, "stroke.setAdvanced", json!({ "arrowScale": scales })),
+                (None, Some(id)) => take_back_control(app, id),
+                (None, None) => {}
+            });
+            updated = true;
+        }
         let produced = if updated { edit_target(app, ui.ctx()) } else { target };
         remember_gesture(&mut gesture, &scale_target, &out.edit.events, produced);
     } else {
@@ -998,9 +1193,32 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     }
 }
 
-/// The Flip Along and Flip Across buttons: on only for a stroke with a profile that a brush does not keep the size of.
+/// Can Flip Along and Flip Across flip the width profile of an edited stroke? A profile that the stroke's brush does not
+/// take does not count. The selection's strokes answer ([`selected_strokes_flip`]). Without one that a flip edits, and while
+/// the panel shows one stroke ([`super::one_stroke_shown`]), the shown stroke `shown` answers, such as the next object's.
+fn can_flip(app: &mut VectorcraftApp, shown: Option<&StrokeLayer>) -> bool {
+    let selected = if super::one_stroke_shown(app).is_some() { None } else { selected_strokes_flip(app) };
+    selected.unwrap_or_else(|| shown.is_some_and(|s| WidthProfile::id_of(s.profile.as_ref()) != "uniform" && !ignores_profile(app, s)))
+}
+
+/// [`vectorcraft_engine::Session::can_flip_profile`], cached per document revision and active Appearance row in
+/// [`StrokePanel::flips`]. Ask only while no tool paints with the stroke for new art: the key leaves the tool out.
+fn selected_strokes_flip(app: &mut VectorcraftApp) -> Option<bool> {
+    let st = app.session.active()?;
+    let key = (st.uid, st.revision, app.session.appearance_item());
+    if let Some((k, v)) = app.ui.stroke_panel.flips
+        && k == key
+    {
+        return v;
+    }
+    let v = app.session.can_flip_profile();
+    app.ui.stroke_panel.flips = Some((key, v));
+    v
+}
+
+/// The Flip Along and Flip Across buttons, on while [`can_flip`] holds for the shown stroke `st`.
 fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>) {
-    let can_flip = st.is_some_and(|s| s.profile.is_some()) && brush_keeps_size(app, st).is_none();
+    let can_flip = can_flip(app, st);
     // On a path drawn from left to right, Flip Along mirrors the profile left to right and Flip Across top to bottom.
     for (icon, label, way) in [("dc-flip-left-right", tl!("Flip Along"), "along"), ("dc-flip-top-bottom", tl!("Flip Across"), "across")] {
         if IconButton::new(IconId::new(icon)).label(label).enabled(can_flip).show(ui).clicked() {
@@ -1269,6 +1487,12 @@ pub fn paint_profile(cx: &ContentPainterCx, rect: Rect, points: Option<&[(f64, f
     cx.painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
 }
 
+/// Does `stroke` draw with a brush of the active document that takes no width profile?
+fn ignores_profile(app: &VectorcraftApp, stroke: &StrokeLayer) -> bool {
+    let (Some(st), Some(name)) = (app.session.active(), stroke.brush.as_deref()) else { return false };
+    super::brushes::document_brushes(st).iter().find(|b| b.name == name).is_some_and(|b| !b.takes_width_profile)
+}
+
 /// While a width profile changes none of the strokes the Profile list edits, because each draws
 /// with a brush: whether any of them has a profile. None while a profile changes one of them.
 /// With nothing selected, and while the Live Paint Bucket is active, the list sets up the next
@@ -1281,9 +1505,7 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     let st = app.session.active()?;
     let bucket = app.session.tool_paints(true);
     if bucket || (st.selection.objects.is_empty() && st.selection.subjects().is_empty()) {
-        let s = shown?;
-        let name = s.brush.as_deref()?;
-        return super::brushes::document_brushes(st).iter().find(|b| b.name == name).filter(|b| !b.takes_width_profile).map(|_| s.profile.is_some());
+        return shown.filter(|s| ignores_profile(app, s)).map(|s| s.profile.is_some());
     }
     let key = (st.uid, st.revision, app.session.appearance_item());
     if let Some((k, v)) = app.ui.stroke_panel.brushed
@@ -1297,13 +1519,15 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 }
 
 /// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
-/// shown stroke, the listed profiles, the brush state and the commands that are on.
+/// shown stroke, whether the edited strokes differ in their profile, the listed profiles, the brush state and the
+/// commands that are on.
 pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
     let shown = current_stroke(app);
     let brushed = brush_keeps_size(app, shown.as_ref());
     let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
     (
         shown,
+        stroke_mixed(app, ctx).profile,
         brushed,
         crate::dock::inputs::stroke_profiles(app, ctx),
         crate::menus::control_enabled(app, "stroke.set"),
@@ -1316,12 +1540,13 @@ pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Contex
 /// profile is picked, the built-in profiles come first and then the saved ones. While the strokes draw with a brush
 /// ([`brush_keeps_size`]) the select says why; it is disabled while every one is uniform, and opens only the Uniform
 /// row, which removes the profiles, while one has a profile. A profile no row shows is named on the closed face
-/// (its row's name, or Custom for an unsaved one) without being added to the list.
+/// (its row's name, or Custom for an unsaved one) without being added to the list. While the strokes differ in their
+/// profile, the face reads Mixed, no row is picked, and there is no profile to add or delete.
 pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Closing the last document under a running gesture closes its edit scope and keeps the previewed defaults, as a
     // document change does, even when the picker sends no cancel.
     if app.session.active().is_none()
-        && let Some(gesture) = app.ui.stroke_panel.select_gesture.take_if(|gesture| gesture.select == "profile")
+        && let Some(gesture) = app.ui.stroke_panel.control_gesture.take_if(|gesture| gesture.control == "profile")
     {
         let cancel = EditEvent::<()>::cancel(gesture.id, CancelReason::HostChanged, None);
         apply_event(app, &cancel, &EditPath::Scope, &mut |_, _, _| {});
@@ -1335,18 +1560,19 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.stroke_panel.profile_generation += 1;
     }
     let shown = current_stroke(app);
-    let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
+    let differs = stroke_mixed(app, ui.ctx()).profile;
+    let cur = shown.as_ref().filter(|_| !differs).and_then(|s| s.profile.as_ref());
     // While the select's gesture runs, the list, tooltip and enabled flag stay as the gesture found them, also while it
     // previews Uniform on a brushed stroke.
     let brushed = if select_running(app, "profile") {
-        app.ui.stroke_panel.select_gesture.as_ref().and_then(|gesture| gesture.brushed)
+        app.ui.stroke_panel.control_gesture.as_ref().and_then(|gesture| gesture.brushed)
     } else {
         brush_keeps_size(app, shown.as_ref())
     };
     let mut entries = vec![];
     let mut picked = String::new();
     for e in app.session.profile_entries().filter(|e| brushed != Some(true) || e.matches(None)) {
-        if e.matches(cur) {
+        if !differs && e.matches(cur) {
             picked = e.id.to_string();
         }
         // A saved profile's name is the user's.
@@ -1368,8 +1594,8 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         _ => None,
     };
     // The tooltip names the shown profile, which the Control bar's face draws without its name.
-    let shown_name =
-        entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str()).or(unlisted.as_ref().map(|u| u.0.as_str()));
+    let listed = entries.iter().find(|e| !picked.is_empty() && e.id == picked).map(|e| e.label.as_str());
+    let shown_name = listed.or(unlisted.as_ref().map(|u| u.0.as_str())).or(differs.then(|| tl!("Mixed")));
     let named = shown_name.map_or_else(
         || tl!("Variable Width Profile").to_owned(),
         |name| crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", name)]),
@@ -1384,7 +1610,8 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
             && crate::menus::enabled(app, "stroke.widthProfile.delete"),
         can_reset: crate::menus::enabled(app, "stroke.widthProfile.reset"),
     };
-    let select = ProfileSelect::new(tl!("Profile"), Bind::given(picked), entries, paint_profile, actions);
+    let value = if differs { Mixed::Mixed } else { Mixed::Same(picked) };
+    let select = ProfileSelect::new(tl!("Profile"), Bind::given(value), entries, paint_profile, actions);
     let select = match unlisted {
         Some((label, points)) => select.unlisted(label, points),
         None => select,
@@ -1399,7 +1626,7 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     // document open the list stays on for renaming and reordering: browsing it previews nothing, and only a confirmed
     // pick runs, to report why it can't apply.
     if on {
-        apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
+        apply_control(app, "profile", &out.edit.events, |app, id| set(app, json!({"profile": id})));
     } else {
         // A gesture the list runs with no document open is not applied, so a document opened under it resets the
         // select as well.
@@ -1470,9 +1697,10 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let options = if app.ui.stroke_panel.hide_options { tl!("Show Options") } else { tl!("Hide Options") };
     states.set(CommandRef::new("ui.stroke.options"), CommandState::new().title(options));
     let enabled = |id: &str| crate::menus::enabled(app, id);
-    states.set(add_profile(app), CommandState::new().title(tl!("Add to Profiles…")).enabled(enabled("stroke.widthProfile.add")));
-    // Deletes the selected stroke's saved profile.
-    let shown = current_stroke(app).and_then(|s| s.profile);
+    // Add and Delete act on the profile that the Profile select shows, which is none while the edited strokes differ.
+    let differs = super::stroke_mixed_now(app).profile;
+    states.set(add_profile(app), CommandState::new().title(tl!("Add to Profiles…")).enabled(!differs && enabled("stroke.widthProfile.add")));
+    let shown = current_stroke(app).filter(|_| !differs).and_then(|s| s.profile);
     let saved = shown.as_ref().and_then(|p| app.session.profile_entry(Some(p))).is_some_and(|e| !e.built_in);
     states.set(CommandRef::new("stroke.widthProfile.delete"), CommandState::new().title(tl!("Delete Profile")).enabled(saved));
     states.set(
@@ -1637,6 +1865,73 @@ mod tests {
         assert_eq!(gestures(&panel.app()), before, "weight, editor and scale");
     }
 
+    /// A canceled gesture puts back the arrowhead scales and the dash lengths that it changed, added or removed. The ones
+    /// that a command changed between or after the gesture's edits stay, and so does a length that the gesture added when a
+    /// command added another one after it. A dashed pattern stays when the lengths put back would leave only zeros.
+    #[test]
+    fn a_canceled_gesture_puts_back_the_scales_and_lengths_it_changed() {
+        let (own, other, scales) = (true, false, (100.0, 100.0));
+        for (control, start, edits, kept) in [
+            (
+                "arrowScale",
+                vec![12.0],
+                vec![(own, (2.0, 100.0), vec![12.0]), (other, (2.0, 70.0), vec![12.0]), (own, (25.0, 70.0), vec![12.0])],
+                ((100.0, 70.0), vec![12.0]),
+            ),
+            ("arrowScale", vec![12.0], vec![(own, (25.0, 25.0), vec![12.0]), (other, (25.0, 70.0), vec![12.0])], ((100.0, 70.0), vec![12.0])),
+            (
+                "dash",
+                vec![12.0, 12.0],
+                vec![(own, scales, vec![2.0, 12.0]), (other, scales, vec![2.0, 30.0]), (own, scales, vec![25.0, 30.0])],
+                (scales, vec![12.0, 30.0]),
+            ),
+            ("dash", vec![12.0, 12.0, 5.0, 5.0], vec![(own, scales, vec![12.0]), (other, scales, vec![20.0])], (scales, vec![20.0, 12.0, 5.0, 5.0])),
+            ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![20.0, 3.0])], (scales, vec![20.0])),
+            ("dash", vec![12.0], vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![12.0, 3.0, 9.0])], (scales, vec![12.0, 3.0, 9.0])),
+            (
+                "dash",
+                vec![12.0],
+                vec![(own, scales, vec![12.0, 3.0]), (other, scales, vec![12.0, 3.0, 9.0]), (own, scales, vec![12.0, 4.0, 9.0])],
+                (scales, vec![12.0, 4.0, 9.0]),
+            ),
+            (
+                "dash",
+                vec![12.0, 12.0],
+                vec![(own, scales, vec![12.0, 12.0, 0.0, 25.0]), (other, scales, vec![12.0, 12.0, 9.0, 25.0])],
+                (scales, vec![12.0, 12.0, 9.0]),
+            ),
+            ("dash", vec![0.0, 12.0], vec![(own, scales, vec![25.0, 12.0]), (other, scales, vec![25.0, 0.0])], (scales, vec![25.0, 0.0])),
+        ] {
+            let case = format!("{control} {start:?}, then {edits:?}");
+            let mut app = crate::testing::labels::app();
+            app.run("stroke.set", json!({ "dash": start })).unwrap();
+            let mut paint = app.session.paint.clone();
+            let mut gesture = ControlGesture {
+                id: GestureId::new(1),
+                control,
+                before: paint.clone(),
+                applied: None,
+                moved: false,
+                template_moved: false,
+                brushed: None,
+                edited: EditedParts::default(),
+            };
+            for (by_gesture, scales, lengths) in edits {
+                let was = paint.clone();
+                let st = template_stroke_mut(&mut paint).unwrap();
+                st.arrow_scale = scales;
+                st.dash.as_mut().unwrap().pattern = lengths;
+                if by_gesture {
+                    gesture.note_others(&was);
+                    gesture.note_own(&was, &paint);
+                }
+            }
+            restore_defaults(&mut paint, &gesture);
+            let st = template_stroke(&paint);
+            assert_eq!((st.arrow_scale, st.dash.unwrap().pattern), kept, "{case}");
+        }
+    }
+
     #[test]
     fn weight_target_retains_committed_own_edit_and_resets_on_an_external_edit() {
         let (mut app, _) = profiled_line(None);
@@ -1726,9 +2021,9 @@ mod tests {
         fn shown_then_measured(app: &mut VectorcraftApp, ui: &mut Ui) {
             let st = current_stroke(app);
             let target = edit_target(app, ui.ctx());
-            arrow_rows(app, ui, st.as_ref(), target.clone());
+            arrow_rows(app, ui, st.as_ref(), &StrokeMixed::default(), target.clone());
             let mut sizing = ui.new_child(egui::UiBuilder::new().scope_id(ui.scope_id()).sizing_pass().invisible());
-            arrow_rows(app, &mut sizing, st.as_ref(), target);
+            arrow_rows(app, &mut sizing, st.as_ref(), &StrokeMixed::default(), target);
         }
 
         let (mut app, _) = profiled_line(None);
@@ -1958,12 +2253,12 @@ mod tests {
         assert_ne!(preview, before, "the key previews a different default profile");
         assert!(preview.is_none(), "the preview matches the Uniform value shown without a document");
         assert!(select_running(&panel.app(), "profile"), "the preview has an open scope");
-        let id = panel.app().ui.stroke_panel.select_gesture.as_ref().unwrap().id;
+        let id = panel.app().ui.stroke_panel.control_gesture.as_ref().unwrap().id;
 
         panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
         panel.frame();
         assert!(!select_running(&panel.app(), "profile"), "the preview no longer runs");
-        assert!(panel.app().ui.stroke_panel.select_gesture.is_none(), "the gesture is cleared");
+        assert!(panel.app().ui.stroke_panel.control_gesture.is_none(), "the gesture is cleared");
         assert!(!panel.app().edit_scopes.contains_key(&id), "the gesture's edit scope is closed");
         assert_eq!(panel.app().session.new_art_stroke().profile, preview, "the document change keeps the previewed default");
 
@@ -1974,7 +2269,7 @@ mod tests {
         assert!(!panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the new document closes the profile list");
         panel.key(egui::Key::Escape, egui::Modifiers::NONE);
         assert_eq!(panel.app().session.paint, was, "Escape leaves the new document's defaults as they were");
-        assert!(panel.app().ui.stroke_panel.select_gesture.as_ref().is_none_or(|gesture| gesture.id != id), "the old gesture does not resume");
+        assert!(panel.app().ui.stroke_panel.control_gesture.as_ref().is_none_or(|gesture| gesture.id != id), "the old gesture does not resume");
 
         panel.focus(tl!("Profile"));
         panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);

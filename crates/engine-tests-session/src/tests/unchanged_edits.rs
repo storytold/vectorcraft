@@ -457,3 +457,729 @@ fn a_move_that_snaps_back_sets_transform_again_without_an_undo_step() {
     run(&mut s, "edit.redo", json!({"transformAgainFollowsHistory": true}));
     assert_eq!(s.doc().unwrap().last_transform, recorded_repeat);
 }
+
+/// A document with a selected square that a command moved from x 10 to x 15, and the square.
+fn moved_square() -> (Session, NodeId) {
+    let mut s = session();
+    let square = rect(&mut s, 10.0);
+    select(&mut s, &[square]);
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    (s, square)
+}
+
+/// A document with two squares in an isolated group, and the one at x 10, which has the same ID each time.
+fn isolated_square() -> (Session, NodeId) {
+    let mut s = session();
+    let (square, other) = (rect(&mut s, 10.0), rect(&mut s, 50.0));
+    select(&mut s, &[square, other]);
+    let group = made(&mut s, "object.group", json!({}));
+    run(&mut s, "object.isolate", json!({"id": group.0}));
+    run(&mut s, "select.none", json!({}));
+    (s, square)
+}
+
+/// The batch step that moves the selected objects right by `dx`.
+fn move_by(dx: i32) -> Value {
+    json!({"command": "object.move", "params": {"dx": dx, "dy": 0}})
+}
+
+/// The batch step that moves `object` right by `dx` and leaves the selection as it is.
+fn move_object(object: NodeId, dx: i32) -> Value {
+    json!({"command": "object.move", "params": {"ids": [object.0], "dx": dx, "dy": 0}})
+}
+
+/// The left edge of `object`.
+fn left_edge(s: &Session, object: NodeId) -> Option<f64> {
+    s.doc().unwrap().doc.node(object).and_then(Node::geometric_bounds).map(|bounds| bounds.x0)
+}
+
+/// Undo and Redo steps of a batch act on the steps before them, as separate commands do. What is left of the batch is one
+/// undo step, which goes back to the document and the selection from before it.
+#[test]
+fn undo_and_redo_in_a_batch_act_on_the_steps_before_them() {
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let redo = json!({"command": "edit.redo", "params": {}});
+    let fill = json!({"command": "paint.setFill", "params": {"color": "#00ff00"}});
+    let begin = json!({"command": "edit.undoGroup.begin", "params": {}});
+    let end = json!({"command": "edit.undoGroup.end", "params": {}});
+    // The steps, the square's left edge after them, and how many undo steps they add and redo steps they leave.
+    let cases = [
+        (json!([move_by(1), undo, move_by(2)]), 17.0, 1, 0),
+        (json!([move_by(1), fill, undo, undo, move_by(2)]), 17.0, 1, 0),
+        (json!([move_by(1), move_by(4), undo]), 16.0, 1, 1),
+        (json!([move_by(1), undo]), 15.0, 0, 1),
+        (json!([move_by(1), undo, redo]), 16.0, 1, 0),
+        (json!([move_by(1), undo, undo, redo, move_by(2)]), 17.0, 1, 0),
+        (json!([begin, move_by(1), undo, move_by(2), end]), 17.0, 1, 0),
+        (json!([move_by(1), begin, move_by(2), end]), 18.0, 1, 0),
+    ];
+    for (commands, x, added, to_redo) in cases {
+        let (mut separate, square) = moved_square();
+        for step in commands.as_array().unwrap() {
+            run(&mut separate, step["command"].as_str().unwrap(), step["params"].clone());
+        }
+        let expected = separate.doc().unwrap().doc.node(square).cloned();
+
+        let (mut s, square) = moved_square();
+        let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+        run(&mut s, "command.batch", json!({"label": "Steps", "commands": commands}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(x), (count.0 + added, to_redo)), "{commands}");
+        assert_eq!(s.doc().unwrap().doc.node(square), expected.as_ref(), "{commands}: separate commands");
+        for _ in 0..added {
+            assert_eq!(last(&s).0, "Steps", "{commands}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert!(s.doc().unwrap().same_content(&before), "{commands}: Undo");
+        assert_eq!(s.doc().unwrap().selection.objects, [square], "{commands}: Undo");
+    }
+}
+
+/// A Redo step after an edit in the same batch has nothing to redo, as after separate commands. The batch is refused and
+/// leaves the art and the redo steps as they were.
+#[test]
+fn a_redo_after_an_edit_in_the_same_batch_is_refused() {
+    let (mut s, square) = moved_square();
+    run(&mut s, "edit.undo", json!({}));
+    let count = steps(&s);
+    let commands = json!([move_by(1), {"command": "edit.redo", "params": {}}]);
+    let error = s.execute("command.batch", &json!({"commands": commands})).unwrap_err().to_string();
+    assert!(error.contains("nothing to redo"), "{error}");
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + 1, 0)));
+}
+
+/// An undo group that a batch begins right after an Undo step and leaves open has an undo step of its own. A cancel of the
+/// group keeps the edits before it.
+#[test]
+fn a_batch_keeps_the_edits_before_an_open_undo_group() {
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let begin = json!({"command": "edit.undoGroup.begin", "params": {}});
+    let cases = [
+        (json!([move_by(1), move_by(2), undo, begin, move_by(4)]), 16.0),
+        (json!([move_by(1), move_by(2), move_by(8), undo, begin, move_by(4)]), 18.0),
+    ];
+    for (commands, x) in cases {
+        for cancel in [true, false] {
+            let (mut s, square) = moved_square();
+            let count = steps(&s);
+            run(&mut s, "command.batch", json!({"commands": commands}));
+            assert_eq!(left_edge(&s, square), Some(x + 4.0), "{commands}");
+            if cancel {
+                run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+            } else {
+                run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+                run(&mut s, "edit.undoGroup.end", json!({}));
+                assert_eq!((left_edge(&s, square), steps(&s)), (Some(x + 6.0), (count.0 + 2, 0)), "{commands}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!((left_edge(&s, square), steps(&s).0), (Some(x), count.0 + 1), "{commands}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((left_edge(&s, square), steps(&s).0), (Some(15.0), count.0), "{commands}");
+        }
+    }
+}
+
+/// A batch whose moves take each other back keeps the redo steps, also when it begins and ends an undo group.
+#[test]
+fn a_batch_that_changes_nothing_and_opens_and_closes_a_group_keeps_redo() {
+    let (mut s, square) = moved_square();
+    run(&mut s, "edit.undo", json!({}));
+    let count = steps(&s);
+    let begin = json!({"command": "edit.undoGroup.begin", "params": {}});
+    let end = json!({"command": "edit.undoGroup.end", "params": {}});
+    run(&mut s, "command.batch", json!({"commands": [move_by(1), move_by(-1), begin, end]}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + 1, 0)));
+}
+
+/// Moves that take each other back keep the document's redo steps when the batch undoes a move in another document.
+#[test]
+fn a_batch_that_undoes_in_another_document_keeps_redo_for_unchanged_art() {
+    let (mut s, a) = moved_square();
+    run(&mut s, "edit.undo", json!({}));
+    let a_steps = steps(&s);
+    assert_eq!((left_edge(&s, a), a_steps.1), (Some(10.0), 1));
+
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let b = rect(&mut s, 50.0);
+    select(&mut s, &[b]);
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!(left_edge(&s, b), Some(55.0));
+    run(&mut s, "document.activate", json!({"index": 0}));
+
+    run(
+        &mut s,
+        "command.batch",
+        json!({"commands": [
+            move_by(1),
+            move_by(-1),
+            {"command": "document.activate", "params": {"index": 1}},
+            {"command": "edit.undo", "params": {}}
+        ]}),
+    );
+    assert_eq!(s.active_index(), Some(1));
+    assert_eq!(left_edge(&s, b), Some(50.0));
+
+    run(&mut s, "document.activate", json!({"index": 0}));
+    assert_eq!((left_edge(&s, a), steps(&s)), (Some(10.0), a_steps));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((left_edge(&s, a), steps(&s)), (Some(15.0), (a_steps.0 + 1, 0)));
+}
+
+/// Moves that take each other back before an open undo group leave no undo step, also with a brush chosen between them. The
+/// group's own step, if it has one, goes back to the place before the moves, and the brush stays.
+#[test]
+fn a_batch_drops_unchanged_steps_before_an_open_undo_group() {
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let begin = json!({"command": "edit.undoGroup.begin", "params": {}});
+    let brush = json!({"command": "brush.setCurrent", "params": {"name": "Charcoal"}});
+    for (commands, edited, chosen) in [
+        (json!([move_by(1), move_by(-1), move_by(5), undo, begin]), false, false),
+        (json!([move_by(1), move_by(-1), move_by(5), undo, begin, move_by(4)]), true, false),
+        (json!([move_by(1), brush, move_by(-1), move_by(5), undo, begin, move_by(4)]), true, true),
+    ] {
+        for cancel in [true, false] {
+            let (mut s, square) = moved_square();
+            let count = steps(&s).0;
+            run(&mut s, "command.batch", json!({"commands": commands}));
+            let (x, added) = if edited { (19.0, 1) } else { (15.0, 0) };
+            assert_eq!((left_edge(&s, square), steps(&s).0), (Some(x), count + added), "{commands}");
+            if edited && !cancel {
+                run(&mut s, "object.move", json!({"dx": 2, "dy": 0}));
+                assert_eq!((left_edge(&s, square), steps(&s).0), (Some(21.0), count + 1), "{commands}: one more move");
+            }
+            run(&mut s, "edit.undoGroup.end", json!({"cancel": cancel}));
+            if edited && !cancel {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!((left_edge(&s, square), steps(&s).0), (Some(15.0), count), "{commands}, cancel: {cancel}");
+            let current = vectorcraft_brush::current(&s.doc().unwrap().doc);
+            assert_eq!(current.as_deref() == Some("Charcoal"), chosen, "{commands}, cancel: {cancel}");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((left_edge(&s, square), steps(&s).0), (Some(10.0), count - 1), "{commands}, cancel: {cancel}");
+        }
+    }
+}
+
+/// Undo and Redo of joined moves keep the brush chosen between or after the moves.
+#[test]
+fn undo_and_redo_of_joined_batch_steps_keep_the_current_brush() {
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let brush = json!({"command": "brush.setCurrent", "params": {"name": "Charcoal"}});
+    for commands in [json!([move_by(1), move_by(2), move_by(4), undo, brush]), json!([move_by(1), brush, move_by(2), move_by(4), undo])] {
+        let (mut s, square) = moved_square();
+        let count = steps(&s);
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(18.0), (count.0 + 1, 1)), "{commands}");
+        for (command, x) in [("edit.undo", 15.0), ("edit.redo", 18.0)] {
+            run(&mut s, command, json!({}));
+            assert_eq!(left_edge(&s, square), Some(x), "{commands}: {command}");
+            assert_eq!(vectorcraft_brush::current(&s.doc().unwrap().doc).as_deref(), Some("Charcoal"), "{commands}: {command}");
+        }
+    }
+}
+
+/// Undoing a batch that has an Undo step brings back the selection from before the batch, not one its steps made. It does
+/// so, too, when the batch chooses a brush or saves the document, which record no undo step, or leaves an undo group open
+/// that holds its last edit. The chosen brush stays.
+#[test]
+fn undoing_a_batch_with_an_undo_step_brings_back_the_selection_from_before_it() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-undo-selection");
+    let path = dir.join("drawing.vectorcraft").to_string_lossy().into_owned();
+    let all = json!({"command": "select.all", "params": {}});
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let brush = json!({"command": "brush.setCurrent", "params": {"name": "Charcoal"}});
+    let save = json!({"command": "file.saveAs", "params": {"path": path, "modified": 200}});
+    let begin = json!({"command": "edit.undoGroup.begin", "params": {}});
+    let (one, two) = (move_by(1), move_by(2));
+    for (commands, chosen) in [
+        (vec![&all, &one, &undo, &two], false),
+        (vec![&all, &brush, &one, &undo, &two], true),
+        (vec![&all, &one, &brush, &undo, &two], true),
+        (vec![&all, &save, &one, &undo, &two], false),
+        (vec![&all, &one, &undo, &two, &begin], false),
+    ] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "select.none", json!({}));
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        assert_eq!(left_edge(&s, square), Some(17.0), "{commands:?}");
+        assert_eq!(s.doc().unwrap().selection.objects, [square], "{commands:?}");
+        if commands.contains(&&begin) {
+            run(&mut s, "edit.undoGroup.end", json!({}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        let st = s.doc().unwrap();
+        assert_eq!(left_edge(&s, square), Some(15.0), "{commands:?}");
+        assert!(st.selection.is_empty(), "{commands:?}");
+        assert_eq!(vectorcraft_brush::current(&st.doc).as_deref() == Some("Charcoal"), chosen, "{commands:?}");
+    }
+}
+
+/// A batch step that leaves isolation or makes a document from a state ends the edit in progress. What the steps before it
+/// changed is still in the batch's undo step, which goes back to the document and the selection from before the batch, also
+/// when that step selected the group before the first edit.
+#[test]
+fn a_batch_step_that_ends_the_edit_in_progress_keeps_the_steps_before_it_on_undo() {
+    let square = isolated_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let copy = json!({"command": "edit.newDocumentFromState", "params": {}});
+    for (commands, x) in
+        [(json!([by(1), leave]), 11.0), (json!([by(1), leave, by(2)]), 13.0), (json!([leave, by(2)]), 12.0), (json!([by(1), copy]), 11.0)]
+    {
+        let (mut s, _) = isolated_square();
+        let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        s.set_active(0);
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(x), (count.0 + 1, 0)), "{commands}");
+        run(&mut s, "edit.undo", json!({}));
+        let st = s.doc().unwrap();
+        assert!(st.same_content(&before), "{commands}: Undo");
+        assert!(st.selection.is_empty(), "{commands}: Undo");
+    }
+}
+
+/// Moves of a batch that take each other back leave no undo step and keep the redo steps, also when a step between them
+/// ends the edit in progress. An Undo step before them leaves its own step to redo, and Clear History leaves none.
+#[test]
+fn a_batch_keeps_redo_when_a_step_that_ends_the_edit_is_between_moves_that_take_each_other_back() {
+    let square = isolated_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let clear = json!({"command": "edit.clearHistory", "params": {}});
+    // The steps before the moves, the square's left edge after the batch and after a Redo, and how many of the earlier
+    // steps the batch undoes, or none when it clears them all.
+    for (first, x, redone, undone) in
+        [(vec![], 12.0, 17.0, Some(0)), (vec![undo.clone()], 10.0, 12.0, Some(1)), (vec![by(1), undo, clear], 12.0, 12.0, None)]
+    {
+        let (mut s, _) = isolated_square();
+        for dx in [2, 5] {
+            run(&mut s, "object.move", json!({"ids": [square.0], "dx": dx, "dy": 0}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        let (to_undo, to_redo) = steps(&s);
+        assert!(s.doc().unwrap().isolation.is_some() && to_redo == 1);
+        let commands = [first, vec![by(1), leave.clone(), by(-1)]].concat();
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let left = undone.map_or((0, 0), |undone| (to_undo - undone, to_redo + undone));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(x), left), "{commands:?}");
+        if left.1 > 0 {
+            run(&mut s, "edit.redo", json!({}));
+        }
+        assert_eq!(left_edge(&s, square), Some(redone), "{commands:?}: Redo");
+    }
+}
+
+/// Steps of a batch that take each other back bring back the steps to redo from before the first of them, also when an
+/// Undo step or an action between them left and cleared others.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canceling_steps_bring_back_the_redo_from_before_the_first_of_them() {
+    let square = moved_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let [undo, redo] = ["edit.undo", "edit.redo"].map(|command| json!({"command": command, "params": {}}));
+    let between = json!([by(1), by(2), undo, by(-1)]);
+    let action = json!({"command": "action.batch", "params": {"source": "datasets", "commands": between}});
+    for commands in [between.clone(), json!([by(1), undo, redo, by(-1)]), json!([by(20), action, by(-20)]), json!([action, by(20), action, by(-20)])]
+    {
+        let (mut s, _) = moved_square();
+        run(&mut s, "dataset.new", json!({"name": "One"}));
+        run(&mut s, "dataset.select", json!({"name": "One"}));
+        run(&mut s, "object.move", by(5)["params"].clone());
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{commands}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(20.0), (count.0 + 1, 0)), "{commands}: Redo");
+    }
+}
+
+#[test]
+fn canceling_moves_keep_the_redo_created_by_an_undo_in_the_batch() {
+    let (mut s, square) = isolated_square();
+    let by = |dx| move_object(square, dx);
+    run(&mut s, "object.move", by(5)["params"].clone());
+    run(&mut s, "edit.undo", json!({}));
+    let count = steps(&s);
+    assert_eq!((left_edge(&s, square), count.1), (Some(10.0), 1));
+
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    run(&mut s, "command.batch", json!({"commands": [by(1), undo, by(2), leave, by(-2)]}));
+
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(11.0), (count.0 + 1, 0)));
+}
+
+#[test]
+fn clearing_automatic_plane_positioning_between_canceling_moves_keeps_redo() {
+    use craft_geom::Point;
+    use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
+
+    let (mut s, square) = isolated_square();
+    let by = |dx| move_object(square, dx);
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    run(&mut s, "perspective.plane.set", json!({"plane": "left"}));
+    run(&mut s, "object.move", by(5)["params"].clone());
+    run(&mut s, "edit.undo", json!({}));
+    let grid = PerspectiveGrid::current(&s.doc().unwrap().doc);
+    let at = grid.to_page(Plane::Left, Point::new(3.0 * grid.cell, 2.0 * grid.cell)).unwrap();
+    let held = run(&mut s, "perspective.plane.infer", json!({"at": [at.x, at.y], "tolerance": 1}));
+    let count = steps(&s);
+    assert_eq!((held["active"].as_bool(), left_edge(&s, square), count.1), (Some(true), Some(10.0), 1));
+
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let clear = json!({"command": "perspective.plane.infer", "params": {"clear": true}});
+    run(&mut s, "command.batch", json!({"commands": [by(2), leave, clear, by(-2)]}));
+
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), count));
+    assert!(!PerspectiveGrid::positioning(&s.doc().unwrap().doc));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(left_edge(&s, square), Some(15.0));
+    assert!(!PerspectiveGrid::positioning(&s.doc().unwrap().doc));
+}
+
+/// An action on data sets that runs as a step of a batch undoes the last of the steps before it. When its own steps take
+/// each other back, the steps to redo from before the batch stay cleared: they go on from a document without the batch's
+/// earlier move.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_action_in_a_batch_undoes_one_step_and_brings_no_older_steps_back_to_redo() {
+    let square = moved_square().1;
+    let by = |dx: i32| move_object(square, dx);
+    let undo = json!({"command": "edit.undo", "params": {}});
+    // The batch's steps before the action, the action's steps and how many steps to redo they leave.
+    for (mut batch, commands, to_redo) in [(vec![by(20)], json!([by(1), by(2), undo, by(-1)]), 0), (vec![by(20), by(3)], json!([undo]), 1)] {
+        let (mut s, _) = moved_square();
+        run(&mut s, "dataset.new", json!({"name": "One"}));
+        run(&mut s, "dataset.select", json!({"name": "One"}));
+        run(&mut s, "object.move", json!({"ids": [square.0], "dx": 5, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+        let action = batch.len();
+        batch.push(json!({"command": "action.batch", "params": {"source": "datasets", "commands": commands}}));
+        let reply = run(&mut s, "command.batch", json!({"commands": batch}));
+        assert_eq!(reply["results"][action]["failed"], 0, "{reply}");
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(35.0), (count.0 + 1, to_redo)), "{commands}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(15.0), "{commands}: Undo");
+    }
+}
+
+/// A batch that replaces a saved selection with the same objects, or that edits the perspective grid to hide it, leaves
+/// nothing to redo, also when the moves of an action after that take each other back: its own step cleared the steps to
+/// redo. They stay when the command before the action records no undo step.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_action_that_changes_nothing_keeps_redo_only_without_a_step_before_it() {
+    let hide = |command: &str| json!({"command": command, "params": {"visible": false}});
+    let replace = vec![
+        json!({"command": "select.editSaved", "params": {"name": "Saved", "delete": true}}),
+        json!({"command": "select.save", "params": {"name": "Saved"}}),
+    ];
+    for (before, added) in [(replace, 1), (vec![hide("perspective.grid.set")], 1), (vec![hide("perspective.grid.show")], 0)] {
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "dataset.new", json!({"name": "One"}));
+        run(&mut s, "dataset.select", json!({"name": "One"}));
+        select(&mut s, &[square]);
+        run(&mut s, "select.save", json!({"name": "Saved"}));
+        run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        assert_eq!((left_edge(&s, square), count.1), (Some(15.0), 1));
+        let by = |dx: i32| move_object(square, dx);
+        let undo = json!({"command": "edit.undo", "params": {}});
+        let mut batch = before.clone();
+        batch.push(json!({"command": "action.batch", "params": {"source": "datasets", "commands": [by(1), by(2), undo, by(-1)]}}));
+        let reply = run(&mut s, "command.batch", json!({ "commands": batch }));
+        assert_eq!(reply["results"][before.len()]["failed"], 0, "{before:?}: {reply}");
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + added, 1 - added)), "{before:?}");
+    }
+}
+
+/// A batch that steps the stroke weight and then converts the colors of new art gives new art both back on Undo, and the
+/// batch's on Redo.
+#[test]
+fn undoing_a_batch_gives_new_art_its_weight_and_its_colors_back() {
+    let (mut s, _) = moved_square();
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000"}));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
+    let before = s.paint.clone();
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let weight = json!({"command": "stroke.weightUp", "params": {}});
+    let colors = json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}});
+    run(&mut s, "command.batch", json!({"commands": [weight, move_by(1), undo, colors]}));
+    let after = s.paint.clone();
+    assert!(after.stroke_width > before.stroke_width && after.stroke != before.stroke, "the batch changes both");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.paint == before, "Undo gives new art {} pt", s.paint.stroke_width);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.paint == after, "Redo gives new art {} pt", s.paint.stroke_width);
+}
+
+/// Steps of a batch that take each other back leave no undo step, also with a brush chosen between them, which stays. Redo
+/// brings back the step that an Undo step took back.
+#[test]
+fn a_batch_with_an_undo_step_that_ends_where_it_began_adds_no_undo_step() {
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let brush = json!({"command": "brush.setCurrent", "params": {"name": "Charcoal"}});
+    for (commands, chosen) in
+        [(json!([move_by(3), move_by(-3), move_by(5), undo]), false), (json!([move_by(3), brush, move_by(-3), move_by(5), undo]), true)]
+    {
+        let (mut s, square) = moved_square();
+        let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+        run(&mut s, "command.batch", json!({"commands": commands}));
+        let st = s.doc().unwrap();
+        assert!(chosen || st.same_content(&before), "{commands}");
+        assert_eq!(vectorcraft_brush::current(&st.doc).as_deref() == Some("Charcoal"), chosen, "{commands}");
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0, 1)), "{commands}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(20.0), (count.0 + 1, 0)), "{commands}");
+    }
+}
+
+/// A batch takes one place in a full history, however many steps it has before an Undo step. A batch that fails leaves the
+/// history and its limit as they were.
+#[test]
+fn a_batch_with_an_undo_step_takes_one_place_in_the_history() {
+    let (mut s, square) = moved_square();
+    let count = steps(&s);
+    let limit = count.0 + 1;
+    s.doc_mut().unwrap().history.limit = limit;
+    let before = s.doc().unwrap().doc.clone();
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let failing = json!({"command": "no.such.command", "params": {}});
+    s.execute("command.batch", &json!({"commands": [move_by(1), move_by(1), undo, failing]})).unwrap_err();
+    assert!(s.doc().unwrap().same_content(&before));
+    assert_eq!((steps(&s), s.doc().unwrap().history.limit), (count, limit));
+
+    run(&mut s, "command.batch", json!({"commands": [move_by(1), move_by(1), move_by(1), move_by(1), undo]}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(18.0), (limit, 1)));
+    assert_eq!(s.doc().unwrap().history.limit, limit);
+    for x in [15.0, 10.0] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(x));
+    }
+}
+
+/// A batch lets none of its steps go before it joins them, also past the memory budget, past a limit that one of its steps
+/// sets and in a document that it opens. The limits apply again when it ends.
+#[test]
+fn a_batch_lets_none_of_its_steps_go_before_it_joins_them() {
+    let moves = |n: usize| vec![move_by(1); n];
+    let undo = || vec![json!({"command": "edit.undo", "params": {}})];
+    let set_limit = json!({"key": "historyStates", "value": 5});
+    let limit_step = vec![json!({"command": "prefs.set", "params": set_limit})];
+    // The memory budget, the steps, the square's left edge after them and the limit that they set.
+    let cases = [
+        (0, [moves(History::MIN_STEPS + 4), undo()].concat(), 26.0, None),
+        (usize::MAX, [moves(3), limit_step, moves(4), undo()].concat(), 21.0, Some(5)),
+    ];
+    for (budget, commands, x, limit) in cases {
+        let (mut s, square) = moved_square();
+        let count = steps(&s);
+        let history = &mut s.doc_mut().unwrap().history;
+        history.byte_budget = budget;
+        let limit = limit.unwrap_or(history.limit);
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(x), (count.0 + 1, 1)), "budget {budget}");
+        let history = &s.doc().unwrap().history;
+        assert_eq!((history.byte_budget, history.limit), (budget, limit));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(15.0), "budget {budget}: Undo");
+    }
+
+    let (mut s, _) = moved_square();
+    run(&mut s, "prefs.set", set_limit);
+    let drawing = vec![
+        json!({"command": "file.new", "params": {"width": 200, "height": 200}}),
+        json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}}),
+    ];
+    let commands = [drawing, moves(6), undo()].concat();
+    run(&mut s, "command.batch", json!({ "commands": commands }));
+    let square = s.doc().unwrap().selection.objects[0];
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (1, 1)));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(square).is_none(), "Undo goes back to the new document");
+}
+
+/// The current brush changes without an undo step, also in a batch. An Undo step after it takes back the edit before the
+/// batch.
+#[test]
+fn a_batch_that_only_chooses_a_brush_adds_no_undo_step() {
+    let (mut s, square) = moved_square();
+    let count = steps(&s);
+    let brush = |name: &str| json!({"command": "brush.setCurrent", "params": {"name": name}});
+    run(&mut s, "command.batch", json!({"commands": [brush("Charcoal")]}));
+    assert_eq!(steps(&s), count);
+    let undo = json!({"command": "edit.undo", "params": {}});
+    run(&mut s, "command.batch", json!({"commands": [brush("Bristle Round"), undo]}));
+    assert_eq!((left_edge(&s, square), steps(&s)), (Some(10.0), (count.0 - 1, 1)));
+}
+
+/// `perspective.grid.show` hides the grid without an undo step, and `perspective.grid.set` with one. Both do so in a batch,
+/// too, alone and between moves that take each other back. The step stays one after an Undo and a Redo in the batch.
+#[test]
+fn a_batch_records_a_step_for_a_view_option_only_when_its_command_does() {
+    for (command, added) in [("perspective.grid.show", 0), ("perspective.grid.set", 1)] {
+        let hide = json!({"command": command, "params": {"visible": false}});
+        let (undo, redo) = (json!({"command": "edit.undo", "params": {}}), json!({"command": "edit.redo", "params": {}}));
+        let mut batches = vec![None, Some(json!([hide])), Some(json!([move_by(1), hide, move_by(2), undo, move_by(-1)]))];
+        if added > 0 {
+            batches.push(Some(json!([hide, undo, redo, move_by(1), move_by(2), undo, move_by(-1)])));
+        }
+        for batch in batches {
+            let (mut s, square) = moved_square();
+            run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+            let count = steps(&s);
+            match &batch {
+                Some(commands) => run(&mut s, "command.batch", json!({ "commands": commands })),
+                None => run(&mut s, command, hide["params"].clone()),
+            };
+            assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), (count.0 + added, 0)), "{command} in {batch:?}");
+            let shown = |s: &mut Session| run(s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!(shown(&mut s), json!(false), "{command} in {batch:?}");
+            if added > 0 {
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(shown(&mut s), json!(true), "{command} in {batch:?}: Undo");
+            }
+        }
+    }
+}
+
+/// Edits of the perspective grid that take each other back in a batch leave no step and keep the step to redo, also beside a
+/// command that records none: one that chooses a brush, or one that hides the grid. What that command did stays.
+#[test]
+fn edits_that_take_each_other_back_leave_no_step_beside_a_choice() {
+    let lock = |locked: bool| json!({"command": "perspective.grid.set", "params": {"locked": locked}});
+    let undo = json!({"command": "edit.undo", "params": {}});
+    let brush = json!({"command": "brush.setCurrent", "params": {"name": "Charcoal"}});
+    let hide = json!({"command": "perspective.grid.show", "params": {"visible": false}});
+    for choice in [&brush, &hide] {
+        for commands in [json!([lock(true), choice, lock(false)]), json!([lock(true), choice, move_by(2), undo, lock(false)])] {
+            let (mut s, square) = moved_square();
+            run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+            run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+            run(&mut s, "edit.undo", json!({}));
+            let count = steps(&s);
+            run(&mut s, "command.batch", json!({ "commands": commands }));
+            assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{commands}");
+            let chosen = vectorcraft_brush::current(&s.doc().unwrap().doc).as_deref() == Some("Charcoal");
+            let shown = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!((chosen, shown), (choice == &brush, json!(choice == &brush)), "{commands}");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(16.0), "{commands}: Redo");
+        }
+    }
+}
+
+/// A batch hides the perspective grid as an edit and leaves isolation, which makes that edit an undo step. Showing the grid
+/// again records no step, so the batch leaves none and keeps the step to redo. A grid that stays hidden keeps the step.
+#[test]
+fn a_step_taken_back_by_a_command_that_records_none_is_dropped_from_a_batch() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let leave = json!({"command": "object.exitIsolation", "params": {}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    for (commands, shown) in [(json!([hide, leave, show]), true), (json!([hide, show, leave]), true), (json!([hide, leave]), false)] {
+        let (mut s, square) = isolated_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"ids": [square.0], "dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let (to_undo, to_redo) = steps(&s);
+        assert!(s.doc().unwrap().isolation.is_some() && to_redo == 1, "{commands}");
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        assert!(s.doc().unwrap().isolation.is_none(), "{commands}");
+        let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+        let left = if shown { (to_undo, 1) } else { (to_undo + 1, 0) };
+        assert_eq!((visible, steps(&s)), (json!(shown), left), "{commands}");
+        if shown {
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(left_edge(&s, square), Some(11.0), "{commands}: Redo");
+        } else {
+            run(&mut s, "edit.undo", json!({}));
+            let visible = run(&mut s, "perspective.grid.get", json!({}))["grid"]["visible"].clone();
+            assert_eq!(visible, json!(true), "{commands}: Undo");
+        }
+    }
+}
+
+/// A batch takes back its own edits and then moves the square in an undo group that it leaves open, with the move done or
+/// undone. A cancel of the group brings back the step to redo from before the batch.
+#[test]
+fn canceling_a_group_after_edits_that_take_each_other_back_keeps_redo() {
+    let hide = json!({"command": "perspective.grid.set", "params": {"visible": false}});
+    let show = json!({"command": "perspective.grid.show", "params": {"visible": true}});
+    // The steps before an Undo step are undo steps of their own until the batch ends.
+    let grouped = [
+        json!({"command": "edit.undoGroup.begin", "params": {}}),
+        move_by(4),
+        json!({"command": "edit.undo", "params": {}}),
+        json!({"command": "edit.redo", "params": {}}),
+    ];
+    let moves = [move_by(1), move_by(-1)];
+    let grid = [hide, show];
+    for (edits, moved) in [(&moves, true), (&moves, false), (&grid, true), (&grid, false)] {
+        let grouped = if moved { &grouped[..] } else { &grouped[..3] };
+        let (mut s, square) = moved_square();
+        run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+        run(&mut s, "object.move", json!({"dx": 1, "dy": 0}));
+        run(&mut s, "edit.undo", json!({}));
+        let count = steps(&s);
+        let commands: Vec<&Value> = edits.iter().chain(grouped).collect();
+        run(&mut s, "command.batch", json!({ "commands": commands }));
+        let after = if moved { (Some(19.0), (count.0 + 1, 0)) } else { (Some(15.0), (count.0, 1)) };
+        assert_eq!((left_edge(&s, square), steps(&s)), after, "{edits:?}, moved: {moved}");
+        run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+        assert_eq!((left_edge(&s, square), steps(&s)), (Some(15.0), count), "{edits:?}, moved: {moved}, canceled");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(left_edge(&s, square), Some(16.0), "{edits:?}, moved: {moved}, Redo");
+    }
+}
+
+/// A batch that changes the cell size of the perspective grid and hides the grid: Undo brings back the cell size and leaves
+/// the grid hidden.
+#[test]
+fn undo_of_a_batch_brings_back_a_grid_that_the_batch_also_hides() {
+    let mut s = session();
+    run(&mut s, "perspective.grid.preset", json!({"kind": 2}));
+    let grid = |s: &mut Session| {
+        let grid = run(s, "perspective.grid.get", json!({}))["grid"].clone();
+        (grid["cell"].as_f64().unwrap(), grid["visible"].as_bool().unwrap())
+    };
+    let ((cell, _), count) = (grid(&mut s), steps(&s));
+    let wider = json!({"command": "perspective.grid.set", "params": {"cell": cell + 10.0}});
+    let hide = json!({"command": "perspective.grid.show", "params": {"visible": false}});
+    run(&mut s, "command.batch", json!({"commands": [wider, hide]}));
+    assert_eq!((grid(&mut s), steps(&s)), ((cell + 10.0, false), (count.0 + 1, 0)));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((grid(&mut s), steps(&s)), ((cell, false), (count.0, 1)));
+}
+
+/// An undo scope taken back leaves the document, the selection and the undo steps it began with. The document counts a
+/// restore only when the scope gave out an object ID, which another object can take afterward.
+#[test]
+fn an_undo_scope_taken_back_leaves_what_it_began_with() {
+    let (mut s, square) = moved_square();
+    let (before, count) = (s.doc().unwrap().doc.clone(), steps(&s));
+    let other = json!({"x": 100, "y": 0, "width": 10, "height": 10});
+    for (command, params, counted) in [("object.move", json!({"dx": 3, "dy": 0}), 0), ("shape.rectangle", other, 1)] {
+        let restores = s.doc().unwrap().history_restores;
+        let scope = s.begin_undo_scope().unwrap();
+        run(&mut s, command, params);
+        assert!(!s.doc().unwrap().same_content(&before), "{command}");
+        assert!(s.take_back_undo_scope(scope), "{command}");
+        let st = s.doc().unwrap();
+        assert!(st.same_content(&before), "{command}");
+        assert_eq!(st.selection.objects[..], [square], "{command}");
+        assert_eq!(st.history_restores, restores + counted, "{command}");
+        assert_eq!(steps(&s), count, "{command}");
+    }
+}

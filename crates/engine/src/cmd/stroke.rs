@@ -8,8 +8,8 @@ use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, StrokeAlign, StrokeGradientMode,
-    StrokeLayer, TextObject, Unit, WidthProfile,
+    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, Document, LineCap, LineJoin, Node, NodeKind, SavedProfile, StrokeAlign,
+    StrokeGradientMode, StrokeLayer, TextObject, Unit, WidthProfile,
 };
 use vectorcraft_tools::builder::is_live_paint;
 
@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %] (1..1000, outside: an error), swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, saved steps counting a null ids or id as none; without item, a group's, layer's or blend's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
+            "{arrowScale?: [start %|null, end %|null] (1..1000, outside: an error; null: each stroke keeps its own scale at that end), swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, saved steps counting a null ids or id as none; without item, a group's, layer's or blend's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -669,6 +669,8 @@ impl Session {
     /// selected, the next object drawn's ([`Session::new_art_stroke`]), and so while the Live Paint
     /// Bucket is the active tool (the stroke it paints with). None without a document or the
     /// selection's stroke. Selected type paths show their active stroke row when it applies to every target, else their top stroke.
+    /// The art of graph designs drawn in graph series, which `stroke.set` leaves out, gives its stroke only when
+    /// nothing else is selected.
     pub fn shown_stroke(&self) -> Option<StrokeLayer> {
         let st = self.active()?;
         if self.tool_paints(true) {
@@ -684,13 +686,15 @@ impl Session {
         }
         let Some(first) = st.selection.objects.first() else { return Some(self.new_art_stroke()) };
         let first = st.doc.node(*first)?;
+        let is_design_art = |n: &Node| super::graph::is_design_art(&st.doc, n.id);
         // An active row belongs to the subject that draws the selected object.
-        if let Some(index) = self.appearance_item() {
+        if let Some(index) = self.edited_appearance_item() {
             let owner = self.first_appearance_subject().unwrap_or(first);
             if let Some(i) = owner.appearance.item_of_kind(Some(index), false) {
                 return owner.appearance.stroke_at(Some(i)).cloned();
             }
         }
+        let mut design_art = None;
         // A Live Paint group without edges shows the next selected object's stroke; any other object
         // without a painted object shows none. A face or edge selected with its Live Paint group counts
         // with the group, wherever it is in the selection.
@@ -699,14 +703,15 @@ impl Session {
             let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
             let mut nodes = vec![];
             edited_by_stroke_set(n, &mut nodes);
-            if let Some(n) = nodes.first() {
+            if let Some(n) = nodes.iter().find(|n| !is_design_art(n)) {
                 return node_stroke(n);
             }
-            if !is_live_paint(n) {
+            if nodes.is_empty() && !is_live_paint(n) && !is_design_art(n) {
                 return None;
             }
+            design_art = design_art.or(nodes.first().copied());
         }
-        None
+        design_art.and_then(node_stroke)
     }
 
     /// Returns the whole-object stroke behind the Stroke proxy ([`Session::proxy_source`]).
@@ -778,6 +783,38 @@ impl Session {
         self.edited_strokes(true)
             .and_then(|strokes| strokes.into_iter().collect::<Option<Vec<_>>>())
             .is_some_and(|strokes| strokes.iter().any(|s| s.profile.is_some()))
+    }
+
+    /// Does any of the strokes that `stroke.setAdvanced {flipProfile}` edits without `ids` or `item` have a width profile
+    /// that it can draw with? The width points of Uniform do not count, and neither does a profile on a stroke with a brush
+    /// that takes none ([`vectorcraft_brush::keeps_brush_size`]). The art of graph designs is left out, as the command
+    /// leaves it out.
+    ///
+    /// `None` when the command edits no stroke in the document: without a document, while the Live Paint Bucket is active
+    /// or no object is selected (the command then edits the next object's stroke), and with an object inside a symbol
+    /// instance selected. An empty layer targeted in the Layers panel counts only with an active stroke row.
+    pub fn can_flip_profile(&self) -> Option<bool> {
+        const C: &str = "stroke.setAdvanced";
+        let st = self.active().filter(|st| st.selected_symbol_part().is_none() && !self.tool_paints(true))?;
+        let strokes: Vec<Cow<'_, StrokeLayer>> = if st.selection.is_type_paths() {
+            self.edited_strokes(true).into_iter().flatten().flatten().collect()
+        } else {
+            let p = json!({});
+            let targets = item_target(self, &p, C).and_then(|item| {
+                let item = item.of_kind(self, false);
+                Ok((item, stroke_targets(self, &p, item)?))
+            });
+            // The command refuses the edit.
+            let Ok((item, (ids, skipped))) = targets else { return Some(false) };
+            if no_targets(&ids, &p) && !skipped {
+                return None;
+            }
+            let rows = self.stroke_rows(ids, item, C).into_iter().flatten();
+            rows.filter_map(|(n, row)| n.appearance.stroke_at(row)).map(Cow::Borrowed).collect()
+        };
+        // The library is read once, and only for a stroke that has both a profile and a brush.
+        let lib = std::cell::LazyCell::new(|| vectorcraft_brush::library(&st.doc));
+        Some(strokes.iter().any(|s| varied_profile(s).is_some() && (s.brush.is_none() || !vectorcraft_brush::keeps_brush_size(&lib, s))))
     }
 
     /// Returns which values the strokes that `stroke.set` edits do not share and whether they can align.
@@ -860,15 +897,21 @@ impl Session {
         }
         let p = json!({});
         let item = item_target(self, &p, C).ok()?.of_kind(self, false);
-        let ids = if item == ItemTarget::Top { own_stroke_or_leaves(self, &p).ok()? } else { item.targets(self, &p).ok()? };
-        let mut ids = super::appearance::drop_design_art_rows(self, ids, item, false, C).ok()?;
+        let mut ids = if item == ItemTarget::Top { own_stroke_or_leaves(self, &p).ok()? } else { item.targets(self, &p).ok()? };
         if item == ItemTarget::Top {
             ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
         }
+        self.stroke_rows(ids, item, C)
+    }
+
+    /// Each of `ids` with the stroke row that `cmd` edits there for `item`, without the art of graph designs.
+    fn stroke_rows(&self, ids: Vec<vectorcraft_doc::NodeId>, item: ItemTarget, cmd: &str) -> Option<Vec<(&Node, Option<usize>)>> {
+        let doc = &self.active()?.doc;
+        let ids = super::appearance::drop_design_art_rows(self, ids, item, false, cmd).ok()?;
         let mut targets = vec![];
         for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
-            let n = st.doc.node(*id)?;
-            let row = each?.resolve(&n.appearance, false, C).ok()?;
+            let n = doc.node(*id)?;
+            let row = each?.resolve(&n.appearance, false, cmd).ok()?;
             targets.push((n, row));
         }
         Some(targets)
@@ -879,7 +922,8 @@ impl DocState {
     /// Which Stroke panel values the selected objects' strokes (type: every run's) don't share,
     /// and whether Align Stroke applies to them (no open path among them). With an object of a
     /// dynamic symbol instance selected ([`DocState::selected_symbol_part`]), that object alone is
-    /// read. Selected type paths read their own top strokes and path closure. One walk of the
+    /// read. Selected type paths read their own top strokes and path closure. The art of graph designs
+    /// drawn in graph series counts only when nothing else is selected. One walk of the
     /// selection, so callers that ask every frame cache it by revision. Use [`Session::stroke_mixed`]
     /// to include the session's active type path stroke row.
     pub fn stroke_mixed(&self) -> StrokeMixed {
@@ -902,7 +946,7 @@ impl DocState {
         }
         let read = if proxy { proxy_strokes } else { edited_by_stroke_set };
         let part = self.selected_symbol_part();
-        let mut nodes = vec![];
+        let (mut nodes, mut only_design_art) = (vec![], false);
         let type_paths = self.selection.is_type_paths();
         let item = if type_paths { item } else { None };
         let shapes: Vec<Node> =
@@ -922,6 +966,9 @@ impl DocState {
                     read(owner, &mut nodes);
                 }
             }
+            if !proxy {
+                (nodes, only_design_art) = without_design_art(&self.doc, nodes);
+            }
         }
         let mut strokes = vec![];
         let mut can_align = true;
@@ -938,11 +985,27 @@ impl DocState {
                 }
             }
         }
-        compare_strokes(&strokes, can_align)
+        let mixed = compare_strokes(&strokes, can_align);
+        // No command changes an arrowhead of that art.
+        if only_design_art { StrokeMixed { has_arrowhead: (false, false), ..mixed } } else { mixed }
     }
 }
 
-/// Which values `strokes` do not share, with `can_align` for whether Align Stroke applies to them.
+/// The width profile of `st`, `None` also for width points that make the plain Uniform stroke.
+fn varied_profile(st: &StrokeLayer) -> Option<&WidthProfile> {
+    st.profile.as_ref().filter(|p| p.preset_id() != Some("uniform"))
+}
+
+/// `nodes` without the art of graph designs drawn in graph series, which `stroke.set` leaves out; all of them, with
+/// `true`, when they are all such art.
+fn without_design_art<'a>(d: &Document, nodes: Vec<&'a Node>) -> (Vec<&'a Node>, bool) {
+    let mut counts = super::graph::SeriesCounts::default();
+    let kept: Vec<&Node> = nodes.iter().copied().filter(|n| !d.is_graph_design_art_with(n.id, |group| counts.is_group(d, group))).collect();
+    if kept.is_empty() { (nodes, true) } else { (kept, false) }
+}
+
+/// Which values `strokes` do not share and at which ends any of them has an arrowhead, with `can_align` for whether
+/// Align Stroke applies to them.
 fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
     let Some((first, rest)) = strokes.split_first() else { return StrokeMixed { can_align, ..Default::default() } };
     let differs = |same: fn(&StrokeLayer, &StrokeLayer) -> bool| rest.iter().any(|s| !same(first, s));
@@ -953,6 +1016,12 @@ fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
         miter_limit: differs(|a, b| a.miter_limit == b.miter_limit),
         align: differs(|a, b| a.align == b.align),
         dash: differs(|a, b| a.dash == b.dash),
+        start_arrow: differs(|a, b| a.start_arrow == b.start_arrow),
+        end_arrow: differs(|a, b| a.end_arrow == b.end_arrow),
+        has_arrowhead: (strokes.iter().any(|s| s.start_arrow.is_some()), strokes.iter().any(|s| s.end_arrow.is_some())),
+        arrow_scale: (differs(|a, b| a.arrow_scale.0 == b.arrow_scale.0), differs(|a, b| a.arrow_scale.1 == b.arrow_scale.1)),
+        arrow_align: differs(|a, b| a.arrow_align == b.arrow_align),
+        profile: differs(|a, b| varied_profile(a) == varied_profile(b)),
         can_align,
     }
 }
@@ -1004,8 +1073,12 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => {
             let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(C, "arrowScale must be [start, end]"))?;
-            let f = |i: usize| in_range(a[i].as_f64().ok_or_else(|| bad(C, "bad arrowScale"))?, "arrowScale", ARROW_SCALES, C);
-            Some((f(0)?, f(1)?))
+            let f = |i: usize| match &a[i] {
+                Value::Null => Ok(None),
+                v => in_range(v.as_f64().ok_or_else(|| bad(C, "bad arrowScale"))?, "arrowScale", ARROW_SCALES, C).map(Some),
+            };
+            let ends = (f(0)?, f(1)?);
+            (ends != (None, None)).then_some(ends)
         }
     };
     let flip = match text_param(p, "flipProfile", C)? {
@@ -1035,8 +1108,8 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, C)?.of_kind(s, false);
     let arrows_and_profile = |st: &mut StrokeLayer| {
-        if let Some(sc) = scale {
-            st.arrow_scale = sc;
+        if let Some((start, end)) = scale {
+            st.arrow_scale = (start.unwrap_or(st.arrow_scale.0), end.unwrap_or(st.arrow_scale.1));
         }
         if swap {
             std::mem::swap(&mut st.start_arrow, &mut st.end_arrow);

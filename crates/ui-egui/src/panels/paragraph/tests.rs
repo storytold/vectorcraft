@@ -86,6 +86,36 @@ fn a_scrub_over_a_threaded_frames_end_sets_each_value_on_every_paragraph_of_the_
     }
 }
 
+/// A canceled scrub of a Paragraph row leaves the characters typed on the canvas before it, as their one undo step, in
+/// one frame and in a threaded story.
+#[test]
+fn a_canceled_paragraph_scrub_keeps_the_typing_before_it() {
+    let space = ParagraphChange::SpaceBefore;
+    for threaded in [false, true] {
+        let (mut app, a) = if threaded {
+            let (app, a, _) = two_frames("ab\ncd", 60);
+            (app, a)
+        } else {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 600, "height": 300})).unwrap();
+            let a = app.run("text.create", json!({"x": 10, "y": 40, "text": "ab\ncd", "size": 12})).unwrap()["id"].as_u64().unwrap();
+            (app, a)
+        };
+        edit_range(&mut app, a, 2, 2);
+        let undo = app.session.active().unwrap().history.undo.len();
+        app.session.tool_text("ef", vectorcraft_engine::ViewInfo::default()).unwrap();
+        assert_eq!(app.session.tool_options()["typing"], json!(true));
+        apply_paragraph_event(&mut app, &EditEvent::begin(scrub(), Mixed::Same(space(0.0)), "Paragraph".into(), None));
+        apply_paragraph_event(&mut app, &EditEvent::update(scrub(), space(5.0)));
+        assert_eq!(frame(&app, a).para_at(0).space_before, 5.0, "threaded {threaded}: while it runs");
+        let reason = craft::behavior::CancelReason::Escape;
+        apply_paragraph_event(&mut app, &EditEvent::cancel(scrub(), reason, None));
+        assert_eq!(frame(&app, a).para_at(0).space_before, 0.0, "threaded {threaded}");
+        assert_eq!(frame(&app, a).plain_text(), "abef\ncd", "threaded {threaded}: the typing stays");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "threaded {threaded}: the typing is the one step");
+    }
+}
+
 /// An indent or a space past the largest that `text.setFormat` takes is sent as the largest.
 #[test]
 fn a_length_past_the_limit_is_set_to_the_limit() {
@@ -533,6 +563,102 @@ fn mojikumi_menu_offers_and_sets_every_predefined_set() {
     reset_panel(&mut app).unwrap();
     assert_eq!(shared_para(&app, |p| p.mojikumi), Some(Mojikumi::LineEndHalf), "Reset Panel");
     assert_eq!(shared_para(&app, ParaStyle::mojikumi_roman_spacing), Some((250, 250)), "Reset Panel restores preset spacing");
+}
+
+/// The fields for the space beside Latin text are blank while the selected paragraphs differ. A percentage typed there
+/// and deleted again gives each paragraph its own back, the field left blank adds no undo step, and the next number sets
+/// both paragraphs in one.
+#[test]
+fn a_cleared_latin_spacing_gives_each_paragraph_its_own_back() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, id) = editing_text("Ab\nCd");
+    for (at, percent) in [(0, 10), (3, 40)] {
+        let spacing = json!({"id": id, "start": at, "end": at, "mojikumiBeforeRoman": percent, "mojikumiAfterRoman": percent});
+        app.run("text.setFormat", spacing).unwrap();
+    }
+    app.session.set_tool_option("selectAll", &json!(true));
+    let steps = |p: &Panel| p.app().session.active().unwrap().history.undo.len();
+    let mut p = Panel::new(app, mojikumi_roman_rows);
+    // The space before and after Latin text of each paragraph, in tenths of a percent.
+    let spaces = |p: &Panel| {
+        let mut all = Vec::new();
+        visit_paragraphs(&p.app(), |para| {
+            all.push(para.mojikumi_roman_spacing());
+            true
+        });
+        all
+    };
+    let type_over = |p: &mut Panel, text: &str| {
+        p.key(Key::A, Modifiers::COMMAND);
+        if text.is_empty() {
+            p.key(Key::Backspace, Modifiers::NONE);
+        } else {
+            p.type_text(text);
+        }
+    };
+    let own = vec![(100, 100), (400, 400)];
+    let undo = steps(&p);
+    for (label, typed, next) in [
+        (tl!("Before Latin Text"), [(300, 100), (300, 400)], [(200, 100), (200, 400)]),
+        (tl!("After Latin Text"), [(100, 300), (400, 300)], [(100, 200), (400, 200)]),
+    ] {
+        p.focus_role(label, Role::SPIN_BUTTON);
+        type_over(&mut p, "30");
+        assert_eq!(spaces(&p), typed, "{label}: typed");
+        type_over(&mut p, "");
+        assert_eq!(spaces(&p), own, "{label}: cleared");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((spaces(&p), steps(&p)), (own.clone(), undo), "{label}: left blank");
+
+        p.focus_role(label, Role::SPIN_BUTTON);
+        for text in ["30", "", "20"] {
+            type_over(&mut p, text);
+        }
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(spaces(&p), next, "{label}: the next number");
+        assert_eq!(steps(&p), undo + 1, "{label}: it is one undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(spaces(&p), own, "{label}: one undo takes it back");
+        p.app().session.set_tool_option("selectAll", &json!(true));
+        p.frame();
+    }
+}
+
+/// Paragraphs that take the space beside Latin text from their Mojikumi preset take it from there again once a
+/// percentage typed for them is deleted, and a field left blank adds no undo step.
+#[test]
+fn a_cleared_latin_spacing_goes_back_to_the_preset() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, _) = editing_text("Ab\nCd");
+    app.session.set_tool_option("selectAll", &json!(true));
+    let steps = |p: &Panel| p.app().session.active().unwrap().history.undo.len();
+    let mut p = Panel::new(app, mojikumi_roman_rows);
+    // The space each paragraph sets itself, in tenths of a percent.
+    let set = |p: &Panel| {
+        let mut all = Vec::new();
+        visit_paragraphs(&p.app(), |para| {
+            all.push((para.mojikumi_before_roman, para.mojikumi_after_roman));
+            true
+        });
+        all
+    };
+    let undo = steps(&p);
+    for (label, typed) in [(tl!("Before Latin Text"), (Some(300), None)), (tl!("After Latin Text"), (None, Some(300)))] {
+        assert_eq!(set(&p), [(None, None); 2], "{label}: both take the preset's");
+        p.focus_role(label, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        assert_eq!(set(&p), [typed; 2], "{label}: typed");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.key(Key::Backspace, Modifiers::NONE);
+        assert_eq!(set(&p), [(None, None); 2], "{label}: cleared");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!((set(&p), steps(&p)), (vec![(None, None); 2], undo), "{label}: left blank");
+    }
 }
 
 /// The three presets that space the characters inside a line follow YakumonoZenkaku in the Paragraph
