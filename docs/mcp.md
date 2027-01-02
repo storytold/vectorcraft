@@ -7924,9 +7924,10 @@ through `$`:
   and stroke as any clipping path does, and replaces a path that clipped the group before. On a path directly in a
   layer, `true` changes no art. The script keeps the value until the path clips a group or a layer, or until this run of
   the script ends. The next run starts without it. Once the path is in a group, `clipped = true` on the group clips by
-  it, and so does assigning `true` to the path again, although `clipping` already reads `true`. Assigning `false` to the
-  path that clips a group or a layer releases that clipping mask. In every other case, assigning the value that the path
-  already has runs no command. `true` throws an error on a guide, on a path inside a compound path (where changing
+  it, and so does assigning `true` to the path again, although `clipping` already reads `true`. When the group has more
+  than one such path, `clipped = true` clips by the topmost of them. On a group that is clipped already, `clipped = true`
+  changes nothing, so the group keeps its clipping path. Assigning `false` to the path that clips a group or a layer
+  releases that clipping mask. In every other case, assigning the value that the path already has runs no command. `true` throws an error on a guide, on a path inside a compound path (where changing
   clipping is not available yet), on a path directly inside any other object that a path cannot clip, such as a graph
   or a live trace, or on a path in a group that refuses `clipped = true`. A path that is hidden, locked or on a
   locked artboard throws `Cannot edit`. The page documents the property alone. VectorCraft defines how each value

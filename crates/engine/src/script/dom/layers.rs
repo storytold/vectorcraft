@@ -30,7 +30,8 @@
 //! - `clipped = true` makes the group's topmost object, which must be a path, a compound path or
 //!   type, its clipping path, as the Layers panel's clipping mask button does; `false` releases it.
 //!   A path whose `clipping` the run set to true before the path was in a group goes to the top of
-//!   the group and is the clipping path.
+//!   the group and is the clipping path. Of several such paths, the topmost one is. A group that is
+//!   clipped already keeps its clipping path.
 //! - A layer's `color` is an `RGBColor` object with values from 0 to 255.
 //! - `CompoundPathItems.add()` makes an empty compound path. The first path a script moves into it
 //!   gives it its paint, as Make Compound Path takes the paint of a path it joins.

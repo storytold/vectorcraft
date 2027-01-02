@@ -3386,6 +3386,20 @@ fn a_path_set_to_clip_before_it_is_in_a_group_clips_that_group() {
     let e = failure(&mut s, &format!("{moved} mask.locked = true; g.clipped = true;"));
     assert!(e.contains(&format!("its clipping path {} is hidden or locked", b.0)), "{e}");
     assert_eq!(art(&s), before);
+
+    // Of two such paths in a group, the topmost one clips it, and a group that is clipped already keeps it.
+    let (mut s, a, b) = doc();
+    let c = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, art = d.pathItems[0], upper = d.pathItems[1], lower = d.pathItems[2], g = d.groupItems.add();\
+         lower.clipping = true; upper.clipping = true; art.move(g, ElementPlacement.PLACEATBEGINNING);\
+         upper.move(g, ElementPlacement.PLACEATEND); lower.move(g, ElementPlacement.PLACEATEND);\
+         for (var i = 0; i < 2; i++) { g.clipped = true; vc.log([g.clipped, g.pathItems[0] === upper, g.pathItems[2] === lower]); }",
+    );
+    assert_eq!(out, [json!([true, true, true]), json!([true, true, true])]);
+    let group = s.active().unwrap().doc.parent_of(a).unwrap();
+    assert_eq!(members_and_clip(&s, group), (vec![b, c, a], Some(a)));
 }
 
 /// A path whose `clipping` the run set before a command made it the clipping path of its group has `clipping` false once the
