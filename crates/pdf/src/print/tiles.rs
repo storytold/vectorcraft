@@ -184,14 +184,13 @@ fn rows(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
 
 /// The patterns that `n` itself draws with: those of its shown rows and its characters, and, where it is a symbol
 /// instance, those of the shown rows of the shown objects in the art of its symbol that its overrides change. `symbol`
-/// finds that art. A stroke without weight draws nothing.
+/// finds that art.
 pub(super) fn drawn_patterns<'a>(n: &Node, symbol: impl FnOnce(&str) -> Option<&'a Node>) -> BTreeSet<String> {
     fn add(n: &Node, names: &mut BTreeSet<String>) {
         let runs = if let NodeKind::Text(t) = &n.kind { t.runs.as_slice() } else { &[] };
         let characters = runs.iter().flat_map(|r| [Some(&r.style.fill), r.style.has_stroke().then_some(&r.style.stroke)]).flatten();
         let extras = [&n.extras().colorize, &n.extras().repeater_color].into_iter().filter_map(|p| p.as_deref());
-        let draws = |i: &&AppearanceItem| i.visible() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
-        for paint in rows(n).filter(draws).map(AppearanceItem::paint).chain(characters).chain(extras) {
+        for paint in rows(n).filter(|i| i.visible()).map(AppearanceItem::paint).chain(characters).chain(extras) {
             if let Paint::Pattern { pattern, .. } = paint {
                 names.insert(pattern.clone());
             }
@@ -590,16 +589,16 @@ mod tests {
         assert_eq!(drawn(true, true, false), [""; 0]);
     }
 
-    /// A hidden row and a stroke without weight draw with no pattern.
+    /// An object draws with no pattern of a hidden row.
     #[test]
-    fn an_object_draws_with_the_patterns_of_shown_rows_with_weight() {
+    fn an_object_draws_with_the_patterns_of_shown_rows() {
         let tiles = |name: &str| Paint::Pattern { pattern: name.into(), xf: Default::default() };
-        for (shown, width, drawn) in [(true, 1.0, vec!["Fill", "Stroke"]), (true, 0.0, vec!["Fill"]), (false, 1.0, vec!["Stroke"])] {
+        for (shown, drawn) in [(true, vec!["Fill", "Stroke"]), (false, vec!["Stroke"])] {
             let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
-            let mut path = Node::path(NodeId(1), square, Appearance::basic(tiles("Fill"), tiles("Stroke"), width));
+            let mut path = Node::path(NodeId(1), square, Appearance::basic(tiles("Fill"), tiles("Stroke"), 1.0));
             path.appearance.fill_mut().unwrap().visible = shown;
             let names: Vec<_> = drawn_patterns(&path, |_| None).into_iter().collect();
-            assert_eq!(names, drawn, "fill shown: {shown}, weight {width}");
+            assert_eq!(names, drawn, "fill shown: {shown}");
         }
     }
 
