@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
+use vectorcraft_brush::stored_art::StoredArt;
 use vectorcraft_doc::text::{COMPOSITE_FONTS_MAX, COMPOSITE_NAME_MAX};
 use vectorcraft_doc::{CharClass, CompositeFont, Document, Node, NodeKind};
 use vectorcraft_engine_base::{Result, bad};
@@ -326,7 +327,8 @@ thread_local! {
 }
 
 /// Change text in layers, symbols, graph designs, pattern tiles, saved pattern tiles restored by
-/// Cancel, and brush art, including opacity masks in those trees.
+/// Cancel, and brush art, including opacity masks in those trees. Library entries whose art keeps its
+/// text stay as they are stored, also those that do not read as a brush.
 pub fn each_text_mut(d: &mut Document, f: &mut impl FnMut(&mut vectorcraft_doc::TextObject) -> Result<()>) -> Result<()> {
     each_node_with_text_mut(d, &mut |n| match &mut n.kind {
         NodeKind::Text(t) => f(t),
@@ -371,13 +373,5 @@ pub fn each_node_with_text_mut(d: &mut Document, f: &mut impl FnMut(&mut Node) -
             visit(std::sync::Arc::make_mut(root), f)?;
         }
     }
-    let mut brushes = vectorcraft_brush::library(d);
-    let original_brushes = brushes.clone();
-    for art in brushes.iter_mut().flat_map(|b| b.art_mut()) {
-        visit(art, f)?;
-    }
-    if brushes != original_brushes {
-        vectorcraft_brush::store(d, &brushes);
-    }
-    Ok(())
+    StoredArt::read_all(d).edit(d, |_, _, root| if has_text(root) { visit(Arc::make_mut(root), f) } else { Ok(()) })
 }

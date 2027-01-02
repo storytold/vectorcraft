@@ -871,8 +871,9 @@ fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
     Some(out)
 }
 
-/// The art of the pattern brush tile `tile` that is bent along a path: its paths, compound paths and the
-/// groups of them, with their opacity masks. `None` when nothing in the tile is bent.
+/// The art of `tile`, the art of an art brush or a tile of a pattern brush, that is bent along a path: its
+/// paths, compound paths and the groups of them, with their opacity masks. `None` when nothing in the tile is
+/// bent.
 pub(crate) fn tile_art(tile: &Node) -> Option<Node> {
     prepared(tile, 1.0, MaskScope::default(), false)
 }

@@ -358,7 +358,7 @@ fn recolor_solids(n: &mut Node, adjust: &dyn Fn(&Color) -> Option<Color>) {
 }
 
 /// Strip the brushes from every stroke under `n`, its masks' art included.
-fn strip_brushes(n: &mut Node) {
+pub(crate) fn strip_brushes(n: &mut Node) {
     for it in crate::brush_paint_items(n) {
         if let AppearanceItem::Stroke(s) = it {
             s.brush = None;
