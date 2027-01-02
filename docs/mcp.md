@@ -5160,8 +5160,8 @@ CSS palette export skips contour swatches.
 `paint.editGradient {kind: "freeform"}` places four or more colour points inside each selected
 object (coloured along the stops; `mode: "points"|"lines"` is the Draw toggle). `paint.freeform.get` lists the points
 (document coordinates), lines and the selected point; `paint.freeform.addPoint {at, color?, opacity?, spread?,
-line?, from?, fromAt?, lineIndex?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`,
-`connectPoints {from?, to, fromAt?, toAt?, prevAt?, line?}`,
+line?, from?, fromAt?, lineIndex?, newLine?}`, `setPoint {index?, …}`, `deletePoint {index?}`, `addLine {points}`,
+`connectPoints {from?, to, fromAt?, toAt?, prevAt?, line?, newLine?}`,
 `splitLine {line, segment, t?}` and `selectPoint {index|null}` edit them (`index` defaults to the selected
 point; each edit is one undo step). After adding a point to several gradients with different point counts, an
 edit without `index` takes each gradient's newly added point. An explicit numeric index keeps its literal meaning.
@@ -5174,7 +5174,9 @@ several runs, or a point added to several gradients, uses each gradient's own in
 error is returned when only one of them is given, when no edited gradient has both points, or when `line` is not a
 line of a gradient; a refused call changes no gradient and selects no point. `prevAt` gives the neighbor of `from`
 on the active line in document coordinates so each gradient can continue that line instead of another line at
-`from`. `from` defaults to the selected point. The returned `line` is a line that changed. `addPoint` with `line: true` joins the
+`from`. `newLine: true` starts a new line from `from` instead of extending a line there; it cannot be used with
+`line` or `prevAt` on `connectPoints`, or with `lineIndex` or `prevAt` on `addPoint` with `line: true`.
+`from` defaults to the selected point. The returned `line` is a line that changed. `addPoint` with `line: true` joins the
 new point to `from`, or else to the selected point, on
 `lineIndex` when given, else on the line ending or starting there; without `from`, `fromAt` or a selected point,
 `line: true` is an error (a saved step recorded before this check, with no `lineIndex`, adds the point without

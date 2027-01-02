@@ -853,6 +853,13 @@ impl GradientTool {
     }
 }
 
+impl GradientTool {
+    /// Is a held press on a point or the art waiting to join the open line?
+    fn holds_line_press(&self) -> bool {
+        self.lines.open && self.free.as_ref().is_some_and(freeform::Gesture::may_join)
+    }
+}
+
 impl Tool for GradientTool {
     fn id(&self) -> &'static str {
         "gradient"
@@ -983,6 +990,9 @@ impl Tool for GradientTool {
     }
 
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
+        if key == ToolKey::Escape && self.holds_line_press() {
+            return true;
+        }
         if let Some(a) = FreeformAnnotator::of(cx) {
             return freeform::claims_key(cx, &a, &self.lines, key);
         }
@@ -1088,6 +1098,10 @@ impl Tool for GradientTool {
     }
 
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
+        if key == ToolKey::Escape && self.holds_line_press() {
+            self.lines.close();
+            return vec![];
+        }
         if key == ToolKey::Escape && self.busy() {
             self.gesture = None;
             self.snap.clear();
