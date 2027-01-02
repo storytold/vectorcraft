@@ -182,8 +182,17 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
 
 /// The art of placed document `p`, which `n` shows in `doc`, with its effects live and as large as the canvas
 /// draws them under the placement ([`live_art`]). The effects of `n` are left out. Empty when the file isn't read.
-pub fn placed_art_as_drawn(doc: &Document, n: &Node, p: &PlacedDocument) -> Vec<Node> {
-    p.art_placed_by(n, Some(doc), &|file| live_art(Some(doc), file))
+/// The copies of the plain grids in the art come off `copies`; `None` when they are more than it has left.
+pub fn placed_art_as_drawn(doc: &Document, n: &Node, p: &PlacedDocument, copies: &Cell<usize>) -> Option<Vec<Node>> {
+    let refused = Cell::new(false);
+    let take = |count: usize| {
+        let left = copies.get().checked_sub(count);
+        copies.set(left.unwrap_or(0));
+        refused.set(refused.get() || left.is_none());
+        left.is_some()
+    };
+    let art = p.art_placed_by(n, Some(doc), &|file| live_art(Some(doc), file), &take);
+    (!refused.get()).then_some(art)
 }
 
 /// Places `n`, art read from a file, by `xf` as objects that a document keeps, with their effects as the

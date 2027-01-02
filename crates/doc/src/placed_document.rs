@@ -163,9 +163,10 @@ impl PlacedDocument {
         self.art_in_budget(n, doc, None, None).into_iter().collect()
     }
 
-    /// [`Self::art_in`], where the art that `place` gives stands for the file's art as placed.
-    pub fn art_placed_by(&self, n: &Node, doc: Option<&Document>, place: FileArtHook) -> Vec<Node> {
-        self.art_in_budget(n, doc, None, Some(place)).into_iter().collect()
+    /// [`Self::art_in`], where the art that `place` gives stands for the file's art as placed. `copies` is asked
+    /// before the copies of a plain grid in it are made; a grid that it refuses stays a grid.
+    pub fn art_placed_by(&self, n: &Node, doc: Option<&Document>, place: FileArtHook, copies: &dyn Fn(usize) -> bool) -> Vec<Node> {
+        self.art_within(n, doc, None, Some(place), Some(copies)).into_iter().collect()
     }
 
     /// Reserve the read artwork before copying and transforming it for live expansion. Art that
@@ -177,6 +178,18 @@ impl PlacedDocument {
         doc: Option<&Document>,
         reserve: Option<&dyn Fn(usize) -> bool>,
         place: Option<FileArtHook>,
+    ) -> Option<Node> {
+        self.art_within(n, doc, reserve, place, reserve)
+    }
+
+    /// [`Self::art_in_budget`], where `copies` reserves the copies of the plain grids in the art.
+    fn art_within(
+        &self,
+        n: &Node,
+        doc: Option<&Document>,
+        reserve: Option<&dyn Fn(usize) -> bool>,
+        place: Option<FileArtHook>,
+        copies: Option<&dyn Fn(usize) -> bool>,
     ) -> Option<Node> {
         if crossed() {
             return reserve.is_none_or(|charge| charge(2)).then(|| self.crossed_art(n));
@@ -193,8 +206,19 @@ impl PlacedDocument {
         let prefix = read_prefix(doc, &self.key, &read);
         let baked = baked.map(|b| b.art.as_ref());
         let brushes = brush_names(doc, &self.key, scoped_brushes);
-        let file =
-            FileArt { placed: self, shown_by: n, read: &read, xf, around, baked, brushes, unsliced, prefix: &prefix, live: place.is_some(), reserve };
+        let file = FileArt {
+            placed: self,
+            shown_by: n,
+            read: &read,
+            xf,
+            around,
+            baked,
+            brushes,
+            unsliced,
+            prefix: &prefix,
+            live: place.is_some(),
+            reserve: copies,
+        };
         if reserve.is_some_and(|charge| !charge(file.source().count_with_masks())) {
             return None;
         }
@@ -6330,6 +6354,20 @@ pub(crate) mod tests {
                     origins.extend(n.path_data().filter(|_| draws).and_then(|p| p.bounds()).map(|b| (b.x0, b.y0)));
                 });
                 assert_eq!(origins, [(columns[0], 25.0), (columns[1], 25.0), (columns[0], 42.0), (columns[1], 42.0)]);
+
+                // Art to measure asks for the room of the copies, and keeps a grid that gets none.
+                let n = Node::new(NodeId(60), NodeKind::PlacedDocument(Box::new(placed.clone())));
+                let asked = Cell::new(0);
+                for room in [true, false] {
+                    asked.set(0);
+                    let copies = |count: usize| {
+                        asked.set(asked.get() + count);
+                        room
+                    };
+                    let art = placed.art_placed_by(&n, Some(&host), hook, &copies);
+                    let kept = matches!(art[0].children().unwrap()[1].kind, NodeKind::Repeat(_));
+                    assert_eq!((kept, asked.get() > 0), (!room, true), "room for the copies: {room}");
+                }
             }
         }
         assert!(matches!(place(&placed, None).children().unwrap()[1].kind, NodeKind::Repeat(_)));

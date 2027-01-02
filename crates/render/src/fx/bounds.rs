@@ -71,6 +71,8 @@ struct SymbolExtent {
 
 struct OutputWork {
     remaining: std::cell::Cell<usize>,
+    /// How many copies the plain grids in placed files can still make to be measured.
+    copies: std::cell::Cell<usize>,
     depth: std::cell::Cell<usize>,
     placed_prefix: std::cell::RefCell<String>,
     placed: std::cell::RefCell<std::collections::HashMap<PlacedExtentKey, PlacedExtent>>,
@@ -91,6 +93,7 @@ impl OutputWork {
     fn new(remaining: usize) -> Self {
         Self {
             remaining: std::cell::Cell::new(remaining),
+            copies: std::cell::Cell::new(vectorcraft_doc::live::max_generated()),
             depth: std::cell::Cell::new(0),
             placed_prefix: Default::default(),
             placed: Default::default(),
@@ -2791,8 +2794,11 @@ fn measured_cull_bounds_in(
             // Placed files can repeat nested placements as symbol definitions can.
             let Some(left) = work.remaining.get().checked_sub(1) else { return cull_bounds_in(symbols, n, after_reshape, brush, false, work) };
             work.remaining.set(left);
-            // The effects in the file's art reach as far as the placement scales them.
-            let source = effects::placed_art_as_drawn(symbols.document(), n, p);
+            // The effects in the file's art reach as far as the placement scales them. Past the limit for the
+            // copies of its grids, the extent of the file's art stands for them.
+            let Some(source) = effects::placed_art_as_drawn(symbols.document(), n, p, &work.copies) else {
+                return placed_fallback_bounds(symbols, n, p, after_reshape, brush, work);
+            };
             if source.is_empty() {
                 cull_bounds_in(symbols, n, after_reshape, brush, false, work)
             } else if has_object_fx(n) {
@@ -6038,6 +6044,50 @@ mod tests {
         assert_eq!([eight, again], [none, none]);
         assert!(eight.width() > nine.width() + 1.0, "the room is enlarged with the image: {eight:?}, {nine:?}");
         assert_eq!(work.placed.borrow().len(), 3);
+    }
+
+    /// The plain grids of placed files share one limit for the copies that measuring makes of them. A placement
+    /// past it is measured by the box and the extent of its file, which hold what it draws.
+    #[test]
+    fn the_copies_of_placed_grids_are_measured_within_one_limit() {
+        let page = Rect::new(0.0, 0.0, 120.0, 100.0);
+        let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let look = Appearance::basic(black, vectorcraft_color::Paint::None, 0.0);
+        let tile = Node::path(NodeId(1), shapes::rectangle(Rect::new(25.0, 25.0, 47.0, 34.0)), look);
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(tile)], 12.0, 8.0);
+        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (2, 2);
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("grid-copies.vectorcraft"),
+            key: "grid-copies".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 120.0,
+            height: 100.0,
+            xf: Affine::translate((160.0, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0),
+            placement: Default::default(),
+        };
+        let mut doc = Document::new(400.0, 400.0);
+        let art = Node::new(NodeId(2), NodeKind::Repeat(grid));
+        doc.keep_placed_read(&placed, Arc::new(b"grid copies".to_vec()), (Document::new(120.0, 100.0), art, page));
+        let _reads = doc.use_prepared_placed_reads();
+        let symbols = doc.symbol_boxes();
+        let n = Node::new(NodeId(3), NodeKind::PlacedDocument(Box::new(placed)));
+        let measured = |work: &OutputWork| cull_bounds_in(&symbols, &n, true, false, true, work).expect("the grid is drawn");
+
+        // Reflected, the copies lie at x 79 to 135.
+        let work = OutputWork::new(OUTPUT_PLACEMENTS);
+        let room = work.copies.get();
+        let drawn = measured(&work);
+        assert!((drawn.x0 - 79.0).abs() < 1.0 && (drawn.x1 - 135.0).abs() < 1.0, "{drawn:?}");
+        let taken = room - work.copies.get();
+        assert!(taken > 0, "the copies come off the limit");
+
+        work.copies.set(2 * taken - 1);
+        assert_eq!(measured(&work), drawn, "the first placement has room");
+        let past = measured(&work);
+        assert_eq!((past.union(drawn), work.copies.get()), (past, 0), "the second has none: {past:?}");
+        assert!(past.width() > 110.0, "its box is measured: {past:?}");
     }
 
     /// The box of what a live object draws takes in the art that a layer in it whose Preview is off
