@@ -265,12 +265,18 @@ pub(crate) fn outline_shows_direction(s: &StrokeLayer) -> bool {
     s.dash.is_some() || s.start_arrow.is_some() || s.end_arrow.is_some() || s.profile.is_some()
 }
 
-/// Do the effects `later` than a Transform effect take the copies that it puts on one path as one area?
-/// `Some(true)` with an Offset Path. `Some(false)` with an Outline Stroke before it, or without one, that draws
-/// `stroke` along each copy when its outline shows which way the copy runs ([`outline_shows_direction`]).
-/// `None` with neither.
-pub(crate) fn joins_area<'a>(later: impl IntoIterator<Item = &'a Effect>, stroke: Option<&StrokeLayer>) -> Option<bool> {
-    let along = stroke.is_some_and(outline_shows_direction);
+/// Does Outline Stroke need each copy on a path that `rule` fills as it is, to draw `stroke` along it? It does
+/// when the outline shows which way the copy runs ([`outline_shows_direction`]). Copies that fill by the even-odd
+/// rule are put together as one outline ([`Copied`]), without the lines inside it, so there it does for any stroke.
+pub(crate) fn outlines_each(stroke: Option<&StrokeLayer>, rule: FillRule) -> bool {
+    stroke.is_some_and(|s| rule == FillRule::EvenOdd || outline_shows_direction(s))
+}
+
+/// Do the effects `later` than a Transform effect take the copies that it puts on one path, which `rule` fills,
+/// as one area? `Some(true)` with an Offset Path. `Some(false)` with an Outline Stroke before it, or without one,
+/// that draws `stroke` along each copy ([`outlines_each`]). `None` with neither.
+pub(crate) fn joins_area<'a>(later: impl IntoIterator<Item = &'a Effect>, stroke: Option<&StrokeLayer>, rule: FillRule) -> Option<bool> {
+    let along = outlines_each(stroke, rule);
     later.into_iter().find_map(|e| if along && crate::reshape::makes_outline(e) { Some(false) } else { crate::offset::offsets([e]).then_some(true) })
 }
 
@@ -294,7 +300,7 @@ fn fills_copies_together(ctx: &GeomContext) -> bool {
     let clips = ctx.source.is_some_and(Node::is_clipping_path);
     // No effects of fills and strokes come between: these are such effects, none draws, or the path is taken without them.
     let groups_next = region || ctx.item.is_some() || ctx.appearance.is_none_or(|a| !a.items.iter().any(crate::draws));
-    if groups_next && let Some(joined) = LaterGroups::joined(ctx.stroke).or_else(|| (region && clips).then_some(true)) {
+    if groups_next && let Some(joined) = LaterGroups::joined(ctx.stroke, ctx.rule).or_else(|| (region && clips).then_some(true)) {
         return joined;
     }
     let Some(appearance) = ctx.appearance else { return false };
@@ -324,20 +330,24 @@ fn fills_copies_together(ctx: &GeomContext) -> bool {
 /// those of the groups around the object.
 fn item_joins(ctx: &GeomContext, item: &AppearanceItem) -> Option<bool> {
     let stroke = if let AppearanceItem::Stroke(s) = item { Some(s) } else { ctx.stroke };
-    joins_area(item.effects(), stroke).or_else(|| crate::raster::LaterGroups::joined(stroke))
+    joins_area(item.effects(), stroke, ctx.rule).or_else(|| crate::raster::LaterGroups::joined(stroke, ctx.rule))
 }
 
 /// Does an Outline Stroke that runs before any Offset Path draw a stroke along each copy that a Transform effect
 /// with context `ctx` makes ([`joins_area`])? The copies then stay as they are, and are not put together
-/// ([`Copied`]). The first later effect that decides counts, as in [`fills_copies_together`].
+/// ([`Copied`]). The first later effect that decides counts, as in [`fills_copies_together`]. `false` when an
+/// Offset Path comes first on another fill or stroke along the same path.
 pub(crate) fn outlines_copies(ctx: &GeomContext) -> bool {
     if let Some(joined) = ctx.joined {
         return !joined;
     }
     let on_object = ctx.item.is_none() && !crate::reshape::PathShapes::on();
     match ctx.appearance.filter(|a| on_object && a.items.iter().any(crate::draws)) {
-        Some(a) => a.items.iter().filter(|i| crate::draws(i)).any(|item| item_joins(ctx, item) == Some(false)),
-        None => crate::raster::LaterGroups::joined(ctx.stroke) == Some(false),
+        Some(a) => {
+            let joins: Vec<Option<bool>> = a.items.iter().filter(|i| crate::draws(i)).map(|item| item_joins(ctx, item)).collect();
+            joins.contains(&Some(false)) && !joins.contains(&Some(true))
+        }
+        None => crate::raster::LaterGroups::joined(ctx.stroke, ctx.rule) == Some(false),
     }
 }
 
@@ -1358,7 +1368,7 @@ fn run(
             .map(|(m, _)| m);
         let ctx = GeomContext {
             rule: if copies && e.id == "path.offsetPath" { FillRule::NonZero } else { ctx.rule },
-            joined: joins_area(fx.iter().skip(at + 1).copied(), ctx.stroke).or(ctx.joined),
+            joined: joins_area(fx.iter().skip(at + 1).copied(), ctx.stroke, ctx.rule).or(ctx.joined),
             ..*ctx
         };
         let place = StepAt { list: ctx.item, again, part: false, effect: at };

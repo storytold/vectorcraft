@@ -2217,10 +2217,11 @@ impl LaterGroups {
         LATER_OFFSET.with(|l| l.get()).offsets
     }
 
-    /// Do those objects take the copies on a path with `stroke` as one area ([`crate::geometry::joins_area`])?
-    pub(crate) fn joined(stroke: Option<&StrokeLayer>) -> Option<bool> {
+    /// Do those objects take the copies on a path with `stroke`, which `rule` fills, as one area
+    /// ([`crate::geometry::joins_area`])?
+    pub(crate) fn joined(stroke: Option<&StrokeLayer>, rule: craft_geom::FillRule) -> Option<bool> {
         let later = LATER_OFFSET.with(|l| l.get());
-        if later.outlined && stroke.is_some_and(crate::geometry::outline_shows_direction) { Some(false) } else { later.offsets.then_some(true) }
+        if later.outlined && crate::geometry::outlines_each(stroke, rule) { Some(false) } else { later.offsets.then_some(true) }
     }
 }
 

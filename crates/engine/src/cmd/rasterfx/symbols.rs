@@ -13,9 +13,9 @@
 //!   groups that become one image ([`staged_whole`]), stay as they are because other instances change parts of
 //!   it. An inline graphic of type that shows such a symbol gets a symbol of its own with that art
 //!   ([`super::inline`]).
-//! - Type that becomes one image with its painted frame has the colors of the symbol in that image. An instance
-//!   that changes parts of such a symbol is staged as the group of its placed art too. The other instances show
-//!   the image in the symbol.
+//! - Type that becomes one image with its painted frame has the colors and the stroke widths of the symbol in that
+//!   image. An instance that changes the art of such a symbol is staged as the group of its placed art too. The
+//!   other instances show the image in the symbol.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use vectorcraft_render::effects;
 use super::inline::StagedGraphics;
 use super::moved::changes_symbol_art;
 use super::report::{FlattenReport, Target};
-use super::{builds_from_outlines, holds_shown_stage, holds_stage, is_container, moves_live_images, staged_masks, staged_whole};
+use super::{builds_from_outlines, changed_symbols, holds_shown_stage, holds_stage, is_container, moves_live_images, staged_masks, staged_whole};
 
 /// Starts the export's name for a symbol with live art, before a number that no symbol has after it.
 const LIVE: &str = "\0live art ";
@@ -44,7 +44,8 @@ pub(super) struct StagedSymbols {
     /// ([`FlattenReport::keeps_parts`]), also through its instances. A symbol with changed parts that shows one of
     /// `framed` counts too.
     parts: BTreeSet<String>,
-    /// Those of `moving` with changed parts and with type that becomes one image with its painted frame.
+    /// Those of `moving` with type that becomes one image with its painted frame, and with an instance that changes
+    /// the art ([`changes_symbol_art`]).
     framed: BTreeSet<String>,
     /// Starts the names of the symbols with live art. Empty before the document is looked at.
     prefix: String,
@@ -77,11 +78,12 @@ impl StagedSymbols {
         found.prefix = format!("{LIVE}{free}:");
         let moving = |s: &Symbol| found.moving.contains(&s.name);
         let groups = named(&|s| moving(s) && drawn(&s.art, true) && found.keeps_groups(&s.art, to, (false, repainted.contains(s.name.as_str()))));
-        let changed = |s: &Symbol| moving(s) && overridden.contains(&s.name);
-        let mut parts = named(&|s| changed(s) && found.keeps_parts(&s.art, to, true));
-        let framed = named(&|s| changed(s) && frames_type(&s.art, to, true));
+        let mut parts = named(&|s| moving(s) && overridden.contains(&s.name) && found.keeps_parts(&s.art, to, true));
+        // Another width of the strokes shows in such type too.
+        let changed = changed_symbols(d, &changes_symbol_art);
+        let framed = named(&|s| moving(s) && changed.contains(&s.name) && frames_type(&s.art, to, true));
         let around = framed.iter().filter_map(|name| shown_by.get(name.as_str())).flatten().map(|name| (*name).to_string()).collect();
-        parts.extend(with_symbols_around(&shown_by, around).into_iter().filter(|name| overridden.contains(name)));
+        parts.extend(with_symbols_around(&shown_by, around).into_iter().filter(|name| changed.contains(name)));
         found.framed = framed;
         found.groups = with_symbols_around(&shown_by, groups);
         found.parts = with_symbols_around(&shown_by, parts);

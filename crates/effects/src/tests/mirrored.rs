@@ -171,20 +171,33 @@ fn the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored
 }
 
 /// The even-odd rule would leave holes where copies overlap, so an Offset Path takes the outline of all of them. An
-/// Outline Stroke that runs before it draws the dashes along each copy, also where the copies overlap.
+/// Outline Stroke that runs before it draws the stroke along each copy, also where the copies overlap. A Transform
+/// with Scale Strokes & Effects earlier in the list of the stroke changes nothing about that.
 #[test]
-fn dashes_of_copies_by_the_even_odd_rule_run_along_each_copy_before_an_offset() {
-    let mut n = painted(SQUARE, vec![stroke(|s| s.dash = Some(Dash { pattern: vec![3.0], ..Dash::default() }))]);
-    let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
-    *rule = FillRule::EvenOdd;
+fn strokes_of_copies_by_the_even_odd_rule_run_along_each_copy_before_an_offset() {
     let (outline, grow) = (fx("path.outlineStroke", json!({})), fx("path.offsetPath", json!({"offset": 2})));
+    let still = fx("distort.transform", json!({"strokes": true}));
     let square = path(SQUARE);
-    for mirror in [false, true] {
+    let dash = Dash { pattern: vec![3.0], ..Dash::default() };
+    for (mirror, dash) in [(false, None), (true, None), (false, Some(dash.clone())), (true, Some(dash))] {
+        let mut n = painted(SQUARE, vec![stroke(|s| s.dash.clone_from(&dash))]);
+        let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+        *rule = FillRule::EvenOdd;
+        let mirror_dash = format!("mirrored {mirror}, {dash:?}");
         let copy = fx("distort.transform", json!({"moveV": 12, "reflectX": mirror, "copies": 1}));
         let (map, _) = crate::distort::transform_map(square.bounds().unwrap(), &copy.params, 1);
         let copies = PathData::new([square.clone(), square.transformed(map)].into_iter().flat_map(|copy| copy.subpaths).collect());
+        let drawn = |path: &PathData, effects: &[&Effect]| {
+            let mut n = n.clone();
+            let NodeKind::Path { path: own, .. } = &mut n.kind else { panic!("a path") };
+            *own = path.clone();
+            n.appearance.items[0].effects_mut().extend(effects.iter().copied().cloned());
+            paths(&expand_outlined(None, &n, None).unwrap())
+        };
+        let after_still = drawn(&square, &[&still, &copy, &outline, &grow]);
+        assert_eq!(after_still, drawn(&copies, &[&still, &outline, &grow]), "after another Transform, {mirror_dash}");
         for (what, later, apart) in [("Outline Stroke first", [&outline, &grow], true), ("Offset Path first", [&grow, &outline], false)] {
-            let what = format!("{what}, mirrored {mirror}");
+            let what = format!("{what}, {mirror_dash}");
             let mut own = n.clone();
             own.appearance.items[0].effects_mut().extend(later.map(Clone::clone));
             assert_eq!(made(&own, copy.clone(), false).subpaths == copies.subpaths, apart, "{what}, on the stroke");
@@ -196,7 +209,7 @@ fn dashes_of_copies_by_the_even_odd_rule_run_along_each_copy_before_an_offset() 
         let want = run(&[outline.clone(), grow.clone()], &copies);
         assert!(!want.is_empty(), "the effects leave an outline");
         let listed = run(&[copy, outline.clone(), grow.clone()], &square);
-        assert_eq!(listed.subpaths, want.subpaths, "in the list, mirrored {mirror}");
+        assert_eq!(listed.subpaths, want.subpaths, "in the list, {mirror_dash}");
     }
 }
 

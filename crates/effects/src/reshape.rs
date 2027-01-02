@@ -12251,9 +12251,9 @@ impl Step<'_> {
         offsets_copies(self.later.iter().copied())
     }
 
-    /// [`GeomContext::joined`] of this effect on a path with `stroke`.
-    fn joined(&self, stroke: Option<&StrokeLayer>) -> Option<bool> {
-        crate::geometry::joins_area(self.later.iter().copied(), stroke)
+    /// [`GeomContext::joined`] of this effect on a path with `stroke`, which `rule` fills.
+    fn joined(&self, stroke: Option<&StrokeLayer>, rule: FillRule) -> Option<bool> {
+        crate::geometry::joins_area(self.later.iter().copied(), stroke, rule)
     }
 }
 
@@ -12698,7 +12698,7 @@ impl Step<'_> {
             }
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext::of(leaf);
-            let ctx = GeomContext { seed, stage, joined: self.joined(ctx.stroke), ..ctx };
+            let ctx = GeomContext { seed, stage, joined: self.joined(ctx.stroke, rule), ..ctx };
             let joins = self.offset_later() && !crate::geometry::outlines_copies(&ctx);
             let map = transform.as_ref().filter(|(_, copies, ..)| *copies > 0 && joins).map(|(m, ..)| *m);
             let copied = crate::geometry::Copied { map, rule };
@@ -15306,10 +15306,6 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         AppearanceItem::Fill(_) => None,
     };
     let later = item.effects().get(at.j + 1..).unwrap_or_default();
-    // With an Offset Path on a group around it, the effect below unites the copies itself.
-    let copied = !crate::raster::LaterGroups::offsets() && crate::offset::offsets(later) && crate::geometry_makes_copies(std::slice::from_ref(e));
-    let outline = copied.then(|| crate::offset::to_copy(path.clone(), rule));
-    let source = outline.as_ref().unwrap_or(&path);
     let ctx = GeomContext {
         stroke,
         rule,
@@ -15318,9 +15314,16 @@ fn piece_stage(leaf: &mut Node, e: &Effect, at: &PieceStage, (appearance, index)
         item: Some(index),
         doc: at.doc,
         stage: Some(at.stage),
-        joined: crate::geometry::joins_area(later, stroke),
+        joined: crate::geometry::joins_area(later, stroke, rule),
         ..Default::default()
     };
+    // With an Offset Path on a group around it, the effect below unites the copies itself.
+    let copied = !crate::raster::LaterGroups::offsets()
+        && crate::offset::offsets(later)
+        && !crate::geometry::outlines_copies(&ctx)
+        && crate::geometry_makes_copies(std::slice::from_ref(e));
+    let outline = copied.then(|| crate::offset::to_copy(path.clone(), rule));
+    let source = outline.as_ref().unwrap_or(&path);
     let mut carry = crate::Carry::default();
     let out = charging_members(|| {
         let mut make = |path: &PathData| {

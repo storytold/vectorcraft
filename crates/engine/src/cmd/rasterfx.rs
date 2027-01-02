@@ -3274,10 +3274,11 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
 /// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment,
 /// which recolors the art here, staging leaves groups or changed parts live in the symbol
 /// ([`StagedSymbols::placed_apart`]), or `n` changes type that is one image with its frame there
-/// ([`StagedSymbols::changes_framed_type`]). When the staging budget has room, [`staged`] makes the images. Otherwise the bake makes those of a recolored instance from its moved art, and
-/// any other instance shows the images in its symbol. `None` for that instance and any other object, for an
-/// instance whose placement exceeds the remaining work, for one with raster effects on a clipping path in it,
-/// and inside the art of its own symbol or of [`MAX_DEPTH`] placed instances.
+/// ([`StagedSymbols::changes_framed_type`]). When the staging budget has room, [`staged`] makes the images.
+/// Otherwise the bake makes those of a recolored instance from its moved art, and any other instance shows the
+/// images in its symbol. `None` for that instance and any other object, for an instance whose placement exceeds
+/// the remaining work, for one with raster effects on a clipping path in it, and inside the art of its own
+/// symbol or of [`MAX_DEPTH`] placed instances.
 fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let adjusted = effects::has_adjustment(n);
@@ -3816,13 +3817,21 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
         changed = true;
     }
     report.knocked_out = false;
-    let files = placed_file_images(&mut out, report, |n| holds_stage(n, to), staged);
+    // An instance can need an image of its own in a file whose own art holds none ([`placed_instance`]).
+    let files = placed_file_images(&mut out, report, |n| holds_stage(n, to) || shows_symbols(n), staged);
     changed |= !files.is_empty();
     changed |= replace_definitions(&mut out, report, staged_symbol, (staged, None));
     for (key, art) in files {
         out.bake_placed_art(&key, art);
     }
     changed.then_some(out)
+}
+
+/// Is a symbol instance in `n` or in the opacity masks in it?
+fn shows_symbols(n: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| found |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+    found
 }
 
 /// The art of the placed files of `out` that `holds` is true for, as `prepare` makes it in the
@@ -3918,30 +3927,34 @@ fn staged_symbol(out: &mut Document, art: &Node, report: &mut FlattenReport) -> 
 /// their art ([`vectorcraft_doc::SymbolOverride`]) or recolor it, and of the symbols that the art of those
 /// shows, which takes the new colors too.
 fn overridden_symbols(d: &Document) -> BTreeSet<String> {
-    fn collect(n: &Node, sampled: bool, names: &mut BTreeSet<String>) {
+    changed_symbols(d, &|n| {
         let extras = n.extras();
+        !extras.symbol_overrides.is_empty() || extras.repeater_color.is_some() || vectorcraft_doc::symbol_overrides::stain(n).is_some()
+    })
+}
+
+/// [`overridden_symbols`] for the instances that `changes` is true for and those that a Repeat recolors.
+fn changed_symbols(d: &Document, changes: &dyn Fn(&Node) -> bool) -> BTreeSet<String> {
+    fn collect(n: &Node, sampled: bool, changes: &dyn Fn(&Node) -> bool, names: &mut BTreeSet<String>) {
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
-            && (sampled
-                || !extras.symbol_overrides.is_empty()
-                || extras.repeater_color.is_some()
-                || vectorcraft_doc::symbol_overrides::stain(n).is_some())
+            && (sampled || changes(n))
         {
             names.insert(symbol.clone());
         }
-        if let Some(mask) = &extras.mask {
-            collect(&mask.art, false, names);
+        if let Some(mask) = &n.extras().mask {
+            collect(&mask.art, false, changes, names);
         }
         if let NodeKind::Repeat(repeat) = &n.kind {
             let sampled = sampled || repeat.samples_colors();
             for child in repeat.repeated() {
-                collect(child, sampled, names);
+                collect(child, sampled, changes, names);
             }
             if let Some(boundary) = repeat.boundary() {
-                collect(boundary, false, names);
+                collect(boundary, false, changes, names);
             }
         } else {
             for child in n.children().into_iter().flatten() {
-                collect(child, sampled, names);
+                collect(child, sampled, changes, names);
             }
         }
     }
@@ -3949,21 +3962,21 @@ fn overridden_symbols(d: &Document) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let art = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.patterns.iter().flat_map(|p| &p.art));
     for root in art {
-        collect(root, false, &mut names);
+        collect(root, false, changes, &mut names);
     }
     // The art of a placed file, and that of its brushes, takes the names that this document has for the file's
     // symbols once it is taken out.
-    let changes = |art: &Node| {
+    let holds_change = |art: &Node| {
         let mut found = BTreeSet::new();
-        collect(art, false, &mut found);
+        collect(art, false, changes, &mut found);
         !found.is_empty()
     };
-    for art in d.placed_files_where(changes).iter().filter_map(|key| d.placed_file_art(key)) {
-        collect(&art, false, &mut names);
+    for art in d.placed_files_where(holds_change).iter().filter_map(|key| d.placed_file_art(key)) {
+        collect(&art, false, changes, &mut names);
     }
     let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
     for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
-        brush.art().into_iter().for_each(|art| collect(art, false, &mut names));
+        brush.art().into_iter().for_each(|art| collect(art, false, changes, &mut names));
     }
     // Reversed: the first symbol of a name stays in the map.
     let art_of: HashMap<&str, &Node> = d.symbols.iter().rev().map(|s| (s.name.as_str(), &*s.art)).collect();
@@ -7769,37 +7782,50 @@ mod tests {
         assert!(off < Some(4), "{:?}", &drawn.pixels[..4]);
     }
 
-    /// An instance that gives the framed type of its symbol another color gets an image of its own. An instance
-    /// without changes stays an instance, which shows the image in the symbol and takes none from the limit.
+    /// An instance that gives the framed type of its symbol another color or another stroke width gets an image of
+    /// its own, in a layer and in a placed file. An instance without changes stays an instance, which shows the
+    /// image in the symbol and takes none from the limit.
     #[test]
     fn only_the_instance_that_changes_framed_type_gets_an_image_of_its_own() {
         use std::sync::Arc;
         use vectorcraft_color::{Color, Paint};
         use vectorcraft_doc::{Symbol, SymbolOverride};
 
-        let (mut doc, text) = framed_type_that_mixes();
-        doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(text) });
-        let [plain, mut changed] = [(); 2].map(|()| instance_of(&mut doc, "S"));
-        let (plain_id, changed_id) = (plain.id, changed.id);
-        let fill = Some(Paint::solid(Color::WHITE));
-        changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
-        for n in [plain, changed] {
-            doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
-        }
-
-        let mut report = super::FlattenReport::new(super::Which::All, &doc);
-        report.mixing = super::Mixing::Opaque;
-        report.live_raster.mixing = super::Mixing::Opaque;
-        let out = super::staged_document(&doc, &mut report).unwrap();
-        let mut instances = vec![];
-        out.layers[0].walk(&mut |n| {
-            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-                instances.push(n.id);
+        let (mut file, text) = framed_type_that_mixes();
+        file.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(text) });
+        for (byte, what) in [(93, "color"), (94, "strokes")] {
+            let [plain, mut changed] = [(); 2].map(|()| instance_of(&mut file, "S"));
+            if what == "color" {
+                let fill = Some(Paint::solid(Color::WHITE));
+                changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
+            } else {
+                changed.extras_mut().art_stroke_scale = Some(2.0);
             }
-        });
-        assert_eq!(instances, [plain_id], "instead of {changed_id:?} there is an image");
-        assert_eq!(images_and_effects(&out.layers[0]).0, 1, "images in the layer");
-        assert_eq!(images_and_effects(&out.symbol("S").unwrap().art).0, 1, "images in the symbol");
+            let key = format!("engine-changed-frame-{what}");
+            let (host, _) = placing(&key, byte, file.clone(), vec![plain.clone(), changed.clone()]);
+            let mut doc = file.clone();
+            for n in [plain, changed] {
+                doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+            }
+
+            for (place, source) in [("layer", &doc), ("placed file", &host)] {
+                let mut report = super::FlattenReport::new(super::Which::All, source);
+                report.mixing = super::Mixing::Opaque;
+                report.live_raster.mixing = super::Mixing::Opaque;
+                let out = super::staged_document(source, &mut report).unwrap();
+                let art = if place == "layer" { (*out.layers[0]).clone() } else { out.placed_file_art(&key).unwrap() };
+                let mut changes = vec![];
+                art.walk(&mut |n| {
+                    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                        changes.push(super::moved::changes_symbol_art(n));
+                    }
+                });
+                assert_eq!(changes, [false], "{what}, {place}: the instance without changes is left");
+                assert_eq!(images_and_effects(&art).0, 1, "{what}, {place}: images beside it");
+                let symbol = out.symbols.iter().find(|s| s.name.ends_with('S')).expect("the symbol of both");
+                assert_eq!(images_and_effects(&symbol.art).0, 1, "{what}, {place}: images in the symbol");
+            }
+        }
     }
 
     /// On a page whose objects knock each other out, the image of a group whose fill mixes shows the top member
