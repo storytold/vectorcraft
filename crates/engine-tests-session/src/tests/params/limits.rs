@@ -299,6 +299,22 @@ fn nested_limits_apply_to_live_calls_and_saved_steps() {
     }
 }
 
+/// `fitMinPercent` goes before the percentage in `fit`, which is then not used: one past the limits there is refused only
+/// without it.
+#[test]
+fn the_smallest_scale_beside_the_fit_replaces_the_one_in_it() {
+    let (mut s, ids) = artwork();
+    s.execute("select.set", &json!({"ids": [ids.area]})).unwrap();
+    let mut p = json!({"fit": {"shrinkText": {"minPercent": 5}}});
+    let before = state(&s);
+    assert_eq!(refusal(s.execute("text.areaOptions", &p)), "`minPercent` must be from 10 to 100, not 5");
+    assert!(state(&s) == before);
+    p["fitMinPercent"] = json!(50);
+    s.execute("text.areaOptions", &p).unwrap();
+    let now = s.execute("text.areaOptions", &json!({})).unwrap();
+    assert_eq!((&now["fit"], now["fitMinPercent"].as_f64()), (&json!("shrinkText"), Some(50.0)), "{now}");
+}
+
 /// A move past the limit of a standard canvas is refused as one that takes the objects off the drawing area.
 /// The error names the range where a move past it could keep them there, and on an infinite canvas.
 #[test]

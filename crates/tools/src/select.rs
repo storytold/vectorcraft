@@ -484,7 +484,7 @@ impl MoveSnap {
     /// no copies, so none are gathered.
     pub(crate) fn of_slices(cx: &ToolContext, ids: &[NodeId]) -> Self {
         // What moves, for Spacing Guides. A user slice's id names no object.
-        let moved: Vec<NodeId> = ids.iter().map(|id| cx.doc.slice_group(*id).unwrap_or(*id)).collect();
+        let moved: Vec<NodeId> = ids.iter().map(|id| cx.doc.slice_mover(*id, cx.isolation)).collect();
         let moving = Selection { objects: moved.clone(), ..Default::default() };
         let cx = &ToolContext { selection: &moving, ..*cx };
         let guides = cx.smart_guides && !cx.grid_overrides_snap_targets();

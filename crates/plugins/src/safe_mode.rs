@@ -310,6 +310,13 @@ pub fn disable(item: Item) -> bool {
     d.saved.iter().any(|s| s.same(&item))
 }
 
+/// The items that this process turned on by a change that is not saved yet.
+pub fn unsaved_enables() -> Vec<Item> {
+    let d = DISABLED.read().unwrap_or_else(|e| e.into_inner());
+    let enabled = |change: &Change| if let Change::Enabled(item, true) = change { Some(item.clone()) } else { None };
+    d.changes.iter().filter_map(enabled).collect()
+}
+
 /// Turns `item` on or off for the next launch, leaving this launch as it is → whether the saved
 /// list changed.
 pub fn set_enabled(item: &Item, enabled: bool) -> bool {

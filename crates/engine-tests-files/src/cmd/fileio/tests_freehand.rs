@@ -812,6 +812,173 @@ fn printing_does_not_warn_of_the_color_of_a_hidden_picture() {
     }
 }
 
+/// Moves the last picture of `s` into the art of a scatter brush and deletes the other one. A short line in
+/// the place of the picture has a plain stroke. → The id of the line.
+fn colored_picture_in_a_brush(s: &mut Session) -> vectorcraft_doc::NodeId {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId};
+
+    let [plain, colored] = linked_ids(s)[..] else { panic!("two pictures") };
+    let mut line = NodeId(0);
+    s.edit("Brush", |d, _| {
+        let parent = d.parent_of(NodeId(colored));
+        d.remove(NodeId(plain)).unwrap();
+        let art = d.remove(NodeId(colored)).unwrap();
+        let center = art.geometric_bounds().unwrap().center();
+        let scatter = Scatter { art: Node::clone(&art), ..Default::default() };
+        vectorcraft_brush::store(d, &[Brush { name: "Logos".into(), kind: BrushKind::Scatter(scatter) }]);
+        line = d.alloc_id();
+        let path = craft_geom::shapes::line((center.x - 10.0, center.y).into(), (center.x + 10.0, center.y).into());
+        let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        d.insert(parent, 0, Node::path(line, path, look)).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    line
+}
+
+/// Gives the stroke of `line` the brush of [`colored_picture_in_a_brush`].
+fn draw_with_the_brush(s: &mut Session, line: vectorcraft_doc::NodeId) {
+    s.edit("Use Brush", |d, _| {
+        d.node_mut(line).unwrap().appearance.stroke_mut().unwrap().brush = Some("Logos".into());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A picture in a brush whose color its file does not take gives a warning only when a stroke on a printed
+/// sheet draws it. The preflight of a print job gives the same warning.
+#[test]
+fn printing_warns_of_the_color_of_a_picture_in_a_brush_only_where_a_stroke_prints_it() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let dir = vectorcraft_testkit::TempDir::new("freehand-print-brush");
+    let mut s = open_colored(&dir, &red, false);
+    let line = colored_picture_in_a_brush(&mut s);
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for (case, expected) in [("unused", 0), ("on the sheet", 1), ("off the sheet", 0)] {
+        match case {
+            "on the sheet" => draw_with_the_brush(&mut s, line),
+            "off the sheet" => {
+                s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+                s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap();
+            }
+            _ => {}
+        }
+        let jobs = [("print.preview", json!({})), ("file.print", json!({"format": "pdf"})), ("file.print", json!({"format": "postscript"}))];
+        for (command, params) in jobs {
+            let r = s.execute(command, &params).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), expected, "{command} {params}, {case}: {r}");
+        }
+        let r = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let notes = notes_of(&json!({"warnings": r["outputWarnings"]}), "logo.png");
+        assert_eq!(notes, expected, "preflight, {case}: {r}");
+    }
+}
+
+/// A picture in a brush of a placed document gives the warning only when a stroke of that document draws it,
+/// also where an effect moves the placed document.
+#[test]
+fn printing_warns_of_the_color_of_a_picture_in_a_placed_documents_brush_only_when_it_is_used() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    for (used, moved) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("used {used}, moved {moved}");
+        let dir = vectorcraft_testkit::TempDir::new("freehand-print-placed-brush");
+        let mut s = open_colored(&dir, &red, false);
+        let line = colored_picture_in_a_brush(&mut s);
+        if used {
+            draw_with_the_brush(&mut s, line);
+        }
+        let placed = dir.join("mark.vectorcraft");
+        s.execute("document.save", &json!({"path": placed})).unwrap();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let r = s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+        assert_eq!(r["linked"], true, "{case}: {r}");
+        if moved {
+            let effect = json!({"ids": r["ids"], "item": null, "effect": "distort.transform", "params": {"moveH": 10}});
+            s.execute("effect.apply", &effect).unwrap();
+        }
+        write_gray_with_alpha(&dir.join("logo.png"));
+        for (command, params) in [("print.preview", json!({})), ("file.print", json!({"format": "pdf"}))] {
+            let r = s.execute(command, &params).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(used), "{command}, {case}: {r}");
+        }
+    }
+}
+
+/// A picture whose color its file does not take gives a warning only when it is on a printed sheet, also where
+/// another picture of the same file prints. The preflight of a print job gives the same warning.
+#[test]
+fn printing_warns_only_of_the_color_of_pictures_on_its_sheets() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    let dir = vectorcraft_testkit::TempDir::new("freehand-print-off-sheet");
+    let mut s = open_colored(&dir, &red, false);
+    let [plain, colored] = linked_ids(&s)[..] else { panic!("two pictures") };
+    s.edit("Plain", |d, _| {
+        d.node_mut(vectorcraft_doc::NodeId(plain)).unwrap().extras_mut().colorize = None;
+        Ok(())
+    })
+    .unwrap();
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for on_sheet in [true, false] {
+        if !on_sheet {
+            s.execute("select.set", &json!({"ids": [colored]})).unwrap();
+            s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap();
+        }
+        let jobs = [("print.preview", json!({})), ("file.print", json!({"format": "pdf"})), ("file.print", json!({"format": "postscript"}))];
+        for (command, params) in jobs {
+            let r = s.execute(command, &params).unwrap();
+            assert_eq!(notes_of(&r, "logo.png"), usize::from(on_sheet), "{command} {params}, on the sheet: {on_sheet}: {r}");
+        }
+        let r = s.execute("document.preflight", &json!({"output": "print"})).unwrap();
+        let notes = notes_of(&json!({"warnings": r["outputWarnings"]}), "logo.png");
+        assert_eq!(notes, usize::from(on_sheet), "preflight, on the sheet: {on_sheet}: {r}");
+    }
+}
+
+/// A picture in a placed document that prints gives the warning too. One on no sheet gives none, also when
+/// printed objects of the document have the same ids as the pictures in the file.
+#[test]
+fn printing_warns_once_of_color_left_off_inside_a_placed_document() {
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
+    // Placed in the document itself, and in another placed document.
+    for files in [&["mark.vectorcraft"][..], &["mark.vectorcraft", "around.vectorcraft"]] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-placed-print-alpha");
+        let mut s = open_colored(&dir, &red, false);
+        let pictures = linked_ids(&s);
+        for file in files {
+            let placed = dir.join(file);
+            s.execute("document.save", &json!({"path": placed})).unwrap();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let r = s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+            assert_eq!(r["linked"], true, "{r}");
+        }
+        let placement = s.doc().unwrap().selection.objects.clone();
+        write_gray_with_alpha(&dir.join("logo.png"));
+        for on_sheet in [true, false] {
+            if !on_sheet {
+                s.execute("object.move", &json!({"dx": 4000, "dy": 0})).unwrap();
+                s.edit("Same ids", |d, _| {
+                    let layer = d.default_layer();
+                    for id in pictures.iter().map(|id| vectorcraft_doc::NodeId(*id)).filter(|id| !placement.contains(id)) {
+                        assert!(d.node(id).is_none(), "{id:?} is free");
+                        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 60.0, 60.0));
+                        d.insert(layer, 0, vectorcraft_doc::Node::path(id, square, vectorcraft_doc::Appearance::default_art()))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                let doc = &s.doc().unwrap().doc;
+                assert!(pictures.iter().any(|id| doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| n.path_data().is_some())));
+            }
+            for (command, params) in [("print.preview", json!({})), ("file.print", json!({"format": "pdf"}))] {
+                let r = s.execute(command, &params).unwrap();
+                assert_eq!(notes_of(&r, "logo.png"), usize::from(on_sheet), "{command}, {files:?}, on the sheet: {on_sheet}: {r}");
+            }
+        }
+    }
+}
+
 /// Export reads a file that turned up after the drawing was opened, before Update Links does.
 #[test]
 fn an_export_draws_a_color_picture_that_turned_up_later_in_its_own_colors() {

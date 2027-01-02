@@ -2696,7 +2696,11 @@ fn disabled_plugins_name_files_outside_the_read_root_by_their_names() {
     }
     let r = confine(roots.as_ref(), || s.execute("plugin.setEnabled", &json!({"file": "off.wasm", "enabled": true}))).unwrap();
     assert_eq!((&r["changed"], &r["disabled"]), (&json!(true), &json!([])), "{r}");
+    // The change is not saved, as the session has no plug-in folder, so it can be given again. The name finds the file
+    // also once the plug-in is gone.
     run(&mut s, "plugin.remove", json!({"id": id}));
+    let r = confine(roots.as_ref(), || s.execute("plugin.setEnabled", &json!({"file": "off.wasm", "enabled": true}))).unwrap();
+    assert_eq!((&r["changed"], &r["saved"]), (&json!(false), &json!(false)), "{r}");
 }
 
 /// While a session loads the plug-ins folder in the background, another session's `plugin.list`

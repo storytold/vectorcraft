@@ -1888,12 +1888,18 @@ impl TextRange {
         let (start, end) = (get("start")?, get("end")?);
         Ok((start.is_some() || end.is_some()).then_some(Self { start, end }))
     }
-    /// The byte range in `t`, clamped and ordered.
+    /// The byte range in `t`, clamped and ordered. An offset inside a character is the start of that character.
     pub(crate) fn bytes(&self, t: &TextObject) -> (usize, usize) {
-        let len = vectorcraft_text::edit::runs_len(&t.runs);
-        let a = self.start.unwrap_or(0).min(len);
-        let b = self.end.unwrap_or(len).min(len);
+        use vectorcraft_text::edit::{floor_run_char, runs_len};
+        let a = floor_run_char(&t.runs, self.start.unwrap_or(0));
+        let b = self.end.map_or_else(|| runs_len(&t.runs), |end| floor_run_char(&t.runs, end));
         (a.min(b), a.max(b))
+    }
+    /// Whether an offset falls inside a character of `t`, for a command that refuses one.
+    pub(crate) fn splits_character(&self, t: &TextObject) -> bool {
+        use vectorcraft_text::edit::{floor_run_char, runs_len};
+        let len = runs_len(&t.runs);
+        [self.start, self.end].into_iter().flatten().any(|at| at < len && floor_run_char(&t.runs, at) != at)
     }
     /// The paragraphs of `t` the range touches.
     pub(crate) fn paras(&self, t: &TextObject) -> std::ops::Range<usize> {
@@ -2360,8 +2366,12 @@ pub(crate) fn fit_param(p: &Value, cur: AreaFit, block: bool, c: &str) -> Result
         }
         Some(v) => match serde_json::from_value::<AreaFit>(v.clone()).map_err(|e| bad(c, format!("bad fit: {e}")))? {
             AreaFit::ShrinkText { min_percent } => {
-                let given = in_range(min_percent, "minPercent", FIT_PERCENTS, c)?;
-                AreaFit::ShrinkText { min_percent: min.unwrap_or(given) }
+                // `fitMinPercent` goes before the percentage in `fit`, which is then not used.
+                let min_percent = match min {
+                    Some(min) => min,
+                    None => in_range(min_percent, "minPercent", FIT_PERCENTS, c)?,
+                };
+                AreaFit::ShrinkText { min_percent }
             }
             f => f,
         },

@@ -773,7 +773,7 @@ which is false when the installed font already matches, and `families` and `face
 automation roots, because the store is outside them, and neither runs in a script. A font that you made available to
 other programs can only be removed by your own click in Create Font, and an install by automation leaves those
 programs' copy as it was: the result then has a `warning`, and your own click on **Update** brings the copy up to
-date.
+date. With two or more warnings, `warningDetails` lists each one on its own.
 Neither command needs a download setting: nothing is fetched or sent.
 
 ### Import font outlines
@@ -25502,7 +25502,9 @@ selects, and the selected objects that are object slices. `slice.list` reports b
 stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
 that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
 second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group,
-or in isolation mode the outermost such group inside the isolated object, or else the object. This holds while the group
+or in isolation mode the outermost such group inside the isolated object, or else the object. In isolation mode
+`object.slice.move` leaves the marks outside the isolated object where they are. `object.slice.release` does not select
+the group of a hidden or locked object. This holds while the group
 has just the object and, above it, its marks, the marks are unfilled lines in a group with the name `Trim Marks`, and
 neither group is a clipping group (VectorCraft's own rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
@@ -25796,7 +25798,7 @@ The result contains `checks` for `fonts`, `text`, `links` and `resolution`, each
 (`passed`, `failed`, `notChecked`), finding `count` and `notChecked` count. `findings` give a
 `code`, canvas `ids` and `name`; link findings also carry `sourceId`, and resolution findings
 carry `effectivePpi` and `threshold`. `outputWarnings` carries the Print preview's output/settings
-warnings. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
+warnings, and those about linked images that print without the color they are given. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
 colors and images with the default settings: Output › Color conversion › No conversion writes RGB
 images in RGB, and Convert to destination with a CMYK destination, or a PDF/X-1a preset, writes them
 in CMYK. The PDF warning uses the same linked image contents as PDF export. Preflight rechecks
@@ -28167,7 +28169,8 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on the
-paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. `print.preview
+paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. A recorded `print.setup`
+or `print.tiling.set` step that takes its paper from the preferences or the region plays back on that same paper. Its journal entry holds that paper as `recordedPaper`. Outside a replay both commands accept the key, refuse a value that is no paper, and otherwise run as they do without it. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
@@ -32436,7 +32439,7 @@ read (it is too large) or holds another format or version, it is left as it is; 
 `plugin.setEnabled` returns `saved: false` when its change isn't in the plug-in folder: the session has none (a server
 confined with `--automation-read-root` or `--automation-write-root`), the list there can't be read or written, or it
 already holds 1,000 plug-ins, as another window may have saved it. The
-change stays in the process and is saved with the next change that saves, and the app shows a status message. When
+change stays in the process and is saved with the next change that saves, or when the command is given again, and the app shows a status message. When
 Disable and Continue can't save the plug-in it turns off, this launch skips it and the next launch asks again.
 
 ```json

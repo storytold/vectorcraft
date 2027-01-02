@@ -204,7 +204,10 @@ impl MappedArt {
                 None => Some(&n.appearance.effects),
             };
             let Some(e) = list.and_then(|list| list.get(index)) else { continue };
-            let reads = !names(&e.params).is_empty() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+            // The pieces that a plug-in effect returns can name swatches and patterns of the document.
+            let reads = !names(&e.params).is_empty()
+                || effects::has_painted_plugin_effect(n)
+                || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
             let before = effects::graphics_work();
             let built = self.within_geometry(|| {
                 with_previews(|| {

@@ -286,7 +286,7 @@ pub fn check_object(id: &str, params: &Value) -> Result<()> {
 
 /// `params` are an object or null ([`check_object`]) and have only keys the description `doc` of
 /// command `id` names, or the parameter error naming the first one it doesn't, with the nearest
-/// accepted key or the accepted ones.
+/// accepted key or the accepted ones. A key that the journal writes for the command ([`is_journal_key`]) passes too.
 pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
     check_object(id, params)?;
     let Value::Object(given) = params else { return Ok(()) };
@@ -302,12 +302,19 @@ pub fn check_keys(id: &str, doc: &'static str, params: &Value) -> Result<()> {
         }
     };
     let Some(keys) = keys else { return Ok(()) };
-    match given.keys().find(|key| {
-        let key = key.as_str();
-        !(keys.contains(&key) || id == "select.segments" && key == super::select::RECORDED_SEGMENT_ENDPOINTS)
-    }) {
+    match given.keys().find(|key| !keys.contains(&key.as_str()) && !is_journal_key(id, key)) {
         Some(key) => Err(unknown(id, key, keys)),
         None => Ok(()),
+    }
+}
+
+/// Whether `key` is one that the journal writes into the params of command `id` and that the command's description
+/// leaves out. A recorded step with it also runs outside a replay.
+fn is_journal_key(id: &str, key: &str) -> bool {
+    match id {
+        "select.segments" => key == super::select::RECORDED_SEGMENT_ENDPOINTS,
+        "print.setup" | "print.tiling.set" => key == super::print::STARTING_PAPER,
+        _ => false,
     }
 }
 

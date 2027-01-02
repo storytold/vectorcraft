@@ -479,10 +479,8 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         d.swatch_groups.retain(|g| !named.contains(g.name.as_str()));
         take_swatches(d, &names, |_| true);
         drop_tint_sources(d);
-        let mut unlinked = map_swatch_links(d, &mut |_, link, _| unlink(&global, link));
-        if !ramps.is_empty() {
-            unlinked += relink_ramps(d, &ramp, None);
-        }
+        // A gradient that loses its own link and those of its stops is one paint.
+        let unlinked = map_swatch_paints(d, &mut |p| p.map_links(&mut |_, link, _| unlink(&global, link)) | relink_ramp(p, &ramp, None));
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(unlinked)
     })?;
@@ -1353,10 +1351,8 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         edit_tint_source(d, &name, &to, keep_source, clear_sources);
-        let mut relinked = map_swatch_paints(d, &mut |p| relink_paint(p, std::slice::from_ref(&relink)));
-        if ramp_moved {
-            relinked += relink_ramps(d, &|n| n == name, ramp_link);
-        }
+        let relinked =
+            map_swatch_paints(d, &mut |p| relink_paint(p, std::slice::from_ref(&relink)) | (ramp_moved && relink_ramp(p, &|n| n == name, ramp_link)));
         if !renamed_keys.is_empty() {
             d.images.extend(renamed_blobs);
             super::links::editing_brush_art(d, |d| {
@@ -2105,10 +2101,11 @@ pub(super) fn rewrite_group(
     (g.name, g.swatches) = (name.clone(), swatches);
     let names = g.swatches.iter().map(|w| w.name.clone()).collect();
     drop_tint_sources(d);
-    let mut relinked = if relinks.is_empty() { 0 } else { map_swatch_paints(d, &mut |p| relink_paint(p, &relinks)) };
-    if !ramps.is_empty() {
-        relinked += relink_ramps(d, &|n| ramps.contains(n), None);
-    }
+    let relinked = if relinks.is_empty() && ramps.is_empty() {
+        0
+    } else {
+        map_swatch_paints(d, &mut |p| relink_paint(p, &relinks) | relink_ramp(p, &|n| ramps.contains(n), None))
+    };
     super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
     Ok(GroupEdit { name, swatches: names, relinks, ramps, removed, relinked })
 }

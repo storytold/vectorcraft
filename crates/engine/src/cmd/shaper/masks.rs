@@ -3,7 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use craft_geom::{BezPath, FillRule, PathData, Point, Rect, Shape as _};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape as _};
 use kurbo::{Line, ParamCurve as _, PathSeg};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 use vectorcraft_doc::{Document, Node, NodeId};
@@ -13,8 +13,8 @@ use super::{Result, bad, close_filled_subpaths, source_fits};
 
 /// The maximum number of parts in a clipped outline or scribble.
 const MAX_PARTS: usize = 65_536;
-/// The maximum number of times one scribble tests a segment of the masked artwork near it. This is twice
-/// what the vertices and lines of the longest scribble need for the largest composition.
+/// The maximum number of times one scribble tests a segment of the masked artwork near it. This is more than
+/// the vertices and lines of the longest scribble need for the largest composition.
 const MAX_CHECKS: usize = 1 << 26;
 const TOO_MANY_PARTS: &str = "a clipping mask cuts the scribble into too many parts";
 const TOO_MANY_OUTLINE_PARTS: &str = "a clipping mask cuts the outline into too many parts";
@@ -60,14 +60,61 @@ pub(super) struct Gesture<'a> {
 }
 
 impl Gesture<'_> {
-    /// Tests the polyline and its samples against the map with the same tolerance.
-    fn hits(&self, map: &BuilderMap) -> Touched {
+    /// Tests the polyline and its samples against the map with the same tolerance. The further places that it
+    /// tests along [`Self::coarse_lines`] count in `work` before they are tested, each as the lines and edges
+    /// of the map and the segments of those near it. So do the segments that it compares with those lines.
+    fn hits(&self, map: &BuilderMap, work: &mut Work) -> Result<Touched> {
         let tolerance = Some(self.tolerance);
         let mut hits = map.hits_along(self.points, tolerance);
         for point in self.samples {
             hits.add(map.hit(*point, tolerance));
         }
-        hits
+        // Each line and edge with the box that a place near it is in and the number of its segments.
+        let pieces: Vec<_> = (map.lines.iter().chain(&map.edges))
+            .map(|(piece, bounds)| {
+                let segments: usize = piece.path.subpaths.iter().map(craft_geom::SubPath::segment_count).sum();
+                (piece, bounds.inflate(self.tolerance, self.tolerance), segments)
+            })
+            .collect();
+        let tests = |p: Point| pieces.len() + pieces.iter().filter(|(_, near, _)| near.contains(p)).map(|(.., segments)| segments).sum::<usize>();
+        for line in self.coarse_lines() {
+            let along = Rect::from_points(line.p0, line.p1);
+            for (piece, _, segments) in pieces.iter().filter(|(_, near, _)| near.overlaps(along)) {
+                work.check(*segments)?;
+                for seg in piece.path.to_bezpath().segments() {
+                    let mut places = self.approaches(line, &seg);
+                    places.sort_by(|a, b| line.p0.distance(*a).total_cmp(&line.p0.distance(*b)));
+                    // Other pieces can be nearer at those places, and this one between them.
+                    let between: Vec<Point> = places.iter().zip(places.iter().skip(1)).map(|(a, b)| a.midpoint(*b)).collect();
+                    for point in places.into_iter().chain(between) {
+                        work.check(tests(point))?;
+                        hits.add(map.hit(point, tolerance));
+                    }
+                }
+            }
+        }
+        Ok(hits)
+    }
+
+    /// The lines of the polyline that are too long for samples less than the tolerance apart.
+    fn coarse_lines(&self) -> impl Iterator<Item = Line> {
+        let lines = self.points.iter().zip(self.points.iter().skip(1)).map(|(from, to)| Line::new(*from, *to));
+        lines.filter(|line| b::steps_are_coarse(line.p0.distance(line.p1), self.tolerance))
+    }
+
+    /// The places on `line`, a line of the polyline, that lie within the tolerance of an end of `seg` or of
+    /// a place where `seg` runs along the line. Where the two do not cross, the closest place to `seg` is
+    /// one of them or an end of the line.
+    fn approaches(&self, line: Line, seg: &PathSeg) -> Vec<Point> {
+        let along = line.p1 - line.p0;
+        // The distance from the line, times its length, is the y coordinate of the turned segment.
+        let turned = Affine::new([along.x, -along.y, along.y, along.x, 0.0, 0.0]) * *seg;
+        let place = |t: f64| {
+            let p = seg.eval(t);
+            let on_line = line.p0.lerp(line.p1, ((p - line.p0).dot(along) / along.hypot2()).clamp(0.0, 1.0));
+            (p.distance(on_line) <= self.tolerance).then_some(on_line)
+        };
+        [0.0, 1.0].into_iter().chain(kurbo::ParamCurveExtrema::extrema(&turned)).filter_map(place).collect()
     }
 
     /// Whether the gesture reaches the part of the outline that the masks show, as [`Self::hits`] finds it.
@@ -98,6 +145,12 @@ impl Gesture<'_> {
             }
             for t in [0.5].into_iter().chain(b::tolerance_steps(from.distance(*to), self.tolerance)) {
                 if reaches(from.lerp(*to, t), work)? {
+                    return Ok(true);
+                }
+            }
+            if b::steps_are_coarse(from.distance(*to), self.tolerance) {
+                work.check(outline.len())?;
+                if outline.iter().any(|seg| !self.approaches(line, seg).is_empty()) {
                     return Ok(true);
                 }
             }
@@ -231,7 +284,7 @@ impl SourceMasks {
     /// tolerance.
     pub(super) fn strokes_along(&self, map: &BuilderMap, gesture: &Gesture<'_>) -> Result<Touched> {
         let shown = (!self.masks.iter().all(AncestorClips::is_empty)).then(|| self.shown_strokes(map, gesture.area)).transpose()?;
-        Ok(gesture.hits(shown.as_ref().unwrap_or(map)))
+        gesture.hits(shown.as_ref().unwrap_or(map), &mut Work::default())
     }
 
     /// Clips lines and edges, preserving their indices.
@@ -560,6 +613,80 @@ mod tests {
         for left in [3, 4] {
             let refused = nears(10.0, 50.0, &mut Work { parts: 0, checks: MAX_CHECKS - left }).unwrap_err();
             assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+        }
+    }
+
+    /// A scribble line too long for samples less than the tolerance apart still reaches a piece that it passes
+    /// within the tolerance, by the end of the piece or by the top of its curve.
+    #[test]
+    fn a_long_scribble_line_reaches_what_it_passes() {
+        let masks = masked_by(square(0.0));
+        let points = [Point::new(0.0, 50.0), Point::new(10_000.0, 50.0)];
+        assert!(b::steps_are_coarse(10_000.0, 0.1) && !b::steps_are_coarse(200.0, 0.1));
+        let area = Rect::from_points(points[0], points[1]).inflate(0.1, 0.1);
+        let gesture = Gesture { points: &points, samples: &points, tolerance: 0.1, area };
+        // Halfway between two of the places along the line, which are 2.5 points apart.
+        let upright = |top: f64| SubPath::polyline(&[Point::new(51.25, top), Point::new(51.25, 90.0)], false);
+        let arch = |top: f64| {
+            let mut arch = SubPath::polyline(&[Point::new(50.5, 62.0), Point::new(52.0, 62.0)], false);
+            // The middle of the curve is 3/4 of the way from its ends to its handles.
+            let handles = 62.0 + (top - 62.0) * 4.0 / 3.0;
+            arch.anchors[0].h_out = Point::new(51.0, handles);
+            arch.anchors[1].h_in = Point::new(51.5, handles);
+            arch
+        };
+        for (outline, reached) in [(upright(50.05), true), (arch(50.05), true), (upright(50.15), false), (arch(50.15), false)] {
+            let path = PathData::single(outline);
+            assert_eq!(gesture.nears_outline(&masks, &path, &mut Work::default()).unwrap(), reached, "{path:?}");
+            let bounds = path.bounds().unwrap();
+            let pieces = vec![(craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds)];
+            let hits = gesture.hits(&BuilderMap { lines: pieces.clone(), ..Default::default() }, &mut Work::default()).unwrap();
+            assert_eq!((hits.lines.len(), hits.edges.len()), (usize::from(reached), 0), "a line: {bounds:?}");
+            let hits = gesture.hits(&BuilderMap { edges: pieces, ..Default::default() }, &mut Work::default()).unwrap();
+            assert_eq!((hits.lines.len(), hits.edges.len()), (0, usize::from(reached)), "an edge: {bounds:?}");
+        }
+
+        // The first line runs along the scribble, and two others are nearer at its ends.
+        let level = |from: f64, to: f64, y: f64| {
+            let path = PathData::single(SubPath::polyline(&[Point::new(from, y), Point::new(to, y)], false));
+            let bounds = path.bounds().unwrap();
+            (craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds)
+        };
+        let map = BuilderMap { lines: vec![level(51.0, 51.8, 50.08), level(50.9, 51.1, 50.04), level(51.7, 51.9, 50.04)], ..Default::default() };
+        let mut hits = gesture.hits(&map, &mut Work::default()).unwrap();
+        hits.lines.sort_unstable();
+        assert_eq!(hits.lines, [0, 1, 2]);
+        let Err(refused) = gesture.hits(&map, &mut Work { parts: 0, checks: MAX_CHECKS }) else { panic!("the tests exceed the limit") };
+        assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+    }
+
+    /// A place tested along a long scribble line counts each piece of the map and the segments of the pieces near it,
+    /// and the line counts the segments of the pieces that it passes.
+    #[test]
+    fn places_along_a_long_scribble_line_count_the_segments_near_them() {
+        let points = [Point::new(0.0, 50.0), Point::new(10_000.0, 50.0)];
+        let area = Rect::from_points(points[0], points[1]).inflate(0.1, 0.1);
+        let gesture = Gesture { points: &points, samples: &points, tolerance: 0.1, area };
+        let piece = |outline: &[Point]| {
+            let path = PathData::single(SubPath::polyline(outline, false));
+            let bounds = path.bounds().unwrap();
+            (craft_pathops::Shape::new(path, FillRule::NonZero, 0), bounds)
+        };
+        // Only the first end of these three segments is near the line. The other piece is far from it.
+        let passed = piece(&[Point::new(51.25, 50.05), Point::new(51.25, 90.0), Point::new(60.0, 90.0), Point::new(60.0, 95.0)]);
+        let far = piece(&[Point::new(51.25, 150.0), Point::new(51.25, 190.0), Point::new(60.0, 190.0)]);
+        let in_lines = BuilderMap { lines: vec![passed.clone(), far.clone()], ..Default::default() };
+        let in_edges = BuilderMap { lines: vec![far], edges: vec![passed], ..Default::default() };
+        for (map, found) in [(in_lines, (1, 0)), (in_edges, (0, 1))] {
+            // The three segments against the line, then one place against two pieces and three segments.
+            let mut work = Work { parts: 0, checks: MAX_CHECKS - 8 };
+            let hits = gesture.hits(&map, &mut work).unwrap();
+            assert_eq!((hits.lines.len(), hits.edges.len()), found);
+            assert_eq!(work.checks, MAX_CHECKS);
+            for left in [2, 7] {
+                let Err(refused) = gesture.hits(&map, &mut Work { parts: 0, checks: MAX_CHECKS - left }) else { panic!("{left} tests left") };
+                assert!(refused.to_string().contains(TOO_MANY_CROSSINGS), "{refused}");
+            }
         }
     }
 
