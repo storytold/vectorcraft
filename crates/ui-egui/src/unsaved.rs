@@ -200,9 +200,12 @@ fn access(app: &VectorcraftApp) -> (ScopeHandle, bool) {
     (ScopeHandle::capture(), app.automation_asked())
 }
 
-/// Nothing closes while a file dialog's sheet is on the window (macOS): what asked for it runs
-/// again when it answers. (Elsewhere the dialog is a window of its own, and closing goes on.)
-pub(crate) fn refuse_while_picking(app: &VectorcraftApp) -> Result<(), String> {
+/// Nothing closes while a plug-in run holds the documents, or while a file dialog's sheet is on the window (macOS): what
+/// asked for it runs again when it answers. (Elsewhere the dialog is a window of its own, and closing goes on.)
+pub(crate) fn refuse_while_busy(app: &VectorcraftApp) -> Result<(), String> {
+    if app.session.plugin_calls_open() {
+        return Err(vectorcraft_engine::EngineError::PluginBusy.to_string());
+    }
     if app.file_sheet_open() { Err(crate::file_asks::busy().into()) } else { Ok(()) }
 }
 
@@ -377,9 +380,11 @@ fn subject(app: &VectorcraftApp) -> Option<Subject> {
 }
 
 /// Goes on with the closes that wait for files once those are written, and shows, reads and
-/// dismisses their prompt. It runs once per frame, also while the window is hidden.
+/// dismisses their prompt. It runs once per frame, also while the window is hidden. The closes and
+/// their prompt wait while a script runs, and while a plug-in run holds the documents
+/// ([`crate::plugin_runs::holds_documents`]): the prompt would hide that run's Cancel.
 pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    if app.session.script_running() {
+    if app.session.script_running() || crate::plugin_runs::holds_documents(app) {
         return;
     }
     app.close_waits.finished = false;
@@ -424,7 +429,11 @@ pub(crate) fn pump_waiting(app: &mut VectorcraftApp, ctx: &egui::Context) {
 /// dialog that waited behind another one, such as the message about an export that failed under the
 /// prompt of a waiting close, counts too: it opens in the next frame drawn. The question whether to
 /// replace the files of a save or export counts until it is answered, also beside a script's palette.
+/// A close also waits while a plug-in run holds the documents.
 fn interrupted(app: &VectorcraftApp) -> bool {
+    if app.session.plugin_calls_open() {
+        return true;
+    }
     let dragging = app.canvas.grab.is_some() || app.session.active().is_some_and(|d| d.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
     let queued = || app.dialogs().is_some_and(|d| d.with(|h| !h.is_empty() && h.open_dialogs().is_empty()));
     dragging || app.file_dialog_open() || app.asking_dialog_open() || !app.saves.replace_unanswered.is_empty() || queued()
@@ -604,7 +613,7 @@ fn closes_now(app: &mut VectorcraftApp, by: By) -> By {
 }
 
 fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String> {
-    refuse_while_picking(app)?;
+    refuse_while_busy(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
     if let Some(waits) = put_off(app, (Then::Close, Some(uid)), &by) {
         return Ok(waits);
@@ -622,7 +631,7 @@ fn close_by(app: &mut VectorcraftApp, i: usize, by: By) -> Result<Value, String>
 /// cannot be written yet stays open. The closed document is not listed for reopening.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn close_discarding(app: &mut VectorcraftApp, i: usize) -> Result<Value, String> {
-    refuse_while_picking(app)?;
+    refuse_while_busy(app)?;
     let uid = app.session.documents().get(i).ok_or("no such document")?.uid;
     finish_pending_of(app, uid);
     if app.background.writes_for(uid) {
@@ -653,7 +662,7 @@ fn must_ask(app: &VectorcraftApp, d: &DocState, then: Then) -> bool {
 }
 
 fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value, String> {
-    refuse_while_picking(app)?;
+    refuse_while_busy(app)?;
     if let Some(waits) = put_off(app, (then, None), &by) {
         return Ok(waits);
     }

@@ -465,9 +465,13 @@ fn report(app: &mut VectorcraftApp, result: Result<Value, String>) {
     }
 }
 
-/// Once per frame, before the save flow's pump: run the continuations of the answered picks.
+/// Once per frame, before the save flow's pump: run the continuations of the answered picks. The answers wait while a
+/// plug-in run holds the documents, which refuses the commands that the continuations run.
 pub(crate) fn poll(app: &mut VectorcraftApp) {
     app.file_asks.automated = false;
+    if app.session.plugin_calls_open() {
+        return;
+    }
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let Some(host) = Host::try_of_ctx(&ctx) else { return };
     let mut answered = Vec::new();

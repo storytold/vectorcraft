@@ -161,16 +161,8 @@ impl LivePreview {
     /// either way. OK is refused during a gesture that suspended the preview or while another edit is in progress.
     /// On an error the dialog stays open.
     pub fn commit(self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
-        if app.session().dialog_preview_suspended() {
-            return Err(tl!("Finish the active edit first.").to_owned());
-        }
+        self.end_other_edit(app)?;
         if !self.owns(app) {
-            if app.session().in_interaction() {
-                app.keep_typing()?;
-            }
-            if app.session().in_interaction() {
-                return Err(tl!("Finish the active edit first.").to_owned());
-            }
             return app.run_on_opening_artboard(cmd, params);
         }
         let result = app.preview_on_opening_artboard(cmd, &params).and_then(|answer| {
@@ -186,6 +178,30 @@ impl LivePreview {
         };
         app.show_answer(cmd, &answer);
         Ok(Value::Null)
+    }
+
+    /// OK for a command that the caller then starts in the background: rolls this preview back, so that the command is given
+    /// the document without it. OK is refused when [`LivePreview::commit`] refuses it, and typing in progress is kept first
+    /// too.
+    pub fn clear_for_run(self, app: &mut VectorcraftApp) -> Result<(), String> {
+        self.end_other_edit(app)?;
+        self.cancel(app);
+        Ok(())
+    }
+
+    /// Keeps typing in progress as an undo step of its own, unless it is in this preview's interaction. An error during a
+    /// gesture that suspended the preview and while another edit is in progress.
+    fn end_other_edit(&self, app: &mut VectorcraftApp) -> Result<(), String> {
+        if !app.session().dialog_preview_suspended() {
+            if self.owns(app) || !app.session().in_interaction() {
+                return Ok(());
+            }
+            app.keep_typing()?;
+            if !app.session().in_interaction() {
+                return Ok(());
+            }
+        }
+        Err(tl!("Finish the active edit first.").to_owned())
     }
 
     /// OK for a selection command: rolls its preview back and runs the command without an interaction.

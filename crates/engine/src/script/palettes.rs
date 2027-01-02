@@ -47,13 +47,17 @@ impl Session {
     }
 
     /// Whether [`Session::script_palette_start`] can start a waiting event's run now: an event
-    /// waits, no run is going, and no undo group is open, which a run cannot start in, nor a drag
-    /// in a document other than the active one. A drag in the active document is not counted,
-    /// since starting the run settles it. While the installed fonts are still being read, an event
-    /// waits for them when an open document has type ([`Session::awaits_fonts`]), which its handler
-    /// may measure.
+    /// waits, no run is going, no plug-in run holds the documents ([`Session::plugin_calls_open`]),
+    /// and no undo group is open, which a run cannot start in, nor a drag in a document other than
+    /// the active one. A drag in the active document is not counted, since starting the run settles
+    /// it. While the installed fonts are still being read, an event waits for them when an open
+    /// document has type ([`Session::awaits_fonts`]), which its handler may measure.
     pub fn script_palette_can_start(&self) -> bool {
-        !self.script_palettes.waiting.is_empty() && !self.script_running() && !self.palette_run_blocked() && !self.awaits_fonts()
+        !self.script_palettes.waiting.is_empty()
+            && !self.script_running()
+            && !self.plugin_calls_open()
+            && !self.palette_run_blocked()
+            && !self.awaits_fonts()
     }
 
     /// Whether an open edit keeps a palette event's run from starting: an undo group, the
@@ -90,7 +94,8 @@ impl Session {
         if self.script_palettes.waiting.is_empty() {
             return None;
         }
-        // An event waits while a drag or an undo group is open, which a run cannot start in.
+        // An event waits while a drag or an undo group is open, which a run cannot start in, and while
+        // a plug-in run holds the documents.
         if let Err(e) = self.settle_for_script().and_then(|()| self.finish_fonts()) {
             return Some(Err(e));
         }

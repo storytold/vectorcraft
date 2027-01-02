@@ -71,7 +71,7 @@ fn answer(h: &mut Harness<'static, VectorcraftApp>, ok: bool) {
 }
 
 /// The triangle the light test filters return.
-const TRIANGLE: &str = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
+pub(crate) const TRIANGLE: &str = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
 
 /// Installs a light filter `id` of plug-in API level 2 with `params` that returns [`TRIANGLE`],
 /// granted as the user would grant it. With `progress` it lists the `progress` permission, and its
@@ -212,13 +212,22 @@ fn answer_open(app: &mut VectorcraftApp, ok: bool) {
 /// Installs filter `id`, which calls `select.all` and then returns `output`, granted as the user
 /// would grant it.
 fn install_caller(app: &mut VectorcraftApp, id: &str, output: &str) {
+    install_calling(app, id, "select.all", "{}", output);
+}
+
+/// [`install_caller`] for a filter that calls `command` with the JSON object `args`.
+pub(crate) fn install_calling(app: &mut VectorcraftApp, id: &str, command: &str, args: &str, output: &str) {
     let grant = json!(["doc.read", "doc.write", "commands"]);
-    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["select.all"]}}"#);
-    let imports = r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
-  (data (i32.const 0x2000) "select.all")
-  (data (i32.const 0x2100) "{}")"#;
-    let first = "(drop (call $vc_call (i32.const 0x2000) (i32.const 10) (i32.const 0x2100) (i32.const 2)))";
-    let wasm = wat::parse_str(tpl::with_imports(&manifest, imports, first, output)).unwrap();
+    let manifest = format!(r#"{{"id":"{id}","name":"Test {id}","kind":"filter","api":2,"permissions":{grant},"commandAllowlist":["{command}"]}}"#);
+    let imports = format!(
+        r#"(import "env" "vc_call" (func $vc_call (param i32 i32 i32 i32) (result i32)))
+  (data (i32.const 0x2000) "{command}")
+  (data (i32.const 0x2100) "{}")"#,
+        args.replace('"', "\\22")
+    );
+    let (name, len) = (command.len(), args.len());
+    let first = format!("(drop (call $vc_call (i32.const 0x2000) (i32.const {name}) (i32.const 0x2100) (i32.const {len})))");
+    let wasm = wat::parse_str(tpl::with_imports(&manifest, &imports, &first, output)).unwrap();
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
 }
 
