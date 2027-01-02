@@ -297,7 +297,9 @@ fn global_edit_keeps_the_gradient_in_the_mask_of_a_mesh_that_follows() {
             run(&mut s, cmd, params.clone());
             mask_vector(&s, peer)
         });
-        assert!(fitted.iter().zip(&placed).all(|(a, b)| (a - b).abs() < 0.01), "{cmd}: {fitted:?}, not {placed:?}");
+        for (fit, place) in fitted.into_iter().zip(placed) {
+            assert!((fit - place).abs() < 0.01, "{cmd}: {fitted:?}, not {placed:?}");
+        }
         assert_ne!(fitted, [59.0, 25.0, 81.0, 25.0, 1.0], "{cmd} moves the gradient in the mask");
     }
 }
