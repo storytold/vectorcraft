@@ -20091,7 +20091,8 @@ fills: closing the path or turning the setting off shows them again. These rules
 The shape Control bar's numeric edits preview changes to selected shapes and future tool settings together.
 Cancel restores both, including the separate scalar radius and per-corner radii. Accept keeps the new settings;
 Undo restores the selected artwork. A canceled edit whose tool or document ownership has ended cannot overwrite
-the new tool's settings.
+the new tool's settings. An emptied field restores both as Cancel does. Neither one restores a value that another
+edit has already kept as an undo step, or tool settings that were changed outside the field after its last value.
 
 ## Live Corners
 

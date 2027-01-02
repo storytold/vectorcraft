@@ -392,6 +392,28 @@ fn an_image_updated_while_it_converts_is_converted_again_off_the_ui_thread() {
     }
 }
 
+/// The progress window names what an embed does once it is made again for other color settings: converting the colors, or
+/// only reading the file when the new policies keep them.
+#[test]
+fn an_embed_made_again_shows_whether_it_converts_colors() {
+    if !crate::testing::in_own_process("placing::tests::an_embed_made_again_shows_whether_it_converts_colors") {
+        return;
+    }
+    let (mut app, id) = converting_app(true);
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    assert_eq!(super::shown(&app).unwrap().step, "Converting colors…");
+    for (policy, step) in [("preserveEmbedded", "Reading the file…"), ("convert", "Converting colors…")] {
+        wait(&mut app);
+        let p = &mut app.placing.pending[0];
+        p.ready = p.done.try_recv().ok();
+        app.run("edit.colorSettings", json!({"rgbPolicy": policy, "cmykPolicy": "preserveEmbedded"})).unwrap();
+        assert!(decode_again(&mut app), "{policy}: the images are made for the new policies");
+        assert_eq!(super::shown(&app).unwrap().step, step, "{policy}");
+    }
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+}
+
 /// An embed whose document was closed meanwhile says so.
 #[test]
 fn an_embed_whose_document_was_closed_says_so() {
@@ -431,13 +453,13 @@ fn relink_to_its_folder(app: &mut VectorcraftApp, id: u64, path: &str) {
     crate::tests::picks::poll(app, &ctx);
 }
 
-/// An [`app`] with a picture placed linked, and another picture of the same name in another folder →
-/// the app, the image's id and the other picture's path.
-fn relinking_app(background: bool) -> (VectorcraftApp, u64, String) {
+/// An [`app`] with a picture placed linked, and another picture of the same name in another folder, both in folders of
+/// `test`'s own → the app, the image's id and the other picture's path.
+fn relinking_app(test: &str, background: bool) -> (VectorcraftApp, u64, String) {
     let mut app = app(background);
-    let first = saved("relink-from", "photo.png", &picture(Png, 20, 10));
+    let first = saved(&format!("{test}-from"), "photo.png", &picture(Png, 20, 10));
     let id = app.run("file.place", json!({"path": first})).unwrap()["ids"][0].as_u64().unwrap();
-    (app, id, saved("relink-to", "photo.png", &picture(Png, 30, 30)))
+    (app, id, saved(&format!("{test}-to"), "photo.png", &picture(Png, 30, 30)))
 }
 
 /// Replace Image, the Relink dialog and Relink to Folder read and decode the file off the UI thread,
@@ -451,11 +473,11 @@ fn a_file_is_read_off_the_ui_thread_to_relink_an_image() {
     let ways: [(Relink, &str); 3] =
         [(replace_image, "Replaced 1 image"), (ok_relink, "Relinked 1 image"), (relink_to_its_folder, "Relinked 1 image")];
     for (n, (relink, line)) in ways.into_iter().enumerate() {
-        let (mut at_once, id, path) = relinking_app(false);
+        let (mut at_once, id, path) = relinking_app("relink", false);
         relink(&mut at_once, id, &path);
         assert!(at_once.placing.pending.is_empty(), "way {n}");
 
-        let (mut app, id, path) = relinking_app(true);
+        let (mut app, id, path) = relinking_app("relink", true);
         let before = state(&app);
         assert!(state(&at_once).0 != before.0, "way {n}: relinked");
         relink(&mut app, id, &path);
@@ -476,14 +498,14 @@ fn a_file_is_read_off_the_ui_thread_to_relink_an_image() {
 /// automation runs at once.
 #[test]
 fn a_relink_stopped_while_its_file_is_read_changes_nothing() {
-    let (mut app, id, path) = relinking_app(true);
+    let (mut app, id, path) = relinking_app("relink-stopped", true);
     let before = state(&app);
     replace_image(&mut app, id, &path);
     assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
     poll(&mut app);
     assert!(state(&app) == before && app.ui.status.is_empty(), "canceled: {}", app.ui.status);
 
-    let broken = saved("relink-to", "broken.png", b"no picture");
+    let broken = saved("relink-stopped-to", "broken.png", b"no picture");
     replace_image(&mut app, id, &broken);
     placed(&mut app);
     assert!(state(&app) == before && app.ui.status.contains("broken.png"), "{}", app.ui.status);
@@ -494,13 +516,13 @@ fn a_relink_stopped_while_its_file_is_read_changes_nothing() {
     placed(&mut app);
     assert!(state(&app) == cleared, "deleted: {}", app.ui.status);
 
-    let (mut app, id, path) = relinking_app(true);
+    let (mut app, id, path) = relinking_app("relink-stopped", true);
     replace_image(&mut app, id, &path);
     app.session.execute("file.close", &json!({})).unwrap();
     placed(&mut app);
     assert_eq!(app.ui.status, "Couldn't relink to photo.png: the document was closed");
 
-    let (mut app, id, path) = relinking_app(true);
+    let (mut app, id, path) = relinking_app("relink-stopped", true);
     let before = state(&app);
     app.run("links.relink", json!({"ids": [id], "path": path})).unwrap();
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation relinks at once");
@@ -672,6 +694,29 @@ fn the_open_notes_show_again_after_the_question_about_modified_links() {
             assert_eq!(app.ui.status, "no such file", "{what}");
         }
         assert_eq!(pixel_width(&app, id), width, "{what}");
+    }
+}
+
+/// The notes of a Copy do not show again after the question about modified links when a later Copy, which left none,
+/// was made while the file was read: neither after the update nor after a cancel.
+#[test]
+fn notes_of_an_earlier_copy_do_not_show_again_after_an_update() {
+    type End = fn(&mut VectorcraftApp);
+    let ends: [(End, u32); _] = [(placed, 30), (|app| assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1), 20)];
+    for (n, (end, width)) in ends.into_iter().enumerate() {
+        for noted_between in [false, true] {
+            let (mut app, id, _) = updating_app(&format!("update-copy-notes-{n}-{noted_between}"), true);
+            crate::sysclip::show_copy_notes(&mut app, false, vec!["a note".into(), "another note".into()]);
+            assert!(app.ui.status_notes.is_some(), "the copy left notes");
+            ok_update_question(&mut app, id);
+            if noted_between {
+                crate::sysclip::show_copy_notes(&mut app, false, vec!["a newer note".into()]);
+            }
+            crate::sysclip::show_copy_notes(&mut app, false, vec![]);
+            end(&mut app);
+            assert!(app.placing.pending.is_empty(), "end {n}");
+            assert_eq!((app.ui.status.as_str(), pixel_width(&app, id)), ("", width), "end {n}, noted between: {noted_between}");
+        }
     }
 }
 
@@ -1166,7 +1211,7 @@ fn a_read_without_targets_left_keeps_the_document_in_front() {
 /// was read.
 #[test]
 fn a_relink_says_how_many_images_it_left_out() {
-    let (mut app, first, path) = relinking_app(true);
+    let (mut app, first, path) = relinking_app("relink-counted", true);
     let second =
         app.run("file.place", json!({"path": saved("relink-second", "second.png", &picture(Png, 8, 8))})).unwrap()["ids"][0].as_u64().unwrap();
     let picker = crate::tests::picks::scripted(&mut app);
@@ -1194,7 +1239,7 @@ fn a_relink_leaves_an_image_that_was_relinked_while_its_file_was_read() {
     type Relink = fn(&mut VectorcraftApp, u64, &str);
     let ways: [Relink; 3] = [replace_image, ok_relink, relink_to_its_folder];
     for (n, relink) in ways.into_iter().enumerate() {
-        let (mut app, id, path) = relinking_app(true);
+        let (mut app, id, path) = relinking_app("relink-kept", true);
         relink(&mut app, id, &path);
         app.run("links.relink", json!({"ids": [id], "path": newer})).unwrap();
         let after = state(&app);
@@ -1204,7 +1249,7 @@ fn a_relink_leaves_an_image_that_was_relinked_while_its_file_was_read() {
         // Relink to Folder can name the file it didn't find instead.
         assert!(n == 2 || app.ui.status.starts_with("Nothing was relinked"), "way {n}: {}", app.ui.status);
 
-        let (mut app, id, path) = relinking_app(true);
+        let (mut app, id, path) = relinking_app("relink-kept", true);
         relink(&mut app, id, &path);
         replace_image(&mut app, id, &newer);
         assert_eq!(app.placing.pending.len(), 2, "way {n}");

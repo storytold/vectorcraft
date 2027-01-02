@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use craft::behavior::{Mixed, PointerButton};
 use craft::keymap::Mods;
 use craft::ui::contract::Role;
@@ -490,6 +488,53 @@ fn a_dragged_swatch_is_named_only_in_its_own_document() {
     take_drop(&mut app, FIND, &row);
     take_drop(&mut app, REPLACE, &row);
     assert_eq!(texts_of(&app), before);
+}
+
+/// The fill dragged from the Fill/Stroke proxy sets a color by the name of its swatch. After the swatch gets another
+/// color during the drag, it sets the color that it was dragged with.
+#[test]
+fn a_dragged_fill_keeps_its_color_when_its_swatch_changes() {
+    for (edit, expected) in [(false, "Ink"), (true, "cmyk 90 20 0 0")] {
+        let mut panel = Panel::showing(app(), |app, ui| {
+            begin_frame(app, ui.ctx());
+            ui.scope_builder(UiBuilder::new().max_rect(PANEL).id_salt("search"), |ui| search_replace::show(app, ui));
+            ui.scope_builder(UiBuilder::new().max_rect(STRIP).id_salt("proxy"), |ui| crate::panels::draw_proxy(app, ui));
+        });
+        panel.room(vec2(300.0, 1000.0));
+        (0..2).for_each(|_| panel.frame());
+        let fill = swatch_at(&panel, STRIP, "Fill");
+        let replace = panel.rect("Pick Replace Color").center();
+        panel.drag_hold_between(fill, replace);
+        panel.frame();
+        if edit {
+            panel.app().run("swatch.edit", json!({"name": "Ink", "color": {"c": 0, "m": 0, "y": 100, "k": 0}})).unwrap();
+        }
+        panel.release();
+        panel.frame();
+        assert_eq!(texts(&panel).1, expected);
+    }
+}
+
+/// A tint swatch that is dragged while its base is deleted and made again in another color gives the color it had.
+#[test]
+fn a_dragged_tint_does_not_take_the_color_of_a_new_base() {
+    use crate::panels::swatches::{DragStart, index_of};
+
+    let mut app = app();
+    let made = app.run("swatch.new", json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let name = made["name"].as_str().unwrap();
+    let (row, color) = {
+        let st = app.session.active().unwrap();
+        let color = st.doc.tint_paint("Ink", 0.4).and_then(|paint| paint.color()).unwrap();
+        (DragStart::of(st, index_of(&app)).swatch(name), color)
+    };
+    app.run("swatch.delete", json!({"names": ["Ink"], "unlink": false})).unwrap();
+    let yellow = json!({"name": "Ink", "color": {"c": 0, "m": 0, "y": 100, "k": 0}, "spot": true});
+    app.run("swatch.new", yellow).unwrap();
+    let st = app.session.active().unwrap();
+    let now = st.doc.tint_paint("Ink", 0.4).and_then(|paint| paint.color()).unwrap();
+    assert!(st.doc.swatch(name).is_some() && now != color, "the tint has a new base: {now:?}");
+    assert_eq!(ColorPick::of_drag(&mut app, &row), Some(ColorPick::color(color)));
 }
 
 /// A dragged tint uses its captured color after its base swatch changes. A Registration tint keeps its link and

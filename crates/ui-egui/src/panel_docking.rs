@@ -112,8 +112,8 @@ pub(crate) struct Runtime {
     pub(crate) rail_models: HashMap<String, crate::toolbar::RailModel>,
     /// Automatic tool strip closures requested during the dock pass.
     pub(crate) pending_strip_closures: Vec<String>,
-    /// The layout was switched while plug-ins loaded, so its torn-off groups are checked once they have
-    /// ([`check_switched_strips`]).
+    /// The layout was loaded at the start, or switched while plug-ins loaded, so its torn-off groups are checked once the
+    /// plug-ins have loaded ([`check_switched_strips`]).
     strips_unchecked: bool,
     /// A panel just floated out of a tool rail, whose window takes over the held press on the next
     /// pass, with the pointer at this point inside it ([`continue_move`]).
@@ -357,10 +357,17 @@ fn reconcile_switched_with(app: &mut VectorcraftApp, loading: bool) -> usize {
     closed_strips
 }
 
-/// Per frame, before the panels are drawn: once the plug-ins that loaded during a workspace switch are in, hides the
-/// torn-off groups that their toolbars do not have.
+/// The app just took the layout that was saved: when it has torn-off groups, [`check_switched_strips`] checks them.
+pub(crate) fn note_loaded_layout(app: &mut VectorcraftApp) {
+    let ws = &app.ui.dock_workspace;
+    let mut panels = ws.layout().panels().into_iter().chain(ws.hidden().iter().map(|(panel, _)| panel));
+    app.dock_rt.strips_unchecked = panels.any(|panel| panel.starts_with("strip:"));
+}
+
+/// Per frame, before the panels are drawn: once the plug-ins that load at the start or loaded during a workspace switch
+/// are in, hides the torn-off groups that their toolbars do not have. In Safe Mode, which loads no plug-in, they stay.
 pub(crate) fn check_switched_strips(app: &mut VectorcraftApp) {
-    if app.dock_rt.strips_unchecked && !app.session.plugins_loading() {
+    if app.dock_rt.strips_unchecked && !app.session.plugins_loading() && !vectorcraft_plugins::safe_mode::active() {
         let count = reconcile_switched(app);
         crate::toolbar::announce_closed_strips(app, count);
     }

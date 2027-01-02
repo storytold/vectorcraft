@@ -905,13 +905,13 @@ fn highlights(app: &VectorcraftApp, still: bool) -> bool {
 /// Highlighting:the object a click of the selection tools would pick, unless the click keeps the selection (the
 /// object, or with the Selection tool selected art inside it, is selected) or the object has too many points.
 /// None while the view moves (`still` false), under Snap to Grid or Pixel Preview, with a tool that is busy or is not
-/// a selection tool, and with the preference off. Shared Points, whose click picks no object, marks the edges under the
-/// pointer itself. `tool` is the tool whose marks show ([`super::shown_tool`]): while
-/// Cmd is held, the selection tool a press borrows.
+/// a selection tool, and with the preference off. Shared Points as the active tool, whose click picks no object, marks
+/// the edges under the pointer itself; while Cmd lends it, the object is outlined. `tool` is the tool whose marks show
+/// ([`super::shown_tool`]): while Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
     if !highlights(app, still)
         || app.session.tool_busy()
-        || tool == vectorcraft_tools::shared::ID
+        || [tool, app.session.tool_id()] == [vectorcraft_tools::shared::ID; 2]
         || !vectorcraft_tools::catalog::is_selection_tool(tool)
     {
         return None;

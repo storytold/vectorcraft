@@ -19,7 +19,8 @@ pub(crate) struct ClosedMemory {
     records: HashSet<u64>,
     /// The frames since [`forget_dropped_art`] last ran.
     frames: u32,
-    /// Decoded images of closed documents may be left: a render thread can decode or hold some after the close.
+    /// Decoded images of closed documents may be left: a render thread can decode or hold some after the close, and the
+    /// clipboard or an open document can keep some of a closed document that can reopen.
     images: bool,
 }
 
@@ -58,7 +59,8 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if released || app.closed_memory.images {
                 // Another render thread can still be drawing a closed document when one has released its caches.
                 let held = forget_images(app);
-                app.closed_memory.images = held || !waited;
+                // The clipboard or an open document can let go of an image of a listed closed document at any time.
+                app.closed_memory.images = held || !waited || !app.session.closed_documents().is_empty();
             }
         }
         return;
