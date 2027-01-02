@@ -15420,6 +15420,11 @@ regions that overprint or keep alpha, into that margin, or from one line of type
 `clipComplexRegions: false`, the image is extended only when no path painted over it overprints or keeps alpha. An
 area also keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the
 output limits over the larger area, or when the group is so complex that the work limit for it is reached.
+A blend of a shape and type, a symbol instance or a placed document keeps the steps that the page shows, and a Repeat of
+such art keeps its copies in place, in flattened art and in the images made of it. When a filter mixes the
+colors of neighboring pixels, as Mosaic Tiles, Sponge and Bas Relief do, the area that a color of its content can change
+is as much larger as the distance over which the filter mixes colors. Filters that set their tones from the whole object,
+such as Cutout, Fresco and Chrome, read all of it, also the part outside the page.
 A placed document flattens as the art it shows. A fill or stroke of its own is not drawn, so it does not change the flat
 art. Subject to the raster/vector balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
 stroked path that paints no brush stroke is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
