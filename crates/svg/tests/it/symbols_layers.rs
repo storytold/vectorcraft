@@ -542,9 +542,9 @@ fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
     d.symbols.push(Symbol { dynamic: false, name: "Sampled".into(), art: Arc::new(leaf) });
     let mut held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sampled".into(), xf: Affine::IDENTITY });
     held.extras_mut().repeater_color = Some(Box::new(ink.clone()));
-    // The first placement reaches nesting 8, where the sampled symbol can be written but its
+    // The first placement reaches nesting 48, where the sampled symbol can be written but its
     // child cannot. The matching page-level placement has room for the whole definition.
-    for level in 0..8 {
+    for level in 0..48 {
         let name = format!("Holder {level}");
         d.symbols.push(Symbol { dynamic: false, name: name.clone(), art: Arc::new(held) });
         held = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Affine::IDENTITY });
@@ -554,8 +554,11 @@ fn a_sampled_symbol_written_deeply_does_not_truncate_a_shallow_copy() {
     let shallow = instance(&mut d, "Sampled", Affine::translate((130.0, 60.0)));
     d.node_mut(shallow.id).unwrap().extras_mut().repeater_color = Some(Box::new(ink));
 
-    let svg = export(&d, &ExportOptions::default());
-    let rendered = resvg_render(&svg, 200, 120);
+    let (svg, rendered) = vectorcraft_doc::depth::with_deep_stack(|| {
+        let svg = export(&d, &ExportOptions::default());
+        let rendered = resvg_render(&svg, 200, 120);
+        (svg, rendered)
+    });
     let red_at = |x: usize| rendered.rgba[(60 * rendered.width as usize + x) * 4];
     assert_eq!(red_at(30), 255, "the deep placement omits its child");
     assert!(red_at(130) < 150, "the shallow placement draws its child: {svg}");

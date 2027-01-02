@@ -5700,12 +5700,14 @@ mod path_format_tests {
     }
 
     /// The art that instances with overrides show is searched once for each symbol, though every symbol
-    /// holds two of them and each is a copy with the overrides of the instance around it.
+    /// holds two of them and each is a copy with the overrides of the instance around it. Import reads the
+    /// 65,536 squares that sixteen symbols draw, so the file is written once, and not again with fewer symbols
+    /// inside one another.
     #[test]
     fn nested_overridden_instances_are_searched_for_blend_modes_once() -> Result<(), String> {
-        let (few, many) = (overridden_symbol_visits(12)?, overridden_symbol_visits(20)?);
-        assert!(few > 12, "each symbol's art is looked at: {few}");
-        assert!(many < 2 * few, "{few} visits for 12 symbols and {many} for 20");
+        let (few, many) = (overridden_symbol_visits(10)?, overridden_symbol_visits(16)?);
+        assert!(few > 10, "each symbol's art is looked at: {few}");
+        assert!(many < 2 * few, "{few} visits for 10 symbols and {many} for 16");
         Ok(())
     }
 

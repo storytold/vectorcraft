@@ -2490,7 +2490,12 @@ fn copies_of_a_clip_group_that_clips_by_an_overlap_do_not_clip_each_other() {
 #[test]
 fn a_clip_group_whose_clipping_members_do_not_overlap_yet_is_copied() {
     vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
-    let mut overlap = Node::group(NodeId(5), vec![Arc::new(clip_group(10, stroked_overlap()))]);
+    // Without an effect of its own on a member, the overlap is measured by its region and not by the boxes of
+    // the members.
+    let mut clip = stroked_overlap();
+    let square = Arc::make_mut(&mut clip.children_mut().unwrap()[0]);
+    square.appearance.fill_mut().unwrap().effects.clear();
+    let mut overlap = Node::group(NodeId(5), vec![Arc::new(clip_group(10, clip))]);
     overlap.extras_mut().clip_intersect = true;
     assert!(overlap.geometric_bounds().is_none(), "the members of the inner clipping path have no overlap");
     let mut group = clip_group(12, overlap);
