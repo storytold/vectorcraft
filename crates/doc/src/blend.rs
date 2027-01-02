@@ -5499,7 +5499,7 @@ fn paired_members(n: &Node) -> Vec<usize> {
 /// Is the first member of `n`, a group that does not clip, art the group keeps to be made again: the
 /// original shapes of a Shaper group, or the hidden source image of an Image Trace object, whose view
 /// is for the screen only?
-fn keeps_source(n: &Node) -> bool {
+pub(crate) fn keeps_source(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
             let image = |c: &Arc<Node>| !c.visible && matches!(c.kind, NodeKind::Image(_));

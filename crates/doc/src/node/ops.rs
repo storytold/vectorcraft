@@ -2084,84 +2084,95 @@ impl Node {
     /// none, but an instance in a compound shape does, and so does an image in a clipping path. Underlines and
     /// strikethroughs give none in a clipping path, in vertical type and in type on a path. An envelope, a Repeat and an
     /// Intertwine group give the shapes of the visible art in them, and a blend with steps those of hidden art and guides
-    /// too. Outside a clipping path, the painted frame or path of type in such a live object is a shape as well. A
-    /// clipped Repeater with art to copy gives its boundary, and an Intertwine group its raised areas.
+    /// too, except for the hidden members and guides of a compound shape. Images, symbol instances and clip groups count
+    /// in these live objects as they do outside them. Outside a clipping path, the painted frame or path of type in such
+    /// a live object is a shape as well. A clipped Repeater with art to copy gives its boundary, and an Intertwine group
+    /// its raised areas.
     pub fn has_member_shapes(&self) -> bool {
-        use std::ops::ControlFlow;
-
         /// Whether type `n` in a live object gives a shape by what it draws: its characters, underlines and
         /// strikethroughs, or its painted frame or path. Crop Marks alone do not paint the frame.
         fn live_type_draws(n: &Node, text: &crate::TextObject) -> bool {
             let _frames = crate::marks::MarkedFramesLeftOut::enter();
             crate::blend::has_letter_shapes(text, true) || n.type_path_shape().is_some()
         }
-        /// Whether `nodes` hold an object with a shape at any depth, hidden objects and guides included. `type_counts`
-        /// answers it for type.
-        fn hold_shape(nodes: &[Arc<Node>], type_counts: &dyn Fn(&Node, &crate::TextObject) -> bool) -> bool {
-            let has_shape = |n: &Node| match &n.kind {
+        /// What the objects at a place are for.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Role {
+            /// The members of a group: images and symbol instances give no shape.
+            Member,
+            /// The members of a compound shape: symbol instances give a shape.
+            CompoundMember,
+            /// A clipping path: images give a shape, symbol instances give none, and type counts by its glyphs alone.
+            ClippingPath,
+        }
+        /// Where an object is.
+        #[derive(Clone, Copy)]
+        struct Place {
+            role: Role,
+            /// In a live object, where type counts by all that it draws.
+            live: bool,
+            /// In the steps of a blend, which draw hidden objects and guides.
+            steps: bool,
+        }
+        /// Whether `n` has a box that a Repeater can copy, also when it is hidden or a guide. Type has one even when it
+        /// holds only spaces, and a clip group has that of its clipping path.
+        fn has_box(n: &Node) -> bool {
+            match &n.kind {
                 NodeKind::Path { path, .. } => !path.is_empty(),
-                NodeKind::Text(text) => type_counts(n, text),
-                // The walk visits the objects in these.
+                NodeKind::Group { .. } | NodeKind::Layer { .. } if n.clips() => clipping_path_gives(n, false),
                 NodeKind::Group { .. }
                 | NodeKind::Layer { .. }
                 | NodeKind::Compound { .. }
                 | NodeKind::Blend { .. }
                 | NodeKind::Envelope { .. }
-                | NodeKind::Repeat(_) => false,
+                | NodeKind::Repeat(_) => n.children().into_iter().flatten().any(|c| has_box(c)),
                 _ => true,
-            };
-            let mut stop = |n: &Node| if has_shape(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
-            nodes.iter().any(|n| n.try_walk(&mut stop).is_break())
+            }
         }
-        /// Whether live object `n` gives a shape, where `gives` answers it for an object in it. The steps of a blend
-        /// draw the hidden objects and guides in it. Type in them counts by all that it draws, and with `clips` by its
-        /// glyphs alone.
-        fn live_gives(n: &Node, clips: bool, gives: &dyn Fn(&Node) -> bool) -> bool {
-            let shown = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && gives(c));
+        /// Whether the clipping path of `n`, shown or hidden, gives a shape.
+        fn clipping_path_gives(n: &Node, steps: bool) -> bool {
+            n.clipping_path().is_some_and(|clip| gives(clip, Place { role: Role::ClippingPath, live: false, steps }))
+        }
+        /// Whether `n` gives a shape at the place `at`. Its own visibility does not count.
+        fn gives(n: &Node, at: Place) -> bool {
+            let inside = Place { live: true, steps: false, ..at };
+            let shown = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.visible && gives(c, inside));
             match &n.kind {
-                NodeKind::Blend { children, .. } if children.len() > 1 && clips => {
-                    hold_shape(children, &|_, text| crate::blend::has_letter_shapes(text, false))
-                }
-                NodeKind::Blend { children, .. } if children.len() > 1 => hold_shape(children, &live_type_draws),
+                NodeKind::Path { path, guide, .. } => (at.steps || !*guide) && !path.is_empty(),
+                NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|path| !path.is_empty()),
+                NodeKind::Text(text) if at.role == Role::ClippingPath => crate::blend::has_letter_shapes(text, false),
+                NodeKind::Text(text) if at.live => live_type_draws(n, text),
+                NodeKind::Text(text) => crate::blend::has_letter_shapes(text, true),
+                NodeKind::Image(_) => at.role == Role::ClippingPath,
+                NodeKind::SymbolInstance { .. } => at.role == Role::CompoundMember,
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, at),
+                NodeKind::Blend { children, .. } if children.len() > 1 => children.iter().any(|c| gives(c, Place { steps: true, ..inside })),
                 NodeKind::Blend { children, .. } | NodeKind::Envelope { content: children, .. } => shown(children),
                 NodeKind::Intertwine { children } => {
                     shown(children) || children.iter().any(|c| c.visible && crate::intertwine::tier_areas(c).next().is_some())
                 }
-                // A clipped Repeater clips to its boundary. Art without a shape makes no copies to clip, and type has a box
-                // to copy even when it holds only spaces.
-                NodeKind::Repeat(r) => shown(r.repeated()) || (r.clip_bounds().is_some() && hold_shape(r.repeated(), &|_, _| true)),
+                // A clipped Repeater clips to its boundary when it has art to copy.
+                NodeKind::Repeat(r) => shown(r.repeated()) || (r.clip_bounds().is_some() && r.repeated().iter().any(|c| has_box(c))),
                 _ => n.has_clip_shapes(),
             }
         }
-        /// Whether `n` gives a shape to the region that it clips to. Type clips by its glyphs alone.
-        fn clips_to_shape(n: &Node) -> bool {
-            match &n.kind {
-                NodeKind::Path { path, guide, .. } => !guide && !path.is_empty(),
-                NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).any(|path| !path.is_empty()),
-                NodeKind::Text(text) => crate::blend::has_letter_shapes(text, false),
-                NodeKind::Group { .. } | NodeKind::Layer { .. } => n.clip_members().any(|c| clips_to_shape(c)),
-                _ => live_gives(n, true, &clips_to_shape),
-            }
-        }
-        fn gives(n: &Node, in_compound: bool, in_live: bool) -> bool {
-            match &n.kind {
-                NodeKind::Path { .. } | NodeKind::Compound { .. } => clips_to_shape(n),
-                NodeKind::Text(text) if in_live => live_type_draws(n, text),
-                NodeKind::Text(text) => crate::blend::has_letter_shapes(text, true),
-                NodeKind::Image(_) => false,
-                NodeKind::SymbolInstance { .. } => in_compound,
-                NodeKind::Group { .. } | NodeKind::Layer { .. } => members(n, in_compound, in_live),
-                _ => live_gives(n, false, &|c| gives(c, in_compound, true)),
-            }
-        }
-        fn members(n: &Node, in_compound: bool, in_live: bool) -> bool {
+        /// Whether the members of group or layer `n` at the place `at` give a shape.
+        fn members(n: &Node, at: Place) -> bool {
             if n.clips() {
-                return n.clipping_path().is_some_and(|clip| clips_to_shape(clip));
+                return clipping_path_gives(n, at.steps);
             }
-            let in_compound = in_compound || n.is_compound_shape();
-            n.clip_members().any(|c| gives(c, in_compound, in_live))
+            let compound = n.is_compound_shape();
+            let at = if compound && at.role == Role::Member { Place { role: Role::CompoundMember, ..at } } else { at };
+            if !at.steps {
+                return n.clip_members().any(|c| gives(c, at));
+            }
+            // The steps of a compound shape leave out its hidden members and guides, and no step draws the art that a
+            // group keeps to be made again.
+            let drawn = |c: &Node| !compound || (c.visible && !c.is_guide());
+            let kept = usize::from(crate::blend::keeps_source(n));
+            n.children().into_iter().flatten().skip(kept).any(|c| drawn(c) && gives(c, at))
         }
-        members(self, false, false)
+        members(self, Place { role: Role::Member, live: false, steps: false })
     }
 
     /// Whether the fills and strokes of this object paint the shapes of its members: those of a group or layer do.
