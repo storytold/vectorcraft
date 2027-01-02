@@ -11737,7 +11737,9 @@ already walks Image Trace. Short agent entry points:
   `url` and `note` as one undo step, and refuses `overprintFill`, `overprintStroke` and `showCenter`, which belong to the
   selected object; `attributes.info` and the Attributes panel show the instance's image map, URL and note, with
   `symbolPart` true, the selected object's own overprint values, and no value for Show Center, the fill rule and the
-  path direction. The panel dims the overprint boxes and those controls. `appearance.copyFrom` takes the source's
+  path direction. The panel dims the overprint boxes and those controls. `svgInteractivity.setEvent`, `removeEvent` and
+  `clearEvents` without `ids` or `id` change the instance's events, which `svgInteractivity.info` and the SVG
+  Interactivity panel show. `appearance.copyFrom` takes the source's
   fill and stroke (including a gradient or pattern) for this instance only when `ids` is omitted and `reverse`,
   `append` and `defaultsOnly` are false or omitted, and only for each paint the Eyedropper Options pick up and
   apply; a paint disabled in either tree stays as it was. With `ids`, and `reverse` false or omitted, it copies
@@ -17905,12 +17907,14 @@ alone. For all of these commands, null is the same as leaving the key out.
 
 ## SVG interactivity
 
-The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?}`:
+The SVG Interactivity panel (`window.panel {panel: "svgInteractivity"}`) reads `svgInteractivity.info {ids?|id?}`:
 `events` (`[{event, script}]` in the panel's order, null where the objects differ), `files` (the linked JavaScript
 files) and `eventNames` (the 19 events the panel lists, from `onfocusin` to `onscroll`).
-`svgInteractivity.setEvent {event, script, ids?}` sets the JavaScript an event runs on the objects, replacing the
-event's script where they have one (an empty `script` removes it); `svgInteractivity.removeEvent {event, ids?}` and
-`svgInteractivity.clearEvents {ids?}` remove one event or all of them. Each is one undo step.
+`svgInteractivity.setEvent {event, script, ids?|id?}` sets the JavaScript an event runs on the objects, replacing the
+event's script where they have one (an empty `script` removes it); `svgInteractivity.removeEvent {event, ids?|id?}` and
+`svgInteractivity.clearEvents {ids?|id?}` remove one event or all of them. Each is one undo step. These commands act on
+the objects that `ids` or `id` names, and on the selection when neither is given. While an object of a dynamic symbol
+instance's art is selected, the selection is the instance.
 `svgInteractivity.addFile {file}` and `svgInteractivity.removeFile {file}` link and unlink a JavaScript file (a path
 or a URL, kept as given without surrounding spaces); a document links at most 64 files. `addFile` takes a file as
 already linked only when the same text is linked. With automation read roots in force, `info`, `addFile` and
