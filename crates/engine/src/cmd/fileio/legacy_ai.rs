@@ -1083,7 +1083,7 @@ impl FlattenBudget {
 /// Charge structural visits (including guides and the siblings examined by `up_to`) for
 /// every image, but charge expanded art only to prefixes that include it. A retained clipping
 /// path can be above the image, so its whole subtree enters with its enclosing group.
-fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Option<usize> {
+fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Option<(usize, bool)> {
     #[derive(Clone, Copy, Default)]
     struct Cost {
         own: usize,
@@ -1198,7 +1198,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
     struct Count<'a> {
         symbols: HashMap<&'a str, &'a Node>,
         boxes: vectorcraft_doc::SymbolBoxes<'a>,
-        memo: HashMap<(*const Node, Placement, bool), Cost>,
+        memo: HashMap<(*const Node, Placement, bool, bool), Cost>,
         inline_places: HashMap<*const vectorcraft_doc::TextObject, InlinePlaces>,
         // Keep a bounded number of exact placements, as the clipboard budget
         // does for distinct stretches. Other placements share their scale bound.
@@ -1213,7 +1213,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             a.checked_add(b).filter(|&total| total <= self.limit)
         }
 
-        fn node(&mut self, n: &'a Node, depth: usize, placement: Placement, shown: bool) -> Option<Cost> {
+        fn node(&mut self, n: &'a Node, depth: usize, placement: Placement, shown: bool, recolored: bool) -> Option<Cost> {
             if depth > vectorcraft_doc::depth::MAX_DRAWN_DEPTH || self.limit == 0 {
                 return None;
             }
@@ -1228,17 +1228,17 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                 placement
             };
             let ptr = std::ptr::from_ref(n);
-            let key = (ptr, placement, shown);
+            let key = (ptr, placement, shown, recolored);
             if let Some(&count) = self.memo.get(&key) {
                 return Some(count);
             }
             if !self.active.insert(ptr) {
                 return None;
             }
-            let mut total = if shown { self.extra(n, depth, placement)? } else { Cost::default() };
+            let mut total = if shown { self.extra(n, depth, placement, recolored)? } else { Cost::default() };
             total.own = self.add(total.own, 1)?;
             for child in n.children().into_iter().flatten() {
-                let cost = self.node(child, depth + 1, placement, shown && child.visible)?;
+                let cost = self.node(child, depth + 1, placement, shown && child.visible, recolored)?;
                 total.own = self.add(total.own, cost.own)?;
                 total.expanded = self.add(total.expanded, cost.expanded)?;
             }
@@ -1259,10 +1259,10 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                 .clone()
         }
 
-        fn extra(&mut self, n: &'a Node, depth: usize, placement: Placement) -> Option<Cost> {
+        fn extra(&mut self, n: &'a Node, depth: usize, placement: Placement, recolored: bool) -> Option<Cost> {
             let mut total = Cost::default();
             if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-                total = self.node(&mask.art, depth + 1, placement, true)?;
+                total = self.node(&mask.art, depth + 1, placement, true, recolored)?;
             }
             match &n.kind {
                 NodeKind::SymbolInstance { symbol, xf } => {
@@ -1285,7 +1285,8 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                         } else {
                             (false, placement.through(*xf))
                         };
-                        let mut cost = self.node(art, depth + 1, placed, true)?;
+                        let recolored = recolored || vectorcraft_doc::symbol_overrides::repaints(n) || n.extras().repeater_color.is_some();
+                        let mut cost = self.node(art, depth + 1, placed, true, recolored)?;
                         if sliced {
                             cost.own = cost.own.checked_mul(vectorcraft_doc::MAX_SLICE_GROWTH as usize)?;
                         }
@@ -1296,38 +1297,82 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                     let places = self.inline_places(t);
                     for (run, inline) in t.runs.iter().enumerate().filter_map(|(i, r)| Some((i, r.inline.as_ref()?))) {
                         let Some(art) = self.symbols.get(inline.symbol.as_str()).copied() else { continue };
-                        let placed = places.get(&run).map_or(Placement::Unknown, |xf| {
-                            placement.through(self.boxes.document().inline_placement(&inline.symbol, t.xf * *xf).xf)
-                        });
-                        let cost = self.node(art, depth + 1, placed, true)?.total()?;
+                        // Overset graphics have no placement and the renderer does not draw them.
+                        let Some(xf) = places.get(&run) else { continue };
+                        let placed = placement.through(self.boxes.document().inline_placement(&inline.symbol, t.xf * *xf).xf);
+                        let cost = self.node(art, depth + 1, placed, true, recolored)?.total()?;
                         total.expanded = self.add(total.expanded, cost)?;
                     }
                 }
-                NodeKind::Blend { children, spec } => {
-                    // One intermediate step can contain art from both of its keys.
-                    // Count their expanded costs as well; the keys themselves are
-                    // already counted by the ordinary tree walk.
-                    for (pair, steps) in children.windows(2).zip(placement.steps(children, spec)) {
-                        if steps == 0 {
-                            continue;
+                NodeKind::Blend { children, spec } => self.blend_copies(children, spec, depth, placement, recolored, &mut total)?,
+                NodeKind::Repeat(r) => self.repeat_copies(r, depth, placement, recolored, &mut total)?,
+                NodeKind::Intertwine { children } => {
+                    for child in children.iter().filter(|c| c.visible) {
+                        let raised = vectorcraft_doc::intertwine::tier_areas(child).count();
+                        if raised != 0 {
+                            let cost = self.node(child, depth + 1, placement, true, recolored)?;
+                            total.own = self.add(total.own, self.add(cost.own, 2)?.checked_mul(raised)?)?;
+                            total.expanded = self.add(total.expanded, cost.expanded.checked_mul(raised)?)?;
                         }
-                        let copied = placement.between(&pair[0], &pair[1], depth + 1);
-                        let a = self.node(&pair[0], depth + 1, copied, true)?;
-                        let b = self.node(&pair[1], depth + 1, copied, true)?;
-                        total.own = self.add(total.own, self.add(a.own, b.own)?.checked_mul(steps)?)?;
-                        total.expanded = self.add(total.expanded, self.add(a.expanded, b.expanded)?.checked_mul(steps)?)?;
                     }
                 }
-                NodeKind::Repeat(r) => self.repeat_copies(r, depth, placement, &mut total)?,
                 _ => {}
             }
             Some(total)
         }
 
-        fn repeat_copies(&mut self, r: &'a vectorcraft_doc::RepeatSpec, depth: usize, placement: Placement, total: &mut Cost) -> Option<()> {
+        fn blend_copies(
+            &mut self,
+            children: &'a [Arc<Node>],
+            spec: &vectorcraft_doc::BlendSpec,
+            depth: usize,
+            placement: Placement,
+            recolored: bool,
+            total: &mut Cost,
+        ) -> Option<()> {
+            let mut steps = placement.steps(children, spec);
+            if recolored && placement != Placement::Unknown && matches!(spec.spacing, vectorcraft_doc::BlendSpacing::SmoothColor) {
+                // Like the clipboard budget, include uniform paint: keys that
+                // share one color can space their steps by distance instead.
+                // Arbitrary overrides can change their contrast as well.
+                use vectorcraft_color::Color;
+                for colors in [&[Color::BLACK][..], &[Color::BLACK, Color::WHITE][..]] {
+                    let mut painted = vectorcraft_doc::pattern::in_solid_colors(children, colors);
+                    for (key, color) in painted.iter_mut().zip(colors.iter().cycle()) {
+                        vectorcraft_doc::symbol_overrides::tint_node(Arc::make_mut(key), color, 1.0);
+                    }
+                    for (made, other) in steps.iter_mut().zip(placement.steps(&painted, spec)) {
+                        *made = (*made).max(other);
+                    }
+                }
+            }
+            // One intermediate step can contain art from both of its keys.
+            // Count expanded art as well as the key objects, separately from the tree walk.
+            for (pair, steps) in children.windows(2).zip(steps) {
+                if steps == 0 {
+                    continue;
+                }
+                let copied = placement.between(&pair[0], &pair[1], depth + 1);
+                let a = self.node(&pair[0], depth + 1, copied, true, recolored)?;
+                let b = self.node(&pair[1], depth + 1, copied, true, recolored)?;
+                total.own = self.add(total.own, self.add(a.own, b.own)?.checked_mul(steps)?)?;
+                total.expanded = self.add(total.expanded, self.add(a.expanded, b.expanded)?.checked_mul(steps)?)?;
+            }
+            Some(())
+        }
+
+        fn repeat_copies(
+            &mut self,
+            r: &'a vectorcraft_doc::RepeatSpec,
+            depth: usize,
+            placement: Placement,
+            recolored: bool,
+            total: &mut Cost,
+        ) -> Option<()> {
             // Count the source and nested live art for every retained copy.
             // The source's tree visits are accounted separately.
             let doc = self.boxes.document();
+            let recolored = recolored || r.samples_colors();
             if matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_))
                 && let Some(outer) = placement.exact()
             {
@@ -1358,7 +1403,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                         continue;
                     }
                     let copied = Placement::Original.resized(whole.1.max(stretch));
-                    let cost = self.node(child, depth + 1, copied, true)?;
+                    let cost = self.node(child, depth + 1, copied, true, recolored)?;
                     total.own = self.add(total.own, cost.own.checked_mul(copies)?)?;
                     total.expanded = self.add(total.expanded, cost.expanded.checked_mul(copies)?)?;
                 }
@@ -1368,7 +1413,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
                     let copied = if matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_)) { Placement::Unknown } else { placement.resized(1.0) };
                     let mut source = Cost { own: 1, expanded: 0 };
                     for child in r.repeated() {
-                        let cost = self.node(child, depth + 1, copied, true)?;
+                        let cost = self.node(child, depth + 1, copied, true, recolored)?;
                         source.own = self.add(source.own, cost.own)?;
                         source.expanded = self.add(source.expanded, cost.expanded)?;
                     }
@@ -1397,7 +1442,7 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
             let remaining = images.len() - images.partition_point(|&(index, _)| index < first);
             let shown = parent_shown && n.visible;
             if remaining != 0 && shown {
-                let extras = self.extra(n, depth, Placement::Original)?.total()?;
+                let extras = self.extra(n, depth, Placement::Original, false)?.total()?;
                 *total = self.add(*total, extras.checked_mul(remaining)?)?;
             }
             let clip = n.clipping_path_index();
@@ -1421,11 +1466,22 @@ fn flatten_work(d: &Document, images: &[(usize, NodeId)], limit: usize) -> Optio
         active: HashSet::new(),
         limit,
     };
-    let (mut at, mut total) = (0, 0);
+    // Discover templates once per artboard, not once per image render. When
+    // present the two template-filtering passes scan the stored art, even
+    // unused symbols. Each calls appearance_symbols twice and walks the roots.
+    let (mut templates, mut stored) = (false, 0usize);
+    for root in d.art_roots() {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            templates |= n.is_template();
+            stored = stored.saturating_add(1);
+        });
+    }
+    let mut total = if templates { stored.checked_mul(6)?.checked_mul(images.len()).filter(|&n| n <= limit)? } else { 0 };
+    let mut at = 0;
     for layer in &d.layers {
         count.prefix(layer, images, &mut at, (None, true), 1, &mut total)?;
     }
-    Some(total)
+    Some((total, templates))
 }
 
 /// Replace each of `images` (from [`see_through_images`]) with an opaque image of what shows
@@ -1441,13 +1497,13 @@ fn flatten_images(
     if images.is_empty() {
         return Ok(());
     }
-    let work = flatten_work(d, images, budget.work).ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
+    let (work, templates) = flatten_work(d, images, budget.work).ok_or_else(|| FlattenBudget::too_much(cmd, "object work"))?;
     budget.work -= work;
     let src = d.clone();
     for &(at, id) in images {
         crate::cancel::check()?;
         let Some((parent, idx, _)) = d.position(id) else { continue };
-        let flat = flattened(cmd, &src, at, id, fonts.as_deref_mut(), budget)?;
+        let flat = flattened(cmd, &src, at, id, fonts.as_deref_mut(), budget, templates)?;
         d.remove(id)?;
         if let Some(flat) = flat {
             let png = flat.png;
@@ -1496,6 +1552,7 @@ fn flattened(
     id: NodeId,
     fonts: Option<&mut BTreeSet<UsedFont>>,
     budget: &mut FlattenBudget,
+    templates: bool,
 ) -> Result<Option<Flat>> {
     let (Some(n), Some(bounds)) = (src.node(id), src.bounds_of(&[id], true)) else { return Ok(None) };
     let NodeKind::Image(im) = &n.kind else { return Ok(None) };
@@ -1529,8 +1586,10 @@ fn flattened(
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::for_pictures();
     let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
-    let shown = r.render_region_with(&with.without_template_sublayers(), region, scale, &opts);
-    let under = r.render_region_with(&without.without_template_sublayers(), region, scale, &opts);
+    let shown_doc = if templates { with.without_template_sublayers() } else { Cow::Borrowed(&with) };
+    let under_doc = if templates { without.without_template_sublayers() } else { Cow::Borrowed(&without) };
+    let shown = r.render_region_with(&shown_doc, region, scale, &opts);
+    let under = r.render_region_with(&under_doc, region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);
@@ -1788,7 +1847,7 @@ mod flatten_budget_tests {
         d.insert(Some(layer), 3, guide).unwrap();
 
         // Layer, image, guide and two instances each of outer(group, inner instance, path).
-        assert_eq!(flatten_work(&d, &see_through_images(&d, SeeThrough::Flatten), 11), Some(11));
+        assert_eq!(flatten_work(&d, &see_through_images(&d, SeeThrough::Flatten), 11), Some((11, false)));
         assert_eq!(flatten_work(&d, &see_through_images(&d, SeeThrough::Flatten), 10), None, "the ruler guide still costs a visit");
         let error = encode_with_budget(
             "document.save",
@@ -2200,6 +2259,148 @@ mod flatten_budget_tests {
                     .contains("object work")
             );
         }
+    }
+
+    #[test]
+    fn legacy_ai_flattening_skips_overset_inline_graphics() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, CharStyle, InlineArt, TextKind, TextObject, TextRun};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let art =
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0., 0., 10., 10.)), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.));
+        symbol(&mut d, "inline", art);
+        let style = CharStyle::default();
+        let mut t = TextObject::point(Point::new(10., 20.), &"word ".repeat(40), style.clone());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0., 0., 40., 20.)) };
+        t.runs.push(TextRun::inline(InlineArt::new("inline"), style));
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &d.inline_resolved(&t));
+        assert!(layout.overflow && layout.inlines.is_empty(), "the graphic is overset");
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        d.insert(Some(layer), 0, text).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 1, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        // Only the layer, text frame and image, not the inline symbol.
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(3, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_only_visible_intertwine_raised_copies() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::Appearance;
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10., 10., 20., 20.)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+        );
+        symbol(&mut d, "raised", art);
+        let raised = instance(&mut d, "raised");
+        let raised_id = raised.id;
+        let mut hidden = instance(&mut d, "raised");
+        hidden.visible = false;
+        let area = shapes::rectangle(Rect::new(10., 10., 20., 20.));
+        hidden.extras_mut().intertwine = Some(Box::new(area.clone()));
+        let intertwine = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(raised), Arc::new(hidden)] });
+        d.insert(Some(layer), 0, intertwine).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 1, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        // Five structural visits and one visible symbol's art. Hidden tiers
+        // don't count. Each visible tier adds a group, clip, instance and art.
+        assert_eq!(flatten_work(&d, &images, 6), Some((6, false)));
+        let raised = d.node_mut(raised_id).unwrap();
+        raised.extras_mut().intertwine = Some(Box::new(area.clone()));
+        raised.extras_mut().intertwine_tiers = vec![area];
+        assert!(
+            flatten_images("document.save", &mut d.clone(), &images, None, &mut FlattenBudget::new(6, 10_000))
+                .unwrap_err()
+                .to_string()
+                .contains("object work")
+        );
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(14, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_charges_unused_symbol_walks_only_with_templates() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, LayerColor};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let mut unused = Node::layer(d.alloc_id(), "Unused", LayerColor::Preset(1));
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(10., 10., 20., 20.)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.),
+        );
+        unused.children_mut().unwrap().push(Arc::new(art));
+        symbol(&mut d, "unused", unused);
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 0, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        assert_eq!(flatten_work(&d, &images, 2), Some((2, false)));
+        flatten_images("document.save", &mut d.clone(), &images, None, &mut FlattenBudget::new(2, 10_000)).unwrap();
+        let NodeKind::Layer { template, .. } = &mut Arc::make_mut(&mut d.symbols[0].art).kind else { panic!("expected a layer") };
+        *template = true;
+        assert!(flatten_work(&d, &images, 2).is_none());
+        assert_eq!(flatten_work(&d, &images, 100), Some((26, true)));
+        flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(26, 10_000)).unwrap();
+    }
+
+    #[test]
+    fn legacy_ai_flattening_counts_stained_smooth_color_blends() {
+        use craft_geom::shapes;
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec};
+
+        let mut d = Document::new(50., 50.);
+        let layer = d.layers[0].id;
+        let keys = [(0., Color::BLACK), (1000., Color::WHITE)]
+            .map(|(x, color)| {
+                Arc::new(Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(x, 0., x + 1., 10.)),
+                    Appearance::basic(Paint::solid(color), Paint::None, 0.),
+                ))
+            })
+            .to_vec();
+        let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..Default::default() };
+        let plain = vectorcraft_doc::blend::blend_steps(&keys, &spec)[0];
+        let same = vectorcraft_doc::pattern::in_solid_colors(&keys, &[Color::BLACK]);
+        let stained = vectorcraft_doc::blend::blend_steps(&same, &spec)[0];
+        assert!(stained > plain);
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+        symbol(&mut d, "blend", blend);
+        let first = instance(&mut d, "blend");
+        let second = instance(&mut d, "blend");
+        let second_id = second.id;
+        d.insert(Some(layer), 0, first).unwrap();
+        d.insert(Some(layer), 1, second).unwrap();
+        let image = partial_image(&mut d, 10.);
+        d.insert(Some(layer), 2, image).unwrap();
+        let images = see_through_images(&d, SeeThrough::Flatten);
+        assert_eq!(images.len(), 1);
+        // The first plain instance must not seed the memo used for a stained one.
+        let limit = 10 + 4 * plain;
+        assert_eq!(flatten_work(&d, &images, limit), Some((limit, false)));
+        d.node_mut(second_id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.).into();
+        assert!(
+            flatten_images("document.save", &mut d, &images, None, &mut FlattenBudget::new(limit, 10_000))
+                .unwrap_err()
+                .to_string()
+                .contains("object work")
+        );
     }
 
     #[test]
