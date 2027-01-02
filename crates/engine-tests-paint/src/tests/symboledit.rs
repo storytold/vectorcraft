@@ -151,6 +151,8 @@ fn leaving_without_an_edit_leaves_the_document_and_its_history_as_they_were() {
     run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
     run(&mut s, "edit.undo", json!({}));
     let steps = s.doc().unwrap().history.undo.len();
+    let (in_mode, isolation) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().isolation);
+    assert!(in_mode.symbol_edit.is_some());
     run(&mut s, "symbol.exitEditing", json!({}));
     let st = s.doc().unwrap();
     assert_eq!(st.history.undo.len(), steps + 1);
@@ -159,7 +161,7 @@ fn leaving_without_an_edit_leaves_the_document_and_its_history_as_they_were() {
     run(&mut s, "edit.undo", json!({}));
     let st = s.doc().unwrap();
     assert_eq!(st.history.undo.len(), steps);
-    assert!(st.doc.symbol_edit.is_some() && st.isolation.is_some());
+    assert_eq!((&st.doc, st.isolation), (&in_mode, isolation));
 }
 
 #[test]
