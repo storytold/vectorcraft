@@ -960,6 +960,24 @@ fn the_bleed_check_measures_a_compound_shape_by_its_area() {
     }
 }
 
+/// The fill of a layer along a group with a live Add counts the objects that the group combines. A hidden
+/// object deeper in the group is none of them, so one that reaches the bleed edge does not count.
+#[test]
+fn the_bleed_check_leaves_hidden_objects_out_of_a_live_pathfinder_group() {
+    use vectorcraft_doc::{Appearance, Document};
+    for (visible, count) in [(false, 1), (true, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let plain = Appearance::default;
+        let (shown, mut deep) = (band(&mut d, [120.0, 200.0], plain()), band(&mut d, [120.0, 209.0], plain()));
+        deep.visible = visible;
+        let (left, inner) = (band(&mut d, [100.0, 150.0], plain()), holder(&mut d, false, vec![shown, deep], plain()));
+        let look = Appearance { effects: vec![effect("pathfinder.add", json!({}))], ..plain() };
+        let joined = holder(&mut d, false, vec![left, inner], look);
+        let layer = holder(&mut d, true, vec![joined], fill_look());
+        assert_eq!(short_of_9pt(&put(d, layer)), count, "the deep object is visible: {visible}");
+    }
+}
+
 /// A symbol instance is measured by what its art draws: an open path that Don't Fill Open Paths leaves
 /// without a fill does not count. Area type in the art does not keep the rest of it from counting.
 #[test]

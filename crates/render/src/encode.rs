@@ -437,6 +437,17 @@ fn without_opened_sizes<T>(measure: impl FnOnce() -> T) -> T {
     measured
 }
 
+/// What `measure` returns, adding to [`opened_sizes`] only when that is something: for art that an export
+/// leaves out after it is measured.
+pub fn opened_sizes_of_kept<T>(measure: impl FnOnce() -> Option<T>) -> Option<T> {
+    let before = OPENED_SIZES.get();
+    let kept = measure();
+    if kept.is_none() {
+        OPENED_SIZES.set(before);
+    }
+    kept
+}
+
 /// [`opened_for_size`] of a document whose copies do not fit. The outlines of the picked paths without paint,
 /// and of those below an effect that places art by its box, hold the copies that fit in `room` objects
 /// together. The first one holds them however many it makes, so the crop of a clipping path alone is that of
