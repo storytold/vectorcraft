@@ -39,6 +39,8 @@ const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCHAR: u32 = 0x0106;
+/// The virtual key an input method uses to process a keystroke.
+const VK_PROCESSKEY: usize = 0xE5;
 /// `VK_PACKET` (`winuser.h`): the key press a keyboard tool's injected character comes with, which
 /// egui reports as no key.
 const VK_PACKET: usize = 0xE7;
@@ -160,7 +162,9 @@ impl SymbolChars {
             high.split = true;
         }
         match message {
-            WM_KEYDOWN | WM_SYSKEYDOWN if wparam != VK_PACKET => self.typed.push_back(Typed::Key),
+            WM_KEYDOWN | WM_SYSKEYDOWN if !matches!(wparam, VK_PACKET | VK_PROCESSKEY) => {
+                self.typed.push_back(Typed::Key);
+            }
             WM_CHAR | WM_SYSCHAR => {
                 let unit = u16::try_from(wparam & 0xffff).unwrap_or_default();
                 if (0xd800..0xdc00).contains(&unit) {
@@ -393,7 +397,12 @@ mod tests {
         c.message(WM_KEYDOWN, VK_BACK);
         sent(&mut c, "\u{1F3A8}");
         let backspace = key(Key::Backspace, true);
-        assert_eq!(drained(&mut c, vec![backspace.clone()]), [text("\u{1F600}"), backspace, text("\u{1F3A8}")]);
+        assert_eq!(drained(&mut c, vec![backspace.clone()]), [text("\u{1F600}"), backspace.clone(), text("\u{1F3A8}")]);
+
+        c.message(WM_KEYDOWN, VK_PROCESSKEY);
+        sent(&mut c, "\u{1F600}");
+        c.message(WM_KEYDOWN, VK_BACK);
+        assert_eq!(drained(&mut c, vec![backspace.clone()]), [text("\u{1F600}"), backspace]);
     }
 
     #[test]
