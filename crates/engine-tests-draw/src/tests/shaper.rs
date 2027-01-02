@@ -1405,24 +1405,35 @@ fn shaper_scribble_erases_a_fill_on_both_sides_of_its_closing_line() {
     assert!(!stroke(&s, g, 50.0, 50.0));
 }
 
-/// A stored fill override makes the two faces on either side of the closing line distinct.
+/// A stored fill override makes the two faces on either side of the closing line distinct, also where the
+/// stroke of a line behind the path runs along that line.
 #[test]
 fn shaper_scribble_keeps_a_different_fill_across_its_closing_line() {
     let loop_inside = [(30.0, 50.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0), (70.0, 50.0)];
     let fill_at = |s: &Session, g, x, y| fill_node(s, g, x, y).and_then(|n| n.appearance.fill()).map(|f| (f.paint.label(), f.opacity));
-    for (color, label, opacity) in [(Color::rgb8(255, 0, 0), "#ff0000", 1.0), (Color::BLACK, "#000000", 0.5)] {
+    let (red, black) = ((Color::rgb8(255, 0, 0), "#ff0000", 1.0), (Color::BLACK, "#000000", 0.5));
+    for ((color, label, opacity), line_behind) in [(red, false), (black, false), (red, true), (black, true)] {
         let mut s = session();
+        if line_behind {
+            let line = open_path(&mut s, &[(30.0, 50.0), (80.0, 50.0)], Paint::solid(Color::BLACK));
+            s.edit("No fill", |d, _| {
+                d.node_mut(line).unwrap().appearance.set_fill(Paint::None);
+                Ok(())
+            })
+            .unwrap();
+        }
         let source = open_path(&mut s, &loop_inside, Paint::solid(Color::BLACK));
         let g = scribble(&mut s, &[[102.0, 20.0], [102.0, 30.0]]);
         let original = Some(("#000000".to_owned(), 1.0));
         let expected = Some((label.to_owned(), opacity));
         assert_eq!([45.0, 75.0].map(|y| fill_at(&s, g, 50.0, y)), [original.clone(), original.clone()]);
+        assert_eq!(source_ids(&s, g).len(), 1 + usize::from(line_behind));
 
         let mut paint = vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 1.0);
         paint.fill_mut().unwrap().opacity = opacity;
         s.edit("Stored fill override", |d, _| {
             d.node_mut(g).unwrap().extras_mut().shaper.as_mut().unwrap().faces.push(FaceEdit {
-                selector: FaceSelector { sources: vec![0], anchor: Point::new(0.5, 0.45) },
+                selector: FaceSelector { sources: vec![usize::from(line_behind)], anchor: Point::new(0.5, 0.45) },
                 erase: false,
                 erase_edges: false,
                 paint_source: None,

@@ -265,9 +265,9 @@ fn face_edits<'a>(map: &BuilderMap, src: &[Arc<Node>], spec: &'a ShaperSpec) -> 
 fn fill_source(src: &[Arc<Node>], r: &po::Region) -> Option<usize> {
     r.sources.iter().rev().copied().find(|i| src.get(*i).is_some_and(|s| s.visible && !s.appearance.fill_paint().is_none()))
 }
-/// Regions separated only by covered strokes are one visible face. The closing line of an open path
-/// also joins regions with the same fill owner and style. A visible line through a circle still
-/// separates two faces, even though their fills have the same source.
+/// Regions with the same fill owner and style that only covered strokes or the closing line of an open
+/// path separate are one visible face. A visible line through a circle still separates two faces, even
+/// though their fills have the same source.
 fn visible_components(map: &BuilderMap, undrawn: &[Undrawn], src: &[Arc<Node>], edits: &BTreeMap<usize, &FaceEdit>) -> Vec<usize> {
     fn root(parents: &[usize], mut i: usize) -> usize {
         for _ in 0..parents.len() {
@@ -296,15 +296,12 @@ fn visible_components(map: &BuilderMap, undrawn: &[Undrawn], src: &[Arc<Node>], 
         let (Some(left), Some(right)) = (owner(a), owner(b)) else { continue };
         let merge = |i| edits.get(&i).and_then(|e| e.merge);
         let merged = merge(a).is_some() && merge(a) == merge(b);
-        let joined = merged
-            || if drawn {
-                let covered = left as u64 > piece.key && right as u64 > piece.key;
-                let unstroked = src.get(piece.key as usize).is_none_or(|n| !n.visible || n.appearance.stroke_paint().is_none());
-                left == right && (covered || unstroked)
-            } else {
-                left == right && fill(a, left) == fill(b, right)
-            };
-        if joined {
+        let shows = || {
+            let covered = left as u64 > piece.key && right as u64 > piece.key;
+            let unstroked = src.get(piece.key as usize).is_none_or(|n| !n.visible || n.appearance.stroke_paint().is_none());
+            drawn && !covered && !unstroked
+        };
+        if merged || left == right && !shows() && fill(a, left) == fill(b, right) {
             let (a, b) = (root(&parents, a), root(&parents, b));
             if let Some(parent) = parents.get_mut(a) {
                 *parent = b;

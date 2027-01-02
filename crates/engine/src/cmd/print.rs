@@ -29,6 +29,7 @@ use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_kept_or_return};
 use super::flatten::{FlattenOptions, live_instance_warning};
 use super::fonts::{PrintedImage, PrintedObjects};
+use super::links::ImageNotes;
 use super::printadvanced::JobFormat;
 use super::rasterfx::{LostImages, any_undecodable};
 use super::{
@@ -84,6 +85,26 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The keys of the paper `print.setup` keeps in the preferences (`Prefs::last_print_paper`).
 pub const PAPER: [&str; 3] = ["media", "width", "height"];
+
+/// The key under which a command that saves print settings notes in its journal entry the paper that it
+/// started from, when that came from the preferences or the region ([`starting_paper`]).
+pub(crate) const STARTING_PAPER: &str = "recordedPaper";
+
+/// The paper ([`PAPER`]'s keys) of `start`, settings of `s` as JSON whose paper comes from the preferences or
+/// the region. In a replay `start` first takes the paper that `p`, the recorded step, started from.
+pub(super) fn starting_paper(s: &Session, p: &Value, start: &mut Value) -> Value {
+    if s.replaying()
+        && let (Some(start), Some(Value::Object(recorded))) = (start.as_object_mut(), p.get(STARTING_PAPER))
+    {
+        start.extend(recorded.iter().filter(|(k, _)| PAPER.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())));
+    }
+    Value::Object(paper_of(start))
+}
+
+/// The paper of the settings `set` (JSON), under [`PAPER`]'s keys.
+fn paper_of(set: &Value) -> serde_json::Map<String, Value> {
+    PAPER.iter().filter_map(|k| Some((k.to_string(), set.get(*k)?.clone()))).collect()
+}
 
 /// Read at most the PPD size limit plus one byte from `path`, then parse or refuse it.
 fn read_ppd(cmd: &str, path: &str) -> Result<Ppd> {
@@ -197,7 +218,7 @@ fn with_paper(set: &PrintSettings, kept: &serde_json::Map<String, Value>) -> Opt
 }
 
 /// The print settings saved with `doc`, a document of `s` ([`Session::first_print_settings`] if never set up), as JSON.
-fn saved(s: &Session, doc: &Document) -> Value {
+pub(super) fn saved(s: &Session, doc: &Document) -> Value {
     doc.print_setup.clone().unwrap_or_else(|| serde_json::to_value(s.first_print_settings()).unwrap_or_default())
 }
 
@@ -209,7 +230,12 @@ pub(crate) fn settings(cmd: &str, s: &Session, doc: &Document, p: &Value) -> Res
 /// The settings `p` asks for: those of the print preset `p.preset` names ([Default] or a saved
 /// one, any case), else those saved with `doc`, with `p.settings` over them, checked.
 fn preset_or_saved(cmd: &str, s: &Session, doc: &Document, p: &Value) -> Result<PrintSettings> {
-    let base = match p.get("preset") {
+    settings_over(cmd, starting_settings(cmd, s, doc, p)?, p)
+}
+
+/// The settings that [`preset_or_saved`] puts `p.settings` over, as JSON.
+fn starting_settings(cmd: &str, s: &Session, doc: &Document, p: &Value) -> Result<Value> {
+    Ok(match p.get("preset") {
         None | Some(Value::Null) => saved(s, doc),
         Some(Value::String(name)) => {
             let set = s.print_preset_settings(name).ok_or_else(|| {
@@ -219,8 +245,15 @@ fn preset_or_saved(cmd: &str, s: &Session, doc: &Document, p: &Value) -> Result<
             to_json(&set)?
         }
         Some(_) => return Err(bad(cmd, "preset must be the name of a print preset")),
-    };
-    settings_over(cmd, base, p)
+    })
+}
+
+/// Whether the paper of [`starting_settings`] is the one that the preferences keep or the region's.
+fn starts_on_default_paper(doc: &Document, p: &Value) -> bool {
+    match p.get("preset") {
+        None | Some(Value::Null) => doc.print_setup.is_none(),
+        Some(preset) => preset.as_str().is_some_and(super::printpresets::is_default),
+    }
 }
 
 /// The settings `v` (JSON) with `p.settings` over them, checked.
@@ -268,14 +301,19 @@ pub(crate) fn to_json(set: &PrintSettings) -> Result<Value> {
 
 fn setup(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
-    let set = to_json(&preset_or_saved(SETUP, s, doc, p)?)?;
+    let mut start = starting_settings(SETUP, s, doc, p)?;
+    let started_on = starts_on_default_paper(doc, p).then(|| starting_paper(s, p, &mut start));
+    let set = to_json(&settings_over(SETUP, start, p)?)?;
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     if !given("settings") && !given("preset") {
         return Ok(json!({ "settings": set }));
     }
     let changed = doc.print_setup.as_ref() != Some(&set);
+    if let Some(paper) = started_on {
+        s.note_journal(STARTING_PAPER, paper);
+    }
     // The paper kept is the one a document never set up opens Print on.
-    s.prefs.last_print_paper = PAPER.iter().filter_map(|k| Some((k.to_string(), set.get(*k)?.clone()))).collect();
+    s.prefs.last_print_paper = paper_of(&set);
     if changed {
         let stored = set.clone();
         s.edit("Print Setup", |d, _| {
@@ -480,8 +518,18 @@ impl PreviewArtCache {
 pub struct PreparedPrintArt {
     /// The document the sheets draw.
     pub doc: Arc<Document>,
-    /// The warnings for the colors that linked files left off.
-    color_notes: Vec<String>,
+    /// The notes on the colors that linked files left off.
+    color_notes: ImageNotes,
+}
+
+/// The warnings of `notes` for the images among `objects`, those that print.
+fn printed_color_warnings(notes: &ImageNotes, objects: &PrintedObjects) -> Vec<String> {
+    // The key of a file placed in another one follows the prefix of the names of that one, which ends with a slash.
+    let of_file = |key: &str, file: &str| key.strip_suffix(file).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'));
+    notes.warnings(|file, id| match file {
+        Some(file) => objects.in_files.iter().any(|(key, ids)| of_file(key, file) && ids.contains(&id)),
+        None => objects.ids.contains(&id),
+    })
 }
 
 /// The print preview and the prepared artwork used for its sheet layout.
@@ -564,7 +612,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
     let live = !postscript && !bitmap && flattener.is_none();
     let on_plates = postscript && laid.output.mode == vectorcraft_pdf::OutputMode::Separations;
     let omits = live || on_plates && flattener.as_ref().is_none_or(|o| o.preserve_overprints);
-    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, .. } =
+    let ArtWarnings { fallbacks: mut warnings, typed, mut images, missing_image, objects } =
         art_warnings(doc, &laid, &areas(&pv), bitmap, omits, postscript);
     // Which images a flattener draws is known only once it has run, so with a preset and in
     // PostScript, which is always flattened, all of them count, except those left out of every
@@ -585,7 +633,7 @@ fn preview_job(s: &Session, p: &Value, mut cache: Option<&mut PreviewArtCache>) 
         warnings.push(super::rasterfx::UNDECODED.to_owned());
     }
     warnings.append(&mut pv.warnings);
-    warnings.extend(art.color_notes.iter().cloned());
+    warnings.extend(printed_color_warnings(&art.color_notes, &objects));
     warnings.extend(typed);
     warnings.extend(bristle_strokes::warning(&state.doc).map(str::to_owned));
     // What the job loses comes first, then the notes on the options.
@@ -633,12 +681,13 @@ pub(super) fn preflight_context<'a>(
         json!({})
     };
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &state.doc, &settings)?)?;
-    super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
-    let full = if let Some(cache) = cache {
+    let flattened = super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?.is_some();
+    let (full, color_notes) = if let Some(cache) = cache {
         cache.invalidate_changed_links(Some(state));
-        (*cache.art(state, set.print_layers, changed_plates).doc).clone()
+        let art = cache.art(state, set.print_layers, changed_plates);
+        ((*art.doc).clone(), art.color_notes)
     } else {
-        full_print_art_of(&state.doc, super::links::LinkBase::of(state), set.print_layers).0
+        full_print_art_of(&state.doc, super::links::LinkBase::of(state), set.print_layers)
     };
     let _reads = full.use_prepared_placed_reads();
     let filled = full.with_artboard_fills(0..full.artboards.len());
@@ -649,8 +698,12 @@ pub(super) fn preflight_context<'a>(
         pv.sheets.iter().filter_map(|sheet| sheet.artboard).filter(|index| seen.insert(*index)).collect()
     });
     pv.setting_notes.extend(super::printadvanced::bitmap_notes("document.preflight", filled.as_ref().unwrap_or(&full), &set)?);
-    pv.warnings.append(&mut pv.setting_notes);
     let bitmap = set.advanced.print_as_bitmap && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
+    if !color_notes.is_empty() {
+        let found = art_warnings(filled.as_ref().unwrap_or(&full), &set, &areas(&pv), bitmap, !bitmap && !flattened, false);
+        pv.warnings.extend(printed_color_warnings(&color_notes, &found.objects));
+    }
+    pv.warnings.append(&mut pv.setting_notes);
     Ok(PreflightContext { art: Cow::Owned(filled.unwrap_or(full)), layers: set.print_layers, bitmap, pages, warnings: pv.warnings, saved_artboards })
 }
 
@@ -847,18 +900,18 @@ fn full_print_art(state: &crate::DocState, which: PrintLayers) -> PreparedPrintA
 }
 
 /// [`full_print_art`] of `doc`, whose links are looked for from `base`.
-fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> (Document, Vec<String>) {
+fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> (Document, ImageNotes) {
     let selected = select_print_layers(doc, which);
     let selected = match selected.with_open_fills_hidden() {
         Cow::Borrowed(_) => selected,
         Cow::Owned(drawn) => drawn,
     };
-    let (full, warnings) = super::place::document::full_print_documents(&selected, doc, base);
+    let (full, color_notes) = super::place::document::full_print_documents(&selected, doc, base);
     let full = match full {
         Cow::Borrowed(_) => selected,
         Cow::Owned(full) => full,
     };
-    (full, warnings)
+    (full, color_notes)
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1225,6 +1278,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
         prepared_losses.extend(lost.unturned_from(&found.objects));
         let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
+        let color_notes = printed_color_warnings(&color_notes, &objects);
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
@@ -1339,6 +1393,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     prepared_losses.extend(lost.unturned_from(&found.objects));
     let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
+    let color_notes = printed_color_warnings(&color_notes, &objects);
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));

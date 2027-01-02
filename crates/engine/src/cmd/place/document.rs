@@ -1785,16 +1785,20 @@ pub(in crate::cmd) fn full_documents_for_svg_links<'a>(
     (out, warnings)
 }
 
-/// Resolve the preview keys needed by `d` using links throughout `sources`. Return color warnings
+/// Resolve the preview keys needed by `d` using links throughout `sources`. Return the color notes
 /// from the image reads. Fallback warnings are collected from the sheets after layout.
-pub(crate) fn full_print_documents<'a>(d: &'a Document, sources: &Document, base: LinkBase<'_>) -> (Cow<'a, Document>, Vec<String>) {
-    use super::super::links::{OutputArt, ProfileNotes, output_linked_images};
+pub(crate) fn full_print_documents<'a>(
+    d: &'a Document,
+    sources: &Document,
+    base: LinkBase<'_>,
+) -> (Cow<'a, Document>, super::super::links::ImageNotes) {
+    use super::super::links::{ImageNotes, OutputArt, output_linked_images};
 
-    let colors = RefCell::new(ProfileNotes::default());
+    let colors = RefCell::new(ImageNotes::default());
     let art = OutputArt::Print(&colors);
     let (mut out, mut warnings) = output_linked_images(d, sources, base, art);
     recover_placed(&mut out, d, sources, base, &mut warnings, (None, PlacementPass::All), art);
-    (out, colors.into_inner().warnings())
+    (out, colors.into_inner())
 }
 
 #[derive(Default)]
@@ -1928,7 +1932,10 @@ fn recover_placed(
     }
     let mut apply = |out: &mut Cow<'_, Document>, p: &PlacedDocument, file: LoadedPlacedFile| match file {
         LoadedPlacedFile::Document(file) => {
-            if let Some(file) = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files) {
+            let before = art.image_notes();
+            let file = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files);
+            art.notes_are_in_file(before, &p.key);
+            if let Some(file) = file {
                 apply_placed_file(out, p, file, &mut recovered, &mut previews);
             }
         }

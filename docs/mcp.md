@@ -25502,7 +25502,9 @@ selects, and the selected objects that are object slices. `slice.list` reports b
 stays on the object in the group, which has a new id, so it covers the object without its marks. The group stands for
 that slice: selecting the group selects the slice, and `slices` takes the id of either one. `object.slice.make` adds no
 second slice to the group, `object.slice.move` moves the marks too, and `object.slice.release` selects the group,
-or in isolation mode the outermost such group inside the isolated object, or else the object. This holds while the group
+or in isolation mode the outermost such group inside the isolated object, or else the object. In isolation mode
+`object.slice.move` leaves the marks outside the isolated object where they are. `object.slice.release` does not select
+the group of a hidden or locked object. This holds while the group
 has just the object and, above it, its marks, the marks are unfilled lines in a group with the name `Trim Marks`, and
 neither group is a clipping group (VectorCraft's own rule).
 `object.slice.release` (an object slice leaves its object, a user slice becomes an unpainted rectangle),
@@ -25796,7 +25798,7 @@ The result contains `checks` for `fonts`, `text`, `links` and `resolution`, each
 (`passed`, `failed`, `notChecked`), finding `count` and `notChecked` count. `findings` give a
 `code`, canvas `ids` and `name`; link findings also carry `sourceId`, and resolution findings
 carry `effectivePpi` and `threshold`. `outputWarnings` carries the Print preview's output/settings
-warnings. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
+warnings, and those about linked images that print without the color they are given. For PDF in a CMYK document it carries the PDF export's warning about the document's RGB
 colors and images with the default settings: Output › Color conversion › No conversion writes RGB
 images in RGB, and Convert to destination with a CMYK destination, or a PDF/X-1a preset, writes them
 in CMYK. The PDF warning uses the same linked image contents as PDF export. Preflight rechecks
@@ -28086,7 +28088,8 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on the
-paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. `print.preview
+paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. A recorded `print.setup`
+or `print.tiling.set` step that takes its paper from the preferences or the region plays back on that same paper. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
