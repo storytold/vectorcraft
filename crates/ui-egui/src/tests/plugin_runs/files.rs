@@ -24,7 +24,7 @@ impl Reader {
         let mut grant = vec!["doc.read", "doc.write", "files.read"];
         let mut manifest = json!({
             "id": id, "name": format!("Test {id}"), "kind": "filter", "api": 8,
-            "params": {"art": {"type": "file", "label": "Art"}},
+            "params": {"art": {"type": "file", "label": "Art"}}, "context": ["artboards"],
         });
         let mut first = "";
         if calls {
@@ -93,6 +93,29 @@ fn a_run_with_a_file_does_not_start_while_a_script_or_another_run_has_the_docume
     assert_eq!((app.plugin_runs.running.len(), jobs.waiting()), (1, 1), "only the run that holds the documents");
     app.run("plugin.cancelRuns", json!({})).unwrap();
     assert_eq!(reader.start(&mut app), reader.started());
+}
+
+/// The output of a run with a file applies when the plug-in would still be given the same. When another artboard became
+/// active meanwhile, the document stays as it is and the status bar says to run the filter again.
+#[test]
+fn a_run_with_a_file_applies_only_to_the_artboard_it_was_given() {
+    for (id, switches) in [("test.ui.reading.artboard.same", false), ("test.ui.reading.artboard.other", true)] {
+        let mut app = app();
+        let jobs = hold_jobs(&mut app);
+        let reader = Reader::install(&mut app, id);
+        app.run("artboard.new", json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap();
+        // No command runs between the change of the active artboard and the start.
+        app.view_mut().unwrap().artboard = 1;
+        let (document, _, undo) = state(&app);
+        assert_eq!(reader.start(&mut app), reader.started());
+        app.view_mut().unwrap().artboard = usize::from(!switches);
+        assert_eq!(jobs.run_all(), 1, "{}", app.ui.status);
+        plugin_runs::poll(&mut app);
+        let (now, _, steps) = state(&app);
+        assert_eq!((steps, now == document), (undo + usize::from(!switches), switches), "switches: {switches}, {}", app.ui.status);
+        let changed = format!("“Test {}” finished, but the document or the plug-in changed meanwhile: run it again", reader.id);
+        assert_eq!(app.ui.status == changed, switches, "{}", app.ui.status);
+    }
 }
 
 /// A canceled run with a file counts until its thread ends, which the system can hold up at a read. Runs without a file

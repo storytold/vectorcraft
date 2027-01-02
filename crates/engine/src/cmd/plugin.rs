@@ -223,6 +223,9 @@ const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 /// The files were for that run only, so the step fails when it runs again instead of running
 /// without them.
 const RECORDED_PICKED_FILES: &str = "_pluginPickedFiles";
+/// Why an output handed in for a run with picked files does not apply when the run would be given something else now, such
+/// as another active artboard ([`FilterRun::hand_in`]).
+pub const CHANGED_MEANWHILE: &str = "the document or the plug-in changed meanwhile: run it again";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses. Command params that are neither an object nor null are
@@ -699,7 +702,8 @@ impl FilterRun {
 
     /// Hands in `output`, which [`FilterRun::run`] returned: the next `plugin.run` that makes this
     /// same run (same plug-in, `ids` and parameters, the document unchanged) applies it instead of
-    /// running the plug-in. Any other run drops it. The files picked for it are handed over again
+    /// running the plug-in. Any other run drops it, and one with picked files is then refused
+    /// ([`CHANGED_MEANWHILE`]). The files picked for it are handed over again
     /// with it, since the run is the same only with them; [`Session::clear_plugin_files`] drops them
     /// when no run took them.
     pub fn hand_in(self, s: &mut Session, output: Vec<u8>) {
@@ -902,14 +906,20 @@ fn run_filter(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Typing that isn't in the document yet is kept first, so the plug-in is given it.
     let r = if keep_unapplied_typing(s)? { FilterRun::prepare(s, p)? } else { r };
-    // Handed in for this very run (the app ran it in the background), it is what running the
-    // plug-in again would return.
-    let handed = handed.filter(|h| (h.serial, &h.input, &h.params) == (r.plugin.serial(), &r.input, &r.params));
-    let output = match handed {
-        Some(h) => h.output,
-        None => r.run()?,
-    };
+    let output = output_of(&r, handed)?;
     r.finish(s, &output)
+}
+
+/// The output of run `r`: the one `handed` in when it was made by this very run (the app ran it in the background), since
+/// running the plug-in again would return the same. Else the plug-in runs here. A run with picked files that was handed an
+/// output of another run is refused ([`CHANGED_MEANWHILE`]): its files were read away from the session, where a slow read
+/// holds up nothing, and they are not read again here.
+fn output_of(r: &FilterRun, handed: Option<HandedIn>) -> Result<Vec<u8>> {
+    match handed {
+        Some(h) if (h.serial, &h.input, &h.params) == (r.plugin.serial(), &r.input, &r.params) => Ok(h.output),
+        Some(_) if r.has_files() => Err(EngineError::Other(CHANGED_MEANWHILE.into())),
+        _ => r.run(),
+    }
 }
 
 /// `plugin.panelEvent`: panel `id`'s answer to `event`. It is given the event, what it kept at its
@@ -1544,11 +1554,7 @@ fn run_plugin_command(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
         }
         false => r,
     };
-    let handed = handed.filter(|h| (h.serial, &h.input, &h.params) == (r.plugin.serial(), &r.input, &r.params));
-    let output = match handed {
-        Some(h) => h.output,
-        None => r.run().map_err(failed)?,
-    };
+    let output = output_of(&r, handed).map_err(failed)?;
     r.finish(s, &output).map_err(failed)
 }
 

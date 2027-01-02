@@ -431,6 +431,10 @@ pub fn start(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> {
 /// the run ([`vectorcraft_engine::Session::hand_plugin_files`]). A run with files and one that calls commands are
 /// refused while a script or another run has the documents.
 pub fn start_command(app: &mut VectorcraftApp, c: &str, p: Value) -> Result<Value, String> {
+    // The plug-in is given the artboard that is active now, as the command that applies its output finds it.
+    if !app.addon_dialogs.using_opening_artboard {
+        crate::io::remember_active_artboard(app);
+    }
     if in_workers(app) {
         return start_in_worker(app, c, p);
     }
@@ -1115,15 +1119,18 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Done>) {
             return;
         }
     };
+    let changed = format!("{} finished, but the document or the plug-in changed meanwhile: run it again", r.who);
     if !still_applies(app, &run, &r.command) {
-        app.status(format!("{} finished, but the document or the plug-in changed meanwhile: run it again", r.who));
+        app.status(changed);
         return;
     }
     run.hand_in(&mut app.session, output);
     let applied = app.run(&r.command, r.params);
     app.session.clear_plugin_files();
     if let Err(e) = applied {
-        app.status(failure(&r.command, &r.who, &e));
+        // The command finds what `still_applies` does not see, such as another active artboard.
+        let stale = e.ends_with(plugin::CHANGED_MEANWHILE);
+        app.status(if stale { changed } else { failure(&r.command, &r.who, &e) });
     }
 }
 

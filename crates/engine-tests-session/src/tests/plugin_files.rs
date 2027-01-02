@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use vectorcraft_plugins::picked::PickedFiles;
 use vectorcraft_plugins::{registry, wat as tpl};
 
-use crate::cmd::plugin::{FilterRun, Ready, WaitingRun, command_id};
+use crate::cmd::plugin::{CHANGED_MEANWHILE, FilterRun, Ready, WaitingRun, command_id};
 use crate::*;
 
 const TRIANGLE: &str = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
@@ -44,9 +44,14 @@ fn session(id: &str) -> Session {
 }
 
 fn install(s: &mut Session, id: &str, version: &str) {
+    install_given(s, id, version, "");
+}
+
+/// [`install`] with `more` in the manifest: members of its object, each with a comma after it.
+fn install_given(s: &mut Session, id: &str, version: &str, more: &str) {
     let grant = json!(["doc.read", "doc.write", "files.read"]);
     let manifest = format!(
-        r#"{{"id":"{id}","name":"Reader","version":"{version}","kind":"filter","api":8,"permissions":{grant},"params":{ART},"commands":[{{"id":"load","label":"Load","params":{ART}}}]}}"#
+        r#"{{{more}"id":"{id}","name":"Reader","version":"{version}","kind":"filter","api":8,"permissions":{grant},"params":{ART},"commands":[{{"id":"load","label":"Load","params":{ART}}}]}}"#
     );
     let wasm = wat::parse_str(tpl::returning_file(&manifest, "", 4096, NOTHING)).unwrap();
     let data = vectorcraft_format::base64_encode(&wasm);
@@ -166,6 +171,35 @@ fn a_run_made_in_the_background_reads_its_files_once() {
         made.hand_in(&mut s, output);
         s.execute(&command, &params).unwrap();
         assert_eq!(steps(&s), before + 1, "{command}");
+    }
+    registry::remove(id);
+}
+
+/// The output of a run with files does not apply once the plug-in would be given another active artboard, which changes
+/// without an edit. The command is refused and does not read the files again.
+#[test]
+fn a_run_with_files_is_refused_after_the_active_artboard_changed() {
+    let id = "test.engine.files.artboard";
+    let (mut s, file) = (session(id), Temp::new(id, TRIANGLE));
+    install_given(&mut s, id, "2", r#""context":["artboards"],"#);
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 100, "height": 100})).unwrap();
+    let boards: Vec<u32> = s.doc().unwrap().doc.artboards.iter().map(|a| a.id).collect();
+    assert_eq!(boards.len(), 2);
+    let load = format!("“Reader” › Load: {CHANGED_MEANWHILE}");
+    let runs = [("plugin.run".to_string(), json!({"id": id}), CHANGED_MEANWHILE.to_string()), (command_id(id, "load"), json!({}), load)];
+    for (command, params, refused) in runs {
+        s.doc_mut().unwrap().active_artboard = Some(boards[0]);
+        let before = steps(&s);
+        let files = picked(&s, id, &file);
+        s.hand_plugin_files(&command, files);
+        let made = FilterRun::prepare_for(&s, &command, &params).unwrap();
+        s.clear_plugin_files();
+        let output = made.run().unwrap();
+        s.doc_mut().unwrap().active_artboard = Some(boards[1]);
+        assert!(made.current(&s), "{command}: no edit was made");
+        made.hand_in(&mut s, output);
+        assert_eq!(s.execute(&command, &params).unwrap_err().to_string(), refused);
+        assert_eq!(steps(&s), before, "{command}");
     }
     registry::remove(id);
 }

@@ -1331,8 +1331,9 @@ answering, ends only once the system answers.
 
 - **The run goes on in the background.** OK with chosen files runs the filter or the command on a thread of its own,
   under the budget it has without them, so the window goes on while a file is slow to read. The run shows in the status
-  bar and the progress window as a [heavy filter](#heavy-filters)'s does, and its output applies in the same way. Cancel
-  ends the run at once, also while the system holds up a read.
+  bar and the progress window as a [heavy filter](#heavy-filters)'s does, and its output applies in the same way. When
+  the plug-in's `context` has the `settings` or the `artboards` and another artboard is active by then, nothing changes
+  either, and the status bar says to run it again. Cancel ends the run at once, also while the system holds up a read.
 - **When OK is refused.** With chosen files, OK starts no run while another edit such as a drag is in progress, while a
   script runs, while a run that calls commands holds the documents, or while 4 runs with chosen files have not ended. A
   canceled run waiting for fonts frees its slot immediately. A canceled run that started counts until its thread exits.
