@@ -75,6 +75,7 @@ mod pdffidelity;
 mod pdfmarks;
 mod pdfpresets;
 mod pdfraster;
+mod picture_warnings;
 mod piece_attributes;
 mod place;
 mod placed_brushes;

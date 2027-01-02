@@ -1,0 +1,288 @@
+//! Which incomplete effects in placed documents, symbols, pattern tiles, brushes and clip groups a picture tells of.
+
+use std::sync::Arc;
+
+use craft_geom::{Affine, BezPath, PathData};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+use vectorcraft_doc::symbol_overrides::SymbolOverride;
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, OpacityMask, Symbol};
+use vectorcraft_render::effects::{EXTRUDE, INCOMPLETE_EFFECTS, new_effect};
+
+use crate::tests_links::{Folder, open, save};
+use crate::{NodeId, Session};
+
+/// An effect that is not installed, which draws as nothing and is incomplete.
+fn absent() -> Effect {
+    Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true }
+}
+
+fn new_document(width: f64) -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": width, "height": 100})).unwrap();
+    s
+}
+
+/// How often a PNG picture of the artboard tells of incomplete effects.
+fn warnings(s: &mut Session) -> usize {
+    let out = s.execute("document.exportForWeb", &json!({"format": "png24"})).unwrap();
+    let told = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
+    told.filter(|w| **w == INCOMPLETE_EFFECTS).count()
+}
+
+/// Places the center of the file at `path` at `x` across.
+fn place(s: &mut Session, path: &str, x: f64) -> NodeId {
+    NodeId(s.execute("file.place", &json!({"path": path, "at": [x, 50]})).unwrap()["ids"][0].as_u64().unwrap())
+}
+
+/// Saves a file of 100 by 100 pt at `path` with a square that has `effect` and a plain one at `beside`.
+fn save_square(path: &str, effect: Effect, visible: bool, beside: f64) {
+    let mut s = new_document(100.0);
+    let square = super::rect(&mut s, 20.0, 20.0, 20.0, 20.0);
+    super::rect(&mut s, beside, 20.0, 20.0, 20.0);
+    s.edit("Set Up", |d, _| {
+        let n = d.node_mut(square).unwrap();
+        n.appearance.effects = vec![effect];
+        n.visible = visible;
+        Ok(())
+    })
+    .unwrap();
+    s.execute("file.saveCopy", &json!({"path": path})).unwrap();
+}
+
+/// The art of a placed document counts as that of a group does, also in a symbol and in another placed document. A
+/// placed document whose file is gone shows its saved preview, which is an image without effects.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_in_a_placed_document() {
+    for (case, want) in [
+        ("a complete effect", 0),
+        ("an incomplete effect", 1),
+        ("in a symbol", 1),
+        ("in a placed document", 1),
+        ("beside the artboard", 0),
+        ("at 0% opacity", 0),
+        ("of a hidden object", 0),
+        ("in a file that is gone", 0),
+    ] {
+        let dir = Folder::new("picture-warning-placed");
+        let file = dir.file("square.vectorcraft");
+        let complete = new_effect("distort.transform", &json!({"moveH": 5})).unwrap();
+        save_square(&file, if case == "a complete effect" { complete } else { absent() }, case != "of a hidden object", 60.0);
+        let mut shown = file.clone();
+        if case == "in a placed document" {
+            let mut outer = new_document(100.0);
+            place(&mut outer, &file, 50.0);
+            shown = dir.file("outer.vectorcraft");
+            outer.execute("file.saveCopy", &json!({"path": shown})).unwrap();
+        }
+        let mut s = new_document(200.0);
+        let placed = place(&mut s, &shown, if case == "beside the artboard" { 400.0 } else { 100.0 });
+        match case {
+            "in a symbol" => {
+                s.execute("symbol.new", &json!({"ids": [placed.0], "name": "Card"})).unwrap();
+            }
+            "at 0% opacity" => {
+                s.edit("Set Up", |d, _| {
+                    d.node_mut(placed).unwrap().opacity = 0.0;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            "in a file that is gone" => {
+                let parent = dir.file("parent.vectorcraft");
+                save(&mut s, &parent);
+                std::fs::remove_file(&file).unwrap();
+                open(&mut s, &parent);
+            }
+            _ => {}
+        }
+        assert_eq!(warnings(&mut s), want, "{case}");
+    }
+}
+
+/// Adds a symbol "Pair" of a square with an incomplete effect at `x`, at `opacity`, and a plain square beside it.
+fn add_pair(d: &mut Document, square: NodeId, other: NodeId, opacity: f32) {
+    let mut members = [square, other].map(|id| d.remove(id).unwrap());
+    let first = Arc::make_mut(&mut members[0]);
+    first.appearance.effects = vec![absent()];
+    first.opacity = opacity;
+    let art = Arc::new(Node::group(d.alloc_id(), members.into()));
+    d.symbols.push(Symbol { name: "Pair".into(), art, dynamic: true });
+}
+
+/// An instance of "Pair" that gives the square with the incomplete effect the opacity `changed`.
+fn pair(id: NodeId, changed: Option<f32>) -> Node {
+    let mut n = Node::new(id, NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY });
+    if changed.is_some() {
+        n.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], opacity: changed, ..Default::default() });
+    }
+    n
+}
+
+/// An object in the art of a symbol counts when an instance draws it above 0% opacity, as the symbol has it or as the
+/// instance changes it.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_in_a_symbol_only_where_an_instance_shows_the_object() {
+    for (opacity, instances, want) in [
+        (1.0, vec![None], 1),
+        (0.0, vec![None], 0),
+        (0.001, vec![None], 1),
+        (0.0, vec![Some(0.5)], 1),
+        (1.0, vec![Some(0.0)], 0),
+        (1.0, vec![Some(0.0), None], 1),
+        (0.0, vec![Some(0.0), None], 0),
+    ] {
+        let mut s = new_document(200.0);
+        let [square, other] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            add_pair(d, square, other, opacity);
+            for changed in &instances {
+                let n = pair(d.alloc_id(), *changed);
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), want, "opacity {opacity} in the symbol, {instances:?} in its instances");
+    }
+}
+
+/// An object at 0% opacity in a pattern tile or an opacity mask draws nothing there.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity_in_a_tile_or_a_mask() {
+    for place in ["a tile", "a mask"] {
+        for (opacity, want) in [(1.0, 1), (0.0, 0)] {
+            let mut s = new_document(200.0);
+            let [square, other, shown] = [20.0, 50.0, 40.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+            s.edit("Set Up", |d, _| {
+                let mut members = [square, other].map(|id| d.remove(id).unwrap());
+                let first = Arc::make_mut(&mut members[0]);
+                first.appearance.effects = vec![absent()];
+                first.opacity = opacity;
+                let art = Node::group(d.alloc_id(), members.into());
+                if place == "a tile" {
+                    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+                    d.node_mut(shown).unwrap().appearance = Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0).into();
+                } else {
+                    d.node_mut(shown).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(warnings(&mut s), want, "{place}, opacity {opacity}");
+        }
+    }
+}
+
+/// The art of a symbol instance and of a placed document in a group with a Transform effect counts where the group draws
+/// it. It does not at 0% opacity.
+#[test]
+fn a_picture_tells_of_an_instance_or_a_placed_document_in_a_group_where_its_effect_draws_it() {
+    let dir = Folder::new("picture-warning-group");
+    let file = dir.file("square.vectorcraft");
+    save_square(&file, absent(), true, 65.0);
+    for kind in ["an instance", "a placed document"] {
+        // How far the member is moved aside first, its opacity and how far the group moves it.
+        for (aside, opacity, move_h, want) in [(400.0, 1.0, 5, 0), (400.0, 1.0, -350, 1), (0.0, 1.0, 5, 1), (0.0, 0.0, 5, 0)] {
+            let mut s = new_document(200.0);
+            // The long object shows on the artboard wherever the effect moves it.
+            let long = super::rect(&mut s, 10.0, 60.0, 560.0, 20.0);
+            let member = if kind == "an instance" {
+                let [square, other] = [20.0, 60.0].map(|x| super::rect(&mut s, x + aside, 20.0, 20.0, 20.0));
+                let mut id = NodeId(0);
+                s.edit("Set Up", |d, _| {
+                    add_pair(d, square, other, 1.0);
+                    id = d.alloc_id();
+                    d.insert(Some(d.layers[0].id), 0, pair(id, None)).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+                id
+            } else {
+                place(&mut s, &file, aside + 50.0)
+            };
+            let group = s.execute("object.group", &json!({"ids": [long.0, member.0]})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Set Up", |d, _| {
+                d.node_mut(member).unwrap().opacity = opacity;
+                d.node_mut(NodeId(group)).unwrap().appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": move_h})).unwrap()];
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(warnings(&mut s), want, "{kind}, {aside} pt aside, opacity {opacity}, moved by {move_h}");
+        }
+    }
+}
+
+/// A picture draws no stroke at weight 0, so the art of its brush does not count.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_brush_on_a_stroke_at_weight_0() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+
+    for (width, want) in [(1.0, 1), (0.001, 1), (0.0, 0)] {
+        let mut s = new_document(200.0);
+        let [square, shown] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            let mut art = Arc::unwrap_or_clone(d.remove(square).unwrap());
+            art.appearance.effects = vec![absent()];
+            vectorcraft_brush::store(d, &[Brush { name: "Mark".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) }]);
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), width);
+            look.stroke_mut().unwrap().brush = Some("Mark".into());
+            d.node_mut(shown).unwrap().appearance = look.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), want, "weight {width}");
+    }
+}
+
+/// A 3D object in the base color of its library material shows none of its pattern, so the pattern does not count.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_pattern_under_the_base_color_of_a_3d_object() {
+    let plain = json!({"roughness": 0.6, "metallic": 0.2});
+    let base = json!({"roughness": 0.6, "metallic": 0.2, "baseColor": [0.5, 0.2, 0.1, 1.0]});
+    for (material, want) in [(plain, 1), (base, 0)] {
+        let mut s = new_document(200.0);
+        let [tile, solid] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        s.edit("Set Up", |d, _| {
+            let mut art = d.remove(tile).unwrap();
+            Arc::make_mut(&mut art).appearance.effects = vec![absent()];
+            d.patterns.push(PatternDef::new("Tile", vec![art]));
+            let n = d.node_mut(solid).unwrap();
+            n.appearance = Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0).into();
+            let params: Value = json!({"depth": 5, "render": {"mode": "rendered", "quality": "low"}, "material": material});
+            n.appearance.effects = vec![new_effect(EXTRUDE, &params).unwrap()];
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings(&mut s), want, "{material}");
+    }
+}
+
+/// A member of a clip group counts where it touches the shape of the clipping path. The bounds of the path alone do not
+/// show it. That is so with an effect on the group, too.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_inside_the_shape_of_a_clipping_path() {
+    for moves in [false, true] {
+        for (at, want) in [(15.0, 1), (40.0, 1), (75.0, 0)] {
+            let mut s = new_document(200.0);
+            let [shown, object] = [5.0, at].map(|at| super::rect(&mut s, at, at, 20.0, 20.0));
+            s.edit("Set Up", |d, _| {
+                d.node_mut(object).unwrap().appearance.effects = vec![absent()];
+                let triangle = PathData::from_bezpath(&BezPath::from_svg("M0 0 L100 0 L0 100 Z").unwrap());
+                let mut outline = Node::path(d.alloc_id(), triangle, Appearance::default());
+                outline.set_clipping_path(true);
+                let members = vec![Arc::new(outline), d.remove(shown).unwrap(), d.remove(object).unwrap()];
+                let mut group = Node::group(d.alloc_id(), members);
+                group.set_clips(true);
+                if moves {
+                    group.appearance.effects = vec![new_effect("distort.transform", &json!({"moveH": 5})).unwrap()];
+                }
+                d.insert(Some(d.layers[0].id), 0, group).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(warnings(&mut s), want, "a square at {at}, {at}, the group moves: {moves}");
+        }
+    }
+}

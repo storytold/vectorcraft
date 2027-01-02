@@ -869,6 +869,75 @@ fn an_export_does_not_tell_of_shaded_faces_that_a_clip_group_with_an_effect_hide
     }
 }
 
+/// The 3D objects in a placed document give a reason as those in a group do. A placed document whose file is gone shows
+/// its saved preview, which has no 3D objects.
+#[test]
+fn an_export_tells_of_the_shaded_faces_in_a_placed_document() {
+    use crate::tests_links::{Folder, open, save};
+
+    for (case, look, want) in [
+        ("an image", image(), [0, 0]),
+        ("a graphic", with_graphic(), [1, 0]),
+        ("an offset", reshaped(), [0, 1]),
+        ("beside the artboard", with_graphic(), [0, 0]),
+        ("in a file that is gone", with_graphic(), [0, 0]),
+    ] {
+        let dir = Folder::new("shaded-faces-placed");
+        let file = dir.file("solid.vectorcraft");
+        let (mut source, [first, _, _]) = squares();
+        source
+            .edit("Set Up", |d, _| {
+                d.node_mut(first).unwrap().appearance.effects = look;
+                Ok(())
+            })
+            .unwrap();
+        source.execute("file.saveCopy", &json!({"path": file})).unwrap();
+        let (mut s, _) = squares();
+        let x = if case == "beside the artboard" { 600 } else { 100 };
+        s.execute("file.place", &json!({"path": file, "at": [x, 50]})).unwrap();
+        if case == "in a file that is gone" {
+            let parent = dir.file("parent.vectorcraft");
+            save(&mut s, &parent);
+            std::fs::remove_file(&file).unwrap();
+            open(&mut s, &parent);
+        }
+        for (command, params) in [
+            ("document.export", json!({"format": "svg", "artboard": 0})),
+            ("document.export", json!({"format": "png", "artboard": 0})),
+            ("document.export", json!({"format": "eps", "useArtboards": true})),
+            ("document.exportPdf", json!({"compatibility": "1.7", "preserveEditing": false})),
+            ("document.exportForWeb", json!({"format": "png24"})),
+            ("file.print", json!({"format": "pdf"})),
+        ] {
+            assert_eq!(reasons(&s.execute(command, &params).unwrap()), want, "{case}, {command} {params}");
+        }
+    }
+}
+
+/// A vector file writes the brush of a stroke at weight 0 as at weight 1, so the 3D object in the art of the brush gives a
+/// reason. A picture draws no such stroke.
+#[test]
+fn an_export_tells_of_the_shaded_faces_of_a_brush_where_it_draws_the_stroke() {
+    for (width, in_picture) in [(1.0, [1, 0]), (0.0, [0, 0])] {
+        let (mut s, [first, second, _]) = squares();
+        s.edit("Set Up", |d, _| {
+            let mut art = Arc::unwrap_or_clone(d.remove(first).unwrap());
+            art.appearance.effects = with_graphic();
+            let art = vectorcraft_brush::ArtBrush { art, ..Default::default() };
+            vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Solid".into(), kind: vectorcraft_brush::BrushKind::Art(art) }]);
+            let n = d.node_mut(second).unwrap();
+            n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width).into();
+            n.appearance.stroke_mut().unwrap().brush = Some("Solid".into());
+            Ok(())
+        })
+        .unwrap();
+        for (format, want) in [("svg", [1, 0]), ("png", in_picture)] {
+            let reply = s.execute("document.export", &json!({"format": format, "artboard": 0})).unwrap();
+            assert_eq!(reasons(&reply), want, "{format}, weight {width}");
+        }
+    }
+}
+
 /// A PDF without the layers that do not print has such a layer of a symbol or an opacity mask only in the image of an
 /// object with a raster effect that shows it. The 3D object on the layer gives no reason for a raster effect elsewhere.
 #[test]

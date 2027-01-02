@@ -2275,6 +2275,36 @@ fn invisible_meshes_need_a_casting_light() {
     }
 }
 
+/// A 3D effect draws the base color of its library material in place of the paints that it takes: all those of the object
+/// that has it, or that of the one fill that has it. The edges of wireframe mode keep the paints.
+#[test]
+fn a_base_color_is_drawn_in_place_of_the_paints_that_the_effect_takes() {
+    let doc = vectorcraft_doc::Document::new(400.0, 400.0);
+    let base = json!({"roughness": 0.6, "metallic": 0.2, "baseColor": [0.5, 0.2, 0.1, 1.0]});
+    let plain = json!({"roughness": 0.6, "metallic": 0.2});
+    for id in [crate::EXTRUDE, crate::REVOLVE] {
+        for (mode, material, on_fill, want) in [
+            ("rendered", &base, false, [true, true, true]),
+            ("rendered", &base, true, [false, true, false]),
+            ("rendered", &plain, false, [false; 3]),
+            ("wireframe", &base, false, [false; 3]),
+        ] {
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            let mut n = Node::path(NodeId(1), square(100.0, 100.0, 100.0), look);
+            let fx = crate::new_effect(id, &json!({"render": {"mode": mode, "quality": "low"}, "material": material})).unwrap();
+            let fill_at = n.appearance.items.iter().position(|item| matches!(item, AppearanceItem::Fill(_))).unwrap();
+            if on_fill {
+                n.appearance.items[fill_at].effects_mut().push(fx);
+            } else {
+                n.appearance.effects.push(fx);
+            }
+            let [fill, stroke] = [fill_at, 1 - fill_at].map(|at| n.appearance.items.get(at));
+            let got = [None, fill, stroke].map(|item| draws_base_color(&doc, &n, item));
+            assert_eq!(got, want, "{id}, {mode}, {material}, on the fill: {on_fill}: the object, its fill and its stroke");
+        }
+    }
+}
+
 /// A member at 0% opacity counts against the mesh budget of a 3D export but not of the rendered
 /// image, which keeps the drawn member's projection.
 #[test]
