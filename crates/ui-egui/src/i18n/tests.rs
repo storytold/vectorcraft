@@ -182,6 +182,29 @@ fn a_status_message_shows_by_its_plain_row() {
     assert_eq!(shown(&status), "Type: Type, nicht Type");
 }
 
+/// A message about a Language pack names the language by its plain row. The pack's own name after it stays as it is and
+/// shows once when the row says the same. A name that the documents' languages don't have stays too.
+#[test]
+fn a_language_packs_message_names_the_language_in_the_interface_language() {
+    let rows = "\tThe {language} Language pack is installed.\tSprachpaket {language} installiert.\n\tGerman\tDeutsch\n\tHindi\tHindisprache\n\
+                \tPortuguese: Brazilian\tPortugiesisch: Brasilien\n@msg\tType\tSchrift";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), with_status_rows(rows.to_string()))], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    for (english, german) in [
+        ("German", "Deutsch"),
+        ("German (Deutsch)", "Deutsch"),
+        ("Hindi (हिन्दी)", "Hindisprache (हिन्दी)"),
+        ("Portuguese: Brazilian (Português (Brasil))", "Portugiesisch: Brasilien (Português (Brasil))"),
+        ("Hindi (Type)", "Hindisprache (Type)"),
+        ("Type", "Type"),
+    ] {
+        let status = format!("The {english} Language pack is installed.");
+        assert_eq!(message_in(&catalog, de, &status), format!("Sprachpaket {german} installiert."));
+        assert_eq!(message_in(&catalog, Lang::EN, &status), status);
+    }
+}
+
 /// Each text of [`STATUS_ROWS`] is one the interface shows, some catalog translates it, and it has a message row in each
 /// catalog that has its plain row.
 #[test]
@@ -194,6 +217,128 @@ fn the_plain_rows_of_status_messages_are_message_rows() {
         let untranslated: Vec<_> = Lang::all().filter(|lang| has(*lang, text) && !translated(lang)).map(LangExt::code).collect();
         assert_eq!(untranslated, [""; 0], "{text:?}");
     }
+}
+
+/// A message that only a plain row translates shows by it, alone, in a list and as one of several sentences.
+#[test]
+fn a_message_without_a_message_row_shows_by_its_plain_row() {
+    let ru = lang("ru");
+    let texts = [
+        "Compare Fonts is unavailable in Presentation Mode",
+        "Compare Fonts works on the document it was opened on",
+        "The Action Studio entry is no longer available",
+        "Updating the preview…",
+        "A linked color swatch changed. Reopen this dialog to continue.",
+        "The font's name or style changed, so it was not removed.",
+        "Wait for the canceled cutter operation to finish.",
+    ];
+    for text in texts {
+        assert!(has(ru, text) && !STATUS_ROWS.contains(&text), "{text:?} has a plain row alone");
+        assert_eq!(in_language(ru, || msg(text)), tr(ru, text));
+    }
+    let two = [texts[0].to_owned(), texts[1].to_owned()];
+    let (first, second) = (tr(ru, texts[0]), tr(ru, texts[1]));
+    assert_eq!(in_language(ru, || msg_list(&two)), format!("{first}; {second}"));
+    assert_eq!(in_language(ru, || msg_print_parts(&two)), format!("{first} — {second}"));
+    assert_eq!(in_language(ru, || msg_sentences(&two)), format!("{first}. {second}"));
+    assert_eq!(in_language(ru, || msg_with_reveal_error(&two[0], &two[1])), format!("{first} ({second})"));
+}
+
+/// Sentences get a period between them only where the earlier one ends without a mark.
+#[test]
+fn sentences_are_divided_by_one_mark() {
+    let rows: [(&[&str], &str); _] = [
+        (&[], ""),
+        (&["One"], "One"),
+        (&["One", "Two"], "One. Two"),
+        (&["One.", "Two?", "Three…", "Four"], "One. Two? Three… Four"),
+        (&["一。", "二"], "一。 二"),
+    ];
+    for (parts, text) in rows {
+        assert_eq!(sentences(parts.iter().map(|part| (*part).to_owned())), text);
+    }
+}
+
+/// The caption that starts a message about a field shows by its plain row, or by the row with a colon without that colon.
+/// A parameter's name and a caption without a row stay as they are.
+#[test]
+fn a_message_names_a_field_by_its_caption() {
+    let rows = "\tSize\tGröße\n\tLeader:\tFüllzeichen:\n\tdx\tBreite\n@msg\t{label} must be a number\t{label} muss eine Zahl sein\n\
+                @msg\t{label} must be at most {max} characters\t{label}: höchstens {max} Zeichen\n@msg\tType\tSchrift";
+    let (catalog, problems) = I18n::from_owned([("de".to_string(), String::new(), rows.to_string())], &["de"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    for (english, german) in [
+        ("Size must be a number", "Größe muss eine Zahl sein"),
+        ("Leader must be at most 8 characters", "Füllzeichen: höchstens 8 Zeichen"),
+        ("dx must be a number", "dx muss eine Zahl sein"),
+        ("Type must be a number", "Type muss eine Zahl sein"),
+    ] {
+        assert_eq!(message_in(&catalog, de, english), german);
+        assert_eq!(message_in(&catalog, Lang::EN, english), english);
+    }
+}
+
+/// The templates in `code` that `fmt` fills in English: the literal or the `tl_later!` that is its first argument, or the
+/// one in the value of the local or the constant that it names. A value that translates a text in any branch is left out.
+fn english_templates_in(code: &str) -> Vec<String> {
+    let code = without_comments(code);
+    let templates = calls_of(&code, "fmt").into_iter().filter_map(|args| args.first().copied()).flat_map(|template| {
+        let named = !template.is_empty() && template.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let value = if named {
+            let at = template.as_ptr() as usize - code.as_ptr() as usize;
+            let local = code[..at].rsplit_once(&format!("let {template} = "));
+            let value = local.or_else(|| code.split_once(&format!("const {template}: &str = "))).map_or("", |(_, rest)| rest);
+            value.split(";\n").next().unwrap_or_default()
+        } else {
+            template
+        };
+        if value.starts_with('"') {
+            literal_at(value, 0).and_then(|(_, _, text)| text).into_iter().collect()
+        } else if ["tl!(", "tr(", ".t("].iter().any(|call| value.contains(call)) {
+            Vec::new()
+        } else {
+            tl_literals_in(value)
+        }
+    });
+    templates.collect()
+}
+
+#[test]
+fn the_template_scan_reads_the_templates_that_stay_in_english() {
+    let code = "const GONE: &str = tl_later!(\"Gone: {a}\");\nfn f() {\n    fmt(tl_later!(\"Sent: {b}\"), &[]);\n    fmt(tl!(\"Shown: {c}\"), &[]);\n    \
+                fmt(tr(lang, tl_later!(\"Drawn: {d}\")), &[]);\n    fmt(catalog.t(lang, tl_later!(\"Named: {i}\")), &[]);\n   let text = if one { tl_later!(\"One: {e}\") } else { tl_later!(\"Two: {f}\") };\n    \
+                crate::i18n::fmt(text, &[]);\n    crate::i18n::fmt(GONE, &[]);\n    // fmt(tl_later!(\"Old: {g}\"), &[]);\n    fmt(given, &[]);\n    fmt(\"Bare: {h}\", &[]);\n}\n";
+    assert_eq!(english_templates_in(code), ["Sent: {b}", "One: {e}", "Two: {f}", "Gone: {a}", "Bare: {h}"]);
+}
+
+/// A template that is filled in English has a message row wherever it has a plain row, because the filled text finds no
+/// plain row. A text that this finds belongs in [`STATUS_ROWS`].
+#[test]
+fn a_template_filled_in_english_has_a_message_row_for_its_plain_row() {
+    let templates: std::collections::BTreeSet<String> = interface_sources().iter().flat_map(|code| english_templates_in(code)).collect();
+    for known in ["Characters added: {count}", "Sent {bytes} bytes.", "Recolored without linking to swatches that are gone: {names}"] {
+        assert!(templates.contains(known), "the scan finds {known:?}");
+    }
+    let catalog = shared();
+    let plain_alone = |text: &String| Lang::all().any(|lang| has(lang, text) && !has_message_row(&catalog, lang, text));
+    let missing: Vec<&String> = templates.iter().filter(|text| text.contains('{') && plain_alone(text)).collect();
+    assert_eq!(missing, [""; 0]);
+}
+
+/// What a dialog shows for the reason of a refusal comes from the plain row of the text, else from its message row. A
+/// text without a row stays in English.
+#[test]
+fn a_reason_takes_the_plain_row_of_its_text_or_else_the_message_row() {
+    let sv = lang("sv");
+    for (why, shown) in [
+        ("The selected text changed. Restore the selection to continue.", tr(sv, "The selected text changed. Restore the selection to continue.")),
+        ("choose a location for the package", &*message(sv, "choose a location for the package")),
+    ] {
+        assert_ne!(shown, why);
+        assert_eq!(in_language(sv, || reason(why)), shown);
+    }
+    assert_eq!(in_language(sv, || reason("no row has this text")), "no row has this text");
 }
 
 /// The report lists a label translated only where it is drawn, and the paste message around it.

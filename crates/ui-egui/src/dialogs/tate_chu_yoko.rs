@@ -63,9 +63,9 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
             .session
             .active()
             .filter(|active| active.uid == document)
-            .ok_or_else(|| tl!("Tate-chu-yoko Settings can only change the document where it was opened.").to_owned())?;
+            .ok_or_else(|| tl_later!("Tate-chu-yoko Settings can only change the document where it was opened.").to_owned())?;
         if active.reverts != reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         crate::panels::character::run_format_at_target(app, Value::Object(p), &target).map(|_| ())
     })

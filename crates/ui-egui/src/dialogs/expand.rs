@@ -179,15 +179,15 @@ fn dialog(app: &VectorcraftApp, info: ExpandInfo) -> Result<HostedParamDialog, S
 fn show(app: &mut VectorcraftApp, dialog: HostedParamDialog) -> Result<Value, String> {
     crate::dialogs::host::open_held(app, dialog, |app, result: &ParamResult| {
         let Some(FieldValue::Json(opening)) = result.fields.get(OPENING_DRAWING) else {
-            return Err(tl!("Return to the original drawing to expand the artwork").into());
+            return Err(tl_later!("Return to the original drawing to expand the artwork").into());
         };
         let active = app
             .session
             .active()
             .filter(|st| Some(st.uid) == opening["uid"].as_u64())
-            .ok_or_else(|| tl!("Return to the original drawing to expand the artwork").to_owned())?;
+            .ok_or_else(|| tl_later!("Return to the original drawing to expand the artwork").to_owned())?;
         if Some(active.reverts) != opening["reverts"].as_u64() {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         ok(app, result)
     })

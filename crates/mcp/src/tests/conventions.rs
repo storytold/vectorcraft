@@ -514,7 +514,8 @@ fn alias_tools_name_their_pair() {
 
 /// answer_dialog's description gives the save-changes answers that docs/mcp.md gives: Don't Save
 /// sets `choice` and confirms in one call, and `applyToAll` answers every waiting document. Both say
-/// that an app older than 0.24.0 gets the answer in a second request.
+/// that an app older than 0.24.0 gets the answer in a second request, and that a refused OK gives its reason in English
+/// from 0.28.0 on.
 #[test]
 fn answer_dialog_describes_the_save_changes_answers() {
     let tools = tool_definitions();
@@ -530,7 +531,12 @@ fn answer_dialog_describes_the_save_changes_answers() {
     let docs = include_str!("../../../../docs/mcp.md");
     let row = docs.lines().find(|l| l.starts_with("| `answer_dialog` |")).unwrap();
     for (name, text) in [("the description", description.as_str()), ("docs/mcp.md", row)] {
-        for snippet in ["older than 0.24.0 ignores", "whichever dialog is open when it arrives"] {
+        for snippet in [
+            "older than 0.24.0 ignores",
+            "whichever dialog is open when it arrives",
+            "refuses OK, the call is an error with the reason in English",
+            "older than 0.28.0 can give the reason in the language of its interface",
+        ] {
             assert!(text.contains(snippet), "{name} is missing {snippet}: {text}");
         }
     }

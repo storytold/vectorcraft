@@ -50,8 +50,8 @@ use crate::file_asks::{self, Owner};
 
 /// The dialog kind of Graph Data, the key of its dialog on the host.
 pub const KIND: &str = "graphData";
-const WRONG_DOCUMENT: &str = "Graph Data belongs to the document that opened this sheet.";
-const REVERTED_DOCUMENT: &str = "Reopen Graph Data after reverting the drawing.";
+const WRONG_DOCUMENT: &str = tl_later!("Graph Data belongs to the document that opened this sheet.");
+const REVERTED_DOCUMENT: &str = tl_later!("Reopen Graph Data after reverting the drawing.");
 
 /// The sheet's size: a row of labels over a graph's categories, a column of labels before its
 /// series; the least rows it shows.
@@ -453,6 +453,14 @@ struct Asks {
     actions: Vec<Action>,
 }
 
+/// Makes Apply ready again after the app accepted it. Called once the accepted OK is reported to the `ui.dialog.confirm`
+/// that gave it, so the next request reaches the window.
+pub(crate) fn finish_apply(app: &VectorcraftApp) {
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.held.finish()));
+    }
+}
+
 /// Runs once per frame after the shell: answers what the open Graph Data window asked (Apply, Import,
 /// Revert) and tells it whether Import can ask for a file.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
@@ -462,27 +470,28 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let asked = dialogs.with(|host| {
         host.get_mut::<GraphDataDialog>().map(|d| {
             d.can_import = can;
-            if active == Some((d.document, d.reverts)) {
+            if d.document_refused && active == Some((d.document, d.reverts)) {
                 d.held.clear_refusal();
             }
             d.take_asks()
         })
     });
     let Some(Asks { document, reverts, graph, import_owner, apply: filed, actions }) = asked else { return };
+    // In English, as the status bar keeps it.
     let refusal = match active {
-        Some((uid, current_reverts)) if uid == document => (current_reverts != reverts).then_some(tl!(REVERTED_DOCUMENT)),
-        _ => Some(tl!(WRONG_DOCUMENT)),
+        Some((uid, current_reverts)) if uid == document => (current_reverts != reverts).then_some(REVERTED_DOCUMENT),
+        _ => Some(WRONG_DOCUMENT),
     };
     if let Some(sheet) = filed {
         let answer = if let Some(reason) = refusal {
-            Err(Label::from(reason))
+            Err(Label::from(app.refusal(dialog_id(KIND), reason.to_owned())))
         } else {
-            if let Err(e) = apply(app, &sheet, graph) {
-                app.status(e);
-            }
-            Ok(())
+            apply(app, &sheet, graph).map(drop).map_err(|why| {
+                app.status(why.clone());
+                Label::from(app.refusal(dialog_id(KIND), why))
+            })
         };
-        dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.applied(answer)));
+        dialogs.with(|host| host.get_mut::<GraphDataDialog>().map(|dialog| dialog.applied(answer, refusal.is_some())));
     }
     for action in actions {
         match action {
@@ -726,6 +735,8 @@ pub(crate) struct GraphDataDialog {
     actions: Vec<Action>,
     /// Apply's sheet, until the pump has sent it.
     held: HeldAnswer<Sheet>,
+    /// The document guard refused the last Apply.
+    document_refused: bool,
 }
 
 impl GraphDataDialog {
@@ -749,6 +760,7 @@ impl GraphDataDialog {
             lines: Lines::new(),
             actions: Vec::new(),
             held: HeldAnswer::new(),
+            document_refused: false,
         }
     }
 
@@ -764,10 +776,10 @@ impl GraphDataDialog {
         }
     }
 
-    /// The pump sent Apply's sheet to the graph; the window stays open and Apply is ready again.
-    fn applied(&mut self, answer: Result<(), Label>) {
+    /// Answers the OK after the pump sends Apply's sheet to the graph.
+    fn applied(&mut self, answer: Result<(), Label>, document_refused: bool) {
+        self.document_refused = document_refused;
         self.held.answer(answer);
-        self.held.finish();
     }
 
     /// The cells replaced by `grid` (Import, Revert); the box loads the picked cell.
@@ -919,12 +931,13 @@ mod tests {
         app.dialogs().expect("a window").with(|host| host.set_json_field(&ctx, dialog_id(KIND), field, value))
     }
 
-    /// OK through the host, then the pump: what Apply does.
+    /// Applies the sheet and reads the held answer as a pass does.
     fn apply_through_host(app: &mut VectorcraftApp) {
         let ctx = crate::testing::ui_context();
         let closed = app.dialogs().expect("a window").with(|host| host.confirm::<GraphDataDialog>(&ctx));
         assert!(!closed, "Apply leaves the window open");
         pump(app, &ctx);
+        app.poll_held();
     }
 
     fn sheet_with_matching_graphs() -> (VectorcraftApp, u64) {
@@ -1050,7 +1063,9 @@ mod tests {
         let (mut app, id, saved) = stale_sheet_after_file_revert("worksheet");
         let draft = read(&app, |dialog| dialog.sheet.grid.clone());
         edit(&app, |dialog| dialog.actions.push(Action::Revert));
-        pump(&mut app, &crate::testing::ui_context());
+        // The status bar keeps the line in English, whatever language the interface has.
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || pump(&mut app, &crate::testing::ui_context()));
+        assert_eq!(app.ui.status, REVERTED_DOCUMENT);
         assert_eq!(read(&app, |dialog| dialog.sheet.grid.clone()), draft);
         assert_eq!(data(&mut app, id), saved);
     }

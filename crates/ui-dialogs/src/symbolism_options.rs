@@ -147,10 +147,10 @@ impl DensityTarget {
             return Ok(());
         }
         let Some(doc) = app.session().active().filter(|doc| self.document.is_some_and(|(uid, _)| uid == doc.uid)) else {
-            return Err(tl!("Return to the original drawing to change its symbol set density").into());
+            return Err(tl_later!("Return to the original drawing to change its symbol set density").into());
         };
         if self.document.is_none_or(|(_, reverts)| reverts != doc.reverts) {
-            return Err(tl!("Reopen Symbolism Tools Options after reverting the drawing").into());
+            return Err(tl_later!("Reopen Symbolism Tools Options after reverting the drawing").into());
         }
         let sets: Vec<_> = {
             let editable = doc.doc.editable();

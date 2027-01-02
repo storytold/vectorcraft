@@ -429,8 +429,8 @@ fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<
 fn gradient_draft(fields: &DialogFields) -> Result<Option<GradientPaint>, String> {
     match fields.get("gradient") {
         None | Some(FieldValue::Json(Value::Null)) => Ok(None),
-        Some(FieldValue::Json(value)) => serde_json::from_value(value.clone()).map(Some).map_err(|_| tl!("Invalid gradient draft").into()),
-        _ => Err(tl!("Invalid gradient draft").into()),
+        Some(FieldValue::Json(value)) => serde_json::from_value(value.clone()).map(Some).map_err(|_| "Invalid gradient draft".into()),
+        _ => Err("Invalid gradient draft".into()),
     }
 }
 
@@ -489,7 +489,7 @@ impl GradientSwatchColor {
 /// Point positions must also fit the current canvas, which may have changed since opening.
 fn validate_gradient_context(opening: &vectorcraft_doc::Document, current: &vectorcraft_doc::Document, draft: &GradientPaint) -> Result<(), String> {
     if draft.freeform.as_ref().is_some_and(|freeform| freeform.points.iter().any(|point| !current.within_limit(point.at))) {
-        return Err(tl!("A color point is outside the drawing's coordinate limit. Reopen this dialog to continue.").into());
+        return Err("A color point is outside the drawing's coordinate limit. Reopen this dialog to continue.".into());
     }
     let names: HashSet<_> = draft.gradient.stops.iter().filter_map(|stop| stop.swatch.as_deref()).collect();
     if names.is_empty() {
@@ -510,7 +510,7 @@ fn validate_gradient_context(opening: &vectorcraft_doc::Document, current: &vect
         || (opening.spot_use_lab != current.spot_use_lab && former.values().any(|swatch| swatch.spot))
         || former.values().any(|swatch| tints(opening, swatch) != tints(current, swatch))
     {
-        return Err(tl!("A linked color swatch changed. Reopen this dialog to continue.").into());
+        return Err("A linked color swatch changed. Reopen this dialog to continue.".into());
     }
     Ok(())
 }
@@ -794,10 +794,10 @@ fn launch(
     let ok = |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let open = app.ui.swatch_options.as_ref().ok_or("the Swatch Options dialog is gone")?;
         let Some(active) = app.session.active().filter(|st| st.uid == open.document.0) else {
-            return Err(tl!("Return to the original drawing to edit this swatch").into());
+            return Err(tl_later!("Return to the original drawing to edit this swatch").into());
         };
         if active.reverts != open.document.1 {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
@@ -807,7 +807,7 @@ fn launch(
         }
         // A canvas gesture that took the preview off finishes before the swatch changes.
         if app.session.dialog_preview_suspended() {
-            return Err(tl!("Finish the current edit before changing this swatch").into());
+            return Err(tl_later!("Finish the current edit before changing this swatch").into());
         }
         // The edit replaces the preview, so the preview is dropped first.
         if owns_preview(app) {
@@ -815,7 +815,7 @@ fn launch(
         } else if app.session.in_interaction() {
             app.keep_typing()?;
             if app.session.in_interaction() {
-                return Err(tl!("Finish the current edit before changing this swatch").into());
+                return Err(tl_later!("Finish the current edit before changing this swatch").into());
             }
         }
         app.run("swatch.edit", edit_params(&edited, &answer.fields))?;

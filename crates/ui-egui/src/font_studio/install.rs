@@ -745,7 +745,7 @@ fn ask_or_remove(studio: &mut Studio, app: &mut VectorcraftApp, fonts: Arc<OwnFo
             }
         }
         app.ui.font_studio = Some(studio);
-        if same { Ok(serde_json::Value::Null) } else { Err(tl!("The font's name or style changed, so it was not removed.").to_owned()) }
+        if same { Ok(serde_json::Value::Null) } else { Err("The font's name or style changed, so it was not removed.".to_owned()) }
     };
     crate::dialogs::confirm::ask_in_document_to(app, &message, &detail, tl!("Remove"), Box::new(then));
 }

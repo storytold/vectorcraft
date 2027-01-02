@@ -284,7 +284,13 @@ fn unfinished_outlines_are_named() {
     app.run(CMD, json!({})).unwrap();
     set(&app, "characters", json!("V")).unwrap();
     ok(&mut app);
-    assert_eq!(app.ui.status, "Characters added: 1. Check their outlines before you export: V");
+    let template = "Characters added: {count}. Check their outlines before you export: {characters}";
+    let filled = |template: &str| crate::i18n::fmt(template, &[("count", "1"), ("characters", "V")]);
+    assert_eq!(app.ui.status, filled(template));
+    let ru = crate::i18n::tests::lang("ru");
+    let russian = crate::i18n::tr(ru, template);
+    assert_ne!(russian, template);
+    assert_eq!(crate::i18n::in_language(ru, || crate::chrome::status_bar::status_message(&app)), filled(russian));
 }
 
 /// Clearing the automatic scale starts from the scale the art would have got.

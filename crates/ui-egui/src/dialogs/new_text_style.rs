@@ -11,9 +11,11 @@ pub use vectorcraft_ui_dialogs::new_text_style::KIND;
 pub(crate) use vectorcraft_ui_dialogs::new_text_style::NewTextStyle;
 use vectorcraft_ui_dialogs::new_text_style::Opening;
 
+use craft::ui::dialog::StackDialog as _;
+use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 
-use super::char_style_options::{self, reason};
+use super::char_style_options;
 use super::para_style_options;
 use crate::VectorcraftApp;
 
@@ -46,8 +48,8 @@ pub fn open(app: &mut VectorcraftApp, para: bool, target: Value) -> Result<Value
 /// into view when it next draws.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    let Some((para, (document, reverts), frame)) = dialogs.with(|host| host.get_mut::<NewTextStyle>().map(|d| (d.para, d.document, d.frame())))
-    else {
+    let open = dialogs.with(|host| host.get_mut::<NewTextStyle>().map(|d| (d.id(), d.para, d.document, d.frame())));
+    let Some((id, para, (document, reverts), frame)) = open else {
         // The dialog closed: its answer or cancel has nothing left for the app to do.
         let _ = dialogs.with(|host| host.take::<NewTextStyle>());
         return;
@@ -64,7 +66,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     } else {
         Err("the document where this style was opened has closed".into())
     };
-    let answer = match &made {
+    let answer = match made {
         Ok(v) => {
             if let Some(name) = v["name"].as_str() {
                 app.ui.text_styles.made.retain(|(pending_uid, pending_para, _)| *pending_uid != document || *pending_para != para);
@@ -72,7 +74,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             }
             Ok(())
         }
-        Err(why) => Err(reason(why)),
+        Err(why) => Err(Label::from(app.refusal(id, why))),
     };
     dialogs.with(|host| {
         if let Some(d) = host.get_mut::<NewTextStyle>() {

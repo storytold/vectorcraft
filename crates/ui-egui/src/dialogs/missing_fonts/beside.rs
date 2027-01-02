@@ -209,11 +209,8 @@ fn status(app: &mut VectorcraftApp, r: &Value) {
         }
         None => text,
     };
-    let status = match r["warning"].as_str().filter(|w| !w.is_empty()) {
-        Some(warning) => format!("{} {status}", crate::i18n::message(crate::i18n::current(), warning)),
-        None => status,
-    };
-    crate::io::show_with_notes(app, status, notes);
+    let warning = r["warning"].as_str().filter(|w| !w.is_empty()).map(str::to_owned);
+    crate::io::show_sentences_with_notes(app, warning.into_iter().chain([status]).collect(), notes);
 }
 
 #[cfg(test)]

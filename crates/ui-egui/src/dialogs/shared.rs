@@ -47,6 +47,10 @@ impl Catalog for Catalogs {
         i18n::msg(s)
     }
 
+    fn reason(&self, why: &str) -> String {
+        i18n::reason(why)
+    }
+
     fn trn(&self, lang: Lang, n: u64, one: &str, other: &str) -> String {
         i18n::trn(lang, n, one, other)
     }
@@ -75,6 +79,10 @@ impl HeldHost for VectorcraftApp {
 
     fn retire_other_contexts(&mut self) {
         super::host::retire_other_contexts(self);
+    }
+
+    fn refusal(&mut self, id: DialogId, why: String) -> String {
+        self.refusal(id, why)
     }
 }
 

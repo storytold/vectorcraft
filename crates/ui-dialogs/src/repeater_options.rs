@@ -85,10 +85,10 @@ pub fn open_on(app: &mut VectorcraftApp, node: NodeId) -> Result<(), String> {
     let (apply, close) = (preview.clone(), preview.clone());
     let commit = move |app: &mut VectorcraftApp, result: &ParamResult| {
         if !app.session().active().is_some_and(|doc| (doc.uid, doc.reverts) == drawing) {
-            return Err(tl!("Return to the original drawing to apply the adjustment.").to_owned());
+            return Err(tl_later!("Return to the original drawing to apply the adjustment.").to_owned());
         }
         if !app.session().active().is_some_and(|doc| doc.history_restores == restores) {
-            return Err(tl!("Reopen this dialog after Undo, Redo or a canceled edit.").to_owned());
+            return Err(tl_later!("Reopen this dialog after Undo, Redo or a canceled edit.").to_owned());
         }
         let params = apply.params(node, &result.fields, kept_hex(app, node));
         let live = std::mem::take(&mut *apply.live.lock().unwrap_or_else(PoisonError::into_inner));

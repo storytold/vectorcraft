@@ -421,9 +421,8 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
     }
     if open.previews && !reverted(app, open) && !history_restored(app, open) {
         if previewing && repeat_targets_changed(app, open) {
-            let message = repeat_targets_refusal();
-            if app.ui.status != message {
-                app.status(message);
+            if app.ui.status != REPEATS_CHANGED {
+                app.status(REPEATS_CHANGED);
             }
             return;
         }
@@ -473,18 +472,18 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     let mut open = app.command_dialog.open.take_if(|o| Arc::ptr_eq(&o.token, token)).ok_or("the dialog is gone")?;
     if reverted(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     if !on_document(app, &open) {
         return Ok(Value::Null);
     }
     if history_restored(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(tl!("Reopen this dialog after Undo, Redo or a canceled edit.").into());
+        return Err(tl_later!("Reopen this dialog after Undo, Redo or a canceled edit.").into());
     }
     if repeat_targets_changed(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(repeat_targets_refusal().into());
+        return Err(REPEATS_CHANGED.into());
     }
     let value = call(&open, row_values(app, &open, fields));
     let result = if open.previews {
@@ -607,9 +606,8 @@ fn history_restored(app: &VectorcraftApp, open: &Open) -> bool {
     })
 }
 
-fn repeat_targets_refusal() -> &'static str {
-    tl!("The selected repeats changed. Reopen this dialog to continue.")
-}
+/// Why Repeat Options runs nothing after a change to the selected repeats or their kinds, in English.
+const REPEATS_CHANGED: &str = tl_later!("The selected repeats changed. Reopen this dialog to continue.");
 
 /// The repeats Repeat Options edits, each with its kind.
 type RepeatTargets = Vec<(NodeId, std::mem::Discriminant<RepeatKind>)>;
@@ -1557,9 +1555,9 @@ mod tests {
         assert_eq!(grid["id"], radial["id"], "conversion keeps the repeat ID");
         let before = app.session.active().unwrap().doc.clone();
         set(&mut app, "instances", json!(7));
-        set(&mut app, "preview", json!(true));
+        crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || set(&mut app, "preview", json!(true)));
         assert!(!app.session.in_interaction(), "Preview does not run after conversion");
-        assert_eq!(app.ui.status, repeat_targets_refusal(), "the status bar says why");
+        assert_eq!(app.ui.status, REPEATS_CHANGED, "the status bar says why, in English whatever language the interface has");
         assert_eq!(app.session.active().unwrap().doc, before);
 
         assert_repeat_targets_refused(&mut app);
@@ -1572,7 +1570,7 @@ mod tests {
         assert_eq!(id_of(app), dialog, "OK keeps the dialog open");
         assert!(matches!(
             app.dialogs().unwrap().with(|h| h.held_state(dialog)),
-            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("The selected repeats changed")
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str() == REPEATS_CHANGED
         ));
     }
 

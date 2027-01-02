@@ -311,6 +311,7 @@ impl VectorcraftApp {
             clipboard_in: None,
             clipboard_publishing: Default::default(),
             pending_url: None,
+            launch_failed: Default::default(),
             titlebar_from_env: None,
             desktop_keeps_frame: false,
             frame: Default::default(),
@@ -994,6 +995,7 @@ impl VectorcraftApp {
         {
             self.open_pending_url(ctx, u);
         }
+        self.report_launches();
         self.flush_clipboard_out();
         self.drain_inbox();
         // An action playing at Step by Step or Pause For runs its next step when it is due, after

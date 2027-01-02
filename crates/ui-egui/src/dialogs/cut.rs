@@ -395,7 +395,7 @@ impl Drop for Sending {
 
 fn require_canceled_worker_finished(app: &mut VectorcraftApp) -> Result<(), String> {
     if app.canceled_cut_worker.as_ref().is_some_and(|worker| !worker.is_finished()) {
-        return Err(tl!("Wait for the canceled cutter operation to finish.").into());
+        return Err("Wait for the canceled cutter operation to finish.".into());
     }
     app.canceled_cut_worker = None;
     Ok(())
@@ -405,7 +405,7 @@ fn close_open(app: &mut VectorcraftApp, mut open: Open) {
     // Cancel before taking the status snapshot. Keep the handle until the worker releases its connection.
     if let Some(sending) = &mut open.sending {
         sending.control.cancel();
-        app.status(closed_while_sending(sending));
+        app.status_with_sentences(closed_while_sending(sending));
         app.canceled_cut_worker = sending.thread.take();
     } else if let Some(panel) = &mut open.panel {
         app.canceled_cut_worker = panel.thread.take();
@@ -592,10 +592,10 @@ fn panel_ui(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContext
         } else if state["ok"].as_bool() == Some(true) {
             Notice::new(Tone::Good, panel_text(&state)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
             for unread in state["unread"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), unread)).layout(NoticeLayout::Inline).show(ui);
+                Notice::new(Tone::Warn, crate::i18n::note(crate::i18n::current(), unread)).layout(NoticeLayout::Inline).show(ui);
             }
         } else if let Some(message) = state["message"].as_str() {
-            let message = crate::i18n::message(crate::i18n::current(), message);
+            let message = crate::i18n::note(crate::i18n::current(), message);
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
     });
@@ -824,7 +824,7 @@ fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFiel
         return Err(EXPORT_WHILE_SENDING.into());
     }
     if app.cut_dialog.as_ref().is_some_and(|o| o.panel.is_some()) {
-        return Err(tl!("Wait for the cutter panel request to finish before exporting a cut file.").into());
+        return Err(tl_later!("Wait for the cutter panel request to finish before exporting a cut file.").into());
     }
     let mut fields = synced(app, fields.clone()).0;
     // The answer is taken before the frame's pump loads a machine chosen in the same request: the
@@ -1091,29 +1091,24 @@ fn show_sending(app: &mut VectorcraftApp) {
     set_field(app, SENT, Some(FieldValue::Json(sent)));
 }
 
-/// The status line when Cut closes while `sending` runs: how it ended, when it has, else how many
-/// bytes had gone out when Cut closed. A send still running may finish the piece or status query
-/// it is in, so its outcome is not known.
-fn closed_while_sending(sending: &Sending) -> String {
+/// The sentences of the status line, in English, when Cut closes while `sending` runs: how it ended, when it has, else
+/// how many bytes had gone out when Cut closed. A send still running may finish the piece or status query
+/// it is in, so its outcome is not known. A send that started to write the job and did not complete adds that the cutter
+/// may still cut.
+fn closed_while_sending(sending: &Sending) -> Vec<String> {
     let (sent, total) = sending.control.progress();
-    let sent = sent.to_string();
-    let total = total.to_string();
-    let mut status = match sending.done.try_recv() {
-        Ok(Ok(bytes)) => return crate::i18n::fmt(tl!("Sent {bytes} bytes."), &[("bytes", &bytes.to_string())]),
-        Ok(Err(message)) => crate::i18n::message(crate::i18n::current(), &message),
-        Err(mpsc::TryRecvError::Empty) => crate::i18n::fmt(
-            tl!("Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."),
-            &[("sent", &sent), ("total", &total)],
-        ),
-        Err(mpsc::TryRecvError::Disconnected) => {
-            crate::i18n::fmt(tl!("Sending stopped with {sent} of {total} bytes confirmed."), &[("sent", &sent), ("total", &total)])
+    let (sent, total) = (sent.to_string(), total.to_string());
+    let counts = [("sent", sent.as_str()), ("total", total.as_str())];
+    let ended = match sending.done.try_recv() {
+        Ok(Ok(bytes)) => return vec![crate::i18n::fmt(tl_later!("Sent {bytes} bytes."), &[("bytes", &bytes.to_string())])],
+        Ok(Err(message)) => message,
+        Err(mpsc::TryRecvError::Empty) => {
+            crate::i18n::fmt(tl_later!("Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed."), &counts)
         }
+        Err(mpsc::TryRecvError::Disconnected) => crate::i18n::fmt(tl_later!("Sending stopped with {sent} of {total} bytes confirmed."), &counts),
     };
-    if sending.control.program_write_attempted() {
-        status.push(' ');
-        status.push_str(tl!("The cutter may still cut what it received."));
-    }
-    status
+    let may_cut = sending.control.program_write_attempted().then(|| tl_later!("The cutter may still cut what it received.").to_owned());
+    std::iter::once(ended).chain(may_cut).collect()
 }
 
 /// Waits for the running send to end, for tests: the send's own thread is the handshake.
@@ -1519,7 +1514,7 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
         Some(FieldValue::Json(v)) => Some(v.clone()),
         _ => None,
     };
-    let error = fields.text(ERROR).map(|e| crate::i18n::message(crate::i18n::current(), e));
+    let error = fields.text(ERROR).map(|e| crate::i18n::note(crate::i18n::current(), e));
     let transcript = match fields.get(TRANSCRIPT) {
         Some(FieldValue::Json(v)) => Some(v.clone()),
         _ => None,
@@ -1554,7 +1549,7 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
                 }
                 Text::new(media_summary(p)).show(ui);
                 for warning in p["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
+                    Notice::new(Tone::Warn, crate::i18n::note(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
                 }
             }
             if let Some(e) = &error {
@@ -1581,7 +1576,7 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
                 // The encoding's own warnings, which the preview above does not have.
                 let previewed = preview.as_ref().and_then(|p| p["warnings"].as_array().cloned()).unwrap_or_default();
                 for warning in t["warnings"].as_array().into_iter().flatten().filter(|w| !previewed.contains(w)).filter_map(Value::as_str) {
-                    Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
+                    Notice::new(Tone::Warn, crate::i18n::note(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
                 }
                 let mut code = lines.iter().take(SHOWN_LINES).copied().collect::<Vec<_>>().join("\n");
                 if total > SHOWN_LINES as u64 {
@@ -1622,14 +1617,14 @@ fn send_ui(ui: &mut egui::Ui, sending: Option<&Value>, sent: Option<&Value>, pre
         if s["ok"].as_bool() == Some(true) {
             Notice::new(Tone::Good, sent_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         } else {
-            let message = crate::i18n::message(crate::i18n::current(), s["message"].as_str().unwrap_or_default());
+            let message = crate::i18n::note(crate::i18n::current(), s["message"].as_str().unwrap_or_default());
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
             if let Some(partial) = partial_text(s) {
                 Notice::new(Tone::Warn, partial).layout(NoticeLayout::Inline).show(ui);
             }
         }
         for warning in s["warnings"].as_array().into_iter().flatten().filter(|w| !previewed.contains(w)).filter_map(Value::as_str) {
-            Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
+            Notice::new(Tone::Warn, crate::i18n::note(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
         }
     }
 }

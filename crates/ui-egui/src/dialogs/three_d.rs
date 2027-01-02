@@ -106,9 +106,9 @@ impl Session {
         if active == self.source {
             Ok(())
         } else if active.map(|(id, _)| id) == self.source.map(|(id, _)| id) {
-            Err(tl!("The document was reverted. Reopen this dialog to continue.").into())
+            Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into())
         } else {
-            Err(tl!("Return to the original drawing to apply the effect").into())
+            Err(tl_later!("Return to the original drawing to apply the effect").into())
         }
     }
 
@@ -279,7 +279,7 @@ fn ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
     let ready = s
         .check_source(app)
         .and_then(|()| super::effect::ReadEffects::check(s.effects.as_ref(), app, &s.edit_target))
-        .and_then(|()| if s.ready_to_edit(app)? { Ok(()) } else { Err(tl!("Finish the current edit before applying the effect").into()) });
+        .and_then(|()| if s.ready_to_edit(app)? { Ok(()) } else { Err(tl_later!("Finish the current edit before applying the effect").into()) });
     if let Err(why) = ready {
         app.three_d_dialog = Some(s);
         return Err(why);
@@ -560,7 +560,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         }
     };
     if let Some(v) = verdict {
-        dialog_of(app, s.id, |d| d.refuse(v.err().map(Label::from)));
+        let refused = v.err().map(|why| Label::from(app.refusal(s.id, why)));
+        dialog_of(app, s.id, |d| d.refuse(refused));
     }
     app.three_d_dialog = Some(s);
 }

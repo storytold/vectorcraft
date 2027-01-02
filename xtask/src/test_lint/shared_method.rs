@@ -328,8 +328,8 @@ const ROWS: &[Row] = &[
         keeps: &[
             Keep {
                 file: "crates/ui-egui/src/app/links.rs",
-                function: "VectorcraftApp::open_pending_url",
-                why: "it opens the URL given to `open_url`, whose callers with a file are checked by the row of `io::file_url`",
+                function: "VectorcraftApp::open_written_url",
+                why: "it opens the URL given to `open_url`, whose callers with a file are checked by the row of `io::file_url`, and a PDF that a person asked to view",
             },
             Keep {
                 file: "crates/ui-egui/src/io/export.rs",

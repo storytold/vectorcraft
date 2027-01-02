@@ -234,7 +234,7 @@ impl StackDialog for GraphTypeDialog {
         let why = problem(values, subject);
         let mut dialog = FormDialog::new(tl!("Graph Type"), Bind::bound(values)).ok_enabled(why.is_none()).held(held);
         if let Some(why) = why {
-            dialog = dialog.ok_reason(why);
+            dialog = dialog.ok_reason(tl!(why));
         }
         let shown = dialog.show(ui, |ui, _, v| {
             body(ui, v, subject);
@@ -422,10 +422,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
     });
     let answer = match filed {
         None => return,
-        Some(Err(why)) => Err(Label::from(why)),
+        Some(Err(why)) => Err(why.to_owned()),
         Some(Ok(None)) => Ok(()),
-        Some(Ok(Some(p))) => app.run(COMMAND, p).map(drop).map_err(Label::from),
+        Some(Ok(Some(p))) => app.run(COMMAND, p).map(drop),
     };
+    let answer = answer.map_err(|why| Label::from(app.refusal(id, why)));
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut_by_id::<GraphTypeDialog>(id) {
             dialog.held.answer(answer);
@@ -435,13 +436,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
 
 /// What OK does with the dialog as it is: nothing while another document is active (its graphs
 /// have ids of their own) or with nothing changed, else `graph.setType` with these parameters.
-/// `Err` while the dialog can't be applied.
+/// `Err`, in English, while the dialog can't be applied.
 fn verdict(app: &VectorcraftApp, v: &GraphTypeValues, s: &GraphSubject) -> Result<Option<Value>, &'static str> {
     let Some(st) = app.session.active().filter(|st| st.uid == s.doc) else {
         return Ok(None);
     };
     if st.reverts != s.reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue."));
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue."));
     }
     if let Some(why) = problem(v, s) {
         return Err(why);
@@ -672,7 +673,7 @@ fn settle(v: &mut GraphTypeValues, s: &GraphSubject) {
     }
 }
 
-/// Why OK can't apply the dialog: an overridden value axis whose maximum is not more than its
+/// Why OK can't apply the dialog, in English: an overridden value axis whose maximum is not more than its
 /// minimum, which `graph.setType` would draw with calculated values instead.
 fn problem(v: &GraphTypeValues, s: &GraphSubject) -> Option<&'static str> {
     let out_of_order = |axis: &Axis| {
@@ -681,7 +682,7 @@ fn problem(v: &GraphTypeValues, s: &GraphSubject) -> Option<&'static str> {
     };
     let refused =
         graph_kind(v, s) != GraphKind::Pie && [&LEFT, &RIGHT].into_iter().any(|axis| scale_used(v, s, axis.index == 1) && out_of_order(axis));
-    refused.then(|| tl!("Maximum must be more than Minimum."))
+    refused.then_some(tl_later!("Maximum must be more than Minimum."))
 }
 
 /// `graph.setType`'s parameters for the dialog as it is. The type and the value axis go to the
@@ -762,7 +763,7 @@ fn body(ui: &mut Ui, v: &mut GraphTypeValues, s: &GraphSubject) {
         _ => options_page(ui, v, s),
     });
     if let Some(why) = problem(v, s) {
-        Notice::new(Tone::Bad, why).layout(NoticeLayout::Inline).show(ui);
+        Notice::new(Tone::Bad, tl!(why)).layout(NoticeLayout::Inline).show(ui);
     }
 }
 

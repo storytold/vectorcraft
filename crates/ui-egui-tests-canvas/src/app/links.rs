@@ -59,4 +59,35 @@ mod tests {
         app.open_url("file:///tmp/out.svg");
         assert_eq!(opened_in_frame(&mut app, &ctx), ["file:///tmp/out.svg"]);
     }
+
+    /// The status bar shows why a written file did not open in the browser, and the errors that the system reports after
+    /// it took a file or a link. Errors that come before the same frame are shown together.
+    #[test]
+    fn the_status_bar_shows_what_the_system_could_not_open() {
+        let (end, ended) = std::sync::mpsc::channel();
+        let services = crate::Services {
+            open_file_url: Some(Box::new(|url: &str| Err(format!("can't open {url}: no browser")))),
+            launches: Some(vectorcraft_ui_egui::Launches { count: Default::default(), ended }),
+            ..Default::default()
+        };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        let ctx = crate::testing::ui_context();
+        app.open_url("file:///tmp/out.svg");
+        app.status("Saved /tmp/out.svg");
+        let warnings = ["Some artwork was rasterized", "Some fonts were left out"].map(str::to_owned);
+        app.ui.status_notes = Some((app.ui.status.clone(), warnings.to_vec()));
+        opened_in_frame(&mut app, &ctx);
+        let browser_error = "can't open file:///tmp/out.svg: no browser";
+        assert_eq!(app.ui.status, browser_error);
+        let notes = [browser_error.to_owned()].into_iter().chain(warnings).collect::<Vec<_>>();
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.clone())));
+        let errors = ["/tmp/Poster.psd", "https://discord.gg/artcraft"].map(|path| format!("can't open {path}: the system could not open it"));
+        for (launch, error) in (1..).zip([Some(&errors[0]), None, Some(&errors[1])]) {
+            end.send(vectorcraft_ui_egui::LaunchEnd { launch, error: error.cloned() }).unwrap();
+        }
+        opened_in_frame(&mut app, &ctx);
+        let status = format!("{} (+1)", errors[0]);
+        assert_eq!(app.ui.status, status);
+        assert_eq!(app.ui.status_notes, Some((status, errors.into_iter().chain(notes).collect())));
+    }
 }

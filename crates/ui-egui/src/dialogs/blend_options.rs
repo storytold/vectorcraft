@@ -69,8 +69,8 @@ impl Open {
         let (uid, reverts) = self.document;
         match app.session.active() {
             Some(st) if (st.uid, st.reverts) == (uid, reverts) => None,
-            Some(st) if st.uid == uid => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
-            _ => Some(tl!("Return to the original drawing to apply Blend Options.")),
+            Some(st) if st.uid == uid => Some(tl_later!("The document was reverted. Reopen this dialog to continue.")),
+            _ => Some(tl_later!("Return to the original drawing to apply Blend Options.")),
         }
     }
 
@@ -152,8 +152,8 @@ impl Making {
         let (uid, reverts) = self.document;
         match app.session.active() {
             Some(st) if (st.uid, st.reverts) == (uid, reverts) => None,
-            Some(st) if st.uid == uid => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
-            _ => Some(tl!("Return to the original drawing to make the blend.")),
+            Some(st) if st.uid == uid => Some(tl_later!("The document was reverted. Reopen this dialog to continue.")),
+            _ => Some(tl_later!("Return to the original drawing to make the blend.")),
         }
     }
 
@@ -483,13 +483,13 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
             return Err(reason.to_owned());
         }
         if app.session.in_interaction() && !open.owns_preview(app) {
-            return Err(tl!("Finish the current edit before applying Blend Options.").into());
+            return Err(tl_later!("Finish the current edit before applying Blend Options.").into());
         }
         if !open.selection_matches(app) {
-            return Err(tl!("Select the original blends before applying these options.").into());
+            return Err(tl_later!("Select the original blends before applying these options.").into());
         }
     } else if app.session.has_selected_blend() {
-        return Err(tl!("Deselect any selected blends before applying the options for new blends.").into());
+        return Err(tl_later!("Deselect any selected blends before applying the options for new blends.").into());
     }
     let p = params(&result.fields);
     if !on_blend {

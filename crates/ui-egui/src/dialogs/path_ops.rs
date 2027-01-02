@@ -170,13 +170,13 @@ impl SplitOpen {
 
     fn confirm(&mut self, app: &mut VectorcraftApp, fields: &DialogFields) -> Result<(), String> {
         let Some(state) = app.session.active().filter(|state| state.uid == self.document) else {
-            return Err(tl!("Split Into Grid can only change the document where it was opened.").to_owned());
+            return Err(tl_later!("Split Into Grid can only change the document where it was opened.").to_owned());
         };
         if state.reverts != self.reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if app.session.in_interaction() && !self.owns_preview(app) {
-            return Err(tl!("Finish the active edit before applying Split Into Grid.").to_owned());
+            return Err(tl_later!("Finish the active edit before applying Split Into Grid.").to_owned());
         }
         self.preview_selection = None;
         std::mem::take(&mut self.preview).commit(app, SPLIT_COMMAND, split_params(fields)).map(drop)
@@ -431,13 +431,13 @@ impl Open {
 
     fn commit(&mut self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<(), String> {
         let Some(state) = app.session.active().filter(|state| state.uid == self.document) else {
-            return Err(tl!("Return to the document where this dialog opened.").to_owned());
+            return Err(tl_later!("Return to the document where this dialog opened.").to_owned());
         };
         if state.reverts != self.reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if app.session.in_interaction() && !self.owns_preview(app) {
-            return Err(tl!("Finish the active edit before confirming.").to_owned());
+            return Err(tl_later!("Finish the active edit before confirming.").to_owned());
         }
         self.preview_selection = None;
         self.last = Value::Null;
@@ -514,11 +514,11 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
     let ok = move |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
         let (cmd, params) = command(op, &result.fields);
         if op.previews() {
-            let Some(mut record) = take_open(app, op) else { return Err(tl!("The path dialog is closed.").to_owned()) };
+            let Some(mut record) = take_open(app, op) else { return Err(tl_later!("The path dialog is closed.").to_owned()) };
             record.commit(app, cmd, params).inspect_err(|_| app.object_dialogs.path.push(record))?;
         } else {
             if app.session.active().map(|state| (state.uid, state.reverts)) != drawing {
-                return Err(tl!("Return to the opening drawing, or reopen this dialog after File Revert.").to_owned());
+                return Err(tl_later!("Return to the opening drawing, or reopen this dialog after File Revert.").to_owned());
             }
             app.run(cmd, params).map(drop)?;
         }
@@ -592,7 +592,7 @@ pub(crate) fn open_split(app: &mut VectorcraftApp) {
         ParamDialog::new(SPLIT_COMMAND, tl!("Split Into Grid"), split_rows(lengths)).values(Bind::bound(f)).previews_on(true, canvas)
     });
     let ok = |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
-        let Some(mut record) = app.object_dialogs.split.take() else { return Err(tl!("The Split Into Grid dialog is closed.").to_owned()) };
+        let Some(mut record) = app.object_dialogs.split.take() else { return Err(tl_later!("The Split Into Grid dialog is closed.").to_owned()) };
         record.confirm(app, &result.fields).inspect_err(|_| app.object_dialogs.split = Some(record))
     };
     if let Some(old) = app.object_dialogs.split.take() {

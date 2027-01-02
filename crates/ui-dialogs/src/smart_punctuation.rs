@@ -75,10 +75,10 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| -> Result<(), String> {
         let document = ctx.data(|data| data.get_temp::<(u64, u64)>(owner));
         let Some(active) = app.session().active().filter(|st| document.is_some_and(|(uid, _)| st.uid == uid)) else {
-            return Err(tl!("Return to the original drawing to replace its punctuation").into());
+            return Err(tl_later!("Return to the original drawing to replace its punctuation").into());
         };
         if document.is_some_and(|(_, reverts)| active.reverts != reverts) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         let params = params_of(result);
         if params["scope"] == "selection"
@@ -86,7 +86,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
                 || active.selection.objects.len() != selection.len()
                 || active.selection.objects.iter().any(|id| !selection.contains(id)))
         {
-            return Err(tl!("The selected text changed. Restore the selection to continue.").into());
+            return Err(tl_later!("The selected text changed. Restore the selection to continue.").into());
         }
         let r = app.run(COMMAND, params)?;
         result.remember(&ctx);

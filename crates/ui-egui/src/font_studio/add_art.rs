@@ -98,15 +98,15 @@ impl Request {
         params
     }
 
-    /// Why the active drawing is not the one the dialog was opened on; `None` when it is.
-    fn wrong_drawing(&self, app: &VectorcraftApp) -> Option<&'static str> {
+    /// Refuses, in English, when the active drawing is not the one the dialog was opened on.
+    fn check_drawing(&self, app: &VectorcraftApp) -> Result<(), String> {
         let here = app.session.active().is_some_and(|st| (st.uid, st.reverts) == self.drawing);
-        (!here).then(|| tl!("Add Selection as Characters works on the document it was opened on"))
+        if here { Ok(()) } else { Err("Add Selection as Characters works on the document it was opened on".to_owned()) }
     }
 }
 
 /// The answer of [`check`] to `values` on a revision of a drawing: the scale of the art, or why the art can't be
-/// added.
+/// added, in English.
 #[derive(Clone, Debug)]
 struct Checked {
     /// The uid and the revision of the drawing in front; `None` with no drawing open.
@@ -139,12 +139,13 @@ impl AddArtDialog {
         self.checked.as_ref().filter(|checked| checked.values == self.values).map(|checked| &checked.answer)
     }
 
-    /// Why the art can't be added; `None` when it can, or while the values wait for their check.
+    /// Why the art can't be added, in the interface language; `None` when it can, or while the values wait for their
+    /// check.
     fn problem(&self) -> Option<String> {
         if typed_characters(&self.values.characters).is_empty() {
             return Some(tl!("Type a character for each object").to_owned());
         }
-        self.answer()?.as_ref().err().cloned()
+        self.answer()?.as_ref().err().map(|why| crate::i18n::reason(why))
     }
 
     /// Whether OK can be pressed: the values passed their check, and no earlier press waits for its answer.
@@ -371,10 +372,7 @@ fn shown_state(app: &VectorcraftApp) -> (Option<(u64, u64)>, Option<Spacing>) {
 /// Checks the values of `request` on the drawing in front.
 fn checked(app: &VectorcraftApp, request: &Request) -> Checked {
     let (revision, spacing) = shown_state(app);
-    let answer = match request.wrong_drawing(app) {
-        Some(reason) => Err(reason.to_owned()),
-        None => check(&app.session, &request.params(spacing)).map_err(|error| message(&error.to_string())),
-    };
+    let answer = request.check_drawing(app).and_then(|()| check(&app.session, &request.params(spacing)).map_err(|error| message(&error.to_string())));
     Checked { revision, spacing, values: request.values.clone(), answer }
 }
 
@@ -389,16 +387,17 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     });
     if let Some(request) = filed {
         let outcome = add(app, &request).map_err(|error| message(&error));
-        let said = outcome.as_ref().unwrap_or_else(|reason| reason).clone();
-        announce(ctx, said.clone(), Politeness::Polite);
-        app.status(said);
+        let said = outcome.as_ref().map_or_else(|reason| std::slice::from_ref(reason), Vec::as_slice);
+        announce(ctx, crate::i18n::msg_sentences(said), Politeness::Polite);
+        app.status_with_sentences(said.to_vec());
         // The reason shows until the values, the drawing or the spacing changes, which the next check finds from here. OK
         // stays on for a reason the check does not have, such as a script that runs.
         let checked = outcome.is_err().then(|| checked(app, &request));
+        let answer = outcome.map(drop).map_err(|why| Label::from(app.refusal(dialog_id(CMD), why)));
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<AddArtDialog>(dialog_id(CMD)) {
                 dialog.checked = checked.or(dialog.checked.take());
-                dialog.held.answer(outcome.map(|_| ()).map_err(Label::from));
+                dialog.held.answer(answer);
             }
         });
         // The dialog closes or shows the reason in the next pass.
@@ -426,11 +425,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     ctx.request_repaint();
 }
 
-/// Runs the command, goes to the first new artboard and returns what the status bar says.
-fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
-    if let Some(reason) = request.wrong_drawing(app) {
-        return Err(reason.to_owned());
-    }
+/// Runs the command, goes to the first new artboard and returns the sentences that the status bar shows, in English.
+fn add(app: &mut VectorcraftApp, request: &Request) -> Result<Vec<String>, String> {
+    request.check_drawing(app)?;
     super::finish_edits_before_glyph_artboards(app, ADD)?;
     let made = app.run(ADD, request.params(Spacing::shown(app, request.drawing.0)))?;
     let characters = made["characters"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -450,19 +447,19 @@ fn add(app: &mut VectorcraftApp, request: &Request) -> Result<String, String> {
     if unfinished.is_empty()
         && let Some(warning) = warning
     {
-        return Ok(crate::i18n::fmt(
-            tl!("Characters added: {count}. They could not be checked: {reason}"),
+        return Ok(vec![crate::i18n::fmt(
+            tl_later!("Characters added: {count}. They could not be checked: {reason}"),
             &[("count", &count), ("reason", warning)],
-        ));
+        )]);
     }
     if unfinished.is_empty() {
-        return Ok(crate::i18n::fmt(tl!("Characters added: {count}"), &[("count", &count)]));
+        return Ok(vec![crate::i18n::fmt(tl_later!("Characters added: {count}"), &[("count", &count)])]);
     }
     let unfinished = unfinished.join(" ");
-    let said = tl!("Characters added: {count}. Check their outlines before you export: {characters}");
+    let said = tl_later!("Characters added: {count}. Check their outlines before you export: {characters}");
     let said = crate::i18n::fmt(said, &[("count", &count), ("characters", &unfinished)]);
     // Characters with issues were checked, though an error in the font settings can keep a part of the check from running.
-    Ok(warning.map_or_else(|| said.clone(), |warning| format!("{said}. {warning}")))
+    Ok(std::iter::once(said).chain(warning.map(str::to_owned)).collect())
 }
 
 #[cfg(test)]

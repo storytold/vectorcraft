@@ -695,7 +695,7 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         options.remove("range");
         let boards = picked_boards(fields, n);
         if !boards.iter().any(|b| *b) {
-            return Err(tl!("Check an artboard to save.").into());
+            return Err(tl_later!("Check an artboard to save.").into());
         }
         if !boards.iter().all(|b| *b) {
             options.insert("range".into(), json!(export_for_screens::range_text(&boards)));
@@ -708,7 +708,7 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
             options.remove("artboard");
             options.remove("artboards");
             if f.id == "eps" && flag(fields, "editableEps") == Some(true) && (on || n != 1) {
-                return Err(tl!("Editable EPS requires the whole document with one artboard").into());
+                return Err(tl_later!("Editable EPS requires the whole document with one artboard").into());
             }
             options.insert(switch.into(), json!(on));
         }

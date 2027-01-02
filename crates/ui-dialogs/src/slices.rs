@@ -150,10 +150,10 @@ pub fn open_divide(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// what was typed and the reason under its rows.
 fn apply(app: &mut VectorcraftApp, source: &Target, cmd: &str, params: Value) -> Result<(), String> {
     if source.reverted(app) {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     if Target::current(app).as_ref() != Some(source) {
-        return Err(tl!("The slice selection changed while the dialog was open.").to_owned());
+        return Err(tl_later!("The slice selection changed while the dialog was open.").to_owned());
     }
     app.run(cmd, params).map(|_| ())
 }

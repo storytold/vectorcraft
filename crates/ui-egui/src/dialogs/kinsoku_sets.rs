@@ -392,7 +392,7 @@ impl KinsokuDialog {
         self.held.take()
     }
 
-    /// The pump's answer to the filed OK: a refusal keeps the dialog open with its reason.
+    /// The pump's answer to the filed OK: a refusal keeps the dialog open with its reason, in the interface language.
     fn answer_ok(&mut self, answer: Result<(), String>) {
         if let Err(reason) = &answer {
             self.problem = Some(reason.clone());
@@ -569,7 +569,7 @@ impl StackDialog for KinsokuDialog {
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let Some(host) = app.dialogs() else { return };
     let Some(request) = host.with(|h| h.get_mut::<KinsokuDialog>().and_then(KinsokuDialog::take_ok)) else { return };
-    let answer = apply(app, &request);
+    let answer = apply(app, &request).map_err(|why| app.refusal(dialog_id(COMMAND), why));
     let gone = answer.is_err() && !app.session.documents().iter().any(|d| d.uid == request.doc);
     // The command ran outside the host's lock, which a dialog's own methods take.
     host.with(|h| {
@@ -586,7 +586,7 @@ fn apply(app: &mut VectorcraftApp, request: &Request) -> Result<(), String> {
     let (index, document) =
         app.session.documents().iter().enumerate().find(|(_, st)| st.uid == request.doc).ok_or("that document is no longer open")?;
     if document.reverts != request.reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     if app.session.active().is_none_or(|st| st.uid != request.doc) {
         app.run("document.activate", json!({ "index": index }))?;

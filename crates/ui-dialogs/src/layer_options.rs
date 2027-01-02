@@ -624,9 +624,9 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     // The closed dialog's answer was run when OK was filed.
     let _ = dialogs.with(|host| host.take::<LayerOptionsDialog>());
-    let Some((document, reverts, value, opening_params)) = dialogs.with(|host| {
+    let Some((id, document, reverts, value, opening_params)) = dialogs.with(|host| {
         let dialog = host.get_mut::<LayerOptionsDialog>()?;
-        Some((dialog.document, dialog.reverts, dialog.take_filed()?, dialog.opening_params.clone()))
+        Some((dialog.id(), dialog.document, dialog.reverts, dialog.take_filed()?, dialog.opening_params.clone()))
     }) else {
         return;
     };
@@ -638,10 +638,10 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     };
     // Isolation mode can start while the dialog is open.
     let answer = match app.session().active().filter(|st| st.uid == document) {
-        None => Err(Label::from(tl!("Layer Options can only change the document it was opened for."))),
-        Some(st) if st.reverts != reverts => Err(Label::from(tl!("The document was reverted. Reopen this dialog to continue."))),
+        None => Err(tl_later!("Layer Options can only change the document it was opened for.").to_owned()),
+        Some(st) if st.reverts != reverts => Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned()),
         Some(st) if sublayer.is_some_and(|sublayer| crate::panels::layers::new_layer_unlisted(st, sublayer, false)) => {
-            Err(Label::from("exit isolation mode first"))
+            Err("exit isolation mode first".to_owned())
         }
         _ => {
             let targets_exist = app.session().active().is_some_and(|st| value.ids.iter().all(|id| st.doc.node(NodeId(*id)).is_some()));
@@ -654,7 +654,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                         .into(),
                 }
                 .to_string();
-                let refusal = (e == invalid_xml_id).then(|| Label::from(crate::i18n::msg(&e)));
+                let refusal = (e == invalid_xml_id).then(|| e.clone());
                 app.status(e);
                 refusal.map_or(Ok(()), Err)
             } else {
@@ -662,6 +662,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         }
     };
+    let answer = answer.map_err(|why| Label::from(app.refusal(id, why)));
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<LayerOptionsDialog>() {
             dialog.answer(answer);

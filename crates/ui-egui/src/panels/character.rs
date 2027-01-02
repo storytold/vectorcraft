@@ -563,7 +563,7 @@ pub(crate) fn check_format_target(app: &VectorcraftApp, target: &FormatTarget) -
 }
 
 fn same_format_target(current: FormatTarget, target: &FormatTarget) -> Result<(), String> {
-    if &current != target { Err(tl!("The selected text changed. Restore the selection to continue.").to_owned()) } else { Ok(()) }
+    if &current != target { Err(tl_later!("The selected text changed. Restore the selection to continue.").to_owned()) } else { Ok(()) }
 }
 
 /// The command and parameters that set the character attributes `p` on `target`, as

@@ -1020,6 +1020,181 @@ fn a_held_confirm_replies_with_the_apps_answer() {
     assert!(app.held_confirms.is_empty(), "no confirm waits");
 }
 
+/// A request that gives a field of a style's options a wrong number and presses OK gets the field's name in English too,
+/// and the dialog shows the reason with the field's name in the interface language.
+#[test]
+fn a_refused_number_names_its_field_in_english() {
+    use crate::dialogs::char_style_options::{self, CharStyleOptions};
+    use crate::dialogs::para_style_options::ParaStyleOptions;
+    use crate::i18n::{in_language, tests::lang, tr};
+
+    let sv = lang("sv");
+    for (new, open, field, name) in [
+        ("charStyle.new", "ui.charStyleOptions", "size", "Size"),
+        ("paraStyle.new", "ui.paraStyleOptions", "left_indent", "Left Indent"),
+        ("paraStyle.new", "ui.paraStyleOptions", "word_min", "Word Spacing"),
+    ] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+        let ctx = app.ui_ctx.clone().unwrap();
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run(new, json!({"name": "Body", "attrs": {}})).unwrap();
+        app.run(open, json!({"name": "Body"})).unwrap();
+        let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [{"field": field, "value": "wide"}], "action": "confirm"}));
+        tx.send(req).unwrap();
+        in_language(sv, || crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default()));
+        assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": format!("{name} must be a number")})), "{field}");
+        let open = app.dialogs().unwrap().with(|h| h.get::<CharStyleOptions>().is_some() || h.get::<ParaStyleOptions>().is_some());
+        assert!(open, "{field}: the dialog stays open");
+        assert_ne!(tr(sv, name), name);
+        // The text that both dialogs put under their rows for this reason.
+        let shown = in_language(sv, || char_style_options::reason(&format!("{name} must be a number")));
+        assert_eq!(shown.as_str(), format!("{} måste vara ett tal", tr(sv, name)), "{field}");
+    }
+}
+
+/// The reply to a refused confirm gives the reason in English, and the dialog shows it in the interface language.
+#[test]
+fn a_held_confirm_gives_the_reason_of_a_refusal_in_english() {
+    use crate::i18n::{Lang, in_language, message};
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), Some("/drawings/card.vectorcraft".into()));
+    app.run("ui.packageDialog", json!({})).unwrap();
+    let id = dialog_id("package");
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, id, "folder", json!(""))).unwrap();
+    let reason = "choose a location for the package";
+    for (method, params) in [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"fields": [], "action": "confirm"}))] {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        in_language(Lang::PSEUDO, || crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default()));
+        assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": reason})), "{method}");
+        let Some(HeldOk::Refused(shown)) = app.dialogs().unwrap().with(|h| h.held_state(id)) else { panic!("{method}: the dialog keeps its OK") };
+        assert_eq!(shown.as_str(), message(Lang::PSEUDO, reason), "{method}");
+        assert_ne!(shown.as_str(), reason, "{method}");
+    }
+}
+
+/// Graph Data stays open after Apply and can apply again. If its graph is deleted, Apply replies with the reason in
+/// English and keeps it in the status bar. The sheet shows the translation until the next Apply.
+#[test]
+fn graph_data_answers_each_apply_and_refuses_after_the_graph_is_deleted() {
+    use crate::dialogs::graph_data;
+    use crate::i18n::{Lang, in_language, message};
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    const REASON: &str = "invalid parameters for `graph.setData`: select a graph";
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let frame = |app: &mut VectorcraftApp| in_language(Lang::PSEUDO, || crate::testing::app_frame(app, &ctx, egui::RawInput::default()));
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150, "csv": ",Series\nCategory,1"})).unwrap();
+    graph_data::open(&mut app).unwrap();
+    frame(&mut app);
+    let id = dialog_id(graph_data::KIND);
+    let dialogs = app.dialogs().unwrap();
+    for _ in 0..2 {
+        let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+        tx.send(req).unwrap();
+        frame(&mut app);
+        assert_eq!(reply.try_recv().ok(), Some(json!({"ok": true, "result": null})));
+        assert!(dialogs.with(|h| h.open_serial(id).is_some()), "the sheet stays open");
+        assert_eq!(dialogs.with(|h| h.held_state(id)), None, "Apply is ready again");
+    }
+
+    app.run("edit.clear", json!({})).unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    frame(&mut app);
+    assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": REASON})));
+    assert_eq!(app.ui.status, REASON);
+    dialogs.with(|h| h.set_json_field(&ctx, id, "entry", json!("Edited series"))).unwrap();
+    for _ in 0..2 {
+        let Some(HeldOk::Refused(shown)) = dialogs.with(|h| h.held_state(id)) else { panic!("Graph Data keeps its refused Apply") };
+        assert_eq!(shown.as_str(), message(Lang::PSEUDO, REASON));
+        assert_ne!(shown.as_str(), REASON);
+        frame(&mut app);
+    }
+    app.run("edit.undo", json!({})).unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    frame(&mut app);
+    assert_eq!(reply.try_recv().ok(), Some(json!({"ok": true, "result": null})));
+    assert_eq!(dialogs.with(|h| h.held_state(id)), None);
+}
+
+/// The confirm of a 3D dialog while another document is the active one replies with the reason in English. The dialog
+/// stays open and does not show the reason.
+#[test]
+fn a_confirm_of_a_three_d_dialog_of_another_document_is_refused_in_english() {
+    use crate::i18n::{Lang, in_language};
+
+    const REASON: &str = "Return to the original drawing to apply the effect";
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    app.run("effect.dialog", json!({"effect": vectorcraft_effects::EXTRUDE, "item": null})).unwrap();
+    let id = app.three_d_dialog.as_ref().unwrap().owner().unwrap().0;
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    in_language(Lang::PSEUDO, || crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default()));
+    assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": REASON})));
+    let dialogs = app.dialogs().unwrap();
+    assert!(dialogs.with(|h| h.open_serial(id).is_some()), "the dialog stays open");
+    assert_eq!(dialogs.with(|h| h.held_state(id)), None);
+}
+
+/// A dialog tied to another document refuses OK in English and displays the translation. Define Grid also sends the
+/// reason to the status bar. Swedish has a plain row for each reason.
+#[test]
+fn a_dialog_of_another_document_refuses_its_ok_in_english() {
+    use crate::dialogs::{artboard_options, document_setup, file_info, layer_options, perspective_grid, print};
+    use crate::i18n::{Lang, LangExt as _, in_language, tr};
+    use craft::ui::dialog::{HeldOk, dialog_id};
+
+    type Open = fn(&mut VectorcraftApp) -> Result<Value, String>;
+    // The last value tells whether the status bar gets the reason too.
+    let dialogs: [(&str, Open, &str, bool); _] = [
+        (document_setup::KIND, document_setup::open, "Document Setup can only change the document where it was opened.", false),
+        ("fileInfo", file_info::open, "File Info can only change the document it was opened for.", false),
+        (artboard_options::KIND, artboard_options::open, "Artboard Options can only change the document where it was opened.", false),
+        (perspective_grid::KIND, |app| perspective_grid::open(app), "Define Grid can only change the document where it was opened.", true),
+        (layer_options::KEY, |app| layer_options::open(app, &json!({})), "Layer Options can only change the document it was opened for.", false),
+        ("print", print::open, "Return to the original drawing to print it", false),
+    ];
+    for lang in [Lang::PSEUDO, Lang::from_code("sv").expect("Swedish is bundled")] {
+        for (key, open, reason, in_status) in dialogs {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+            let ctx = app.ui_ctx.clone().unwrap();
+            let frame = |app: &mut VectorcraftApp| in_language(lang, || crate::testing::app_frame(app, &ctx, egui::RawInput::default()));
+            app.session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+            open(&mut app).unwrap();
+            frame(&mut app);
+            app.session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+
+            let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+            tx.send(req).unwrap();
+            frame(&mut app);
+            assert_eq!(reply.try_recv().ok(), Some(json!({"ok": false, "error": reason})), "{key}");
+            let state = app.dialogs().unwrap().with(|h| h.held_state(dialog_id(key)));
+            let Some(HeldOk::Refused(shown)) = &state else { panic!("{key} keeps its refused OK: {state:?}") };
+            assert_eq!(shown.as_str(), tr(lang, reason), "{key}");
+            assert_ne!(shown.as_str(), reason, "{key}");
+            assert_eq!(app.ui.status == reason, in_status, "{key}: {}", app.ui.status);
+            assert_eq!(in_language(lang, || crate::chrome::status_message(&app)) == tr(lang, reason), in_status, "{key}");
+        }
+    }
+}
+
 /// A held confirm whose dialog closes before the app answers its OK replies with an error, and a second confirm
 /// sent while the first waits is refused without answering the first.
 #[test]

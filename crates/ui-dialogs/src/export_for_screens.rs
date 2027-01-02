@@ -2180,10 +2180,11 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     if let Some(fields) = filed {
         // OK validated its selection against the loaded contents shown before refreshing.
         let answer = if shown_contents == contents {
-            export(app, &fields).map_err(Label::from)
+            export(app, &fields)
         } else {
-            Err(Label::from(tl!("The active document changed. Review the export selection and try again.")))
+            Err(tl_later!("The active document changed. Review the export selection and try again.").to_owned())
         };
+        let answer = answer.map_err(|why| Label::from(app.refusal(id, why)));
         dialogs.with(|host| {
             if let Some(d) = host.get_mut_by_id::<ExportForScreensDialog>(id) {
                 d.held.answer(answer);

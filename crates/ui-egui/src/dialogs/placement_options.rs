@@ -82,13 +82,13 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         let f = &result.fields;
         let Some(FieldValue::Json(opening)) = f.get(OPENING) else { return Err("the Placement Options target is missing".into()) };
         let Some(active) = app.session.active().filter(|document| Some(document.uid) == opening["uid"].as_u64()) else {
-            return Err(tl!("Placement Options can only change the document where it was opened.").to_owned());
+            return Err(tl_later!("Placement Options can only change the document where it was opened.").to_owned());
         };
         if Some(active.reverts) != opening["reverts"].as_u64() {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if Some(active.history_restores) != opening["historyRestores"].as_u64() {
-            return Err(tl!("Reopen Placement Options after Undo, Redo or a canceled edit.").to_owned());
+            return Err(tl_later!("Reopen Placement Options after Undo, Redo or a canceled edit.").to_owned());
         }
         // A mixed field is absent from the answer, and each image keeps its own value.
         let mut params = json!({ "ids": opening["ids"] });
@@ -100,7 +100,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         if preserve != Some(BOUNDS) {
             if f.contains("align") {
                 let align = f.int("align").and_then(|i| usize::try_from(i).ok()).and_then(|i| ALIGN.get(i));
-                params["align"] = json!(align.ok_or_else(|| tl!("Pick an alignment point.").to_owned())?);
+                params["align"] = json!(align.ok_or_else(|| tl_later!("Pick an alignment point.").to_owned())?);
             }
             if let Some(clip) = f.bool("clip") {
                 params["clip"] = json!(clip);

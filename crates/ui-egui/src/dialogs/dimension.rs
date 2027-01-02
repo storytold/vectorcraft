@@ -448,14 +448,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some((style, document, picked)) = filed {
         let active = app.session.active().map(|state| (state.uid, state.reverts));
         let answer = if app.session.prefs.dimension_options_per_document && document != active {
-            Err(Label::from("The active document changed. Reopen Dimension Tool Options to save its measurements."))
+            Err("The active document changed. Reopen Dimension Tool Options to save its measurements.".to_owned())
         } else {
-            app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from)
+            app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop)
         };
         // `tool.setOption` is none of the commands that note a font as recent.
         if let (Ok(()), Some(family)) = (&answer, picked) {
             app.note_recent_font(&family);
         }
+        let answer = answer.map_err(|why| Label::from(app.refusal(id, why)));
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<DimensionDialog>(id) {
                 dialog.held.answer(answer);

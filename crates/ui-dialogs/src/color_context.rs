@@ -100,7 +100,7 @@ impl ColorContext {
     /// the draft because a profile can be replaced under the same name.
     pub fn validate(&self, doc: &vectorcraft_doc::Document) -> Result<(), String> {
         if self.generation != cms::profiles_generation() || self.profiles.settings() != vectorcraft_engine::cmd::colormgmt::doc_cms(doc).settings() {
-            return Err(tl!("The color settings changed. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The color settings changed. Reopen this dialog to continue.").to_owned());
         }
         Ok(())
     }

@@ -469,8 +469,8 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
             Err(error) => errors.push((font, error)),
         }
     }
-    if let Some(status) = status(installed, &errors, stopped, warning.as_deref(), retype_style_missing) {
-        app.status(status);
+    if let Some(sentences) = status(installed, &errors, stopped, warning.as_deref(), retype_style_missing) {
+        app.status_with_sentences(sentences);
     }
     let Some(dialogs) = dialogs else { return };
     dialogs.with(|h| {
@@ -485,11 +485,11 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
     }
 }
 
-/// Reports the download outcome. Returns `None` when every font was downloaded and the rescan left a warning,
-/// which the status bar already shows.
-fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>, retype_style_missing: bool) -> Option<String> {
+/// The sentences that report the download outcome, in English: the rescan's `warning`, if it left one, and the result.
+/// Returns `None` when every font was downloaded and the rescan left a warning, which the status bar already shows.
+fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>, retype_style_missing: bool) -> Option<Vec<String>> {
     let status = match (errors.first(), stopped) {
-        _ if retype_style_missing => translated(STYLE_NOT_FOUND),
+        _ if retype_style_missing => STYLE_NOT_FOUND.to_owned(),
         (None, false) if warning.is_some() => return None,
         (None, false) => crate::i18n::msg_n(installed, "{n} font was downloaded", "{n} fonts were downloaded", &[]),
         (None, true) => crate::i18n::msg_n(
@@ -519,10 +519,7 @@ fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Opt
             }
         }
     };
-    Some(match warning {
-        Some(warning) => format!("{} {status}", crate::i18n::message(crate::i18n::current(), warning)),
-        None => status,
-    })
+    Some(warning.map(str::to_owned).into_iter().chain([status]).collect())
 }
 
 /// Looks up the open dialog's fonts, refreshes access on focus changes into the window, and tracks download progress.

@@ -71,10 +71,8 @@ impl Drop for RepaintOnExit {
 /// Held by the thread that makes offsets. The canceled ones of a closed dialog end before the next dialog's begin.
 static TURN: Mutex<()> = Mutex::new(());
 
-/// The status bar's line while offsets are in progress.
-fn label() -> &'static str {
-    tl!("Updating the preview…")
-}
+/// The status bar's line while offsets are in progress, in English.
+const LABEL: &str = tl_later!("Updating the preview…");
 
 impl OffsetPreview {
     /// Whether the preview of `command` with `params` can run now: its offsets are made, or it needs none. Cancels the
@@ -101,7 +99,7 @@ impl OffsetPreview {
                 self.stop(app);
                 // The canceled ones end first, and their thread asks for the frame that starts these.
                 if self.stopping.as_ref().is_some_and(|done| !ended(done)) {
-                    app.status(label());
+                    app.status(LABEL);
                     return false;
                 }
                 self.stopping = None;
@@ -155,7 +153,7 @@ impl OffsetPreview {
             return false;
         }
         self.running = Some(Running { run, cancel: CancelOnDrop(token), done });
-        app.status(label());
+        app.status(LABEL);
         true
     }
 
@@ -165,7 +163,7 @@ impl OffsetPreview {
             drop(cancel);
             self.stopping = Some(done);
         }
-        if app.ui.status == label() {
+        if app.ui.status == LABEL {
             app.ui.status.clear();
         }
     }

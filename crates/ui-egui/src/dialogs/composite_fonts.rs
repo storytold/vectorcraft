@@ -369,8 +369,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
                     store.record_recents(app, fonts);
                     Ok(())
                 }
-                Some(_) => Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned()),
-                None => Err(tl!("Composite Fonts can only change the document where it was opened.").to_owned()),
+                Some(_) => Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned()),
+                None => Err(tl_later!("Composite Fonts can only change the document where it was opened.").to_owned()),
             }
         },
         super::host::HeldOptions { cancel: Some(Box::new(move |app| cancelled.flush(app))), ..Default::default() },

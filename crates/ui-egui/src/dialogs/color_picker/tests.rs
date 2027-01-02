@@ -172,7 +172,8 @@ fn a_gradient_picker_rejects_a_change_to_solid_character_paint() {
     let before = app.session.active().unwrap().doc.clone();
     let steps = undo_len(&app);
     set_hex(&mut app, &ctx, "#008000");
-    ok(&mut app, &ctx);
+    // The status bar keeps the line in English, whatever language the interface has.
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || ok(&mut app, &ctx));
     assert_eq!(app.session.active().unwrap().doc, before);
     assert_eq!(undo_len(&app), steps);
     assert_eq!(app.ui.status, "The gradient changed while the Color Picker was open. Reopen this dialog to continue.");

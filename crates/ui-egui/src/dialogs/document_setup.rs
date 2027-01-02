@@ -199,10 +199,10 @@ fn color_commands(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<V
 fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result<Value, String> {
     let source = app.document_setup_source.and_then(|(uid, reverts)| app.session.active().filter(|st| st.uid == uid).map(|st| (st, reverts)));
     let Some((doc, reverts)) = source else {
-        return Err(tl!("Document Setup can only change the document where it was opened.").to_owned());
+        return Err(tl_later!("Document Setup can only change the document where it was opened.").to_owned());
     };
     if doc.reverts != reverts {
-        return Err(tl!("Reopen Document Setup after reverting the drawing.").to_owned());
+        return Err(tl_later!("Reopen Document Setup after reverting the drawing.").to_owned());
     }
     let map = json_map(fields);
     let params = nest(map.iter().filter(|(k, _)| !is_ui_only(k)).map(|(k, v)| (k.clone(), v.clone())).collect());

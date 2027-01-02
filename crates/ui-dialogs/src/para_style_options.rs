@@ -145,11 +145,11 @@ fn read_stop(row: &Value, unit: Unit, label: &str) -> Result<TabStop, String> {
             return Err(format!("`{key}` must be a string"));
         }
     };
-    let (label, max) = (caption(tl!("Leader:")), TabStop::MAX_LEADER);
+    let (label, max) = (caption(tl_later!("Leader:")), TabStop::MAX_LEADER);
     if leader.chars().count() > max {
         return Err(format!("{label} must be at most {max} characters"));
     }
-    let label = caption(tl!("Align On:"));
+    let label = caption(tl_later!("Align On:"));
     let align_on = match row.get("alignOn") {
         None | Some(Value::Null) => '.',
         Some(Value::String(s)) => {
@@ -227,21 +227,26 @@ pub fn caption(label: &str) -> &str {
 
 /// The caption of the number or distance field `key`, as the dialog shows it.
 pub fn label_of(key: &str) -> &'static str {
+    tl!(english_label_of(key))
+}
+
+/// The English text of [`label_of`], for the reason of a refusal.
+fn english_label_of(key: &str) -> &'static str {
     match key {
-        "left_indent" => tl!("Left Indent"),
-        "right_indent" => tl!("Right Indent"),
-        "first_line_indent" => tl!("First-line Left Indent"),
-        "space_before" => tl!("Space Before Paragraph"),
-        "space_after" => tl!("Space After Paragraph"),
-        "words_longer_than" => tl!("Words Longer Than:"),
-        "after_first" => tl!("After First:"),
-        "before_last" => tl!("Before Last:"),
-        "hyphen_limit" => tl!("Hyphen Limit:"),
-        "hyphenation_zone" => tl!("Hyphenation Zone:"),
-        "auto_leading" => tl!("Auto Leading:"),
-        k if k.starts_with("word") => tl!("Word Spacing:"),
-        k if k.starts_with("letter") => tl!("Letter Spacing:"),
-        _ => tl!("Glyph Scaling:"),
+        "left_indent" => tl_later!("Left Indent"),
+        "right_indent" => tl_later!("Right Indent"),
+        "first_line_indent" => tl_later!("First-line Left Indent"),
+        "space_before" => tl_later!("Space Before Paragraph"),
+        "space_after" => tl_later!("Space After Paragraph"),
+        "words_longer_than" => tl_later!("Words Longer Than:"),
+        "after_first" => tl_later!("After First:"),
+        "before_last" => tl_later!("Before Last:"),
+        "hyphen_limit" => tl_later!("Hyphen Limit:"),
+        "hyphenation_zone" => tl_later!("Hyphenation Zone:"),
+        "auto_leading" => tl_later!("Auto Leading:"),
+        k if k.starts_with("word") => tl_later!("Word Spacing:"),
+        k if k.starts_with("letter") => tl_later!("Letter Spacing:"),
+        _ => tl_later!("Glyph Scaling:"),
     }
 }
 
@@ -254,7 +259,7 @@ pub fn typed<'a>(d: &'a Values, key: &str) -> Option<&'a str> {
 /// the field is empty, an error when it is not a distance or is outside `lo..=hi` points.
 fn distance(d: &Values, key: &str, unit: Unit, lo: f64, hi: f64) -> Result<Option<f64>, String> {
     let Some(s) = typed(d, key) else { return Ok(None) };
-    let label = caption(label_of(key));
+    let label = caption(english_label_of(key));
     let pt = unit.parse(s).ok_or_else(|| format!("{label} must be a number"))?;
     if !(lo..=hi).contains(&pt) {
         let (min, max) = (unit.format(lo), unit.format(hi));
@@ -267,7 +272,7 @@ fn distance(d: &Values, key: &str, unit: Unit, lo: f64, hi: f64) -> Result<Optio
 /// number or is outside `lo..=hi`.
 fn number(d: &Values, key: &str, lo: f64, hi: f64) -> Result<Option<f64>, String> {
     let Some(s) = typed(d, key) else { return Ok(None) };
-    let label = caption(label_of(key));
+    let label = caption(english_label_of(key));
     let n = vectorcraft_doc::parse_number(s.trim_end_matches('%').trim_end()).filter(|n| n.is_finite());
     let n = n.ok_or_else(|| format!("{label} must be a number"))?;
     if !(lo..=hi).contains(&n) {
@@ -282,7 +287,7 @@ fn number(d: &Values, key: &str, lo: f64, hi: f64) -> Result<Option<f64>, String
 fn count(d: &Values, key: &str, lo: f64, hi: f64) -> Result<Option<u32>, String> {
     let Some(n) = number(d, key, lo, hi)? else { return Ok(None) };
     if n.fract() != 0.0 {
-        let (label, min, max) = (caption(label_of(key)), format_number(lo), format_number(hi));
+        let (label, min, max) = (caption(english_label_of(key)), format_number(lo), format_number(hi));
         return Err(format!("{label} must be a whole number from {min} to {max}"));
     }
     // A whole number within `lo..=hi` (at most 25) is exact as a `u32`.
@@ -406,7 +411,7 @@ fn tab_stops(d: &Values, original: &Map<String, Value>, opening: &Opening) -> Re
     if rows.len() > max.max(kept.len()) {
         return Err(format!("at most {max} tab stops"));
     }
-    let label = caption(if opening.vertical { tl!("Y:") } else { tl!("X:") });
+    let label = caption(if opening.vertical { tl_later!("Y:") } else { tl_later!("X:") });
     let kept_rows: Vec<Value> = kept.iter().map(|s| stop_field(s, unit)).collect();
     let mut stops = Vec::with_capacity(rows.len());
     for row in rows {
@@ -501,7 +506,7 @@ fn justification(d: &Values, original: &Map<String, Value>, original_fields: &Ma
             }
         }
         if row_changed && !(values[0] <= values[1] && values[1] <= values[2]) {
-            return Err(tl!("Minimum must not exceed Desired, nor Desired Maximum.").to_string());
+            return Err(tl_later!("Minimum must not exceed Desired, nor Desired Maximum.").to_string());
         }
     }
     if changed("auto_leading") {

@@ -222,9 +222,9 @@ fn accept(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> 
     };
     if !open.on_original_drawing(app) {
         if app.session.active().map(|st| st.uid) == open.document.map(|(uid, _)| uid) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
-        return Err(tl!("Return to the original drawing to apply the envelope").into());
+        return Err(tl_later!("Return to the original drawing to apply the envelope").into());
     }
     let kind = open.kind;
     let (cmd, p, _) = command(kind, &json_of(&params(kind, &result.fields), &result.fields));

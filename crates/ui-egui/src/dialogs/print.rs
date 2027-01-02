@@ -1215,12 +1215,13 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         open.drag_position = None;
         open.marks_warning = false;
         open.image_warning = false;
-        let message = tl!("Return to the original drawing to print it");
+        let message = tl_later!("Return to the original drawing to print it");
+        let refused = (submitting || d.ok.is_some()).then(|| app.refusal(open.id, message.to_owned()));
         on(dialogs, |p| {
             p.set_sheet(None);
-            p.set_message(Some(message.into()));
-            if submitting || d.ok.is_some() {
-                p.answer_ok(Err(message.into()));
+            p.set_message(Some(tl!(message).into()));
+            if let Some(why) = refused {
+                p.answer_ok(Err(why.into()));
             }
         });
         return true;
@@ -1364,7 +1365,24 @@ fn write_summary(
     });
 }
 
+/// Answers the OK that the dialog holds, once [`finish`] has its result.
 fn finish_dialog(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    dialogs: &WindowDialogs,
+    open: &mut Open,
+    d: Drained,
+    previews: (Option<ShownPreview>, ShownPreview, bool),
+    discovery_pending: bool,
+) {
+    let Some(result) = finish(app, ctx, dialogs, open, d, previews, discovery_pending) else { return };
+    let answer = result.map_err(|why| app.refusal(open.id, why).into());
+    on(dialogs, |p| p.answer_ok(answer));
+}
+
+/// The result of the OK that the dialog holds, with the reason of a refusal in English: of its print job, its settings
+/// or its preset. `None` without an OK, or while it waits for the linked artwork or for the printers.
+fn finish(
     app: &mut VectorcraftApp,
     ctx: &egui::Context,
     dialogs: &WindowDialogs,
@@ -1372,22 +1390,19 @@ fn finish_dialog(
     d: Drained,
     (shown, current, links_changed): (Option<ShownPreview>, ShownPreview, bool),
     discovery_pending: bool,
-) {
-    let reply = |result: Result<(), String>| {
-        on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
-    };
-    let review = || tl!("Review the updated preview before printing.").to_string();
-    let linked = || tl!("Linked artwork changed. Review the updated preview before printing.").to_string();
+) -> Option<Result<(), String>> {
+    let review = || Some(Err(tl_later!("Review the updated preview before printing.").to_string()));
+    let linked = || Some(Err(tl_later!("Linked artwork changed. Review the updated preview before printing.").to_string()));
     let live = |open: &Open| {
         let (stamp, _) = open.preview.as_ref().filter(|(stamp, _)| stamp.settings == d.settings)?;
         on(dialogs, |p| submission(app, open, current.clone(), stamp.settings.clone(), &p.state().settings.destination, p.fields())).flatten()
     };
     let approved = if let Some(pending) = open.submission.take() {
         if links_changed {
-            return reply(Err(linked()));
+            return linked();
         }
         if live(open).as_ref() != Some(&pending.submission) {
-            return reply(Err(review()));
+            return review();
         }
         match pending.changed.try_recv() {
             Ok(false) if !open.preview_art.invalidate_changed_links(app.session.active()) => pending.submission,
@@ -1395,21 +1410,21 @@ fn finish_dialog(
                 open.preview_art.clear();
                 clear_preview(open);
                 ctx.request_repaint();
-                return reply(Err(linked()));
+                return linked();
             }
             Err(mpsc::TryRecvError::Empty) => {
                 open.submission = Some(pending);
-                return;
+                return None;
             }
-            Err(mpsc::TryRecvError::Disconnected) => return reply(Err(tl!("Could not verify linked artwork. Try Print again.").into())),
+            Err(mpsc::TryRecvError::Disconnected) => return Some(Err(tl_later!("Could not verify linked artwork. Try Print again.").into())),
         }
     } else {
-        let Some(answer) = d.ok else { return };
+        let answer = d.ok?;
         let mut fields = answer.fields;
         normalize_ppd(&mut fields, open.ppd.1.as_ref());
         let settings = settings_with_paper(&fields, &open.papers.1);
         if open.mode == PrintMode::PresetEditor {
-            return reply(save_preset(app, open, &d.name, with_dropped_cleared(app, open, settings)));
+            return Some(save_preset(app, open, &d.name, with_dropped_cleared(app, open, settings)));
         }
         if !matches!(answer.finish, PrintFinish::Print) {
             let settings = with_dropped_cleared(app, open, settings);
@@ -1418,21 +1433,21 @@ fn finish_dialog(
             let result = preview_with_art(&app.session, &json!({ "settings": settings }), &mut PreviewArtCache::default())
                 .map_err(|e| e.to_string())
                 .and_then(|_| app.run("print.setup", json!({ "settings": settings })).map(|_| ()));
-            return reply(result);
+            return Some(result);
         }
         if discovery_pending && matches!(&answer.settings.destination, Destination::Printer(name) if !is_file(name)) {
             on(dialogs, HostedPrint::release_ok);
-            return;
+            return None;
         }
         if links_changed {
-            return reply(Err(linked()));
+            return linked();
         }
-        let Some(shown) = shown else { return reply(Err(review())) };
+        let Some(shown) = shown else { return review() };
         let Some(request) = submission(app, open, shown, settings, &answer.settings.destination, &fields) else {
-            return reply(Err(tl!("Can't print these settings: see the Summary").into()));
+            return Some(Err(tl_later!("Can't print these settings: see the Summary").into()));
         };
         if live(open).as_ref() != Some(&request) {
-            return reply(Err(review()));
+            return review();
         }
         if let Some(check) = open.preview_art.submission_link_check() {
             let (tx, changed) = mpsc::channel();
@@ -1446,7 +1461,7 @@ fn finish_dialog(
             );
             open.submission = Some(SubmissionCheck { submission: request, changed });
             announce(ctx, tl!("Checking linked artwork before printing.").to_string(), Politeness::Polite);
-            return;
+            return None;
         }
         request
     };
@@ -1459,10 +1474,10 @@ fn finish_dialog(
             open.ppd_watch = watch;
             clear_preview(open);
             ctx.request_repaint();
-            return reply(Err(review()));
+            return review();
         }
     }
-    reply(accept(app, open, approved));
+    Some(accept(app, open, approved))
 }
 
 fn marks_warning() -> &'static str {
@@ -3281,22 +3296,30 @@ mod plate_cache_tests {
         let (mut app, jobs) = print_with_manual_jobs(services);
         let dir = vectorcraft_testkit::TempDir::new("print-dialog-link-worker-stops");
         reopen_linked_print_preview(&mut app, &dir);
-        app.run("file.print", json!({})).unwrap();
-        pump(&mut app);
-        confirm(&mut app);
+        let pseudo = crate::i18n::Lang::PSEUDO;
+        crate::i18n::in_language(pseudo, || {
+            app.run("file.print", json!({})).unwrap();
+            pump(&mut app);
+            confirm(&mut app);
 
-        let (tx, stopped) = mpsc::channel();
-        drop(tx);
-        app.print_dialog.open.as_mut().unwrap().submission.as_mut().unwrap().changed = stopped;
-        pump(&mut app);
-        assert!(is_open(&app));
-        assert_eq!(downloads.get(), 0, "a stopped check cannot submit the job");
+            let (tx, stopped) = mpsc::channel();
+            drop(tx);
+            let open = app.print_dialog.open.as_mut().unwrap();
+            open.submission.as_mut().unwrap().changed = stopped;
+            let id = open.id;
+            pump(&mut app);
+            assert!(is_open(&app));
+            assert_eq!(downloads.get(), 0, "a stopped check cannot submit the job");
+            let why = crate::i18n::tr(pseudo, "Could not verify linked artwork. Try Print again.");
+            let state = app.dialogs().unwrap().with(|host| host.held_state(id));
+            assert_eq!(state, Some(craft::ui::dialog::HeldOk::Refused(why.into())), "the dialog shows the translated reason");
 
-        assert!(jobs.run_next(), "drain the abandoned result");
-        confirm(&mut app);
-        assert!(jobs.run_next(), "Print starts a fresh check");
-        pump(&mut app);
-        assert_eq!(downloads.get(), 1, "a successful retry submits the job once");
+            assert!(jobs.run_next(), "drain the abandoned result");
+            confirm(&mut app);
+            assert!(jobs.run_next(), "Print starts a fresh check");
+            pump(&mut app);
+            assert_eq!(downloads.get(), 1, "a successful retry submits the job once");
+        });
     }
 
     const LINKED_INK: &str = "Recovered Press Spot";

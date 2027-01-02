@@ -320,7 +320,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         });
         if closed {
             app.status(reason);
-            announce(ctx, reason, Politeness::Polite);
+            announce(ctx, tl!(reason), Politeness::Polite);
         }
         return;
     }
@@ -341,10 +341,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     let started = if app.session.active().is_some_and(|st| (st.uid, st.reverts) == document) {
         font_comparison::start(app, &json!({"id": text.0, "fonts": values.param()})).map(drop)
     } else {
-        Err(tl!("Compare Fonts works on the document it was opened on").to_owned())
+        Err("Compare Fonts works on the document it was opened on".to_owned())
     };
     if let Err(e) = started {
-        announce(ctx, e.clone(), Politeness::Polite);
+        announce(ctx, crate::i18n::reason(&e), Politeness::Polite);
         app.status(e);
     }
     ctx.request_repaint();

@@ -335,14 +335,14 @@ fn ok(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> {
     let open = app.object_dialogs_flare().as_ref().ok_or("the Flare Tool Options dialog is gone")?;
     if !open.on_original_drawing(app) {
         if app.session().active().map(|st| st.uid) == open.document.map(|(uid, _)| uid) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
-        return Err(tl!("Return to the original drawing to place or edit the flare").into());
+        return Err(tl_later!("Return to the original drawing to place or edit the flare").into());
     }
     if open.preview.is_some() && other_preview(app) {
         app.keep_typing()?;
         if other_preview(app) {
-            return Err(tl!("Finish the current edit before drawing the flare").into());
+            return Err(tl_later!("Finish the current edit before drawing the flare").into());
         }
     }
     let fields = form::json_of(&params(general_lengths(app)), &result.fields);

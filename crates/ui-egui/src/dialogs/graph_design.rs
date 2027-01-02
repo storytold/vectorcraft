@@ -255,13 +255,13 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    /// Runs the command; the refusal is its error.
-    fn run(&self, app: &mut VectorcraftApp, target: &GraphTarget) -> Result<(), Label> {
+    /// Runs the command; the refusal is its error, in English.
+    fn run(&self, app: &mut VectorcraftApp, target: &GraphTarget) -> Result<(), String> {
         let Some(active) = app.session.active().filter(|active| active.uid == target.document.0) else {
-            return Err(Label::from(tl!("This graph design belongs to the document that opened the dialog.")));
+            return Err(tl_later!("This graph design belongs to the document that opened the dialog.").to_owned());
         };
         if active.reverts != target.document.1 {
-            return Err(Label::from(tl!("The document was reverted. Reopen this dialog to continue.")));
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         let design = |d: &Option<DesignKey>| json!({ "design": d.as_ref().map(|d| d.name.as_str()), "library": library_of(d.as_ref()) });
         let (command, mut params) = match self {
@@ -282,7 +282,7 @@ impl Answer {
                 params["seriesIndexes"] = json!(target.series);
             }
         }
-        app.run(command, params).map(|_| ()).map_err(Label::from)
+        app.run(command, params).map(|_| ())
     }
 }
 
@@ -877,7 +877,7 @@ fn library_designs(app: &VectorcraftApp) -> Vec<(String, String, Vec<String>)> {
 /// without a pass of the dialog (an undo, a library loaded). The commands run outside the host's lock.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
-    let Some(work) = dialogs.with(|host| host.get_mut::<GraphDesignDialog>().map(GraphDesignDialog::take_work)) else { return };
+    let Some((id, work)) = dialogs.with(|host| host.get_mut::<GraphDesignDialog>().map(|dialog| (dialog.id, dialog.take_work()))) else { return };
     let mut effects = Effects::default();
     if app.session.active().is_some_and(|active| (active.uid, active.reverts) == work.list_drawing) {
         for action in &work.actions {
@@ -887,7 +887,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
         }
     }
-    let answered = work.answer.map(|(answer, target)| answer.run(app, &target));
+    let answered = work.answer.map(|(answer, target)| answer.run(app, &target).map_err(|why| Label::from(app.refusal(id, why))));
     let same_document = work.document.is_none_or(|document| app.session.active().is_some_and(|active| (active.uid, active.reverts) == document));
     let lists = if same_document { Lists::read(app).ok() } else { None };
     dialogs.with(|host| {

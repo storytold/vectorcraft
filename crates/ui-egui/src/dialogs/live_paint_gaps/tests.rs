@@ -55,6 +55,24 @@ fn gap_confirmation_stays_with_its_document() {
 }
 
 #[test]
+fn gap_refusal_clears_on_return_in_another_language() {
+    use crate::i18n::{Lang, in_language, tr};
+
+    const REASON: &str = "Gap Options can only be applied in the document this dialog was opened for.";
+    let mut app = app();
+    open_with_matching_groups(&mut app);
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    assert!(!in_language(Lang::PSEUDO, || press_ok(&mut app)));
+    let Some(HeldOk::Refused(shown)) = held(&app) else { panic!("Gap Options keeps its refused OK") };
+    assert_eq!(shown.as_str(), tr(Lang::PSEUDO, REASON));
+    assert_ne!(shown.as_str(), REASON);
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    in_language(Lang::EN, || pump_all(&mut app));
+    assert!(held(&app).is_none());
+}
+
+#[test]
 fn closing_the_original_document_dismisses_gap_options() {
     let mut app = app();
     let group = open_with_matching_groups(&mut app);

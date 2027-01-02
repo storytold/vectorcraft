@@ -615,6 +615,27 @@ fn a_font_still_missing_after_its_download_says_so() {
     assert!(app.ui.status.contains(STYLE_NOT_FOUND), "{}", app.ui.status);
 }
 
+/// The status bar's line for a style that the Retype panel did not get is in English, whatever language the interface has.
+#[test]
+fn a_style_that_a_download_did_not_bring_is_named_in_english() {
+    let said = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || status(1, &[], false, None, true));
+    assert_eq!(said, Some(vec![STYLE_NOT_FOUND.to_string()]));
+}
+
+/// A warning of the rescan and a style that is still missing are kept in English, and the status bar translates each one.
+#[test]
+fn a_rescan_warning_and_a_missing_style_are_each_translated() {
+    let ru = crate::i18n::tests::lang("ru");
+    let warning = "The selected characters moved to another frame when the type was laid out again. Select them again.";
+    let russian = [warning, STYLE_NOT_FOUND].map(|text| crate::i18n::message(ru, text));
+    assert_ne!(russian, [warning, STYLE_NOT_FOUND]);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let sentences = crate::i18n::in_language(ru, || status(1, &[], false, Some(warning), true)).unwrap();
+    app.status_with_sentences(sentences);
+    assert_eq!(app.ui.status, format!("{warning} {STYLE_NOT_FOUND}"));
+    assert_eq!(crate::i18n::in_language(ru, || crate::chrome::status_message(&app)), russian.join(" "));
+}
+
 /// Use for This Document closes the dialog, so it waits until the download ended.
 #[test]
 fn using_the_fonts_next_to_the_document_does_not_stop_a_download() {

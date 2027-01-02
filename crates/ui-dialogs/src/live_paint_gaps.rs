@@ -27,7 +27,7 @@ use crate::VectorcraftApp;
 pub const KIND: &str = "livePaintGapOptions";
 
 const CMD: &str = "livePaint.gapOptions";
-const WRONG_DOCUMENT: &str = "Gap Options can only be applied in the document this dialog was opened for.";
+const WRONG_DOCUMENT: &str = tl_later!("Gap Options can only be applied in the document this dialog was opened for.");
 /// The undo step the preview and OK make.
 const PREVIEW_LABEL: &str = "Gap Options";
 /// The status when the previewed options apply but the gap search passes its work limit, so the
@@ -139,9 +139,9 @@ fn body(ui: &mut egui::Ui, rows: &mut Rows<'_>) {
 fn run(app: &mut VectorcraftApp, values: &Map<String, Value>, extra: &Value) -> Result<Value, String> {
     let document = original_document(app, extra).ok_or_else(|| {
         if app.session().active().is_some_and(|active| extra["document"].as_u64() == Some(active.uid)) {
-            tl!("The document was reverted. Reopen this dialog to continue.").to_owned()
+            tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned()
         } else {
-            tl!(WRONG_DOCUMENT).to_owned()
+            WRONG_DOCUMENT.to_owned()
         }
     })?;
     let preview = app.open_dialogs_mut().gaps.take().filter(|open| open.document == document).map_or_else(LivePreview::default, |open| open.preview);
@@ -153,6 +153,23 @@ fn cancelled(app: &mut VectorcraftApp) {
     if let Some(open) = app.open_dialogs_mut().gaps.take() {
         open.cancel(app);
     }
+}
+
+/// Updates the pause state and returns the document that can receive the preview.
+pub(crate) fn sync_preview_pause(app: &VectorcraftApp, form: &mut OptionForm, ctx: &egui::Context) -> Option<(u64, u64)> {
+    let document = original_document(app, &form.extra);
+    let paused = document.is_none();
+    if form.preview_paused != paused {
+        form.preview_paused = paused;
+        let refusal = form.held.refusal().map(|(reason, _)| reason);
+        if paused {
+            form.paused_refusal = refusal.cloned();
+        } else if refusal != form.paused_refusal.take().as_ref() {
+            form.held.clear_refusal();
+        }
+        ctx.request_repaint();
+    }
+    document
 }
 
 /// Runs the open Gap Options' preview as its options stand, once per frame after the shell pass: with Preview on the
@@ -167,16 +184,7 @@ pub fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             host.cancel::<OptionForm>(ctx);
             return None;
         }
-        let document = original_document(app, &form.extra);
-        let paused = document.is_none();
-        if form.preview_paused != paused {
-            form.preview_paused = paused;
-            if !paused && form.held.refusal().is_some_and(|(reason, _)| reason.as_str() == tl!(WRONG_DOCUMENT)) {
-                form.held.clear_refusal();
-            }
-            ctx.request_repaint();
-        }
-        let Some(document) = document else {
+        let Some(document) = sync_preview_pause(app, form, ctx) else {
             form.previewed = Value::Null;
             return None;
         };

@@ -829,7 +829,8 @@ impl Live<'_> {
 
     /// Sends changed fields to the options command and copies the accepted values into the Preferences draft. The options
     /// of a [`MOVED`] row are sent whole: their OK sets what changed.
-    /// A command error keeps the dialog open with the reason. Returns the result, or `None` if there is no OK to process.
+    /// A command error keeps the dialog open with the reason in the interface language. Returns the result, with an error
+    /// in English, or `None` if there is no OK to process.
     pub(super) fn take_options_answer(&mut self) -> Option<Result<(), String>> {
         let mut asked = self.w.options_asked.take()?;
         let id = asked.id;
@@ -855,7 +856,7 @@ impl Live<'_> {
                 Ok(())
             };
             if let Some(dialog) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id) {
-                dialog.answer_ok(verdict.clone().map_err(Into::into));
+                dialog.answer_ok(verdict.clone().map_err(|why| crate::i18n::reason(&why).into()));
             }
             verdict
         });
@@ -1158,7 +1159,19 @@ impl PreferencesDraft for Live<'_> {
         self.w.draft != self.w.opened || !self.w.touched.is_empty() || crate::original_editor::changed(self.app)
     }
 
+    /// The window shows an error as it is, so it is in the interface language.
     fn apply(&mut self) -> Result<(), String> {
+        self.apply_draft().map_err(|why| crate::i18n::reason(&why))
+    }
+
+    fn cancel(&mut self) {
+        crate::original_editor::cancel(self.app);
+    }
+}
+
+impl Live<'_> {
+    /// Applies every preference changed in the window. An error is in English.
+    pub(super) fn apply_draft(&mut self) -> Result<(), String> {
         self.w.remember_folder_edits();
         // A `prefs.reset` run since the last frame shows in the draft before OK reads it.
         super::apply_prefs_resets_to(self.app, Some(&mut *self.w));
@@ -1202,11 +1215,11 @@ impl PreferencesDraft for Live<'_> {
             // put back as they were read for as long as it stays open (a field may still hold injected text), and OK
             // applies nothing. An OK automation sends is refused and leaves the draft as it is.
             if !given.is_empty() && self.app.automation_is_acting() {
-                return Err(tl!("Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.").into());
+                return Err(tl_later!("Agents can't change the agent settings: the person sets them in Preferences › AI Integrations.").into());
             }
             if !given.is_empty() && self.w.automated {
                 self.w.draft.set(AGENTS_KEY, &read);
-                return Err(tl!(
+                return Err(tl_later!(
                     "The agent settings were changed while automation used this window, so they were put back: only the person at the keyboard can change them. Close Preferences and open it again to change them."
                 )
                 .into());
@@ -1277,9 +1290,5 @@ impl PreferencesDraft for Live<'_> {
         self.w.reset_units = None;
         self.w.sync_strings();
         Ok(())
-    }
-
-    fn cancel(&mut self) {
-        crate::original_editor::cancel(self.app);
     }
 }

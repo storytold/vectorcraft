@@ -321,17 +321,14 @@ pub(crate) fn ask_replace_files(app: &mut VectorcraftApp, doc: u64, files: &[Str
     ask_replace_files_noting(app, doc, files, allowed, note, run_again(command, params));
 }
 
-/// Runs the save or export `command` with `params`, and opens a PDF saved with View PDF after Saving.
+/// Runs `command` with `params`, and opens the PDF of a save that asks for View PDF after Saving, unless the save opens
+/// it itself, as one over the document's own file does. An export opens its PDF itself.
 pub(crate) fn run_again(command: &str, params: Value) -> Then {
     let command = command.to_string();
-    let view = params["options"]["viewAfterSaving"] == true;
-    Box::new(move |app: &mut VectorcraftApp| {
-        let r = app.run(&command, params)?;
-        if view {
-            crate::io::save::view_written(app, &r);
-        }
-        Ok(r)
-    })
+    if command.starts_with("file.save") {
+        return Box::new(move |app: &mut VectorcraftApp| crate::io::save::save_command_again(app, &command, params));
+    }
+    Box::new(move |app: &mut VectorcraftApp| app.run(&command, params))
 }
 
 /// Ask whether to replace `files`, files that are there beside the one a save or export of the
@@ -426,9 +423,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         let Asked { command, params, then, document, scope, automated } = asked;
         let refusal = document.and_then(|owner| match app.session.active() {
             Some(st) if st.uid == owner.uid => {
-                owner.reverts.filter(|reverts| *reverts != st.reverts).map(|_| tl!("The document was reverted. Reopen this dialog to continue."))
+                let reverted = owner.reverts.is_some_and(|reverts| reverts != st.reverts);
+                reverted.then_some(tl_later!("The document was reverted. Reopen this dialog to continue."))
             }
-            _ => Some(tl!("This dialog was opened in a different document.")),
+            _ => Some(tl_later!("This dialog was opened in a different document.")),
         });
         if let Some(reason) = refusal {
             app.status(reason);
@@ -438,7 +436,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
                 Some(then) => then(app),
                 // The question about modified links: their files are read off the UI thread.
                 None if command == "links.update" => crate::panels::links::update_from_menu(app, params).map(|()| Value::Null),
-                None => app.run(&command, params),
+                None => run_again(&command, params)(app),
             })
         }) {
             app.status(e);

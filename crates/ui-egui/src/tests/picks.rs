@@ -602,6 +602,36 @@ fn an_answer_for_a_closed_document_is_dropped() {
     assert!(!app.file_dialog_open());
 }
 
+/// The status bar keeps the reason that a file dialog is not asked or not taken in English and shows it in the interface
+/// language.
+#[test]
+fn a_file_dialogs_reasons_are_kept_in_english() {
+    use crate::i18n::{Lang, LangExt as _, in_language};
+
+    let mut app = app();
+    let picker = scripted(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    app.run("file.new", json!({"width": 200, "height": 160})).unwrap();
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    asks(&mut app, "file.saveAs");
+    let says = |app: &VectorcraftApp, reason: &str| {
+        assert_eq!(app.ui.status, reason);
+        let shown = crate::chrome::status_message(app);
+        assert_eq!(shown, tl!(reason));
+        assert_ne!(shown, reason, "Swedish has this text");
+    };
+    in_language(Lang::from_code("sv").expect("Swedish is bundled"), || {
+        let refused = app.run("file.open", json!({})).unwrap_err();
+        app.status(refused);
+        says(&app, "A file dialog is open: choose there first");
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.sync_views();
+        picker.answer_saved("/art/a.svg", None);
+        settle(&mut app);
+        says(&app, "The document was closed while its file dialog was open");
+    });
+}
+
 /// While a pick's sheet is on the window (macOS) nothing quits or closes: Quit, Close and Close
 /// All say a file dialog is open and close nothing; once it answers or is cancelled they work
 /// again.

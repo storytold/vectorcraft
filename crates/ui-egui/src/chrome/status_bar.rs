@@ -1083,6 +1083,11 @@ fn own_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_list(warnings);
     }
+    if let Some((original, parts)) = &app.ui.status_sentences
+        && original == status
+    {
+        return crate::i18n::msg_sentences(parts);
+    }
     if let Some((original, parts)) = &app.ui.status_print_parts
         && original == status
     {
@@ -1165,7 +1170,7 @@ pub(crate) fn status_hover(app: &VectorcraftApp) -> Option<String> {
     }
     let lang = crate::i18n::current();
     let shown = notices.len().min(MAX_LISTED_NOTES / 2);
-    let mut lines: Vec<String> = notices.iter().take(shown).map(|notice| format!("• {}", crate::i18n::message(lang, notice))).collect();
+    let mut lines: Vec<String> = notices.iter().take(shown).map(|notice| format!("• {}", crate::i18n::note(lang, notice))).collect();
     if notices.len() > shown {
         lines.push(format!("… (+{})", notices.len() - shown));
     }
@@ -1310,6 +1315,31 @@ mod tests {
         panel.app().status_first("Another notice");
         panel.frame();
         assert_eq!(drawn(&panel), None);
+    }
+
+    /// Sentences added to the warnings that the bar shows keep each of them apart, so each one is translated, also after
+    /// a notice goes before them. The next message takes their place.
+    #[test]
+    fn each_sentence_of_a_message_is_translated() {
+        let ru = crate::i18n::tests::lang("ru");
+        let texts = ["No unused symbols", "Copied finding", "The Action Studio entry is no longer available"];
+        let russian = texts.map(|text| crate::i18n::tr(ru, text));
+        for (english, shown) in texts.iter().zip(russian) {
+            assert_ne!(*english, shown);
+        }
+        let shown = |app: &VectorcraftApp| crate::i18n::in_language(ru, || status_message(app));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status_with_command_warnings(&texts[..2]);
+        let mut parts = app.status_parts();
+        parts.push(texts[2].to_owned());
+        app.status_with_sentences(parts);
+        assert_eq!(app.ui.status, texts.join(". "));
+        assert_eq!(shown(&app), russian.join(". "));
+        app.status_first(texts[0]);
+        assert_eq!(app.ui.status, [texts[0], texts[0], texts[1], texts[2]].join("; "));
+        assert_eq!(shown(&app), [russian[0], russian[0], russian[1], russian[2]].join("; "));
+        app.status(texts[1]);
+        assert_eq!(shown(&app), russian[1]);
     }
 
     /// Draws each set of notices once beside progress, including when a script leaves the status text alone.

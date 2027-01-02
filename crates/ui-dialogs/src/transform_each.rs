@@ -622,7 +622,7 @@ fn commit(app: &mut VectorcraftApp, f: &DialogFields, copy: bool) -> Result<(), 
     if !in_source {
         let reason = if reverted {
             app.status("The document was reverted. Reopen this dialog to continue.");
-            tl!("The document was reverted. Reopen this dialog to continue.")
+            tl_later!("The document was reverted. Reopen this dialog to continue.")
         } else if app.session().documents().iter().any(|doc| doc.uid == uid) {
             "switch back to the document where Transform Each was opened"
         } else {

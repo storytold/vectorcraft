@@ -18,10 +18,26 @@ pub(super) struct Retry {
 }
 
 impl Retry {
+    /// The Save As that repeats the Save planned as `plan` from the params `p`, in `folder`. It writes with the options of
+    /// `plan`, also when another save changes the ones that the document remembers meanwhile, and remembers what `p` says.
+    /// Only a Save that asks for it opens its PDF: when `p` does not ask for the View PDF after Saving in `plan`, it is the
+    /// one that the document remembers, and the Save As only keeps it ([`super::save::view_as_remembered`]).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn new(plan: &SavePlan, folder: Option<String>) -> Self {
+    pub(super) fn new(plan: &SavePlan, p: &Value, folder: Option<String>) -> Self {
         let name = plan.path.as_deref().map(fileio::file_name).unwrap_or_else(|| plan.name.clone());
         let mut params = json!({ "format": plan.format.id, "options": plan.options });
+        if !super::save::asks_to_view(p) && plan.options.get("viewAfterSaving") == Some(&json!(true)) {
+            super::save::view_as_remembered(&mut params);
+        }
+        for key in ["useRememberedOptions", "rememberCompression"] {
+            if let Some(given) = p.get(key) {
+                params[key] = given.clone();
+            }
+        }
+        // Without options a save takes the ones that the document remembers when it runs.
+        if plan.options.is_empty() {
+            params["useRememberedOptions"] = json!(false);
+        }
         if let Some(modified) = plan.modified {
             params["modified"] = json!(modified);
         }

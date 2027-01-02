@@ -28,6 +28,9 @@ pub trait Catalog: Sync {
     /// [`Catalog::message`] in the current language, remembering the last answer.
     fn msg(&self, s: &str) -> String;
 
+    /// What a dialog shows in the current language for `why`, the English reason of a refusal.
+    fn reason(&self, why: &str) -> String;
+
     /// A message with the count `n`: `one` and `other` are the English forms, with `{n}` where the count goes.
     fn trn(&self, lang: Lang, n: u64, one: &str, other: &str) -> String;
 
@@ -76,6 +79,12 @@ pub(crate) fn message(lang: Lang, s: &str) -> String {
 /// [`message`] in the current language, remembering the last answer.
 pub(crate) fn msg(s: &str) -> String {
     CATALOG.get().map_or_else(|| s.to_owned(), |c| c.msg(s))
+}
+
+/// What a dialog shows in the current language for `why`, the English reason of a refusal: the translation of a text of
+/// the interface, else of a message.
+pub(crate) fn reason(why: &str) -> String {
+    CATALOG.get().map_or_else(|| why.to_owned(), |c| c.reason(why))
 }
 
 /// A message with the count `n` in the current language: `one` and `other` are the English forms, with `{n}` where the count

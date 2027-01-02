@@ -192,12 +192,14 @@ fn refusal(app: &VectorcraftApp, open: &Open) -> Option<String> {
     let (uid, reverts, _) = open.document;
     match app.session.active() {
         Some(st) if drawing(st) == open.document && story_document(app, &open.preview).and_then(|doc| story_text(doc, &open.target)) != open.text => {
-            Some(tl!("The text changed. Reopen this dialog to continue.").to_owned())
+            Some(tl_later!("The text changed. Reopen this dialog to continue.").to_owned())
         }
         Some(st) if drawing(st) == open.document => crate::panels::character::check_format_target(app, &open.target).err(),
-        Some(st) if st.uid == uid && st.reverts != reverts => Some(tl!("The document was reverted. Reopen this dialog to continue.").to_owned()),
-        Some(st) if st.uid == uid => Some(tl!("Reopen Warichu Settings after Undo, Redo or a canceled edit.").to_owned()),
-        _ => Some(tl!("Warichu Settings can only change the document where it was opened.").to_owned()),
+        Some(st) if st.uid == uid && st.reverts != reverts => {
+            Some(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned())
+        }
+        Some(st) if st.uid == uid => Some(tl_later!("Reopen Warichu Settings after Undo, Redo or a canceled edit.").to_owned()),
+        _ => Some(tl_later!("Warichu Settings can only change the document where it was opened.").to_owned()),
     }
 }
 

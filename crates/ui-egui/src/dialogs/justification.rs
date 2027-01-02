@@ -153,9 +153,9 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let Some(open) = app.justification.take() else { return Ok(()) };
         if !open.in_opening_document(app) {
             let message = if app.session.active().is_some_and(|st| st.uid == open.document.0) {
-                tl!("The document was reverted. Reopen this dialog to continue.")
+                tl_later!("The document was reverted. Reopen this dialog to continue.")
             } else {
-                tl!("This dialog was opened in a different document.")
+                tl_later!("This dialog was opened in a different document.")
             };
             app.justification = Some(open);
             return Err(message.to_owned());

@@ -69,9 +69,9 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
     let listed: Vec<(String, String)> = app.session.libraries.all().iter().map(|(id, l)| (id.clone(), l.name.clone())).collect();
     let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let active =
-            app.session.active().filter(|st| st.uid == document.0).ok_or_else(|| tl!("Return to the original drawing to create this swatch"))?;
+            app.session.active().filter(|st| st.uid == document.0).ok_or(tl_later!("Return to the original drawing to create this swatch"))?;
         if active.reverts != document.1 {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         confirmation_context.validate(&active.doc)?;
         // The library must still have the name the list shows: after a rename or a deletion its id can belong to a
@@ -79,7 +79,7 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
         if let Some(id) = picked_library(&answer.fields)
             && app.session.libraries.get(id).is_none_or(|l| !listed.iter().any(|(i, name)| i == id && *name == l.name))
         {
-            return Err(tl!("The library was renamed or deleted. Pick another library or reopen this dialog.").into());
+            return Err(tl_later!("The library was renamed or deleted. Pick another library or reopen this dialog.").into());
         }
         app.run("swatch.new", params(kept.as_ref(), &group, &answer.fields))?;
         app.ui.new_swatch = None;

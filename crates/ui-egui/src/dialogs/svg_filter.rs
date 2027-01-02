@@ -75,10 +75,10 @@ impl Opening {
 
     fn check(&self, app: &VectorcraftApp) -> Result<(), String> {
         let Some(doc) = app.session.active().filter(|doc| doc.uid == self.document) else {
-            return Err(tl!("Return to the original drawing to edit its SVG filters").into());
+            return Err(tl_later!("Return to the original drawing to edit its SVG filters").into());
         };
         if doc.reverts != self.reverts {
-            return Err(tl!("Reopen Apply SVG Filter after reverting the drawing").into());
+            return Err(tl_later!("Reopen Apply SVG Filter after reverting the drawing").into());
         }
         Ok(())
     }

@@ -22,6 +22,18 @@ impl VectorcraftApp {
     pub(crate) fn dialogs(&self) -> Option<WindowDialogs> {
         self.ui_ctx.as_ref().map(window_dialogs)
     }
+
+    /// What dialog `id` shows when the app refuses its OK: the reason `why`, which is in English, in the interface
+    /// language. A control request that waits for this OK is answered with `why` itself.
+    pub(crate) fn refusal(&mut self, id: DialogId, why: String) -> String {
+        let shown = crate::i18n::reason(&why);
+        if let Some(open) = self.dialogs().and_then(|host| host.with(|h| h.open_serial(id))) {
+            for confirm in self.held_confirms.iter_mut().filter(|confirm| confirm.confirms((id, open))) {
+                confirm.refused(&shown, &why);
+            }
+        }
+        shown
+    }
 }
 
 /// What a held dialog's open adds to [`open_held_with`].

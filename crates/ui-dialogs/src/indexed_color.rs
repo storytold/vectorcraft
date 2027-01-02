@@ -38,9 +38,10 @@ impl Open {
     }
 
     fn check_drawing(&self, app: &VectorcraftApp) -> Result<(), &'static str> {
-        let st = app.session().active().filter(|st| st.uid == self.document).ok_or(tl!("Return to the original drawing to convert its images"))?;
+        let st =
+            app.session().active().filter(|st| st.uid == self.document).ok_or(tl_later!("Return to the original drawing to convert its images"))?;
         if st.reverts != self.reverts {
-            return Err(tl!("Reopen Convert to Indexed Color after reverting the drawing"));
+            return Err(tl_later!("Reopen Convert to Indexed Color after reverting the drawing"));
         }
         Ok(())
     }
@@ -117,7 +118,7 @@ pub fn open(app: &mut VectorcraftApp) {
         if other_preview(app) {
             app.keep_typing()?;
             if other_preview(app) {
-                return Err(tl!("Finish the current edit before converting its images").into());
+                return Err(tl_later!("Finish the current edit before converting its images").into());
             }
         }
         let open = app.open_dialogs_mut().indexed.take().ok_or("the Indexed Color dialog is gone")?;

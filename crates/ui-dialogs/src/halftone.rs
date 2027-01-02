@@ -248,9 +248,9 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
         let open = app.effect_dialogs_halftone().as_ref().ok_or("the dialog is closed")?;
         if !open.in_source(app) {
             let why = if open.reverted(app) {
-                tl!("The document was reverted. Reopen this dialog to continue.")
+                tl_later!("The document was reverted. Reopen this dialog to continue.")
             } else {
-                tl!("Return to the original drawing to apply Vector Halftone")
+                tl_later!("Return to the original drawing to apply Vector Halftone")
             };
             return Err(why.into());
         }
@@ -260,7 +260,7 @@ fn open_with(app: &mut VectorcraftApp, action_studio_entry: Option<u64>, seed: O
                 .active()
                 .and_then(|st| st.action_studio.find_entry(entry_id))
                 .and_then(|e| e.params.as_object().cloned())
-                .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+                .ok_or_else(|| tl_later!("The Action Studio entry is no longer available").to_string())?;
             let params = open.merged(entry, &result.fields);
             app.run("actionStudio.setParams", json!({ "id": entry_id, "params": Value::Object(params) }))?;
             if let Some(open) = app.effect_dialogs_halftone_mut().take()

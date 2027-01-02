@@ -205,13 +205,13 @@ impl Preview {
             return Ok(());
         }
         let Some(state) = app.session.active().filter(|state| state.uid == self.document.0) else {
-            return Err(tl!("Bullets and Numbering can only change the document where it was opened.").to_owned());
+            return Err(tl_later!("Bullets and Numbering can only change the document where it was opened.").to_owned());
         };
         if state.reverts != self.document.1 {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
         }
         if app.session.in_interaction() && !self.owns_interaction(app) {
-            return Err(tl!("Finish the active edit before applying Bullets and Numbering.").to_owned());
+            return Err(tl_later!("Finish the active edit before applying Bullets and Numbering.").to_owned());
         }
         self.selection = None;
         std::mem::take(&mut self.live).commit(app, CMD, Value::Object(fields)).map(drop)
@@ -761,7 +761,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
         return;
     };
     if let Some(answer) = answer {
-        let result = preview.apply(app, answer).map_err(Label::from);
+        let result = preview.apply(app, answer).map_err(|why| Label::from(app.refusal(dialog_id(KIND), why)));
         let accepted = result.is_ok();
         host.with(|h| {
             if let Some(dialog) = h.get_mut::<BulletsDialog>() {

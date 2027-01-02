@@ -50,6 +50,21 @@ fn the_progress_window_shows_a_search() {
     assert_eq!(undos(&app), before, "canceled: nothing changes");
 }
 
+/// The line of a search is in English in the status bar and in the reply, whatever language the interface has. A search
+/// that is dropped takes its line off.
+#[test]
+fn the_line_of_a_search_is_kept_in_english() {
+    let (mut app, _) = outlined();
+    crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || {
+        let reply = retype_runs::start(&mut app, "type.retype", json!({"installed": false}), true).unwrap();
+        let line = "Finding matching fonts…";
+        assert_eq!((reply["status"].as_str(), app.ui.status.as_str()), (Some(line), line));
+        retype_runs::drop_panel_search(&mut app);
+    });
+    assert!(app.retype_runs.running.is_none());
+    assert_eq!(app.ui.status, "");
+}
+
 /// A marquee's search that is done in the frame another tool ends the mode in does not replace the list.
 #[test]
 fn a_marquee_found_after_another_tool_was_chosen_is_dropped() {

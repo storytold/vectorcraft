@@ -148,9 +148,9 @@ impl Open {
         if active == self.source {
             Ok(())
         } else if active.map(|(id, _)| id) == self.source.map(|(id, _)| id) {
-            Err(tl!("The document was reverted. Reopen this dialog to continue.").into())
+            Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into())
         } else {
-            Err(tl!("Return to the original drawing to apply the effect").into())
+            Err(tl_later!("Return to the original drawing to apply the effect").into())
         }
     }
 
@@ -164,7 +164,7 @@ impl Open {
         self.check_source(app)?;
         let (PromptChoice::Proceed, Some(index)) = (choice, self.index) else { return Ok(None) };
         let read = self.read.as_ref().filter(|read| read.unchanged(app, &self.edit_target));
-        read.and_then(|read| read.effect(&self.edit_target, index)).map(params_of).map(Some).ok_or_else(|| changed().into())
+        read.and_then(|read| read.effect(&self.edit_target, index)).map(params_of).map(Some).ok_or_else(|| EFFECTS_CHANGED.into())
     }
 
     /// The params that the rows show for `fields`, in the numbers of the drawing that the dialog opened on. A row that
@@ -420,7 +420,7 @@ pub(super) fn update_action_studio_effect(
         .active()
         .and_then(|st| st.action_studio.find_entry(entry_id))
         .and_then(|e| e.params.as_object().cloned())
-        .ok_or_else(|| tl!("The Action Studio entry is no longer available").to_string())?;
+        .ok_or_else(|| tl_later!("The Action Studio entry is no longer available").to_string())?;
     if let Some(style) = warp_style
         && super::warp_effect::is_warp(effect_id)
     {
@@ -696,8 +696,9 @@ fn finish(
         open.cancel_preview(app);
         return Ok(());
     }
-    let ready =
-        open.ready_to_edit(app).and_then(|ready| if ready { Ok(()) } else { Err(tl!("Finish the current edit before applying the effect").into()) });
+    let ready = open
+        .ready_to_edit(app)
+        .and_then(|ready| if ready { Ok(()) } else { Err(tl_later!("Finish the current edit before applying the effect").into()) });
     if let Err(why) = ready {
         app.effect_dialogs.effect = Some(open);
         return Err(why);
@@ -740,7 +741,7 @@ fn is_loaded_texture(selected: Option<&str>) -> bool {
 /// Refuses Loaded Texture on an effect with a texture menu when its stored image is missing or unreadable.
 pub(super) fn check_loaded_texture(effect: &str, selected: Option<&str>, image: Option<&str>) -> Result<(), String> {
     if super::effect_params::loads_texture(effect) && is_loaded_texture(selected) && image.and_then(texture).is_none() {
-        return Err(tl!("Load a texture image before applying the effect.").into());
+        return Err(tl_later!("Load a texture image before applying the effect.").into());
     }
     Ok(())
 }
@@ -793,7 +794,7 @@ impl ReadEffects {
     /// an agent) removed the effect, changed it, put another one in its place or deleted an object. A new effect's
     /// dialog read nothing.
     pub(crate) fn check(read: Option<&Self>, app: &VectorcraftApp, edit_target: &Value) -> Result<(), String> {
-        if read.is_none_or(|read| read.unchanged(app, edit_target)) { Ok(()) } else { Err(changed().into()) }
+        if read.is_none_or(|read| read.unchanged(app, edit_target)) { Ok(()) } else { Err(EFFECTS_CHANGED.into()) }
     }
 }
 
@@ -822,9 +823,9 @@ impl AppliedEffect {
         self.read.effect(&self.edit_target, self.index)
     }
 
-    /// Why an edit would no longer change the effect that was read.
+    /// Why an edit would no longer change the effect that was read, in English.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
-        (!self.read.unchanged(app, &self.edit_target)).then(changed)
+        (!self.read.unchanged(app, &self.edit_target)).then_some(EFFECTS_CHANGED)
     }
 
     /// Sets `params` on the effect, as one undo step.
@@ -837,9 +838,7 @@ impl AppliedEffect {
 }
 
 /// What a dialog says when the effects it read have changed.
-fn changed() -> &'static str {
-    tl!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.")
-}
+const EFFECTS_CHANGED: &str = tl_later!("The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.");
 
 /// What OK runs: `effect.setParams` on the edited effect, else `effect.apply` of the dialog's
 /// effect, with the rows whose value differs from the opening values.

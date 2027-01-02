@@ -400,8 +400,8 @@ fn places_apart(places: &[Place]) -> Vec<(usize, RowDetail)> {
 fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64), Value)) -> Result<(), String> {
     let refusal = match app.session.active() {
         Some(st) if st.uid == *document && st.reverts == *reverts => None,
-        Some(st) if st.uid == *document => Some(tl!("The document was reverted. Reopen this dialog to continue.")),
-        _ => Some(tl!("Relink can only change links in the document where it was opened.")),
+        Some(st) if st.uid == *document => Some(tl_later!("The document was reverted. Reopen this dialog to continue.")),
+        _ => Some(tl_later!("Relink can only change links in the document where it was opened.")),
     };
     if let Some(reason) = refusal {
         app.status(reason);
@@ -733,6 +733,22 @@ mod tests {
             "Embedded: Mark, 1/2",
         ];
         assert_eq!(shown, expected);
+    }
+
+    /// The status bar and a control request get the reason of a refused OK in English.
+    #[test]
+    fn a_refused_relink_keeps_its_status_in_english() {
+        let (mut app, dir) = setup("refused-status", &[]);
+        let (uid, reverts) = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        for (opened, reason) in [
+            ((uid, reverts + 1), "The document was reverted. Reopen this dialog to continue."),
+            ((uid + 1, reverts), "Relink can only change links in the document where it was opened."),
+        ] {
+            let answer = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || relink(&mut app, &(opened, json!({}))));
+            assert_eq!(answer, Err(reason.to_owned()));
+            assert_eq!(app.ui.status, reason);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A CMYK image file whose embedded profile can't convert: the status bar says so after Relink's count, and when a

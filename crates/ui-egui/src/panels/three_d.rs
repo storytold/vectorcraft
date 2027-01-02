@@ -375,7 +375,7 @@ fn plan_of(app: &VectorcraftApp, ids: &[u64]) -> Plan {
 /// An active edit is left in progress and returns an error; ids no longer in the document are left out.
 pub(crate) fn send_to(app: &mut VectorcraftApp, changed: Map<String, Value>, ids: &[u64]) -> Result<(), String> {
     if app.session.in_interaction() {
-        return Err(tl!("Finish the active edit first.").to_owned());
+        return Err(tl_later!("Finish the active edit first.").to_owned());
     }
     let steps = settings_steps(&plan_of(app, ids), &changed);
     run_steps(app, &steps)
@@ -439,27 +439,28 @@ pub(crate) enum ColorRow {
 
 impl ColorRow {
     /// Reports an active edit, a change to the opening effect or material surface, or a light that cannot take a color.
+    /// The reason is in English.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         if app.session.in_interaction() {
-            return Some(tl!("Finish the active edit first."));
+            return Some(tl_later!("Finish the active edit first."));
         }
         let doc = app.session.active().map(|st| &st.doc)?;
         let targets = match self {
             Self::Setting { targets, .. } | Self::Light { targets, .. } => targets,
             Self::Material(opened) => {
                 let kept = doc.material(&opened.name).is_some_and(|preset| preset.surface == opened.surface);
-                return (!kept).then_some(tl!("The material changed while the Color Picker was open. Open it again to continue."));
+                return (!kept).then_some(tl_later!("The material changed while the Color Picker was open. Open it again to continue."));
             }
             Self::Effect(opened) => return opened.problem(app),
         };
         let kept = targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
         if !kept {
-            return Some(tl!("The 3D effect changed while the Color Picker was open. Open it again to continue."));
+            return Some(tl_later!("The 3D effect changed while the Color Picker was open. Open it again to continue."));
         }
         if let Self::Light { index, .. } = self
             && targets.iter().any(|(_, target)| light_list(&target.params).get(*index).and_then(Value::as_object).is_none())
         {
-            return Some(tl!("This light can't take a color."));
+            return Some(tl_later!("This light can't take a color."));
         }
         None
     }

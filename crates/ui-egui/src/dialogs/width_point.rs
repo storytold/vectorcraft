@@ -904,7 +904,7 @@ fn one_point(app: &VectorcraftApp, id: u64, index: Option<usize>, p: &Value) -> 
 fn same_document(app: &VectorcraftApp, doc: Option<(u64, u64)>) -> Result<(), String> {
     match (doc, app.session.active()) {
         (Some((uid, reverts)), Some(st)) if (st.uid, st.reverts) == (uid, reverts) => Ok(()),
-        (Some((uid, _)), Some(st)) if st.uid == uid => Err(tl!("The document was reverted. Reopen Width Point Edit.").to_owned()),
+        (Some((uid, _)), Some(st)) if st.uid == uid => Err(tl_later!("The document was reverted. Reopen Width Point Edit.").to_owned()),
         _ => Err("no such width point".into()),
     }
 }
@@ -1132,7 +1132,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         host.get_mut::<WidthPointDialog>().and_then(|dialog| dialog.held.take())
     });
     let Some(Filed { pressed, form, select_on_change }) = filed else { return };
-    let result = answer(app, &form, pressed, select_on_change).map_err(Label::from);
+    let result = answer(app, &form, pressed, select_on_change).map_err(|why| Label::from(app.refusal(dialog_id(KIND), why)));
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<WidthPointDialog>() {
             dialog.held.answer(result);

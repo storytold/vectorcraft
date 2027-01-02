@@ -162,14 +162,14 @@ impl LivePreview {
     /// On an error the dialog stays open.
     pub fn commit(self, app: &mut VectorcraftApp, cmd: &str, params: Value) -> Result<Value, String> {
         if app.session().dialog_preview_suspended() {
-            return Err(tl!("Finish the active edit first.").to_owned());
+            return Err(tl_later!("Finish the active edit first.").to_owned());
         }
         if !self.owns(app) {
             if app.session().in_interaction() {
                 app.keep_typing()?;
             }
             if app.session().in_interaction() {
-                return Err(tl!("Finish the active edit first.").to_owned());
+                return Err(tl_later!("Finish the active edit first.").to_owned());
             }
             return app.run_on_opening_artboard(cmd, params);
         }

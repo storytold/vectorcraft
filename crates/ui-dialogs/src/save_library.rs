@@ -70,10 +70,10 @@ pub(crate) fn open(app: &mut VectorcraftApp, library: Library, names: Vec<String
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         let document = ctx.data(|data| data.get_temp::<(u64, u64)>(owner));
         let Some(state) = app.session().active().filter(|st| document.is_some_and(|(uid, _)| st.uid == uid)) else {
-            return Err(tl!("Return to the original drawing to save its library").into());
+            return Err(tl_later!("Return to the original drawing to save its library").into());
         };
         if document.is_some_and(|(_, reverts)| state.reverts != reverts) {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         save(app, cmd, ext, result)
     };

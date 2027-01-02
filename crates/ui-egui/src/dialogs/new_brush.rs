@@ -40,10 +40,10 @@ pub fn open(app: &mut VectorcraftApp, ids: Option<Value>) -> Result<Value, Strin
         HostedParamDialog::new(&ctx, KIND, fields, move |f| ParamDialog::new(KIND, title.clone(), rows.clone()).values(Bind::bound(f))).held_ok();
     host::open_held(app, dialog, move |app, answer| {
         let Some(source) = app.session.active().filter(|st| st.uid == document) else {
-            return Err(tl!("Return to the original drawing to make the brush").into());
+            return Err(tl_later!("Return to the original drawing to make the brush").into());
         };
         if source.reverts != reverts {
-            return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+            return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
         }
         confirm(app, &answer.fields, ids.clone())
     })

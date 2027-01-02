@@ -140,10 +140,10 @@ pub fn open(app: &mut VectorcraftApp, id: &str, preselect: Option<&str>) -> bool
 /// status line and the dialog closes.
 fn ok(app: &mut VectorcraftApp, (document, reverts): (u64, u64), command: &str, result: &ParamResult) -> Result<(), String> {
     let Some(st) = app.session().active().filter(|st| st.uid == document) else {
-        return Err(tl!("These changes belong to the document this dialog was opened for.").to_owned());
+        return Err(tl_later!("These changes belong to the document this dialog was opened for.").to_owned());
     };
     if st.reverts != reverts {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").to_owned());
     }
     let params = params_of(command, result, &st.doc.variables);
     let Err(e) = app.run(command, params) else { return Ok(()) };

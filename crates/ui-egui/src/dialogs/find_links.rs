@@ -417,7 +417,7 @@ fn activate(app: &mut VectorcraftApp, d: &Fields) -> Result<(), String> {
     let uid = d.get("document").and_then(Value::as_u64);
     let index = app.session.documents().iter().position(|doc| Some(doc.uid) == uid).ok_or("that document is no longer open")?;
     if d.get("reverts").and_then(Value::as_u64) != app.session.documents().get(index).map(|doc| doc.reverts) {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     if app.session.active().map(|st| st.uid) == uid {
         return Ok(());

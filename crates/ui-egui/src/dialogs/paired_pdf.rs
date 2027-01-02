@@ -56,7 +56,7 @@ fn chosen(value: &Value, marks: bool) -> Result<Value, String> {
         value => value
             .and_then(|id| id.parse::<u64>().ok())
             .map(|id| json!(id))
-            .ok_or_else(|| tl!("Choose the cut layer and the registration marks layer.").to_owned()),
+            .ok_or_else(|| tl_later!("Choose the cut layer and the registration marks layer.").to_owned()),
     }
 }
 
@@ -91,21 +91,21 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     });
     let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         if !app.session.active_has_content(Some(&target)) {
-            return Err(tl!("The document changed. Reopen the export dialog.").to_owned());
+            return Err("The document changed. Reopen the export dialog.".to_owned());
         }
         let mut p = Value::Object(form::json_of(&rows, &result.fields));
         p["cut"] = chosen(&p["cut"], false)?;
         p["marks"] = chosen(&p["marks"], true)?;
         if p["cut"] == p["marks"] {
-            return Err(tl!("Choose separate marks and cut layers.").to_owned());
+            return Err(tl_later!("Choose separate marks and cut layers.").to_owned());
         }
         let target = target.clone();
         file_asks::ask(app, PickRequest::folder("export"), Owner::Document, move |app, picked| {
             let Some(folder) = picked.first_path() else { return Ok(Value::Null) };
             if !app.session.active_has_content(Some(&target)) {
-                return Err(tl!("The document changed. Reopen the export dialog.").to_owned());
+                return Err("The document changed. Reopen the export dialog.".to_owned());
             }
-            p["folder"] = json!(folder.to_str().ok_or_else(|| tl!("Invalid output path.").to_owned())?);
+            p["folder"] = json!(folder.to_str().ok_or("Invalid output path.")?);
             let reply = app.run(CMD, p)?;
             if reply["warnings"].as_array().is_none_or(Vec::is_empty) {
                 app.status("Print and cut PDFs saved.");

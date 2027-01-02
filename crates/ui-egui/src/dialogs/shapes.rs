@@ -757,20 +757,20 @@ fn confirm(
             _ => Err(format!("the {kind} tool has no options")),
         };
     };
-    let document = document.parse::<u64>().map_err(|_| tl!("The shape click document is missing").to_string())?;
+    let document = document.parse::<u64>().map_err(|_| tl_later!("The shape click document is missing").to_string())?;
     let Some(active) = app.session.active().filter(|doc| doc.uid == document) else {
         let reason = if app.session.documents().iter().any(|doc| doc.uid == document) {
-            tl!("Switch back to the document where you clicked to draw the shape")
+            tl_later!("Switch back to the document where you clicked to draw the shape")
         } else {
-            tl!("The document where you clicked to draw the shape has closed")
+            tl_later!("The document where you clicked to draw the shape has closed")
         };
         return Err(reason.into());
     };
     if fields.text(CLICK_REVERTS).and_then(|r| r.parse::<u64>().ok()) != Some(active.reverts) {
-        return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
+        return Err(tl_later!("The document was reverted. Reopen this dialog to continue.").into());
     }
     let (Some(x), Some(y)) = (fields.number("x"), fields.number("y")) else {
-        return Err(tl!("The shape click position is missing").into());
+        return Err(tl_later!("The shape click position is missing").into());
     };
     let click = Click { at: Point::new(x, y), alt: fields.bool(CLICK_ALT).unwrap_or(false) };
     let corner_radius = if kind == "roundedRectangle" { Some(rounded_radius(app, fields)?) } else { None };

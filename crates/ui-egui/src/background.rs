@@ -957,6 +957,8 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     let answering = std::mem::take(&mut app.ui.answering_control);
     let foreground = std::mem::take(&mut app.background.foreground);
     let allowed = crate::io::save::take_allowance(app);
+    // A save that waits for this work opens its own PDF, whatever this work opens.
+    let viewed = app.saves.viewed;
     let recording = app.ui.recording.take();
     app.background.unrecorded = recording.is_some();
     if front.is_some() {
@@ -967,11 +969,7 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
         scope.run(|| {
             let start = |app: &mut VectorcraftApp| {
                 crate::io::save::give_allowance(app, allowance);
-                let r = start(app)?;
-                if view {
-                    crate::io::save::view_written(app, &r);
-                }
-                Ok::<_, String>(r)
+                crate::io::save::viewing(app, view, start)
             };
             app.after_reply(after_reply, |app| crate::file_asks::as_automated(app, automated && !after_reply, start))
         })
@@ -981,6 +979,7 @@ fn run_queued(app: &mut VectorcraftApp, at: usize, queued: Queued) {
     app.background.foreground = foreground;
     // What it may replace without asking ends with it.
     crate::io::save::give_allowance(app, allowed);
+    app.saves.viewed = viewed;
     app.ui.answering_control = answering;
     app.background.from_queue = was;
     // A save that compares its file first asks nothing yet.

@@ -756,9 +756,9 @@ fn guarded_selection_path(
     };
     let opening = source(app).ok_or("no document")?;
     let check: SelectionCheck = Box::new(move |app| {
-        file_asks::return_to(app, (opening.0, opening.1)).map_err(|why| tl!(&why).to_owned())?;
+        file_asks::return_to(app, (opening.0, opening.1))?;
         if source(app).as_ref() != Some(&opening) {
-            return Err(tl!("The selection changed. Run Export Selection again.").into());
+            return Err(tl_later!("The selection changed. Run Export Selection again.").into());
         }
         Ok(())
     });
@@ -1100,7 +1100,7 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
         forget_stopped_notes(app);
         let write = move |app: &mut VectorcraftApp, path: &str| {
             if let Some(drawing) = asked_in {
-                file_asks::return_to(app, drawing).map_err(|why| tl!(&why).to_owned())?;
+                file_asks::return_to(app, drawing)?;
             }
             let step = written_step(app, recorded.as_ref(), path)?;
             let own = for_export(app, asked_in.map(|(uid, _)| uid), path, reached.as_ref())?;
@@ -1637,7 +1637,7 @@ fn write_prepared(
             }
             // Encoding can create parents or outlive a change to directory aliases.
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
-            validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+            validate_destinations(&paths)?;
             refuse_read_only_among(&paths[prepared.written..])?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
@@ -1760,15 +1760,18 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
             status = saved_status(r["path"].as_str().unwrap_or(shown), &r);
         }
         let notes = notes_of(&r);
-        if open_location
-            && let Some(first) = first
-            && let Err(e) = show_in_file_manager(app, &first)
-        {
-            let error = if hidden.is_some() { e.replace(folder, shown) } else { e };
+        let revealed = first.filter(|_| open_location).map(|first| show_in_file_manager(app, &first));
+        if let Some(Err(e)) = &revealed {
+            let error = e.replace(folder, shown);
             show_with_notes(app, format!("{status} ({error})"), notes);
             app.ui.status_reveal_error = Some((status, error));
         } else {
             show_with_notes(app, status, notes);
+        }
+        // An error that comes later names the folder as the reply does, too.
+        if let (Some(Ok(())), Some(hidden)) = (revealed, hidden) {
+            let (folder, hidden) = (folder.to_owned(), hidden.to_owned());
+            app.when_launch_fails(move |_, error| Some(error.replace(&folder, &hidden)));
         }
     } else if let Some(download) = app.services.download.as_mut() {
         // A browser download has no folders: a file from a sub-folder (`2x/Logo@2x.png`) is named alone.
@@ -1880,7 +1883,12 @@ impl JointAssets {
         if let Some(export) = &self.export {
             paths.extend(export.replaced(all.as_ref()));
         }
-        validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))?;
+        if let Some(path) = shared_destination(&paths) {
+            return Err(crate::i18n::fmt(
+                tl_later!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."),
+                &[("path", path)],
+            ));
+        }
         refuse_read_only_among(&paths[self.written..])
     }
 
@@ -1898,7 +1906,7 @@ impl JointAssets {
         if self.export.is_some() && !enabled {
             app.session.active().ok_or("no document")?;
             if let Some(id) = self.missing(app).into_iter().find(|id| !self.removed.contains(id)) {
-                return Err(crate::i18n::fmt(tl!("no such asset {id}"), &[("id", &id.to_string())]));
+                return Err(crate::i18n::fmt(tl_later!("no such asset {id}"), &[("id", &id.to_string())]));
             }
         }
         // The files of the exports and saves started before are there by then.
@@ -2244,7 +2252,7 @@ impl OutputBatch {
 
     pub(crate) fn commit(&mut self, rules: &ReplaceRules, create: Option<&crate::services::WriteNewFn>, write: Writer) -> Result<Value, String> {
         let paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
-        validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
+        validate_destinations(&paths)?;
         paths[self.written..].iter().zip(&self.formats[self.written..]).try_for_each(|(path, &format)| rules.check_drawing(path, format))?;
         refuse_read_only_among(&paths[self.written..])?;
         let replaces = fileio::replaced(rules.check(), paths[self.written..].iter().map(String::as_str));
@@ -2360,14 +2368,20 @@ fn export_writers(app: &VectorcraftApp, engine_fallback: bool) -> (Option<crate:
     (create, fallback)
 }
 
-fn validate_destinations(paths: &[String], message: &str) -> Result<(), String> {
-    let mut seen = std::collections::HashSet::new();
-    for path in paths {
-        if !seen.insert(fileio::export_destination_key(path)) {
-            return Err(crate::i18n::fmt(message, &[("path", path)]));
+/// Refuses an export that would write two outputs to one file.
+fn validate_destinations(paths: &[String]) -> Result<(), String> {
+    match shared_destination(paths) {
+        Some(path) => {
+            Err(crate::i18n::fmt(tl_later!("Export outputs would write the same file: {path}. Choose a different destination."), &[("path", path)]))
         }
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// The first of `paths` that names the same file as one before it.
+fn shared_destination(paths: &[String]) -> Option<&String> {
+    let mut seen = std::collections::HashSet::new();
+    paths.iter().find(|path| !seen.insert(fileio::export_destination_key(path)))
 }
 
 /// A commit-time collision can follow completed files, which Cancel cannot undo.
@@ -2644,6 +2658,26 @@ mod tests {
             // The write that goes on does not see the cancel.
             assert_eq!(r.ok(), goes_on.then_some(false), "together: {together}, begun: {begun}");
         }
+    }
+
+    /// An error that the file manager reports after it took an export's file names the folder as the export's reply does.
+    /// The warnings of the export follow the error in the status bar's hover.
+    #[test]
+    fn a_file_manager_that_fails_later_names_the_folder_as_the_reply_does() {
+        let (end, ended) = std::sync::mpsc::channel();
+        let launches = crate::Launches { count: Arc::new(1.into()), ended };
+        let services = crate::Services { reveal: Some(Box::new(|_| Ok(()))), launches: Some(launches), ..Default::default() };
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), services);
+        let notes = |app: &VectorcraftApp| app.ui.status_notes.as_ref().unwrap().1.clone();
+        let warnings = ["a layer was left out", "an image was left out"];
+        report_exported(&mut app, json!({"files": ["a.png"], "warnings": warnings}), "/tmp/job/out", Some("out"), true).unwrap();
+        assert_eq!(notes(&app), warnings, "the file manager has the file");
+        let error = Some("can't show /tmp/job/out/a.png: it was not found".to_owned());
+        end.send(crate::LaunchEnd { launch: 1, error }).unwrap();
+        app.report_launches();
+        let error = "can't show out/a.png: it was not found";
+        assert_eq!(app.ui.status, error);
+        assert_eq!(notes(&app), [error, warnings[0], warnings[1]]);
     }
 
     /// Selection export reports a fallback raised while cropping even when encoding has none.

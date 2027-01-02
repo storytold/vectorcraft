@@ -321,7 +321,7 @@ pub fn general_rows(attrs: Result<impl IntoIterator<Item = (String, Value)>, Str
 
 /// A refusal's text as the dialog shows it under the rows.
 pub fn reason(why: &str) -> Label {
-    Label::from(crate::i18n::message(crate::i18n::current(), why))
+    Label::from(crate::i18n::reason(why))
 }
 
 pub(crate) fn fields_from_attrs(attrs: &Map<String, Value>) -> Map<String, Value> {
@@ -476,24 +476,24 @@ fn typed_number(key: &str, text: &str) -> Option<f64> {
 
 fn optional_number(d: &Values, key: &str) -> Result<Option<Value>, String> {
     let label = match key {
-        "size" => tl!("Size"),
-        "leading" => tl!("Leading"),
-        "kerning" => tl!("Kerning"),
-        "tracking" => tl!("Tracking"),
-        "h_scale" => tl!("Horizontal Scale"),
-        "v_scale" => tl!("Vertical Scale"),
-        "baseline_shift" => tl!("Baseline Shift"),
-        "tcyUpDown" => tl!("Tate-chu-yoko Up/Down"),
-        "tcyLeftRight" => tl!("Tate-chu-yoko Left/Right"),
-        "rotation" => tl!("Character Rotation"),
-        "akiLeft" => tl!("Insert Aki Left"),
-        "akiRight" => tl!("Insert Aki Right"),
-        "tsume" => tl!("Tsume"),
-        "diacriticHorizontal" => tl!("Adjust Horizontal Diacritic Position"),
-        "diacriticVertical" => tl!("Adjust Vertical Diacritic Position"),
-        "fill_tint" => tl!("Fill Tint"),
-        "stroke_tint" => tl!("Stroke Tint"),
-        "stroke_width" => tl!("Weight"),
+        "size" => tl_later!("Size"),
+        "leading" => tl_later!("Leading"),
+        "kerning" => tl_later!("Kerning"),
+        "tracking" => tl_later!("Tracking"),
+        "h_scale" => tl_later!("Horizontal Scale"),
+        "v_scale" => tl_later!("Vertical Scale"),
+        "baseline_shift" => tl_later!("Baseline Shift"),
+        "tcyUpDown" => tl_later!("Tate-chu-yoko Up/Down"),
+        "tcyLeftRight" => tl_later!("Tate-chu-yoko Left/Right"),
+        "rotation" => tl_later!("Character Rotation"),
+        "akiLeft" => tl_later!("Insert Aki Left"),
+        "akiRight" => tl_later!("Insert Aki Right"),
+        "tsume" => tl_later!("Tsume"),
+        "diacriticHorizontal" => tl_later!("Adjust Horizontal Diacritic Position"),
+        "diacriticVertical" => tl_later!("Adjust Vertical Diacritic Position"),
+        "fill_tint" => tl_later!("Fill Tint"),
+        "stroke_tint" => tl_later!("Stroke Tint"),
+        "stroke_width" => tl_later!("Weight"),
         _ => return Err("unknown character style number field".into()),
     };
     match d.get(key) {
@@ -1329,7 +1329,7 @@ pub fn pump_in_opening_document<D: StackDialog>(
     let owned = preview(app);
     let owns_interaction = owned.activation == active
         && owned.interaction_selection.as_ref().zip(interaction_selection.as_ref()).is_some_and(|(owned, current)| Arc::ptr_eq(owned, current));
-    let Some(((document, reverts), frame)) = dialogs.with(|host| host.get_mut::<D>().map(state)) else {
+    let Some((id, ((document, reverts), frame))) = dialogs.with(|host| host.get_mut::<D>().map(|dialog| (dialog.id(), state(dialog)))) else {
         if matches!(dialogs.with(|host| host.take::<D>()), Some(DialogResult::Cancel)) {
             let owned = std::mem::take(preview(app));
             if owns_interaction {
@@ -1364,7 +1364,7 @@ pub fn pump_in_opening_document<D: StackDialog>(
         None
     };
     if let Some(done) = done {
-        let answer = done.map(drop).map_err(|why| reason(&why));
+        let answer = done.map(drop).map_err(|why| Label::from(app.refusal(id, why)));
         dialogs.with(|host| {
             if let Some(d) = host.get_mut::<D>() {
                 hosted(d).answer_ok(answer);
