@@ -1774,10 +1774,29 @@ impl<'a> InkRows<'a> {
     /// The most pixels given to the callback of [`Self::read`] at once, unless one row has more.
     const PIXELS: usize = 1 << 20;
 
+    /// The bytes that a smaller copy of [`Self::PIXELS`] pixels takes, as inks and as the pixels they show.
+    const COPY_BYTES: u64 = 8 * Self::PIXELS as u64;
+
+    /// The least part of `allowance` that reading leaves for the smaller copy that is shown.
+    fn least_copy_room(allowance: u64) -> u64 {
+        allowance.div_ceil(8).min(Self::COPY_BYTES)
+    }
+
+    /// How many rows of `row` bytes can be buffered at once beside the `decoding` bytes that a group and
+    /// the decoder take. An eighth of `allowance` is left for the smaller copy. When no row fits beside
+    /// that, one can take room from the copy down to [`Self::least_copy_room`].
+    fn rows_fitting(allowance: u64, decoding: u64, row: u64) -> u64 {
+        let rows = |copy: u64| (allowance - copy).saturating_sub(decoding) / row;
+        match rows(allowance.div_ceil(8)) {
+            0 => rows(Self::least_copy_room(allowance)).min(1),
+            rows => rows,
+        }
+    }
+
     /// Opens CMYK TIFF `bytes` without decoding its pixels. `None` for other images, for one with alpha
     /// or with planes besides those of its inks, when a group, decoder scratch and one buffered row
-    /// exceed seven eighths of the allowance, for a file too short for its size
-    /// ([`crate::reads_in_parts`]), and in the web app.
+    /// leave less than 8 MiB of the allowance, or than an eighth of one below 64 MiB, for a file too
+    /// short for its size ([`crate::reads_in_parts`]), and in the web app.
     pub fn open(bytes: &'a [u8]) -> Option<Self> {
         let page = cmyk_page(bytes)?;
         let (_, size) = page.inks?;
@@ -1786,11 +1805,10 @@ impl<'a> InkRows<'a> {
             return None;
         }
         let allowance = crate::raster_allowance(bytes);
-        let reading_budget = allowance - allowance.div_ceil(8);
         let mut limits = craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: pixels, max_alloc: allowance / 2 };
         let bands = match craft_image_codecs::TiffBands::open(bytes, Some(page.index), &limits) {
             Err(craft_image_codecs::CodecError::LimitExceeded(_)) => {
-                limits.max_alloc = reading_budget;
+                limits.max_alloc = allowance - Self::least_copy_room(allowance);
                 craft_image_codecs::TiffBands::open(bytes, Some(page.index), &limits)
             }
             opened => opened,
@@ -1809,7 +1827,7 @@ impl<'a> InkRows<'a> {
         let sample_row = ink_row.checked_mul(sample.bytes())?;
         let buffered_row = if sample == craft_image_codecs::SampleType::U16 { sample_row } else { ink_row };
         let decoding = (group as u64).saturating_add(bands.decode_scratch_bytes());
-        let rows_fitting = reading_budget.saturating_sub(decoding) / buffered_row as u64;
+        let rows_fitting = Self::rows_fitting(allowance, decoding, buffered_row as u64);
         let rows_at_once = (Self::PIXELS / width).max(1).min(group / sample_row).min(usize::try_from(rows_fitting).unwrap_or(usize::MAX));
         if rows_at_once == 0 {
             return None;
@@ -3074,6 +3092,18 @@ mod tests {
     /// [`super::tiff_source`] with the memory it needs.
     fn tiff_source(bytes: &[u8]) -> Option<CmykSource> {
         super::tiff_source(bytes).transpose().expect("the memory for its inks")
+    }
+
+    /// Rows are buffered in seven eighths of the allowance, and a single one past that while 8 MiB stay free.
+    #[test]
+    fn one_row_of_inks_fits_beside_the_least_room_for_the_copy() {
+        const MIB: u64 = 1 << 20;
+        for (allowance, decoding, rows) in
+            [(2048, 1700, 92), (2048, 1791, 1), (2048, 1900, 1), (2048, 2039, 1), (2048, 2040, 0), (64, 55, 1), (64, 56, 0)]
+        {
+            let fitting = InkRows::rows_fitting(allowance * MIB, decoding * MIB, MIB);
+            assert_eq!(fitting, rows, "{decoding} MiB of {allowance} MiB");
+        }
     }
 
     /// A CMYK TIFF of three pixels in one row that stores one plane per ink.

@@ -650,14 +650,19 @@ impl ModelField {
         cell_centers(b, cols, rows).map(move |p| self.sample(p))
     }
 
-    /// Separated colors and opacity at the centers of a `cols` × `rows` grid over `b`, row by row.
-    /// Past the box of a padded field, the outer cells separate before their inks mix.
+    /// The separated inks and the opacity at `p`. Past the centers of the outer cells of a padded field,
+    /// those cells separate before their inks mix.
+    pub fn sample_inks(&self, p: Point) -> ([f32; 4], f32) {
+        self.spots(p).mix(|p| {
+            let (c, a) = self.sample_spots(Spots::One(p));
+            (c.inks(), a)
+        })
+    }
+
+    /// [`Self::sample_inks`] as a color at the centers of a `cols` × `rows` grid over `b`, row by row.
     pub fn ink_grid(&self, b: Rect, cols: u16, rows: u16) -> impl Iterator<Item = (Color, f32)> + '_ {
         cell_centers(b, cols, rows).map(move |p| {
-            let ([c, m, y, k], a) = self.spots(p).mix(|p| {
-                let (c, a) = self.sample_spots(Spots::One(p));
-                (c.inks(), a)
-            });
+            let ([c, m, y, k], a) = self.sample_inks(p);
             (Color::cmyk(c, m, y, k), a)
         })
     }
