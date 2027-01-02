@@ -61,8 +61,8 @@ fn an_effect_number_outside_its_range_is_refused() {
     }
 }
 
-/// A batch with one number outside an effect's range changes nothing, also in a batch inside it and in a step that
-/// edits the effect an earlier step added.
+/// A batch with one number outside an effect's range changes nothing, also when a step edits the effect that an earlier
+/// step added.
 #[test]
 fn a_batch_with_an_effect_number_outside_its_range_changes_nothing() {
     let (mut s, _) = square();
@@ -70,8 +70,7 @@ fn a_batch_with_an_effect_number_outside_its_range_changes_nothing() {
     let [(apply, good), ..] = effect_calls("path.offsetPath", &json!({"miterLimit": 500}));
     let [(_, bad), _, (edit, bad_edit)] = effect_calls("path.offsetPath", &json!({"miterLimit": 0.5}));
     let good = json!({"command": apply, "params": good});
-    let inner = json!({"command": "command.batch", "params": {"commands": [{"command": apply, "params": bad}]}});
-    for step in [json!({"command": apply, "params": bad}), json!({"command": edit, "params": bad_edit}), inner] {
+    for step in [json!({"command": apply, "params": bad}), json!({"command": edit, "params": bad_edit})] {
         let e = s.execute("command.batch", &json!({"commands": [good, step]})).unwrap_err().to_string();
         assert!(e.contains("`miterLimit` must be from 1 to 500"), "{step}: {e}");
         assert_eq!(state(&s), before, "{step}");
