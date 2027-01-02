@@ -88,8 +88,13 @@ fn has_thread_selection(s: &Session) -> std::result::Result<(), String> {
 
 /// The text object `id` when it can be a frame of a thread: area type or type on a path.
 pub(crate) fn text_of(d: &Document, id: NodeId) -> Option<&TextObject> {
-    match d.node(id).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) if !matches!(t.kind, TextKind::Point) => Some(t),
+    d.node(id).and_then(frame_text)
+}
+
+/// The text object of `n` when it can be a frame of a thread ([`text_of`]).
+fn frame_text(n: &Node) -> Option<&TextObject> {
+    match &n.kind {
+        NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) => Some(t),
         _ => None,
     }
 }
@@ -1003,10 +1008,7 @@ pub(crate) fn keep_held_frames(d: &mut Document) {
         return;
     }
     let paths = d.index_paths(d.text_threads.iter().flatten().copied());
-    let held = |id: &NodeId| match &d.node_at(paths.get(id)?)?.kind {
-        NodeKind::Text(t) if !matches!(t.kind, TextKind::Point) => Some(t.as_ref()),
-        _ => None,
-    };
+    let held = |id: &NodeId| frame_text(d.node_at(paths.get(id)?)?);
     let (mut threads, mut changed) = (vec![], vec![]);
     for thread in &d.text_threads {
         if thread.iter().all(|id| held(id).is_some()) {
@@ -1060,8 +1062,13 @@ pub(crate) fn frames(d: &Document) -> Vec<(NodeId, TextObject)> {
 /// frame whose marks change lays out its lines again, so its thread re-flows after the edit.
 pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
     // Each frame that left, with the type that takes its place.
-    let gone: std::collections::HashMap<NodeId, (&TextObject, Option<NodeId>)> =
-        was.iter().filter(|(id, _)| text_of(d, *id).is_none()).map(|(id, t)| (*id, (t, kept_type(d, *id)))).collect();
+    let art: vectorcraft_doc::IdMap<&Node> = d.nodes_present(was.iter().map(|(id, _)| *id)).into_iter().map(|n| (n.id, n)).collect();
+    let gone: std::collections::HashMap<NodeId, (&TextObject, Option<NodeId>)> = was
+        .iter()
+        .map(|(id, t)| (*id, t, art.get(id).copied()))
+        .filter(|(_, _, now)| now.and_then(frame_text).is_none())
+        .map(|(id, t, now)| (id, (t, now.and_then(kept_type))))
+        .collect();
     if gone.is_empty() {
         return;
     }
@@ -1166,14 +1173,10 @@ fn cut_to_shown(n: &mut Node, ids: &Ids) {
     }
 }
 
-/// The only area type or type on a path in the art at `id`.
-fn kept_type(d: &Document, id: NodeId) -> Option<NodeId> {
+/// The only area type or type on a path in `art`.
+fn kept_type(art: &Node) -> Option<NodeId> {
     let mut found = vec![];
-    d.node(id)?.walk(&mut |n| {
-        if matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, TextKind::Point)) {
-            found.push(n.id);
-        }
-    });
+    art.walk(&mut |n| found.extend(frame_text(n).map(|_| n.id)));
     match found[..] {
         [one] => Some(one),
         _ => None,

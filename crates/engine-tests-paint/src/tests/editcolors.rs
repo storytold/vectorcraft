@@ -585,6 +585,38 @@ fn blend_moves_a_mesh_to_the_blended_colour() {
     assert_ne!(before, after);
 }
 
+/// A Blend counts an object once when its group is selected as well, and an object without a fill
+/// color keeps its paints and takes no place between the ends.
+#[test]
+fn a_blend_counts_a_member_once_and_leaves_an_object_without_fill() {
+    let mut s = session();
+    let ids = [0.0, 40.0, 80.0, 120.0].map(|x| {
+        let id = rect(&mut s, json!("#ff0000"));
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, x, 0]})).unwrap();
+        id
+    });
+    let [left, outline, member, right] = ids;
+    for (id, color) in [(left, "#000000"), (right, "#ffffff")] {
+        s.execute("paint.setFill", &json!({"ids": [id.0], "color": color})).unwrap();
+    }
+    s.edit("No fill", |d, _| {
+        d.node_mut(outline).unwrap().appearance.set_fill(Paint::None);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [outline.0, member.0]})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [left.0, member.0, group.0, right.0]})).unwrap();
+    let before = s.doc().unwrap().doc.node(outline).unwrap().appearance.clone();
+    let blended = s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
+    assert_eq!(blended["changed"], 1);
+    assert_eq!(s.doc().unwrap().doc.node(outline).unwrap().appearance, before);
+    assert_eq!(fill_of(&s, left).to_hex(), "#000000");
+    assert_eq!(fill_of(&s, right).to_hex(), "#ffffff");
+    let middle = fill_of(&s, member).to_rgb();
+    assert!(middle.iter().all(|v| (v - 0.5).abs() < 0.01), "halfway between the ends: {middle:?}");
+}
+
 /// `f` with ProPhoto RGB as the working RGB space.
 fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
     use vectorcraft_color::cms;

@@ -399,6 +399,15 @@ impl Scope {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many passes over the document [`Recolor::run`] made on this thread.
+    static RECOLOR_PASSES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Object → what [`Recolor`] does to its colors.
+type EachMap = HashMap<NodeId, Box<dyn Fn(Color) -> Color>>;
+
 /// One recolouring pass, the colour visitor Edit Colors and Recolor Artwork share: `f` maps the
 /// solid colours and gradient stops of fills, strokes and text runs, gradient-mesh points, the
 /// pixels of embedded images without a colorize paint and the art of patterns used as fills or
@@ -409,6 +418,9 @@ impl Scope {
 /// swatch link. Only nodes that change are kept as copies.
 pub(crate) struct Recolor<'a> {
     f: &'a dyn Fn(Color) -> Color,
+    /// Maps the colors of each recolored object that it lists in place of `f`. Only for a scope without
+    /// images and patterns: the pass makes one copy of each of those for all objects.
+    each: Option<&'a EachMap>,
     /// Maps solid colours and gradient stops with their link and tint in place of `f`.
     links: Option<&'a LinkMap<'a>>,
     /// `links` moves colors to other tints of their swatches, which gradient stops follow ([`shift_tints`]).
@@ -447,6 +459,7 @@ impl<'a> Recolor<'a> {
     pub(crate) fn new(scope: Scope, f: &'a dyn Fn(Color) -> Color) -> Self {
         Self {
             f,
+            each: None,
             links: None,
             source_stops: false,
             scope,
@@ -481,6 +494,7 @@ impl<'a> Recolor<'a> {
     /// A pass that maps colors as this one does, with nothing recolored yet. It counts no kept images.
     fn again(&self) -> Self {
         Self {
+            each: self.each,
             links: self.links,
             source_stops: self.source_stops,
             gray_images: self.gray_images,
@@ -536,6 +550,8 @@ impl<'a> Recolor<'a> {
     /// the new patterns would copy the opacity masks that objects of a tile share into too many objects
     /// ([`super::object::check_shared_masks`]).
     pub(crate) fn run(mut self, d: &mut Document, ids: &[NodeId]) -> Result<usize> {
+        #[cfg(test)]
+        RECOLOR_PASSES.set(RECOLOR_PASSES.get() + 1);
         let targets: HashSet<NodeId> = ids.iter().copied().collect();
         let layers: Vec<(usize, Node)> = d.layers.iter().enumerate().filter_map(|(i, l)| Some((i, self.find(d, l, &targets)?))).collect();
         if let Some(e) = self.too_large {
@@ -558,6 +574,9 @@ impl<'a> Recolor<'a> {
     /// `n` with the targets inside it recoloured, or `None` when nothing changed.
     fn find(&mut self, d: &Document, n: &Arc<Node>, targets: &HashSet<NodeId>) -> Option<Node> {
         if targets.contains(&n.id) {
+            if let Some(f) = self.each.and_then(|each| each.get(&n.id)) {
+                self.f = &**f;
+            }
             return self.subtree(d, n);
         }
         let mut out: Option<Node> = None;
@@ -1364,6 +1383,48 @@ fn fill_color(n: &Node) -> Option<Color> {
     }
 }
 
+/// `ids` ordered by the coordinate `along` of the center of each object's bounds. Objects at the same
+/// place keep their order.
+fn by_center(d: &Document, ids: &[NodeId], along: fn(craft_geom::Point) -> f64) -> Vec<NodeId> {
+    let center = |id: NodeId| d.node(id).and_then(|n| n.geometric_bounds()).map(|b| b.center()).unwrap_or_default();
+    let mut placed: Vec<(f64, NodeId)> = ids.iter().map(|id| (along(center(*id)), *id)).collect();
+    placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    placed.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Fill each of `ids` between the first and the last one with the color at its place in the list
+/// between the two colors of `ends`, in color model `model`. Returns the number of paints and meshes
+/// changed. One pass recolors all the objects. In a damaged file where the list names an id twice,
+/// another pass starts at each repeated id, so the later place in the list decides.
+fn blend_between(d: &mut Document, ids: &[NodeId], ends: [Color; 2], model: Model) -> Result<usize> {
+    let fills = Scope { fill: true, stroke: false, images: false, patterns: false };
+    let last = ids.len().saturating_sub(1);
+    let (mut at, mut changed) = (1, 0);
+    while at < last {
+        let start = at;
+        let mut each = EachMap::new();
+        while at < last && !each.contains_key(&ids[at]) {
+            let c = lerp_color(&ends[0], &ends[1], at as f32 / last as f32).in_model(model);
+            each.insert(ids[at], blend_map(d.node(ids[at]), c));
+            at += 1;
+        }
+        changed += Recolor { each: Some(&each), ..Recolor::new(fills, &same) }.run(d, &ids[start..at])?;
+    }
+    Ok(changed)
+}
+
+/// What a blend does to the colors of `n` to give it color `c`: a mesh moves its average to `c` and
+/// keeps its shading, and every other object takes `c`.
+fn blend_map(n: Option<&Node>, c: Color) -> Box<dyn Fn(Color) -> Color> {
+    match n.map(|n| (&n.kind, fill_color(n))) {
+        Some((NodeKind::Mesh(_), Some(mean))) => {
+            let ([cr, cg, cb], [mr, mg, mb]) = (c.to_rgb(), mean.to_rgb());
+            Box::new(move |p| p.changed_by(|[r, g, b]| [r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0))))
+        }
+        _ => Box::new(move |_| c),
+    }
+}
+
 fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
     let roots = selected_roots(s)?;
     let d = &s.doc()?.doc;
@@ -1371,14 +1432,13 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
     if ids.len() < 3 {
         return Err(EngineError::Other("Blend colors: select at least three objects with filled colours".into()));
     }
-    let center = |id: &NodeId| d.node(*id).and_then(|n| n.geometric_bounds()).map(|b| b.center()).unwrap_or_default();
     match order {
         BlendOrder::Stack => {
             // Front to back: frontmost first.
             ids.reverse();
         }
-        BlendOrder::Horizontal => ids.sort_by(|a, b| center(a).x.total_cmp(&center(b).x)),
-        BlendOrder::Vertical => ids.sort_by(|a, b| center(a).y.total_cmp(&center(b).y)),
+        BlendOrder::Horizontal => ids = by_center(d, &ids, |c| c.x),
+        BlendOrder::Vertical => ids = by_center(d, &ids, |c| c.y),
     }
     let first = ids.first().and_then(|id| d.node(*id)).and_then(fill_color).unwrap_or_default();
     let last = ids.last().and_then(|id| d.node(*id)).and_then(fill_color).unwrap_or_default();
@@ -1386,28 +1446,14 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
     // inks of both ends when that is CMYK.
     let model = if first.model() == last.model() { first.model() } else { d.color_mode.model() };
     let [first, last] = [first, last].map(|c| if model == Model::Cmyk { c.separated() } else { c });
-    let n = ids.len();
     let label = match order {
         BlendOrder::Stack => "Blend Front to Back",
         BlendOrder::Horizontal => "Blend Horizontally",
         BlendOrder::Vertical => "Blend Vertically",
     };
-    let fills = Scope { fill: true, stroke: false, images: false, patterns: false };
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let run = |d: &mut Document| -> Result<usize> {
-        let mut changed = 0;
-        for (i, id) in ids.iter().enumerate().take(n - 1).skip(1) {
-            let c = lerp_color(&first, &last, i as f32 / (n - 1) as f32).in_model(model);
-            // A mesh moves its average to the blended colour and keeps its shading.
-            let f: Box<dyn Fn(Color) -> Color> = match d.node(*id).map(|n| (&n.kind, fill_color(n))) {
-                Some((NodeKind::Mesh(_), Some(mean))) => {
-                    let ([cr, cg, cb], [mr, mg, mb]) = (c.to_rgb(), mean.to_rgb());
-                    Box::new(move |p| p.changed_by(|[r, g, b]| [r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0))))
-                }
-                _ => Box::new(move |_| c),
-            };
-            changed += Recolor::new(fills, &*f).run(d, &[*id])?;
-        }
+        let changed = blend_between(d, &ids, [first, last], model)?;
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(label, e))?;
         Ok(changed)
     };
@@ -3324,6 +3370,130 @@ fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
         *symbol = name;
     }
     Some(doc.symbols.len() - 1)
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::*;
+
+    const ENDS: [Color; 2] = [Color::BLACK, Color::WHITE];
+
+    fn rect(s: &mut Session, x: f64, y: f64) -> NodeId {
+        let made = s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 8, "height": 8})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    }
+
+    fn fill(s: &mut Session, id: NodeId, mut params: Value) {
+        params["ids"] = json!([id.0]);
+        s.execute("paint.setFill", &params).unwrap();
+    }
+
+    /// Objects of every kind that a blend recolors, some of them in a group.
+    fn mixed() -> (Session, Vec<NodeId>) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        for (name, kind) in [("Warm", "global"), ("Ink", "spot")] {
+            s.execute("swatch.new", &json!({"name": name, "color": "#cc1122", kind: true})).unwrap();
+        }
+        let mut ids: Vec<NodeId> = (0..9).map(|i| rect(&mut s, f64::from(i) * 20.0, 10.0)).collect();
+        for (at, params) in [
+            (0, json!({"color": "#102030"})),
+            (1, json!({"swatch": "Warm", "tint": 40})),
+            (2, json!({"swatch": "Ink", "tint": 70})),
+            (3, json!({"color": {"c": 10, "m": 20, "y": 30, "k": 40}})),
+            (4, json!({"color": "#ff0000"})),
+            (5, json!({"color": "#00ff00"})),
+            (6, json!({"swatch": "Ink"})),
+            (7, json!({"color": "#0000ff"})),
+            (8, json!({"color": "#ffffff"})),
+        ] {
+            fill(&mut s, ids[at], params);
+        }
+        for at in [4, 7] {
+            s.execute("select.set", &json!({"ids": [ids[at].0]})).unwrap();
+            s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.mesh.setPointColor", &json!({"id": ids[at].0, "index": 0, "color": "#808000"})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [ids[5].0, ids[6].0, ids[7].0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 50, "y": 100, "text": "Abc", "size": 20})).unwrap();
+        let text = NodeId(text["id"].as_u64().unwrap());
+        fill(&mut s, text, json!({"swatch": "Warm"}));
+        ids.insert(4, text);
+        (s, ids)
+    }
+
+    /// What a blend gives when it recolors one object after the other.
+    fn one_by_one(d: &mut Document, ids: &[NodeId], model: Model) -> usize {
+        let fills = Scope { fill: true, stroke: false, images: false, patterns: false };
+        let last = ids.len() - 1;
+        let mut changed = 0;
+        for (i, id) in ids.iter().enumerate().take(last).skip(1) {
+            let c = lerp_color(&ENDS[0], &ENDS[1], i as f32 / last as f32).in_model(model);
+            let f = blend_map(d.node(*id), c);
+            changed += Recolor::new(fills, &*f).run(d, &[*id]).unwrap();
+        }
+        changed
+    }
+
+    /// A blend recolors meshes, text, members of a group and fills with tints of swatches in one pass,
+    /// with the colors that a pass for each object gives.
+    #[test]
+    fn one_pass_gives_each_object_the_color_of_its_place() {
+        let (s, ids) = mixed();
+        let before = &s.doc().unwrap().doc;
+        for model in [Model::Rgb, Model::Cmyk, Model::Gray] {
+            let (mut want, mut got) = (Document::clone(before), Document::clone(before));
+            let count = one_by_one(&mut want, &ids, model);
+            assert!(count >= ids.len() - 2, "{model:?}: each object between the ends changes, not {count}");
+            let passes = RECOLOR_PASSES.get();
+            assert_eq!(blend_between(&mut got, &ids, ENDS, model).unwrap(), count, "{model:?}");
+            assert_eq!(RECOLOR_PASSES.get() - passes, 1, "{model:?}");
+            for id in &ids {
+                let [want, got] = [&want, &got].map(|d| serde_json::to_value(d.node(*id).unwrap()).unwrap());
+                assert_eq!(got, want, "{model:?}: {id:?}");
+            }
+        }
+    }
+
+    /// An id that the list names twice gets the color of its last place.
+    #[test]
+    fn a_repeated_id_takes_the_color_of_its_later_place() {
+        let (s, ids) = mixed();
+        let listed = [ids[0], ids[1], ids[3], ids[1], ids[5], ids[9]];
+        let (mut want, mut got) = (Document::clone(&s.doc().unwrap().doc), Document::clone(&s.doc().unwrap().doc));
+        let count = one_by_one(&mut want, &listed, Model::Rgb);
+        let passes = RECOLOR_PASSES.get();
+        assert_eq!(blend_between(&mut got, &listed, ENDS, Model::Rgb).unwrap(), count);
+        assert_eq!(RECOLOR_PASSES.get() - passes, 2);
+        assert_eq!(fill_color(got.node(ids[1]).unwrap()), Some(lerp_color(&ENDS[0], &ENDS[1], 0.6).in_model(Model::Rgb)));
+        for id in &ids {
+            assert_eq!(fill_color(got.node(*id).unwrap()), fill_color(want.node(*id).unwrap()), "{id:?}");
+        }
+    }
+
+    /// Each Blend command makes one pass over the document for 200 selected objects, and the object in
+    /// the middle of its order gets the color halfway between the ends.
+    #[test]
+    fn each_blend_command_makes_one_pass_for_many_objects() {
+        for command in ["edit.colors.blendFrontToBack", "edit.colors.blendHorizontally", "edit.colors.blendVertically"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 2000, "height": 2000})).unwrap();
+            let ids: Vec<NodeId> = (0..201).map(|i| rect(&mut s, f64::from(i) * 9.0, f64::from(i) * 9.0)).collect();
+            fill(&mut s, ids[0], json!({"color": "#000000"}));
+            fill(&mut s, ids[200], json!({"color": "#ffffff"}));
+            s.execute("paint.setFill", &json!({"ids": ids[1..200].iter().map(|id| id.0).collect::<Vec<_>>(), "color": "#ff0000"})).unwrap();
+            s.execute("select.set", &json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()})).unwrap();
+            let steps = s.doc().unwrap().history.undo.len();
+            let passes = RECOLOR_PASSES.get();
+            assert_eq!(s.execute(command, &json!({})).unwrap()["changed"], 199, "{command}");
+            assert_eq!(RECOLOR_PASSES.get() - passes, 1, "{command}");
+            let st = s.doc().unwrap();
+            assert_eq!(st.history.undo.len(), steps + 1, "{command}");
+            let [r, g, b] = fill_color(st.doc.node(ids[100]).unwrap()).unwrap().to_rgb();
+            assert!([r, g, b].iter().all(|v| (v - 0.5).abs() < 0.01), "{command}: {r} {g} {b}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -720,3 +720,73 @@ fn ordered_lookups_of_an_added_object_stop_walking() {
     }
     assert!(tree_walks() - walks <= 5, "walks of the tree for 20 ordered lookups");
 }
+
+/// [`Document::nodes_present`] gives the nodes that one lookup for each id gives, with and without a
+/// cache, and with a cache of the tree as it was before an edit.
+#[test]
+fn nodes_present_are_those_of_single_lookups() {
+    let at = |n: &Node| std::ptr::from_ref(n) as usize;
+    for seed in 1..40 {
+        let (mut d, ids) = tree(seed);
+        for step in ["no cache", "a cache", "after an edit"] {
+            if step == "after an edit" {
+                let picked = picks(&d, seed);
+                let taken = d.remove_many(&picked).unwrap();
+                let layer = d.layers[0].id;
+                if let Some(n) = taken.last() {
+                    d.insert(Some(layer), 0, (**n).clone()).unwrap();
+                }
+            }
+            let mut wanted: IdSet = ids.iter().copied().collect();
+            if step == "after an edit" {
+                // A lookup after an edit may return either node of an id that two nodes have.
+                let mut seen = IdSet::default();
+                d.walk(|n| {
+                    if !seen.insert(n.id) {
+                        wanted.remove(&n.id);
+                    }
+                });
+            }
+            let fresh = d.clone();
+            fresh.drop_lookup_cache();
+            let mut one: Vec<(NodeId, usize)> = wanted.iter().filter_map(|id| fresh.node(*id)).map(|n| (n.id, at(n))).collect();
+            let mut many: Vec<(NodeId, usize)> = d.nodes_present(wanted.iter().copied()).into_iter().map(|n| (n.id, at(n))).collect();
+            one.sort_unstable();
+            many.sort_unstable();
+            assert!(!many.is_empty(), "seed {seed}, {step}");
+            assert_eq!(many, one, "seed {seed}, {step}");
+        }
+    }
+}
+
+/// Ids that are gone are looked for in one walk of the tree together, and an id that was gone is found
+/// again as soon as an insert brings it back.
+#[test]
+fn many_missing_ids_take_one_walk_and_are_found_when_they_are_back() {
+    let (mut d, ids) = squares(2_000);
+    let layer = d.layers[0].id;
+    d.node(layer);
+    let (gone, kept) = ids.split_at(900);
+    let taken = d.remove_many(gone).unwrap();
+    let found = |d: &Document| {
+        let mut found: Vec<NodeId> = d.nodes_present(ids.iter().copied()).iter().map(|n| n.id).collect();
+        found.sort_unstable();
+        found
+    };
+    let walks = tree_walks();
+    assert_eq!(found(&d), kept);
+    let walks = tree_walks() - walks;
+    assert!(walks <= 2, "{walks} walks of the tree for {} missing ids", gone.len());
+    for n in &taken {
+        d.insert(Some(layer), 0, (**n).clone()).unwrap();
+    }
+    assert_eq!(found(&d), ids);
+    agree(&d, &[ids[0], ids[700], ids[899], ids[900]], "back in the tree");
+    // A list of no ids builds no cache.
+    d.drop_lookup_cache();
+    let walks = tree_walks();
+    assert!(d.nodes_present([]).is_empty());
+    assert_eq!(tree_walks(), walks);
+    assert_eq!(d.nodes_present([ids[5]]).len(), 1);
+    assert!(tree_walks() > walks);
+}

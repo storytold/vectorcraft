@@ -250,7 +250,8 @@ thread_local! {
 }
 
 /// How many times [`crate::Document::index_path`] has run on this thread, the lookups that
-/// [`crate::Document::node`] and [`crate::Document::ancestry`] make through it included.
+/// [`crate::Document::node`] and [`crate::Document::ancestry`] make through it included. Each id
+/// that [`crate::Document::nodes_present`] looks up counts as one too.
 pub fn path_lookups() -> u64 {
     PATH_LOOKUPS.get()
 }

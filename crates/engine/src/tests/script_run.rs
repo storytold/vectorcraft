@@ -207,6 +207,48 @@ fn a_run_with_nobody_to_ask_ends_at_its_growth_allowance() {
     assert_eq!(state(&s), before);
 }
 
+/// A run that moves each of many objects adds what it changes, whatever the length of the layer's
+/// list, which each move copies. A run that adds more new art than the allowance ends.
+#[test]
+fn a_run_that_changes_each_object_stays_within_the_growth_allowance() {
+    const OBJECTS: usize = 2_200;
+    const ALLOWANCE: usize = 18 << 20;
+    // The copies of the layer's list alone are larger than the allowance, with pointers of 4 bytes as well.
+    const { assert!(OBJECTS * OBJECTS * 4 > ALLOWANCE) };
+    let mut s = two_docs();
+    s.edit("Add", |d, _| {
+        let layer = d.layers[0].id;
+        let model = (*d.layers[0].children().unwrap()[0]).clone();
+        for _ in 1..OBJECTS {
+            let mut n = model.clone();
+            n.id = d.alloc_id();
+            d.insert(Some(layer), usize::MAX, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    let before = state(&s);
+    let ids: Vec<u64> = s.documents()[1].doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+    let left =
+        |s: &Session| -> Vec<f64> { s.documents()[1].doc.layers[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().x0).collect() };
+    let was = left(&s);
+    TEST_GROWTH_BYTES.with(|g| g.set(Some(ALLOWANCE as u64)));
+    let moved = run(&mut s, &format!("{ids:?}.forEach(function (id) {{ vc.run('object.move', {{ids: [id], dx: 7, dy: 0}}); }});"));
+    let now = left(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let undone = state(&s);
+    TEST_GROWTH_BYTES.with(|g| g.set(Some(16 << 10)));
+    let grown = run(&mut s, "for (var i = 0; i < 200; i++) vc.run('shape.rectangle', {x: i, y: 1, width: 1, height: 1});");
+    TEST_GROWTH_BYTES.with(|g| g.set(None));
+    assert_eq!(moved.unwrap()["ok"], true);
+    assert_eq!(now, was.iter().map(|x| x + 7.0).collect::<Vec<_>>());
+    assert_eq!(undone["docs"][1]["art"], before["docs"][1]["art"]);
+    let e = grown.unwrap_err().to_string();
+    assert!(e.contains("objects and data"), "{e}");
+    assert_eq!(state(&s), undone);
+}
+
 #[test]
 fn a_document_a_run_opens_counts_toward_its_growth_allowance() {
     TEST_GROWTH.with(|g| g.set(Some(20)));
@@ -315,7 +357,7 @@ fn point_changes_written_as_the_script_ends_wait_for_the_growth_answer() {
     let mut s = two_docs();
     let start = s.documents()[1].doc.clone();
     assert_eq!(run(&mut s, source).unwrap()["ok"], true);
-    let added = start.retained_bytes_each(&s.documents()[1].doc).1 as u64;
+    let added = start.added_bytes(&s.documents()[1].doc) as u64;
     assert!(added >= 3, "{added}");
     // The change goes past this allowance and stays within twice it.
     TEST_GROWTH_BYTES.with(|g| g.set(Some(added * 2 / 3)));
@@ -379,7 +421,7 @@ fn a_finished_run_past_its_last_allowance_asks_again() {
         let mut s = two_docs();
         let start = s.documents()[1].doc.clone();
         assert_eq!(run(&mut s, source).unwrap()["ok"], true);
-        start.retained_bytes_each(&s.documents()[1].doc).1 as u64
+        start.added_bytes(&s.documents()[1].doc) as u64
     };
     let whole = format!("{draw} {point}");
     let (m, p) = (added(draw), added(&whole) - added(draw));

@@ -73,10 +73,10 @@ pub(crate) fn objects_in_range(d: &Document, ids: &[NodeId]) -> bool {
     let node_ok = |n: &vectorcraft_doc::Node| {
         points_in_range(n, points_limit) || (points_finite(n) && n.geometric_bounds().is_none_or(|b| rect_within(b, limit)))
     };
-    // A cached document or a few ids: look each one up. Otherwise one walk of the tree, with no
-    // path vectors allocated.
+    // A cached document or a few ids: look them up, those that are gone in one walk together.
+    // Otherwise one walk of the tree, with no path vectors allocated.
     if d.has_lookup_cache() || ids.len() <= 16 {
-        return ids.iter().all(|id| d.node(*id).is_none_or(node_ok));
+        return d.nodes_present(ids.iter().copied()).into_iter().all(node_ok);
     }
     let want: vectorcraft_doc::IdSet = ids.iter().copied().collect();
     let mut ok = true;

@@ -749,6 +749,46 @@ impl Document {
         out
     }
 
+    /// The nodes of the ids in `ids` that are in the tree, in no set order, each as
+    /// [`Document::node`] finds it: for many ids of which some or all may be gone. The lookup cache
+    /// ([`id_index`]), which this builds when there is none, answers for the ids it places, and one
+    /// walk of the tree looks for all the others, however many are missing.
+    pub fn nodes_present(&self, ids: impl IntoIterator<Item = NodeId>) -> Vec<&Node> {
+        let mut ids = ids.into_iter().peekable();
+        let mut out = Vec::new();
+        if ids.peek().is_none() {
+            return out;
+        }
+        let built = self.index.get();
+        let fresh = built.is_none();
+        let cache = built.unwrap_or_else(|| self.index.rebuild(&self.layers));
+        let mut rest = IdSet::default();
+        for id in ids {
+            crate::id_index::note_path_lookup();
+            let placed = cache.node_in(&self.layers, id).or_else(|| cache.added_node_in(&self.layers, id));
+            match placed.or_else(|| self.node_at(&self.cached_path(&cache, id)?)) {
+                Some(n) => out.push(n),
+                // A cache built from this tree has every id in it.
+                None if fresh && !cache.contains_key(&id) => {}
+                None => {
+                    rest.insert(id);
+                }
+            }
+        }
+        if rest.is_empty() {
+            return out;
+        }
+        let found = self.index_paths(rest.iter().copied());
+        out.extend(found.values().filter_map(|p| self.node_at(p)));
+        // The walk counts toward a rebuild as the one of `index_path` does: for an id whose place in the
+        // table is stale, and for a found one that the table doesn't have.
+        let missed = |id: &NodeId| cache.entry(id).map_or_else(|| found.contains_key(id), |entry| entry.is_some());
+        if rest.iter().any(missed) && self.index.missed() {
+            self.index.rebuild(&self.layers);
+        }
+        out
+    }
+
     /// The node at index path `path` (as [`Document::index_path`] gives it).
     pub fn node_at(&self, path: &[usize]) -> Option<&Node> {
         self.node_arc_at(path).map(Arc::as_ref)

@@ -1051,6 +1051,25 @@ fn a_long_thread_is_marked_in_one_pass_when_a_frame_leaves() {
     assert_eq!(rest.iter().map(|id| marked(&d, *id)).collect::<Vec<_>>(), marks_by_scan(&d, &rest));
 }
 
+/// Frames that an edit took out are looked for together: the walks of the tree do not grow with the
+/// number of frames that left. The frames that stay keep their order.
+#[test]
+fn many_frames_that_left_take_few_tree_walks() {
+    let (s, made) = many_threads(1, 300);
+    let mut d = (*s.doc().unwrap().doc).clone();
+    let was = frames(&d);
+    let (gone, rest) = made[0].split_at(290);
+    d.node(rest[0]).expect("a frame that stays");
+    d.remove_many(gone).unwrap();
+    d.text_threads = made.clone();
+    let walks = vectorcraft_doc::tree_walks();
+    leave_threads(&mut d, &was);
+    let walks = vectorcraft_doc::tree_walks() - walks;
+    assert_eq!(d.text_threads, [rest]);
+    assert_eq!(rest.iter().map(|id| marked(&d, *id)).collect::<Vec<_>>(), marks_by_scan(&d, rest));
+    assert!(walks <= 32, "{walks} walks of the tree for {} frames that left", gone.len());
+}
+
 /// `count` threads of `per` area type frames each, made in one edit, each frame holding a word.
 fn many_threads(count: usize, per: usize) -> (Session, Vec<Vec<NodeId>>) {
     let mut s = Session::new();
