@@ -93,6 +93,8 @@ pub(crate) struct Waiting {
     quit_now: bool,
     /// Quit went through in this frame, whatever the status bar shows since.
     finished: bool,
+    /// [`VectorcraftApp::close_decision`] let the window close with nothing unsaved.
+    pub(crate) window_close_accepted: bool,
     /// The window was asked to close and can't show a question ([`close_unseen`]).
     unseen: bool,
 }

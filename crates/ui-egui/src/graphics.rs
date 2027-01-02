@@ -82,17 +82,22 @@ impl VectorcraftApp {
         crate::unsaved::session_ends(self, closes);
     }
 
-    /// The window closes. When that was not decided here ([`Self::quits`]) and changes are unsaved (the display
-    /// server went away, or the window failed), recovery copies of them are written as at the end of the session
-    /// ([`Self::session_ends`]). With nothing unsaved the copies that are not needed any more go.
+    /// The window closes. When that was not decided here ([`Self::quits`], [`Self::close_decision`]), the display
+    /// server went away or the window failed, and an update that is ready waits for the next launch. Recovery copies
+    /// of unsaved changes are written as at the end of the session ([`Self::session_ends`]). With nothing unsaved the
+    /// copies that are not needed any more go.
     pub fn closes_unasked(&mut self) {
         if self.quits() {
             return;
         }
         if crate::unsaved::any_dirty(self) {
             self.session_ends(true);
-        } else if self.background.idle() {
-            vectorcraft_engine::cmd::recovery::forget_all(&mut self.session);
+        } else if !self.close_waits.window_close_accepted {
+            #[cfg(not(target_arch = "wasm32"))]
+            self.leave_pending_update();
+            if self.background.idle() {
+                vectorcraft_engine::cmd::recovery::forget_all(&mut self.session);
+            }
         }
     }
 

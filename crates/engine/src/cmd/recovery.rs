@@ -2288,10 +2288,14 @@ fn discover(store: &dyn RecoveryStore, area: &str, warnings: &mut Vec<String>) -
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
+    list_within(s, kept::LOOK_WAIT)
+}
+
+/// `file.recovery.list`, which waits for `wait` at most for saved files and for another writer.
+fn list_within(s: &mut Session, mut wait: Duration) -> Result<Value> {
     let store = need_store(s, "file.recovery.list")?;
     let open = open_copies(s);
     let left = left_copies(s, store.as_ref());
-    let mut wait = kept::LOOK_WAIT;
     let mut warnings = vec![];
     let mut rows = vec![];
     for area in store.areas().map_err(EngineError::Other)? {
@@ -2318,9 +2322,9 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
                 "open": (who == Owner::Mine && open.contains(f)) || left.contains(f), "running": who == Owner::Running, "copyOnly": copy_only,
             }));
         }
-        // A gone app's empty area is tidied away.
+        // A gone app's empty area stays for the next list if the turn to write is still busy when the wait ends.
         if who == Owner::Gone && copies.is_empty() {
-            cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
+            cleanup(tidy_in(|| turn_from(store.as_ref(), &mut wait), store.as_ref(), &area, hold), &mut warnings);
         }
     }
     kept::settle(s);
@@ -2340,7 +2344,7 @@ fn targets(s: &mut Session, shared: &Arc<dyn RecoveryStore>, cmd: &str, p: &Valu
     let mut copies = vec![];
     for area in store.areas().map_err(EngineError::Other)? {
         if let Some(names) = discover(store, &area, warnings) {
-            copies.extend(copies_in(&names));
+            copies.extend(copies_in(&names).into_iter().filter(|(_, f)| !s.recovery.apart.goes(store, f)));
         }
     }
     if let Some(f) = file

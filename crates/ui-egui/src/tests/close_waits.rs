@@ -239,6 +239,27 @@ fn a_window_that_closes_unasked_keeps_copies_of_unsaved_changes() {
     }
 }
 
+/// Without unsaved changes, a close that the app allowed can install a ready update. A window that goes on its own leaves
+/// the update for the next launch.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_clean_window_keeps_its_updater_only_after_an_accepted_close() {
+    use crate::updates_ui::{close_dialogs_for_test, has_updater_for_test};
+
+    for accepted in [false, true] {
+        let mut app = app(Gate::default()).0;
+        close_dialogs_for_test(&mut app);
+        assert!(has_updater_for_test(&app));
+
+        if accepted {
+            assert!(matches!(app.close_decision(), CloseDecision::Close));
+        }
+        app.closes_unasked();
+
+        assert_eq!(has_updater_for_test(&app), accepted, "accepted close: {accepted}");
+    }
+}
+
 /// A recovery store whose removal of a copy waits for the gate, on a thread other than the interface's.
 struct HeldRemoval {
     memory: MemoryStore,

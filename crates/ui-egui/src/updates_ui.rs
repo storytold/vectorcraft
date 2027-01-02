@@ -104,8 +104,8 @@ impl VectorcraftApp {
         updater.start_pending_update();
     }
 
-    /// The session ends: an update that is ready is not installed when the app closes, since the system
-    /// would stop its install helper halfway.
+    /// The session ends, or the window goes without a decision here: an update that is ready is not installed when the
+    /// app closes, since the system would stop its install helper halfway.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn leave_pending_update(&mut self) {
         self.updates_rt.allowed = false;
@@ -114,6 +114,12 @@ impl VectorcraftApp {
             std::mem::forget(updater);
         }
     }
+}
+
+/// Whether the app still has the updater that installs a ready update when it closes, for a test in another module.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn has_updater_for_test(app: &VectorcraftApp) -> bool {
+    app.updates_rt.updater.is_some()
 }
 
 /// The result dialog of a check; its status comes from [`pump`].

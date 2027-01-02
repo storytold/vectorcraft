@@ -781,6 +781,7 @@ impl VectorcraftApp {
             return CloseDecision::Hold;
         }
         vectorcraft_engine::cmd::recovery::forget_all(&mut self.session);
+        self.close_waits.window_close_accepted = true;
         CloseDecision::Close
     }
 

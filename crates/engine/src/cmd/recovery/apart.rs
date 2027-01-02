@@ -282,7 +282,7 @@ pub(super) mod tests {
     use vectorcraft_testkit::TempDir;
 
     use super::*;
-    use crate::cmd::recovery::{DOC_EXT, FolderStore, Hold, MemoryStore, forget_all, heartbeat, jobs, save_within};
+    use crate::cmd::recovery::{DOC_EXT, FolderStore, Hold, MemoryStore, forget_all, heartbeat, jobs, list_within, save_within};
 
     /// Longer than any test takes.
     const LONG: Duration = Duration::from_secs(600);
@@ -320,7 +320,7 @@ pub(super) mod tests {
             self.memory.remove(name)
         }
         fn location(&self) -> String {
-            self.memory.location()
+            format!("memory:{self:p}")
         }
         fn lock(&self, area: &str) -> Result<Lock, String> {
             self.memory.lock(area)
@@ -383,6 +383,45 @@ pub(super) mod tests {
             work.run().finish(s);
         }
         stores
+    }
+
+    /// The list does not wait for a writer that does not end. The empty area of a gone app stays until the next list.
+    #[test]
+    fn a_list_leaves_an_empty_area_while_another_writer_has_the_turn() {
+        let store = answering(MemoryStore::default());
+        let mut s = Session::new();
+        s.recovery.set_store(store.clone());
+        let empty = "gone/heartbeat";
+        store.write(empty, b"0").unwrap();
+        let writes = turn(store.as_ref());
+        let listed = list_within(&mut s, Duration::ZERO).unwrap();
+        assert_eq!((&listed["copies"], store.read(empty).is_ok()), (&json!([]), true));
+        drop(writes);
+        run(&mut s, "file.recovery.list", json!({}));
+        assert!(store.read(empty).is_err());
+    }
+
+    /// While the removal of a copy waits for the store, the copy can't be restored or discarded by its name.
+    #[test]
+    fn a_copy_waiting_for_removal_is_absent_by_name() {
+        let files = TempDir::new("apart-named");
+        let (store, began, go) = held();
+        let mut s = app(&store, &files);
+        let file = copies(&store).remove(0);
+        run(&mut s, "document.save", json!({}));
+        let removal = copy_work(&mut s).remove(0);
+        let worker = std::thread::spawn(move || removal.run());
+        began.recv().unwrap();
+
+        let params = json!({"file": file});
+        for command in ["file.recovery.restore", "file.recovery.discard"] {
+            let error = s.execute(command, &params).unwrap_err();
+            assert!(error.to_string().contains(&format!("no recovery copy `{file}`")), "{error}");
+        }
+
+        go.send(()).unwrap();
+        worker.join().unwrap().finish(&mut s);
+        assert!(copies(&store).is_empty());
     }
 
     /// A save is done while the removal of the copy waits for the store. The copy is not listed meanwhile. Changes made
