@@ -16,7 +16,7 @@ use super::edit::{roots_in_paint_order, selected_roots};
 use super::intertwine::fit_freed_wraps;
 use super::pathops::{INCOMPLETE_EFFECT_WARNING, Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
 use super::textwrap_results::{append_warning, note_dropped, warn_dropped, with_dropped};
-use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
+use super::{CommandSpec, EngineError, ObjectKinds, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
 
@@ -97,6 +97,9 @@ fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
 /// each once. The panels read it on every redraw.
 fn selected_members(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
+    if st.within_none(ObjectKinds::COMPOUND_SHAPE) {
+        return Ok(vec![]);
+    }
     let mut members: Vec<NodeId> = vec![];
     let mut seen = std::collections::HashSet::new();
     for id in &st.selection.objects {
@@ -118,13 +121,13 @@ pub fn selected_member_modes(s: &Session) -> Vec<ShapeMode> {
 /// The selection is or is in a compound shape.
 fn has_compound_shape(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
-    if st.selection.objects.iter().any(|id| shape_of(&st.doc, *id).is_some()) { Ok(()) } else { Err("select a compound shape".into()) }
+    if st.touches_none(ObjectKinds::COMPOUND_SHAPE) { Err("select a compound shape".into()) } else { Ok(()) }
 }
 
 /// The selection is or is in a member of a compound shape.
 fn has_member(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
-    if st.selection.objects.iter().any(|id| holder(&st.doc, *id).is_some()) { Ok(()) } else { Err("select members of a compound shape".into()) }
+    if st.within_none(ObjectKinds::COMPOUND_SHAPE) { Err("select members of a compound shape".into()) } else { Ok(()) }
 }
 
 /// The `mode` param: one of [`MODE_NAMES`], or `default` when it is missing (`None`: required).

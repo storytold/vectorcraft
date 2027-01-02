@@ -78,7 +78,8 @@ fn selected_groups(active: &vectorcraft_engine::DocState) -> impl Iterator<Item 
 
 /// Whether the menu can open Gap Options.
 pub fn can_open(app: &VectorcraftApp) -> bool {
-    app.session().active().is_some_and(|active| selected_groups(active).next().is_some())
+    let group = vectorcraft_engine::cmd::ObjectKinds::GROUP;
+    app.session().active().is_some_and(|active| !active.selects_none(group) && selected_groups(active).next().is_some())
 }
 
 /// Open Gap Options on the selected Live Paint groups, filled in from the first one's options.

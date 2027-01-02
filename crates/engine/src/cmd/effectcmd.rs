@@ -30,7 +30,9 @@ use super::expand::has_seeded;
 use super::pathops::with_trim_param;
 use super::rasterfx;
 use super::textwrap_results::{WRAPS_DROPPED, append_warning, edit_reporting_peer_losses, fit_made_wraps, take_joinable_wrap, with_dropped};
-use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
+use super::{
+    CommandSpec, EngineError, NodeId, ObjectKinds, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or,
+};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
 /// document's filter of that name, so `xml` that differs from the document's filter of the same
@@ -2014,21 +2016,28 @@ pub(super) fn clipping_expandable_at(drawn: &DrawnFills, id: NodeId) -> bool {
     clip_place(drawn.d, id).is_some() && expandable_in(drawn, id, &[])
 }
 
+/// Whether [`expandable_in`] surely holds for no selected object: each is plain, and none is in a clipping path, a
+/// compound path or a compound shape.
+pub(super) fn selects_plain_art(st: &crate::DocState) -> bool {
+    st.selects_none(ObjectKinds::MAY_EXPAND) && st.within_none(ObjectKinds::CLIPS | ObjectKinds::COMPOUND | ObjectKinds::COMPOUND_SHAPE)
+}
+
 fn can_expand(s: &Session) -> std::result::Result<(), String> {
+    const ALL_BASIC: &str = "select (or target) objects whose appearance isn't basic";
     has_doc(s)?;
     let ids = appearance_targets(s, &Value::Null).map_err(|e| e.to_string())?;
-    let d = &s.doc().map_err(|e| e.to_string())?.doc;
+    let st = s.doc().map_err(|e| e.to_string())?;
+    if st.selection.target.is_none() && selects_plain_art(st) {
+        return Err(ALL_BASIC.into());
+    }
+    let d = &st.doc;
     // The art of a graph design in a series, selected or inside a selected graph, is drawn again from the design.
     let ids = super::appearance::drop_design_art(d, ids);
     // A dimension selected with the art it measures is left as it is.
     let mut kept = super::dimension::with_their_art(d, &ids);
     kept.extend(super::appearance::design_art_in(d, &ids));
     let drawn = DrawnFills::of(d);
-    if ids.iter().any(|id| expandable_in(&drawn, *id, &kept)) {
-        Ok(())
-    } else {
-        Err("select (or target) objects whose appearance isn't basic".into())
-    }
+    if ids.iter().any(|id| expandable_in(&drawn, *id, &kept)) { Ok(()) } else { Err(ALL_BASIC.into()) }
 }
 
 fn is_container(n: &Node) -> bool {

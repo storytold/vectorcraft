@@ -6,6 +6,7 @@ use super::{
     Arc, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, Document, EngineError, Node, NodeId, NodeKind, Result, Selection, Session, Value,
     bad, check_numbers, has_selection, json, named_ids, selected_roots, switch_or, text_param,
 };
+use crate::cmd::ObjectKinds;
 pub(in super::super) use vectorcraft_flatten::envelope::{fix_ids, in_knockout_group, keep_own_look};
 
 pub(super) fn ids_json(ids: &[NodeId]) -> Value {
@@ -84,22 +85,28 @@ pub(super) fn is_mesh(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Mesh(_))
 }
 
+/// Whether a selected object is of any of `kinds` or in one that is ([`crate::DocState::touches_none`]). False while an
+/// object of a dynamic symbol instance's art is selected.
+pub(super) fn selection_has(s: &Session, kinds: ObjectKinds) -> bool {
+    s.active().is_some_and(|st| st.selection.symbol_part.is_none() && !st.touches_none(kinds))
+}
+
 pub(super) fn has_blend(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     crate::cmd::edit::no_symbol_part(s)?;
-    if any_selected_of(s, is_blend, |_| true) { Ok(()) } else { Err("select a blend".into()) }
+    if selection_has(s, ObjectKinds::BLEND) { Ok(()) } else { Err("select a blend".into()) }
 }
 
 pub(super) fn has_envelope(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     crate::cmd::edit::no_symbol_part(s)?;
-    if any_selected_of(s, is_envelope, |_| true) { Ok(()) } else { Err("select an envelope".into()) }
+    if selection_has(s, ObjectKinds::ENVELOPE) { Ok(()) } else { Err("select an envelope".into()) }
 }
 
 pub(super) fn has_mesh(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
     crate::cmd::edit::no_symbol_part(s)?;
-    if any_selected_of(s, is_mesh, |_| true) { Ok(()) } else { Err("select a gradient mesh".into()) }
+    if selection_has(s, ObjectKinds::MESH) { Ok(()) } else { Err("select a gradient mesh".into()) }
 }
 
 /// Wrap `roots` (paint order) into a new node built by `make`, placed where the topmost root was.

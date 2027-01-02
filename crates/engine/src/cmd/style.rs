@@ -406,7 +406,7 @@ fn style_apply(s: &mut Session, p: &Value) -> Result<Value> {
     let add = switch_or(p, "add", false, "graphicStyle.apply")?;
     let chars = s.prefs.override_char_color;
     let own = super::appearance::edit_targets(s, p, "graphicStyle.apply")?;
-    let ids = super::appearance::rowless_series_marks(&s.doc()?.doc, &own);
+    let ids = super::appearance::with_series_marks(s, p, &own)?;
     // The series groups their paths stand for: a style that replaces the appearance clears what they hold themselves,
     // and a style added on top unlinks them.
     let groups = super::appearance::stood_for(&own, &ids);

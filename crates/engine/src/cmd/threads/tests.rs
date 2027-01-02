@@ -1091,6 +1091,16 @@ fn looks<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (out, ID_LOOKS.with(std::cell::Cell::get))
 }
 
+#[test]
+fn thread_commands_skip_frame_membership_for_shape_selections() {
+    let (mut s, a, b) = setup();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    assert_eq!(threads(&s), [[a, b]]);
+    let rect = new_id(s.execute("shape.rectangle", &json!({"x": 400, "y": 200, "width": 20, "height": 20})).unwrap());
+    s.execute("select.set", &json!({"ids": [rect]})).unwrap();
+    assert_eq!(looks(|| has_thread_selection(&s)), (Err("no threaded text selected".into()), 0));
+}
+
 /// Whether Release Selection and Remove Threading are available is found in one pass over the
 /// threads' frames, however many frames are selected.
 #[test]

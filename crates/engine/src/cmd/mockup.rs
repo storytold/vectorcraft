@@ -97,7 +97,7 @@ pub(crate) fn mockup_around(d: &Document, id: NodeId) -> Option<NodeId> {
 
 /// The one Mockup the selection holds or is in.
 pub fn selected_mockup(s: &Session) -> Option<NodeId> {
-    let st = s.active().filter(|st| st.selection.symbol_part.is_none())?;
+    let st = s.active().filter(|st| st.selection.symbol_part.is_none() && !st.touches_none(super::ObjectKinds::MOCKUP))?;
     let mut found = st.selection.objects.iter().filter_map(|id| mockup_around(&st.doc, *id));
     let first = found.next()?;
     found.all(|id| id == first).then_some(first)
@@ -112,7 +112,8 @@ fn can_make(s: &Session) -> std::result::Result<(), String> {
     super::edit::no_symbol_part(s)?;
     let Some(st) = s.active() else { return Err("no document open".into()) };
     let roots = super::edit::selection_roots(st);
-    let photo = roots.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
+    let photo =
+        !st.selects_none(super::ObjectKinds::IMAGE) && roots.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Image(_))));
     if photo && roots.len() > 1 { Ok(()) } else { Err("select a photo and the artwork to lay on it".into()) }
 }
 

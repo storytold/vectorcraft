@@ -685,7 +685,7 @@ pub(crate) fn selected_text(app: &VectorcraftApp) -> Option<String> {
     let doc = crate::panels::character::preview_base(app)?;
     let (node, range) = match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) if b > a => (doc.node(id)?, a..b),
-        _ => (crate::panels::character::first_selected_text_node_in(doc, &app.session.active()?.selection)?, 0..usize::MAX),
+        _ => (crate::panels::character::selected_text_node_of(app.session.active()?, doc)?, 0..usize::MAX),
     };
     let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { return None };
     let mut offset = 0;

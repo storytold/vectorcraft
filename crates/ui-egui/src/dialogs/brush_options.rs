@@ -43,6 +43,8 @@ use egui::{Color32, Rect, Stroke, Ui, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{AppearanceItem, ClippingPathAt, ColorProfiles, Document, NodeId};
+use vectorcraft_engine::DocState;
+use vectorcraft_engine::cmd::ObjectKinds;
 
 use super::brush_art_options::ArtSource;
 use super::color_context::OwnerProfiles;
@@ -306,13 +308,20 @@ fn stroke_brush<'a>(app: &VectorcraftApp, lib: &'a [Brush], id: NodeId) -> Optio
     })
 }
 
+/// Whether the kinds of the selected objects of `st` rule out that an object that takes a brush for the selection
+/// ([`vectorcraft_engine::cmd::brush_targets`]) has one on a stroke, hidden strokes included. When they do not, as for a
+/// member of a compound path, the objects have to be looked at.
+pub(crate) fn selects_no_brush(st: &DocState) -> bool {
+    st.selects_none(ObjectKinds::HOLDS_BRUSH) && st.within_none(ObjectKinds::COMPOUND | ObjectKinds::COMPOUND_SHAPE)
+}
+
 /// Can Options of Selected Object open: does an object that `brush.objectOptions` takes for the
 /// selection ([`vectorcraft_engine::cmd::brush_targets`]) paint with a brush, are all their brushes
 /// of one type, and can a path set options of its own for that type?
 pub fn object_available(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
     let ids = &st.selection.objects;
-    if ids.is_empty() {
+    if ids.is_empty() || selects_no_brush(st) {
         return false;
     }
     let lib = vectorcraft_brush::library(&st.doc);

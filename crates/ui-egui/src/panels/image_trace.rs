@@ -40,7 +40,7 @@ use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::cmyk::TooLarge;
 use vectorcraft_doc::{Node, NodeId, NodeKind, TraceView};
-use vectorcraft_engine::cmd::TracePresetChange;
+use vectorcraft_engine::cmd::{ObjectKinds, TracePresetChange};
 
 use super::first_node;
 use crate::VectorcraftApp;
@@ -255,8 +255,8 @@ impl Target {
 /// Whether the selection holds an Image Trace object that Release and Expand take: one inside another selected object
 /// does not count.
 pub(crate) fn any_trace_selected(app: &VectorcraftApp) -> bool {
-    let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
-    app.session.active().is_some_and(|st| roots.iter().any(|id| st.doc.node(*id).is_some_and(is_trace)))
+    let Some(st) = app.session.active().filter(|st| !st.selects_none(ObjectKinds::GROUP)) else { return false };
+    vectorcraft_engine::cmd::selected_root_ids(&app.session).iter().any(|id| st.doc.node(*id).is_some_and(is_trace))
 }
 
 /// The trace settings that the object `n` stores, without the setting that has no effect
