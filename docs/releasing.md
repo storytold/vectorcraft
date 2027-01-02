@@ -361,7 +361,7 @@ packages only; the 32-bit ones are built by hand with `-Arch x86`.
   tests an MSI of its own, cross-compiled on an x64 runner: it installs that MSI on a Windows 11
   ARM64 runner, checks that both installed programs are ARM64, runs `vectorcraft-cli --version`
   natively and uninstalls.
-- **Signing:** `packaging/windows/sign.ps1` signs both `.exe` files and then the `.msi` with
+- **Signing:** the shared craft-common-actions script (`actions/setup-windows-signing/sign.ps1`) signs both `.exe` files and then the `.msi` with
   `signtool` (SHA-256, RFC 3161 timestamp), using whichever material is present:
   1. a `.pfx` certificate (`WINDOWS_CERTIFICATE`, base64, and `WINDOWS_CERTIFICATE_PASSWORD`), or
   2. Azure Trusted Signing (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`,
@@ -513,7 +513,7 @@ A run on `release` needs the macOS and Windows secrets:
   missing.
 - **Windows:** the jobs fail before they build unless `WINDOWS_CERTIFICATE` and
   `WINDOWS_CERTIFICATE_PASSWORD` are both set, or all six `AZURE_*` secrets are.
-  `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
+  The shared `sign.ps1` uses the `.pfx` whenever `WINDOWS_CERTIFICATE` is set. Remove `WINDOWS_CERTIFICATE`
   when switching to Azure.
 - **Linux:** without `LINUX_SIGNING_KEY` the packages and `SHA256SUMS.txt` are unsigned. The
   draft-release job shows the warning; the packaging jobs do not.
@@ -528,7 +528,7 @@ The packaging scripts accept less when you run them yourself:
 | `KEYCHAIN_PASSWORD` | `import-cert.sh` makes a random one |
 | `APPLE_ID`, `APPLE_PASSWORD` or `APPLE_TEAM_ID` | warning; signed with the certificate, not notarized |
 | `WINDOWS_CERTIFICATE` and any `AZURE_*` value | warning, or a notice with `CRAFT_ALLOW_UNSIGNED=1`; unsigned |
-| `WINDOWS_CERTIFICATE_PASSWORD` | `sign.ps1` passes no password, and signing fails when the certificate has one |
+| `WINDOWS_CERTIFICATE_PASSWORD` | the shared `sign.ps1` passes no password, and signing fails when the certificate has one |
 
 The supervised nightly signer does not sign from `release`: it runs on `refs/heads/nightly-signer`,
 which only ever fast-forwards to reviewed main commits, and the `release` environment must admit
