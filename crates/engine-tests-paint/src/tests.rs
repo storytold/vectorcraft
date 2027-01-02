@@ -85,6 +85,7 @@ mod symbollib;
 mod tileedge;
 mod tints;
 mod transformfx;
+mod transformgradients;
 mod transparencygrid;
 mod turn_direction;
 mod warp_images;

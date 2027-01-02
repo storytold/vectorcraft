@@ -6,7 +6,7 @@ use vectorcraft_render::Rendered;
 use super::clip::{id_of, render, select, session};
 use crate::*;
 
-fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+pub(super) fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
@@ -65,7 +65,7 @@ fn reshaped() -> Vec<(&'static str, Session)> {
 }
 
 /// The two pictures are alike but for the rounding of a color.
-fn assert_alike(shown: &Rendered, art: &Rendered, name: &str) {
+pub(super) fn assert_alike(shown: &Rendered, art: &Rendered, name: &str) {
     assert_eq!(shown.pixels.len(), art.pixels.len(), "{name}");
     let most = shown.pixels.iter().zip(&art.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or_default();
     assert!(most <= 2, "{name}: a channel of a pixel differs by {most}");
