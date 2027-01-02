@@ -845,8 +845,18 @@ type RowRef = (CommandRef, String, bool);
 
 /// A row of the tree: the item as [`menu_tree_named`] lists it and how the bar shows it, `None` while it is left out.
 struct TreeRow {
+    /// The title of the menu that holds the item, `None` in a submenu with a role (a piece of the Mac application menu).
+    menu: Option<&'static str>,
     source: Item,
     shown: Option<Shown>,
+}
+
+/// The items [`menu_tree_named`] lists for `app`, each with the title of its menu, read from the tree the last rebuild
+/// kept. The items of a submenu with a role are left out. `None` before the first rebuild and when something the tree
+/// is built from ([`TreeInputs`]) has changed since the last one.
+pub(super) fn kept_items(app: &VectorcraftApp) -> Option<impl Iterator<Item = (&'static str, &Item)>> {
+    let tree = app.menus.tree.as_ref().filter(|tree| tree.inputs == TreeInputs::of(app))?;
+    Some(tree.rows.iter().filter_map(|row| Some((row.menu?, &row.source))))
 }
 
 /// What the bar's item takes from the app's state.
@@ -889,7 +899,7 @@ fn rebuild(app: &mut VectorcraftApp, target: Target) -> bool {
     crate::panels::glyphs::refresh_form_faces(app);
     let inputs = TreeInputs::of(app);
     let kept = app.menus.tree.take().filter(|tree| tree.inputs == inputs);
-    let mut build = Build { app, lang: crate::i18n::current(), states: States::default(), rows: Vec::new(), checks: Checks::default() };
+    let mut build = Build { app, lang: crate::i18n::current(), states: States::default(), menu: None, rows: Vec::new(), checks: Checks::default() };
     let restated = kept.and_then(|mut tree| build.restate(&mut tree.rows).map(|patches| (tree, patches)));
     let (tree, bar) = match restated {
         Some((tree, patches)) => (tree, Bar::Kept(patches)),
@@ -1271,6 +1281,8 @@ struct Build<'a> {
     app: &'a VectorcraftApp,
     lang: crate::i18n::Lang,
     states: States,
+    /// What the next row keeps as its menu ([`TreeRow::menu`]).
+    menu: Option<&'static str>,
     /// The tree's rows in order, the ones the menus leave out included.
     rows: Vec<TreeRow>,
     checks: Checks,
@@ -1284,6 +1296,7 @@ impl Build<'_> {
             .map(|(title, nodes)| {
                 let shown = self.title(title, true);
                 let translated = shown != title;
+                self.menu = Some(title);
                 let menu = Menu::new(shown, self.nodes(nodes)).role(role(title));
                 if translated { menu.english(title) } else { menu }
             })
@@ -1334,10 +1347,14 @@ impl Build<'_> {
                 // The bar's rows take their states from their commands, so the submenu of the angles is told that its rows
                 // are dimmed.
                 let enabled = !super::smart_guides::dims_submenu(&self.app.session.prefs, &children);
-                let mut submenu = Node::submenu(shown, self.nodes(children))
-                    .platforms(platforms)
-                    .enabled(enabled)
-                    .open_with_disabled_children(open_with_disabled_children);
+                let menu = self.menu;
+                if role.is_some() {
+                    self.menu = None;
+                }
+                let children = self.nodes(children);
+                self.menu = menu;
+                let mut submenu =
+                    Node::submenu(shown, children).platforms(platforms).enabled(enabled).open_with_disabled_children(open_with_disabled_children);
                 if translated {
                     submenu = submenu.english(label);
                 }
@@ -1354,7 +1371,7 @@ impl Build<'_> {
     fn item(&mut self, source: Item) -> Option<Item> {
         let shown = self.row(&source);
         let item = shown.as_ref().map(|shown| self.dress(source.clone(), shown));
-        self.rows.push(TreeRow { source, shown });
+        self.rows.push(TreeRow { menu: self.menu, source, shown });
         item
     }
 
@@ -1735,6 +1752,79 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "each change builds the tree once and the next command keeps it: {wrong:?}");
+    }
+
+    /// Insert Menu Item finds its item in the kept tree, which lists the same items in the same order as a new one, and
+    /// builds a tree only when what the menus list has changed since the last rebuild, or before the first.
+    #[test]
+    fn insert_menu_item_reads_the_kept_tree() {
+        use super::super::entries::{can_insert, insertable, insertable_items};
+        use super::super::tree::TREE_BUILDS;
+
+        if !crate::testing::in_own_process("menus::model::tests::insert_menu_item_reads_the_kept_tree") {
+            return;
+        }
+        let (mut app, ctx) = settled_app();
+        refresh(&mut app, &ctx);
+        let items = insertable_items(app.session.prefs.font_names_in_english, &Listed::of(&app));
+        assert!(items.iter().any(|item| item.command == "assets.add"), "Collect for Export is listed by its step's command");
+        let listed: Vec<(String, String)> = items.iter().map(|item| (item.label.clone(), item.params.to_string())).collect();
+        let kept: Vec<(String, String)> = kept_items(&app)
+            .expect("the tree is kept")
+            .filter(|(title, item)| {
+                let id = if item.command.id == "ui.collectForExport" { "assets.add" } else { item.command.id.as_str() };
+                insertable(title, &item.label, id, &item.command.params)
+            })
+            .map(|(_, item)| {
+                // The item that resets the workspace has a label of its own as a step.
+                let label = if item.command.id == "window.workspace.reset" { "Reset Workspace" } else { &item.label };
+                let params = if item.command.params.is_null() { json!({}) } else { item.command.params.clone() };
+                (label.to_owned(), params.to_string())
+            })
+            .collect();
+        assert_eq!(kept, listed);
+
+        // Runs `f` and returns what it returned with the number of trees it built.
+        fn trees<T>(f: impl FnOnce() -> T) -> (T, usize) {
+            let before = TREE_BUILDS.get();
+            let out = f();
+            (out, TREE_BUILDS.get() - before)
+        }
+        let align = json!({"horizontal": "left"});
+        let cases = [
+            ("object.group", json!({}), true),
+            ("assets.add", items.iter().find(|item| item.command == "assets.add").unwrap().params.clone(), true),
+            ("object.align", align, true),
+            ("object.align", json!({"horizontal": "middle"}), false),
+            ("object.group", json!({"ids": [1]}), false),
+            ("object.group", Value::Null, false),
+            // Items of File and Edit that no step stands for.
+            ("file.save", json!({}), false),
+            ("edit.undo", json!({}), false),
+            ("window.workspace", json!({"name": "Mine"}), false),
+        ];
+        for (command, params, want) in cases {
+            assert_eq!(trees(|| can_insert(&app, command, &params)), (want, 0), "{command} {params}");
+        }
+        let step = json!({"set": 0, "action": 0, "command": "object.group"});
+        let (inserted, built) = trees(|| app.run(crate::panels::actions::INSERT_MENU_ITEM, step));
+        assert_eq!((inserted.unwrap()["action"].clone(), built), (json!(0), 0), "the command builds no tree");
+
+        app.run("window.workspace.new", json!({"name": "Mine"})).unwrap();
+        let mine = json!({"name": "Mine"});
+        assert_eq!(trees(|| can_insert(&app, "window.workspace", &mine)), (true, 1), "a workspace saved since the last rebuild");
+        refresh(&mut app, &ctx);
+        assert_eq!(trees(|| can_insert(&app, "window.workspace", &mine)), (true, 0), "the rebuild keeps it");
+        assert_eq!(trees(|| can_insert(&app, "window.workspace", &json!({"name": "mine"}))), (false, 0), "a name in other case");
+        // The current workspace can't be deleted.
+        app.run("window.workspace", json!({"name": "Essentials"})).unwrap();
+        refresh(&mut app, &ctx);
+        assert_eq!(trees(|| can_insert(&app, "window.workspace", &mine)), (true, 0), "a workspace left for another");
+        app.run("window.workspace.delete", mine.clone()).unwrap();
+        assert_eq!(trees(|| can_insert(&app, "window.workspace", &mine)), (false, 1), "a workspace deleted since the last rebuild");
+
+        app.menus = Menus::default();
+        assert_eq!(trees(|| can_insert(&app, "object.group", &json!({}))), (true, 1), "before the first rebuild");
     }
 
     /// Asserts that the menus, their layout, the states and the catalog are what a build from nothing makes of `app`

@@ -6,7 +6,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use serde_json::json;
 
 use crate::keymap::{command_of, stored_key};
-use crate::{VectorcraftApp, shortcut_editor, workspaces};
+use crate::{UiState, VectorcraftApp, shortcut_editor, workspaces};
 
 const SEARCH: &str = "help.commandPalette";
 
@@ -23,6 +23,14 @@ impl Window {
         let mut window = Window { app, ctx };
         window.idle();
         window
+    }
+
+    /// A new app that starts with the saved state `ui`, as the app starts with its settings.
+    fn start(ui: UiState) -> Self {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui = ui;
+        shortcut_editor::use_active_set(&mut app);
+        Window::new(app)
     }
 
     fn frame(&mut self, events: Vec<Event>) -> Vec<Node> {
@@ -161,16 +169,15 @@ fn a_shortcut_added_in_the_dialog_runs_once_the_dialog_closes() {
         (true, Close::Escape),
         (true, Close::Button),
     ];
+    // A set of the user's own, which Save writes to without asking for a name.
+    let mut own = Overrides::new();
+    assert!(own.insert(stored_key("view.grid"), vec!["F8".to_owned()]));
+    let mut ui = UiState::default();
+    ui.shortcut_sets.save_as("Mine", own, &shortcut_editor::BUILTINS).unwrap();
     for (layout, physical) in [("US", Key::Slash), ("German", Key::Minus)] {
         for (saved, close) in ways {
             let case = format!("{layout}, saved {saved}, {close:?}");
-            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            // A set of the user's own, which Save writes to without asking for a name.
-            let mut own = Overrides::new();
-            assert!(own.insert(stored_key("view.grid"), vec!["F8".to_owned()]));
-            app.ui.shortcut_sets.save_as("Mine", own, &shortcut_editor::BUILTINS).unwrap();
-            shortcut_editor::use_active_set(&mut app);
-            let mut w = Window::new(app);
+            let mut w = Window::start(ui.clone());
             assert!(!w.opens_search(physical), "{case}: the key runs nothing before");
             let before = w.set_shortcuts();
             w.app.run("edit.keyboardShortcuts", json!({})).unwrap();
@@ -183,10 +190,7 @@ fn a_shortcut_added_in_the_dialog_runs_once_the_dialog_closes() {
             w.close(close);
             let runs = w.opens_search(physical);
             assert_eq!(runs, saved || matches!(close, Close::Ok), "{case}: whether the key runs Search Commands");
-            let mut again = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
-            again.ui = serde_json::from_value(serde_json::to_value(&w.app.ui).unwrap()).unwrap();
-            shortcut_editor::use_active_set(&mut again);
-            let mut again = Window::new(again);
+            let mut again = Window::start(serde_json::from_value(serde_json::to_value(&w.app.ui).unwrap()).unwrap());
             assert_eq!(w.set_shortcuts(), again.set_shortcuts(), "{case}: the shortcuts of the next start");
             assert_eq!(runs, again.opens_search(physical), "{case}: the key at the next start");
         }
@@ -208,9 +212,10 @@ enum Step {
     Switch(&'static str),
 }
 
-/// A window with the shared shortcut set "Shared" and the sets "Other" and "Third". The workspace "Missing" names the
-/// deleted set "Gone", the workspaces "Own" and "Twin" name "Other", and Essentials follows the shared set.
-fn window_with_workspace_sets() -> Window {
+/// The state of an app with the shared shortcut set "Shared" and the sets "Other" and "Third". The workspace "Missing"
+/// names the deleted set "Gone", the workspaces "Own" and "Twin" name "Other", and Essentials, the current one, follows
+/// the shared set.
+fn workspace_sets() -> UiState {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     for name in ["Gone", "Other", "Third", "Shared"] {
         app.ui.shortcut_sets.save_as(name, Overrides::new(), &shortcut_editor::BUILTINS).unwrap();
@@ -223,12 +228,12 @@ fn window_with_workspace_sets() -> Window {
         workspaces::switch(&mut app, workspaces::ESSENTIALS).unwrap();
     }
     app.ui.shortcut_sets.delete("Gone", &shortcut_editor::BUILTINS).unwrap();
-    Window::new(app)
+    app.ui
 }
 
-/// Opens the dialog in `workspace`, takes `steps`, and closes it.
-fn close_after(workspace: &str, steps: &[Step], close: Close) -> Window {
-    let mut w = window_with_workspace_sets();
+/// Opens the dialog in `workspace` of a new app that starts with `ui` ([`workspace_sets`]), takes `steps`, and closes it.
+fn close_after(ui: &UiState, workspace: &str, steps: &[Step], close: Close) -> Window {
+    let mut w = Window::start(ui.clone());
     workspaces::switch(&mut w.app, workspace).unwrap();
     w.app.run("edit.keyboardShortcuts", json!({})).unwrap();
     w.idle();
@@ -300,9 +305,10 @@ fn cancel_keeps_the_shortcut_set_a_workspace_names() {
         ("Own", &[Rename, Switch("Twin")], Close::Cancel, "Other", "Other"),
         ("Own", &[Rename, Import], Close::Cancel, "Other", "Other"),
     ];
+    let ui = workspace_sets();
     for &(workspace, steps, close, active, named) in cases {
         let case = format!("{workspace}, {steps:?}, {close:?}");
-        let mut w = close_after(workspace, steps, close);
+        let mut w = close_after(&ui, workspace, steps, close);
         assert_eq!(w.active_set(), active, "{case}: the set in use");
         let list = w.app.run("window.workspace.list", json!({})).unwrap();
         assert_eq!(list["options"], json!({"shortcutSet": named}), "{case}: the set the workspace names");
@@ -328,9 +334,10 @@ fn a_set_picked_while_a_switch_waits_becomes_the_shared_one() {
         // Picked for the workspace that was left.
         (&[Pick("Third"), switch], Close::Ok, "Shared"),
     ];
+    let ui = workspace_sets();
     for &(steps, close, shared) in cases {
         let case = format!("{steps:?}, {close:?}");
-        let mut w = close_after("Own", steps, close);
+        let mut w = close_after(&ui, "Own", steps, close);
         assert_eq!(w.active_set(), shared, "{case}: the shared set");
         assert_eq!(w.app.ui.workspace_options.shortcut_set, None, "{case}: Essentials follows it");
         assert_eq!(*w.app.shortcut_overrides, *w.app.ui.shortcut_sets.active_overrides(&shortcut_editor::BUILTINS), "{case}: its shortcuts");
