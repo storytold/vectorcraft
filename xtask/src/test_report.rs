@@ -6,6 +6,7 @@
 //! output does not tell such a test from one that checked everything. [`Report::tell_early`] lists them
 //! below the run. It fails the run when one of them misses a font that the build must have.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,8 @@ impl File {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub ran: usize,
+    /// How many tests passed in each crate.
+    pub passed: BTreeMap<String, usize>,
     /// The names of the tests that failed.
     pub failed: Vec<String>,
     pub early: Vec<Early>,
@@ -74,6 +77,16 @@ impl Early {
 }
 
 impl Report {
+    /// Adds what another run did.
+    pub fn add(&mut self, other: Self) {
+        self.ran += other.ran;
+        for (krate, count) in other.passed {
+            *self.passed.entry(krate).or_default() += count;
+        }
+        self.failed.extend(other.failed);
+        self.early.extend(other.early);
+    }
+
     /// How many tests ended early.
     pub fn early_tests(&self) -> usize {
         self.early.iter().map(|e| &e.test).collect::<std::collections::BTreeSet<_>>().len()
@@ -141,7 +154,11 @@ fn parse(xml: &str) -> Result<Report, String> {
             report.failed.push(name.to_owned());
             continue;
         }
-        let test = attribute(case, "classname").map_or_else(|| name.to_owned(), |krate| format!("{krate} {name}"));
+        // The crate, and `::` with the name of an integration test or a binary behind it.
+        let program = attribute(case, "classname");
+        let krate = program.unwrap_or_default().split("::").next().unwrap_or_default();
+        *report.passed.entry(krate.to_owned()).or_default() += 1;
+        let test = program.map_or_else(|| name.to_owned(), |program| format!("{program} {name}"));
         for why in ["system-out", "system-err"].iter().flat_map(|tag| skips(case, tag)) {
             report.early.push(Early { test: test.clone(), why });
         }
@@ -222,6 +239,9 @@ SKIPPED: no links here
         </testcase>
         <testcase name="b::passes" classname="shape" time="0.1"/>
     </testsuite>
+    <testsuite name="shape-tests::it" tests="1" disabled="0" errors="0" failures="0">
+        <testcase name="c::passes" classname="shape-tests::it" time="0.1"/>
+    </testsuite>
 </testsuites>"#;
 
     fn early(test: &str, why: &str) -> Early {
@@ -231,9 +251,10 @@ SKIPPED: no links here
     #[test]
     fn a_report_names_the_tests_that_failed_and_those_that_ended_early() {
         let test = "shape::it b::a_skipped_row_stays";
-        let report = parse(XML).unwrap();
+        let mut report = parse(XML).unwrap();
         let expected = Report {
             ran: 1206,
+            passed: [("shape".into(), 4), ("shape-tests".into(), 1)].into(),
             failed: vec!["a::fails".into(), "b::stops".into()],
             early: vec![early(test, "type skipped: built without \"Noto & Sans\""), early(test, "SKIPPED: no links here")],
         };
@@ -245,6 +266,16 @@ SKIPPED: no links here
             "  shape::it b::a_skipped_row_stays: SKIPPED: no links here",
         ];
         assert_eq!(report.early_lines(), lines);
+        let other = Report {
+            ran: 3,
+            passed: [("shape".into(), 1), ("edge".into(), 1)].into(),
+            failed: vec!["d::fails".into()],
+            early: vec![early("edge e::links", "SKIPPED: no links here")],
+        };
+        report.add(other);
+        assert_eq!(report.passed, [("edge".into(), 1), ("shape".into(), 5), ("shape-tests".into(), 1)].into());
+        assert_eq!((report.ran, report.early_tests()), (1209, 2));
+        assert_eq!(report.failed, ["a::fails", "b::stops", "d::fails"]);
         assert_eq!(Report { ran: 3, ..Report::default() }.early_lines(), [""; 0]);
         assert!(parse("").unwrap_err().contains("`testsuites`"));
         assert!(parse("<testsuites name=\"x\"></testsuites>").unwrap_err().contains("number of tests"));

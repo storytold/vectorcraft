@@ -86,8 +86,9 @@ commands:
   ci changed <commit> [list]
                   build and run the tests and the doctests of the crates that own a file changed since
                   the branch left <commit>, or that declare a read of one, without the crates that
-                  depend on them (xtask/src/changed.rs); a change too large for that runs nothing and
-                  says so; `list` only prints the crates
+                  depend on them (xtask/src/changed.rs); the tests that were added or edited run
+                  first, and a change too large for all tests runs the ones that fit; `list` only
+                  prints the crates and the estimated minutes
   ci shard        shard $GATE_SHARD of $GATE_SHARDS of ci's tests (xtask/src/shards.rs): from the
                   nextest archive in $NEXTEST_ARCHIVE_FILE when set, otherwise it builds them and
                   also runs the doctests of its crates
