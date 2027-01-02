@@ -47,7 +47,7 @@ use super::thread_spawn::ends_with_word;
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
     contains, enclosing_open, find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, name_at, norm,
-    norm_words, pattern_binds, skip_ws, split_args, statement_end, unescape, words,
+    norm_words, pattern_binds, pattern_names, skip_ws, split_args, statement_end, unescape, words,
 };
 
 type Span = (usize, usize);
@@ -1316,12 +1316,23 @@ fn any_process_goes_on(file: &File) -> bool {
             let Some(params) = matching(m, skip_ws(m, at + name.len())) else { continue };
             let Some(open) = m[params..].iter().position(|&c| c == b'{').map(|brace| params + brace) else { continue };
             let Some(close) = matching(m, open) else { continue };
-            // The condition or the `let` that reads the variable.
+            // The condition or the `let` around a place.
             let ends = |c: &u8| matches!(c, b'{' | b'}' | b';');
+            let around = |at: usize| {
+                let from = m[..at].iter().rposition(ends).map_or(0, |end| end + 1);
+                (from, m[at..].iter().position(ends).map_or(close, |end| at + end))
+            };
+            let compares = |(from, to): Span| contains(&m[from..to], b"==");
             compared.extend([&b"var"[..], b"var_os"].into_iter().flat_map(|read| words(m, read, open + 1, close)).map(|read| {
-                let from = m[..read].iter().rposition(ends).map_or(0, |end| end + 1);
-                let to = m[read..].iter().position(ends).map_or(close, |end| read + end);
-                contains(&m[from..to], b"==")
+                let statement = around(read);
+                // The names that a `let` gives the value, which a later condition can compare.
+                let binding = words(m, b"let", statement.0, read).first().map(|&at| {
+                    let equals = m[at..read].iter().position(|&c| c == b'=').map_or(read, |equals| at + equals);
+                    String::from_utf8_lossy(&m[at + 3..equals])
+                });
+                let kept: Vec<String> = binding.map(|pattern| pattern_names(&pattern).collect()).unwrap_or_default();
+                let mut later = kept.iter().flat_map(|name| words(m, name.as_bytes(), statement.1, close));
+                compares(statement) || later.any(|at| compares(around(at)))
             }));
         }
     }
@@ -2049,13 +2060,18 @@ mod tests {
             }
         }
         // A helper in the file itself decides for the file, wherever that is.
-        for (child, count) in [("is_some()", 0), ("is_some_and(|v| v == name)", 1)] {
-            let helper = format!(
-                "fn in_own_process(name: &str) -> bool {{\n    if std::env::var_os(CHILD).{child} {{ return true; }}\n    assert!(start(name).code() == Some(0));\n    false\n}}\n"
-            );
+        for (read, count) in [
+            ("if std::env::var_os(CHILD).is_some() { return true; }", 0),
+            ("if std::env::var_os(CHILD).is_some_and(|v| v == name) { return true; }", 1),
+            ("let child = std::env::var_os(CHILD);\n    if child.is_some() { return true; }", 0),
+            ("let child: Option<OsString> = std::env::var_os(CHILD);\n    if child.is_some_and(|v| v == name) { return true; }", 1),
+            ("if let Some(child) = std::env::var_os(CHILD) { return child == name; }", 1),
+        ] {
+            let helper =
+                format!("fn in_own_process(name: &str) -> bool {{\n    {read}\n    assert!(start(name).code() == Some(0));\n    false\n}}\n");
             let src = format!("{helper}#[test]\nfn one() {{\n{one}{two}    cms::set_active(profile());\n}}\n");
             for path in ["crates/engine/src/tests.rs", "crates/ui-egui/src/tests.rs"] {
-                assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {child}");
+                assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {read}");
             }
         }
     }
