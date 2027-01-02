@@ -1569,6 +1569,43 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
     assert!(!target_holds(pieces));
 }
 
+/// A Pathfinder effect and a compound shape bake what their visible operands draw. Checked on their own so that
+/// the test of the live sources stays within the complexity limit.
+fn pathfinder_and_compound_bake(holds: &dyn Fn(&Node) -> bool, blend: Node, source: Node, geometry: Effect, subtract: Effect) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let clipped = |art: &Node| {
+        let clip = Arc::new(Node::path(NodeId(109), shape(), Appearance::default()));
+        Node::new(NodeId(110), NodeKind::Group { children: vec![clip, Arc::new(art.clone())], clip: true })
+    };
+        for compound in [false, true] {
+        let operation = |operand: &Node| {
+            let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
+            let mut n = Node::group(NodeId(105), vec![Arc::new(operand.clone()), member]);
+            if compound {
+                n.extras_mut().compound_shape = true;
+            } else {
+                n.appearance.effects.push(subtract.clone());
+            }
+            n
+        };
+        assert!(holds(&operation(&blend)), "compound shape {compound}: a blend");
+        assert!(holds(&operation(&clipped(&source))), "compound shape {compound}: clipped art");
+        assert!(holds(&operation(&clipped(&blend))), "compound shape {compound}: a clipped blend");
+        let mut hidden = blend.clone();
+        hidden.visible = false;
+        assert!(!holds(&operation(&hidden)), "compound shape {compound}: a hidden blend");
+        assert!(!holds(&operation(&clipped(&hidden))), "compound shape {compound}: a hidden clipped blend");
+        // An operation in the source of a live object that a geometry effect bakes.
+        let children = vec![Arc::new(operation(&clipped(&source))), Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()))];
+        let mut outer_blend = Node::new(NodeId(111), NodeKind::Blend { children, spec: Box::default() });
+        assert!(!holds(&outer_blend), "compound shape {compound}: an operation in a blend");
+        outer_blend.appearance.effects.push(geometry.clone());
+        assert!(holds(&outer_blend), "compound shape {compound}: an operation in a blend with Offset Path");
+    }
+}
+
 /// An enclosing geometry effect, Pathfinder effect or compound shape bakes the contributing sources
 /// of a live clipping object. The last two also take the art that a nested clip group clips.
 #[test]
@@ -1612,37 +1649,9 @@ fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
     outer.appearance.effects.push(geometry.clone());
     assert!(holds(&outer));
 
-    // A Pathfinder effect and a compound shape bake what their visible operands draw.
-    let clipped = |art: &Node| {
-        let clip = Arc::new(Node::path(NodeId(109), shape(), Appearance::default()));
-        Node::new(NodeId(110), NodeKind::Group { children: vec![clip, Arc::new(art.clone())], clip: true })
-    };
-    let subtract = Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true };
-    for compound in [false, true] {
-        let operation = |operand: &Node| {
-            let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
-            let mut n = Node::group(NodeId(105), vec![Arc::new(operand.clone()), member]);
-            if compound {
-                n.extras_mut().compound_shape = true;
-            } else {
-                n.appearance.effects.push(subtract.clone());
-            }
-            n
-        };
-        assert!(holds(&operation(&blend)), "compound shape {compound}: a blend");
-        assert!(holds(&operation(&clipped(&source))), "compound shape {compound}: clipped art");
-        assert!(holds(&operation(&clipped(&blend))), "compound shape {compound}: a clipped blend");
-        let mut hidden = blend.clone();
-        hidden.visible = false;
-        assert!(!holds(&operation(&hidden)), "compound shape {compound}: a hidden blend");
-        assert!(!holds(&operation(&clipped(&hidden))), "compound shape {compound}: a hidden clipped blend");
-        // An operation in the source of a live object that a geometry effect bakes.
-        let children = vec![Arc::new(operation(&clipped(&source))), Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()))];
-        let mut outer_blend = Node::new(NodeId(111), NodeKind::Blend { children, spec: Box::default() });
-        assert!(!holds(&outer_blend), "compound shape {compound}: an operation in a blend");
-        outer_blend.appearance.effects.push(geometry.clone());
-        assert!(holds(&outer_blend), "compound shape {compound}: an operation in a blend with Offset Path");
-    }
+let subtract = Effect { id: "pathfinder.subtract".into(), params: json!({}), visible: true };
+    pathfinder_and_compound_bake(&holds, blend.clone(), source.clone(), geometry.clone(), subtract.clone());
+
     let mut off = Node::group(NodeId(105), vec![Arc::new(blend.clone())]);
     off.appearance.effects.push(Effect { visible: false, ..subtract.clone() });
     assert!(!holds(&off));

@@ -372,9 +372,9 @@ fn pages_changed_elsewhere_are_noticed_with_a_utf16_description() {
 fn a_page_too_long_for_pdf_1_3_fails_before_the_flattening() {
     let doc = vectorcraft_doc::Document::new(40_000.5, 300.0);
     let p = json!({"compatibility": "1.3", "thumbnails": true, "preserveEditing": true, "flattener": {"balance": 500}});
-    let asked = std::cell::Cell::new(false);
+    let asked = std::sync::atomic::AtomicBool::new(false);
     let native = || {
-        asked.set(true);
+        asked.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(vec![])
     };
     let e = super::pdf::encode_carrying("document.exportPdf", &doc, &p, native, || Ok(None)).unwrap_err();
@@ -382,7 +382,7 @@ fn a_page_too_long_for_pdf_1_3_fails_before_the_flattening() {
         e.to_string().contains("PDF 1.3 files hold real numbers up to 32,767, and the page of artboard 1, 40001 pt long, needs larger ones"),
         "{e}"
     );
-    assert!(!asked.get(), "the editing data is not made");
+    assert!(!asked.load(std::sync::atomic::Ordering::Relaxed), "the editing data is not made");
 }
 
 /// Two artboards, a visible 30 × 20 pt rectangle outside them at (180, 100) and a hidden one.

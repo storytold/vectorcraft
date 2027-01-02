@@ -1010,7 +1010,6 @@ fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboar
 fn svg_prepares_padding_sources_together_before_one_at_a_time() {
     use craft_geom::{Affine, Rect, shapes};
     use serde_json::json;
-    use std::cell::Cell;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Effect, Node, NodeKind, Symbol, setup::Background};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_trim_inner_lobes};
@@ -1035,10 +1034,10 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
             place(110.0);
         }
         let far: Vec<_> = (0..8).map(|i| place(700.0 + 40.0 * f64::from(i))).collect();
-        let preparations = Cell::new(0);
+        let preparations = std::sync::atomic::AtomicUsize::new(0);
         // Stand in for a stroke outline that keeps its lobes while the last far instance is prepared.
         let flatten = |d: &Document, filters| {
-            preparations.set(preparations.get() + 1);
+            preparations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if far.last().is_some_and(|id| d.node(*id).is_some()) {
                 note_lobe_fallback();
             }
@@ -1049,7 +1048,7 @@ fn svg_prepares_padding_sources_together_before_one_at_a_time() {
         assert!(!out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "near={near}");
         // The document, the art over the artboard, the padding sources together, and with the
         // near instance each of the nine on its own.
-        assert_eq!(preparations.get(), if near { 12 } else { 3 }, "preparations, near={near}");
+        assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), if near { 12 } else { 3 }, "preparations, near={near}");
     }
 }
 
@@ -1181,14 +1180,14 @@ fn selected_svg_artboards_report_only_their_cut_brush_strokes() {
         assert_eq!(svg.warnings.iter().filter(|w| *w == STROKE_CUT).count(), count, "{params}");
     }
 
-    let preparations = std::cell::Cell::new(0);
+    let preparations = std::sync::atomic::AtomicUsize::new(0);
     let svg = encode_flattening(&doc, &json!({"artboard": 1}), false, LinkBase::default(), |_, _| {
-        preparations.set(preparations.get() + 1);
+        preparations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (None, LostImages::default(), Default::default())
     })
     .unwrap();
     assert!(!svg.warnings.iter().any(|w| w == STROKE_CUT));
-    assert_eq!(preparations.get(), 1);
+    assert_eq!(preparations.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[cfg(test)]

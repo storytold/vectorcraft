@@ -82,7 +82,7 @@ where
     let mut lost = LostImages::default();
     let mut blends_lost = false;
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
-    let write = || {
+    let mut write = || {
         // Raster effects are prepared for the whole document; the warnings cover the art over the
         // chosen artboards.
         let prepare = || super::export::counting_cuts_over(doc, &rects, hidden, || flatten(doc), flattener(kind));
