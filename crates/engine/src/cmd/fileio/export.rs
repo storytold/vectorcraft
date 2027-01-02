@@ -788,7 +788,7 @@ pub(super) fn piece_art(doc: &Document, tile: &Node) -> Option<Node> {
 
 /// [`drawn_definitions`], with the art of the brushes that strokes draw with. Without `with_brushes` the strokes draw
 /// with none. With `sizes` the art of a brush has the size at which the strokes draw it ([`BrushTiles`]).
-fn drawn_resources(art: &Document, with_brushes: bool, sizes: Option<BrushSizes<'_>>) -> DrawnResources {
+fn drawn_resources<'a>(art: &'a Document, with_brushes: bool, sizes: Option<BrushSizes<'a>>) -> DrawnResources {
     /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
     /// root of a symbol. The first of a name is the one drawn.
     fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
