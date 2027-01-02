@@ -426,7 +426,7 @@ fn resource_reference_art_in(node: &Arc<Node>, hidden: HiddenArtwork, keep_place
             if clip == Some(i) || (source && i == 0) {
                 return Some(child.clone());
             }
-            resource_reference_art_in(child, hidden, keep_places).or_else(|| keep_places.then(|| Arc::new(hidden_place(child.id))))
+            resource_reference_art_in(child, hidden, keep_places).or_else(|| keep_places.then(|| Arc::new(hidden_place(child))))
         })
         .collect();
     if kept.len() == children.len() && kept.iter().zip(children).all(|(a, b)| Arc::ptr_eq(a, b)) {
@@ -437,10 +437,14 @@ fn resource_reference_art_in(node: &Arc<Node>, hidden: HiddenArtwork, keep_place
     Some(Arc::new(copy))
 }
 
-/// The empty hidden group that stands in place of object `id`.
-fn hidden_place(id: NodeId) -> Node {
-    let mut empty = Node::group(id, vec![]);
+/// The empty hidden group that stands in place of `n`. It keeps the mark of a clipping path, so the group
+/// around it takes no other member for one.
+fn hidden_place(n: &Node) -> Node {
+    let mut empty = Node::group(n.id, vec![]);
     empty.visible = false;
+    if n.is_clipping_path() {
+        empty.set_clipping_path(true);
+    }
     empty
 }
 
@@ -453,7 +457,7 @@ fn without_hidden_clips(node: &Node) -> Option<Node> {
     let clip = node.clipping_path().filter(|clip| !clip.visible).and(node.clipping_path_index());
     let mut out: Option<Node> = None;
     for (i, child) in node.children()?.iter().enumerate() {
-        let changed = if clip == Some(i) { Some(hidden_place(child.id)) } else { without_hidden_clips(child) };
+        let changed = if clip == Some(i) { Some(hidden_place(child)) } else { without_hidden_clips(child) };
         if let Some(changed) = changed
             && let Some(slot) = out.get_or_insert_with(|| node.clone()).children_mut().and_then(|children| children.get_mut(i))
         {
@@ -2273,7 +2277,7 @@ fn a_file_placed_in_a_clipping_path_does_not_show() {
     use craft_geom::Affine;
     use vectorcraft_doc::{LinkInfo, PageBox, PlacedDocument};
 
-    for grouped in [false, true] {
+    for (grouped, visible) in [(false, true), (true, true), (false, false)] {
         let mut doc = Document::new(100.0, 100.0);
         let mut placed = |key: &str| {
             let file = PlacedDocument {
@@ -2292,12 +2296,13 @@ fn a_file_placed_in_a_clipping_path_does_not_show() {
         if grouped {
             clip = Node::group(doc.alloc_id(), vec![Arc::new(clip)]);
         }
+        clip.visible = visible;
         clip.set_clipping_path(true);
         // The marked object clips, although it is not the first.
         let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(member), Arc::new(clip)], clip: true });
         doc.insert(doc.default_layer(), 0, group).unwrap();
         let (_, files) = drawn_definitions(&shown_art(&doc, &[], HiddenArtwork::Omitted));
-        assert_eq!(files.into_iter().collect::<Vec<_>>(), ["member"], "in a group {grouped}");
+        assert_eq!(files.into_iter().collect::<Vec<_>>(), ["member"], "in a group {grouped}, visible {visible}");
     }
 }
 

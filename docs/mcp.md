@@ -25597,7 +25597,8 @@ Batch exports (#1935):
   count. The whole clip counts when the clipping path has a fill or stroke or is one of the objects, or when
   the group or layer has effects, fills or strokes of its own. With `selection: "each"`, rows that apply clips skip
   objects their clips hide. DXF, DWG, WMF, PICT and CMX rows write clipped objects whole, so they still write a file
-  for each of those objects. Other exports that apply clips fail when clips hide every object. A text export still
+  for each of those objects. An object that gets no file adds no warning about its measured size or its stroke outlines.
+  Other exports that apply clips fail when clips hide every object. A text export still
   writes the type. Export Selection to DXF, DWG, WMF, PICT and CMX measures clipped objects whole.
   An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
