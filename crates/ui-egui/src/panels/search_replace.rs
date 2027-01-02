@@ -2087,6 +2087,7 @@ mod tests {
         // icon row is asserted.
         for (width, lang, caption) in [
             (PANEL_MIN_WIDTH, "en", Some(false)),
+            (260.0, "en", Some(true)),
             (700.0, "en", Some(true)),
             (PANEL_MIN_WIDTH, "fr", Some(false)),
             (260.0, "fr", Some(false)),
@@ -2104,16 +2105,25 @@ mod tests {
             panel.frame();
             let mut icons = Vec::new();
             for name in ["Search in Document", "Search in Artboard", "Search in Selection"] {
-                icons.extend(panel.rects(name));
+                icons.extend(panel.rects(crate::i18n::tr(ui_lang, name)));
             }
-            let captions = panel.rects("Search in:");
+            let captions = panel.rects(crate::i18n::tr(ui_lang, "Search in:"));
             crate::i18n::set_current(crate::i18n::Lang::EN);
             assert_eq!(icons.len(), 3, "three scope icons at {width} pt {lang}: {icons:?}");
             for icon in &icons {
                 assert!((icon.center().y - icons[0].center().y).abs() < 1.5, "the scope icons share one row at {width} pt {lang}: {icons:?}");
             }
             match caption {
-                Some(true) => assert!(captions.len() >= 2, "the caption cell is shown at {width} pt {lang}: {captions:?}"),
+                Some(true) => {
+                    assert!(captions.len() >= 2, "the caption cell is shown at {width} pt {lang}: {captions:?}");
+                    for cap in &captions {
+                        assert!(
+                            (cap.center().y - icons[0].center().y).abs() < 1.5,
+                            "the caption cell shares the icons' row at {width} pt {lang}: cap={cap:?} icon={:?}",
+                            icons[0]
+                        );
+                    }
+                }
                 Some(false) => assert_eq!(captions.len(), 1, "only the picker keeps its name at {width} pt {lang}: {captions:?}"),
                 None => {}
             }
