@@ -1272,6 +1272,30 @@ fn targeting_a_compound_member_during_a_drag_starts_a_new_step() {
     assert_eq!(undo_len(&app), history + 2);
 }
 
+/// The control goes away after the drag went on with another object: what it previewed there is committed too.
+#[test]
+fn a_drag_that_moved_to_another_object_is_committed_when_its_control_goes_away() {
+    let mut app = app();
+    let (compound, members) = compound_members(&mut app, "object.compoundShape.make");
+    for (id, depth) in [(compound, 50.0), (members[0], 60.0)] {
+        app.run("effect.apply", json!({"ids": [id], "effect": "threeD.extrude", "item": null, "params": {"depth": depth}})).unwrap();
+    }
+    app.run("select.set", json!({"ids": [members[0]]})).unwrap();
+    let history = undo_len(&app);
+    begin(&mut app, GESTURE);
+    update(&mut app, GESTURE, &[("depth", json!(90.0))]);
+    app.session.active_mut().unwrap().selection.target = Some(vectorcraft_doc::NodeId(members[0]));
+    update(&mut app, GESTURE, &[("depth", json!(70.0))]);
+    assert!(app.session.in_interaction());
+    super::end_removed(&mut app, &[GestureId::new(2)]);
+    assert!(app.session.in_interaction(), "the control of another gesture");
+    super::end_removed(&mut app, &[GESTURE]);
+    assert!(!app.session.in_interaction());
+    assert_eq!(undo_len(&app), history + 2);
+    let depth = |id| app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params["depth"].as_f64();
+    assert_eq!((depth(compound), depth(members[0])), (Some(90.0), Some(70.0)));
+}
+
 #[test]
 fn a_light_drag_keeps_the_objects_whose_lights_matched_when_it_started() {
     let mut app = app();

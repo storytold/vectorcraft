@@ -2705,36 +2705,6 @@ fn pdf_writes_sublayers_when_rasterizing_a_clipping_layers_stroke() {
     assert_eq!(sublayers, [(Some("Visible sublayer"), true, true), (Some("Hidden sublayer"), false, true)]);
 }
 
-/// The image of the shadow of a layer with Knockout Group on leaves its sublayers, a hidden one too, as
-/// layers of the PDF.
-#[test]
-fn pdf_writes_the_sublayers_of_a_knockout_layer_with_a_shadow() {
-    let mut d = Document::new(200.0, 200.0);
-    let mut layer = Node::layer(d.alloc_id(), "Main", vectorcraft_doc::LayerColor::Preset(0));
-    for (name, visible, x) in [("Visible sublayer", true, 60.0), ("Hidden sublayer", false, 100.0)] {
-        let mut sub = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
-        sub.visible = visible;
-        let art = rect(&mut d, Rect::new(x, 60.0, x + 20.0, 80.0), Color::BLACK);
-        sub.children_mut().unwrap().push(Arc::new(art));
-        layer.children_mut().unwrap().push(Arc::new(sub));
-    }
-    layer.knockout = vectorcraft_doc::Knockout::On;
-    let layer = with(layer, shadow());
-    d.layers = vec![Arc::new(layer)];
-
-    let mut opts = vectorcraft_pdf::PdfOptions::default();
-    opts.settings.create_layers = true;
-    opts.settings.compression.compress_text = false;
-    let pdf = crate::cmd::rasterfx::export_pdf(&d, &opts).unwrap();
-    // An import puts all art of a knockout group on one layer, so this reads the marks in the content of the
-    // file.
-    let text = String::from_utf8_lossy(&pdf);
-    for (i, name) in ["Main", "Visible sublayer", "Hidden sublayer"].into_iter().enumerate() {
-        assert!(text.contains(&format!("/OC /VCoc{i} BDC ")), "{name} has content");
-    }
-    assert!(!text.contains("/OC /VCoc3 BDC "), "no other layer");
-}
-
 /// An object that only gives a clip group its region, such as a nested clip group, paints nothing, so
 /// raster effects in it make no image, whose frame would become the region.
 #[test]

@@ -193,6 +193,19 @@ fn non_strict_imports_leave_read_only_globals_alone() {
     assert_eq!(text(importer.run("import lib.*;\n[a, b].join()")), "1,3");
 }
 
+/// A call that ends before its first statement leaves the caller the fuel it gave. Here the realm gets the globals of
+/// another language version at the call and its global object takes no new property.
+#[test]
+fn a_call_that_cannot_begin_leaves_the_callers_fuel() {
+    let source = "export spin;\nfunction spin() {}\nObject.preventExtensions(this);";
+    let (library, _importer) = linked_with(Options { es2015: false, ..options() }, source);
+    let mut library = library.borrow_mut();
+    assert_eq!(library.exported("spin"), Some(Exported::Function));
+    library.set_es2015(true);
+    library.start_call("spin", vec![], 1234, 0).unwrap_err();
+    assert_eq!(library.fuel_left(), 1234);
+}
+
 /// The run's fuel is the caller's: what a call uses is gone from it, and a call that uses it up ends
 /// the run.
 #[test]

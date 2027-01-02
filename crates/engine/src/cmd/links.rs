@@ -1494,7 +1494,7 @@ pub(super) enum OutputArt<'a> {
     },
     AllWithReadableLinks(&'a SvgLinkChecks),
     /// Visible art for print, with the notes from the linked raster reads.
-    Print(&'a RefCell<ProfileNotes>),
+    Print(&'a RefCell<ImageNotes>),
     /// All the art but the placed documents whose keys are not given.
     Placed(&'a std::collections::HashSet<String>),
 }
@@ -1510,6 +1510,21 @@ impl OutputArt<'_> {
             Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) => true,
             Self::Print(_) => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
             Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
+        }
+    }
+
+    /// How many notes of images [`Self::Print`] has so far.
+    pub(super) fn image_notes(self) -> usize {
+        if let Self::Print(notes) = self { notes.borrow().0.len() } else { 0 }
+    }
+
+    /// Notes that the images of the notes after the first `before` ([`Self::image_notes`]) are in the placed
+    /// file with the key `file`, or in one that it places.
+    pub(super) fn notes_are_in_file(self, before: usize, file: &str) {
+        if let Self::Print(notes) = self {
+            for note in notes.borrow_mut().0.iter_mut().skip(before) {
+                note.placed_in.get_or_insert_with(|| file.to_owned());
+            }
         }
     }
 
@@ -1784,19 +1799,12 @@ pub(super) fn output_linked_images_with_cache<'a>(
             let blobs = recovered_blobs(doc, &mut recovered, &held);
             // SVG hrefs for the exported document can follow a readable source independently
             // of the verified pixels used for output.
-            let mut printed = match art {
-                OutputArt::Print(notes) => Some(notes.borrow_mut()),
-                _ => None,
-            };
-            use_raster_sources(
-                doc,
-                (&recovered, &included),
-                base,
-                (&svg_candidates, svg_checks),
-                verify_primary,
-                decoded,
-                printed.as_deref_mut().unwrap_or(&mut notes),
-            );
+            let mut found = ImageNotes::default();
+            use_raster_sources(doc, (&recovered, &included), base, (&svg_candidates, svg_checks), verify_primary, decoded, &mut found);
+            match art {
+                OutputArt::Print(printed) => printed.borrow_mut().0.append(&mut found.0),
+                _ => found.0.into_iter().for_each(|n| notes.add(&n.path, n.note)),
+            }
             let update_masks = !recovered.is_empty();
             for recovered in recovered.into_values() {
                 if recovered.unread {
@@ -1895,10 +1903,44 @@ struct RecoveredImage {
 }
 
 impl RecoveredImage {
-    fn report_color(&self, notes: &mut ProfileNotes, included: bool, loss: Option<&str>) {
-        if included && let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
-            notes.add(&self.link.path, note);
+    /// Adds to `notes` what the file leaves off of an image, whose id is `image` ([`ImageNotes`]).
+    fn report_color(&self, notes: &mut ImageNotes, image: Option<NodeId>, loss: Option<&str>) {
+        if let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
+            notes.0.push(ImageNote { image, placed_in: None, path: self.link.path.clone(), note });
         }
+    }
+}
+
+/// What the linked file at `path` leaves off of an image that shows it.
+#[derive(Clone, Debug)]
+struct ImageNote {
+    /// The image's id in the document or in the placed file that holds it. The strokes of a brush draw the
+    /// images in its art under the ids that they have there. It is `None` for an image without an id.
+    image: Option<NodeId>,
+    /// The key of the placed file that holds the image, whose objects have ids of its own. For a file placed in
+    /// another one it is the key that it has there.
+    placed_in: Option<String>,
+    path: String,
+    note: String,
+}
+
+/// The color notes of linked files for each image that shows one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImageNotes(Vec<ImageNote>);
+
+impl ImageNotes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The warnings for the images that `prints` takes, by the key of the placed file that holds them and
+    /// their id, and for those without an id, each file once ([`ProfileNotes::warnings`]).
+    pub(crate) fn warnings(&self, prints: impl Fn(Option<&str>, NodeId) -> bool) -> Vec<String> {
+        let mut notes = ProfileNotes::default();
+        for n in self.0.iter().filter(|n| n.image.is_none_or(|id| prints(n.placed_in.as_deref(), id))) {
+            notes.add(&n.path, n.note.clone());
+        }
+        notes.warnings()
     }
 }
 
@@ -2006,8 +2048,9 @@ fn use_raster_sources(
     (svg_candidates, svg_checks): (&SvgHrefCandidates, Option<&SvgLinkChecks>),
     verify_primary: bool,
     decoded: &mut OutputImageCache,
-    refused: &mut ProfileNotes,
+    refused: &mut ImageNotes,
 ) {
+    let own_id = |n: &Node| (n.id.0 != 0).then_some(n.id);
     let pick = |n: &Node| {
         matches!(&n.kind, NodeKind::Image(im) if im.link.as_ref().is_some_and(|link|
             sources.contains_key(&(im.key.clone(), link.pixels.clone())) || svg_candidates.contains_key(&n.id)))
@@ -2096,14 +2139,18 @@ fn use_raster_sources(
         im.key.clone_from(&source.image.key);
         // Only a source never read has its colors here.
         let Some(colors) = colors.get(&key) else {
-            source.report_color(refused, included.contains(&n.id), None);
+            if included.contains(&n.id) {
+                source.report_color(refused, own_id(n), None);
+            }
             return (out, ClipTo::Keep);
         };
         let img = &source.image;
         // A hidden image takes the pixels too, but its color is not missing from a print.
         let mut settle = |out: &mut Node| {
             let loss = colors.settle(out, awaits_file_color(n));
-            source.report_color(refused, included.contains(&n.id), loss);
+            if included.contains(&n.id) {
+                source.report_color(refused, own_id(n), loss);
+            }
         };
         if n.is_distorted_image() {
             let link = im.link.clone();

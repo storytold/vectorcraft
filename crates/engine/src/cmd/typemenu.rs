@@ -421,13 +421,11 @@ fn change_case(s: &mut Session, p: &Value) -> Result<Value> {
                     f.runs.iter().filter(|r| r.inline.is_none()).for_each(|r| before.push_str(&r.text));
                 }
             }
-            let (a, b) = range.bytes(t);
             // An offset inside a character would change that character only in part.
-            let text: String = t.runs.iter().map(|r| r.text.as_str()).collect();
-            if !text.is_char_boundary(a) || !text.is_char_boundary(b) {
+            if range.splits_character(t) {
                 return Err(bad(C, "`start` and `end` must not fall inside a character"));
             }
-            Some((a, b))
+            Some(range.bytes(t))
         }
     };
     // The first call reads `before`, which only sets the state.

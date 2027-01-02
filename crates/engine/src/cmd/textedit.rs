@@ -1926,6 +1926,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
         change.localize(&t, C)?;
         paints.check_place(&t, C)?;
         let (a, b) = if story { (0, edit::runs_len(&t.runs)) } else { range_of(p, edit::runs_len(&t.runs), C)? };
+        // An offset inside a character is the start of that character, as where the runs are split.
+        let (a, b) = (edit::floor_run_char(&t.runs, a), edit::floor_run_char(&t.runs, b));
         parts.push((f, change, a, b));
     }
     // Type with no transform: the sizes are limited and stay in points.

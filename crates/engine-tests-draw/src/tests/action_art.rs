@@ -182,6 +182,59 @@ fn steps_that_name_new_art_in_their_own_params_play_on_the_art_of_the_run() {
     assert_eq!(bounds(&play, new).x0, bounds(&s, newest(&s)).x0);
 }
 
+/// A step on the whole of the selected type plays on the type that the action made, also when other type is selected
+/// then. When the action made none, it plays on the selected type.
+#[test]
+fn a_style_for_selected_new_type_plays_on_the_type_of_the_run() {
+    let create = |s: &mut Session, text: &str| {
+        let made = s.execute("text.create", &json!({"x": 20, "y": 200, "text": text, "size": 12})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    // The selection is set directly, as no step records how the type came to be selected.
+    let pick = |s: &mut Session, id: NodeId| s.doc_mut().unwrap().selection.objects = vec![id];
+    let size = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => t.runs[0].style.size,
+        _ => panic!("not type"),
+    };
+    let style = |s: &mut Session| s.execute("text.setRangeStyle", &json!({"typeSelection": true, "size": 30})).map(drop).unwrap();
+
+    let (mut s, _) = seeded();
+    let old = create(&mut s, "Before");
+    let on_old = recorded(&mut s, |s| {
+        pick(s, old);
+        style(s);
+    });
+    let mut made = None;
+    let on_new = recorded(&mut s, |s| {
+        let new = create(s, "Title");
+        pick(s, new);
+        style(s);
+        made = Some(new);
+    });
+    assert_eq!(on_old, [("text.setRangeStyle".to_string(), json!({"typeSelection": true, "size": 30}))]);
+    let step = &on_new[picking(&on_new)].1;
+    assert_eq!(step["selectedText"], json!({"ids": [made.unwrap().0]}), "{step}");
+
+    let (mut play, _) = other_document();
+    let other = create(&mut play, "Other");
+    let mut steps = on_new.clone();
+    steps.insert(picking(&on_new), ("select.set".into(), json!({"ids": [other.0]})));
+    let again = recorded(&mut play, |s| {
+        s.replay("command.batch", &batch(&steps)).unwrap();
+    });
+    // The action, and the one recorded while it plays.
+    let first = newest(&play);
+    assert_ne!(first, other);
+    assert_eq!((size(&play, first), size(&play, other)), (30.0, 12.0), "the new type changes");
+    play.replay("command.batch", &batch(&again)).unwrap();
+    let second = newest(&play);
+    assert_ne!(second, first);
+    assert_eq!((size(&play, second), size(&play, other)), (30.0, 12.0), "the new type of the second action changes");
+    pick(&mut play, other);
+    play.replay("command.batch", &batch(&on_old)).unwrap();
+    assert_eq!(size(&play, other), 30.0, "the selected type changes");
+}
+
 /// The path whose edge a neighbor lies on is the one of the run too, so the neighbor follows the curve that bends.
 #[test]
 fn a_neighbor_on_the_edge_of_new_art_follows_the_edge_of_the_run() {
@@ -466,6 +519,58 @@ fn play_step_by_step(s: &mut Session, steps: &[(String, Value)]) -> Result<()> {
         art = s.take_action_art().expect("the batch gives the art back");
     }
     Ok(())
+}
+
+/// An action recorded while another one plays step by step plays on the type that it makes itself, also when other
+/// type is selected then. One recorded after the type was made leaves the type to the selection.
+#[test]
+fn a_step_by_step_playback_is_recorded_with_its_selected_new_type() {
+    let create = |s: &mut Session, text: &str| {
+        let made = s.execute("text.create", &json!({"x": 20, "y": 200, "text": text, "size": 12})).unwrap();
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let look = |s: &Session, id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        vectorcraft_doc::NodeKind::Text(t) => (t.plain_text(), t.runs[0].style.size),
+        _ => panic!("not type"),
+    };
+    let (mut s, _) = seeded();
+    let styled = recorded(&mut s, |s| {
+        let new = create(s, "Title");
+        s.doc_mut().unwrap().selection.objects = vec![new];
+        s.execute("text.setRangeStyle", &json!({"typeSelection": true, "size": 30})).unwrap();
+    });
+    let at = picking(&styled);
+    let style = styled[at].clone();
+    let (new, reference) = (&style.1["selectedText"]["ids"][0], &style.1[PICKED_ART]["/selectedText/ids/0"]);
+    assert!(new.is_u64() && reference.is_string(), "{style:?}");
+    let letters = json!({"case": "upper", "selectedText": {"id": new, "start": 1, "end": 3}, (PICKED_ART): {"/selectedText/id": reference}});
+    let case = ("type.changeCase".to_string(), letters);
+
+    for (step, text, size) in [(style, "Title", 30.0), (case, "TITle", 12.0)] {
+        let (mut play, _) = other_document();
+        let other = create(&mut play, "Other");
+        let mut steps = styled[..at].to_vec();
+        steps.extend([("select.set".to_string(), json!({"ids": [other.0]})), step.clone()]);
+        let again = recorded(&mut play, |s| play_step_by_step(s, &steps).unwrap());
+        let first = newest(&play);
+        play.replay("command.batch", &batch(&again)).unwrap();
+        let second = newest(&play);
+        assert!(first != other && second != first, "{}: each playback makes type", step.0);
+        for (id, run) in [(first, "the action"), (second, "the one recorded from it")] {
+            assert_eq!(look(&play, id), (text.to_string(), size), "{}: {run}", step.0);
+        }
+        assert_eq!(look(&play, other), ("Other".to_string(), 12.0), "{}: the selected type stays", step.0);
+
+        let (mut late, _) = other_document();
+        late.set_action_art(ActionArt::default());
+        late.replay("command.batch", &batch(&styled[..at])).unwrap();
+        let rest = recorded(&mut late, |s| {
+            s.replay("command.batch", &batch(std::slice::from_ref(&step))).unwrap();
+        });
+        let kept = &batch(&rest)["commands"][0]["params"];
+        assert_eq!((kept.get("selectedText"), kept.get(PICKED_ART)), (None, None), "{}: {kept}", step.0);
+        assert_eq!(kept["typeSelection"], true, "{}: {kept}", step.0);
+    }
 }
 
 /// After an Undo, new art gets the ids of the art undone. A step that names the undone art does not

@@ -43,6 +43,49 @@ fn image_sizes(d: &Document) -> Vec<(u32, u32)> {
     sizes
 }
 
+/// The image of the shadow of a layer with Knockout Group on leaves its sublayers, a hidden one too, as
+/// layers of the PDF: each holds its own art, and the hidden one is off.
+#[test]
+fn pdf_writes_the_sublayers_of_a_knockout_layer_with_a_shadow() {
+    let mut d = Document::new(200.0, 200.0);
+    let mut layer = Node::layer(d.alloc_id(), "Main", vectorcraft_doc::LayerColor::Preset(0));
+    for (name, visible, x) in [("Visible sublayer", true, 60.0), ("Hidden sublayer", false, 100.0)] {
+        let mut sub = Node::layer(d.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        sub.visible = visible;
+        let art = rect(&mut d, Rect::new(x, 60.0, x + 20.0, 80.0), Color::BLACK);
+        sub.children_mut().unwrap().push(Arc::new(art));
+        layer.children_mut().unwrap().push(Arc::new(sub));
+    }
+    layer.knockout = Knockout::On;
+    let layer = with(layer, shadow());
+    d.layers = vec![Arc::new(layer)];
+
+    let mut opts = vectorcraft_pdf::PdfOptions::default();
+    opts.settings.create_layers = true;
+    opts.settings.compression.compress_text = false;
+    let pdf = crate::export_pdf(&d, &opts).unwrap();
+    // An import puts all art of a knockout group on one layer, so this reads the marks in the content of the
+    // file.
+    let text = String::from_utf8_lossy(&pdf);
+    for (i, name) in ["Main", "Visible sublayer", "Hidden sublayer"].into_iter().enumerate() {
+        assert!(text.contains(&format!("/OC /VCoc{i} BDC ")), "{name} has content");
+    }
+    assert!(!text.contains("/OC /VCoc3 BDC "), "no other layer");
+
+    // The black at the middle of each sublayer's rectangle, as a reader shows the file.
+    let black = |bytes: &[u8]| {
+        let shown = vectorcraft_pdf::import_with_report(bytes, &vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() }).unwrap();
+        let img = render(&shown.document);
+        [70, 110].map(|x| img.pixel(x, 70) == [0, 0, 0, 255])
+    };
+    assert_eq!(black(&pdf), [true, false], "the hidden sublayer is off");
+    let off = pdf.windows(5).position(|w| w == b"/OFF[").expect("the list of the layers that are off");
+    let end = off + pdf[off..].iter().position(|b| *b == b']').unwrap();
+    let mut all_on = pdf.clone();
+    all_on[off..=end].fill(b' ');
+    assert_eq!(black(&all_on), [true, true], "the hidden sublayer holds its rectangle");
+}
+
 /// The raster effects of a fill that paints nothing (hidden, or without paint) make no image: the
 /// art stays vector, as it does without them.
 #[test]

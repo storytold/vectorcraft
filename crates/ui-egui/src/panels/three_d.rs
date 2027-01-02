@@ -395,7 +395,8 @@ fn run_steps(app: &mut VectorcraftApp, steps: &[Value]) -> Result<(), String> {
 /// gesture runs (`Live::Dragging`) and commits them as one undo step when it ends. Settings
 /// changed earlier in the same gesture are sent again with them, to the objects the gesture
 /// started with, since each preview starts again from the document as it was before the gesture.
-/// When the subjects change, commits the preview before starting a new gesture.
+/// When the subjects change, commits the preview before starting a new one, which the control's
+/// gesture goes on with.
 pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase: Live) {
     let dragging = matches!(phase, Live::Dragging);
     if changed.is_empty() {
@@ -406,7 +407,10 @@ pub(crate) fn send(app: &mut VectorcraftApp, changed: Map<String, Value>, phase:
         return;
     }
     if selection_moved(app) {
+        let gesture = app.three_d.gesture.filter(|_| dragging);
         finish(app);
+        // The drag goes on, and `end_removed` commits what it previews from here when its control goes away.
+        app.three_d.gesture = gesture;
     }
     let held = app.three_d.plan.take().unwrap_or_else(|| plan(app));
     let mut pending = std::mem::take(&mut app.three_d.pending);

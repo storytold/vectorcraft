@@ -65,7 +65,7 @@ pub use lookup::{
 use map::builder_roots;
 pub use map::{
     BuilderMap, HATCH, HIGHLIGHT_RED, Hit, MergeGeometry, MergeInput, Rest, Touched, gap_search_limited, gap_searches, hatch, maps_built,
-    merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots, tolerance_steps,
+    merge_geometry, merge_inputs, merges_computed, sample_polyline, sorted_roots, steps_are_coarse, tolerance_steps,
 };
 pub use merge::{MergeHow, MergeParts, PreparedMerge, merge_parts};
 use merge::{MergeJob, PendingMerge};

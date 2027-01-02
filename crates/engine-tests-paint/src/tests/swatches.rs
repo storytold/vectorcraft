@@ -14,6 +14,37 @@ fn grouped_swatch(s: &mut Session, group: &str, name: &str, color: Color) {
     assert_eq!(run(s, "swatch.new", json!({"name": name, "color": color, "global": true, "group": group}))["name"], name);
 }
 
+/// A fill that loses the link to its gradient swatch and, in the same step, those of its stops is one changed paint.
+#[test]
+fn a_gradient_that_loses_its_own_link_and_its_stops_counts_once() {
+    let ramp = json!({"stops": [{"offset": 0, "swatch": "Ink"}, {"offset": 1, "color": "#ffffff"}]});
+    for (command, params, count) in [
+        ("swatch.delete", json!({"names": ["Ink", "Ramp"]}), "unlinked"),
+        ("swatch.editGroup", json!({"group": "Pair", "colors": [null, null, "#123456"]}), "relinked"),
+    ] {
+        let mut s = session();
+        run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true}));
+        run(&mut s, "swatch.new", json!({"name": "Ramp", "gradient": ramp}));
+        run(&mut s, "swatch.new", json!({"name": "Kept", "color": "#123456"}));
+        // New Swatch puts no gradient into a color group, and an opened file can have one there.
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let first = d.swatches.len() - 3;
+        let swatches = d.swatches.split_off(first);
+        assert!(swatches.iter().map(|w| w.name.as_str()).eq(["Ink", "Ramp", "Kept"]), "{command}: {swatches:?}");
+        d.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Pair".into(), swatches });
+        let id = rect(&mut s);
+        run(&mut s, "paint.setFill", json!({"swatch": "Ramp", "ids": [id.0]}));
+        let links = |s: &Session| {
+            let Paint::Gradient(g) = doc(s).node(id).unwrap().appearance.fill_paint() else { panic!("{command}: not a gradient") };
+            (g.swatch.clone(), g.gradient.stops[0].swatch.clone())
+        };
+        assert_eq!(links(&s), (Some("Ramp".into()), Some("Ink".into())), "{command}: linked at first");
+        let r = run(&mut s, command, params);
+        assert_eq!(r[count], 1, "{command}: {r}");
+        assert_eq!(links(&s), (None, None), "{command}");
+    }
+}
+
 #[test]
 fn document_color_mode_converts_grouped_swatches() {
     let mut s = session();
