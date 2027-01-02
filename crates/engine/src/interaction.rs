@@ -768,6 +768,8 @@ pub struct UndoScope {
     pub(crate) journal: usize,
     /// Number of identity edits already committed in a joined group.
     pub(crate) swatch_edits: usize,
+    /// Number of watched effects already replaced in a joined group ([`crate::HistoryEntry::replaced_effects`]).
+    pub(crate) replaced_effects: usize,
     /// When the document's undo group was open already: the document, its selection and the document
     /// that the group's undo step keeps, as they were when the scope began; `None` when the scope
     /// opened the group.

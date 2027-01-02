@@ -1029,6 +1029,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
+    turned.replaced_effects.clone_from(&e.replaced_effects);
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;
@@ -1071,6 +1072,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
+    s.end_effect_watches(&e.replaced_effects);
     s.script_style_trail.relinked = true;
     Ok(json!({ "undone": label, "name": name }))
 }
@@ -1116,6 +1118,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
+    turned.replaced_effects = e.replaced_effects;
     turned.appearance_item = restored_item.as_ref().map(|_| appearance_item);
     let paints = e.color_mode_paints.clone();
     turned.color_mode_paints = e.color_mode_paints;

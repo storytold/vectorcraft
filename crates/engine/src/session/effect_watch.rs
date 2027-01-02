@@ -99,9 +99,19 @@ impl Session {
         self.watched_effects.retain(|_, watch| keep(*watch));
     }
 
-    /// Stops watching the effects at `slots`, which were replaced. Canceling an open undo group of their
-    /// document watches them again.
+    /// Stops watching the effects at `slots`, which the newest undo step of their document replaced.
     pub(crate) fn unwatch_effects(&mut self, slots: &[EffectSlot]) {
+        self.end_effect_watches(slots);
+        for slot in slots {
+            let step = self.docs.iter_mut().find(|st| st.uid == slot.0).and_then(|st| st.history.undo.last_mut());
+            if let Some(step) = step {
+                step.replaced_effects.push(*slot);
+            }
+        }
+    }
+
+    /// Stops watching the effects at `slots`. Canceling an open undo group of their document watches them again.
+    pub(crate) fn end_effect_watches(&mut self, slots: &[EffectSlot]) {
         for slot in slots {
             let before = self.watched_effects.remove(slot);
             self.keep_for_cancel(*slot, before);

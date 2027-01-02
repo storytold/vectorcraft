@@ -82,6 +82,9 @@ pub struct HistoryEntry {
     pub(crate) appearance_item_changed: bool,
     /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
     pub(crate) appearance_item_remaps: u64,
+    /// The places where the step put another effect, or none, in the place of a watched one, once for each time.
+    /// Undo of the step ends the watches there ([`Session::effect_watch`]).
+    pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// What Transform Again repeated on this step's `doc` side: put back by Undo and Redo while
     /// General › Transform Again Follows Undo History is on.
     pub(crate) transform_again: TransformAgain,
@@ -293,6 +296,7 @@ impl Clone for HistoryEntry {
             appearance_item: self.appearance_item.clone(),
             appearance_item_changed: self.appearance_item_changed,
             appearance_item_remaps: self.appearance_item_remaps,
+            replaced_effects: self.replaced_effects.clone(),
             transform_again: self.transform_again.clone(),
         }
     }
@@ -653,6 +657,7 @@ impl HistoryEntry {
             appearance_item: None,
             appearance_item_changed: false,
             appearance_item_remaps: 0,
+            replaced_effects: vec![],
             transform_again: TransformAgain::default(),
         }
     }
@@ -734,6 +739,7 @@ impl HistoryEntry {
             appearance_item: None,
             appearance_item_changed: false,
             appearance_item_remaps: 0,
+            replaced_effects: vec![],
             transform_again: TransformAgain::default(),
         }
     }
