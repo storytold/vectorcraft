@@ -1293,20 +1293,21 @@ fn action_studio_links_a_batch_by_the_anchors_it_selects() {
     }
 }
 
-/// After `select.all`, also one that a saved selection brings back, an addition of no anchors takes the stroke out of a
-/// selection that has other objects, so a move of those does not run on the stroke.
+/// After `select.all`, also one that a saved selection brings back, and after a step that selects the shape it makes, an
+/// addition of no anchors takes the stroke out of a selection that has other objects, so a move of those does not run
+/// on the stroke.
 #[test]
-fn action_studio_does_not_link_a_batch_that_leaves_only_other_objects_of_select_all() {
-    for saves in [false, true] {
-        let (mut s, seed) = seeded(true);
+fn action_studio_does_not_link_a_batch_that_leaves_only_other_objects_selected() {
+    let all = json!({"command": "select.all", "params": {}});
+    let save = json!({"command": "select.save", "params": {"name": "Everything"}});
+    let recall = json!({"command": "select.recall", "params": {"name": "Everything"}});
+    let none = json!({"command": "select.none", "params": {}});
+    let shape = json!({"command": "shape.rectangle", "params": {"x": 300, "y": 300, "width": 40, "height": 30}});
+    for mut steps in [vec![all.clone()], vec![all, save, recall], vec![none, shape]] {
+        let (mut s, _) = seeded(true);
         s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
         stroke_with(&mut s, "blobBrush", false, 100.0);
         let stroke = newest(&s);
-        let mut steps = vec![json!({"command": "select.all", "params": {}})];
-        if saves {
-            steps.push(json!({"command": "select.save", "params": {"name": "Everything"}}));
-            steps.push(json!({"command": "select.recall", "params": {"name": "Everything"}}));
-        }
         steps.extend([
             json!({"command": "select.add", "params": {"ids": [stroke.0]}}),
             json!({"command": "select.anchors", "params": {"id": stroke.0, "anchors": [], "mode": "add"}}),
@@ -1314,7 +1315,7 @@ fn action_studio_does_not_link_a_batch_that_leaves_only_other_objects_of_select_
         ]);
         s.execute("command.batch", &json!({"commands": steps})).unwrap();
         let selection = &s.doc().unwrap().selection;
-        assert_eq!((selection.contains(stroke), selection.contains(seed)), (false, true), "{steps:?}");
+        assert_eq!((selection.contains(stroke), selection.objects.is_empty()), (false, false), "{steps:?}");
         let live = &s.doc().unwrap().action_studio;
         assert_eq!(live.nodes.len(), 2, "{steps:?}");
         assert_eq!(live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke, None, "{steps:?}");

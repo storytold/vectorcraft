@@ -368,8 +368,9 @@ struct StrokeSelection {
     segments: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
     /// Whether it may have objects that `objects` leaves out.
     unlisted: bool,
-    /// Whether `select.all` made it, so that an object that a step adds is not its only one.
-    all: bool,
+    /// Whether an object that a step adds is not its only one: after a `select.all`, and after a step that named no
+    /// object ran while none was selected here, as a command that selects what it makes.
+    others: bool,
 }
 
 impl StrokeSelection {
@@ -579,7 +580,8 @@ impl StrokeSelectionSnapshot {
     /// does. All the anchors of an object selected whole are selected, when nothing else is selected or, for a toggle,
     /// when the object is in a group. Paths and groups are known here as they were before the batch. An object that a
     /// step made stays selected whole. Where the selection may have objects that are not listed, an addition takes the
-    /// object as the only one, so that it stays selected also when `refs` is empty. After a `select.all` it does not.
+    /// object as the only one, so that it stays selected also when `refs` is empty, unless the
+    /// selection has others ([`StrokeSelection::others`]).
     fn pick_anchors(&self, selection: &mut StrokeSelection, id: NodeId, refs: &BTreeSet<AnchorRef>, toggle: bool) {
         let own = selection.objects.contains(&id) && !selection.is_partial(id);
         let doc = self.doc.as_deref();
@@ -587,7 +589,7 @@ impl StrokeSelectionSnapshot {
         if own && node.is_none() {
             return;
         }
-        let others = selection.objects.len() > 1 || selection.all || (toggle && selection.unlisted);
+        let others = selection.objects.len() > 1 || selection.others || (toggle && selection.unlisted);
         let alone = selection.anchors.is_empty() && !others;
         let in_group = || {
             let holder = doc.and_then(|d| d.ancestry(id)).and_then(|holders| holders.len().checked_sub(2).map(|at| holders[at]));
@@ -658,6 +660,7 @@ impl StrokeSelectionSnapshot {
                 // It may have selected what it made, such as a copy.
                 pick.edited = true;
                 pick.selection.unlisted = true;
+                pick.selection.others |= pick.selection.objects.is_empty() && named_ids(params).is_none();
             }
             runs_on_stroke
         })
@@ -675,8 +678,8 @@ impl StrokeSelectionSnapshot {
             ("select.save", _) => {
                 if let Some(name) = params["name"].as_str().and_then(SavedSelection::clean_name) {
                     // Only the objects are saved, not their selected anchors.
-                    let StrokeSelection { objects, unlisted, all, .. } = &pick.selection;
-                    let saved = StrokeSelection { objects: objects.clone(), unlisted: *unlisted, all: *all, ..StrokeSelection::default() };
+                    let StrokeSelection { objects, unlisted, others, .. } = &pick.selection;
+                    let saved = StrokeSelection { objects: objects.clone(), unlisted: *unlisted, others: *others, ..StrokeSelection::default() };
                     pick.saved.insert(name, saved);
                 }
                 return false;
@@ -688,7 +691,7 @@ impl StrokeSelectionSnapshot {
             }
             _ if replaces_selection(command, params) => {
                 let all = command == "select.all";
-                pick.replace(StrokeSelection { unlisted: all, all, ..StrokeSelection::default() });
+                pick.replace(StrokeSelection { unlisted: all, others: all, ..StrokeSelection::default() });
             }
             ("select.toggle", Some(ids)) => {
                 // Each selected one leaves the selection, in the order given.
