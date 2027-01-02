@@ -181,10 +181,9 @@ enum TargetEdit {
     Transform,
 }
 
-/// Whether the running command is a saved step, which keeps the choices it was recorded with. A command that a
-/// filter plug-in calls in a replay is not: no choice of such a command is saved, so it runs as a live one.
+/// [`Session::plays_saved_step`].
 fn plays_saved_step(s: &Session) -> bool {
-    s.replaying() && s.keeps_notes()
+    s.plays_saved_step()
 }
 
 /// Returns the outermost named targets in input order, or the selection's roots.

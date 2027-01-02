@@ -13171,7 +13171,8 @@ already walks Image Trace. Short agent entry points:
   paint, and no undo step is recorded. A null `ids` or `id` counts as left out. The journal records each of these
   commands with `defaultsOnly: true`, and it records `library.use` with a color, gradient or pattern and
   `swatch.library.add` with `apply` the same way. A replay of the entry, or the same params sent with any tool active, changes
-  only the defaults. `defaultsOnly` is a bool, and it is refused together with `ids`, `id` or an appearance `item` (`library.use` takes
+  only the defaults. A saved step (of the journal or an action) without `defaultsOnly: true` and without a target changes
+  the selection when it is replayed, also while the bucket or the Shape Builder is active. `defaultsOnly` is a bool, and it is refused together with `ids`, `id` or an appearance `item` (`library.use` takes
   `item` as the library item to apply, which stays valid), and in `stroke.setAdvanced` together with `brush`. While the bucket is active, `defaultsOnly: false` without a target is
   journaled as `true`. A preview with `defaultsOnly: true` starts from the defaults the interaction began with, and
   canceling the interaction puts them back, also after a later preview without `defaultsOnly`. The Stroke panel's other options
@@ -16815,8 +16816,9 @@ paint and edits only that default. When previewing either form, it reads the def
 interaction. With a nonempty `ids` list, it reads the topmost fill or stroke of the first object that
 `paint.editGradient` targets, regardless of the active tool. For type, this can be the first run's paint.
 The list must resolve to at least one paintable object. With `ids` omitted and `defaultsOnly` omitted or false,
-it reads the paint behind the proxy. In each case the source paint must be a gradient, and the error identifies
-the source if it isn't.
+it reads the paint behind the proxy. A saved step of that form reads the paint of the selection, whatever tool is
+active. One recorded on type paths reads the gradient that the text frame at the same place in the selection has in the
+sampled row, else that of the first selected text frame that has one in the edited row. In each case the source paint must be a gradient, and the error identifies the source if it isn't.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
 samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
 rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into

@@ -224,15 +224,27 @@ impl Session {
     /// swatch link and tint. The Gradient tool uses the same editable gradient for the proxy and
     /// the annotator.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
+        self.proxy_paints_unless(|stroke| self.tool_paints(stroke))
+    }
+
+    /// The fill and stroke that a paint command without targets starts from: those of the proxies
+    /// ([`Session::proxy_paints`]), and in a saved step those of the selection whatever tool is active.
+    pub(crate) fn command_proxy_paints(&self) -> (Paint, Paint) {
+        self.proxy_paints_unless(|stroke| self.tool_takes_paint(stroke))
+    }
+
+    /// [`Session::proxy_paints`], with the default for new art for the fill (or stroke) that `of_tool` names.
+    fn proxy_paints_unless(&self, of_tool: impl Fn(bool) -> bool) -> (Paint, Paint) {
         let characters = self.selected_character_paints();
         let points = self.fill_mesh_points();
         let show = |stroke: bool| {
-            if !self.tool_paints(stroke)
-                && let Some((paint, _)) = characters[usize::from(stroke)]
-            {
+            if of_tool(stroke) {
+                return self.paint.shown(!stroke);
+            }
+            if let Some((paint, _)) = characters[usize::from(stroke)] {
                 return paint.clone();
             }
-            match self.proxy_source(stroke) {
+            match self.selection_proxy_source(stroke) {
                 Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
                 Some((n, item)) => proxy_paint(&n, stroke, item),
                 None => self.paint.shown(!stroke),
@@ -292,9 +304,11 @@ impl Session {
     /// Selected type paths read their active row of the requested kind when it applies to every target.
     /// In the Gradient tool the proxies follow the displayed editable gradient.
     pub(crate) fn proxy_source(&self, stroke: bool) -> Option<(Cow<'_, Node>, Option<usize>)> {
-        if self.tool_paints(stroke) {
-            return None;
-        }
+        if self.tool_paints(stroke) { None } else { self.selection_proxy_source(stroke) }
+    }
+
+    /// [`Session::proxy_source`] for the selection, whatever the active tool paints with.
+    fn selection_proxy_source(&self, stroke: bool) -> Option<(Cow<'_, Node>, Option<usize>)> {
         let st = self.active()?;
         let gradient_tool = self.tool_id() == "gradient";
         if gradient_tool && st.selection.symbol_part.as_ref().is_some_and(|part| st.doc.is_graph_design_art(part.instance)) {
@@ -964,6 +978,13 @@ impl Session {
     /// back to that tool.
     pub fn tool_paints(&self, stroke: bool) -> bool {
         self.painting_tool(stroke).is_some()
+    }
+
+    /// Does a fill command (a stroke command, with `stroke`) that names no objects change the color the active tool
+    /// paints with ([`Session::tool_paints`])? A saved step does not follow the tool: it changes only the defaults
+    /// when it has `defaultsOnly: true`, and the selection otherwise.
+    fn tool_takes_paint(&self, stroke: bool) -> bool {
+        self.tool_paints(stroke) && !self.plays_saved_step()
     }
 
     /// The id of the tool whose fill (or stroke, `stroke`) the proxy stands for
@@ -1873,9 +1894,10 @@ fn names_no_target(p: &Value) -> bool {
 /// the Live Paint Bucket's fill and stroke, the Shape Builder's fill), or does `p` give
 /// `defaultsOnly: true`, while `p` names no `ids`, `id` or `item`? A fill, stroke or stroke weight
 /// of that kind chosen then is what the tool paints with, so it goes to the defaults and the
-/// selection keeps its paint.
+/// selection keeps its paint. In a saved step only `defaultsOnly: true` counts, whatever tool is
+/// active ([`Session::tool_takes_paint`]).
 pub(crate) fn for_tool(s: &Session, p: &Value, stroke: bool) -> bool {
-    names_no_target(p) && (s.tool_paints(stroke) || asks_defaults_only(p))
+    names_no_target(p) && (s.tool_takes_paint(stroke) || asks_defaults_only(p))
 }
 
 /// Does `p` give `defaultsOnly: true`?
@@ -1919,9 +1941,9 @@ pub(crate) fn tool_color_params(s: &mut Session, p: &Value, cmd: &str, stroke: b
 pub(crate) fn tool_gradient_kind(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
     check_switches(p, &["stroke"], cmd)?;
     // A tool that paints with both kinds (the Live Paint Bucket), or with neither, needs no kind.
-    Ok(if s.tool_paints(false) == s.tool_paints(true) || p.get("stroke").is_some_and(Value::is_boolean) {
+    Ok(if s.tool_takes_paint(false) == s.tool_takes_paint(true) || p.get("stroke").is_some_and(Value::is_boolean) {
         p.get("stroke").and_then(Value::as_bool).unwrap_or(!s.fill_active)
-    } else if s.tool_paints(!s.fill_active) {
+    } else if s.tool_takes_paint(!s.fill_active) {
         !s.fill_active
     } else {
         // Omit null object targets only during replay, as `for_tool` does.
@@ -1935,26 +1957,29 @@ pub(crate) fn tool_gradient_kind(s: &Session, p: &Value, cmd: &str) -> Result<bo
 
 /// [`tool_color_params`] for `paint.editGradient` or `gradient.presets.apply` (`cmd`), for the kind
 /// [`tool_gradient_kind`] gives. The params name that kind as their `stroke` when `p` gives none,
-/// since the selection's Appearance row no longer picks it.
+/// since the selection's Appearance row no longer picks it. The journal entry notes the kind when it
+/// is not that of the proxy in front, or is the only one the active tool paints with.
 pub(crate) fn tool_gradient_params(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
     let stroke = tool_gradient_kind(s, p, cmd)?;
-    Ok(tool_color_params(s, p, cmd, stroke)?.map(|mut v| {
-        if p.get("stroke").is_none_or(Value::is_null) {
-            v["stroke"] = json!(stroke);
+    let Some(mut v) = tool_color_params(s, p, cmd, stroke)? else { return Ok(None) };
+    if p.get("stroke").is_none_or(Value::is_null) {
+        v["stroke"] = json!(stroke);
+        if stroke == s.fill_active || (s.tool_takes_paint(stroke) && !s.tool_takes_paint(!stroke)) {
+            s.note_journal("stroke", json!(stroke));
         }
-        v
-    }))
+    }
+    Ok(Some(v))
 }
 
 /// Whether the paint commands that `cmd` runs with params of its own for the fill (or the stroke,
 /// `stroke`) change only the defaults: `p` gives `defaultsOnly: true`, or the active tool paints
-/// with that kind ([`Session::tool_paints`]), which the journal entry of `cmd` notes for a replay.
+/// with that kind ([`Session::tool_takes_paint`]), which the journal entry of `cmd` notes for a replay.
 pub(crate) fn defaults_only(s: &mut Session, p: &Value, cmd: &str, stroke: bool) -> Result<bool> {
     if switch_or(p, "defaultsOnly", false, cmd)? {
         s.note_defaults_only();
         return Ok(true);
     }
-    let tool = s.tool_paints(stroke);
+    let tool = s.tool_takes_paint(stroke);
     if tool {
         s.note_journal("defaultsOnly", json!(true));
         s.note_defaults_only();
@@ -2463,17 +2488,20 @@ pub(crate) fn check_selection_mesh_points(s: &Session, p: &Value, fills_with_col
 
 /// Runs `set`, `paint.setFill` or `paint.setStroke`, with `params` on the selection (with `only`, on the defaults alone) as
 /// a part of the running command, whose own params are `p`. A fill goes to the gradient mesh points `p` lists in
-/// `meshPoints`, else to the picked ones, and the command's journal entry records them for a replay.
+/// `meshPoints`, else to the picked ones, and the command's journal entry records them for a replay. It records the
+/// type paths that took the paint too ([`super::typepath::note_recorded_frames`]).
 pub(crate) fn paint_selection(s: &mut Session, p: &Value, set: &str, mut params: Value, only: bool) -> Result<()> {
     if set == "paint.setFill"
         && let Some(points) = super::given(p, "meshPoints")
     {
         params["meshPoints"] = points.clone();
     }
-    let (_, mut noted) = s.execute_step(set, &with_defaults_only(params, only))?;
+    let params = super::typepath::with_recorded_frames(s, p, with_defaults_only(params, only));
+    let (_, mut noted) = s.execute_step(set, &params)?;
     if let Some(points) = noted.get_mut("meshPoints") {
         s.note_journal("meshPoints", points.take());
     }
+    super::typepath::note_recorded_frames(s, &noted);
     Ok(())
 }
 

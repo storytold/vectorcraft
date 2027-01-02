@@ -2518,6 +2518,7 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(ink) => use_spot(s, p, set, ink, &data, only)?,
                 None => super::paint::paint_selection(s, p, set, json!({ "color": color }), only)?,
             }
+            super::typepath::note_row_beside_item(s);
             Ok(json!({ "kind": if stroke { "strokeColor" } else { "fillColor" } }))
         }
         Kind::ColorTheme => Err(theme_not_used()),
@@ -2533,13 +2534,16 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             for st in &mut g.gradient.stops {
                 st.color = super::paint::new_color(s, &json!({}), st.color);
             }
-            super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({}), only), Paint::Gradient(Box::new(g)), !stroke)?;
+            let q = super::typepath::with_recorded_frames(s, p, super::paint::with_defaults_only(json!({}), only));
+            super::paint::apply_paint(s, &q, Paint::Gradient(Box::new(g)), !stroke)?;
+            super::typepath::note_row_beside_item(s);
             Ok(json!({ "kind": if stroke { "strokeGradient" } else { "fillGradient" } }))
         }
         Kind::FillPattern | Kind::StrokePattern => {
             let stroke = to_stroke(p, kind)?;
             let only = super::paint::defaults_only(s, p, C, stroke)?;
-            let (pattern, warnings) = use_pattern(s, &data, stroke, only)?;
+            let (pattern, warnings) = use_pattern(s, p, &data, stroke, only)?;
+            super::typepath::note_row_beside_item(s);
             let mut out = json!({ "kind": if stroke { "strokePattern" } else { "fillPattern" }, "pattern": pattern });
             Imported::warn(&warnings, &mut out);
             Ok(out)
@@ -2666,8 +2670,8 @@ fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_do
 /// whatever name it has there; a name the document gives another pattern or swatch, or another one
 /// the item brings has, gets a number), and paint the selection's fill (`stroke`: stroke) and the
 /// default with it (with `only`, only the default), one undo step → the pattern's name in the
-/// document.
-fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Result<(String, Vec<String>)> {
+/// document. `p` are the params of `library.use`.
+fn use_pattern(s: &mut Session, p: &Value, data: &Value, stroke: bool, only: bool) -> Result<(String, Vec<String>)> {
     const C: &str = "library.use";
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
@@ -2744,7 +2748,8 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         };
         // The pattern itself, not a swatch of its name (a color swatch can share it); `swatch` keeps
         // the placement of a pattern the targets already have, as picking its swatch does.
-        super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)?;
+        let q = super::typepath::with_recorded_frames(s, p, super::paint::with_defaults_only(json!({ "swatch": target }), only));
+        super::paint::apply_paint(s, &q, paint.clone(), !stroke)?;
         Ok(warnings)
     })?;
     read_warnings.extend(warnings);

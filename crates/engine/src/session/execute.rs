@@ -825,6 +825,12 @@ impl Session {
         self.depth == 0 || self.depth == self.note_depth
     }
 
+    /// Whether the running command is a saved step, which keeps the choices it was recorded with. A command that a
+    /// filter plug-in calls in a replay is not: no choice of such a command is saved, so it runs as a live one.
+    pub(crate) fn plays_saved_step(&self) -> bool {
+        self.replaying() && self.keeps_notes()
+    }
+
     /// Journal the running query command when it is the top-level command: it changed the
     /// selection (`document.find {select: true}`), so an action recorded around it repeats that.
     pub(crate) fn journal_query(&mut self) {

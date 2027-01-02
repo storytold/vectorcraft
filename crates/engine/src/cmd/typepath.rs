@@ -110,6 +110,89 @@ pub(crate) fn note_frame_edit(s: &mut Session, p: &Value, row: Option<usize>, st
     }
 }
 
+/// The params that [`note_frame_edit`] and `paint.editGradient` add to a saved step, without which its paint goes to the
+/// selected type instead of its type paths.
+const FRAME_MARKS: [&str; 3] = ["typePath", "recordedTypePath", "recordedLiteralTypePathRow"];
+
+/// The row of a saved frame edit in a step of `library.use`, whose `item` names the library item.
+const ROW_BESIDE_ITEM: &str = "recordedTypePathRow";
+
+/// Whether `p` are the params of a saved step that edits the type paths of the selected text frames.
+pub(crate) fn plays_frame_edit(s: &Session, p: &Value) -> bool {
+    s.replaying() && ["typePath", "recordedTypePath"].iter().any(|key| p.get(*key) == Some(&Value::Bool(true)))
+}
+
+/// `q`, the params of a paint command that the command with params `p` runs, with the type paths and the row that `p`
+/// gives when it is a saved frame edit ([`plays_frame_edit`]).
+pub(crate) fn with_recorded_frames(s: &Session, p: &Value, mut q: Value) -> Value {
+    if plays_frame_edit(s, p)
+        && let Some(params) = q.as_object_mut()
+    {
+        for key in FRAME_MARKS {
+            params.extend(p.get(key).map(|mark| (key.to_string(), mark.clone())));
+        }
+        let row = p.get(ROW_BESIDE_ITEM).or_else(|| p.get("item").filter(|item| !item.is_string()));
+        params.extend(row.map(|row| ("item".to_string(), row.clone())));
+    }
+    q
+}
+
+/// Keep in the running command's saved step the type paths and the row that a paint command it ran noted in its own
+/// params, `noted`. Returns whether that command edited type paths.
+pub(crate) fn note_recorded_frames(s: &mut Session, noted: &Value) -> bool {
+    let mut edited = false;
+    for key in FRAME_MARKS {
+        if let Some(mark) = noted.get(key) {
+            s.note_journal(key, mark.clone());
+            edited = true;
+        }
+    }
+    if edited && let Some(row) = noted.get("item") {
+        s.note_journal("item", row.clone());
+    }
+    edited
+}
+
+/// Whether the running command's saved step has type paths noted as its targets.
+pub(crate) fn noted_frames(s: &Session) -> bool {
+    s.keeps_notes() && FRAME_MARKS.iter().any(|key| s.journal_note.contains_key(*key))
+}
+
+/// Checks the selection and the row of a saved frame edit `p` of fills (`fill`) or strokes by `cmd`, for a command that
+/// changes the document before it paints. Anything else passes.
+pub(crate) fn check_recorded_frames(s: &Session, p: &Value, fill: bool, cmd: &str) -> Result<()> {
+    if let Some(ids) = recorded_targets(s, p, cmd)? {
+        item(s, p, &ids, fill, cmd)?;
+    }
+    Ok(())
+}
+
+/// The row (None: the topmost) that the `paint.editGradient` params `p` of a command `cmd` edit in the selected type
+/// paths when art of a graph design is selected with them. `paint.editGradient` leaves that art out and marks no frames
+/// in its step, so `cmd` marks them in its own ([`note_frame_edit`]). None for any other edit.
+pub(crate) fn row_beside_design_art(s: &Session, p: &Value, stroke: bool, cmd: &str) -> Result<Option<Option<usize>>> {
+    if plays_frame_edit(s, p) || super::paint::for_tool(s, p, stroke) || s.proxy_text_selection().is_some() {
+        return Ok(None);
+    }
+    let ids = gradient_targets(s, p)?;
+    let Some(first) = ids.first() else { return Ok(None) };
+    if replayable_frames(s).is_none_or(|frames| frames.len() == ids.len()) {
+        return Ok(None);
+    }
+    Ok(Some(row_items(s, p, &ids, !stroke, cmd)?.get(first).copied().flatten()))
+}
+
+/// Move the row that the running command noted as `item` to a param of its own, for a command whose `item` names
+/// something else.
+pub(crate) fn note_row_beside_item(s: &mut Session) {
+    if s.keeps_notes()
+        && let Some(row) = s.journal_note.get("item").filter(|row| row.is_u64()).cloned()
+    {
+        s.journal_note.remove("item");
+        s.note_journal(ROW_BESIDE_ITEM, row);
+    }
+}
+
 /// The type paths whose gradients can be edited. Graph designs regenerate their own artwork.
 pub(crate) fn gradient_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let mut ids = targets(s, p)?;
