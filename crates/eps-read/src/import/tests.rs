@@ -2486,11 +2486,16 @@ fn a_failed_filter_decode_is_not_tried_again() {
     r.document.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
     assert_eq!(paths, 1, "{:?}", r.warnings);
     // A large image reads the data itself, to come in at a lower resolution.
-    for source in ["currentfile", "(not packed)"] {
-        let body = format!(
-            "/f {source} /FlateDecode filter def {{ 9000 8000 true [100 0 0 -100 0 100] f imagemask }} stopped\n\
-             {{ f read {{ pop }} {{ 0 0 10 10 rectfill }} ifelse }} if\n"
-        );
+    let image = "{ 9000 8000 true [100 0 0 -100 0 100] f imagemask } stopped";
+    let again = "{ f read { pop } { 0 0 10 10 rectfill } ifelse } if\n";
+    let own = format!("/f currentfile /FlateDecode filter def {image}\n{again}");
+    let sources = [
+        ("the program's own file", own.clone()),
+        ("a file being run", format!("({own}) 0 () /SubFileDecode filter cvx exec\n")),
+        // `6e6f` is `no`: the first filter reads its data, and the second one can't decode it.
+        ("another filter", format!("/f currentfile /ASCIIHexDecode filter /FlateDecode filter def {image}\n6e6f>\n{again}")),
+    ];
+    for (source, body) in sources {
         let r = import(&eps(&body)).unwrap();
         let mut paths = 0;
         r.document.walk(|n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
