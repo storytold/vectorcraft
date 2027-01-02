@@ -120,12 +120,12 @@ impl Code<'_> {
         let name = copies.iter().find_map(|end| text.strip_suffix(end)).unwrap_or(&text);
         let bound = plain_local(name).then(|| binding(self.m, &self.all, name, at)).flatten();
         let value = match bound {
-            Some((_, Some(Source::Let(value)))) => Some(value),
-            Some((place, None)) => some_value(self.m, place, name),
+            Some((place, Some(Source::Let(value)))) => Some((place, value)),
+            Some((place, None)) => some_value(self.m, place, name).map(|value| (place, value)),
             _ => None,
         };
-        if let Some(value) = value.filter(|value| value.0 < at) {
-            return passed_on(self.translated(value, value.0, way), &[value.0, from]);
+        if let Some((place, value)) = value.filter(|(_, value)| value.0 < at) {
+            return passed_on(self.translated(value, value.0, way), &[place, value.0, from]);
         }
         match bound {
             Some((_, Some(Source::Param(callee, index)))) if !way.contains(&(callee, Some(index))) => {
@@ -588,7 +588,18 @@ mod tests {
             "    \"Ready\".into()\n",
             "}\n",
         );
-        for (src, lines) in [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6]), (wrapped, &[2, 6, 7])] {
+        // The `let` is on another line than its value.
+        let bound = concat!(
+            "fn close(app: &mut App) {\n",
+            "    let reason =\n",
+            "        tl!(\"No document\");\n",
+            "    log(app);\n",
+            "    app.status(reason);\n",
+            "}\n",
+        );
+        for (src, lines) in
+            [(early, [2, 6, 8].as_slice()), (tail, &[2, 6, 8]), (optional, &[2, 4, 5, 6]), (wrapped, &[2, 6, 7]), (bound, &[2, 3, 5])]
+        {
             assert_eq!(counting(src), lines, "{src}");
         }
         for (src, english) in
