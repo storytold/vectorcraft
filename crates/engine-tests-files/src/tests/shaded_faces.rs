@@ -592,9 +592,9 @@ fn an_export_tells_when_a_group_inside_resource_art_reshapes_faces() {
 
 /// The art of a scatter, art or pattern brush counts for each file that shows a stroke with the brush, like the art of a
 /// symbol: the brush can be the only thing with a 3D effect, and the art of an art brush can be a group that reshapes the
-/// faces of an object in it, or hold a stroke with another brush. A stroke that is hidden or that uses no brush gives no
-/// reason, and neither does a start tile, which a closed path does not draw. An object that is hidden or off the artboard
-/// counts only for a file with an editing copy.
+/// faces of an object in it. A stroke that is hidden or that uses no brush gives no reason. Neither does a stroke in the
+/// art of a brush, which draws without a brush of its own, nor a start tile, which a closed path does not draw. An object
+/// that is hidden or off the artboard counts only for a file with an editing copy.
 #[test]
 fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with() {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, PatternBrush, Scatter};
@@ -626,7 +626,7 @@ fn an_export_tells_of_the_shaded_faces_in_the_art_of_the_brushes_it_draws_with()
         ("a scatter brush with an offset", scatter(square(reshaped())), "over", [[0, 1], [0, 1]]),
         ("an art brush", art_brush(square(with_graphic())), "over", [[1, 0], [1, 0]]),
         ("an art brush with a group that reshapes", art_brush(group_around(image())), "over", [[0, 1], [0, 1]]),
-        ("an art brush that draws with another brush", art_brush(brushed("Inner")), "over", [[1, 0], [1, 0]]),
+        ("an art brush that holds a stroke with another brush", art_brush(brushed("Inner")), "over", [[0, 0], [0, 0]]),
         ("a pattern brush", pattern(square(with_graphic()), None), "over", [[1, 0], [1, 0]]),
         ("a start tile on a closed path", pattern(square(vec![]), Some(square(with_graphic()))), "over", [[0, 0], [0, 0]]),
         ("a hidden stroke", scatter(square(with_graphic())), "hidden stroke", [[0, 0], [0, 0]]),
