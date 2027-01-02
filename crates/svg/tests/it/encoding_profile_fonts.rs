@@ -363,6 +363,10 @@ fn a_font_with_none_of_its_characters_is_left_out_of_the_file() {
     assert_eq!(db.add_font(limited_font(SUBSET, "LackingSubsetTest-Regular", "x").unwrap()), 1);
     assert_eq!(db.add_font(with_fs_type(limited_font(WHOLE, "LackingWholeTest-Regular", "x").unwrap(), 0x0100).unwrap()), 1);
     db.add_font(variable_font().unwrap());
+    // A font with a glyph for a zero width space.
+    const HIDDEN: &str = "Hidden Character Test";
+    let hidden = vectorcraft_text::test_fonts::remapped_source_sans(HIDDEN, "HiddenCharacterTest-Regular", &[('x', 'x'), ('\u{200b}', 'x')]);
+    assert_eq!(db.add_font(hidden.unwrap()), 1);
     let embed = ExportOptions { embed_fonts: true, ..Default::default() };
     for (family, font_style, typed, fonts, warned) in [
         (SUBSET, "Regular", "\u{10fffd}", 0, true),
@@ -373,6 +377,9 @@ fn a_font_with_none_of_its_characters_is_left_out_of_the_file() {
         // No font draws a tab or a soft return.
         (SUBSET, "Regular", "\t", 0, false),
         (SUBSET, "Regular", "\u{2028}", 0, false),
+        // A zero width space shows nothing, also in a font that has a glyph for it.
+        (HIDDEN, "Regular", "\u{200b}", 0, false),
+        (HIDDEN, "Regular", "x\u{200b}", 1, false),
     ] {
         let mut d = Document::new(300.0, 200.0);
         for y in [60.0, 120.0] {
@@ -380,7 +387,7 @@ fn a_font_with_none_of_its_characters_is_left_out_of_the_file() {
         }
         let o = export_full(&d, &embed, None);
         let case = format!("{family} {typed:?}: {:?} {:?}", o.warnings, o.setting_notes);
-        assert!(matches!(typed, "\t" | "\u{2028}") || o.svg.contains("<text"), "{case}");
+        assert!(matches!(typed, "\t" | "\u{2028}" | "\u{200b}") || o.svg.contains("<text"), "{case}");
         assert_eq!(embedded(&o.svg).len(), fonts, "{case}");
         let warning = format!("the font {family} {font_style} has none of the characters it is used for: viewers show its type in their own fonts");
         assert_eq!(lacking_warnings(&o), if warned { vec![warning.as_str()] } else { vec![] }, "{case}");
@@ -409,6 +416,14 @@ fn a_font_with_only_the_mirrored_bracket_is_embedded_for_right_to_left_type() {
         assert_eq!(o.svg.contains("<text"), whole, "{family}: {:?}: {}", o.warnings, o.svg);
         assert_eq!(embedded(&o.svg).len(), usize::from(whole), "{family}: {:?}", o.warnings);
         assert!(lacking_warnings(&o).is_empty(), "{family}: {:?}", o.warnings);
+        // Beside a character that no font has, which a viewer draws in a font of its own, it is outlined.
+        let mut mixed = TextObject::point(Point::new(60.0, 60.0), "(\u{10fffd}", style(family, "Regular"));
+        mixed.para.direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+        mixed.para.composer = vectorcraft_doc::Composer::EveryLine;
+        let mut lacking = Document::new(300.0, 200.0);
+        add(&mut lacking, Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(mixed))));
+        let o = export(&lacking);
+        assert!(!o.svg.contains("<text") && embedded(&o.svg).is_empty(), "{family}: {:?}: {}", o.warnings, o.svg);
         // Beside a font that draws other characters of the family, the range has the bracket with the glyph.
         add(&mut d, text(Point::new(20.0, 120.0), &[("é", style(family, "Regular"))]));
         let o = export(&d);
@@ -464,6 +479,41 @@ fn a_font_left_out_for_its_characters_takes_no_range_from_another() {
         let written: Vec<&str> = o.svg.split("unicode-range:").skip(1).filter_map(|rule| rule.split('}').next()).collect();
         assert_eq!(written, ranges, "{typed:?}: {:?}", o.warnings);
         assert_eq!(lacking_warnings(&o).len(), usize::from(ranges.is_empty()), "{typed:?}: {:?}", o.warnings);
+    }
+}
+
+/// Where two fonts draw a list marker, each is in the file for the characters it draws: the type's own font
+/// for the number and another for the period, or the other way round.
+#[test]
+fn each_font_of_a_list_marker_is_embedded_for_its_characters() {
+    use vectorcraft_doc::text::{ListAlign, NumberStyle, ParaList};
+    let numbers = ParaList::numbered(NumberStyle::Arabic);
+    let letters = ParaList::numbered(NumberStyle::LowerLetters);
+    let right = ParaList { align: ListAlign::Right, ..numbers };
+    for (i, (characters, typed, list, all_caps, expected)) in [
+        ("1x", "x", numbers, false, ["U+2E", "U+31,U+78"]),
+        ("1x", "x", right, false, ["U+2E", "U+31,U+78"]),
+        (".", "1", numbers, false, ["U+2E", "U+31"]),
+        ("AX", "x", letters, true, ["U+2E", "U+41,U+58"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let family = format!("Marker Part Test {i}");
+        let font = vectorcraft_text::test_fonts::limited_font(&family, &format!("MarkerPartTest{i}-Regular"), characters).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+        let mut t = TextObject::point(Point::new(20.0, 60.0), typed, CharStyle { all_caps, ..style(&family, "Regular") });
+        t.para.list = Some(list);
+        let mut d = Document::new(300.0, 200.0);
+        add(&mut d, Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(t))));
+        let o = export_full(&d, &ExportOptions { embed_fonts: true, ..Default::default() }, None);
+        let case = format!("{characters:?} {typed:?} {list:?}: {:?}", o.warnings);
+        assert!(o.svg.contains("<text"), "{case}");
+        let mut ranges: Vec<&str> = o.svg.split("unicode-range:").skip(1).filter_map(|rule| rule.split('}').next()).collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, expected, "{case}");
+        assert_eq!(embedded(&o.svg).len(), 2, "{case}");
+        assert!(!o.warnings.iter().any(|w| w.contains("share characters") || w.contains("none of the characters")), "{case}");
     }
 }
 

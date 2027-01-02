@@ -4,7 +4,7 @@
 use super::{Arc, BTreeMap, BTreeSet, FontDb, FontFace, HashMap, TextObject, drawn_hyphen, own_paint, shown_repeat, standard_paragraphs};
 use vectorcraft_doc::{Document, TextRun};
 use vectorcraft_text::embed::Embedding;
-use vectorcraft_text::{PositionedGlyph, TextLayout};
+use vectorcraft_text::{ListMarker, PositionedGlyph, TextLayout};
 
 /// The characters type uses from one font.
 #[derive(Default)]
@@ -107,6 +107,8 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
     let first = first_runs(t);
     let mut used: Vec<UsedFont> = vec![];
     let mut places: HashMap<(u32, usize), Option<usize>> = HashMap::new();
+    // The list marker of the last glyph that is of one: its first glyph and its characters by font.
+    let mut marker: Option<(usize, Vec<(usize, String)>)> = None;
     for (i, g) in lay.glyphs.iter().enumerate().filter(|(_, g)| g.image.is_none() && g.colour.is_none()) {
         let (Some(TextRun { style: st, inline, .. }), Some(&run)) = (t.runs.get(g.run), first.get(g.run)) else { continue };
         // A list marker before an inline graphic is of the graphic's run.
@@ -124,15 +126,69 @@ pub(super) fn used_fonts(t: &TextObject, lay: &TextLayout) -> Vec<UsedFont> {
             chars.written.insert(c);
             continue;
         }
-        let src = lay
-            .marker_text(i)
-            .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") });
-        let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
+        let as_drawn = |src: &str| {
+            let src: String = src.chars().filter(|c| !c.is_control() && *c != '\u{ad}').collect();
+            vectorcraft_text::cased_text(&src, st.digits, st.all_caps)
+        };
+        let shown = match lay.marker_of(i) {
+            Some(m) => {
+                if marker.as_ref().is_none_or(|(start, _)| *start != m.glyphs.start) {
+                    marker = Some((m.glyphs.start, marker_shares(db, lay, m, &as_drawn(&m.text))));
+                }
+                let share = marker.iter_mut().flat_map(|(_, shares)| shares).find(|(first, _)| *first == i);
+                share.map(|(_, text)| std::mem::take(text)).unwrap_or_default()
+            }
+            None if g.len == 0 => as_drawn(drawn_hyphen(g).unwrap_or("-")),
+            None => as_drawn(plain.get(g.byte..g.byte + g.len).unwrap_or("")),
+        };
         let paragraph = standard_paragraphs.get(standard_paragraphs.partition_point(|p| p.end <= g.byte));
         let standard = paragraph.is_some_and(|p| p.contains(&g.byte));
-        chars.add(face, &vectorcraft_text::cased_text(&src, st.digits, st.all_caps), standard, g);
+        chars.add(face, &shown, standard, g);
     }
     used
+}
+
+/// The characters of `shown`, the text of list marker `m` of `lay`, by the fonts that draw them: the place
+/// of each font's first glyph in the marker, its tab left out, and the font's characters. For `1.` in a
+/// font with only the digits, those are `1` and, for the font that stands in, the period.
+pub(super) fn marker_shares(db: &FontDb, lay: &TextLayout, m: &ListMarker, shown: &str) -> Vec<(usize, String)> {
+    let glyphs = || m.glyphs.clone().filter(|&i| i != m.tab).filter_map(|i| Some((i, lay.glyphs.get(i)?)));
+    // The id of each font, the place of its first glyph and its characters.
+    let mut shares: Vec<(u32, usize, String)> = vec![];
+    for (i, g) in glyphs() {
+        if !shares.iter().any(|(font, ..)| *font == g.font_id) {
+            shares.push((g.font_id, i, String::new()));
+        }
+    }
+    if let [(_, _, all)] = shares.as_mut_slice() {
+        all.push_str(shown);
+    } else {
+        let letters: BTreeSet<char> = shown.chars().collect();
+        let mut seen = BTreeSet::new();
+        // Each glyph once, with whether it is another than the usual one of a character, as a ligature's is.
+        let drawn: Vec<(Arc<FontFace>, u32, bool)> = glyphs()
+            .filter(|(_, g)| seen.insert((g.font_id, g.gid)))
+            .filter_map(|(_, g)| {
+                let face = db.face_by_id(g.font_id)?;
+                let other = g.gid != 0 && letters.iter().all(|c| face.glyph_for(*c) != g.gid);
+                Some((face, g.gid, other))
+            })
+            .collect();
+        let font_of = |c: char| {
+            let usual = drawn.iter().find(|(face, gid, _)| *gid != 0 && face.glyph_for(c) == *gid);
+            let by = usual.or_else(|| drawn.iter().find(|(face, _, other)| *other && face.glyph_for(c) != 0));
+            let by = by.or_else(|| drawn.iter().find(|(face, ..)| face.glyph_for(c) != 0));
+            // A character that no font has is drawn with a font's glyph for missing characters.
+            by.or_else(|| drawn.iter().find(|(_, gid, _)| *gid == 0)).map(|(face, ..)| face.id())
+        };
+        let fonts: HashMap<char, u32> = letters.iter().filter_map(|&c| Some((c, font_of(c)?))).collect();
+        for c in shown.chars() {
+            if let Some((.., text)) = fonts.get(&c).and_then(|by| shares.iter_mut().find(|(font, ..)| font == by)) {
+                text.push(c);
+            }
+        }
+    }
+    shares.into_iter().map(|(_, i, text)| (i, text)).collect()
 }
 
 /// The ids of the fonts whose layout features some type of `doc` needs. That can be more than the file holds
