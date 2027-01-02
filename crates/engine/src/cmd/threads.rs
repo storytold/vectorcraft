@@ -1116,6 +1116,148 @@ pub(crate) fn leave_threads(d: &mut Document, was: &[(NodeId, TextObject)]) {
     }
 }
 
+/// Put the frames in the objects `back`, which `d` has again as they are in `before`, back into their
+/// threads. `now` is `d` before it got those objects back. A frame that is type in `now` keeps the text
+/// that it holds there. A frame that is other art there takes its old place in its thread ([`rejoin`]).
+pub(crate) fn give_back_frames(d: &mut Document, now: &Document, before: &Document, back: &[NodeId]) {
+    let mut given = Ids::default();
+    for n in back.iter().filter_map(|id| d.node(*id)) {
+        n.walk(&mut |n| {
+            given.insert(n.id);
+        });
+    }
+    for (at, thread) in before.text_threads.iter().enumerate() {
+        let mut left = false;
+        for id in thread.iter().filter(|id| given.contains(id)) {
+            match text_of(now, *id) {
+                Some(t) => hold_pieces(d, *id, std::slice::from_ref(t), t.first_para_continues),
+                None => left = true,
+            }
+        }
+        if left {
+            rejoin(d, now, before, (at, thread));
+        }
+    }
+}
+
+/// Make `thread`, number `at` of `before`, a thread of `d` again, which has frames of it back that are
+/// other art in `now`, without the frames that are other art in `d`. The text that flowed between the frames
+/// that stayed type goes back to where it is in `before`, in the paint it has in `now`. The text that the last
+/// frame had no room for when it left is its own again, or goes to the last frame that is type in `d`. Where
+/// a frame that left later took text of other frames along, the frames before it share what is there, and the
+/// last of them holds the rest.
+fn rejoin(d: &mut Document, now: &Document, before: &Document, (at, thread): (usize, &[NodeId])) {
+    let len = |t: &TextObject| vectorcraft_text::edit::runs_len(&t.runs);
+    let frames: Vec<(NodeId, &TextObject)> = thread.iter().filter_map(|id| Some((*id, text_of(before, *id)?))).collect();
+    let stayed: Vec<Option<NodeId>> = frames.iter().map(|(id, _)| kept_type(now, *id)).collect();
+    let live: Vec<Option<NodeId>> = frames.iter().map(|(id, _)| kept_type(d, *id)).collect();
+    let held: Vec<Option<&TextObject>> = stayed.iter().map(|kept| text_of(now, (*kept)?)).collect();
+    let mut holds = String::new();
+    let mut story = vec![];
+    for t in held.iter().flatten() {
+        story.push((holds.len(), *t));
+        holds.push_str(&t.plain_text());
+    }
+    let own: String = frames.iter().zip(&held).filter(|(_, held)| held.is_some()).map(|((_, was), _)| was.plain_text()).collect();
+    let (end, passed_on) = match (frames.last(), held.last()) {
+        (Some((_, last)), Some(None)) => passed_on_text(&story, &holds, own.len(), last),
+        _ => (holds.len(), vec![]),
+    };
+    let whole = holds.get(..end) == Some(own.as_str());
+    let shared = live.iter().position(Option::is_none).filter(|_| !whole).unwrap_or(live.len());
+
+    // The text of each frame, in order, and how much of the story is given out.
+    let mut texts: Vec<Vec<TextObject>> = vec![];
+    let add_to_last = |texts: &mut [Vec<TextObject>], more: Vec<TextObject>| {
+        if let Some(to) = (0..texts.len()).rev().find(|i| live[*i].is_some()) {
+            texts[to].extend(more);
+        }
+    };
+    let (mut start, mut held_to) = (0, 0);
+    for (i, (_, was)) in frames.iter().enumerate() {
+        if i == shared {
+            add_to_last(&mut texts, story_between(&story, start..held_to.min(end)));
+            start = held_to;
+        }
+        let has = held[i].map_or(0, len);
+        held_to += has;
+        let stop = start + if i < shared && held[i].is_some() { len(was) } else { has };
+        texts.push(match live[i] {
+            Some(id) if stayed[i] != Some(id) => text_of(d, id).cloned().into_iter().collect(),
+            _ => story_between(&story, start..stop.min(end)),
+        });
+        start = stop;
+    }
+    add_to_last(&mut texts, story_between(&story, start..end));
+    if let Some(None) = live.last() {
+        add_to_last(&mut texts, passed_on);
+    }
+
+    for ((id, text), (_, was)) in live.iter().zip(&texts).zip(&frames) {
+        if let Some(id) = id {
+            hold_pieces(d, *id, text, was.first_para_continues);
+        }
+    }
+    let ids: Ids = thread.iter().copied().chain(stayed.into_iter().flatten()).collect();
+    d.text_threads.retain(|t| !t.iter().any(|id| ids.contains(id)));
+    d.text_threads.insert(at.min(d.text_threads.len()), live.into_iter().flatten().collect());
+}
+
+/// The text that `last` had no room for when it left its thread, and where it begins in `text`, that of the
+/// frames in `story` ([`story_between`]). At least `own` bytes of that are before it. It is without its first
+/// words when another frame that left later showed them. With no frames in `story`, which then did not get it,
+/// it is taken from `last`.
+fn passed_on_text(story: &[(usize, &TextObject)], text: &str, own: usize, last: &TextObject) -> (usize, Vec<TextObject>) {
+    let shown = vectorcraft_text::thread::shown_bytes(vectorcraft_text::FontDb::global(), last);
+    if story.is_empty() {
+        return (0, vec![text_between(last, shown, usize::MAX)]);
+    }
+    let whole = last.plain_text();
+    let same = whole.get(shown..).unwrap_or_default().chars().rev().zip(text.chars().rev()).take_while(|(a, b)| a == b);
+    let len = same.map(|(c, _)| c.len_utf8()).sum::<usize>().min(text.len().saturating_sub(own));
+    let start = text.len() - len;
+    (start, story_between(story, start..usize::MAX))
+}
+
+/// The text between the bytes `range` of `story`, frames in order, each with where its text begins: a piece
+/// for each frame that holds some of it.
+fn story_between(story: &[(usize, &TextObject)], range: std::ops::Range<usize>) -> Vec<TextObject> {
+    let first = story.partition_point(|(start, _)| *start <= range.start).saturating_sub(1);
+    let mut pieces = vec![];
+    for (start, t) in story[first..].iter().take_while(|(start, _)| *start < range.end) {
+        let (from, to) = (range.start.max(*start), range.end.min(start + vectorcraft_text::edit::runs_len(&t.runs)));
+        if from < to {
+            pieces.push(text_between(t, from - start, to - start));
+        }
+    }
+    pieces
+}
+
+/// The text between the bytes `start` and `end` of `from`, as type like it.
+fn text_between(from: &TextObject, start: usize, end: usize) -> TextObject {
+    let text = vectorcraft_text::edit::copy_range(from, start, end);
+    let mut part = from.clone();
+    part.runs = text.runs;
+    part.ruby = text.ruby;
+    part.set_paragraph_styles(text.paras);
+    // The fonts a file carries for the frame draw this part of its text too.
+    let in_use = !from.file_fonts_in_use().is_empty();
+    part.file_fonts = part.file_fonts.filter(|_| in_use);
+    let text = part.plain_text();
+    if let Some(fonts) = &mut part.file_fonts {
+        fonts.text = vectorcraft_doc::text::text_hash([text.as_str()]);
+    }
+    part
+}
+
+/// Give frame `id` the text of `pieces`, in order, when it holds another. `continues` as for [`hold_story`].
+fn hold_pieces(d: &mut Document, id: NodeId, pieces: &[TextObject], continues: bool) {
+    let text: String = pieces.iter().map(TextObject::plain_text).collect();
+    if text_of(d, id).is_some_and(|held| held.plain_text() != text) {
+        hold_story(d, id, &pieces.iter().collect::<Vec<_>>(), continues);
+    }
+}
+
 /// Cut each frame in `art`, a copy of objects of `d` under their ids, that is the last frame of a
 /// thread with frames outside `art`, to the text it shows. When such a frame leaves its thread,
 /// [`leave_threads`] puts the text it has no room for after the text of the last frame that stays.
@@ -1188,18 +1330,7 @@ fn take_overflow(d: &mut Document, to: NodeId, from: &TextObject) {
     if end >= vectorcraft_text::edit::runs_len(&from.runs) {
         return;
     }
-    let rest = vectorcraft_text::edit::copy_range(from, end, usize::MAX);
-    let mut tail = from.clone();
-    tail.runs = rest.runs;
-    tail.ruby = rest.ruby;
-    tail.set_paragraph_styles(rest.paras);
-    // The fonts a file carries for the frame draw this part of its text too.
-    let in_use = !from.file_fonts_in_use().is_empty();
-    tail.file_fonts = tail.file_fonts.filter(|_| in_use);
-    let text = tail.plain_text();
-    if let Some(fonts) = &mut tail.file_fonts {
-        fonts.text = vectorcraft_doc::text::text_hash([text.as_str()]);
-    }
+    let tail = text_between(from, end, usize::MAX);
     if let Some(head) = text_of(d, to).cloned() {
         hold_story(d, to, &[&head, &tail], head.first_para_continues);
     }

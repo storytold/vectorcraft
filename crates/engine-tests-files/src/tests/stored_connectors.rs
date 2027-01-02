@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::json;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{add_pattern, pattern_paint};
-use vectorcraft_doc::{Appearance, Node, NodeId, OpacityMask, PatternDef};
+use vectorcraft_doc::{Appearance, Document, Node, NodeId, OpacityMask, PatternDef};
 
 use super::placed_connectors::{anchors, attached, close, connect, linked_nodes, moved_right, square};
 use crate::Session;
@@ -209,6 +209,31 @@ fn connectors_in_placed_brush_art_are_attached_in_each_tile() {
     assert_eq!(tiles.len(), 2);
     for root in [scattered, tiles[0], tiles[1]] {
         assert_follows(&mut s, root);
+    }
+}
+
+/// A connector in the art of a pattern brush is attached in the placed tile, also when the tile has a frame of its
+/// own and when the object it starts at has the ID 0.
+#[test]
+fn a_connector_in_a_placed_brush_tile_is_attached_beside_a_frame_and_to_any_id() {
+    for (what, framed, zero) in [("a tile with a frame", true, false), ("an object with the ID 0", false, true), ("both", true, true)] {
+        let mut s = session();
+        let mut nodes = linked_nodes(&mut Document::new(400.0, 300.0));
+        if zero {
+            Arc::make_mut(&mut nodes[0]).id = NodeId(0);
+            let mut extras = Arc::make_mut(&mut nodes[2]).extras_mut();
+            let start = extras.connector.as_mut().and_then(|connector| connector.start.as_mut());
+            start.expect("an attached start").object = NodeId(0);
+        }
+        let mut params = json!({"side": vectorcraft_brush::art_json(Node::group(NodeId(90), nodes))});
+        if framed {
+            params["side_frame"] = json!(craft_geom::Rect::new(-10.0, -10.0, 90.0, 90.0));
+        }
+        s.execute("brush.new", &json!({"type": "pattern", "name": "Linked", "params": params})).unwrap();
+        let placed = s.execute("brush.placeArt", &json!({"name": "Linked"})).unwrap()["id"].as_u64().unwrap();
+        let tiles: Vec<NodeId> = s.doc().unwrap().doc.node(NodeId(placed)).unwrap().children().unwrap().iter().map(|tile| tile.id).collect();
+        let [tile] = tiles[..] else { panic!("{what}: one tile: {tiles:?}") };
+        assert_follows(&mut s, tile);
     }
 }
 

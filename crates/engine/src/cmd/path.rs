@@ -611,7 +611,7 @@ pub(super) fn listed_anchors(w: &Value, path: &PathData, (key, i): (&str, usize)
 fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, label: &str) -> Result<Value> {
     const C: &str = "path.moveAnchors";
     let d = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
-    check_switches(p, &["patterns", "interpolate"], C)?;
+    check_switches(p, &["patterns", "interpolate", crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE], C)?;
     let drawn = switch_or(p, "drawn", false, C)?;
     let with = moved_with(s, p, C)?;
     let mut points = super::live::listed_points(s, p, C)?;
@@ -4856,6 +4856,31 @@ mod tests {
         repeat_neighbors(&doc, &Selection::default(), &p, &mut options);
         assert_eq!(options[crate::history::NEIGHBORS], json!(true));
         assert_eq!(options["drawn"], json!(false));
+    }
+
+    /// A switch that is not true or false fails the move before an anchor moves.
+    #[test]
+    fn moving_anchors_with_a_wrong_switch_changes_nothing() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        s.select(|_, sel| {
+            sel.set([id]);
+            sel.anchors.entry(id).or_default().insert((0, 0));
+        })
+        .unwrap();
+        let (doc, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+        for key in ["patterns", "interpolate", crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE] {
+            let mut p = json!({"dx": 5, "dy": 5});
+            p[key] = json!("wrong");
+            let moved = s.execute("path.moveAnchors", &p);
+            assert!(moved.is_err(), "{key}: {moved:?}");
+            assert!(s.doc().unwrap().doc.layers == doc.layers, "{key}: nothing moves");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps, "{key}: no undo step");
+        }
+        s.execute("path.moveAnchors", &json!({"dx": 5, "dy": 5})).unwrap();
+        assert!(s.doc().unwrap().doc.layers != doc.layers, "the anchor moves without them");
     }
 
     /// `select_cut_ends` by clearing the selection and adding each id in turn, kept as the

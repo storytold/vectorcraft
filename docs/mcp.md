@@ -3253,7 +3253,9 @@ kind takes them when the graph is drawn again. The graph saves the paragraph att
 `categoriesPara` and `legendPara` in its label styles, and still sets each label's alignment for its place. The legend
 leaves room for a legend label's stored indents, spacing and leading. `text.setStyle` and
 `text.setRangeStyle` store the character attributes they set in the same way when they style the whole text of a label,
-without a range or with one that takes all of it. A range that takes a part of the text stores nothing.
+without a range or with one that takes all of it. A range that takes a part of the text stores nothing. When Enable
+Missing Glyph Protection keeps characters of a label in the font they had, the new font and font style are not stored
+for that kind of label, and the other attributes are.
 
 When a graph is drawn again, its plot moves and scales with any move or scale of the graph made since it was last
 drawn. The graph saves the bounds of its art other than type as `placedArt` (and the bounds of all of its art as
@@ -15069,7 +15071,8 @@ For a named gradient or pattern `swatch`, `sourceDocument` picks the open drawin
 Use `sourceReverts` with that document ID to reject the request if File › Revert replaced its contents.
 `library.add {kind: "fillGradient" | "strokeGradient", swatch?}` adds the first selected object's fill or stroke
 gradient (else the default one, or the gradient swatch `swatch`) without its placement or swatch links, named after its
-swatch, else `Gradient`; `library.use` paints the selection's fill or stroke with it, fitted to each object.
+swatch, else `Gradient`; `library.use` paints the selection's fill or stroke with it, fitted to each object. A radial,
+conic or diamond gradient keeps its aspect ratio and focal point in the library and on the objects.
 `library.add {kind: "fillPattern" | "strokePattern", swatch?}` adds the first selected object's fill or stroke pattern
 (else the default one, or the pattern swatch `swatch`) with the images, symbols, patterns, swatches, styles and brushes
 its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document under
@@ -17235,7 +17238,8 @@ bend on a perspective plane), and `object.path.outlineStroke` and Expand's `stro
 effect reshapes the members of the group, when one of them has a Transform effect with random values, in a graph,
 Shaper or plug-in group, in a blend, in a dynamic symbol being edited while its instances have appearance changes, or when
 the paths would be more objects than a command can make. The objects then stay as they are: `leftLive` lists their IDs
-and `warning` (`warnings` of `links.embed`) gives the reason, which is the error when nothing else changes. In the stored art
+and `warning` (`warnings` of `links.embed`) gives the reason, which is the error when nothing else changes. For a path whose
+strokes stay while Expand makes art of its fills, `leftLive` lists the paths in that art that have the strokes. In the stored art
 of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.embed` in stored art such as a symbol's,
 and `object.flattenTransparency` where it outlines strokes or type or takes objects apart, make the paths too, but replace the
 objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
@@ -17243,7 +17247,9 @@ Hidden effects of the group stay on it, hidden.
 Paint that reaches only objects that stay is left as it is. An envelope that stays keeps everything in it as it was. The
 exception is an envelope that a step before replaced: Expand Appearance made art of its effects, or of those of a group
 around it, or a blend, repeat, symbol instance or placed document that held it became art. Expand has then already made
-art of the blends, repeats, symbol instances and effects in it.
+art of the blends, repeats, symbol instances and effects in it. Threaded type in an envelope that stays keeps its place in
+its thread. When the last frame of that thread becomes outlines, the text it has no room for goes on to the last frame that
+stays type.
 When a compound shape, or a group around it, is selected, `object.path.outlineStroke`, `object.expand` and
 `object.flattenTransparency` leave the strokes of its members: the compound shape does not draw them, and outlines would
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example

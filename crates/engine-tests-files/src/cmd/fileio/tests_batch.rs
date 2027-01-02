@@ -201,6 +201,25 @@ fn export_presets_save_use_and_delete() {
     }
 }
 
+/// A saved step whose preset name is no text exports with its other settings. The settings it leaves for the next
+/// export name no preset, so that export can use them. Such a name fails an export that is not a saved step.
+#[test]
+fn a_saved_export_step_with_an_unreadable_preset_name_leaves_usable_settings() {
+    for only_remembered in [false, true] {
+        let mut s = session(1);
+        let mut step = json!({"exportPreset": 5, "formats": [{"format": "svg"}]});
+        if only_remembered {
+            step["rememberExportOnly"] = json!(true);
+        }
+        s.replay("document.exportForScreens", &step).unwrap();
+        let settings = s.execute("document.exportSettings", &json!({})).unwrap()["settings"].clone();
+        assert!(settings.get("exportPreset").is_none(), "only remembered: {only_remembered}: {settings}");
+        let r = export(&mut s, settings);
+        assert!(names(&r).iter().any(|name| name.ends_with(".svg")), "only remembered: {only_remembered}: {:?}", names(&r));
+    }
+    assert!(session(1).execute("document.exportForScreens", &json!({"exportPreset": 5})).is_err());
+}
+
 /// `take_deleted_export_presets` lists a deleted preset once, also one saved again by a later step of the same batch.
 /// A refused delete lists nothing, a script's included (scripts cannot delete a preset), and neither does one that is
 /// taken back.
