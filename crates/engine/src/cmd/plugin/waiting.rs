@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
-use super::FilterRun;
+use super::{FilterJob, FilterRun};
 use crate::cmd::{Result, ids_param};
 use crate::{DocState, Session};
 
@@ -104,5 +104,16 @@ impl WaitingRun {
     /// Takes the run as last prepared.
     pub fn into_run(self) -> FilterRun {
         self.run
+    }
+
+    /// Starts the run of a filter that calls commands as [`FilterRun::begin_calls`] does, with the files
+    /// that a person picked for it. Its command applies the output when it is given `params`. They name the
+    /// objects the run was last prepared on ([`FilterRun::inputs`]), as `ids` or as
+    /// [`super::RESOLVED_SELECTION_IDS`], unless its input is scoped.
+    pub fn begin_calls(self, s: &mut Session, params: &Value) -> Result<FilterJob> {
+        self.run.hand_files(s);
+        let job = FilterRun::begin_calls(s, &self.command, params);
+        s.clear_plugin_files();
+        job
     }
 }

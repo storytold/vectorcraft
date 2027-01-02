@@ -1709,11 +1709,15 @@ impl Session {
     }
 
     /// A script can't start while a document holds a drag in progress or an undo group, which its
-    /// one undo step could not take in.
+    /// one undo step could not take in, nor while a plug-in run holds the documents
+    /// ([`Session::plugin_calls_open`]): settling the open edit would end that run's undo step.
     fn settle_for_script(&mut self) -> Result<()> {
         #[cfg(test)]
         if SETTLE_FAILS.with(Cell::get) {
             return Err(EngineError::Other("the open edit could not be settled".into()));
+        }
+        if self.plugin_calls_open() {
+            return Err(EngineError::PluginBusy);
         }
         self.finish_tool_edit_later()?;
         if self.active().is_some() {

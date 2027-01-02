@@ -52,8 +52,12 @@ pub(crate) fn now(app: &VectorcraftApp) -> f64 {
 }
 
 /// The window of the first table that has a job it shows. Opening and placing wait for the tables
-/// before them, as the windows never showed together.
+/// before them, as the windows never showed together. A plug-in run that holds the documents comes
+/// before every other job, since only its Cancel runs then.
 fn first(app: &mut VectorcraftApp) -> Option<Shown> {
+    if crate::plugin_runs::holds_documents(app) {
+        return crate::plugin_runs::shown(app);
+    }
     crate::background::shown(app)
         .or_else(|| crate::plugin_runs::shown(app))
         .or_else(|| crate::trace_runs::shown(app))

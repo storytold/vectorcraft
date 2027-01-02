@@ -18,7 +18,8 @@
 //! for them ([`open_command`]). A command whose manifest names another menu is listed in that menu
 //! instead ([`place_commands`]), and one whose manifest lists context menus is also listed there
 //! ([`context_commands`]). A dialog with a parameter of type `file` has no Preview: only the run OK
-//! starts reads the files a person chose in it ([`super::plugin_files`]).
+//! starts reads the files a person chose in it ([`super::plugin_files`]). That run goes to the
+//! background, under any budget and also when it calls commands, and so does a command's.
 //! Object › Plug-ins starts with Apply Last Filter and Last Filter…, which run the filter that last
 //! ran again with the same parameters or open its dialog with them, and a filter's dialog opens with
 //! the parameters it last ran with in the session ([`LastFilters`]), without the files.
@@ -973,33 +974,32 @@ pub fn open_last(app: &mut VectorcraftApp) -> Result<Value, String> {
 
 /// `plugin.dialog {id, params?}`: run filter or generator `id` at once when it takes no parameters
 /// or `params` are given, else open its dialog prefilled with the parameters a filter last ran with
-/// in this session ([`remembered`]), or with its defaults.
+/// in this session ([`remembered`]), or with its defaults. `params` must be an object; an empty one
+/// gives each parameter its default.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = p.get("id").and_then(Value::as_str).ok_or("missing `id` (see plugin.list)")?;
     let plugin = registry::get(id).ok_or_else(|| format!("no plug-in {id:?} is installed"))?;
     let m = plugin.manifest();
     match m.kind {
-        Kind::Filter => {}
-        Kind::Generator => {
-            let given = p.get("params");
-            if given.is_some_and(|value| !value.is_object()) {
-                return Err(vectorcraft_plugins::Error::Params("plug-in parameters must be a JSON object".into()).to_string());
-            }
-            if m.params.is_empty() || given.is_some() {
-                return app.run(GENERATE, json!({"id": id, "params": given.cloned().unwrap_or(Value::Null)}));
-            }
-            open_generate(app, &plugin, None, &Map::new())?;
-            return Ok(Value::Null);
-        }
+        Kind::Filter | Kind::Generator => {}
         Kind::Effect => return Err(format!("{} is a live effect (Effect › Plug-ins)", m.name)),
         Kind::Exporter => return Err(format!("{} is an exporter (File › Export › Export As…)", m.name)),
         Kind::Importer => return Err(format!("{} is an importer (File › Open With)", m.name)),
         Kind::Panel => return Err(format!("{} is a panel (Window › Plug-ins)", m.name)),
         Kind::Tool => return Err(format!("{} is a tool (the Tools panel's All Tools drawer)", m.name)),
     }
-    let given = p.get("params").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
+    let given = p.get("params");
+    if given.is_some_and(|value| !value.is_object()) {
+        return Err(vectorcraft_plugins::Error::Params("plug-in parameters must be a JSON object".into()).to_string());
+    }
+    let generates = m.kind == Kind::Generator;
     if m.params.is_empty() || given.is_some() {
-        return run(app, &plugin, json!({"id": id, "params": given.cloned().unwrap_or(Value::Null)}));
+        let p = json!({"id": id, "params": given});
+        return if generates { app.run(GENERATE, p) } else { run(app, &plugin, p) };
+    }
+    if generates {
+        open_generate(app, &plugin, None, &Map::new())?;
+        return Ok(Value::Null);
     }
     let values = remembered(app, id).map(|(_, params)| params).unwrap_or_else(|| m.defaults());
     open_filter(app, &plugin, m.clone(), None, m.name.trim_end_matches('…').to_string(), values)?;
@@ -1097,9 +1097,9 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
     Some(open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults))
 }
 
-/// Does filter `m` run in the background ([`crate::plugin_runs`]) rather than on the UI thread? A
-/// heavy one does, and so does a light one that reports its progress (the `progress` permission)
-/// unless it calls commands, which run only in the session.
+/// Does filter `m` run in the background ([`crate::plugin_runs`]) rather than on the UI thread when it is
+/// given no file? A heavy one does, and so does a light one that reports its progress (the `progress`
+/// permission) unless it calls commands: a run in the background that calls commands holds the documents.
 fn in_background(m: &Manifest) -> bool {
     m.budget == Budget::Heavy || (m.permissions().contains(&permissions::Permission::Progress) && m.command_allowlist.is_empty())
 }
@@ -1316,12 +1316,14 @@ fn import_with(app: &mut VectorcraftApp, open: Value, bytes: Option<Arc<[u8]>>, 
 
 /// OK of a filter dialog: a filter keeps its previewed run as one undo step; a heavy one, which has
 /// no preview, and a light one that runs in the background ([`in_background`]) with Preview off or a
-/// failed preview, start in the background ([`run`]). On the web a person's confirmation starts
+/// failed preview, start in the background ([`crate::plugin_runs::start_command`]), and so does a filter
+/// or a command that was given files (`files`), unless another edit is in progress
+/// ([`LivePreview::clear_for_run`]). On the web a person's confirmation starts
 /// the filter or command in a worker. Control confirmation runs a command on the page. A preview
 /// still shown when Preview was just turned off, or one that failed, is
 /// rolled back first. A command's dialog answered while another document is the active one changes
 /// no document.
-fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<String, Value>) -> Result<Value, String> {
+fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<String, Value>, files: bool) -> Result<Value, String> {
     if kind.elsewhere(app) {
         return Err(FILTER_DOCUMENT_CHANGED.into());
     }
@@ -1331,40 +1333,37 @@ fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<Strin
     let preview = std::mem::take(preview);
     let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
     let kept = *light && *previewing && app.session.in_interaction() && !*refused;
-    match registry::get(plugin) {
-        // On the web, with no Preview, the filter or its command always runs in a worker; a command
-        // automation confirmed runs on the page and returns its result, as `routes` runs it.
-        Some(found) if crate::plugin_runs::in_workers(app) && !(own.is_some() && app.automation_asked()) => {
+    // On the web, with no Preview, the filter or its command always runs in a worker; a command
+    // automation confirmed runs on the page and returns its result, as `routes` runs it.
+    let in_worker = crate::plugin_runs::in_workers(app) && !(own.is_some() && app.automation_asked());
+    let starts = |found: Arc<Plugin>| in_worker || (!kept && (files || (own.is_none() && in_background(found.manifest()))));
+    if registry::get(plugin).is_some_and(starts) {
+        if files {
+            preview.clear_for_run(app)?;
+        } else {
             preview.cancel(app);
-            match own {
-                None => run(app, &found, p),
-                Some(_) => crate::plugin_runs::start_command(app, &cmd, p),
-            }
         }
-        Some(found) if own.is_none() && in_background(found.manifest()) && !kept => {
-            preview.cancel(app);
-            run(app, &found, p)
-        }
-        _ => {
-            let r = preview.commit(app, &cmd, p.clone());
-            // A kept preview commits without running `plugin.run` again ([`after_command`]); for
-            // the filter's own run, `p` is `plugin.run`'s `{id, params}`.
-            if r.is_ok() && own.is_none() {
-                record(app, &p);
-            }
-            r
-        }
+        return crate::plugin_runs::start_command(app, &cmd, p);
     }
+    let r = preview.commit(app, &cmd, p.clone());
+    // A kept preview commits without running `plugin.run` again ([`after_command`]); for the
+    // filter's own run, `p` is `plugin.run`'s `{id, params}`.
+    if r.is_ok() && own.is_none() {
+        record(app, &p);
+    }
+    r
 }
 
 /// [`confirm_filter`] with the files chosen in the dialog, which are for this run only.
 fn confirm_with_files(app: &mut VectorcraftApp, kind: &mut Opened, mut values: Map<String, Value>) -> Result<Value, String> {
+    let mut given = false;
     if let Opened::Filter { command, files: Some(rows), .. } = kind
         && let Some(files) = rows.for_run(app, &mut values)?
     {
         app.session.hand_plugin_files(command.as_deref().unwrap_or(CMD), files);
+        given = true;
     }
-    let r = confirm_filter(app, kind, values);
+    let r = confirm_filter(app, kind, values, given);
     app.session.clear_plugin_files();
     r
 }
@@ -1468,7 +1467,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             } else {
                 confirm_with_files(app, &mut open.kind, values)
             };
-            let verdict = result.map(|_| ()).map_err(Into::into);
+            let verdict = result.map(|_| ()).map_err(|e| crate::i18n::msg(&e).into());
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     dialog.answer_ok(verdict);
@@ -1500,7 +1499,7 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let done = match open.kind {
         // Its OK was held, and has already run.
         Opened::Filter { command: Some(_), .. } | Opened::Filter { files: Some(_), .. } => Ok(Value::Null),
-        Opened::Filter { .. } => confirm_filter(app, &mut open.kind, values),
+        Opened::Filter { .. } => confirm_filter(app, &mut open.kind, values, false),
         Opened::Generate { plugin, serial, edit, .. } => {
             let info = edit.as_ref().and_then(|e| app.run("plugin.generatedInfo", json!({"id": e.object})).ok());
             let saved = info.and_then(|info| info.get("params")?.as_object().cloned()).unwrap_or_default();

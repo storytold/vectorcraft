@@ -554,10 +554,15 @@ impl Session {
         }
     }
 
+    /// Makes the document in tab `index` the current one → whether it is the current one now. It is not when no tab has
+    /// that index, nor while a plug-in run holds the documents ([`Session::plugin_calls_open`]) and another one is current.
     pub fn set_active(&mut self, index: usize) -> bool {
         if index < self.docs.len() {
             let switched = self.active != Some(index);
             if switched {
+                if self.plugin_calls_open() {
+                    return false;
+                }
                 self.reset_tool_for_doc_switch();
                 self.stamp_activated(index);
             }

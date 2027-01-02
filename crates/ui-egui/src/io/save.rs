@@ -93,6 +93,8 @@ struct SaveDone {
     after_reply: bool,
     /// A control request answered the changed-on-disk question, so the rest of the save is automation's.
     answered_by_control: bool,
+    /// The answer to `question` counts in `asked` and `answered_by_control` already ([`note_answer`]).
+    answer_noted: bool,
     /// What the write may replace, and the names it creates only while no file is there, when the OK of
     /// a replace question started the save.
     allowance: Allowance,
@@ -542,15 +544,19 @@ pub(crate) fn checks_pending(app: &VectorcraftApp) -> bool {
     app.saves.checks.keys().any(|uid| !held(app, *uid))
 }
 
-/// Whether document `uid`'s save has to wait: the document shows a dialog's preview or a drag not
-/// yet committed, which the save would write (typing in progress is saved, as by any Save), or
-/// writing it activates its document, which would put it under an open dialog or file picker of
-/// another document, cancel a drag in progress in the active one, or fail while a script runs. A
-/// panel shown in an icon column's flyout asks nothing, so the save does not wait for it to close
-/// ([`VectorcraftApp::dialog_has_keys`]). Nor does a save that a command of automation finishes wait for the notice
-/// about an update ([`VectorcraftApp::automation_passes_update_notice`]).
+/// Whether document `uid`'s save has to wait: a plug-in run holds the documents, the document shows a
+/// dialog's preview or a drag not yet committed, which the save would write (typing in progress is
+/// saved, as by any Save), or writing it activates its document, which would put it under an open
+/// dialog or file picker of another document, cancel a drag in progress in the active one, or fail
+/// while a script runs. A panel shown in an icon column's flyout asks nothing, so the save does not
+/// wait for it to close ([`VectorcraftApp::dialog_has_keys`]). Nor does a save that a command of
+/// automation finishes wait for the notice about an update
+/// ([`VectorcraftApp::automation_passes_update_notice`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn held(app: &VectorcraftApp, uid: u64) -> bool {
+    if app.session.plugin_calls_open() {
+        return true;
+    }
     // An automatic save never brings its document to the front, nor cuts into anything begun
     // while its file was compared: it waits for the autosave timer to cancel it.
     if crate::autosave::started(app, uid) && crate::autosave::overtaken(app, uid) {
@@ -1265,7 +1271,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
 
 /// Goes on with document `uid`'s save once its flow has a step: the comparison's answer (an
 /// unchanged file is written over, and a changed one is asked about), the pick or the question's
-/// answer. With `hold`, a save whose comparison would write while [`held`] waits for a later pass.
+/// answer. With `hold`, a save whose comparison would write while [`held`] waits for a later pass,
+/// and so does every save while a plug-in run holds the documents.
 #[cfg(not(target_arch = "wasm32"))]
 fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
     // Writing activates the save's document: while a dialog or file picker of another document is
@@ -1274,16 +1281,10 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         app.saves.held = true;
         return;
     }
-    // An answer to the changed-on-disk question holds the rest of the save to the access of the caller that gives it.
-    let question = app.saves.done.get(&uid).and_then(|d| d.question).filter(|_| !app.saves.ready.contains_key(&uid));
-    if question.is_some_and(|id| app.dialogs().is_some_and(|dialogs| dialogs.with(|host| host.open_serial(id).is_none()))) {
-        // A hidden window runs no dialog pump: its tick takes the answer here.
-        let (answered, automated) = app.answered_access();
-        if let Some(done) = app.saves.done.get_mut(&uid) {
-            let asked = done.asked.0.clone();
-            done.asked.0 = answered.run(|| asked.within_current());
-            done.answered_by_control |= automated;
-        }
+    note_answer(app, uid);
+    // The run refuses the command that writes a picked file, so the pick's answer stays too.
+    if hold && app.session.plugin_calls_open() {
+        return;
     }
     let answered = app.saves.done.get(&uid).is_some_and(|d| d.answered_by_control);
     let after_reply = app.saves.done.get(&uid).is_some_and(|d| d.after_reply);
@@ -1310,6 +1311,25 @@ fn advance(app: &mut VectorcraftApp, uid: u64, hold: bool) {
         && e != "cancelled"
     {
         app.status(e);
+    }
+}
+
+/// Once the changed-on-disk question of document `uid`'s save is answered, holds the rest of the save to the access of the
+/// caller that gave the answer. The save can go on in a later pass, which can be another caller's.
+#[cfg(not(target_arch = "wasm32"))]
+fn note_answer(app: &mut VectorcraftApp, uid: u64) {
+    let question = app.saves.done.get(&uid).filter(|d| !d.answer_noted).and_then(|d| d.question);
+    let Some(id) = question.filter(|_| !app.saves.ready.contains_key(&uid)) else { return };
+    if app.dialogs().is_none_or(|dialogs| dialogs.with(|host| host.open_serial(id).is_some())) {
+        return;
+    }
+    // A hidden window runs no dialog pump: its tick takes the answer here.
+    let (answered, automated) = app.answered_access();
+    if let Some(done) = app.saves.done.get_mut(&uid) {
+        let asked = done.asked.0.clone();
+        done.asked.0 = answered.run(|| asked.within_current());
+        done.answered_by_control |= automated;
+        done.answer_noted = true;
     }
 }
 
@@ -1644,6 +1664,7 @@ fn ask_changed_on_disk(app: &mut VectorcraftApp, key: u64, path: &Path) -> Resul
     let id = app.dialogs().ok_or("no window to ask in")?.with(|host| host.open(prompt));
     if let Some(done) = app.saves.done.get_mut(&key) {
         done.question = Some(id);
+        done.answer_noted = false;
         done.asked_about = Some((path.to_path_buf(), OwnVersion::at(path)));
     }
     Ok(json!({ "pending": CHANGED_ON_DISK }))
@@ -1912,6 +1933,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         asked: (ScopeHandle::capture(), app.automation_asked()),
         after_reply: app.automation_asked() && !app.file_asks.automated() && app.dialog_work.after_reply(),
         answered_by_control: false,
+        answer_noted: false,
         allowance: take_allowance(app),
         then,
     };

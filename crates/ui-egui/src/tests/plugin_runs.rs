@@ -18,7 +18,16 @@ use crate::dialogs::plugin::InstallPrompt;
 use crate::i18n::LangExt as _;
 use crate::{VectorcraftApp, dialogs, export_progress, plugin_runs};
 
+mod calling;
+mod files;
+
 include!("../tests/support/tests/plugin_runs.rs");
+
+/// The document, its selection and how many undo steps it has.
+pub(crate) fn state(app: &VectorcraftApp) -> (Arc<vectorcraft_doc::Document>, vectorcraft_doc::Selection, usize) {
+    let st = app.session.doc().unwrap();
+    (Arc::clone(&st.doc), st.selection.clone(), st.history.undo.len())
+}
 
 /// A real document filter held between launch and completion by the test job queue.
 #[cfg(not(target_arch = "wasm32"))]
@@ -316,12 +325,15 @@ fn a_filter_waits_while_its_type_cannot_be_laid_out() {
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, format!("Test {id}"), "{}", app.ui.status);
 }
 
-/// Cancel, and any change of what it was started on, end the wait of a filter that has not started, and the
-/// plug-in does not run.
+/// Cancel, also while a dialog is open, and any change of what it was started on end the wait of a filter that
+/// has not started, and the plug-in does not run.
 #[test]
 fn a_filter_that_waits_ends_with_cancel_or_a_change() {
     /// What a change is called, what makes it, and what the status bar shows after it.
     type Change<'a> = (&'a str, fn(&mut VectorcraftApp), &'a str);
+    fn cancel(app: &mut VectorcraftApp) {
+        assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1);
+    }
     /// Typing whose text is not in the document yet, which leaves the document as it was.
     fn type_ahead(app: &mut VectorcraftApp) {
         let before = app.session.doc().unwrap().revision_but_for_type();
@@ -336,7 +348,15 @@ fn a_filter_that_waits_ends_with_cancel_or_a_change() {
     let changed = format!("“Test {id}” stopped: the document or the plug-in changed meanwhile: run it again");
     let canceled = vectorcraft_engine::EngineError::Cancelled.to_string();
     let changes: [Change; _] = [
-        ("Cancel", |app| assert_eq!(app.run("plugin.cancelRuns", json!({})).unwrap()["cancelled"], 1), &canceled),
+        ("Cancel", cancel, &canceled),
+        (
+            "Cancel under a dialog",
+            |app| {
+                open_dialog(app);
+                cancel(app);
+            },
+            &canceled,
+        ),
         ("another selection", |app| app.session.select(|_, selection| selection.set(vec![])).unwrap(), &changed),
         ("typing", type_ahead, &changed),
     ];

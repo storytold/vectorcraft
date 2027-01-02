@@ -681,8 +681,8 @@ impl VectorcraftApp {
                 crate::font_menu::dismiss_preview(self);
             }
         }
-        // A plug-in run that holds the documents (the web's worker runs of a filter that calls
-        // commands) lets only its Cancel through, and the `plugin.run` that applies its output.
+        // A plug-in run that holds the documents (a filter that calls commands, in the web's worker or
+        // on a thread) lets only its Cancel through, and the command that applies its output.
         if crate::plugin_runs::holds_documents(self) && id != "plugin.cancelRuns" && !self.session.plugin_calls_end_with(id) {
             return self.refuse(id, vectorcraft_engine::EngineError::PluginBusy.to_string());
         }

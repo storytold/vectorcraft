@@ -2207,14 +2207,26 @@ the filter runs still pending on the connected UI. Each entry has `plugin` (the
 module ID), `label`, `progress` (0–1, or null while unknown), `hidden`,
 `cancelRequested`, `holdsDocuments`, and `waitsForFonts`, which is true while the
 run waits to start. It starts once the document is laid out in the available
-fonts and no open dialog, running script or tool press delays it. While the app
-first reads the installed fonts and an open document has type, `ui.inspect` waits
-for the fonts like other requests. Reading the list does not poll workers or
-apply their output. Several runs of the same module have separate entries;
-the module ID is not a job handle. A cancellation request is not a terminal
-state, and retired runs leave the list. The existing global `plugin.cancelRuns`
-and `plugin.hideRuns` commands keep their behavior. `plugin.cancelRuns` does not
-wait for the fonts, but it runs after the requests that were sent before it.
+fonts and no open dialog, running script, tool press, or other run holding the
+documents delays it. If another document comes to the front first, or the
+document, its selection, or the plug-in changes, the run leaves the list without
+starting, and the status bar says to run it again. Laying type out in other fonts
+is no such change, unless it moves the Type tool's caret out of the filter's
+`inputScope`. A hidden waiting run is shown again when it starts to hold the
+documents. While the app first reads the installed fonts and an open document has
+type, `ui.inspect` waits for the fonts like other requests.
+Reading the list does not poll workers or apply their output.
+Several runs of the same module have separate entries;
+the module ID is not a job handle. After Cancel, runs on desktop threads without
+chosen files or command calls stay listed with `cancelRequested: true` until their
+threads end. Runs with chosen files, runs that call commands, runs waiting for
+fonts, and runs in a Web Worker leave the list at once. A canceled run with chosen
+files frees its slot immediately if it was waiting for fonts. If it started, it
+counts toward the limit of four simultaneous runs until its thread exits. A
+pending read can keep the thread open until the system answers.
+See [Chosen files](plugins.md#chosen-files-api-level-8).
+`plugin.cancelRuns` does not wait for the fonts, but it runs after the requests
+that were sent before it.
 
 Every tool declares read-only, destructive, idempotent and open-world hints. File-writing
 `screenshot`, `save_file` and `export` are conservatively marked as mutations. Unknown top-level
@@ -32087,6 +32099,8 @@ A parameter of type `file` (API level 8, permission `files.read`) takes only `[]
 plug-in's dialog, so `plugin.run` and plug-in commands sent here read none. In the dialog that `plugin.dialog {id}` opens,
 `ui.dialog.set` clears such a field with `[]` and refuses any other value, and a confirm or injected input can neither
 choose files nor press OK while a field that is shown has files ([plug-ins](plugins.md#chosen-files-api-level-8)).
+The run that a person's OK starts with chosen files goes on in the background, also when the filter calls commands:
+`pluginRuns` in `ui_inspect` lists it, and `plugin.cancelRuns` ends it at once, also while the system holds up a read.
 `plugin.capabilities {}` gives each host import's lowest API level as `minApi`.
 Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
 Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
@@ -32323,7 +32337,8 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
+parameters it last ran with. With `params`, an object, it runs the filter at once; `{}` gives each parameter its default,
+and any other value is an error. Switching documents closes a layer- or document-scoped filter dialog. A dialog with parameters other than files also has the field `preset`: the name of the saved preset its
 values equal, else null. Setting it to a saved name applies that preset; an unknown name, or a preset whose values the
 plug-in no longer accepts, is an error. A parameter the plug-in itself names `preset` keeps the field.
 A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
