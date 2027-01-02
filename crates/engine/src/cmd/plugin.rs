@@ -3570,15 +3570,11 @@ mod texture_budget_tests {
             [(0., 0.), (10., 0.), (10., 10.), (0., 10.)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect(),
             true,
         )]);
-        objects::OutObject {
-            path: Some(path),
-            effects: Some(vec![Effect {
-                id: "texture.texturizer".into(),
-                params: json!({"texture": "loaded", "textureImage": texture}),
-                visible: true,
-            }]),
-            ..Default::default()
-        }
+        let mut object = objects::OutObject::default();
+        object.path = Some(path);
+        object.effects =
+            Some(vec![Effect { id: "texture.texturizer".into(), params: json!({"texture": "loaded", "textureImage": texture}), visible: true }]);
+        object
     }
 
     fn apply(objects: Vec<objects::OutObject>, budget: &TextureBudget) -> Result<Vec<NodeId>> {
