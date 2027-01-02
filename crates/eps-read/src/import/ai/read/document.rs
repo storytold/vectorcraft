@@ -642,7 +642,7 @@ const CROP_AREA_ARRAY: &[u8] = b"%_; (CropAreaArray) ,";
 /// `CropAreaArray`'s in a file whose crop areas are its artboards ([`crops_are_artboards`], as
 /// [`Reader::header_of`] reads its header).
 fn artboards_end(data: &[u8]) -> Option<usize> {
-    let end = |key: &[u8]| Some(data.windows(key.len()).rposition(|w| w == key)? + key.len());
+    let end = |key: &[u8]| Some(memmem::rfind(data, key)? + key.len());
     end(ARTBOARD_ARRAY).or_else(|| {
         let crops = end(CROP_AREA_ARRAY)?;
         Reader::header_of(data, NameEncoding::default()).crops_are_artboards.then_some(crops)
@@ -1789,7 +1789,7 @@ impl<'a> Reader<'a> {
 /// that closes it: found from its name back, counting the dictionaries and arrays it holds.
 fn variable_sets_node(data: &[u8]) -> Option<&[u8]> {
     const NAME: &[u8] = b"variableSets) /String (xmlnode-nodename) ,";
-    let at = data.windows(NAME.len()).position(|w| w == NAME)?;
+    let at = memmem::find(data, NAME)?;
     let opens = |text: &[u8]| text.starts_with(b"/") && text.windows(2).any(|w| w == b" :");
     let closes = |text: &[u8]| text.starts_with(b";") || text.starts_with(b"/Def ;");
     let mut depth = 0usize;

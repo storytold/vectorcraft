@@ -850,7 +850,7 @@ impl Interp<'_> {
         group.name = Some(text.chars().take(64).collect());
         let mut clips = self.g.clips.clone();
         clips.extend(around);
-        self.out.push(group, &clips);
+        self.out.push_group_of_drawn(group, &clips);
     }
 
     /// The font named `k`: one the program defined; else, for a name `CIDFont-CMap` whose CMap

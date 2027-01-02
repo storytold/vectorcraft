@@ -1732,7 +1732,7 @@ pub fn ai_alone_on_page_decoded(data: &[u8], page: (f64, f64), unit: f64, names:
 
 /// Does the editing data (or a program in the legacy format) have layers?
 fn has_layers(data: &[u8]) -> bool {
-    data.windows(15).any(|w| w == b"%AI5_BeginLayer")
+    crate::import::lex::find(data, b"%AI5_BeginLayer").is_some()
 }
 
 /// The editing copy of the art in the PostScript `ps`: an EPS's private data, else the program

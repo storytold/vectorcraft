@@ -32,6 +32,8 @@ mod transfer;
 #[cfg(test)]
 pub(crate) use paint::{TILINGS_COMPARED, tilings_compared};
 pub(crate) use paint::{collapse, ends_key, spot_bytes};
+#[cfg(test)]
+pub(crate) use state::SavedSize;
 pub(crate) use state::{ColorCounts, GState, Out, Space, Table, paint_bytes, process};
 pub(crate) use strips::merge_strips;
 pub(crate) use transfer::{Shown, TRANSFER_UNREAD, Tones};

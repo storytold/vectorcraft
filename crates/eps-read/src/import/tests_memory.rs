@@ -8,7 +8,7 @@ use craft_geom::{Affine, PathData, Rect};
 use vectorcraft_doc::source::{Chunks, with_art_chunk, with_free};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 
-use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, TOO_MUCH};
+use super::graphics::{GState, NO_MEMORY_FOR_ART, Out, SavedSize, TOO_MUCH};
 use super::interp::{Interp, NO_MEMORY, max_ops, with_live_limit, with_ops_limit};
 use super::obj::{Obj, PsError, Res, live_bytes};
 use super::text::KernAppearances;
@@ -472,6 +472,78 @@ fn what_a_file_draws_is_limited_for_each_chunk_of_it() {
         out.elements += 1;
         let drawn = with_free(free, None, || out.push(node(), &[])).is_some();
         assert_eq!((drawn, out.warnings), (note.is_none(), note.map(String::from).into_iter().collect()), "{chunks} chunks, {free:?} bytes free");
+    }
+}
+
+/// A program without an end stops at the first object there is no room for, with one warning, and what it
+/// drew before stays. Each row leaves room for two of its objects.
+#[test]
+fn a_program_ends_at_the_first_object_there_is_no_room_for() {
+    let most = SavedSize::MOST;
+    let square = "{0 0 10 10 rectfill} loop";
+    let clipped = "{gsave 0 0 50 50 rectclip 0 0 10 10 rectfill grestore} loop";
+    let caught = "{{0 0 10 10 rectfill} stopped pop} loop";
+    // What follows the object there is no room for is not read.
+    let broken = "0 0 10 10 rectfill 0 0 10 10 rectfill 0 0 10 10 rectfill (";
+    let rows: [(&str, usize, SavedSize); _] = [
+        (square, (1 << 24) - 10, SavedSize::default()),
+        (broken, (1 << 24) - 10, SavedSize::default()),
+        (caught, (1 << 24) - 10, SavedSize::default()),
+        (square, 0, SavedSize { objects: most.objects - 2, anchors: 0 }),
+        (square, 0, SavedSize { objects: 0, anchors: most.anchors - 10 }),
+        // A group, its clipping path and the square.
+        (clipped, 0, SavedSize { objects: most.objects - 7, anchors: 0 }),
+    ];
+    for (program, elements, saved) in rows {
+        let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+        let out = Out::new(Document::new(100.0, 100.0), page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let mut it = Interp::new(program.as_bytes(), GState::default(), out);
+        (it.out.elements, it.out.saved) = (elements, saved);
+        let end = it.run();
+        assert_eq!((end, it.out.drawn.len()), (Ok(()), 2), "{program}, {elements} elements, {saved:?}");
+        assert_eq!(it.out.warnings, [TOO_MUCH], "{program}, {elements} elements, {saved:?}");
+        it.release();
+    }
+}
+
+/// Glyphs that had room stay when the group around them has none.
+#[test]
+fn glyphs_stay_when_there_is_no_room_for_their_group() {
+    let program = "/T3 << /FontType 3 /FontMatrix [1 0 0 1 0 0] /FontBBox [0 0 20 20] /Encoding 256 array \
+        /BuildChar {pop pop 30 0 setcharwidth 0 0 20 20 rectfill} >> dup /Encoding get 0 1 255 {1 index exch /a put} for pop \
+        definefont pop /T3 findfont setfont 5 5 moveto (abc) show {0 0 10 10 rectfill} loop";
+    let page = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+    let out = Out::new(Document::new(100.0, 100.0), page, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let mut it = Interp::new(program.as_bytes(), GState::default(), out);
+    it.out.saved = SavedSize { objects: SavedSize::MOST.objects - 3, anchors: 0 };
+    assert_eq!(it.run(), Ok(()));
+    let kept: Vec<_> = it.out.drawn.iter().map(|(_, n)| (n.name.as_deref(), n.children().map(Vec::len))).collect();
+    assert_eq!(kept, [(Some("abc"), Some(3))]);
+    assert_eq!(it.out.warnings, [TOO_MUCH]);
+    it.release();
+}
+
+/// An object that is no path has no anchors in the document, so it takes none of the room for anchors.
+#[test]
+fn an_image_takes_no_room_for_anchors() {
+    let image = "10 10 scale 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image";
+    assert_eq!(super::tests::run_looking(image, |it| (it.out.drawn.len(), it.out.saved)), (1, SavedSize { objects: 1, anchors: 0 }));
+}
+
+/// The objects and anchors counted for what a program draws are at least those of the document made of it.
+#[test]
+fn clips_and_pattern_cells_count_toward_what_a_file_may_draw() {
+    let pattern = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
+        /PaintProc {pop 0 0 4 4 rectfill 1 0 0 setrgbcolor 5 5 4 4 rectfill} >> matrix makepattern setpattern 0 0 60 60 rectfill";
+    let clip = "gsave 0 0 50 50 rectclip 0 0 10 10 rectfill 20 20 10 10 rectfill grestore";
+    // The pattern's two squares and the square it fills, and a group, its clipping path and two squares.
+    for (body, objects) in [(pattern, 3), (clip, 4), (&format!("{clip} {pattern}"), 7)] {
+        let saved = super::tests::run_looking(body, |it| it.out.saved);
+        let document = super::tests::read(body).document;
+        let (held, anchors) = document.native_read_size();
+        let held = held - document.layers.len();
+        assert!(objects <= held && held <= saved.objects, "{body}: {objects}, {held}, {saved:?}");
+        assert!(anchors <= saved.anchors, "{body}: {anchors}, {saved:?}");
     }
 }
 
