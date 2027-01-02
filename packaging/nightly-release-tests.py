@@ -1069,6 +1069,20 @@ class NightlyDispatchWaitsForSonar(unittest.TestCase):
             run_dispatch(github)
         self.assertEqual(self.posts(github), [])
 
+    def test_an_analysis_read_after_the_deadline_stops_the_dispatch(self):
+        github = FakeGitHub([True])
+        answer = github.open
+
+        def slow(request, timeout):
+            # The first read starts before the deadline. It ends after the longest time that a hosted job has.
+            github.sleep(6 * 60 * 60)
+            return answer(request, timeout)
+
+        github.open = slow
+        with self.assertRaisesRegex(RuntimeError, "in time"):
+            run_dispatch(github)
+        self.assertEqual(self.posts(github), [])
+
     def test_the_job_limit_leaves_room_for_the_whole_wait(self):
         source = (ROOT / ".github/workflows/nightly-dispatch.yml").read_text()
         limits = [int(minutes) for minutes in re.findall(r"(?m)^    timeout-minutes: (\d+)$", source)]
