@@ -207,42 +207,45 @@ fn the_colors_in_an_alpha_mask_do_not_choose_the_color_mode() {
     }
 }
 
-/// The colors of a luminosity mask that is used inside an alpha mask choose the color mode when art of
-/// the page uses the luminosity mask too, and only then.
+/// The colors of a luminosity mask that is used inside an alpha mask choose the color mode when the same
+/// form is also the art of a luminosity mask, or when art of the page uses the inner mask, and only then.
 #[test]
 fn a_luminosity_mask_in_an_alpha_mask_chooses_the_color_mode_where_it_is_used_again() {
     use super::import_fidelity::stream;
     let luminosity = first_extra(1);
-    let alpha = luminosity + 1;
+    let masked = luminosity + 1;
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceCMYK >>";
     let state = |name: &str, kind: &str, form: usize| format!("/{name} << /SMask << /Type /Mask /S /{kind} /G {form} 0 R >> >>");
     let inner = state("G1", "Luminosity", luminosity);
     let gray = "0.5 g 0 0 100 50 re f";
     let cmyk_art = stream(form, "0 1 0 0 k 0 0 100 50 re f");
     let masked_art = stream(&format!("{form} /Resources << /ExtGState << {inner} >> >>"), &format!("/G1 gs {gray}"));
-    for (again, want) in [(false, ColorMode::Rgb), (true, ColorMode::Cmyk)] {
-        let resources = format!("/ExtGState << {} {inner} >>", state("G0", "Alpha", alpha));
-        let second = if again { format!("/G1 gs {gray}") } else { String::new() };
-        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("q /G0 gs {gray} Q {second}")) };
+    let (outer, second) = (state("G0", "Alpha", masked), state("G2", "Luminosity", masked));
+    // The form draws with `G1` at the same depth in both masks, so that mask has one cache key in them.
+    for (again, want) in [("", ColorMode::Rgb), ("/G2 gs", ColorMode::Cmyk), ("/G1 gs", ColorMode::Cmyk)] {
+        let resources = format!("/ExtGState << {outer} {inner} {second} >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("q /G0 gs {gray} Q {again} {gray}")) };
         let back = import(&pdf_with(&[page], &[&cmyk_art, &masked_art], None)).unwrap();
-        assert_eq!(back.color_mode, want, "used again: {again}");
+        assert_eq!(back.color_mode, want, "then drawn with {again:?}");
     }
 }
 
-/// A tiling pattern first used in a luminosity mask inside an alpha mask contributes its colors
-/// when it fills art on the page.
+/// A tiling pattern first used in a luminosity mask inside an alpha mask contributes its colors when it
+/// fills art on the page, directly or in the cell of another pattern. Each fill counts there, as it does
+/// without the mask.
 #[test]
 fn a_tiling_pattern_in_a_nested_mask_chooses_the_color_mode_where_it_paints_again() {
     use super::import_fidelity::stream;
     let luminosity = first_extra(1);
     let (alpha, cell) = (luminosity + 1, luminosity + 2);
     let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceCMYK >>";
-    let patterns = format!("/Pattern << /P0 {cell} 0 R >>");
-    let paint = "/Pattern cs /P0 scn 0 0 100 50 re f";
+    let inner = format!("/Pattern << /P0 {cell} 0 R >>");
+    let patterns = format!("/Pattern << /P0 {cell} 0 R /P1 {} 0 R >>", cell + 1);
     let gray = "0.5 g 0 0 100 50 re f";
-    // The repeated fills let the importer reuse the cell on the page without reading it again.
-    let fills = (0..20).map(|i| format!("{} 0 4 50 re f ", i * 5)).collect::<String>();
-    let luminosity_art = stream(&format!("{form} /Resources << {patterns} >>"), &format!("/Pattern cs /P0 scn {fills}"));
+    let strips = |count: usize| (0..count).map(|i| format!("{} 0 2 50 re f ", i * 3)).collect::<String>();
+    // After the repeated fills the importer reuses the cells in the mask without reading them again.
+    let fills = strips(20);
+    let luminosity_art = stream(&format!("{form} /Resources << {patterns} >>"), &format!("/Pattern cs /P0 scn {fills} /Pattern cs /P1 scn {fills}"));
     let alpha_art = stream(
         &format!("{form} /Resources << /ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G {luminosity} 0 R >> >> >> >>"),
         &format!("/G1 gs {gray}"),
@@ -251,12 +254,30 @@ fn a_tiling_pattern_in_a_nested_mask_chooses_the_color_mode_where_it_paints_agai
         "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
         "0 1 0 0 k 0 0 5 5 re f",
     );
-    for (again, want) in [(false, ColorMode::Rgb), (true, ColorMode::Cmyk)] {
-        let resources = format!("{patterns} /ExtGState << /G0 << /SMask << /Type /Mask /S /Alpha /G {alpha} 0 R >> >> >>");
-        let second = if again { paint } else { "" };
-        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("q /G0 gs {gray} Q {second}")) };
-        let back = import(&pdf_with(&[page], &[&luminosity_art, &alpha_art, &cell_art], None)).unwrap();
-        assert_eq!(back.color_mode, want, "pattern fills the page: {again}");
+    let outer_cell_art = stream(
+        &format!("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << {inner} >>"),
+        "/Pattern cs /P0 scn 0 0 15 15 re f",
+    );
+    for (pattern, count, rgb, want) in [
+        ("P0", 0, 0, ColorMode::Rgb),
+        ("P0", 1, 0, ColorMode::Cmyk),
+        ("P1", 1, 0, ColorMode::Cmyk),
+        ("P0", 12, 6, ColorMode::Cmyk),
+        ("P1", 12, 6, ColorMode::Cmyk),
+        ("P0", 12, 24, ColorMode::Rgb),
+        ("P1", 12, 24, ColorMode::Rgb),
+    ] {
+        for masked in [false, true] {
+            let resources = format!("{patterns} /ExtGState << /G0 << /SMask << /Type /Mask /S /Alpha /G {alpha} 0 R >> >> >>");
+            let first = if masked { format!("q /G0 gs {gray} Q") } else { String::new() };
+            let content = format!("{first} /Pattern cs /{pattern} scn {} 1 0 0 rg {}", strips(count), strips(rgb));
+            let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &content) };
+            let back = import(&pdf_with(&[page], &[&luminosity_art, &alpha_art, &cell_art, &outer_cell_art], None)).unwrap();
+            assert_eq!(back.color_mode, want, "{count} fills with {pattern} and {rgb} RGB fills, masked art first: {masked}");
+            if masked {
+                assert_eq!(back.patterns.len(), 2, "{count} fills with {pattern}: the page and the mask share the swatches");
+            }
+        }
     }
 }
 
