@@ -2499,7 +2499,7 @@ pub fn two_script_font() -> Option<Vec<u8>> {
 
 /// A face named `family` that maps only the characters of `mapping` to the bundled Source Sans 3
 /// outlines of their letters, with no `GPOS` or `kern` table.
-pub(crate) fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
+pub fn remapped_source_sans(family: &str, postscript: &str, mapping: &[(char, char)]) -> Option<Vec<u8>> {
     use write_fonts::tables::cmap::Cmap;
 
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");

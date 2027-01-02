@@ -120,13 +120,13 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
 /// with the glyph of code B5, which is another sign. Type of a file has the glyph of each code it shows.
 #[test]
 fn signs_of_symbol_have_the_glyphs_of_their_codes() {
-    use vectorcraft_text::test_fonts::{SYMBOL_CODES, source_sans_gid, symbol_map_font};
+    use vectorcraft_text::test_fonts::{SYMBOL_CODES, remapped_source_sans, source_sans_gid, symbol_map_font};
 
     let db = FontDb::global();
     assert_eq!(db.add_font(symbol_map_font("Symbol Signs", "Symbol,Signs", SYMBOL_CODES).unwrap()), 1);
-    // The text shown, and the letters whose outlines the test font draws it with.
-    let drawn = |show: &str| {
-        let r = super::tests::read(&format!("/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto {show}"));
+    // The text shown in a font, and the letters whose outlines the test font draws it with.
+    let drawn_in = |font: &str, show: &str| {
+        let r = super::tests::read(&format!("/{font} findfont 20 scalefont setfont 10 60 moveto {show}"));
         let (mut text, mut gids) = (String::new(), vec![]);
         r.document.walk(|n| {
             if let NodeKind::Text(t) = &n.kind {
@@ -149,8 +149,13 @@ fn signs_of_symbol_have_the_glyphs_of_their_codes() {
         ("{pop pop 1 0 rmoveto} (\\264\\264m) kshow", "××µ", "XXM"),
         ("(\\264m1\\264) [14 15 9 16] xshow", "×µ1×", "XM1X"),
     ] {
-        assert_eq!(drawn(show), (text.to_string(), gids(letters)), "{show}");
+        assert_eq!(drawn_in("Symbol,Signs", show), (text.to_string(), gids(letters)), "{show}");
     }
+
+    // A Symbol font with a Unicode character map has the forms of a sign at characters for private use.
+    let forms = [('®', 'r'), ('\u{F6DA}', 'R'), ('\u{F8E8}', 'S'), ('™', 't'), ('\u{F6DB}', 'T'), ('©', 'c'), ('µ', 'M')];
+    assert_eq!(db.add_font(remapped_source_sans("Symbol Forms", "Symbol,Forms", &forms).unwrap()), 1);
+    assert_eq!(drawn_in("Symbol,Forms", "(\\322\\342\\324\\343m) show"), ("®®™©µ".to_string(), gids("RSTcM")));
 
     // The current point moves by the advance of the glyph shown.
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..Default::default() };

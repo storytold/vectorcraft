@@ -1926,15 +1926,18 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
     st.small_caps.is_some() && !st.all_caps && cluster.chars().next().is_some_and(|c| !is_mark(c) && st.digits.map(c).is_lowercase())
 }
 
-/// Is `cluster`, at byte `at`, a U+FFFD that starts one of `runs` and is drawn in `face` with the
-/// glyph chosen for it ([`CharStyle::glyph_alternate`])? U+FFFD holds the place of a glyph that no
-/// character stands for. Any other character that `face` has no glyph for is drawn in a font that
-/// has one, which a choice of `face` does not fit. A choice is not drawn in All Caps.
+/// Is `cluster`, at byte `at`, a U+FFFD or a sign of the Symbol font that starts one of `runs` and is
+/// drawn in `face` with the glyph chosen for it ([`CharStyle::glyph_alternate`])? U+FFFD holds the place
+/// of a glyph that no character stands for, and the character map of a Symbol font can lack a sign that
+/// the font has a glyph for ([`FontFace::symbol_sign`]). Any other character that `face` has no glyph for
+/// is drawn in a font that has one, which a choice of `face` does not fit. A choice is not drawn in All
+/// Caps.
 fn drawn_by_choice(runs: &[(Range<usize>, &CharStyle)], at: usize, cluster: &str, face: &FontFace) -> bool {
-    const PLACEHOLDER: char = char::REPLACEMENT_CHARACTER;
     let Some((run, st)) = runs.get(runs.partition_point(|(r, _)| r.start < at)) else { return false };
     let Some(choice) = st.glyph_alternate.as_ref().filter(|_| run.start == at && !st.all_caps) else { return false };
-    cluster.strip_prefix(PLACEHOLDER) == Some("") && face.draws(choice, PLACEHOLDER)
+    let c = choice.ch;
+    let sign = || crate::symbol_sign_of(c) == Some(c) && crate::is_symbol_font_name(&choice.font);
+    cluster.strip_prefix(c) == Some("") && (c == char::REPLACEMENT_CHARACTER || sign()) && face.draws(choice, c)
 }
 
 /// Does the face with character map `map` have a glyph for `c`? Yes for a face that cannot be read
