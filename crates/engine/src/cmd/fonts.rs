@@ -745,6 +745,8 @@ pub(super) struct PrintedFallbacks {
     /// Whether the art draws a placed document whose file is not mounted in the document: one past the
     /// limit of [`Document::with_bitmap_placed_art`], when that mounted only part of them.
     pub uninspected: bool,
+    /// Where the bytes of the files of all the images that the art draws are in memory.
+    pub image_files: BTreeSet<usize>,
 }
 
 /// Preview pixels used by the source art of an SVG effect image.
@@ -764,8 +766,9 @@ pub(super) fn rasterized_fallbacks(d: &Document, node: &Node) -> (PrintedFallbac
 /// over `areas` (document space; `None`: the whole of it) and in `extra`, art that the file holds
 /// besides, count, found as [`printed_art`] finds them for Print. `held` says what the export writes besides
 /// shown objects. The masks and tiles that it leaves out, and the layers of symbols and placed files that do
-/// not print, count where halftones and the images that `images` tells of show them. The other warnings in
-/// `all` are kept.
+/// not print, count where halftones and the images that `images` tells of show them. The warnings about the
+/// color of linked images ([`Document::image_notes`]) are kept for the images that this art draws, and the
+/// other warnings in `all` are kept.
 pub(super) fn drawn_preview_warnings(
     all: &[String],
     d: &Document,
@@ -773,7 +776,23 @@ pub(super) fn drawn_preview_warnings(
     areas: Option<&[Rect]>,
     (held, images): (HeldArt, EffectImages),
 ) -> Vec<String> {
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, false), areas, (held, images), None))
+    recounted_warnings(all, d, || drawn_fallbacks(d, (extra, false), areas, (held, images), None))
+}
+
+/// `all` without the warnings about the color of linked images that the art of `d` doesn't draw, for a file
+/// that holds its images as links. `held` and `images` are as for [`drawn_preview_warnings`].
+pub(super) fn drawn_color_warnings(all: Vec<String>, d: &Document, (held, images): (HeldArt, EffectImages)) -> Vec<String> {
+    if d.image_notes().is_empty() {
+        return all;
+    }
+    let drawn = drawn_fallbacks(d, (&[], false), None, (held, images), None);
+    all.into_iter().filter(|w| !tells_of_undrawn_images(w, d, &drawn)).collect()
+}
+
+/// Is `w` a warning about linked images of `d` ([`Document::image_notes`]) none of which is in `drawn`?
+fn tells_of_undrawn_images(w: &str, d: &Document, drawn: &PrintedFallbacks) -> bool {
+    let is_drawn = |file: &Arc<Vec<u8>>| drawn.image_files.contains(&(Arc::as_ptr(file) as usize));
+    !drawn.uninspected && d.image_notes().get(w).is_some_and(|files| !files.iter().any(is_drawn))
 }
 
 /// The objects that an export draws into images for their effects.
@@ -816,8 +835,9 @@ impl EffectImages {
     }
 }
 
-/// `all` with its preview warnings replaced by those of what `count` finds. With none, nothing is counted.
-fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) -> Vec<String> {
+/// `all` with its preview warnings replaced by those of what `count` finds, and without those about linked
+/// images of `d` that it doesn't find. With none, nothing is counted.
+fn recounted_warnings(all: &[String], d: &Document, count: impl FnOnce() -> PrintedFallbacks) -> Vec<String> {
     if all.is_empty() {
         return vec![];
     }
@@ -826,7 +846,8 @@ fn recounted_warnings(all: &[String], count: impl FnOnce() -> PrintedFallbacks) 
     if drawn.uninspected {
         warnings.push("The preview warnings count only part of the placed artwork because the inspection reached its limit.".into());
     }
-    warnings.extend(all.iter().filter(|w| !super::fileio::tells_of_previews(w)).cloned());
+    let kept = all.iter().filter(|w| !super::fileio::tells_of_previews(w) && !tells_of_undrawn_images(w, d, &drawn));
+    warnings.extend(kept.cloned());
     warnings
 }
 
@@ -852,7 +873,7 @@ pub(super) fn drawn_bitmap_preview_warnings(
     trace_options: Option<&vectorcraft_render::RenderOptions>,
 ) -> Vec<String> {
     let held = (HeldArt::with_hidden(hidden), EffectImages::RasterEffects);
-    recounted_warnings(all, || drawn_fallbacks(d, (extra, true), areas, held, trace_options))
+    recounted_warnings(all, d, || drawn_fallbacks(d, (extra, true), areas, held, trace_options))
 }
 
 /// The previews in the art of `d` and in `extra`, as [`drawn_preview_warnings`] counts them; with
@@ -2518,6 +2539,7 @@ impl<'a> Printed<'a> {
             out.placed.extend(inside.placed);
             out.placed_read_limit.extend(inside.placed_read_limit);
             out.placed_without_file.extend(inside.placed_without_file);
+            out.image_files.extend(inside.image_files);
         }
     }
 
@@ -2639,6 +2661,12 @@ impl<'a> Printed<'a> {
         if self.painting
             && let Some(fallbacks) = &mut self.fallbacks
         {
+            // With a color mask, `im` shows other pixels than those of the image's file.
+            if let NodeKind::Image(own) = &n.kind
+                && let Some(file) = self.d.images.get(&own.key)
+            {
+                fallbacks.image_files.insert(Arc::as_ptr(&file.bytes) as usize);
+            }
             if self.d.placed_preview_hit_read_limit(&im.key) {
                 fallbacks.placed_read_limit.insert(key);
             } else if self.d.is_placed_preview(&im.key) {

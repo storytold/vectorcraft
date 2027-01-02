@@ -1814,6 +1814,10 @@ pub(super) fn output_linked_images_with_cache<'a>(
         decoded.primary_notes = notes;
     } else if !matches!(art, OutputArt::Editable { image_warnings: false }) {
         warnings = notes.warnings();
+        let images = notes.images_by_warning();
+        if !images.is_empty() {
+            out.to_mut().keep_image_notes(&images);
+        }
     }
     if search != OutputSearch::Primary && !keys.is_empty() {
         let limited = base.alternate.is_some_and(|alternate| alternate.limited.get());
@@ -1898,6 +1902,7 @@ impl RecoveredImage {
     fn report_color(&self, notes: &mut ProfileNotes, included: bool, loss: Option<&str>) {
         if included && let Some(note) = joined_image_notes(self.color_note.as_deref(), loss) {
             notes.add(&self.link.path, note);
+            notes.add_image(&self.link.path, &self.image.blob.bytes);
         }
     }
 }
@@ -3666,6 +3671,9 @@ pub(crate) struct ProfileNotes {
     /// Each file's path and note.
     notes: Vec<(String, String)>,
     files: fileio::KnownFiles,
+    /// The bytes of the images that the notes are about, each with the place of its note, or `None` for a
+    /// file noted under another path.
+    images: Vec<(Option<usize>, Arc<Vec<u8>>)>,
 }
 
 impl ProfileNotes {
@@ -3676,6 +3684,27 @@ impl ProfileNotes {
             self.files.add(path);
             self.notes.push((path.to_owned(), note));
         }
+    }
+
+    /// Remember that the note of the file at `path`, added before, is about images that show `bytes`.
+    fn add_image(&mut self, path: &str, bytes: &Arc<Vec<u8>>) {
+        let note = self.notes.iter().position(|(known, _)| known == path);
+        if !self.images.iter().any(|(at, known)| *at == note && Arc::ptr_eq(known, bytes)) {
+            self.images.push((note, bytes.clone()));
+        }
+    }
+
+    /// The bytes of the images that each of [`Self::warnings`] is about. Those of a file noted under another
+    /// path count for every warning.
+    fn images_by_warning(&self) -> vectorcraft_doc::placed_document::ImageNotes {
+        let mut images_of = vectorcraft_doc::placed_document::ImageNotes::new();
+        for (note, warning) in self.warnings().into_iter().enumerate() {
+            let images = self.images.iter().filter(|(at, _)| at.is_none_or(|at| at == note));
+            images_of.entry(warning).or_default().extend(images.map(|(_, bytes)| bytes.clone()));
+        }
+        // A note without a known image is not tied to any.
+        images_of.retain(|_, images| !images.is_empty());
+        images_of
     }
 
     /// The warnings for a reply: each file's name and its note. Files of one name in different

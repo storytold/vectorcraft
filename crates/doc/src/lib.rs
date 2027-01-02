@@ -760,6 +760,10 @@ pub struct Document {
     /// Linked raster previews whose output search did not reach every enclosing copy.
     #[serde(skip)]
     image_preview_read_limit: BTreeSet<String>,
+    /// The output warnings about linked images, each with the files' bytes of the images it is about
+    /// ([`Document::keep_image_notes`]), never saved.
+    #[serde(skip)]
+    image_notes: placed_document::ImageNotes,
     /// Placement reads retained by a prepared document while its mounted resources are in use.
     #[serde(skip)]
     placed_reads: placed_document::PlacedReads,
