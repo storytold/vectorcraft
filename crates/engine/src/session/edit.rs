@@ -3736,8 +3736,9 @@ pub(crate) fn retain_drag_items(params: &mut Value, keep: impl Fn(NodeId) -> boo
             let id = if key == "ids" { item.as_u64() } else { item.get("id").and_then(Value::as_u64) };
             id.map(NodeId).is_none_or(&keep)
         });
-        // Joined anchors and mesh points can move alongside the selection.
-        left &= !list.is_empty() || matches!(key.as_str(), "with" | "meshPoints");
+        // Joined anchors and mesh points can move alongside the selection, and the anchors that share the
+        // edited curve follow it.
+        left &= !list.is_empty() || matches!(key.as_str(), "with" | "meshPoints" | "follow");
     }
     left
 }

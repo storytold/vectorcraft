@@ -703,7 +703,7 @@ fn write_gray_with_alpha(file: &std::path::Path) {
 }
 
 /// A drawing in `dir` opened without its linked file, its pictures in `paint`, with solid white or not.
-fn open_colored(dir: &vectorcraft_testkit::TempDir, paint: &vectorcraft_color::Paint, solid: bool) -> Session {
+fn open_colored(dir: &std::path::Path, paint: &vectorcraft_color::Paint, solid: bool) -> Session {
     let mut s = Session::new();
     s.execute("document.open", &json!({"path": write_see_through(dir.join("mark.fh9"))})).unwrap();
     let ids = linked_ids(&s);
@@ -748,6 +748,40 @@ fn an_export_warns_once_of_color_left_off_inside_a_placed_document() {
     write_gray_with_alpha(&dir.join("logo.png"));
     let r = s.execute("document.export", &json!({"format": "png", "path": dir.join("out.png")})).unwrap();
     assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+}
+
+/// Two placed documents that link to one image file give one warning of it. Image files of one name in two
+/// folders are named by their paths.
+#[test]
+fn an_export_names_each_image_file_of_placed_documents_once() {
+    use vectorcraft_color::{Color, Paint};
+
+    for folders in [["art", "art"], ["one", "two"]] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-placed-export-files");
+        let mut host = vectorcraft_engine_test_support::links::session();
+        for (folder, name, paint) in [(folders[0], "first", Color::rgb8(255, 0, 0)), (folders[1], "second", Color::rgb8(0, 0, 255))] {
+            let folder = dir.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let mut s = open_colored(&folder, &Paint::solid(paint), false);
+            let placed = folder.join(format!("{name}.vectorcraft"));
+            s.execute("document.save", &json!({"path": placed})).unwrap();
+            let r = host.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+            assert_eq!(r["linked"], true, "{r}");
+        }
+        for folder in folders {
+            write_gray_with_alpha(&dir.join(folder).join("logo.png"));
+        }
+        let r = host.execute("document.export", &json!({"format": "png", "path": dir.join("out.png")})).unwrap();
+        let warned = |ending: &str| {
+            let warnings = r["warnings"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str);
+            warnings.filter(|w| w.split_once("logo.png: ").is_some_and(|(before, _)| before.trim_end_matches(['/', '\\']).ends_with(ending))).count()
+        };
+        let apart = folders[0] != folders[1];
+        assert_eq!((warned(""), notes_of(&r, "logo.png")), if apart { (2, 0) } else { (1, 1) }, "{folders:?}: {r}");
+        for folder in folders.iter().filter(|_| apart) {
+            assert_eq!(warned(folder), 1, "{folder}: {r}");
+        }
+    }
 }
 
 #[test]

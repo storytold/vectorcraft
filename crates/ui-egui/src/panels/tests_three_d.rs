@@ -599,6 +599,24 @@ fn a_3d_effect_replaced_for_a_while_keeps_its_remembered_settings() {
     assert_eq!([committed, committed_beside], [50.0; 2].map(|depth| json!(depth)));
 }
 
+/// A canceled undo group puts the 3D effect that its commands replaced back, with its remembered settings. A
+/// group that is kept replaces it, and so does one that can't be taken back after Clear History.
+#[test]
+fn a_3d_effect_replaced_in_an_undo_group_counts_once_the_group_is_kept() {
+    let depths = [(true, false), (false, false), (true, true)].map(|(cancel, cleared)| {
+        depth_after(|app| {
+            app.run("edit.undoGroup.begin", json!({"label": "Turn"})).unwrap();
+            app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+            app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+            if cleared {
+                app.run("edit.clearHistory", json!({})).unwrap();
+            }
+            app.run("edit.undoGroup.end", json!({"cancel": cancel})).unwrap();
+        })
+    });
+    assert_eq!(depths, [70.0, 50.0, 50.0].map(|depth| json!(depth)));
+}
+
 /// What other commands do beside the replacement in a preview: a copy leaves it to the preview, which Cancel
 /// takes back. A failed batch keeps the preview it commits first, and a selection step that a previewed batch
 /// skips leaves the replacement of the steps before it.

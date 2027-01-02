@@ -51,11 +51,12 @@ impl Session {
     /// ([`Session::watches_effect`]).
     pub fn watch_effect(&mut self, slot: EffectSlot) {
         self.replaced_effects.retain(|replaced| *replaced != slot);
+        self.group_replaced_effects.retain(|replaced| *replaced != slot);
         self.watched_effects.insert(slot);
     }
 
     /// Whether the effect at `slot` is watched, and no command has replaced it since. A replacement in a
-    /// preview counts once the preview is committed.
+    /// preview counts once the preview is committed, and one in an undo group once the group ends.
     pub fn watches_effect(&self, slot: &EffectSlot) -> bool {
         self.watched_effects.contains(slot) && !self.replaced_effects.contains(slot)
     }
@@ -65,10 +66,31 @@ impl Session {
         self.watched_effects.retain(keep);
     }
 
-    /// Stops watching the effects at `slots`, which were replaced.
+    /// Stops watching the effects at `slots`, which were replaced. Those of a document with an open undo
+    /// group wait until the group closes.
     pub(crate) fn unwatch_effects(&mut self, slots: &[EffectSlot]) {
         for slot in slots {
-            self.watched_effects.remove(slot);
+            if self.in_undo_group(slot) {
+                self.group_replaced_effects.push(*slot);
+            } else {
+                self.watched_effects.remove(slot);
+            }
+        }
+    }
+
+    fn in_undo_group(&self, slot: &EffectSlot) -> bool {
+        self.docs.iter().any(|st| st.uid == slot.0 && st.undo_group.is_some())
+    }
+
+    /// Stops watching the effects that commands replaced in undo groups closed since, except in the documents
+    /// `restored` ([`crate::DocState::uid`]), which a canceled group gave back as they were before it.
+    pub(crate) fn settle_group_effects(&mut self, restored: &[u64]) {
+        for slot in std::mem::take(&mut self.group_replaced_effects) {
+            if self.in_undo_group(&slot) {
+                self.group_replaced_effects.push(slot);
+            } else if !restored.contains(&slot.0) {
+                self.watched_effects.remove(&slot);
+            }
         }
     }
 

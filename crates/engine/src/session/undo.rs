@@ -281,12 +281,16 @@ impl Session {
         let mut restored_item = None;
         let held = self.held_interaction.as_ref().map(|h| h.uid);
         let mut held_first = None;
+        // The documents that the cancel leaves as they were before their groups.
+        let mut restored = vec![];
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
             }
             let Some(mut g) = st.undo_group.take() else { continue };
             let group_step = g.has_undo_step(&st.history);
+            let unchanged = g.first.as_ref().is_none_or(|first| Arc::ptr_eq(first, &st.doc));
+            restored.extend((cancel && (group_step || unchanged)).then_some(st.uid));
             // The journal drops the canceled group's entries.
             let dropped = cancel && (group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo));
             if cancel {
@@ -383,6 +387,7 @@ impl Session {
             // What only the group could give back is out of reach now.
             st.prune_bookmarks();
         }
+        self.settle_group_effects(&restored);
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }

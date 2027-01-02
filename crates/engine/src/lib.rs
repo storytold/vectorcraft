@@ -477,6 +477,9 @@ pub struct Session {
     /// The watched effects that the running command, its steps or a preview replaced, until
     /// [`Session::note_replaced_effects`] stops watching them or [`Session::preview`] keeps them in its interaction.
     replaced_effects: Vec<EffectSlot>,
+    /// The watched effects that commands in the open undo groups replaced, until the group of their document
+    /// closes ([`Session::settle_group_effects`]).
+    group_replaced_effects: Vec<EffectSlot>,
     /// The documents closed last ([`Session::closed_documents`]).
     pub(crate) closed: session::closed::Closed,
     /// Selection commands to replay before a batch step switches documents. Present only
