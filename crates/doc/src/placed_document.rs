@@ -600,32 +600,11 @@ fn walk_all<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node)) {
     }
 }
 
-/// The roots of `d`'s art: layers, symbol definitions, graph designs, pattern swatches and
-/// [`Document::mounted_art`].
-pub(crate) fn roots(d: &Document) -> impl Iterator<Item = &Arc<Node>> {
-    d.layers
-        .iter()
-        .chain(d.symbols.iter().map(|s| &s.art))
-        .chain(d.graph_designs.iter().map(|g| &g.art))
-        .chain(d.patterns.iter().flat_map(|p| &p.art))
-        .chain(d.mounted_art.iter().map(|(n, _)| n))
-}
-
-/// [`roots`], to change them.
-pub(crate) fn roots_mut(d: &mut Document) -> impl Iterator<Item = &mut Arc<Node>> {
-    d.layers
-        .iter_mut()
-        .chain(d.symbols.iter_mut().map(|s| &mut s.art))
-        .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
-        .chain(d.patterns.iter_mut().flat_map(|p| &mut p.art))
-        .chain(d.mounted_art.iter_mut().map(|(n, _)| n))
-}
-
 impl Document {
-    /// Visit every placed document: in the layers, then in symbol definitions and pattern
-    /// swatches, opacity-mask art included.
+    /// Visit every placed document in the art of the document ([`Self::art_roots`]), opacity-mask art
+    /// included.
     pub fn visit_placed<'a>(&'a self, mut f: impl FnMut(&'a Node, &'a PlacedDocument)) {
-        for root in roots(self) {
+        for root in self.art_roots() {
             walk_all(root, &mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind {
                     f(n, p);
@@ -792,7 +771,7 @@ impl Document {
                 update(&mut design.art, &doc, &designs, (false, true), &mut steps);
             }
             steps.room = None;
-            for (root, enclosing) in roots_mut(self).zip(doc.roots_in_knockout_groups()) {
+            for (root, enclosing) in self.art_roots_mut().zip(doc.roots_in_knockout_groups()) {
                 update(root, &doc, &designs, (false, enclosing), &mut steps);
             }
             // The steps have ids that the new symbols' art must not get.
@@ -851,7 +830,8 @@ impl Document {
         // Art of a file is walked as the file holds it, with the prefix its names take in the document.
         let mut files = HashSet::new();
         let own = self.symbols.iter().filter(|s| !self.is_unsliced_copy(&s.name)).map(|s| &s.art);
-        let others = self.graph_designs.iter().map(|g| &g.art).chain(self.patterns.iter().flat_map(|p| &p.art));
+        let edited = self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref());
+        let others = self.graph_designs.iter().map(|g| &g.art).chain(self.patterns.iter().chain(edited).flat_map(|p| &p.art));
         let roots = self.layers.iter().chain(own).chain(others).chain(self.mounted_art.iter().map(|(n, _)| n));
         let mut left: Vec<(String, Arc<Node>)> = roots.map(|n| (String::new(), n.clone())).collect();
         while let Some((file, n)) = left.pop() {
@@ -904,7 +884,7 @@ impl Document {
             }
         }
         let images = self.images.clone();
-        for root in roots_mut(self) {
+        for root in self.art_roots_mut() {
             update(root, keys, &images);
         }
         self.placed_preview_keys.extend(keys.iter().cloned());
@@ -4646,7 +4626,7 @@ impl PlacedFile {
                 earlier = earlier.filter(|(_, from)| *from == key);
                 bytes = unkept.then(|| Arc::downgrade(&file.own_bytes(&e)));
             }
-            let art: Vec<&Node> = std::iter::once(e.art.as_ref()).chain(roots(&e.doc).map(Arc::as_ref)).collect();
+            let art: Vec<&Node> = std::iter::once(e.art.as_ref()).chain(e.doc.art_roots().map(Arc::as_ref)).collect();
             Self::push_all(&e.doc, &art, dependencies, Some((at, file.depth)), &mut left);
         }
         if let Some(bytes) = bytes
@@ -4905,7 +4885,7 @@ impl Document {
             return;
         }
         let mut placed = Vec::new();
-        let art: Vec<&Node> = roots(self).map(Arc::as_ref).collect();
+        let art: Vec<&Node> = self.art_roots().map(Arc::as_ref).collect();
         PlacedFile::push_all(self, &art, self.placed_reads.brush_dependencies, None, &mut placed);
         let placed: HashMap<&str, &[PlacedDocument]> = placed.iter().map(|file| (file.links[0].key.as_str(), &file.links[..])).collect();
         scans().trim(MAX_KEPT_SWATCHES, &|(key, _, folder)| match (placed.get(key.as_str()), folder) {
@@ -4924,7 +4904,7 @@ impl Document {
         // and template layers anywhere. In symbols, masks and the other art it leaves out the
         // template layers that an appearance reads.
         let print_off = |n: &Node| matches!(n.kind, NodeKind::Layer { printable: false, .. });
-        let shown: Vec<&Node> = layers.iter().chain(roots(self).skip(self.layers.len())).map(Arc::as_ref).collect();
+        let shown: Vec<&Node> = layers.iter().chain(self.art_roots().skip(self.layers.len())).map(Arc::as_ref).collect();
         let mut templates = false;
         shown.iter().for_each(|root| walk_all(root, &mut |n| templates |= n.is_template()));
         let printing = (templates || layers.iter().any(|n| holds_layer(n, &print_off, &Node::is_layer))).then(|| {
@@ -4936,7 +4916,7 @@ impl Document {
                 Cow::Owned(emptied) => emptied,
             }
         });
-        let printed: Option<Vec<&Node>> = printing.as_ref().map(|printing| roots(printing).map(Arc::as_ref).collect());
+        let printed: Option<Vec<&Node>> = printing.as_ref().map(|printing| printing.art_roots().map(Arc::as_ref).collect());
         PlacedFile::push_all(self, printed.as_ref().unwrap_or(&shown), dependencies, None, &mut files);
         if printed.is_some() {
             let mut others = Vec::new();
@@ -4968,7 +4948,7 @@ impl Document {
     /// with does.
     pub fn mounts_placed(&self, dependencies: PlacementDependencies) -> bool {
         self.has_placed() || {
-            let art: Vec<&Node> = roots(self).map(|root| &**root).collect();
+            let art: Vec<&Node> = self.art_roots().map(Arc::as_ref).collect();
             !dependencies(self, &art).is_empty()
         }
     }
@@ -5182,7 +5162,7 @@ impl Document {
         let mut placements = Vec::new();
         let mut seen = BTreeSet::new();
         // The layers are the first roots.
-        for (i, root) in roots(self).enumerate() {
+        for (i, root) in self.art_roots().enumerate() {
             let wanted = keys.filter(|_| i < self.layers.len());
             walk_all(root, &mut |n| {
                 if let NodeKind::PlacedDocument(p) = &n.kind
@@ -5194,7 +5174,7 @@ impl Document {
             });
         }
         if let Some(dependencies) = self.placed_reads.dependencies() {
-            let art: Vec<_> = roots(self).map(Arc::as_ref).collect();
+            let art: Vec<_> = self.art_roots().map(Arc::as_ref).collect();
             placements.extend(dependencies(self, &art).into_iter().filter(|p| seen.insert(p.key.clone())));
         }
         if placements.is_empty() {
@@ -5406,7 +5386,7 @@ impl Document {
             if incomplete {
                 continue;
             }
-            let inner: Vec<_> = std::iter::once(e.art.as_ref()).chain(roots(&e.doc).map(Arc::as_ref)).collect();
+            let inner: Vec<_> = std::iter::once(e.art.as_ref()).chain(e.doc.art_roots().map(Arc::as_ref)).collect();
             let mut enqueue = |q: &PlacedDocument| {
                 if incomplete {
                     return;
@@ -5932,8 +5912,8 @@ impl Document {
     fn read_placements(&self) -> Arc<ReadPlacements> {
         READ_PLACEMENTS.with_borrow_mut(|cached| {
             if let Some(index) = cached
-                && index.roots.len() == roots(self).count()
-                && index.roots.iter().zip(roots(self)).all(|(a, b)| Weak::ptr_eq(a, &Arc::downgrade(b)))
+                && index.roots.len() == self.art_roots().count()
+                && index.roots.iter().zip(self.art_roots()).all(|(a, b)| Weak::ptr_eq(a, &Arc::downgrade(b)))
                 && Weak::ptr_eq(&index.named, &Arc::downgrade(&self.placed_reads.named))
                 && Weak::ptr_eq(&index.mounted, &Arc::downgrade(&self.placed_reads.files))
             {
@@ -5950,7 +5930,7 @@ impl Document {
                 }
             }
             let index = Arc::new(ReadPlacements {
-                roots: roots(self).map(Arc::downgrade).collect(),
+                roots: self.art_roots().map(Arc::downgrade).collect(),
                 named: Arc::downgrade(&self.placed_reads.named),
                 mounted: Arc::downgrade(&self.placed_reads.files),
                 placements: ReadPlacements::distinct_paths(placements),
@@ -7739,6 +7719,12 @@ pub(crate) mod tests {
         let member = Node::group(NodeId(71), vec![Arc::new(placed)]);
         Arc::make_mut(&mut placed_in.layers[0]).children_mut().unwrap().push(Arc::new(member));
         assert!(placed_in.unshown_unsliced_copies().is_empty(), "{:?}", placed_in.unshown_unsliced_copies());
+        // Placed in the original of the pattern being edited, it shows them too.
+        let mut in_original = host.clone();
+        let tile = Node::new(NodeId(72), NodeKind::PlacedDocument(Box::new(scaled.clone())));
+        let original = Some(crate::PatternDef::new("Tile", vec![Arc::new(tile)]));
+        in_original.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: host.layers[0].id, original });
+        assert!(in_original.unshown_unsliced_copies().is_empty(), "{:?}", in_original.unshown_unsliced_copies());
         // Art given in place of the file's shows what it names, not what the file's art did.
         placed_in.set_placed_art(&scaled.key, Arc::new(instance(copies[0])));
         assert_eq!(placed_in.unshown_unsliced_copies(), std::collections::BTreeSet::from([copies[1]]));
@@ -10080,7 +10066,7 @@ pub(crate) mod tests {
     #[test]
     fn placement_index_does_not_keep_document_roots_or_mounted_reads_alive() {
         let host = Document::new(100.0, 100.0);
-        let roots: Vec<_> = roots(&host).map(Arc::downgrade).collect();
+        let roots: Vec<_> = host.art_roots().map(Arc::downgrade).collect();
         assert!(!roots.is_empty());
         let named = Arc::downgrade(&host.placed_reads.named);
         let index = host.read_placements();
@@ -11062,6 +11048,40 @@ pub(crate) mod tests {
                 [in_layer, Off, Neutral, Off, Neutral, Neutral],
                 "Page Knockout Group: {page_knockout}, an edited layer: {edited}"
             );
+        }
+    }
+
+    /// The original of a pattern being edited belongs to the document: a placed document there counts, and older
+    /// apps get a group for it, neutral as in a tile. The art of a stored brush after it still gets Knockout Group
+    /// Off.
+    #[test]
+    fn a_placed_document_in_the_original_of_an_edited_pattern_is_part_of_the_document() {
+        use crate::Knockout::{Neutral, Off};
+        for with_brush in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let original = Some(crate::PatternDef::new("Tile", vec![Arc::new(small_art("edited-pattern", 14, 0.0))]));
+            d.pattern_edit = Some(crate::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original });
+            if with_brush {
+                d.mounted_art.push((Arc::new(small_art("edited-pattern", 15, 0.0)), serde_json::Value::Null));
+            }
+            let mut placed = vec![];
+            d.visit_placed(|n, _| placed.push(n.id.0));
+            assert_eq!(placed, [14, 15][..=usize::from(with_brush)]);
+            assert!(d.has_placed());
+            d.placed_as_groups();
+            assert!(!d.has_placed(), "a brush too: {with_brush}");
+            let tile = d.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()).unwrap();
+            assert_eq!(tile.art[0].id, NodeId(14));
+            let mut ids = std::collections::HashSet::new();
+            for root in &tile.art {
+                crate::swatches::walk_with_masks(root, &mut |node| {
+                    assert!(ids.insert(node.id), "the original tile repeats object ID {:?}", node.id);
+                });
+            }
+            assert!(ids.len() > 1, "the placed artwork has its own objects");
+            let art = tile.art.iter().chain(d.mounted_art.iter().map(|(n, _)| n));
+            let groups: Vec<_> = art.map(|n| (matches!(n.kind, NodeKind::Group { .. }), n.knockout)).collect();
+            assert_eq!(groups, [(true, Neutral), (true, Off)][..=usize::from(with_brush)]);
         }
     }
 

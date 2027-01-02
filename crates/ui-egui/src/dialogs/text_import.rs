@@ -175,13 +175,13 @@ pub(crate) fn stays_on_disk(file: &OpenFile) -> bool {
 
 /// Asks how to read a text file. OK calls `open` with the params `p` and the chosen options.
 fn ask_to_open(app: &mut VectorcraftApp, p: &Value, open: impl Fn(&mut VectorcraftApp, Value) -> Result<(), String> + 'static) -> bool {
-    let params = p.clone();
+    let (params, apart) = (p.clone(), crate::closed_docs::is_apart(app));
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     let dialog = HostedParamDialog::new(&ctx, KIND, starting_fields(app), build).held_ok();
     open_held(app, dialog, move |app, result| {
         let mut p = params.clone();
         p["text"] = options(&result.fields);
-        open(app, p)
+        crate::closed_docs::opening_apart(app, apart, |app| open(app, p))
     })
     .is_some()
 }

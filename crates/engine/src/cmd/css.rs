@@ -9,7 +9,7 @@ use vectorcraft_svg::{CssOptions, CssSheet, WITHOUT_PICTURE, css_rules_with};
 
 use super::fileio::{
     Note, ObjectCrops, OutputCrops, check_files_not_lossy_overwrite, check_replaceable, default_name, encode_with_notes_and_base, lossy_source,
-    note_texts, write_export_file,
+    note_texts, over_own_file_at, will_write_beside, write_export_file,
 };
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
@@ -136,10 +136,17 @@ fn given_text<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>>
 }
 
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    over_own_file_at(s, p, |s| export_sheet(s, p))
+}
+
+/// [`export`], where the writers compare the document's own file.
+fn export_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "css.export";
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
+    // The pictures go beside the sheet, under the names of its rules.
+    will_write_beside(path);
     switch_or(p, "acknowledgeLoss", false, C)?;
     let ids = match scope.unwrap_or("selection") {
         "selection" => targets(s, p)?,

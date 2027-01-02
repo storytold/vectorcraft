@@ -17,8 +17,8 @@ use super::edit::{refuse_symbol_part, roots_in_paint_order, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, LibrarySurfaces, OutputCrops, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, Texture, TextureBudget,
     TextureReads, check_files_not_lossy_overwrite, check_replaceable, check_screen_settings, create_dir, export_screens, first_screen_folders,
-    image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in, readable_screen_settings, replaced, replaces_reply, safe_file_name,
-    screen_file_names_of, store_screen_settings, textures, with_screen_export_preset,
+    image_maps, lossy_source, may_match_larger, mesh_file_names, mesh_files_in, over_own_file_at, readable_screen_settings, replaced, replaces_reply,
+    safe_file_name, screen_file_names_of, store_screen_settings, textures, will_write_beside, with_screen_export_preset,
 };
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, ok, recorded_switch_or, str_param, switch_or, text_param,
@@ -375,6 +375,11 @@ fn counted_textures(
 }
 
 fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
+    over_own_file_at(s, p, |s| export_meshes(s, p))
+}
+
+/// [`export_3d`], where the writers compare the document's own file.
+fn export_meshes(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "assets.export3D";
     let d = &s.doc()?.doc;
     let ids = if p.get("assets").is_some_and(|v| !v.is_null()) {
@@ -404,17 +409,21 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
         *slot = Some(export);
         return Ok(Value::Null);
     }
+    will_write_beside(folder.map(|dir| format!("{dir}/")).as_deref());
     let made = export.make()?;
     let Some(dir) = folder else { return Ok(made.returned()) };
     let paths = made.paths(dir);
-    check_replaceable(paths.iter().map(String::as_str))?;
-    let replaced = replaced(s.replace_check.as_ref(), paths.iter().map(String::as_str));
+    let all = || paths.iter().map(String::as_str);
+    check_replaceable(all())?;
+    let replaced = replaced(s.replace_check.as_ref(), all());
     if !replaced.is_empty() {
         return Ok(replaces_reply(&replaced));
     }
     if let Some(source) = &lossy {
-        check_files_not_lossy_overwrite(source, paths.iter().map(String::as_str), C)?;
+        check_files_not_lossy_overwrite(source, all(), C)?;
     }
+    // Another program can write a file while the replacement is asked about.
+    check_replaceable(all())?;
     // A cancel during the checks makes no folder, and one while the folder is made writes no file.
     cancel::check()?;
     create_dir(dir)?;

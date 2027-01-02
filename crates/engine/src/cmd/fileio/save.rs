@@ -2040,12 +2040,22 @@ impl SaveJob {
         false
     }
 
+    /// Lists the requested and resolved paths of the files of a native save. The document's requested
+    /// path comes first. A save in another format has no placeable files.
+    fn placeable_files(&self) -> Vec<String> {
+        let Some(own) = self.plan.path.as_ref().filter(|_| matches!(self.plan.format.id, "vectorcraft" | "template")) else { return vec![] };
+        let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = std::collections::HashSet::new();
+        std::iter::once(own).chain(written.iter().flat_map(|file| [&file.named, &file.path])).filter(|path| seen.insert(*path)).cloned().collect()
+    }
+
     /// Finish the save for document `uid` if it is still open. End its Data Recovery copy once
     /// its own file is saved and no unsaved edits remain; the copy of a save whose folder is not known
-    /// to be flushed is kept until then ([`crate::cmd::recovery::saved`]). Refresh placements in other documents.
-    /// A missing artboard keeps its old placements while the others update. If a document refuses
-    /// the update, all its placements keep what they showed. Return one warning per distinct reason
-    /// per document for [`add_save_warnings`]. A missing file or one the opener may not read gives none.
+    /// to be flushed is kept until then ([`crate::cmd::recovery::saved`]). Refresh placements of each
+    /// native file it wrote in other documents. A missing artboard keeps its old placements while the
+    /// others update. If a document refuses the update, all its placements keep what they showed. Return
+    /// one warning per distinct reason per document for [`add_save_warnings`]. A missing file or one the
+    /// opener may not read gives none.
     pub fn complete(self, s: &mut Session, uid: u64) -> Vec<String> {
         let saved = self.plan.path.clone().filter(|_| self.plan.retargets());
         let unflushed = std::mem::take(&mut *self.unflushed.lock().unwrap_or_else(PoisonError::into_inner));
@@ -2054,8 +2064,8 @@ impl SaveJob {
             last.retain(|k, _| carried_to_new_documents(k));
             s.prefs.native_save_options = last;
         }
-        // The other open documents that place this one show the new version.
-        let written = self.plan.path.clone().filter(|_| matches!(self.plan.format.id, "vectorcraft" | "template"));
+        // The other open documents that place this one or the file of an artboard show the new version.
+        let placeable = self.placeable_files();
         // A save of the arrowheads file lists its heads in the arrowhead menus, and one of the
         // bevels file its bevels in the Bevel Shape menus.
         let native = self.plan.format.id == "vectorcraft";
@@ -2073,12 +2083,12 @@ impl SaveJob {
             // Also when the document closed while its file was being written.
             s.note_plugin_event(vectorcraft_plugins::Event::DocumentSaved, uid);
         }
-        let Some(path) = written else { return vec![] };
+        let Some(path) = placeable.first() else { return vec![] };
         if native {
-            s.arrowheads_saved(&path);
-            s.bevels_saved(&path);
+            s.arrowheads_saved(path);
+            s.bevels_saved(path);
         }
-        crate::cmd::links::refresh_placed(s, uid, &path)
+        crate::cmd::links::refresh_placed(s, uid, &placeable)
     }
 }
 

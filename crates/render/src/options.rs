@@ -46,7 +46,7 @@ pub(crate) fn check_raster_size(w: u32, h: u32, peak_bytes: u64) -> Result<(), S
 }
 
 /// This computer's memory ([`crate::installed_memory`]), read once.
-fn memory() -> Option<u64> {
+pub(crate) fn memory() -> Option<u64> {
     static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
     *MEMORY.get_or_init(crate::installed_memory)
 }
@@ -80,15 +80,10 @@ pub(crate) fn needs_tiles(w: u32, h: u32) -> bool {
     w > MAX_RASTER_SIDE || h > MAX_RASTER_SIDE || u64::from(w) * u64::from(h) > BASE_RASTER_PIXELS
 }
 
-/// An error when an image of `w` × `h` pixels drawn in tiles is larger than this computer's memory
-/// allows beside `held` bytes of other files of the same export.
-pub(crate) fn check_tiled_size(w: u32, h: u32, held: u64) -> Result<(), String> {
-    check_tiled_memory(w, h, held, memory())
-}
-
-/// [`check_tiled_size`] on a computer with `memory` bytes: as [`raster_pixel_limit`], three quarters
-/// of it may be used, [`BASE_RASTER_PIXELS`] are always allowed for an image on its own, and no more
-/// than those where the memory isn't known. An image that would fit without the other files says so.
+/// An error when an image of `w` × `h` pixels drawn in tiles is larger than a computer with `memory`
+/// bytes allows beside `held` bytes of other files of the same export: as [`raster_pixel_limit`], three
+/// quarters of it may be used, [`BASE_RASTER_PIXELS`] are always allowed for an image on its own, and no
+/// more than those where the memory isn't known. An image that would fit without the other files says so.
 pub(crate) fn check_tiled_memory(w: u32, h: u32, held: u64, memory: Option<u64>) -> Result<(), String> {
     let limit = |held: u64| {
         let least = if held == 0 { BASE_RASTER_PIXELS } else { 0 };
@@ -115,11 +110,16 @@ pub(crate) fn check_tiled_memory(w: u32, h: u32, held: u64, memory: Option<u64>)
 /// Raster exports check this first, because the renderer can only clamp (wrong picture) or fail
 /// (abort) at those sizes.
 pub fn raster_size(region: Rect, scale: f64) -> Result<(u32, u32), String> {
+    raster_size_in(region, scale, EXPORT_PEAK_BYTES, memory())
+}
+
+/// [`raster_size`] for an export that peaks at `peak_bytes` per pixel, on a computer with `memory` bytes.
+pub(crate) fn raster_size_in(region: Rect, scale: f64, peak_bytes: u64, memory: Option<u64>) -> Result<(u32, u32), String> {
     if !(scale.is_finite() && scale > 0.0) {
         return Err(format!("invalid scale {scale}"));
     }
     let (w, h) = region_pixels(region, scale);
-    check_raster_size(w, h, EXPORT_PEAK_BYTES)?;
+    check_raster_memory(w, h, peak_bytes, memory)?;
     Ok((w, h))
 }
 

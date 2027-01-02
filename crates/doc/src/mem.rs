@@ -421,7 +421,7 @@ impl<'a> Walk<'a> {
                 }
             }
             let mut out = HashSet::default();
-            for n in crate::placed_document::roots(other) {
+            for n in other.art_roots() {
                 add(n, &mut out);
             }
             out

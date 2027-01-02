@@ -336,6 +336,111 @@ fn a_jpeg_xl_row_too_small_to_write_leaves_no_files() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A raster file with a side past the limit of every format, or of its own, is refused before the folder is made and
+/// before an earlier row or artboard is written. Rows that fit are all written. A row that writes the bounds of the art
+/// is checked with those, and not with the artboard.
+#[test]
+fn a_raster_row_too_large_to_write_leaves_no_files() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 10, "height": 2})).unwrap();
+    s.execute("artboard.new", &json!({"x": 20, "y": 0, "width": 1000, "height": 2})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("screens-too-large");
+    let folder = dir.join("out");
+    let run = |s: &mut Session, rows: &Value| s.execute("document.exportForScreens", &json!({"folder": folder.to_string_lossy(), "formats": rows}));
+    let written = |r: crate::Result<Value>| r.unwrap()["files"].as_array().map(Vec::len);
+    let limited = "raster exports are limited";
+    for (row, text) in [
+        (json!({"format": "png", "scale": 40}), limited),
+        (json!({"format": "jpg", "ppi": 10000}), limited),
+        (json!({"format": "tiff", "scale": 33}), limited),
+        (json!({"format": "webp", "scale": 20}), "too large for WebP"),
+        (json!({"format": "psd", "scale": 31}), "too large for PSD"),
+    ] {
+        for rows in [json!([{"format": "png"}, row]), json!([row])] {
+            let e = run(&mut s, &rows).unwrap_err().to_string();
+            assert!(e.contains(text) && e.contains("document.exportForScreens"), "{rows}: {e}");
+            assert!(!folder.exists(), "{rows}: {e}");
+        }
+    }
+    let malformed = json!([{"format": "png"}, {"format": "webp", "rect": [0, 0, 10]}]);
+    let e = run(&mut s, &malformed).unwrap_err().to_string();
+    assert!(e.contains("rect and artboard contradict each other") && !folder.exists(), "{e}");
+    let rows = json!([{"format": "png"}, {"format": "webp", "scale": 2}, {"format": "psd", "ppi": 144}]);
+    assert_eq!(written(run(&mut s, &rows)), Some(6));
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    let of_art = json!([{"format": "png"}, {"format": "webp", "scale": 20, "useArtboards": false}]);
+    s.execute("shape.rectangle", &json!({"x": 1, "y": 0, "width": 4, "height": 2})).unwrap();
+    assert_eq!(written(run(&mut s, &of_art)), Some(4));
+    std::fs::remove_dir_all(&folder).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 0, "width": 1000, "height": 2})).unwrap();
+    let e = run(&mut s, &of_art).unwrap_err().to_string();
+    assert!(e.contains("too large for WebP") && !folder.exists(), "{e}");
+}
+
+/// A raster row that draws the art's bounds includes the reach of a placed file recovered
+/// beside the document. If that row is too large, no earlier row is written.
+#[test]
+fn a_raster_row_too_large_with_a_relative_placed_file_leaves_no_files() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::links::hash_bytes;
+    use vectorcraft_doc::placed_document::key_for;
+    use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, NodeKind, PlacedDocument};
+
+    let dir = vectorcraft_testkit::TempDir::new("screens-relative-placed-bounds");
+    let source_name = "shadow.vectorcraft";
+    let mut source = Document::new(20.0, 2.0);
+    let id = source.alloc_id();
+    let layer = source.layers[0].id;
+    let shape = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 2.0));
+    let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    source.insert(Some(layer), 0, Node::path(id, shape, look)).unwrap();
+    Arc::make_mut(&mut source.layers[0]).appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 20, "y": 0, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    let bytes = vectorcraft_format::save_file(&source);
+    std::fs::write(dir.join(source_name), &bytes).unwrap();
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 20, "height": 2})).unwrap();
+    s.execute("document.save", &json!({"path": dir.join("parent.vectorcraft")})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let hash = hash_bytes(&bytes);
+    let key = key_for(&hash, 1, true, Default::default());
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(20, 2, image::Rgb([0, 0, 0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut proxy = ImageBlob::new("image/png", png);
+    proxy.proxy = Some(proxy.bytes.clone());
+    d.images.insert(key.clone(), proxy);
+    let placed = PlacedDocument {
+        link: LinkInfo {
+            path: dir.join("missing").join(source_name).to_string_lossy().into_owned(),
+            relative: Some(source_name.into()),
+            hash: Some(hash),
+            size: Some(bytes.len() as u64),
+            ..LinkInfo::default()
+        },
+        key,
+        width: 20.0,
+        height: 2.0,
+        xf: Affine::scale(15.0),
+        bounding: true,
+        page_box: Default::default(),
+        placement: Default::default(),
+    };
+    let id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+
+    let folder = dir.join("out");
+    let rows = json!([{"format": "png"}, {"format": "webp", "scale": 40, "useArtboards": false}]);
+    let e = s.execute("document.exportForScreens", &json!({"folder": folder, "formats": rows})).unwrap_err().to_string();
+    assert!(e.contains("too large for WebP") && !folder.exists(), "{e}");
+}
+
 /// A prepared export uses the trimming preference captured before encoding.
 #[test]
 fn a_prepared_export_keeps_its_stroke_trimming_setting() {

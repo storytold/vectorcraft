@@ -1461,6 +1461,60 @@ fn a_save_for_an_older_version_keeps_the_combined_3d_faces_of_placed_documents()
     }
 }
 
+/// A save for an older version recovers linked artwork in the original tile of an edited pattern.
+#[test]
+fn an_older_save_recovers_placed_art_in_the_original_pattern() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{OpacityMask, PatternDef, PatternEdit, swatches::walk_with_masks};
+
+    for masked in [false, true] {
+        let dir = Folder::new(if masked { "placed-original-mask" } else { "placed-original-tile" });
+        let (linked, parent, older) = (dir.file("source.vectorcraft"), dir.file("parent.vectorcraft"), dir.file("older.vectorcraft"));
+        source(&linked, 100.0, 50.0, RED, 1);
+
+        let mut s = session();
+        let id = place(&mut s, &linked);
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let placed = d.remove(id).unwrap();
+        let tile = if masked {
+            let owner = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look(BLUE));
+            Arc::new(owner.with_mask(Some(Box::new(OpacityMask::new((*placed).clone(), true)))))
+        } else {
+            placed
+        };
+        let layer = d.add_layer(Some("Pattern edit"));
+        d.patterns.push(PatternDef::new("Tile", vec![]));
+        d.pattern_edit = Some(PatternEdit { pattern: "Tile".into(), layer, original: Some(PatternDef::new("Tile", vec![tile])) });
+        s.execute("document.save", &json!({"path": parent, "preview": false, "pdfCompatible": false})).unwrap();
+
+        s = session();
+        open(&mut s, &parent);
+        let mut ids = vec![];
+        s.doc().unwrap().doc.visit_placed(|node, _| ids.push(node.id));
+        assert_eq!(ids, [id]);
+        let params = json!({
+            "path": older, "version": vectorcraft_format::MIN_VERSION, "preview": false, "pdfCompatible": false, "includeLinked": false
+        });
+        let saved = s.execute("file.saveCopy", &params).unwrap();
+        assert_eq!(saved["warnings"], json!([]));
+        let saved = vectorcraft_format::load(&std::fs::read(&older).unwrap()).unwrap();
+        let original = saved.pattern_edit.as_ref().and_then(|edit| edit.original.as_ref()).expect("the original tile");
+        let (mut paths, mut images) = (0, 0);
+        for root in &original.art {
+            walk_with_masks(root, &mut |n| match n.kind {
+                NodeKind::Path { .. } => paths += 1,
+                NodeKind::Image(_) => images += 1,
+                _ => {}
+            });
+        }
+        assert!(paths >= 2 && images == 0, "the original tile holds {paths} paths and {images} images");
+
+        std::fs::remove_file(&linked).unwrap();
+        let saved = s.execute("file.saveCopy", &params).unwrap();
+        assert_eq!(saved["warnings"], json!([PLACED_AS_PREVIEW]));
+    }
+}
+
 /// The other ways to a native file give the warning too: a save written to a path as it is encoded
 /// and a template. The open document keeps its placed object.
 #[test]
@@ -8178,6 +8232,127 @@ fn saving_a_document_refreshes_the_open_documents_that_place_it() {
     assert!(near(centre_colour(&doc.doc), BLUE), "shows the saved version");
     assert!(matches!(doc.doc.node(id).map(|n| &n.kind), Some(NodeKind::PlacedDocument(_))));
     assert_eq!(s.active_index(), Some(child), "the saved document stays active");
+}
+
+/// A save that also writes a file for each artboard refreshes the open documents that place one of those files, with
+/// their placements of the document itself in the same step. A placement of an artboard file that a save leaves as it
+/// is stays as it is.
+#[test]
+fn saving_a_file_for_each_artboard_refreshes_the_open_documents_that_place_one() {
+    let dir = Folder::new("placed-refresh-artboards");
+    let src = dir.file("logo.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    let mut s = session();
+    s.execute("document.open", &json!({"path": src})).unwrap();
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    let child = s.active_index().unwrap();
+    let files = s.execute("document.save", &json!({"separateArtboards": true})).unwrap()["files"].clone();
+    assert_eq!(files.as_array().map(Vec::len), Some(3), "the document and its two artboards: {files}");
+    let board = files[1].as_str().expect("the first artboard's file").to_string();
+    let parents = [vec![&board], vec![&board, &src]].map(|placed| {
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        for file in placed {
+            place(&mut s, file);
+        }
+        s.active_index().unwrap()
+    });
+    let shown = |s: &Session, parent: usize| {
+        let mut shown = vec![];
+        s.documents()[parent].doc.visit_placed(|_, p| shown.push((p.link.path.clone(), p.link.hash.clone())));
+        // The artboard's file is the first by name.
+        shown.sort();
+        shown
+    };
+    let now = |file: &String| (file.clone(), Some(vectorcraft_doc::links::hash_bytes(&std::fs::read(file).unwrap())));
+    for (color, both) in [("#1414e6", true), ("#14e614", false)] {
+        s.execute("document.activate", &json!({"index": child})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("paint.setFill", &json!({"color": color})).unwrap();
+        let steps = parents.map(|parent| s.documents()[parent].history.undo.len());
+        let before = now(&board);
+        s.execute("document.save", &json!({"separateArtboards": both})).unwrap();
+        assert_eq!(now(&board) != before, both, "{color}: the save writes the artboard's file");
+        assert_eq!(shown(&s, parents[0]), [now(&board)], "{color}");
+        assert_eq!(shown(&s, parents[1]), [now(&board), now(&src)], "{color}");
+        let made = [0, 1].map(|i| s.documents()[parents[i]].history.undo.len() - steps[i]);
+        assert_eq!(made, [usize::from(both), 1], "{color}: one step for a document that shows a new version");
+        let label = s.documents()[parents[1]].history.undo.last().map(|step| step.label.clone());
+        assert_eq!(label.as_deref(), Some("Update Links"), "{color}");
+    }
+}
+
+/// An artboard file saved through a symbolic link refreshes a placement through its real path.
+#[cfg(unix)]
+#[test]
+fn saving_artboards_through_a_symlink_refreshes_placements_at_the_real_path() {
+    let dir = Folder::new("placed-refresh-artboards-symlink");
+    std::fs::create_dir(dir.file("real")).unwrap();
+    std::os::unix::fs::symlink(dir.file("real"), dir.file("alias")).unwrap();
+    let src = dir.file("alias/logo.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+
+    let mut s = session();
+    open(&mut s, &src);
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    let child = s.active_index().unwrap();
+    let options = json!({"path": src, "separateArtboards": true, "preview": false, "pdfCompatible": false});
+    let first = s.execute("document.save", &options).unwrap();
+    let board = std::fs::canonicalize(first["files"][1].as_str().expect("the first artboard's file")).unwrap();
+    let hash = || vectorcraft_doc::links::hash_bytes(&std::fs::read(&board).unwrap());
+    let before = hash();
+
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let id = place(&mut s, board.to_str().unwrap());
+    let parent = s.active_index().unwrap();
+    assert_eq!(placed(&s, id).link.hash.as_deref(), Some(before.as_str()));
+    s.execute("document.activate", &json!({"index": child})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#1414e6"})).unwrap();
+    s.execute("document.save", &options).unwrap();
+
+    let after = hash();
+    assert_ne!(after, before);
+    s.execute("document.activate", &json!({"index": parent})).unwrap();
+    assert_eq!(placed(&s, id).link.hash.as_deref(), Some(after.as_str()));
+}
+
+/// A document that a client confined to one folder opened shows the new version of the artboard file in that folder. An
+/// artboard file that is a link to a file outside the folder stays as it is there, and the save tells nothing about it.
+#[cfg(unix)]
+#[test]
+fn a_save_refreshes_only_the_artboard_files_that_the_documents_opener_may_read() {
+    let (dir, outside) = (Folder::new("placed-artboards-roots"), Folder::new("placed-artboards-outside"));
+    let src = dir.file("logo.vectorcraft");
+    source(&src, 100.0, 50.0, RED, 0);
+    let mut s = session();
+    s.execute("document.open", &json!({"path": src})).unwrap();
+    s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 50, "height": 50})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 200, "y": 0, "width": 20, "height": 20})).unwrap();
+    let child = s.active_index().unwrap();
+    let files = s.execute("document.save", &json!({"separateArtboards": true})).unwrap()["files"].clone();
+    let [readable, linked] = [1_usize, 2].map(|i| files[i].as_str().expect("an artboard's file").to_string());
+    std::fs::rename(&linked, outside.file("second.vectorcraft")).unwrap();
+    std::os::unix::fs::symlink(outside.file("second.vectorcraft"), &linked).unwrap();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    place(&mut s, &readable);
+    place(&mut s, &linked);
+    let parent = s.active_index().unwrap();
+    s.active_mut().unwrap().opened_by = crate::file_access::AutomationRoots::new(&[&dir.0], &[]).unwrap();
+    let hash = |file: &String| vectorcraft_doc::links::hash_bytes(&std::fs::read(file).unwrap());
+    let before = [&readable, &linked].map(hash);
+
+    s.execute("document.activate", &json!({"index": child})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#1414e6"})).unwrap();
+    let saved = s.execute("document.save", &json!({"separateArtboards": true})).unwrap();
+    assert_eq!(saved["warnings"], json!([]));
+    let now = [&readable, &linked].map(hash);
+    assert!(now[0] != before[0] && now[1] != before[1], "the save writes both files");
+    let mut shown = vec![];
+    s.documents()[parent].doc.visit_placed(|_, p| shown.push((p.link.path.clone(), p.link.hash.clone())));
+    shown.sort();
+    let [[new, _], [_, old]] = [now, before];
+    assert_eq!(shown, [(readable, Some(new)), (linked, Some(old))]);
 }
 
 /// Placed documents inside a symbol and a pattern of another open document are read again when

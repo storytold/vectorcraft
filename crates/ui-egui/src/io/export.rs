@@ -1270,6 +1270,7 @@ fn export_files_remembering(
     if meshes && let Some(o) = params.as_object_mut() {
         o.remove("openLocation");
     }
+    let own_file = if meshes { before_mesh_files(app, &params) } else { OwnTarget::default() };
     // The folder written into, and its name when the reply leaves it out.
     let (folder, hidden) = if meshes {
         (params.get("folder").and_then(Value::as_str).unwrap_or_default().to_string(), None)
@@ -1307,7 +1308,8 @@ fn export_files_remembering(
     let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
     let settings = export.take_settings().or(settings);
     let label = export_label(&folder);
-    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0, whole: meshes }));
+    let work = ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0, whole: meshes, own_file };
+    let work = Arc::new(Mutex::new(work));
     let to = ExportTo { folder, hidden, open_location, enabled: in_background };
     if in_background {
         return write_prepared(app, work, to, asking, step, settings);
@@ -1433,6 +1435,50 @@ fn refuse_read_only_among<'a>(paths: impl IntoIterator<Item = &'a String>) -> Re
 fn create_export_folder(folder: &str) -> Result<(), String> {
     vectorcraft_engine::file_access::check_write(folder)?;
     std::fs::create_dir_all(folder).map_err(|e| export_write_error(folder, e.to_string()))
+}
+
+/// The active document's own file, before an export of 3D assets with `params` is prepared, which writes into
+/// its `folder`.
+fn before_mesh_files(app: &mut VectorcraftApp, params: &Value) -> OwnTarget {
+    let folder = params["folder"].as_str().filter(|folder| !folder.is_empty());
+    folder.map(|folder| before_files(app, &[format!("{folder}/")])).unwrap_or_default()
+}
+
+/// Refuses the files at `paths` when one of them is a version of the document's file `own_file` that another
+/// program wrote and nobody agreed to replace.
+fn check_own_files<'a>(own_file: &OwnTarget, paths: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    paths.into_iter().try_for_each(|path| own_file.check(path)).map_err(|e| e.to_string())
+}
+
+/// Puts `bytes` at `path`: as a new file through `create` where `rules` want one, else with `write` over the file
+/// there → false when `rules` ask about that file first, or when `create` finds one. A file that is replaced, or that
+/// `create` finds, is compared with the document's file `own_file`, and a version of another program is refused.
+fn put_file(
+    rules: &ReplaceRules,
+    own_file: &OwnTarget,
+    create: Option<&crate::services::WriteNewFn>,
+    path: &str,
+    bytes: &[u8],
+    write: impl FnOnce() -> Result<(), String>,
+) -> Result<bool, String> {
+    if rules.creates(path) {
+        // Hosts without exclusive creation cannot safely commit an unapproved file.
+        let create = create.ok_or("the export writer cannot create files without replacing them")?;
+        let created = create(path, bytes).map_err(|e| export_write_error(path, e))?;
+        if created {
+            own_file.written_after(path, true, || Some(content_digest(bytes)));
+        } else {
+            own_file.check(path).map_err(|e| e.to_string())?;
+        }
+        return Ok(created);
+    }
+    if rules.asks(path) {
+        return Ok(false);
+    }
+    own_file.check(path).map_err(|e| e.to_string())?;
+    let written = own_file.replacing(path, write);
+    own_file.written_after(path, written.is_ok(), || Some(content_digest(bytes)));
+    written.map(|()| true)
 }
 
 /// Runs `commit`, the write of one staged file, unless the export has been canceled. The file
@@ -1588,6 +1634,8 @@ struct ScreenWork {
     /// The files belong together (a mesh and its materials and pictures): Cancel stops before the
     /// first one is written, never between them.
     whole: bool,
+    /// The document's own file before 3D assets are made ([`before_mesh_files`]). Pictures are not compared.
+    own_file: OwnTarget,
 }
 
 /// Encode and write the prepared export, using the background thread when enabled.
@@ -1639,6 +1687,7 @@ fn write_prepared(
             let paths: Vec<String> = prepared.files.entries.iter().map(|(path, _, _)| path.clone()).collect();
             validate_destinations(&paths, tl!("Export outputs would write the same file: {path}. Choose a different destination."))?;
             refuse_read_only_among(&paths[prepared.written..])?;
+            check_own_files(&prepared.own_file, &paths[prepared.written..])?;
             // Check all encoded outputs before committing the first one.
             let replaced = fileio::replaced(rules.check(), prepared.files.entries[prepared.written..].iter().map(|(p, _, _)| p.as_str()));
             if !replaced.is_empty() {
@@ -1655,22 +1704,15 @@ fn write_prepared(
                 let path = &prepared.files.entries[index].0;
                 vectorcraft_engine::file_access::check_write(path)?;
                 rules.check_drawing(path, None)?;
-                let commit = || -> Result<bool, String> {
-                    if rules.creates(path) {
-                        // Hosts without exclusive creation cannot safely commit an unapproved file.
-                        let new_file = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
-                        return new_file(path, &bytes).map_err(|e| export_write_error(path, e));
-                    }
-                    if rules.asks(path) {
-                        return Ok(false);
-                    }
+                let replace = || {
                     if engine_writer {
-                        fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, &bytes)).map_err(|error| error.to_string())?;
+                        fileio::write_file_with(path, &mut |file| std::io::Write::write_all(file, &bytes)).map_err(|error| error.to_string())
                     } else {
-                        write(path, &bytes).map_err(|e| export_write_error(path, e))?;
+                        write(path, &bytes).map_err(|e| export_write_error(path, e))
                     }
-                    Ok(true)
                 };
+                let own_file = prepared.own_file.for_file(path);
+                let commit = || put_file(&rules, &own_file, new_file.as_ref(), path, &bytes, replace);
                 if !commit_file(prepared.whole, index > 0, commit)? {
                     return Ok(json!({ "replaces": [path] }));
                 }
@@ -1703,7 +1745,9 @@ fn write_prepared(
                 app.status("");
             }
             let written = export.lock().unwrap_or_else(PoisonError::into_inner).written;
+            let agreed = replaces.clone();
             let again = move |app: &mut VectorcraftApp| {
+                export.lock().unwrap_or_else(PoisonError::into_inner).own_file.approve_all(&agreed);
                 let asking = ReplaceAsk::new(app, "");
                 write_prepared(app, export, to, asking, step, settings)
             };
@@ -1852,6 +1896,8 @@ pub(crate) struct JointAssets {
     doc: Arc<vectorcraft_doc::Document>,
     /// The assets removed while it waited for its turn in the queue, which are written too.
     removed: Vec<u64>,
+    /// The document's own file before the meshes are made ([`before_mesh_files`]). The pictures are not compared.
+    own_file: OwnTarget,
 }
 
 impl JointAssets {
@@ -1873,7 +1919,8 @@ impl JointAssets {
     }
 
     /// Refuse two outputs at one path, and a read-only file at a path still to write: the files made so far, and
-    /// the pictures still to encode.
+    /// the pictures still to encode. Refuse a mesh file still to write at a version of the document's file that
+    /// another program wrote ([`check_own_files`]).
     fn validate_destinations(&self) -> Result<(), String> {
         let all = Some(Arc::new(|_: &str| true) as fileio::ReplaceCheck);
         let mut paths: Vec<String> = self.files.entries.iter().map(|(p, _, _)| p.clone()).collect();
@@ -1881,7 +1928,8 @@ impl JointAssets {
             paths.extend(export.replaced(all.as_ref()));
         }
         validate_destinations(&paths, tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."))?;
-        refuse_read_only_among(&paths[self.written..])
+        refuse_read_only_among(&paths[self.written..])?;
+        check_own_files(&self.own_file, paths.iter().take(self.mesh_files).skip(self.written))
     }
 
     /// Make, encode and write the files, on the background thread when exports run there. Before the
@@ -1974,18 +2022,11 @@ impl JointAssets {
                         let path = &batch.files.entries[batch.written].0;
                         vectorcraft_engine::file_access::check_write(path)?;
                         rules.check_drawing(path, None)?;
-                        let commit = || -> Result<bool, String> {
-                            if rules.creates(path) {
-                                let create = new_file.as_ref().ok_or("the export writer cannot create files without replacing them")?;
-                                return create(path, &bytes).map_err(|e| export_write_error(path, e));
-                            }
-                            if rules.asks(path) {
-                                return Ok(false);
-                            }
-                            fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string())?;
-                            Ok(true)
-                        };
-                        if !commit_file(batch.written < batch.mesh_files, batch.written > 0, commit)? {
+                        let mesh = batch.written < batch.mesh_files;
+                        let own_file = if mesh { batch.own_file.for_file(path) } else { OwnTarget::default() };
+                        let replace = || fileio::write_file_with(path, &mut |f| std::io::Write::write_all(f, &bytes)).map_err(|e| e.to_string());
+                        let commit = || put_file(&rules, &own_file, new_file.as_ref(), path, &bytes, replace);
+                        if !commit_file(mesh, batch.written > 0, commit)? {
                             return Ok(json!({"replaces": [path]}));
                         }
                         batch.written += 1;
@@ -2067,13 +2108,15 @@ impl JointAssets {
         self
     }
 
-    fn ask(self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
+    fn ask(mut self, app: &mut VectorcraftApp, asking: ReplaceAsk, files: Vec<String>) -> Result<(), String> {
         let note = committed_note(self.written);
+        let agreed = files.clone();
         asking.ask_noting(
             app,
             &files,
             note,
             Box::new(move |app| {
+                self.own_file.approve_all(&agreed);
                 let asking = ReplaceAsk::new(app, "");
                 self.write(app, asking).map(|()| Value::Null)
             }),
@@ -2125,6 +2168,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (c
     }
     let folder = meshes["folder"].as_str().ok_or("no export folder")?.to_string();
     let open_location = opens_location(app, &pictures)?;
+    let own_file = before_mesh_files(app, &meshes);
     let at = app.session.journal.len();
     let mesh_export = app.session.prepare_mesh_export(&meshes);
     app.session.take_back_journaled(at, EXPORT_3D);
@@ -2159,6 +2203,7 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (c
         snapshot: WriteSnapshot::capture(app),
         doc,
         removed: Vec::new(),
+        own_file,
     })
 }
 
@@ -2273,7 +2318,10 @@ impl OutputBatch {
             let written = if rules.creates(path) {
                 let create = create.ok_or("the export writer cannot create files without replacing them")?;
                 match create(path, &bytes) {
-                    Ok(false) => return Ok(json!({"replaces": [path]})),
+                    Ok(false) => {
+                        own_file.check(path).map_err(|e| e.to_string())?;
+                        return Ok(json!({"replaces": [path]}));
+                    }
                     written => written.map(|_| ()),
                 }
             } else if rules.asks(path) {
@@ -2380,7 +2428,8 @@ fn export_write_error(path: &str, error: String) -> String {
     if error.starts_with(vectorcraft_engine::CHANGED_ON_DISK) || error.contains(path) { error } else { format!("{path}: {error}") }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod staging_tests {
     use super::StagedFiles;
 
@@ -2448,7 +2497,8 @@ mod staging_tests {
         let asking = ReplaceAsk::new(&mut app, &path);
         let mut files = StagedFiles::default();
         files.push(&path, b"new page").unwrap();
-        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false };
+        let work =
+            ScreenWork { export: None, files, reply: Some(json!({"files": [path]})), written: 0, whole: false, own_file: OwnTarget::default() };
         write_prepared(
             &mut app,
             Arc::new(Mutex::new(work)),
@@ -2461,6 +2511,191 @@ mod staging_tests {
         background::wait_all(&mut app);
         assert_eq!(std::fs::read(&path).unwrap(), b"new page");
         assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+    }
+
+    /// When the export starts, a link to the document's file has the name of one of the mesh files. A file that another
+    /// program puts in its place stays for automation, whether it is there once the meshes are made or comes while the
+    /// file before it is written (`late`). A person's export replaces it.
+    #[test]
+    fn a_mesh_export_keeps_a_file_put_in_the_place_of_a_link_to_the_documents_file() {
+        use super::*;
+
+        const OTHER: &str = "another program's version";
+
+        for (automated, late) in [(true, false), (true, true), (false, false)] {
+            let dir = vectorcraft_testkit::TempDir::new("mesh-export-link");
+            let folder = dir.to_string_lossy().into_owned();
+            let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| dir.join(name).to_string_lossy().into_owned());
+            let (before, place) = (first.clone(), link.clone());
+            let write = move |path: &str, bytes: &[u8]| {
+                std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+                if late && path == before { std::fs::write(&place, OTHER).map_err(|e| e.to_string()) } else { Ok(()) }
+            };
+            let services = crate::Services { write: Some(Box::new(write)), ..crate::Services::default() };
+            let mut app = mesh_app(services, &own, &link);
+
+            let exported = file_asks::as_automated(&mut app, automated, |app| {
+                let own_file = before_mesh_files(app, &json!({"folder": folder}));
+                std::fs::remove_file(&link).unwrap();
+                // A copy has the bytes that the document knows.
+                let put = if late { std::fs::copy(&own, &link).map(drop) } else { std::fs::write(&link, OTHER) };
+                put.unwrap();
+                write_test_mesh(app, &folder, &first, &link, own_file)
+            });
+            let refused = exported.as_ref().is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK));
+            assert_eq!(refused, automated, "late: {late}, {exported:?}");
+            let there = std::fs::read_to_string(&link).unwrap();
+            assert_eq!(there, if automated { OTHER } else { "mesh" }, "late: {late}");
+            assert_eq!(std::path::Path::new(&first).exists(), late || !automated, "automated: {automated}, late: {late}");
+        }
+    }
+
+    /// An app whose document is saved at `own`, and a hard link to that file at `link`.
+    fn mesh_app(services: crate::Services, own: &str, link: &str) -> super::VectorcraftApp {
+        use super::*;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), services));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": own})).unwrap();
+        std::fs::hard_link(own, link).unwrap();
+        app
+    }
+
+    /// Writes the files of an export of 3D assets: the materials at `first`, then the mesh at `mesh`.
+    fn write_test_mesh(
+        app: &mut super::VectorcraftApp,
+        folder: &str,
+        first: &str,
+        mesh: &str,
+        own_file: super::OwnTarget,
+    ) -> Result<serde_json::Value, String> {
+        use super::*;
+
+        let mut files = StagedFiles::default();
+        files.push(first, b"materials").unwrap();
+        files.push(mesh, b"mesh").unwrap();
+        let work = ScreenWork { export: None, files, reply: Some(json!({"files": [first, mesh]})), written: 0, whole: true, own_file };
+        let to = ExportTo { folder: folder.into(), hidden: None, open_location: false, enabled: false };
+        let asking = ReplaceAsk::new(app, "");
+        write_prepared(app, Arc::new(Mutex::new(work)), to, asking, None, None)
+    }
+
+    /// The answer Replace lets an automated mesh export replace the version that is there at the answer. One that comes
+    /// while the file before it is written (`late`) stays.
+    #[test]
+    fn a_mesh_export_replaces_the_version_at_the_answer() {
+        use super::*;
+        use std::io::Write as _;
+        use std::path::Path;
+
+        const AT_ANSWER: &[u8] = b"another program's version at the answer";
+        const LATER: &[u8] = b"a later version of the file";
+
+        for late in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("mesh-export-approved-link");
+            let folder = dir.to_string_lossy();
+            let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| dir.join(name).to_string_lossy().into_owned());
+            let place = link.clone();
+            let services = crate::Services {
+                exists: Some(Arc::new(|p| Path::new(p).exists())),
+                write: Some(Box::new(|p, bytes| std::fs::write(p, bytes).map_err(|e| e.to_string()))),
+                write_new: Some(Arc::new(move |p, bytes| {
+                    let write = || -> std::io::Result<()> {
+                        std::fs::OpenOptions::new().write(true).create_new(true).open(p)?.write_all(bytes)?;
+                        if late {
+                            std::fs::write(&place, LATER)?;
+                        }
+                        Ok(())
+                    };
+                    write().map(|()| true).map_err(|e| e.to_string())
+                })),
+                ..crate::Services::default()
+            };
+            let mut app = mesh_app(services, &own, &link);
+            let original = std::fs::read(&own).unwrap();
+
+            let asked = file_asks::as_automated(&mut app, true, |app| {
+                let own_file = before_mesh_files(app, &json!({"folder": folder}));
+                write_test_mesh(app, &folder, &first, &link, own_file)
+            });
+            assert_eq!(asked.unwrap()["pending"], crate::dialogs::confirm::REPLACE_FILES);
+            assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![link.clone()]));
+            assert_eq!(std::fs::read(&link).unwrap(), original);
+            assert!(!Path::new(&first).exists());
+            std::fs::remove_file(&link).unwrap();
+            std::fs::write(&link, AT_ANSWER).unwrap();
+            crate::testing::picks::answer_replace(&mut app, true);
+
+            assert_eq!(std::fs::read(&first).unwrap(), b"materials");
+            assert_eq!(std::fs::read(&link).unwrap(), if late { LATER } else { b"mesh" });
+            assert_eq!(app.ui.status.contains(vectorcraft_engine::CHANGED_ON_DISK), late, "{}", app.ui.status);
+            assert_eq!(std::fs::read(&own).unwrap(), original);
+        }
+    }
+
+    /// An automated mesh export leaves the file that another program puts where a link to the document's file was.
+    #[test]
+    fn a_mesh_export_keeps_a_file_that_appears_where_a_link_was() {
+        keeps_a_file_that_appears(write_test_mesh);
+    }
+
+    /// An automated export through an [`OutputBatch`](super::OutputBatch) leaves such a file too.
+    #[test]
+    fn an_output_batch_keeps_a_file_that_appears_where_a_link_was() {
+        use super::*;
+
+        keeps_a_file_that_appears(|app, _, first, link, own_file| {
+            let mut batch = OutputBatch { own_file, ..OutputBatch::engine_files() };
+            batch.push(first, b"materials").unwrap();
+            batch.push(link, b"mesh").unwrap();
+            batch.check_own_file([first, link].into_iter()).unwrap();
+            let asking = ReplaceAsk::new(app, "");
+            batch.write(app, asking, Box::new(|_| Ok(Value::Null)))
+        });
+    }
+
+    /// Runs `put` for automation, which gets the folder, the paths of its two files and the document's file. The second
+    /// path was a link to that file when the export started and is free when it writes. Another program puts its file
+    /// there once the first file is written: the export tells that the file changed and asks nothing.
+    fn keeps_a_file_that_appears(
+        put: impl FnOnce(&mut super::VectorcraftApp, &str, &str, &str, super::OwnTarget) -> Result<serde_json::Value, String>,
+    ) {
+        use super::*;
+        use std::io::{ErrorKind, Write};
+        use std::path::Path;
+
+        const OTHER: &[u8] = b"another program's version";
+        let dir = vectorcraft_testkit::TempDir::new("export-exclusive-link");
+        let folder = dir.to_string_lossy();
+        let [own, first, link] = ["own.svg", "Solid.mtl", "Solid.obj"].map(|name| dir.join(name).to_string_lossy().into_owned());
+        let (before, place) = (first.clone(), link.clone());
+        let services = crate::Services {
+            exists: Some(Arc::new(|p| Path::new(p).exists())),
+            write: Some(Box::new(|p, bytes| std::fs::write(p, bytes).map_err(|e| e.to_string()))),
+            write_new: Some(Arc::new(move |p, bytes| {
+                let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(p) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+                    Err(e) => return Err(e.to_string()),
+                };
+                file.write_all(bytes).map_err(|e| e.to_string())?;
+                if p == before {
+                    std::fs::write(&place, OTHER).map_err(|e| e.to_string())?;
+                }
+                Ok(true)
+            })),
+            ..crate::Services::default()
+        };
+        let mut app = mesh_app(services, &own, &link);
+        let result = file_asks::as_automated(&mut app, true, |app| {
+            let own_file = before_mesh_files(app, &json!({"folder": folder}));
+            std::fs::remove_file(&link).unwrap();
+            put(app, &folder, &first, &link, own_file)
+        });
+        assert!(result.is_err_and(|e| e.contains(vectorcraft_engine::CHANGED_ON_DISK)));
+        assert!(crate::dialogs::confirm::open_replace_files(&app).is_none());
+        assert_eq!(std::fs::read(&first).unwrap(), b"materials");
+        assert_eq!(std::fs::read(&link).unwrap(), OTHER);
     }
 
     /// A selection whose name another program took is encoded before the question about that file, and

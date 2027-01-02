@@ -1,0 +1,1 @@
+A save of a VectorCraft document or template with Save each artboard to a separate file updates the open documents that place the file of one of the artboards, as it already did for those that place the document itself. Each document gets one Update Links step, also when it places several of the files. Before, such a placement kept the old version until Update Links.
