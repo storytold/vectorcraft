@@ -74,35 +74,40 @@ fn visible_vertical_caret(lay: &vectorcraft_text::TextLayout, kind: &TextKind, t
     }
 }
 
-/// Whether the Left and Right arrows take the carets for the bytes `a` and `b` in the order in which they
-/// are drawn, and not in the order of the text: in type with right-to-left letters, and on a path, where Spacing and
-/// negative kerning can draw a later caret before an earlier one. On a path without such letters, a caret in type
-/// that overflows has no place of its own and is reached in the order of the text, as all carets are when the type
-/// has an empty paragraph, whose caret has none either.
-fn in_drawn_order(lay: &vectorcraft_text::TextLayout, a: usize, b: usize) -> bool {
+/// Whether the Left and Right arrows take the carets of `text` in the order in which they are drawn, and not in the
+/// order of the text: in type with right-to-left letters, and in type on a path where a caret can be drawn before
+/// an earlier one. There, a negative advance draws one so, and so does a ligature that Spacing or negative
+/// kerning closes up, as its inner carets then stand past its end or past the next letter. Type on a path
+/// that has a character without a glyph, such as a paragraph break or type that overflows, goes by the text: the
+/// caret of such a character has no place of its own on the path.
+fn in_drawn_order(lay: &vectorcraft_text::TextLayout, text: &str) -> bool {
     if lay.glyphs.iter().any(|g| g.rtl) {
         return true;
     }
-    let can_turn = |g: &PositionedGlyph| g.path_at.is_some() || g.advance < 0.0 || (!g.carets.is_empty() && g.advance < g.width);
+    let can_turn = |g: &PositionedGlyph| g.advance < 0.0 || (!g.carets.is_empty() && (g.path_at.is_some() || g.advance < g.width));
     if !lay.on_path || !lay.glyphs.iter().any(can_turn) {
         return false;
     }
-    let has_caret =
-        |byte: usize| lay.glyphs.iter().any(|g| g.byte == byte || g.byte + g.len == byte || g.carets.iter().any(|&(inner, _)| inner == byte));
-    // One paragraph break, a byte without a glyph, can stand between two letters.
-    let no_empty_paragraph = lay.glyphs.iter().filter(|g| g.len > 0).is_sorted_by(|g, next| next.byte <= g.byte + g.len + 1);
-    no_empty_paragraph && has_caret(a) && has_caret(b)
+    let mut letters = lay.glyphs.iter().filter(|g| g.len > 0);
+    let drawn_to = letters.try_fold(0, |end: usize, g| (g.byte <= end).then_some(end.max(g.byte + g.len)));
+    drawn_to == Some(text.len())
 }
 
 /// Where the Left arrow, or the Right one (`right`), takes the caret from `caret`: over one whole cluster.
 fn beside(lay: &vectorcraft_text::TextLayout, text: &str, caret: usize, right: bool) -> usize {
-    let next = if right { edit::next_cluster(text, caret) } else { edit::prev_cluster(text, caret) };
-    if in_drawn_order(lay, caret, next) { vectorcraft_text::caret_horizontal_cluster(lay, text, caret, right) } else { next }
+    if in_drawn_order(lay, text) {
+        vectorcraft_text::caret_horizontal_cluster(lay, text, caret, right)
+    } else if right {
+        edit::next_cluster(text, caret)
+    } else {
+        edit::prev_cluster(text, caret)
+    }
 }
 
-/// The end of the selection from `a` to `b` that the Left arrow, or the Right one (`right`), leaves the caret at.
-fn selection_end(lay: &vectorcraft_text::TextLayout, a: usize, b: usize, right: bool) -> usize {
-    let turned = in_drawn_order(lay, a, b) && vectorcraft_text::caret_right_of(lay, a, b);
+/// The end of the selection of `text` from `a` to `b` that the Left arrow, or the Right one (`right`), leaves the
+/// caret at.
+fn selection_end(lay: &vectorcraft_text::TextLayout, text: &str, a: usize, b: usize, right: bool) -> usize {
+    let turned = in_drawn_order(lay, text) && vectorcraft_text::caret_right_of(lay, a, b);
     if turned == right { a } else { b }
 }
 
@@ -408,7 +413,7 @@ impl Tool for TypeTool {
             }
             ToolKey::Left => {
                 let to = if a != b && !mods.shift {
-                    selection_end(&lay, a, b, false)
+                    selection_end(&lay, &text, a, b, false)
                 } else if word {
                     edit::prev_word(&text, self.caret)
                 } else {
@@ -418,7 +423,7 @@ impl Tool for TypeTool {
             }
             ToolKey::Right => {
                 let to = if a != b && !mods.shift {
-                    selection_end(&lay, a, b, true)
+                    selection_end(&lay, &text, a, b, true)
                 } else if word {
                     edit::next_word(&text, self.caret)
                 } else {
