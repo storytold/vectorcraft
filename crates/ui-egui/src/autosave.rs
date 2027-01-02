@@ -61,6 +61,12 @@ pub(crate) fn started(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.started.contains(&uid) && io::save::checking(app, uid)
 }
 
+/// Whether the save that starts now is an automatic one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_starting(app: &VectorcraftApp) -> bool {
+    app.autosave.starting
+}
+
 /// Whether document `uid`'s automatic save has started and not yet ended.
 pub(crate) fn saving(app: &VectorcraftApp, uid: u64) -> bool {
     app.autosave.saving.contains(&uid)

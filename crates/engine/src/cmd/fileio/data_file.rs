@@ -34,7 +34,7 @@ impl OwnFiles {
     /// writers of this module compare that file just before they replace it, and refuse when another
     /// program changed it since the app read or wrote it ([`comparing_own_file`]). Every document whose own file
     /// `path` leads to after the write then knows the version written, so its next save replaces it, and
-    /// [`Session::take_data_files`] lists that version for a frontend that watches the file. A document
+    /// [`DocState::data_file_contents`] gives a frontend what the file holds. A document
     /// whose file was another hard link to the replaced one keeps the version it knows: the write leaves that
     /// file as it is.
     pub(crate) fn replacing<T>(&self, path: &str, write: impl FnOnce() -> T) -> T {

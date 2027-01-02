@@ -31,8 +31,6 @@ pub struct OwnFile {
     unverified: bool,
     /// Without a `digest`, a file with another change time counts as changed ([`Self::by_change_time`]).
     by_change_time: bool,
-    /// The metadata of the file that a writer of the engine put in place. `None` for any other version.
-    metadata: Option<Arc<std::fs::Metadata>>,
 }
 
 /// The stamp of the file at `path` now, also where automation may not read. `None` when no file is there.
@@ -63,7 +61,7 @@ pub(crate) enum Before {
 impl OwnFile {
     /// The version at `path` with `stamp` and contents with the SHA-256 `digest`.
     fn version(path: &str, stamp: Option<SourceStamp>, digest: Option<[u8; 32]>) -> Self {
-        Self { path: path.to_string(), stamp, digest, unverified: false, by_change_time: false, metadata: None }
+        Self { path: path.to_string(), stamp, digest, unverified: false, by_change_time: false }
     }
 
     /// The version at `path` now, whose contents aren't read. `None` when no file is there.
@@ -172,17 +170,6 @@ impl OwnFile {
         &self.path
     }
 
-    /// The metadata of the file that a writer of the engine put in place, never that of a file another app put
-    /// there since. `None` for a version that was read, or that another writer left.
-    pub fn metadata(&self) -> Option<&std::fs::Metadata> {
-        self.metadata.as_deref()
-    }
-
-    /// The SHA-256 of the contents; `None` when it isn't known.
-    pub fn digest(&self) -> Option<[u8; 32]> {
-        self.digest
-    }
-
     /// This version of the file under the name `path`, another path that leads to it.
     pub(super) fn named(&self, path: &str) -> Self {
         Self { path: path.to_string(), ..self.clone() }
@@ -276,7 +263,7 @@ struct Written {
     newest: u64,
     at: u64,
     file: Option<OwnFile>,
-    /// `file` is a data file, and [`Session::take_data_files`] has not listed it yet.
+    /// `file` holds something else than the drawing ([`OwnFileCell::set_data_file`]).
     data: bool,
 }
 
@@ -292,8 +279,7 @@ impl OwnFileCell {
         self.note_written(file, false);
     }
 
-    /// [`Self::set`] for a file that holds something else than the drawing, which [`Session::take_data_files`]
-    /// lists.
+    /// [`Self::set`] for a file that holds something else than the drawing, such as a library or a preset.
     pub(super) fn set_data_file(&self, file: OwnFile) {
         self.note_written(file, true);
     }
@@ -306,12 +292,10 @@ impl OwnFileCell {
         written.data = data;
     }
 
-    /// The version that [`Self::set_data_file`] recorded since the last call, when no later version was read or
-    /// written.
-    fn take_data_file(&self) -> Option<OwnFile> {
-        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
-        let data = std::mem::take(&mut written.data);
-        if data && written.at > self.read.0 { written.file.clone() } else { None }
+    /// The version it holds, when [`Self::set_data_file`] recorded that one.
+    fn data_file(&self) -> Option<OwnFile> {
+        let written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if written.data && written.at > self.read.0 { written.file.clone() } else { None }
     }
 
     /// Records the version that the document's art was read from, for this document alone.
@@ -333,6 +317,16 @@ impl DocState {
         self.own_file().filter(|file| file.is_at(target))
     }
 
+    /// The contents of the document's own file while it holds what the app wrote there last and that is something
+    /// else than the drawing, such as a library or a preset. `None` when the drawing was read or saved since,
+    /// when another program changed the file, and for a file that may not be read or has more than 64 MiB.
+    pub fn data_file_contents(&self) -> Option<Vec<u8>> {
+        let file = self.own_file.data_file().filter(|file| self.path.as_deref() == Some(file.path()))?;
+        let max = usize::try_from(MAX_COMPARED).ok()?;
+        let bytes = super::with_read_limit(max, || super::read_file(file.path())).ok()?;
+        (file.digest == sha256_of(bytes.as_slice())).then_some(bytes)
+    }
+
     /// The cell that holds [`Self::own_file`], for a write in the background.
     pub fn own_file_cell(&self) -> OwnFileCell {
         self.own_file.clone()
@@ -350,18 +344,6 @@ impl Session {
             st.own_file = OwnFileCell::default();
         }
         st.own_file.set(OwnFile { path: own, ..written });
-    }
-
-    /// The versions that commands left at the own files of the open documents since the last call when they wrote
-    /// something else than the drawing there, such as a library or a preset, each with the document's uid. A
-    /// version that the document read or wrote later is not listed. A frontend that watches its documents'
-    /// files asks this, as it asks [`Session::take_saved_files`].
-    pub fn take_data_files(&self) -> Vec<(u64, OwnFile)> {
-        let version = |st: &DocState| {
-            let file = st.own_file.take_data_file()?;
-            (st.path.as_deref() == Some(file.path())).then_some((st.uid, file))
-        };
-        self.documents().iter().filter_map(version).collect()
     }
 }
 
@@ -595,8 +577,7 @@ pub(super) fn replaced(path: &str, metadata: &std::fs::Metadata, digest: [u8; 32
         writing.forget(path);
         let copied = std::mem::take(&mut writing.copied);
         if writing.file.is_at(path) {
-            let version = OwnFile::version(&writing.file.path, Some(SourceStamp::of(metadata)), Some(digest));
-            writing.file = OwnFile { unverified: copied, metadata: Some(Arc::new(metadata.clone())), ..version };
+            writing.file = OwnFile { unverified: copied, ..OwnFile::version(&writing.file.path, Some(SourceStamp::of(metadata)), Some(digest)) };
             writing.written = true;
         }
     });

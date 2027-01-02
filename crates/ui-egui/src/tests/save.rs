@@ -1080,14 +1080,13 @@ fn asks_and_leaves(app: &VectorcraftApp, path: &str) -> (bool, bool, bool) {
 }
 
 /// A command or the window writes a data file over the document's own file. The next File › Save replaces that file
-/// without a question, and it asks about a version that another app writes after the data file.
+/// without a question, and it asks about a version that another app writes after the data file. A close still takes the
+/// data file for another version than the drawing.
 #[test]
-fn a_data_file_over_the_documents_own_file_is_not_a_change_on_disk() {
+fn file_save_replaces_a_data_file_over_the_documents_own_file_without_asking() {
     type Write = fn(&mut VectorcraftApp, &str);
     let command: Write = |app, path| {
         app.run("prefs.export", json!({"path": path})).unwrap();
-        let uid = app.session.active().unwrap().uid;
-        assert!(!app.saves.changed_on_disk(uid, std::path::Path::new(path)), "the version written is known once the command ends");
     };
     let window: Write = |app, path| io::save::write_data_to(app, path, b"a set of shortcuts").unwrap();
     for (name, write) in [("command", command), ("window", window)] {
@@ -1097,6 +1096,8 @@ fn a_data_file_over_the_documents_own_file_is_not_a_change_on_disk() {
         let drawing = std::fs::read(&path).unwrap();
         write(&mut app, &path);
         let replaced = std::fs::read(&path).unwrap() != drawing;
+        let uid = app.session.active().unwrap().uid;
+        let no_drawing = app.saves.changed_on_disk(uid, std::path::Path::new(&path));
         app.run("file.save", json!({})).unwrap();
         finish_saving(&mut app);
         let (asked, unsaved, _) = asks_and_leaves(&app, &path);
@@ -1110,6 +1111,7 @@ fn a_data_file_over_the_documents_own_file_is_not_a_change_on_disk() {
         let other = asks_and_leaves(&app, &path);
         let _ = std::fs::remove_dir_all(d);
         assert!(replaced, "{name}: the data file replaces the drawing");
+        assert!(no_drawing, "{name}: a close keeps the drawing, which the file no longer holds");
         assert_eq!((asked, unsaved, holds_document), (false, false, true), "{name}: (asked, unsaved, the drawing saved)");
         assert_eq!(other, (true, true, true), "{name}: (asked, unsaved, the other file kept)");
     }
