@@ -34,8 +34,26 @@ fn places(s: &Session) -> Vec<Option<GradientGeom>> {
     out
 }
 
-/// The previews of one drag evaluate the object once, and the commit does not evaluate it again. The drag gives the same
-/// gradient as its last step does alone.
+/// The previews of one drag with the `steps` of `cmd` evaluate one object once in the document of `make`, and the commit
+/// does not evaluate it again. The drag gives the same gradients as its last step does alone.
+fn assert_a_drag_evaluates_once(make: fn() -> Session, cmd: &str, steps: &[Value; 3]) {
+    let mut alone = make();
+    let fitted = places(&alone);
+    alone.execute(cmd, &steps[2]).unwrap();
+
+    let mut s = make();
+    let before = drawn_gradients_evaluated();
+    s.begin_interaction("Drag").unwrap();
+    for step in steps {
+        s.preview(cmd, step).unwrap();
+    }
+    s.commit_interaction().unwrap();
+    assert_eq!(drawn_gradients_evaluated() - before, 1, "{cmd}");
+    assert_ne!(places(&s), fitted, "{cmd}");
+    assert_eq!(places(&s), places(&alone), "{cmd}");
+}
+
+/// Each command that turns or stretches an object evaluates it once in a drag.
 #[test]
 fn a_drag_evaluates_the_effects_of_an_object_once() {
     let rows: [(&str, [Value; 3]); _] = [
@@ -50,22 +68,48 @@ fn a_drag_evaluates_the_effects_of_an_object_once() {
                 json!({"corners": [[22, 28], [62, 34], [58, 64], [18, 56]]}),
             ],
         ),
+        ("object.setLiveShape", [json!({"rectangleAngle": 10}), json!({"rectangleAngle": 25}), json!({"rectangleAngle": 40})]),
     ];
     for (cmd, steps) in rows {
-        let mut alone = session();
-        alone.execute(cmd, &steps[2]).unwrap();
-
-        let mut s = session();
-        let before = drawn_gradients_evaluated();
-        s.begin_interaction("Drag").unwrap();
-        for step in &steps {
-            s.preview(cmd, step).unwrap();
-        }
-        s.commit_interaction().unwrap();
-        assert_eq!(drawn_gradients_evaluated() - before, 1, "{cmd}");
-        assert_ne!(places(&s), [None], "{cmd}");
-        assert_eq!(places(&s), places(&alone), "{cmd}");
+        assert_a_drag_evaluates_once(session, cmd, &steps);
     }
+}
+
+/// A slider for the rotation of a parametric shape evaluates the shape once.
+#[test]
+fn a_drag_that_turns_a_parametric_shape_evaluates_its_effects_once() {
+    let turned = || {
+        let mut s = session();
+        let shape = json!({"kind": "rectangle", "center": [40, 45], "width": 40, "height": 30});
+        let gradient = json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}});
+        s.execute("edit.clear", &json!({})).unwrap();
+        s.execute("addon.pathtools.shape.create", &shape).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &gradient).unwrap();
+        s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": 12}})).unwrap();
+        assert_eq!(places(&s), [None], "the shape has a fitted gradient");
+        s
+    };
+    let id = turned().doc().unwrap().selection.objects[0].0;
+    let steps = [10, 25, 40].map(|angle| json!({"id": id, "rotation": angle}));
+    assert_a_drag_evaluates_once(turned, "addon.pathtools.shape.set", &steps);
+}
+
+/// A drag of single anchors together with an object selected whole evaluates the whole object once.
+#[test]
+fn a_drag_of_anchors_and_an_object_evaluates_the_effects_of_the_object_once() {
+    let with_anchor = || {
+        let mut s = session();
+        let whole = s.doc().unwrap().selection.objects[0].0;
+        let path = s.execute("path.create", &json!({"d": "M70 70 L90 70 L90 90"})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [whole]})).unwrap();
+        s.execute("select.anchors", &json!({"id": path, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+        let selection = &s.doc().unwrap().selection;
+        assert_eq!((selection.objects.len(), selection.anchors.len()), (2, 1), "one object is selected by its anchor");
+        s
+    };
+    let steps = [0.1, 0.2, 0.3].map(|slant| json!({"matrix": [1, 0, slant, 1, 0, 0], "anchors": true}));
+    assert_a_drag_evaluates_once(with_anchor, "object.transform", &steps);
 }
 
 /// Changing the source of a copy preview releases the cached gradients for its previous copies.

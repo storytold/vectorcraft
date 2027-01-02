@@ -910,6 +910,9 @@ pub struct History {
     pub(crate) set_aside: Option<Vec<HistoryEntry>>,
     /// The history to restore when leaving symbol editing without a change.
     pub(crate) symbol_edit_return: crate::cmd::symboledit::Return,
+    /// The return that canceling the preview puts back, while a command from outside the preview
+    /// runs ([`crate::Session::outside_interaction`]).
+    pub(crate) held_preview_return: Option<crate::cmd::symboledit::Return>,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
     /// histories keep this prefix for consolidation; ordinary histories drop unreachable edits.
     pub(crate) swatch_prefix: Option<SwatchPrefix>,
@@ -993,6 +996,7 @@ impl Default for History {
             held: false,
             set_aside: None,
             symbol_edit_return: Default::default(),
+            held_preview_return: None,
             swatch_prefix: None,
             bookmarks: Vec::new(),
             next_bookmark: 1,
@@ -1221,7 +1225,13 @@ impl History {
 
     /// Returns the documents that Undo, Redo, and leaving symbol editing can put back.
     pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
-        self.steps().map(|e| &e.doc).chain(self.symbol_edit_return.documents())
+        let returns = std::iter::once(&self.symbol_edit_return).chain(&self.held_preview_return);
+        self.steps().map(|e| &e.doc).chain(returns.flat_map(|back| back.documents()))
+    }
+
+    /// The symbol editing return now, and those that canceling the undo group or the preview puts back.
+    fn returns<'a>(&'a self, holds: Holds<'a>) -> impl Iterator<Item = &'a crate::cmd::symboledit::Return> {
+        std::iter::once(&self.symbol_edit_return).chain(&self.held_preview_return).chain(holds.returns())
     }
 
     /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the
@@ -1306,10 +1316,7 @@ impl History {
             let other = move |e: &&HistoryEntry| !without.is_some_and(|w| std::ptr::eq(*e, w));
             self.steps().filter(other).chain(group.into_iter().flat_map(crate::UndoGroup::saved_redo))
         };
-        let returns = std::iter::once(&self.symbol_edit_return)
-            .chain(holds.returns())
-            .flat_map(|top| reachable_returns(top, |back| steps().any(|e| back.entered_by(e))))
-            .collect::<Vec<_>>();
+        let returns = self.returns(holds).flat_map(|top| reachable_returns(top, |back| steps().any(|e| back.entered_by(e)))).collect::<Vec<_>>();
         let seen = self
             .seen_now
             .as_ref()
@@ -1484,10 +1491,7 @@ impl History {
     /// state, and for the step that entered symbol editing those on the redo steps saved there.
     fn trimmed_bytes(&self, e: &HistoryEntry, redo: bool, holds: Holds<'_>) -> usize {
         let own = if !redo && self.swatch_prefix.is_some() { e.bytes.saturating_sub(e.metadata_bytes) } else { e.bytes };
-        let entered = std::iter::once(&self.symbol_edit_return)
-            .chain(holds.returns())
-            .flat_map(crate::cmd::symboledit::Return::chain)
-            .any(|back| !back.redo.is_empty() && back.entered_by(e));
+        let entered = self.returns(holds).flat_map(crate::cmd::symboledit::Return::chain).any(|back| !back.redo.is_empty() && back.entered_by(e));
         if !self.bookmarks.iter().any(|b| entered || b.marks(&e.doc)) {
             return own;
         }

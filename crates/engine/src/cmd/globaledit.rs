@@ -1357,6 +1357,15 @@ impl GiveContext<'_> {
         self.placement * xf * self.placement.inverse()
     }
 
+    /// Pins the gradients of `peer` where its effects draw them, before the command's transform or distortion by `xf`.
+    fn pin_gradients(&mut self, peer: &mut Node, xf: Affine, scaling: Scaling) {
+        if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
+            self.gradients.pin_for_warp(self.before, peer);
+        } else {
+            self.gradients.pin(self.before, peer, xf, scaling);
+        }
+    }
+
     fn geometry_was_edited(&self, n: &Node) -> bool {
         self.before.node(n.id).is_some_and(|before| before.kind != n.kind || before.bbox_angle != n.bbox_angle)
     }
@@ -1381,11 +1390,7 @@ impl GiveContext<'_> {
         }
         let original = peer.clone();
         let peer_xf = self.transform_in_peer_frame(xf);
-        if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
-            self.gradients.pin_for_warp(self.before, peer);
-        } else {
-            self.gradients.pin(self.before, peer, peer_xf, scaling);
-        }
+        self.pin_gradients(peer, peer_xf, scaling);
         peer.start_corner_axes(self.before.corner_placement(peer.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::warp_affine_node(peer, peer_xf, &|child| !self.protect_child(child, true, true))?;
@@ -1463,6 +1468,7 @@ fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &mut GiveCont
     let (NodeKind::Mesh(before), NodeKind::Mesh(after), NodeKind::Mesh(peer)) = (&a.kind, &b.kind, &mut n.kind) else { return Ok(()) };
     if let Some((xf, scaling)) = ctx.recorded_transform(a.id) {
         let peer_xf = ctx.transform_in_peer_frame(xf);
+        ctx.pin_gradients(n, peer_xf, scaling);
         n.start_corner_axes(ctx.before.corner_placement(n.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(ctx.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::transform_for_distort(n, peer_xf, &|_| true)?;

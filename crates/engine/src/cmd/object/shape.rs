@@ -583,8 +583,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let sc = Scaling { patterns: !carried.is_empty() && transform_patterns(s, p, &carried)?, keep_corners: true, ..base };
-    s.edit("Live Shape", |d, sel| {
-        let (mut masks, mut gradients) = (TransformedMasks::default(), DrawnGradients::default());
+    let mut gradients = DrawnGradients::of(s);
+    let edited = s.edit("Live Shape", |d, sel| {
+        let mut masks = TransformedMasks::default();
         // Each object once, however often `ids` or `items` names it.
         let placements = d.corner_placements(reshaped.keys().copied());
         for (id, (old, new)) in &reshaped {
@@ -658,7 +659,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("object.setLiveShape", format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
         }
         Ok(())
-    })?;
+    });
+    gradients.keep(s);
+    edited?;
     ok()
 }
 

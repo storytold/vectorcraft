@@ -266,6 +266,42 @@ fn global_edit_keeps_the_gradients_of_the_objects_that_follow() {
     assert_vectors(&fitted, &vectors(&placed), "both objects");
 }
 
+/// The place of the only gradient in the opacity mask of `id`.
+fn mask_vector(s: &Session, id: NodeId) -> Vector {
+    let art = s.doc().unwrap().doc.node(id).unwrap().extras().mask.as_ref().expect("an opacity mask").art.clone();
+    let mut places = vec![];
+    art.walk(&mut |n| places.extend(n.appearance.drawing_gradients().map(|g| g.geom)));
+    let [Some(place)] = places[..] else { panic!("the mask has no single placed gradient: {places:?}") };
+    [place.start.x, place.start.y, place.end.x, place.end.y, place.aspect]
+}
+
+/// Global Edit turns and distorts the linked opacity mask of a gradient mesh that follows the edited one. The gradient in
+/// the mask goes with it from the place where the effects draw it.
+#[test]
+fn global_edit_keeps_the_gradient_in_the_mask_of_a_mesh_that_follows() {
+    for (cmd, params) in [("object.rotate", json!({"angle": 30})), ("object.distort", json!({"corners": [[10, 10], [40, 16], [40, 46], [10, 40]]}))] {
+        let [fitted, placed] = [false, true].map(|placed| {
+            let mut s = session();
+            let [model, peer] = [10.0, 55.0].map(|x| rectangle(&mut s, [x, 10.0, 30.0, 30.0], "linear"));
+            run(&mut s, "paint.setFill", json!({"ids": [model.0, peer.0], "color": "#000000"}));
+            select(&mut s, &[model]);
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2);
+            run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
+            let mask = rectangle(&mut s, [62.0, 17.0, 16.0, 16.0], "linear");
+            apply(&mut s, "path.offsetPath", json!({"offset": 3}));
+            if placed {
+                run(&mut s, "paint.setGradientGeom", json!({"ids": [mask.0], "stroke": false, "start": [59, 25], "end": [81, 25]}));
+            }
+            run(&mut s, "transparency.makeOpacityMask", json!({"ids": [peer.0, mask.0]}));
+            select(&mut s, &[model]);
+            run(&mut s, cmd, params.clone());
+            mask_vector(&s, peer)
+        });
+        assert!(fitted.iter().zip(&placed).all(|(a, b)| (a - b).abs() < 0.01), "{cmd}: {fitted:?}, not {placed:?}");
+        assert_ne!(fitted, [59.0, 25.0, 81.0, 25.0, 1.0], "{cmd} moves the gradient in the mask");
+    }
+}
+
 /// Attaching art to a plane of the perspective grid bends a fitted gradient from the place where it shows.
 #[test]
 fn a_perspective_plane_gets_the_gradient_from_where_the_effects_draw_it() {

@@ -1666,6 +1666,7 @@ impl Session {
         }
         let Some(mut interaction) = st.interaction.take() else { return f(self) };
         interaction.note_not_kept();
+        st.history.held_preview_return.clone_from(&interaction.symbol_return);
         let rollbacks = st.rollbacks;
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
@@ -1901,6 +1902,7 @@ impl Session {
         let baseline_item = self.active_appearance_item.clone();
         let text_place = self.active().filter(|_| active && shown.is_some() && it.dialog_preview).and_then(|st| self.stored_text_place(&it, &st.doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
+        st.history.held_preview_return = None;
         if st.interaction.is_some() {
             return;
         }
