@@ -530,6 +530,25 @@ impl Scope {
         Scope { statics, ..Scope::of(file) }
     }
 
+    /// [`Scope::of`] with the types and modules `name` that the code `m` of the file declares in place of the statics.
+    /// `None` when it declares none. An associated type of an `impl` or a `trait` is left out: a path has to name its
+    /// type.
+    pub(super) fn of_types(file: &File, m: &[u8], name: &str) -> Option<Scope> {
+        let declares = |at: usize| {
+            let before = m[..at].trim_ascii_end();
+            let word = &before[before.iter().rposition(|&c| !is_ident(c)).map_or(0, |last| last + 1)..];
+            matches!(word, b"enum" | b"mod" | b"struct" | b"type" | b"union") && type_head(m, at).is_none()
+        };
+        let declared = words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| declares(at));
+        let statics: BTreeSet<Vec<String>> = declared.map(|at| [scope_at(m, at), vec![name.to_owned()]].concat()).collect();
+        if statics.is_empty() { None } else { Some(Scope { statics, ..Scope::of(file) }) }
+    }
+
+    /// Whether `path` at `at` names one of the items that the scope was made with.
+    pub(super) fn holds(&self, file: &File, path: &str, at: usize) -> bool {
+        self.leads_to(file, path, at).is_some_and(|led| self.statics.iter().any(|own| self.crate_path(own) == led))
+    }
+
     /// The scope with the items `name` that an `include!` brings into the file, each by its scope
     /// ([`scope_at`]) and its name.
     pub(super) fn including(mut self, name: &str, included: &[Vec<String>]) -> Scope {

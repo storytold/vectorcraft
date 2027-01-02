@@ -13,7 +13,11 @@
 //!
 //! `to_str()` gives no text for such a path. A check whose argument a closure or a pattern takes from it
 //! (`path.to_str().is_some_and(|text| check_read(text).is_ok())`) is not made then, and is reported too.
-//! `to_str().ok_or(…)?` refuses the path with an error and is not reported.
+//! Code that gives an `Err` for such a path refuses it and is not reported: `to_str().ok_or(…)?`, or an `Err` in the
+//! `else` of the pattern, in the arm of the `None` or as the first argument of `map_or`.
+//!
+//! A type or a module of the file that has the name of one in `std` counts as the file's own where the path of a
+//! call leads to it.
 //!
 //! It does not find text that comes from a field, a parameter, an `if`, a `match`, another file or a method
 //! that is passed as a value (`map(Path::to_string_lossy)`), or the text that a function of the project with a
@@ -21,15 +25,17 @@
 //! call with that value does not compile. The rule is for the texts that do.
 
 use super::flow::{
-    Callable, KEYWORDS, Source, Span, arguments, bare, binding, block_expression, callables, called, is_declared, is_method, name_before, path_start,
-    receiver, source, value_of, whole_call,
+    Callable, KEYWORDS, Source, Span, arguments, bare, binding, block_expression, callables, called, closure_body, is_declared, is_method,
+    name_before, path_start, receiver, source, value_of, whole_call,
 };
 use super::loops::{is_word, shipped};
+use super::name_scopes::{Arm, binders};
 use super::random_source::captured;
-use super::shared_process::{scope_at, use_tree};
+use super::shared_process::{Scope, scope_at, use_tree};
 use super::thread_spawn::ends_with_word;
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, let_pattern_end, matching, name_at, skip_ws, split_args, statement_end, words,
+    File, Hit, Rule, block_close, calls_at, contains, enclosing_open, is_assignment, let_pattern_end, matching, name_at, skip_turbofish, skip_ws,
+    split_args, statement_end, statement_start, words,
 };
 
 /// The functions that check whether a path may be read or written. `resolve`, which finds the place that a
@@ -62,7 +68,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             true => usize::MAX,
             false if method => usize::from(name == "open" && code.is_options(receiver(&m, at))),
             false if !m[..at].trim_ascii_end().ends_with(b"::") => code.imported_paths(at, &name),
-            false => opened_paths(&m, at, &name),
+            false => code.opened_paths(at, &name),
         };
         // Most calls take no path.
         let given = if paths == 0 { vec![] } else { arguments(&m, at) };
@@ -80,17 +86,6 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         hits.push(hit);
     }
     hits
-}
-
-/// How many of the first arguments of the call of the function `name` at `at` are paths that `std` opens, changes,
-/// looks up or makes a path of. A type or a module of the file with the name of the one in `std` is another one.
-fn opened_paths(m: &[u8], at: usize, name: &str) -> usize {
-    let path = &m[path_start(m, at)..at];
-    let Some(head) = path.strip_suffix(b"::") else { return 0 };
-    let Some(owner) = name_before(head).and_then(|from| std::str::from_utf8(&head[from..]).ok()) else { return 0 };
-    let count = path_count(owner, name);
-    let declares = |at: usize| ["enum", "mod", "struct", "type", "union"].iter().any(|kind| ends_with_word(m[..at].trim_ascii_end(), kind));
-    if count > 0 && head.len() == owner.len() && words(m, owner.as_bytes(), 0, m.len()).into_iter().any(declares) { 0 } else { count }
 }
 
 /// Returns the number of leading arguments that the function takes as paths.
@@ -144,6 +139,18 @@ struct Code<'a> {
 }
 
 impl Code<'_> {
+    /// How many of the first arguments of the call of the function `name` at `at` are paths that `std` opens, changes,
+    /// looks up or makes a path of. None, when the path of the call leads to a type or a module of the file that has
+    /// the name of the one in `std`.
+    fn opened_paths(&self, at: usize, name: &str) -> usize {
+        let m = self.m;
+        let Some(head) = m[path_start(m, at)..at].strip_suffix(b"::").and_then(|head| std::str::from_utf8(head).ok()) else { return 0 };
+        let owner = head.rsplit("::").next().unwrap_or(head);
+        let count = path_count(owner, name);
+        let own = || Scope::of_types(self.file, m, owner).is_some_and(|scope| scope.holds(self.file, head, at));
+        if count > 0 && own() { 0 } else { count }
+    }
+
     /// Returns the number of path arguments for a call by its imported name. A function or a binding can hide that name.
     fn imported_paths(&self, at: usize, name: &str) -> usize {
         let mut scope = None;
@@ -218,27 +225,30 @@ impl Code<'_> {
     }
 
     /// The expression with `to_str()` whose text, when it gives one, the name at `span` is: in a closure that a method
-    /// of the `Option` runs, or through the `Some(…)` of a `let` or of a `match` arm.
+    /// of the `Option` runs, or through the `Some(…)` of a `let` or of a `match` arm. `None` when a path without text
+    /// leads to an `Err` there.
     fn text_or_none(&self, span: Span) -> Option<Vec<Span>> {
         let m = self.m;
         let (from, to) = value(m, span);
         let name = std::str::from_utf8(&m[from..to]).ok().filter(|name| !name.is_empty() && name_at(m, from) == (from, to))?;
         let (bound, None) = binding(m, &self.all, name, from)? else { return None };
-        let option = if m[bound] == b'|' {
+        let (option, refused) = if m[bound] == b'|' {
             let open = enclosing_open(m, bound).filter(|&open| m[open] == b'(')?;
             let method = name_before(m[..open].trim_ascii_end()).filter(|&at| m[..at].trim_ascii_end().ends_with(b"."))?;
-            receiver(m, method)
+            (receiver(m, method), method_refuses(m, method, open))
         } else if is_word(m, bound, b"let") {
             let equals = let_pattern_end(m, bound + "let".len());
             let some = m[bound + "let".len()..equals].trim_ascii().starts_with(b"Some");
-            (some && is_assignment(m, equals)).then(|| let_value(m, equals + 1))?
+            let option = (some && is_assignment(m, equals)).then(|| let_value(m, equals + 1))?;
+            (option, let_refuses(m, bound, option.1))
         } else {
             let open = enclosing_open(m, bound).filter(|&open| m[open] == b'{')?;
             let (start, _) = block_expression(m, open)?;
-            is_word(m, start, b"match").then_some((start + "match".len(), open))?
+            let option = is_word(m, start, b"match").then_some((start + "match".len(), open))?;
+            (option, match_refuses(m, open))
         };
         let option = bare(m, option);
-        m[option.0..option.1].ends_with(b".to_str()").then(|| vec![option, (from, to)])
+        (!refused && m[option.0..option.1].ends_with(b".to_str()")).then(|| vec![option, (from, to)])
     }
 
     /// The value of the local that `name` is at `at`.
@@ -247,6 +257,85 @@ impl Code<'_> {
         let Source::Let(value) = source(self.m, &self.all, name, at)? else { return None };
         Some(value)
     }
+}
+
+/// Whether the method at `at` with its arguments in the parentheses from `open`, one of an `Option`, gives an `Err` for
+/// a `None`: as its first argument, or through the `ok_or` after it.
+fn method_refuses(m: &[u8], at: usize, open: usize) -> bool {
+    if matches!(m[at..open].trim_ascii_end(), b"map_or" | b"map_or_else") {
+        let first = arguments(m, at).first().copied();
+        return first.is_some_and(|first| refuses(m, (closure_body(m, first).unwrap_or(first.0), first.1)));
+    }
+    let Some(next) = matching(m, open).map(|close| skip_ws(m, close + 1)).filter(|&next| m.get(next) == Some(&b'.')) else { return false };
+    let (from, to) = name_at(m, next + 1);
+    matches!(&m[from..to], b"ok_or" | b"ok_or_else")
+}
+
+/// Whether the code gives an `Err` when the pattern of the `let` at `at`, whose value ends at `end`, does not match: in
+/// the `else`, or in the code after the block of an `if let` without one.
+fn let_refuses(m: &[u8], at: usize, end: usize) -> bool {
+    let other = if is_word(m, end, b"else") {
+        end
+    } else {
+        let Some((_, close)) = binders(m).condition_scope(at) else { return false };
+        let next = skip_ws(m, close + 1);
+        if !is_word(m, next, b"else") {
+            return refuses(m, (close + 1, block_close(m, close + 1)));
+        }
+        next
+    };
+    let block = skip_ws(m, other + "else".len());
+    m.get(block) == Some(&b'{') && matching(m, block).is_some_and(|close| refuses(m, (block, close + 1)))
+}
+
+/// Whether the `match` with its arms in the braces from `open` gives an `Err` for a `None`.
+fn match_refuses(m: &[u8], open: usize) -> bool {
+    let binders = binders(m);
+    let takes_none = |arm: &&Arm| {
+        let other = m[arm.start..arm.guard].trim_ascii() == b"_";
+        arm.owner.is_some_and(|(at, _)| at == open) && (other || !words(m, b"None", arm.start, arm.guard).is_empty())
+    };
+    for arm in binders.arms().iter().filter(takes_none) {
+        if !refuses(m, (arm.arrow + "=>".len(), arm.end)) {
+            return false;
+        }
+        // An arm without a guard takes each `None` that is left.
+        if arm.guard == arm.arrow {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the block or the expression in `span` always gives or returns an `Err`.
+fn refuses(m: &[u8], span: Span) -> bool {
+    let (mut from, mut to) = bare(m, span);
+    if m[from..to].starts_with(b"{") && matching(m, from) == Some(to - 1) {
+        (from, to) = (from + 1, to - 1);
+    }
+    let returned = |at: usize| (at + "return".len(), statement_end(&m[..to.min(block_close(m, at))], at));
+    if !words(m, b"return", from, to).into_iter().all(|at| is_error(m, returned(at))) {
+        return false;
+    }
+    if [&b"break"[..], b"continue"].iter().any(|word| !words(m, word, from, to).is_empty()) {
+        return false;
+    }
+    let code = m[from..to].trim_ascii_end();
+    let last = code.strip_suffix(b";").unwrap_or(code).trim_ascii_end();
+    let end = from + last.len();
+    let Some(open) = enclosing_open(m, end.saturating_sub(1)).filter(|&open| last.ends_with(b")") && from <= open) else { return false };
+    let start = skip_ws(m, statement_start(m, from, open));
+    // `Err(…);` drops the error.
+    if is_word(m, start, b"return") { is_error(m, (start + "return".len(), end)) } else { !code.ends_with(b";") && is_error(m, (start, end)) }
+}
+
+/// Whether the expression is a whole `Err(…)`, also after the type (`Result::Err(…)`).
+fn is_error(m: &[u8], span: Span) -> bool {
+    let (from, to) = bare(m, span);
+    let Some(at) = words(m, b"Err", from, to).into_iter().next() else { return false };
+    let path = &m[from..at];
+    let open = skip_turbofish(m, skip_ws(m, at + "Err".len()));
+    (path.is_empty() || path.ends_with(b"Result::")) && path_start(m, at) == from && m.get(open) == Some(&b'(') && matching(m, open) == Some(to - 1)
 }
 
 /// The value of a `let` that starts at `from`: up to its `;`, its `else`, the block after it or the `&&` of a chain.
@@ -413,6 +502,29 @@ mod tests {
     }
 
     #[test]
+    fn a_type_of_another_scope_does_not_hide_the_one_of_std() {
+        let open = "File::open(&dir.display().to_string());";
+        for (items, call, found) in [
+            ("use std::fs::File;\nmod other {\n    pub struct File;\n}", open, 1),
+            ("use std::fs::File;\nfn other() {\n    struct File;\n}", open, 1),
+            ("use std::fs::{self, File};\nimpl Kit for Case {\n    type File = u8;\n}", open, 1),
+            ("use std::fs;\nmod other {\n    pub mod fs {}\n}", "fs::read(dir.display().to_string());", 1),
+            ("mod own {\n    pub struct File;\n}\nuse own::File;", open, 0),
+            ("mod own {\n    pub struct File;\n}\nuse own::*;", open, 0),
+            ("mod own {\n    pub struct File;\n}", "own::File::open(&dir.display().to_string());", 0),
+            ("use std::fs::File;", "struct File;\n    File::open(&dir.display().to_string());", 0),
+            ("mod fs;", "fs::read(&dir.display().to_string());", 0),
+        ] {
+            let src = format!("{items}\nfn add(dir: &Path) {{\n    {call}\n}}\n");
+            assert_eq!(hits_in("crates/x/src/files.rs", &src).len(), found, "{src}");
+        }
+        // The module above has the type.
+        let inner = |import: &str| format!("struct File;\nmod inner {{\n    {import}\n    fn add(dir: &Path) {{\n        {open}\n    }}\n}}\n");
+        assert_eq!(hits_in("crates/x/src/files.rs", &inner("use super::File;")), []);
+        assert_eq!(hits_in("crates/x/src/files.rs", &inner("use std::fs::File;")).len(), 1);
+    }
+
+    #[test]
     fn a_check_that_a_path_without_text_skips_is_reported() {
         for (body, found) in [
             ("    dir.to_str().map_or(Ok(()), |text| check_read(text))", 1),
@@ -431,6 +543,37 @@ mod tests {
             ("    match text.split_once('/') {\n        Some((text, _)) => check_read(text),\n        None => Ok(()),\n    }", 0),
             // Only a check has to be made for every path.
             ("    dir.to_str().map(|text| Path::new(text).is_dir())", 0),
+        ] {
+            assert_eq!(in_function(body), found, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_check_that_a_path_without_text_skips_passes_when_the_path_is_refused() {
+        for (body, found) in [
+            ("    let Some(text) = dir.to_str() else { return Err(\"not Unicode\".into()) };\n    check_read(text)", 0),
+            ("    let Some(text) = dir.to_str() else {\n        log(dir);\n        return Result::Err(bad());\n    };\n    check_read(text)", 0),
+            (
+                "    let Some(text) = dir.to_str() else {\n        if lax { return Ok(()); }\n        return Err(bad());\n    };\n    check_read(text)",
+                1,
+            ),
+            ("    for dir in dirs {\n        let Some(text) = dir.to_str() else { continue };\n        check_read(text)?;\n    }\n    Err(bad())", 1),
+            ("    if let Some(text) = dir.to_str() {\n        check_read(text)?;\n    } else {\n        return Err(bad());\n    }\n    Ok(())", 0),
+            ("    if let Some(text) = dir.to_str() { check_read(text) } else { Err(bad(dir)) }", 0),
+            ("    if let Some(text) = dir.to_str() { check_read(text) } else { Ok(()) }", 1),
+            ("    if let Some(text) = dir.to_str() {\n        check_read(text)?;\n    } else {\n        Err(bad());\n    }\n    Ok(())", 1),
+            ("    if let Some(text) = dir.to_str() {\n        return check_read(text);\n    }\n    Err(bad(dir))", 0),
+            ("    match dir.to_str() {\n        Some(text) => check_read(text),\n        None => Err(bad(dir)),\n    }", 0),
+            ("    match dir.to_str() {\n        Some(text) => check_read(text)?,\n        _ => return Err(bad(dir)),\n    }\n    Ok(())", 0),
+            (
+                "    match dir.to_str() {\n        Some(text) => check_read(text),\n        None if lax => Ok(()),\n        None => Err(bad()),\n    }",
+                1,
+            ),
+            ("    dir.to_str().map_or(Err(bad(dir)), |text| check_read(text))", 0),
+            ("    dir.to_str().map_or_else(|| Err(bad(dir)), |text| check_read(text))", 0),
+            ("    dir.to_str().map_or_else(|| Ok(()), |text| check_read(text))", 1),
+            ("    dir.to_str().map(|text| check_read(text)).ok_or(bad(dir))?", 0),
+            ("    dir.to_str().map(|text| check_read(text)).unwrap_or(Ok(()))", 1),
         ] {
             assert_eq!(in_function(body), found, "{body}");
         }

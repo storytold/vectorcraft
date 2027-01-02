@@ -11,13 +11,14 @@
 //! The calls can be in functions and closures of the file that it runs. They need one `OutputReads` that a `let`
 //! keeps over both, or an `OutputReads::go_on` over the encoding, which takes over the files that were read before.
 //! An `OutputReads` is for the thread that it starts on. An encoding on another thread needs its own `go_on`.
+//! For the code in a closure, an `OutputReads` from outside it counts when it is alive where the closure runs.
 //!
 //! It does not see an `OutputReads` of the caller, the steps of a function in another file, or that a measuring and
 //! an encoding call are in two branches of which one runs.
 
 use super::flow::{
-    Callable, Source, Span, arguments, bare, binding, callables, called, holder, is_declared, is_method, name_before, path_start, plain_let,
-    receiver, runs, whole_call,
+    Callable, Source, Span, arguments, bare, binding, callables, called, closure_around, holder, is_declared, is_method, name_before, path_start,
+    plain_let, receiver, runs, value_runs, whole_call,
 };
 use super::loops::shipped;
 use super::{
@@ -338,11 +339,28 @@ impl Code<'_> {
         Some(Step::Encodes { goes_on, away: false })
     }
 
-    /// The locals alive at `at`, on the thread that runs it. An `OutputReads` is for one thread.
+    /// The locals alive at `at`, on the thread that runs it.
     fn alive(&self, at: usize) -> impl Iterator<Item = &Guard> {
-        let function = function(&self.all, at);
-        let elsewhere = move |guard: &Guard| self.threads.iter().any(|&(from, to)| guard.alive.0 < from && from <= at && at < to);
-        self.guards.iter().filter(move |guard| guard.alive.0 < at && at < guard.alive.1 && guard.function == function && !elsewhere(guard))
+        self.guards.iter().filter(move |guard| self.is_alive(guard, at, STEPS))
+    }
+
+    /// Whether the local is alive whenever the code at `at` runs, on the same thread. One from outside a closure
+    /// counts in it when it is alive at each place that runs the closure. At most `steps` closures are followed.
+    fn is_alive(&self, guard: &Guard, at: usize, steps: usize) -> bool {
+        let (m, all) = (self.m, &self.all);
+        let holds = |(from, to): Span, at: usize| from <= at && at < to;
+        if guard.function != function(all, at) || self.threads.iter().any(|&thread| holds(thread, at) && !holds(thread, guard.alive.0)) {
+            return false;
+        }
+        let closure = closure_around(m, all, at).filter(|&(span, _)| !holds(span, guard.alive.0));
+        let Some((span, own)) = closure else { return guard.alive.0 < at && at < guard.alive.1 };
+        let Some(steps) = steps.checked_sub(1) else { return false };
+        let places = match own {
+            Some(own) => runs(self.file, all, own),
+            None => value_runs(self.file, all, span, 0),
+        };
+        // The masked code has no test there.
+        places.into_iter().filter(|&place| !m[place].is_ascii_whitespace()).all(|place| self.is_alive(guard, place, steps))
     }
 
     /// Whether the code at `at` uses the files that were read before. The guard that starts first decides: a later
@@ -473,6 +491,35 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_has_the_guards_of_the_place_that_runs_it() {
+        let measure = "    let (doc, _) = crop(st, \"a\", \"tiff\")?;\n";
+        let resume = "    let _output = OutputReads::go_on(read);\n";
+        let encode = "fileio::encode_all(&doc, \"tiff\", &p)";
+        let places = [
+            ("thread::spawn(job)", 1),
+            ("jobs.spawn(\"write\", job)", 1),
+            ("drop(_output);\n    run(job)", 1),
+            ("run(&job);\n    thread::spawn(job)", 1),
+            ("run(job)", 0),
+        ];
+        for (run, found) in places {
+            for closure in [format!("move || {encode}"), format!("Box::new(move || {encode})")] {
+                let job = format!("    let job = {closure};\n");
+                assert_eq!(in_function(&format!("{measure}{resume}{job}    {run}")), found, "{closure} {run}");
+                assert_eq!(in_function(&format!("{measure}{job}{resume}    {run}")), found, "{run} after {closure}");
+            }
+            // Both steps are in the closure.
+            let begin = resume.replace("go_on(read)", "begin()");
+            let job = format!("    let job = move || {{\n    {measure}        {encode}\n    }};\n");
+            assert_eq!(in_function(&format!("{begin}{job}    {run}")), found, "{job} {run}");
+        }
+        // The closure that runs the other one is on the thread of the guard, or on another.
+        let inner = format!("{measure}{resume}    let write = || {encode};\n    let job = move || write();\n");
+        assert_eq!(in_function(&format!("{inner}    run(job)")), 0);
+        assert_eq!(in_function(&format!("{inner}    thread::spawn(job)")), 1);
+    }
+
+    #[test]
     fn a_helper_that_spawns_an_encoder_needs_a_guard_on_the_worker() {
         let helpers = "fn spawn_writer(doc: Document, read: ReadForOutput) {\n    thread::spawn(move || {\n        \
                        fileio::encode_all(&doc, \"tiff\", &Value::Null)\n    });\n}\n\
@@ -517,7 +564,7 @@ mod tests {
         // `automatic_pens` of this file measures for itself.
         assert_eq!(lines(DIALOG, src), [6]);
         let kept = src.replace("    let doc = source", "    let _output = OutputReads::begin();\n    let doc = source");
-        assert_eq!(lines(DIALOG, &kept), []);
+        assert_eq!(lines(DIALOG, &kept).len(), 0);
         // The same steps as methods, and as functions of a type.
         let methods = "impl Page<'_> {\n    fn cut(&self) -> Document {\n        export_source(self.st, &p)\n    }\n    fn write(doc: &Document) -> Encoded {\n        \
                        encode_all(doc, \"tiff\", &p)\n    }\n    fn run(&self) -> Encoded {\n        let doc = self.cut();\n        Self::write(&doc)\n    }\n}\n";
@@ -537,8 +584,8 @@ mod tests {
         assert_eq!(page(&format!("<F: {crop}>"), "F", ""), [3]);
         assert_eq!(page("", "Isolate", "type Isolate = fn(&DocState) -> Result<(Document, Rect)>;\n"), [3]);
         // Functions that give something else.
-        assert_eq!(page("", "impl FnOnce(&DocState) -> Result<(Document, usize)>", ""), []);
-        assert_eq!(page("<F: FnOnce(&DocState) -> Result<Vec<u8>>>", "F", ""), []);
+        assert_eq!(page("", "impl FnOnce(&DocState) -> Result<(Document, usize)>", "").len(), 0);
+        assert_eq!(page("<F: FnOnce(&DocState) -> Result<Vec<u8>>>", "F", "").len(), 0);
     }
 
     #[test]
@@ -546,7 +593,7 @@ mod tests {
         let src = "use fileio::{encode_all as write, selection_doc as isolate};\nfn page(st: &DocState) -> Result<Encoded> {\n    \
                    let (doc, _) = isolate(st, \"a\", \"tiff\")?;\n    write(&doc, \"tiff\", &p)\n}\n";
         assert_eq!(lines(DIALOG, src), [4]);
-        assert_eq!(lines(DIALOG, &src.replace("encode_all as write", "check as write")), []);
+        assert_eq!(lines(DIALOG, &src.replace("encode_all as write", "check as write")).len(), 0);
     }
 
     #[test]
@@ -555,10 +602,10 @@ mod tests {
                    fn page(st: &DocState) -> Encoded {\n    let doc = selection_doc(st);\n    encode_all(&doc)\n}\n";
         assert_eq!(lines("crates/engine/src/cmd/fileio/export.rs", src), [9]);
         // Functions of the same names in another file, a file of tests and another crate.
-        assert_eq!(lines(DIALOG, src), []);
-        assert_eq!(lines("crates/engine/src/cmd/fileio/tests.rs", src), []);
-        assert_eq!(lines("crates/svg/src/export.rs", src), []);
+        assert_eq!(lines(DIALOG, src).len(), 0);
+        assert_eq!(lines("crates/engine/src/cmd/fileio/tests.rs", src).len(), 0);
+        assert_eq!(lines("crates/svg/src/export.rs", src).len(), 0);
         let allowed = src.replace("    encode_all(&doc)", "    // test-lint: allow output-reads The document has no links.\n    encode_all(&doc)");
-        assert_eq!(lines("crates/engine/src/cmd/fileio/export.rs", &allowed), []);
+        assert_eq!(lines("crates/engine/src/cmd/fileio/export.rs", &allowed).len(), 0);
     }
 }
