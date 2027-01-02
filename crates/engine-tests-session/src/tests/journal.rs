@@ -1436,6 +1436,44 @@ fn saved_print_settings_keep_their_paper_in_a_replay() {
     }
 }
 
+/// Outside a replay, `print.setup` and `print.tiling.set` refuse a recorded paper that a replay could not start on,
+/// and record nothing. With a paper that reads, a step that saves no settings replays to the same document.
+#[test]
+fn a_recorded_paper_that_does_not_read_is_refused_outside_a_replay() {
+    let good = json!({"media": "a4", "width": 595.0, "height": 842.0});
+    let bad = [
+        json!("a4"),
+        json!([595, 842]),
+        json!({"media": "a4", "width": "595", "height": 842.0}),
+        json!({"media": "a4", "width": null}),
+        json!({"media": "no such paper"}),
+        json!({"media": "custom", "width": -1.0, "height": 842.0}),
+    ];
+    for (id, step) in [("print.setup", json!({})), ("print.tiling.set", json!({"reset": true}))] {
+        let with = |paper: &serde_json::Value| {
+            let mut params = step.clone();
+            params["recordedPaper"] = paper.clone();
+            params
+        };
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200, "created": null})).unwrap();
+        let before = s.journal.len();
+        for paper in &bad {
+            match s.execute(id, &with(paper)) {
+                Err(vectorcraft_engine::EngineError::BadParams { cmd, msg }) => {
+                    assert_eq!(cmd, id, "{paper}");
+                    assert!(msg.starts_with("recordedPaper "), "{id} {paper}: {msg}");
+                }
+                other => panic!("{id} {paper}: {other:?}"),
+            }
+        }
+        assert_eq!(s.journal.len(), before, "{id}: a refused step is not recorded");
+        s.execute(id, &with(&good)).unwrap();
+        assert_eq!(s.doc().unwrap().doc.print_setup, None, "{id} saves nothing");
+        assert_eq!(documents(&replayed(&s)), documents(&s), "{id}");
+    }
+}
+
 #[test]
 fn a_batch_that_opens_a_new_document_is_journaled_and_replays() {
     let mut s = Session::new();

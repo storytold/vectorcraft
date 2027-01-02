@@ -101,6 +101,20 @@ pub(super) fn starting_paper(s: &Session, p: &Value, start: &mut Value) -> Value
     Value::Object(paper_of(start))
 }
 
+/// Refuses a [`STARTING_PAPER`] in `p`, given to command `cmd` outside a replay, that is no paper a step can start
+/// on. The journal entry of a step that saves nothing keeps the given one, and a replay reads it.
+pub(super) fn check_recorded_paper(cmd: &str, s: &Session, p: &Value) -> Result<()> {
+    let reads = match p.get(STARTING_PAPER) {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(paper)) => with_paper(&s.default_print_settings(), paper).is_some(),
+        Some(_) => false,
+    };
+    if reads || s.replaying() {
+        return Ok(());
+    }
+    Err(bad(cmd, format!("{STARTING_PAPER} must be the paper a recorded step started on: {{media, width, height}}")))
+}
+
 /// The paper of the settings `set` (JSON), under [`PAPER`]'s keys.
 fn paper_of(set: &Value) -> serde_json::Map<String, Value> {
     PAPER.iter().filter_map(|k| Some((k.to_string(), set.get(*k)?.clone()))).collect()
@@ -300,6 +314,7 @@ pub(crate) fn to_json(set: &PrintSettings) -> Result<Value> {
 }
 
 fn setup(s: &mut Session, p: &Value) -> Result<Value> {
+    check_recorded_paper(SETUP, s, p)?;
     let doc = &s.doc()?.doc;
     let mut start = starting_settings(SETUP, s, doc, p)?;
     let started_on = starts_on_default_paper(doc, p).then(|| starting_paper(s, p, &mut start));
