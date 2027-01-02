@@ -34,7 +34,8 @@ impl Settings for AppSettings {
 
     /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
     /// So are the last Export for Screens and the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
-    /// What is kept for one workspace (its layout, its bars) is one choice as well.
+    /// What is kept for one workspace (its layout, its bars) is one choice as well, and so are a Repeater geometry preset,
+    /// a value that a script stored, a preset of a plug-in and the place where a panel last floated.
     ///
     /// A list of things the user saved merges entry by entry and a list of recent things keeps what both windows used.
     /// A list that is one arrangement (the order of the width profiles, the groups of a toolbar) is replaced whole. So
@@ -44,6 +45,8 @@ impl Settings for AppSettings {
             ["ui", "export_as_last"] | ["ui", "engine_prefs", "lastScreenExport"] => MergeRule::Whole,
             ["ui", "workspaces", "records" | "edited", _] | ["ui", "workspaces", "set", "edited" | "overrides", _] => MergeRule::Whole,
             [key] if CONFINED_FOLDERS.contains(key) => MergeRule::Whole,
+            ["ui", "engine_prefs", key, _] if PREFERENCE_MAPS.contains(key) => MergeRule::Whole,
+            ["ui", "plugin_presets", _, _] | ["ui", "float_rects", _] => MergeRule::Whole,
             ["ui", "engine_prefs", key] => PREFERENCE_LISTS.iter().find(|(list, _)| list == key).map_or(MergeRule::ByKey, |(_, rule)| *rule),
             ["ui", ACTION_SETS] | ["ui", "shortcut_sets", "sets"] => BY_NAME,
             ["ui", "workspaces", "set", "saved"] => MergeRule::Entries {
@@ -110,6 +113,14 @@ const PREFERENCE_LISTS: &[(&str, MergeRule)] = &[
     // A size used again with another bleed is another entry here, so that the newer one is saved.
     (RECENT_SIZES, MergeRule::Recent { cap: RECENT_DOCUMENTS, key: |v| Some(json_of(v).to_string()) }),
 ];
+
+/// The maps of the engine preferences whose entries are saved whole, by their saved keys: the Repeater geometry presets
+/// and the values that scripts stored. Like the lists in [`PREFERENCE_LISTS`], the file has them also when they are empty.
+const PREFERENCE_MAPS: [&str; 2] = ["repeaterPresets", "scriptPreferences"];
+
+/// The maps of the UI state that it omits while they are empty and that can become empty again. The file has them also
+/// then, so that a window that removed the last entry is seen to have removed that entry alone.
+const INTERFACE_MAPS: [&str; 2] = ["quick_actions", "float_rects"];
 
 /// The saved key of the document sizes that New Document lists as Recent, in the engine preferences.
 const RECENT_SIZES: &str = "recentNewDocs";
@@ -311,7 +322,7 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
 /// are kept beside the UI state: a version that doesn't know them leaves them in the file when it saves, and would
 /// remove them from the engine preferences. For the same reason the version of the defaults ([`DEFAULTS_VERSION`]) is
 /// there too, and also stays in the engine preferences, where other versions read it. Every list in
-/// [`PREFERENCE_LISTS`] is written, also an empty one.
+/// [`PREFERENCE_LISTS`] and every map in [`PREFERENCE_MAPS`] and [`INTERFACE_MAPS`] is written, also an empty one.
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -335,6 +346,14 @@ impl Serialize for AppSettings {
             for (list, _) in PREFERENCE_LISTS {
                 prefs.entry(*list).or_insert_with(|| json!([]));
             }
+            for map in PREFERENCE_MAPS {
+                prefs.entry(map).or_insert_with(|| json!({}));
+            }
+        }
+        if let Some(ui) = ui.as_object_mut() {
+            for map in INTERFACE_MAPS {
+                ui.entry(map).or_insert_with(|| json!({}));
+            }
         }
         Saved { ui, records }.serialize(s)
     }
@@ -342,8 +361,8 @@ impl Serialize for AppSettings {
 
 /// Reads what [`AppSettings`] saves: the records of who chose a folder ([`CONFINED_FOLDERS`]) go back
 /// into the engine preferences, and so does the version of the defaults when theirs is missing or lower. The empty
-/// lists of [`PREFERENCE_LISTS`] are left out, as the engine preferences leave them out, and each recent document size
-/// is there once. The action sets are read apart from the UI state, for [`AppSettings::unread_actions`].
+/// lists of [`PREFERENCE_LISTS`] and maps of [`PREFERENCE_MAPS`] are left out, as the engine preferences leave them out,
+/// and each recent document size is there once. The action sets are read apart from the UI state, for [`AppSettings::unread_actions`].
 impl<'de> Deserialize<'de> for AppSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Default, Deserialize)]
@@ -379,6 +398,11 @@ impl<'de> Deserialize<'de> for AppSettings {
             for (list, _) in PREFERENCE_LISTS {
                 if prefs.get(*list).and_then(Value::as_array).is_some_and(Vec::is_empty) {
                     prefs.remove(*list);
+                }
+            }
+            for map in PREFERENCE_MAPS {
+                if prefs.get(map).and_then(Value::as_object).is_some_and(Map::is_empty) {
+                    prefs.remove(map);
                 }
             }
         }
@@ -468,7 +492,7 @@ fn keeps(value: &mut Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use craft::settings::SettingsStore;
     use vectorcraft_engine::Prefs;
@@ -700,10 +724,12 @@ mod tests {
         }
     }
 
-    /// The names of the entries of the preference list `key`.
-    fn names(settings: &AppSettings, key: &str) -> BTreeSet<String> {
+    /// The names of the entries of the preference list `key`, sorted. A name that two entries have is there twice.
+    fn names(settings: &AppSettings, key: &str) -> Vec<String> {
         let list = settings.ui.engine_prefs[key].as_array();
-        list.into_iter().flatten().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect()
+        let mut names: Vec<String> = list.into_iter().flatten().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect();
+        names.sort();
+        names
     }
 
     /// Each list of the preferences keeps what both windows added, and an entry that one of them removed stays removed,
@@ -726,30 +752,109 @@ mod tests {
             for (n, (first, second, expected)) in orders.into_iter().enumerate() {
                 let dir = TempDir::new("settings-two-windows-presets");
                 let kept = names(&saved_by_two(&dir, &start, first, second), key);
-                assert_eq!(kept.iter().map(String::as_str).collect::<Vec<_>>(), *expected, "{key}, order {n}");
+                assert_eq!(kept, expected, "{key}, order {n}");
             }
         }
     }
 
-    /// A preset that two windows save under names that are the same to its commands is there once, as saved last.
+    /// A preset that two windows save under names that are the same to its commands is there once, as saved last, beside
+    /// another preset of the window that saved first.
     #[test]
     fn a_preset_two_windows_save_under_one_name_is_there_once() {
-        for (key, first, second, kept) in [
-            ("tracePresets", "Sketch", "SKETCH", 1),
-            ("widthProfiles", "Élan", "élan", 1),
-            ("widthProfiles", "σ", "ς", 2),
-            ("perspectivePresets", "σ", "ς", 1),
-            ("screenExportPresets", "Web", "web", 2),
-            ("importMatches", "Red", "Red", 1),
-        ] {
+        let rows: [(&str, &str, &str, &[&str]); _] = [
+            ("tracePresets", "Sketch", "SKETCH", &["Other", "SKETCH"]),
+            ("widthProfiles", "Élan", "élan", &["Other", "élan"]),
+            ("widthProfiles", "σ", "ς", &["Other", "ς", "σ"]),
+            ("perspectivePresets", "σ", "ς", &["Other", "ς"]),
+            ("screenExportPresets", "Web", "web", &["Other", "Web", "web"]),
+            ("importMatches", "Red", "Red", &["Other", "Red"]),
+        ];
+        for (key, first, second, kept) in rows {
             let dir = TempDir::new("settings-two-windows-one-name");
-            let set = move |name: &'static str| move |ui: &mut UiState| ui.engine_prefs = json!({ key: [entry(key, name)] });
             let start = settings_of(UiState { engine_prefs: json!({}), ..UiState::default() });
-            let settings = saved_by_two(&dir, &start, &set(first), &set(second));
-            let names = names(&settings, key);
-            assert_eq!(names.len(), kept, "{key}: {names:?}");
-            assert!(names.contains(second), "{key}: {names:?}");
+            let saves_first = |ui: &mut UiState| ui.engine_prefs = json!({ key: [entry(key, first), entry(key, "Other")] });
+            let saves_last = |ui: &mut UiState| ui.engine_prefs = json!({ key: [entry(key, second)] });
+            assert_eq!(names(&saved_by_two(&dir, &start, &saves_first, &saves_last), key), kept, "{key}");
         }
+    }
+
+    /// Sets the one entry of the map `key`: a map of the preferences, the presets of a plug-in, or the places where
+    /// panels floated.
+    fn set_entry(ui: &mut UiState, key: &str, value: &Value) {
+        match key {
+            "plugin_presets" => ui.plugin_presets = serde_json::from_value(json!({"plugin/glow": {"Entry": value}})).unwrap(),
+            "float_rects" => ui.float_rects = serde_json::from_value(json!({ "layers": value })).unwrap(),
+            _ => ui.engine_prefs = json!({ key: {"Entry": value} }),
+        }
+    }
+
+    /// The entry of the map `key` that [`set_entry`] set.
+    fn entry_in(ui: &UiState, key: &str) -> Value {
+        match key {
+            "plugin_presets" => json!(ui.plugin_presets["plugin/glow"]["Entry"]),
+            "float_rects" => json!(ui.float_rects["layers"]),
+            _ => ui.engine_prefs[key]["Entry"].clone(),
+        }
+    }
+
+    /// An entry of a map that both windows changed, or that both added, is the one saved last and never has a part of
+    /// the other one.
+    #[test]
+    fn an_entry_of_a_map_that_two_windows_changed_is_the_one_saved_last() {
+        let native = json!(craft::behavior::placement::Placement::new([640.0, 480.0], 1.0));
+        for (key, old, a, b) in [
+            (
+                "repeaterPresets",
+                json!({"extentW": 10.0, "spaceX": 1.0}),
+                json!({"extentW": 20.0, "spaceX": 1.0, "guideArtAngle": 5.0}),
+                json!({"extentW": 10.0, "spaceX": 2.0}),
+            ),
+            ("scriptPreferences", json!({"boolean": true}), json!({"integer": 4}), json!({"string": "four"})),
+            ("plugin_presets", json!({"amount": 1.0, "size": 1.0}), json!({"amount": 2.0, "size": 1.0}), json!({"amount": 1.0, "size": 2.0})),
+            (
+                "float_rects",
+                json!({"rect": [10.0, 20.0, 300.0, 400.0]}),
+                json!({"rect": [10.0, 20.0, 300.0, 400.0], "native": native}),
+                json!({"rect": [50.0, 20.0, 300.0, 400.0]}),
+            ),
+        ] {
+            let mut changed = UiState::default();
+            set_entry(&mut changed, key, &old);
+            let added = UiState { engine_prefs: json!({}), ..UiState::default() };
+            for start in [settings_of(changed), settings_of(added)] {
+                for (first, second) in [(&a, &b), (&b, &a)] {
+                    let dir = TempDir::new("settings-two-windows-entry");
+                    let saved = saved_by_two(&dir, &start, &|ui| set_entry(ui, key, first), &|ui| set_entry(ui, key, second));
+                    assert_eq!(entry_in(&saved.ui, key), *second, "{key}");
+                }
+            }
+        }
+    }
+
+    /// A window that removes the last entry it has of a map removes that entry alone.
+    #[test]
+    fn a_map_that_one_window_emptied_keeps_the_entry_of_the_other() {
+        let values = |names: &[&str]| json!({"scriptPreferences": names.iter().map(|name| ((*name).to_owned(), json!({"integer": 1}))).collect::<Map<_, _>>()});
+        let actions = |kinds: &[&str]| kinds.iter().map(|kind| ((*kind).to_owned(), vec!["object.group".to_owned()])).collect::<BTreeMap<_, _>>();
+        let has = |names: &[&str], kinds: &[&str]| UiState { engine_prefs: values(names), quick_actions: actions(kinds), ..UiState::default() };
+        let start = settings_of(has(&["old"], &["path"]));
+        let adds = |ui: &mut UiState| *ui = has(&["old", "new"], &["path", "type"]);
+        // The preferences leave an empty map out.
+        let empties = |ui: &mut UiState| {
+            ui.engine_prefs = json!({});
+            ui.quick_actions = BTreeMap::new();
+        };
+        let orders: [(Change<'_>, Change<'_>); 2] = [(&adds, &empties), (&empties, &adds)];
+        for (first, second) in orders {
+            let dir = TempDir::new("settings-two-windows-maps");
+            let ui = saved_by_two(&dir, &start, first, second).ui;
+            assert_eq!(ui.engine_prefs, values(&["new"]));
+            assert_eq!(ui.quick_actions, actions(&["type"]));
+        }
+        let dir = TempDir::new("settings-two-windows-no-maps");
+        let ui = saved_by_two(&dir, &start, &empties, &|_| {}).ui;
+        assert_eq!(ui.engine_prefs, json!({}));
+        assert!(ui.quick_actions.is_empty());
     }
 
     /// The names of the fields a type is read by.

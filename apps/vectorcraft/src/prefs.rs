@@ -2360,4 +2360,36 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
             assert_eq!(current.name, both[1 - first]);
         }
     }
+
+    /// A window that has saved beside another one and saves again keeps what the other window saved, which its own lists
+    /// do not show, and a workspace that it deletes stays deleted.
+    #[test]
+    fn a_window_that_saves_again_keeps_the_lists_of_the_other() {
+        let dir = temp();
+        let mut windows = [(Window::open(dir.path()), None), (Window::open(dir.path()), None)];
+        for (window, local) in &mut windows {
+            vectorcraft_ui_egui::prefs_dialog::restore(&mut window.app);
+            submit(&mut window.store, local, &from_app(&window.app)).unwrap();
+        }
+        // The window at 1 saves twice, and then the window at 0 saves again.
+        for (at, name, deleted) in [(0, "First", None), (1, "Second", None), (1, "Third", Some("Second")), (0, "Fourth", None)] {
+            let (window, local) = &mut windows[at];
+            vectorcraft_ui_egui::workspaces::save_as(&mut window.app.ui, name).unwrap();
+            if let Some(deleted) = deleted {
+                vectorcraft_ui_egui::workspaces::delete(&mut window.app.ui, deleted).unwrap();
+            }
+            window.app.session.execute("file.newPresets.save", &serde_json::json!({ "name": name })).unwrap();
+            submit(&mut window.store, local, &from_app(&window.app)).unwrap();
+            window.store.flush().unwrap();
+        }
+
+        let back = saved(dir.path());
+        let mut workspaces: Vec<&str> = back.ui.workspaces.set.saved.iter().map(|workspace| workspace.name.as_str()).collect();
+        workspaces.sort_unstable();
+        assert_eq!(workspaces, ["First", "Fourth", "Third"]);
+        let mut presets: Vec<&str> =
+            back.ui.engine_prefs["newDocPresets"].as_array().unwrap().iter().map(|preset| preset["name"].as_str().unwrap()).collect();
+        presets.sort_unstable();
+        assert_eq!(presets, ["First", "Fourth", "Second", "Third"]);
+    }
 }
