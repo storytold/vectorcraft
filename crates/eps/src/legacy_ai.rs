@@ -2432,6 +2432,7 @@ fn writes_object_data(doc: &Document, hidden: HiddenObjects) -> bool {
         brushes: Default::default(),
         left: vec![],
         seen: HashSet::new(),
+        scales: HashMap::new(),
         strokes: HashSet::new(),
     };
     for layer in &mounted.layers {
@@ -2475,6 +2476,10 @@ enum ShownArt {
     File(String),
 }
 
+/// The most stroke scales ([`Node::art_stroke_scale`]) that [`WrittenObjects`] looks at the art of one symbol
+/// with.
+const MAX_STROKE_SCALES: usize = 64;
+
 /// The objects that a file of `doc` holds, on its layers and in the art that the objects there show.
 /// The placed files are mounted in `doc` ([`Document::with_placed_art`]).
 struct WrittenObjects<'a> {
@@ -2485,6 +2490,8 @@ struct WrittenObjects<'a> {
     /// the root of a symbol's art is.
     left: Vec<(Arc<Node>, Around, bool)>,
     seen: HashSet<(ShownArt, Around)>,
+    /// The bits of the stroke scales, other than 1, that each symbol's art was added with, by its name.
+    scales: HashMap<String, HashSet<u64>>,
     /// The brush tiles added: the key of the placed file that the brush is from, if any, its name and the
     /// number of the tile ([`vectorcraft_brush::Brush::drawn_art`]).
     strokes: HashSet<(Option<Arc<str>>, String, usize, Around)>,
@@ -2495,7 +2502,9 @@ impl WrittenObjects<'_> {
     fn any(&mut self, wants: impl Fn(&Node) -> bool) -> bool {
         while let Some((n, around, root)) = self.left.pop() {
             // Ruler guides are kept in the document's native copy only.
-            let left_out = LeftOut { hidden: !around.with_hidden && !root, clear: !around.clear_used };
+            // A Pathfinder operation takes in no hidden objects and no images.
+            let clear_used = around.clear_used && (n.visible || root) && !matches!(n.kind, NodeKind::Image(_));
+            let left_out = LeftOut { hidden: !root && (around.clear || !around.with_hidden), clear: !clear_used };
             if n.is_ruler_guide() || left_out.has(&n) {
                 continue;
             }
@@ -2506,7 +2515,7 @@ impl WrittenObjects<'_> {
             let around = Around {
                 redrawn,
                 members_used: around.members_used || uses_members(&n),
-                clear_used: around.clear_used || vectorcraft_effects::has_pathfinder(&n),
+                clear_used: clear_used || vectorcraft_effects::has_pathfinder(&n),
                 clear: around.clear || n.opacity <= 0.0,
                 ..around
             };
@@ -2536,14 +2545,7 @@ impl WrittenObjects<'_> {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, xf } => {
                 let around = Around { redrawn: around.redrawn || !keeps_corners(*xf), placed: around.placed || !only_moves(*xf), ..around };
-                let changes = &n.extras().symbol_overrides;
-                if changes.is_empty() && !vectorcraft_doc::symbol_overrides::scales_art_strokes(n) {
-                    self.add(ShownArt::Symbol(symbol.clone()), around);
-                } else if let Some(art) = self.symbols.get(symbol.as_str())
-                    && self.seen.insert((ShownArt::Instance(symbol.clone(), format!("{changes:?}"), n.art_stroke_scale().to_bits()), around))
-                {
-                    self.left.push((Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(art, n)), around, true));
-                }
+                self.add_instance(n, symbol, around);
             }
             NodeKind::PlacedDocument(p) => self.add(ShownArt::File(p.key.clone()), Around { placed: true, ..around }),
             // Type with inline graphics is written as its outlines and the art of the graphics, which the type can
@@ -2568,6 +2570,30 @@ impl WrittenObjects<'_> {
         }
         for paint in character_paints(n) {
             self.add_pattern(paint, around);
+        }
+    }
+
+    /// Adds the art of `symbol` as its instance `n` shows it. Symbols nested in one another can have many
+    /// stroke scales. Past [`MAX_STROKE_SCALES`] of one symbol, its art is taken at the scale of the symbol, and
+    /// what its clipping paths hide counts too.
+    fn add_instance(&mut self, n: &Node, symbol: &str, around: Around) {
+        let Some(&art) = self.symbols.get(symbol) else { return };
+        let (mut n, mut around) = (Cow::Borrowed(n), around);
+        if vectorcraft_doc::symbol_overrides::scales_art_strokes(&n) {
+            let scales = self.scales.entry(symbol.to_string()).or_default();
+            let scale = n.art_stroke_scale().to_bits();
+            if !scales.contains(&scale) && scales.len() >= MAX_STROKE_SCALES {
+                n.to_mut().extras_mut().art_stroke_scale = None;
+                around.members_used = true;
+            } else {
+                scales.insert(scale);
+            }
+        }
+        let (changes, scale) = (&n.extras().symbol_overrides, n.art_stroke_scale());
+        if changes.is_empty() && scale == 1.0 {
+            self.add(ShownArt::Symbol(symbol.to_string()), around);
+        } else if self.seen.insert((ShownArt::Instance(symbol.to_string(), format!("{changes:?}"), scale.to_bits()), around)) {
+            self.left.push((Arc::new(vectorcraft_doc::symbol_overrides::dynamic_art(art, &n)), around, true));
         }
     }
 

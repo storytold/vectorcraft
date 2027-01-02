@@ -8640,9 +8640,18 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
             assert_eq!((red_at(20, 20), red_at(40, 40)), (!guide, false), "{what}, a layer: {layer}");
         }
     }
-    // Two bars that their outlined strokes widen overlap at four times the stroke width.
+    // Two bars that their outlined strokes widen overlap at four times the stroke width. With more scales than are
+    // looked at, the clipped art counts as shown.
+    let narrow = |count: usize| (1..=count).map(|k| 1.0 - k as f64 / 1000.0).collect::<Vec<_>>();
     for changed in [false, true] {
-        for (scales, warned) in [(vec![1.0], false), (vec![4.0], true), (vec![1.0, 4.0], true), (vec![4.0, 1.0], true)] {
+        for (scales, warned) in [
+            (vec![1.0], false),
+            (vec![4.0], true),
+            (vec![1.0, 4.0], true),
+            (vec![4.0, 1.0], true),
+            (narrow(MAX_STROKE_SCALES), false),
+            (narrow(MAX_STROKE_SCALES + 1), true),
+        ] {
             let mut doc = Document::new(100.0, 100.0);
             let bars = [10.0, 40.0].map(|x| {
                 let mut bar = shape(&mut doc, shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 50.0)), Paint::None, red());
@@ -8673,10 +8682,10 @@ fn data_of_objects_that_a_clip_without_an_outline_hides_gives_no_warning() {
 
 /// A Pathfinder effect takes in the outlines of objects at 0% opacity, so data on one gives a warning there,
 /// also when a symbol instance makes the object clear. The paint of such an object does not show, so data in its
-/// pattern gives none, and neither does data on a clear object without such an effect.
+/// pattern gives none, and neither does data on a clear object that is hidden or without such an effect.
 #[test]
 fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in() {
-    for holder in ["none", "an instance that makes it clear", "a clear instance"] {
+    for holder in ["none", "none, hidden", "an instance that makes it clear", "a clear instance"] {
         for (merged, tiled) in [(true, false), (true, true), (false, false)] {
             let mut doc = noted_resources();
             let back = shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), red(), Paint::None);
@@ -8685,8 +8694,9 @@ fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in(
             if !tiled {
                 front.edit_attrs(|a| a.note = "Cut twice".into());
             }
-            if holder == "none" {
-                front.opacity = 0.0;
+            let hidden = holder == "none, hidden";
+            if hidden || holder == "none" {
+                (front.opacity, front.visible) = (0.0, !hidden);
             } else {
                 let art = Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(front)]));
                 doc.symbols.push(Symbol { name: "Front".into(), art, dynamic: true });
@@ -8702,7 +8712,7 @@ fn data_of_a_clear_object_gives_a_warning_where_a_pathfinder_effect_takes_it_in(
             if merged {
                 group.appearance.effects.push(effect("pathfinder.subtract", serde_json::json!({})));
             }
-            assert_eq!(data_warned(doc, group), merged && !tiled, "holder: {holder}, merged: {merged}, tiled: {tiled}");
+            assert_eq!(data_warned(doc, group), merged && !tiled && !hidden, "holder: {holder}, merged: {merged}, tiled: {tiled}");
         }
     }
 }
