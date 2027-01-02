@@ -1017,13 +1017,23 @@ pub(crate) fn apply_text_number(app: &mut VectorcraftApp, event: &EditEvent<Opti
 /// Ends the preview gesture `id` owns without keeping it, so the gesture's next value previews on the text the gesture
 /// began with. A preview that another edit has changed or taken over stays. Returns false, and does nothing, when the
 /// Type tool's target has changed: [`apply_text_event`] then keeps the preview as its own undo step.
+///
+/// When the preview made no objects, every node ID still names the same object, so the count of rollbacks stays as it
+/// was. The count is part of the field's target ([`character_target`]), and the field keeps its blank draft with it.
 fn take_back_text_preview(app: &mut VectorcraftApp, id: GestureId) -> bool {
     if app.edit_previews.get(&id).is_some_and(|open| crate::edits::is_open(open, app) && !open.matches_text_target(app)) {
         return false;
     }
     if removed_preview_may_commit(app, id) {
         app.edit_previews.remove(&id);
+        let count = |app: &VectorcraftApp| app.session.active().map(|st| (st.uid, st.doc.peek_next_id(), st.rollbacks));
+        let before = count(app);
         end_preview(app, CancelReason::Dismissed);
+        if let Some((uid, next_id, rollbacks)) = before
+            && let Some(st) = app.session.active_mut().filter(|st| st.uid == uid && st.doc.peek_next_id() == next_id)
+        {
+            st.rollbacks = rollbacks;
+        }
     }
     true
 }

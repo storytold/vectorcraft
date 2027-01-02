@@ -3549,6 +3549,30 @@ fn a_cleared_font_size_takes_its_preview_off_threaded_text() {
     }
 }
 
+/// The field stays blank after the typed size is deleted in one frame of a threaded story whose characters share a
+/// size, so the next number is typed into an empty field.
+#[test]
+fn a_cleared_font_size_stays_blank_over_threaded_text() {
+    use crate::tests::panel_harness::Panel;
+    for (bar, draw) in BARS {
+        let (mut app, a, b, c) = three_frame_story(60);
+        edit_range(&mut app, a, 0, 9);
+        let undo = undo_steps(&app);
+        let sizes = |p: &Panel| story_bytes(&p.app(), &[a, b, c], |s| s.size);
+        let mut p = Panel::new(app, draw);
+        p.focus(tl!("Font Size"));
+        retype(&mut p, "20");
+        assert_eq!(off(&sizes(&p), 0..9, 20.0, 12.0), [], "{bar}: typed");
+        retype(&mut p, "");
+        assert_eq!(distinct(sizes(&p)), [12.0], "{bar}: cleared");
+        // Nothing is selected first: the digits join what the field holds.
+        p.type_text("18");
+        p.key(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(off(&sizes(&p), 0..9, 18.0, 12.0), [], "{bar}: the next number");
+        assert_eq!(undo_steps(&p.app()), undo + 1, "{bar}: it is one undo step");
+    }
+}
+
 #[test]
 fn successive_range_style_previews_style_the_same_characters_after_reflow() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
