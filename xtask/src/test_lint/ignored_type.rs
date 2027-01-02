@@ -18,7 +18,8 @@
 //! `filter`. It skips `if let`, `ok_or_else` and an `if` that tests `is_none()` and directly returns an
 //! error. It also skips a key that the same function gives to another call with the same params object,
 //! such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the
-//! call. These do not count as such a call: `p.get("size").is_some()`, a call in a function declared inside
+//! call. These do not count as such a call: `p.get("size").is_some()`, a `p.get("size")` in the fallback itself that
+//! gives no error (`.or(p.get("size").map(|_| "12"))`), a call in a function declared inside
 //! that function or in a closure that is not called, a call whose error the code drops
 //! (`let _ = switch_or(…);`), and another `bool_or`, `f64_or`, `str_param` or `and_then(Value::as_…)` read that does
 //! not lead to an error.
@@ -366,7 +367,7 @@ fn outcome(file: &File, m: &[u8], all: &[Callable], (start, end): Span, param: &
             return if refused { Outcome::Kept } else { Outcome::Default(close) };
         }
         if typed && matches!(method, "ok_or" | "ok_or_else") {
-            return if drops_error(m, all, start, close) { Outcome::Dropped } else { Outcome::Kept };
+            return if drops_error(file, m, all, start, close) { Outcome::Dropped } else { Outcome::Kept };
         }
         if !ADAPTERS.contains(&method) {
             return unknown;
@@ -477,14 +478,14 @@ fn refuses(file: &File, m: &[u8], readers: &Readers, at: usize, param: &Param) -
         b"get" if from_object => outcome(file, m, &readers.all, (skip_ws(m, receiver(m, at).0), close + 1), param, false) == Outcome::Kept,
         // `given(p, "size")` gives the value itself, which the code after a fallback can still refuse.
         b"given" if arguments(m, at).len() == 2 => true,
-        _ => !drops_error(m, &readers.all, at, close),
+        _ => !drops_error(file, m, &readers.all, at, close),
     }
 }
 
 /// Whether the code drops an error of the call whose name starts at `at` and whose `)` is at `close`:
 /// `let _ = switch_or(…);`, `drop(switch_or(…));`, `switch_or(…).ok();` or `switch_or(…).unwrap_or(false)`. A `?` before
 /// that keeps it.
-fn drops_error(m: &[u8], all: &[Callable], at: usize, close: usize) -> bool {
+fn drops_error(file: &File, m: &[u8], all: &[Callable], at: usize, close: usize) -> bool {
     let path = m[..at].iter().rposition(|&c| !is_ident(c) && c != b':').map_or(0, |i| i + 1);
     let before = m[..path].trim_ascii_end();
     let is_statement = before.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'));
@@ -503,7 +504,7 @@ fn drops_error(m: &[u8], all: &[Callable], at: usize, close: usize) -> bool {
     }
     let to_drop = before.strip_suffix(b"(").and_then(|before| before.trim_ascii_end().strip_suffix(b"drop"));
     match m.get(next) {
-        Some(b';') => before.strip_suffix(b"=").is_some_and(|before| is_unread_let(m, all, before.len())),
+        Some(b';') => before.strip_suffix(b"=").is_some_and(|before| is_unread_let(file.src, m, all, before.len())),
         Some(b')') => to_drop.is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c) || c == b'.')),
         _ => false,
     }
@@ -593,10 +594,22 @@ fn checked(file: &File, m: &[u8], readers: &Readers, read: &Read) -> bool {
     (start..end).any(|at| is_key(at) && !is_default(at) && refusing(file, m, readers, at, object, &runs) && runs(at))
 }
 
-/// The arguments of `read` and of the methods after it, up to its fallback, that return no error with a `?`. A
+/// The arguments of `read` and of the methods after it, up to its fallback, when none of them gives an error. A
 /// `p.get("mode")` in one of them, as in `.or(p.get("mode").map(|_| "on"))`, is a part of the default and refuses nothing.
+///
+/// An argument with a `?` can return an error. All of them can when the code names an `Ok`, an `Err` or `transpose`, as in
+/// `.map(Ok).unwrap_or_else(…)?`, or when a `?` comes after a fallback that gives the value and no `Option`.
 fn alternates(m: &[u8], read: &Read) -> Vec<Span> {
     let Outcome::Default(to) = read.outcome else { return vec![] };
+    let end = chain(m, to + 1).0;
+    if [&b"Ok"[..], b"Err", b"transpose"].iter().any(|word| !words(m, word, read.at, end).is_empty()) {
+        return vec![];
+    }
+    let fallback = enclosing_open(m, to).map(|open| m[..open].trim_ascii_end());
+    let gives_option = fallback.is_some_and(|head| matches!(head.rsplit(|&c| !is_ident(c)).next(), Some(b"or" | b"or_else")));
+    if !gives_option && m[to + 1..end].contains(&b'?') {
+        return vec![];
+    }
     let name = read.at + m[read.at..].iter().take_while(|&&c| is_ident(c)).count();
     let close = matching(m, skip_turbofish(m, skip_ws(m, name)));
     let later = close.map_or(vec![], |close| chain(m, close + 1).1);
@@ -871,6 +884,7 @@ mod tests {
             "let mode = s(p, \"mode\").or_else(|| p[\"mode\"].as_bool().map(name).or(Some(\"on\"))).ok_or(\"bad `mode`\")?;",
             "let mode = s(p, \"mode\").or(p.get(\"mode\").map(|_| \"on\")).ok_or(\"missing `mode`\")?;",
             "let mode = s(p, \"mode\").or_else(|| given(p, \"mode\").map(|_| \"on\"),).ok_or(\"missing `mode`\")?;",
+            "let mode = s(p, \"mode\").unwrap_or_else(|| p.get(\"mode\").map_or(\"off\", |_| \"on\"));",
             "let gap = f64_or(p, \"gap\", p.get(\"gap\").map_or(0.0, |_| 1.0));",
             "let mode = p.get(\"mode\").and_then(Value::as_str,).unwrap_or(\"on\");",
             "let _key = s(p, \"key\").ok_or(\"bad\"); let _key = other(p); _key?; let key = s(p, \"key\").unwrap_or(\"enter\");",
@@ -896,6 +910,9 @@ mod tests {
             "let mut _key: Result<&str, &str> = s(p, \"key\").ok_or(\"bad\"); _key?; let key = s(p, \"key\").unwrap_or(\"enter\");",
             // The default itself returns an error for another type.
             "let size = s(p, \"size\").map(Ok).unwrap_or_else(|| { size_of(p.get(\"size\"))?; Ok(\"12\") })?;",
+            "let size = s(p, \"size\").map(Ok).unwrap_or_else(|| match p.get(\"size\") { None => Ok(\"12\"), Some(_) => Err(\"bad\") })?;",
+            "let size = s(p, \"size\").map(text_size).unwrap_or_else(|| size_of(p.get(\"size\")))?;",
+            "let size = s(p, \"size\").map(text_size).or_else(|| p.get(\"size\").map(size_of)).transpose()?;",
             "let size = match s(p, \"size\") { Some(size) => size, None => { if let Some(v) = p.get(\"size\") { size_of(v)?; } \"12\" } };",
             "drop(s(p, \"key\").ok_or(\"bad\")?); let key = s(p, \"key\").unwrap_or(\"enter\");",
             // A local with the name.

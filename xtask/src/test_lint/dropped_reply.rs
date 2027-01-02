@@ -29,7 +29,7 @@ use super::flow::{
     path_start, plain_let,
 };
 use super::loops::shipped;
-use super::shared_process::use_tree;
+use super::shared_process::{type_head, use_tree};
 use super::{
     File, Hit, INTERFACE_HARNESS, Rule, angle_end, calls_at, contains, enclosing_open, is_ident, is_test_file, matching, name_at, norm, parallel,
     skip_ws, split_args, statement_end, statement_start, words,
@@ -66,6 +66,7 @@ struct Source<'a> {
     of: &'static str,
     /// The modules that lead to it: `panels` and `links` for `panels/links.rs`.
     module: Vec<&'a str>,
+    src: &'a [u8],
     /// Its code that ships, masked.
     m: Vec<u8>,
     all: Vec<Callable>,
@@ -73,6 +74,13 @@ struct Source<'a> {
     imports: Vec<Import>,
     /// For each of `all`, whether it gives a reply, and whether it writes a pending one.
     replies: Vec<(bool, bool)>,
+}
+
+impl Source<'_> {
+    /// Whether the brace at `open` is the body of a function or a named closure, or in one.
+    fn is_in_body(&self, open: usize) -> bool {
+        self.all.iter().any(|c| c.body.0 <= open && open <= c.body.1)
+    }
 }
 
 /// A name that a `use` brings in.
@@ -90,6 +98,10 @@ struct Function {
     source: usize,
     /// Its index in [`Source::all`].
     own: usize,
+    /// The block with it. `None` at the top level of the file.
+    block: Option<Span>,
+    /// Whether the block is in a function, so that no path leads to it.
+    is_inner: bool,
     /// Whether it gives a reply ([`gives_reply`]).
     gives: bool,
     /// Whether it writes a pending reply ([`writes_pending`]), or for one that gives none, whether it names the key of one.
@@ -148,15 +160,20 @@ impl Replies {
         let sources: Vec<Source> = parallel::map(files, |(path, src)| source(path, src, inherited(path))).into_iter().flatten().collect();
         let mut functions = vec![];
         for (index, source) in sources.iter().enumerate() {
-            for (own, _) in source.all.iter().enumerate().filter(|(_, c)| c.scope.is_none()) {
+            for (own, callable) in source.all.iter().enumerate().filter(|(_, c)| c.scope.is_none()) {
                 let (gives, tells) = source.replies[own];
-                functions.push(Function { source: index, own, gives, tells, calls: vec![] });
+                let block = block_around(&source.m, callable.span.0);
+                let is_inner = block.is_some_and(|(open, _)| source.is_in_body(open));
+                functions.push(Function { source: index, own, block, is_inner, gives, tells, calls: vec![] });
             }
         }
         let mut named: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, function) in functions.iter().enumerate() {
-            let callable = &sources[function.source].all[function.own];
-            if !is_method(callable) && !RUNNERS.contains(&callable.name.as_str()) {
+            let source = &sources[function.source];
+            let callable = &source.all[function.own];
+            // A function of an `impl` is called by its type, as in `Kit::pick(app)`, which the rule does not follow.
+            let of_type = is_method(callable) || type_head(&source.m, callable.span.0).is_some();
+            if !of_type && !RUNNERS.contains(&callable.name.as_str()) {
                 named.entry(&callable.name).or_default().push(index);
             }
         }
@@ -180,7 +197,7 @@ fn source<'a>(path: &'a str, src: &'a str, module_cfgs: &[String]) -> Option<Sou
     let imports = imports(&m);
     let reply = |c: &Callable| {
         let gives = c.scope.is_none() && gives_reply(&m, c);
-        (gives, if gives { writes_pending(&file, &m, c) } else { names_pending(&file, c) })
+        (gives, if gives { writes_pending(&file, &m, &all, c) } else { names_pending(&file, c) })
     };
     let replies = all.iter().map(reply).collect();
     let inside = path.split_once("/src/")?.1.strip_suffix(".rs")?;
@@ -188,7 +205,7 @@ fn source<'a>(path: &'a str, src: &'a str, module_cfgs: &[String]) -> Option<Sou
     if matches!(module.last(), Some(&("mod" | "lib"))) {
         module.pop();
     }
-    Some(Source { path, of, module, m, all, imports, replies })
+    Some(Source { path, of, module, src: src.as_bytes(), m, all, imports, replies })
 }
 
 /// Whether the function returns a `Value`, alone or in a `Result`, an `Option` or one of these in the other.
@@ -197,7 +214,9 @@ fn gives_reply(m: &[u8], function: &Callable) -> bool {
     let next = skip_ws(m, name);
     let list = if m.get(next) == Some(&b'<') { skip_ws(m, angle_end(m, next)) } else { next };
     let Some(close) = matching(m, list) else { return false };
-    let returned = norm(&m[close + 1..function.body.0.max(close + 1)]).replace("serde_json::", "");
+    let end = function.body.0.max(close + 1);
+    let end = words(m, b"where", close + 1, end).first().copied().unwrap_or(end);
+    let returned = norm(&m[close + 1..end]).replace("serde_json::", "");
     ["->Value", "->Result<Value", "->Option<Value", "->Option<Result<Value", "->Result<Option<Value"]
         .iter()
         .any(|start| returned.strip_prefix(start).is_some_and(|rest| !rest.bytes().next().is_some_and(is_ident)))
@@ -210,8 +229,9 @@ fn names_pending(file: &File, function: &Callable) -> bool {
 }
 
 /// Whether the function writes an object with `"background": true` or a `"pending"` that is not null or `false`. After other keys,
-/// the `"pending"` is a text, `true` or a constant: a local there can be a number of waiting steps.
-fn writes_pending(file: &File, m: &[u8], function: &Callable) -> bool {
+/// the `"pending"` is a text, `true` or a constant: a local there can be a number of waiting steps. An object in a callback
+/// ([`in_callback`]) or in a function inside this one does not count.
+fn writes_pending(file: &File, m: &[u8], all: &[Callable], function: &Callable) -> bool {
     if !names_pending(file, function) {
         return false;
     }
@@ -221,7 +241,11 @@ fn writes_pending(file: &File, m: &[u8], function: &Callable) -> bool {
         value == "true" || value.starts_with('"') || constant
     };
     let (from, to) = function.body;
+    let in_inner = |at: usize| all.iter().any(|c| c.scope.is_none() && from < c.span.0 && c.span.0 < at && at < c.span.1 && c.span.1 < to);
     calls_at(m, from, to).into_iter().filter(|(_, name, _)| name == "json!").any(|(at, ..)| {
+        if in_inner(at) || in_callback(m, all, at, function.body) {
+            return false;
+        }
         let Some(list) = m[at..to].iter().position(|&c| matches!(c, b'(' | b'[' | b'{')).map(|i| at + i) else { return false };
         let open = skip_ws(m, list + 1);
         let Some(close) = matching(m, open).filter(|_| m[open] == b'{') else { return false };
@@ -237,7 +261,7 @@ fn writes_pending(file: &File, m: &[u8], function: &Callable) -> bool {
 /// callback ([`in_callback`]) are left out, and so are those of a local or a parameter with the name ([`is_local`])
 /// and those whose path is not read to its start ([`is_path_cut`]).
 fn calls_in(sources: &[Source], functions: &[Function], named: &HashMap<&str, Vec<usize>>, index: usize) -> Vec<(usize, Call)> {
-    let Source { m, all, imports, .. } = &sources[index];
+    let Source { src, m, all, imports, .. } = &sources[index];
     let own: Vec<usize> = (0..functions.len()).filter(|&i| functions[i].source == index).collect();
     let mut found = vec![];
     for (at, name, method) in calls_at(m, 0, m.len()) {
@@ -255,7 +279,7 @@ fn calls_in(sources: &[Source], functions: &[Function], named: &HashMap<&str, Ve
         let targets = targets(sources, functions, named, (index, at), &name);
         let body = all[functions[holder].own].body;
         if !targets.is_empty() && !in_callback(m, all, at, body) {
-            let (fate, spans) = fate(m, all, at, body);
+            let (fate, spans) = fate(src, m, all, at, body);
             found.push((holder, Call { at, fate, spans, targets }));
         }
     }
@@ -275,24 +299,22 @@ fn is_path_cut(m: &[u8], at: usize) -> bool {
 
 /// Which functions the call at `at` of the file `index` can run, following a function or module imported into scope.
 fn targets(sources: &[Source], functions: &[Function], named: &HashMap<&str, Vec<usize>>, (index, at): (usize, usize), name: &str) -> Vec<usize> {
-    let Source { m, all, module, of, imports, .. } = &sources[index];
+    let source = &sources[index];
+    let Source { m, module, of, imports, .. } = source;
     let path = norm(&m[path_start(m, at)..at]);
     let mut parts: Vec<&str> = path.split("::").filter(|part| !part.is_empty()).chain([name]).collect();
     let same = |name: &str| named.get(name).map_or(&[][..], Vec::as_slice);
     // `self::pick` is a name of the module, and not one that a block of a function brings in.
     let selfs = usize::from(parts.len() > 1 && parts[0] == "self");
-    let in_function = |open: usize| all.iter().any(|c| c.body.0 <= open && open <= c.body.1);
-    let sees = |block: Option<Span>| block.is_none_or(|(from, to)| from < at && at < to && (selfs == 0 || !in_function(from)));
+    let sees = |block: Option<Span>| block.is_none_or(|(from, to)| from < at && at < to && (selfs == 0 || !source.is_in_body(from)));
     let visible = |import: &&Import| sees(import.scope);
     let import = imports.iter().filter(visible).filter(|import| import.name == parts[selfs]).max_by_key(|import| import.scope);
     if parts.len() == selfs + 1 {
-        // The name that the innermost block has comes first.
-        let is_nearer = |i: usize, import: &Import| {
-            let block = block_around(m, all[functions[i].own].span.0);
-            sees(block) && block >= import.scope
-        };
-        let of_file = same(name).iter().copied().filter(|&i| functions[i].source == index);
-        let own: Vec<usize> = of_file.filter(|&i| import.is_none_or(|import| is_nearer(i, import))).collect();
+        // The name that the innermost block has comes first. Two functions in one block are told apart by a `cfg`.
+        let block = |i: usize| functions[i].block;
+        let mut own: Vec<usize> = same(name).iter().copied().filter(|&i| functions[i].source == index && sees(block(i))).collect();
+        let nearest = own.iter().map(|&i| block(i)).max();
+        own.retain(|&i| Some(block(i)) == nearest && import.is_none_or(|import| block(i) >= import.scope));
         if !own.is_empty() {
             return own;
         }
@@ -301,11 +323,11 @@ fn targets(sources: &[Source], functions: &[Function], named: &HashMap<&str, Vec
         parts.splice(..=selfs, import.path.iter().map(String::as_str));
     }
     let Some((name, owners)) = parts.split_last() else { return vec![] };
-    let same = same(name);
+    let same: Vec<usize> = same(name).iter().copied().filter(|&i| !functions[i].is_inner).collect();
     if same.is_empty() {
         return vec![];
     }
-    let those = |home: &str, kinds: &[Fits]| nearest(sources, functions, same, home, kinds);
+    let those = |home: &str, kinds: &[Fits]| nearest(sources, functions, &same, home, kinds);
     let named = CRATES.iter().find(|(_, name)| owners.first() == Some(name));
     let home = named.map_or(*of, |(_, name)| *name);
     let roots = owners.iter().take_while(|part| matches!(**part, "crate" | "self" | "super") || named.is_some_and(|(_, name)| *part == name)).count();
@@ -400,10 +422,10 @@ fn in_callback(m: &[u8], all: &[Callable], mut at: usize, body: Span) -> bool {
 }
 
 /// What becomes of the value of the call at `at` in a function with `body`, and its [`Call::spans`].
-fn fate(m: &[u8], all: &[Callable], at: usize, body: Span) -> (Fate, Vec<Span>) {
+fn fate(src: &[u8], m: &[u8], all: &[Callable], at: usize, body: Span) -> (Fate, Vec<Span>) {
     let from = path_start(m, at);
     let Some(to) = after(m, at) else { return (Fate::Used, vec![(from, at)]) };
-    match value_fate(m, all, (from, to), body) {
+    match value_fate(src, m, all, (from, to), body) {
         (Fate::Lost, spans) => (Fate::Lost, spans),
         (fate, _) => (fate, vec![(from, code_end(m, to))]),
     }
@@ -416,20 +438,20 @@ fn code_end(m: &[u8], to: usize) -> usize {
 
 /// Whether the statement is a `let` whose value starts at `from`, and the function with `body` returns its local while that
 /// still has the value: not after an assignment, and not another local of the same name.
-fn is_returned_later(m: &[u8], all: &[Callable], from: usize, body: Span) -> bool {
+fn is_returned_later(src: &[u8], m: &[u8], all: &[Callable], from: usize, body: Span) -> bool {
     let start = skip_ws(m, statement_start(m, 0, from));
     if !m[start..].starts_with(b"let ") {
         return false;
     }
     let Some((name, (_, stop))) = plain_let(m, start).filter(|(_, value)| value.0 == from) else { return false };
-    let returns = |at: usize| value_fate(m, all, (at, skip_ws(m, at + name.len())), body).0 == Fate::Given;
+    let returns = |at: usize| value_fate(src, m, all, (at, skip_ws(m, at + name.len())), body).0 == Fate::Given;
     let holds_it = |at: usize| matches!(binding(m, all, &name, at), Some((_, Some(Origin::Let(value)))) if value.0 == from);
     words(m, name.as_bytes(), stop, body.1).into_iter().any(|at| !m[..at].trim_ascii_end().ends_with(b".") && returns(at) && holds_it(at))
 }
 
 /// What becomes of the value of the expression `from..to` in a function with `body`, after a `?` and the methods that only
 /// change its error, and, when it is lost, the [`Call::spans`] of the expression. `to` is where the code after it starts.
-fn value_fate(m: &[u8], all: &[Callable], (mut from, mut to): Span, body: Span) -> (Fate, Vec<Span>) {
+fn value_fate(src: &[u8], m: &[u8], all: &[Callable], (mut from, mut to): Span, body: Span) -> (Fate, Vec<Span>) {
     let used = (Fate::Used, vec![]);
     loop {
         match m.get(to) {
@@ -453,7 +475,7 @@ fn value_fate(m: &[u8], all: &[Callable], (mut from, mut to): Span, body: Span) 
                     _ => return used,
                 }
             }
-            _ => return at_end(m, all, (from, to), body),
+            _ => return at_end(src, m, all, (from, to), body),
         }
     }
 }
@@ -465,7 +487,7 @@ fn loses(m: &[u8], at: usize) -> bool {
 }
 
 /// [`value_fate`] of an expression without a method or a bracket after it.
-fn at_end(m: &[u8], all: &[Callable], (from, to): Span, body: Span) -> (Fate, Vec<Span>) {
+fn at_end(src: &[u8], m: &[u8], all: &[Callable], (from, to): Span, body: Span) -> (Fate, Vec<Span>) {
     let end = code_end(m, to);
     let with_statement = || vec![(skip_ws(m, statement_start(m, 0, from)), end)];
     let head = m[..from].trim_ascii_end();
@@ -486,12 +508,12 @@ fn at_end(m: &[u8], all: &[Callable], (from, to): Span, body: Span) -> (Fate, Ve
     match next {
         Some(b';') if starts => (Fate::Lost, vec![(from, end)]),
         Some(b'{') if value.is_some_and(takes_error) => (Fate::Lost, with_statement()),
-        Some(b';') if is_returned_later(m, all, from, body) => (Fate::Given, vec![]),
-        Some(b';') if value.is_some_and(|value| is_unread_let(m, all, value.len())) => (Fate::Lost, with_statement()),
+        Some(b';') if is_returned_later(src, m, all, from, body) => (Fate::Given, vec![]),
+        Some(b';') if value.is_some_and(|value| is_unread_let(src, m, all, value.len())) => (Fate::Lost, with_statement()),
         // The value of a block is that of the `if` or the `match` with the block.
         _ if is_arm || (starts && next == Some(&b'}')) => {
             let Some((open, close)) = around(m, from, body) else { return returned() };
-            let (fate, outer) = value_fate(m, all, (open, skip_ws(m, close)), body);
+            let (fate, outer) = value_fate(src, m, all, (open, skip_ws(m, close)), body);
             let mut spans = vec![(from, end)];
             if let [(start, stop), rest @ ..] = &outer[..] {
                 // The code in front of the `match` and the code after its `}`.
@@ -625,6 +647,9 @@ mod tests {
             "    let _reply: Value = crate::placing::spawn(app, name)?;\n    Some(Ok(Value::Null))",
             "    let mut _reply: Result<Value, String> = crate::placing::spawn(app, name);\n    Some(Ok(Value::Null))",
             "    let _: Value = crate::placing::spawn(app, name)?;\n    Some(Ok(Value::Null))",
+            // No text here reads the local.
+            "    let _reply = crate::placing::pick(app);\n    println!(\"{{_reply}}\");\n    note(\"{_reply}\");\n    None",
+            "    let _reply = crate::placing::pick(app);\n    let _reply = 1;\n    println!(\"{_reply}\");\n    None",
             "    drop(crate::placing::spawn(app, name));\n    Some(Ok(Value::Null))",
             "    crate::placing::spawn(app, name).ok();\n    Some(Ok(Value::Null))",
             "    if let Err(e) = crate::placing::spawn(app, name) {\n        app.status(e);\n    }\n    Some(Ok(Value::Null))",
@@ -650,6 +675,9 @@ mod tests {
             "    let reply = crate::placing::spawn(app, name);\n    Some(reply)",
             "    let _reply = crate::placing::spawn(app, name);\n    Some(_reply)",
             "    let mut _reply: Result<Value, String> = crate::placing::spawn(app, name);\n    note(&_reply);\n    None",
+            // A text that a macro formats reads the local.
+            "    let _reply: Value = crate::placing::pick(app);\n    println!(\"{_reply}\");\n    None",
+            "    let _reply = crate::placing::pick(app);\n    log::info!(target: \"ui\", \"asked: {_reply:?}\");\n    None",
             "    Some(crate::placing::spawn(app, name).map(|reply| json!({ \"read\": reply })))",
             // It says so itself.
             "    let _ = crate::placing::spawn(app, name);\n    Some(Ok(json!({ \"background\": true })))",
@@ -827,6 +855,33 @@ mod tests {
         }
     }
 
+    /// The object in a closure that runs later, or in a function of its own, is not the reply of the function around it.
+    #[test]
+    fn a_pending_object_in_a_callback_is_not_the_reply() {
+        let lines = |signature: &str, body: &str| {
+            let src = format!(
+                "fn ask{signature} {{\n    {body}\n}}\nfn run<T>(app: &mut App) -> Value where T: Clone {{\n    let _ = ask(app);\n    Value::Null\n}}\n"
+            );
+            hits_in(LINKS, &src).iter().map(|h| h.line).collect::<Vec<_>>()
+        };
+        let (plain, bound) = ("(app: &mut App) -> Value", "<T>(app: &mut App) -> Result<Value, String>\nwhere T: Clone");
+        let asked = "json!({ \"pending\": \"fileDialog\" })";
+        assert_eq!(lines(plain, asked), [5]);
+        assert_eq!(lines(bound, &format!("Ok({asked})")), [6], "a `where` after the type");
+        assert_eq!(lines(plain, &format!("app.name.map(|name| {asked}).unwrap_or_default()")), [5], "a closure that runs at once");
+        for body in [
+            format!("keep(|| {asked}); Value::Null"),
+            format!("app.ask(move |app| {{ note({asked}); }}); Value::Null"),
+            format!("fn later() -> Value {{ {asked} }} app.ask(later); Value::Null"),
+        ] {
+            assert_eq!(lines(plain, &body), [0; 0], "{body}");
+        }
+        // Such an object does not say what the command did.
+        let src =
+            format!("fn run(app: &mut App) -> Value {{\n    app.ask(|| {asked});\n    let _ = crate::placing::pick(app);\n    Value::Null\n}}\n");
+        assert_eq!(hits_in(LINKS, &src).iter().map(|h| h.line).collect::<Vec<_>>(), [3]);
+    }
+
     /// Both crates have a `file_asks.rs` with an `ask`, and only the one of `ui-egui` gives a pending reply that the rule sees.
     #[test]
     fn a_path_leads_to_the_function_of_its_own_crate() {
@@ -934,6 +989,7 @@ mod tests {
     #[test]
     fn the_innermost_import_or_function_of_a_name_is_called() {
         let own = "fn pick(app: &mut App) -> Value { json!(1) }";
+        let asks = "fn pick(app: &mut App) -> Value { json!({ \"pending\": \"fileDialog\" }) }";
         let other = format!("use crate::placing::pick;\nfn other() {{ {own} }}");
         for (head, body, expected) in [
             (own, "use crate::placing::pick; let _ = pick(app);", 1),
@@ -946,6 +1002,14 @@ mod tests {
             ("use crate::placing::pick;", &format!("{own} let _ = pick(app);"), 0),
             ("use crate::placing::pick;", &format!("{own} let _ = self::pick(app);"), 1),
             (&other, "let _ = pick(app);", 1),
+            // A function in another one, or of a type, is not the one that the name leads to.
+            (&format!("{asks}\nfn other() {{ {own} }}"), "let _ = pick(app);", 1),
+            (&format!("{asks}\nfn other() {{ {own} }}"), "let _ = self::pick(app);", 1),
+            (&format!("{asks}\nimpl Kit {{ {own} }}"), "let _ = pick(app);", 1),
+            (asks, &format!("{own} let _ = pick(app);"), 0),
+            (own, &format!("{asks} let _ = pick(app);"), 1),
+            // Two of one block, one of them for the web.
+            (&format!("#[cfg(unix)]\n{asks}\n#[cfg(not(unix))]\n{own}"), "let _ = pick(app);", 0),
             ("", "use crate::placing::pick; { use crate::worker::pick; let _ = pick(app); }", 0),
             ("", "use crate::worker::pick; { use crate::placing::pick; let _ = pick(app); }", 1),
         ] {
