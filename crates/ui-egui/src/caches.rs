@@ -18,6 +18,8 @@ pub(crate) enum ToolHover {
     /// The canvas does not have the pointer.
     #[default]
     None,
+    /// The pointer left the canvas while a press from `ui.pointer` held the tool, which hears of it once the press is over.
+    Ending,
     /// The canvas got the pointer back or the hover's view settings changed. The tool gets a new
     /// hover once the view is still.
     Pending,
@@ -90,8 +92,24 @@ impl HoverOutlineCache {
     }
 }
 
+/// Where the bars over a document window's canvas showed when it was last drawn, in its window's coordinates, each `None`
+/// while it did not show.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ShownBars {
+    /// The document window ([`crate::doc_windows::views::key`]).
+    pub(crate) window: Option<(u64, u32)>,
+    /// The Contextual Task Bar.
+    pub(crate) task: Option<egui::Rect>,
+    /// The Quick Pen toolbar.
+    pub(crate) quick_pen: Option<egui::Rect>,
+    /// The Free Transform widget.
+    pub(crate) free_transform: Option<egui::Rect>,
+}
+
 /// Cached canvas raster.
 pub struct CanvasCache {
+    /// Where the bars over the current window's canvas showed in the last frame, none after one that drew the Home screen.
+    pub(crate) bars: ShownBars,
     /// A contour drawn with its first stop in the most recent full canvas frame.
     pub(crate) contour_fallback: bool,
     /// A contour gradient drawn at a lower resolution than the view's

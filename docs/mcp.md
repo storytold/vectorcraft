@@ -7214,7 +7214,11 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/GroupItems/) and `compoundPathItems` have `length`, `[i]`,
   `index(key)`, `getByName(name)`, `add()` and `removeAll()`. `groupItems.add()` runs `object.newGroup`,
   and `groupItems.createFromFile(imageFile)` runs `file.place` with `link` false and `parent`, and returns the new group.
-  `clipped` runs `layer.clippingMask.toggle`. `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
+  `clipped` runs `layer.clippingMask.toggle`: `true` clips the group by its topmost object, or by a path in it whose
+  `clipping` the script set to true before the path was in a group, which goes to the top of the group first, and
+  `false` releases the clipping mask. `true` throws an error on a group that takes no new art, such as a Live Paint
+  group, a compound shape or a flare, and on a group inside such an object or a graph.
+  `artboards` (https://ai-scripting.docsforadobe.dev/jsobjref/Artboards/)
   has `length`, `[i]`, `index(key)`, `getByName(name)`, `add(artboardRect)` (runs `artboard.new` and returns
   the new artboard), `insert(artboardRect, index)` (runs `artboard.new`, then `artboard.reorder` when `index` is not
   the index the new artboard got, so an index that appends runs no `artboard.reorder`; returns nothing; read
@@ -7915,6 +7919,17 @@ through `$`:
   `leftDirection` (the handle into the point), `rightDirection` (the handle out of it), `pointType`, `selected`,
   `parent` and `remove()`. Assigning `guides` makes the path a guide with `view.guides.make` (`true`) or a path again
   with `view.guides.release` (`false`), with the selection kept; a value that is not a boolean throws a `TypeError`.
+  `clipping` is whether the path is the clipping path of the group or layer it is in. Assigning `true` to a path in a
+  group clips the group by it with `layer.clippingMask.toggle`: the path goes to the top of the group, loses its fill
+  and stroke as any clipping path does, and replaces a path that clipped the group before. On a path directly in a
+  layer, `true` changes no art. The script keeps the value until the path clips a group or a layer. Once the path is in
+  a group, `clipped = true` on the group clips by it. Assigning `false` to the path that clips a group or a layer
+  releases that clipping mask, and the value the path already has runs no command. `true` throws an error on a guide,
+  on a path inside a compound path (where changing clipping is not available yet), on a path directly inside any
+  other object that a path cannot clip, such as a graph or a live trace, or on a path in a group that refuses
+  `clipped = true`. A path that is hidden, locked or on a
+  locked artboard throws `Cannot edit`. The page documents the property alone. VectorCraft defines how each value
+  affects the group.
   `PathPoint.selected` reads `PathPointSelection.ANCHORPOINT` for a selected anchor point and
   `PathPointSelection.NOSELECTION` otherwise; assigning `ANCHORPOINT` adds the point to the direct-selected anchors and
   `NOSELECTION` removes it, through `select.anchorsMany`, with the other selected objects and anchors kept.
@@ -8603,13 +8618,13 @@ through `$`:
   make it fit. `Document.windowCapture` throws an error that says it is not available yet.
 - `$.write(...values)` writes the values to the Script Console with no separator, each as `String(value)` gives it, and
   `$.writeln(...values)` does the same and ends the line. Each call counts as a host call.
-- `$.evalFile(path, timeout?)` runs the file `path` names, relative to the file being run, in the same global
-  environment, so its functions and variables stay defined, and returns its last value (`undefined` for an empty
-  file). Its preprocessor lines are read as the script's are. An absolute path in a `File`'s URI notation, as
-  `File.parent` gives it, is read too: when the path as written names no file it may read, `%20` and the other
-  escapes are decoded, and on Windows `/c/…` names the drive `C:`. `timeout` is a number of milliseconds from 0; the file
-  is read at once and `timeout` is not waited on. The run's fuel and limits apply to the file. An empty path, a
-  missing file and a refused path throw errors the script can catch.
+- `$.evalFile(file, timeout?)` runs a file in the same global environment, so its functions and variables stay defined,
+  and returns its last value (`undefined` for an empty file). `file` is a `File`, or a path as a string, which is
+  relative to the file being run. Its preprocessor lines are read as the script's are. An absolute path in a `File`'s
+  URI notation, as `File.parent` gives it, is read too: when the path as written names no file it may read, `%20` and
+  the other escapes are decoded, and on Windows `/c/…` names the drive `C:`. `timeout` is a number of milliseconds from
+  0; the file is read at once and `timeout` is not waited on. The run's fuel and limits apply to the file. An empty path,
+  a missing file, a refused path and any other value for `file` throw errors the script can catch.
 - `$.fileName` is the file of the code that reads it: the script, a file it included with `#include`, or a file
   `$.evalFile` ran, also when a function that file defined is called after `$.evalFile` returned. It is empty in code
   from a script given as `source`. In code that `eval` or `Function` compiled it is the file being run, which is the
@@ -20366,7 +20381,7 @@ dialog opened. An unknown name prevents the command from opening a dialog or lea
 If a command deletes the selected preset, the dialog selects the first preset. Delete in the dialog selects the
 preset above the deleted one.
 
-`shortcuts.list` and the CSV file of `shortcuts.exportText` leave out a command with no shortcut when a key press
+`shortcuts.list` and the text and CSV files of `shortcuts.exportText` leave out a command with no shortcut when a key press
 cannot run it. The table in Edit › Keyboard Shortcuts still lists it, with an empty shortcut. Such a command has no
 default shortcut, no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
 
@@ -20497,10 +20512,14 @@ while it has a shortcut (see [Script engines](#script-engines)).
 `shortcuts.exportText {path?, format?, pageSize?}` saves the current set's shortcut list as a UTF-8 text file, as
 Edit › Keyboard Shortcuts › Export Text… does with the dialog's set as edited so far. The file starts with a "Keyboard
 Shortcuts" line and a "Set:" line with the set's name, followed by a Tools section and a Menu Commands section. Each
-section lists the rows Edit › Keyboard Shortcuts lists, in its order and with names as it shows them: one line per
-row, with the name, a tab and the shortcuts as the dialog shows them on the current platform. A row with no shortcut
-ends after the tab. Without `path` a save dialog asks for the file. A `path` that is not a string, or a file that
-cannot be written, returns an error, and nothing is written. The layout is VectorCraft's own. The reference app's
+section has the rows `shortcuts.list` gives for the set, in its order and with names as Edit › Keyboard Shortcuts shows
+them: one line per row, with the name, a tab and the shortcuts as the dialog shows them on the current platform. The
+Menu Commands section ends with commands that the dialog lists and `shortcuts.list` leaves out: the Type tool's own,
+such as Commit Text, and any other whose shortcuts the set changes. A row with no shortcut ends after the tab. A
+shortcut for a context other than its command's own is followed by the context's name in parentheses, as in the dialog,
+and the sheet and the CSV file write it the same way. A tab, a line break or another control character in a name is
+written as a space. Without `path` a save dialog asks for the file. A `path` that is not a string, or a file that cannot
+be written, returns an error, and nothing is written. The layout is VectorCraft's own. The reference app's
 [Export keyboard shortcuts list as a text document](https://helpx.adobe.com/illustrator/desktop/get-started/preferences-and-settings/export-keyboard-shortcuts-list.html)
 page describes saving the list from the Keyboard Shortcuts dialog as a text file, and does not describe its layout.
 
@@ -20564,8 +20583,8 @@ entries hold as `"Hold X"`, and Reset to Defaults and a preset remove every hold
 them as a `holds` object (entry id to key) when there are any, and `shortcuts.import` reads it; a file without `holds`
 has none, and a `holds` value that is not a usable hold shortcut fails the import, which then changes nothing.
 `shortcuts.exportText` adds a third `Hold X` column to a row with a hold shortcut while `holdShortcuts` is on. An
-imported set can give a command that `shortcuts.list` leaves out a hold shortcut alone; the text file, the sheet and
-the CSV file leave that command out too.
+imported set can give a command that needs a value a hold shortcut alone; `shortcuts.list`, the text file, the sheet and
+the CSV file leave that command out.
 
 A shortcut can't be a mouse button: `shortcuts.set` refuses one, and `shortcuts.import` and Import Shortcut Set refuse a
 set that binds one and change nothing. When the settings load, a saved set that already binds a mouse button loses that

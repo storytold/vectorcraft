@@ -64,6 +64,12 @@
 //!   throws an error that says it is not available yet on a path inside a compound path, throws
 //!   `Cannot edit` on a path that cannot be edited or selected, and throws an error while guides
 //!   are locked; assigning the value the path has runs no command.
+//! - `clipping = true` on a path in a group moves the path to the top of the group and clips the
+//!   group by it, in place of a path that clipped it before. On a path directly in a layer it
+//!   changes no art: the run keeps the value, and a group's `clipped = true` clips by the path once
+//!   it joins that group. `false` on the path that clips a group or layer releases the clipping mask.
+//!   Setting `true` throws an error for a guide, a path whose parent is neither a plain group nor
+//!   a layer, or a path that cannot be edited.
 //! - The transforms are `PageItem`'s, with their rules in [`super::transform`].
 //!
 //! The path of area type and type on a path ([`text_path`]) shares the points, `closed`, `area`,
@@ -83,9 +89,9 @@ use vectorcraft_tools::SwatchPlace;
 use vectorcraft_tools::params::gradient_params;
 
 use super::{
-    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, class_text, colors, command,
-    coordinate, edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, item_of, later, method, named, num, number, on_doc, pair,
-    point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
+    Answer, Coords, Described, Doc, Item, Link, NOT_FOUND, ON_LOCKED_ARTBOARD, STALE_ITEM, arg, boolean, class, class_text, clip_mark, colors,
+    command, coordinate, edit_item, editable, find_doc, float, frame, get, given, handle_of, id_of, item_of, later, method, named, num, number,
+    on_doc, pair, point, point_get, point_method, point_property, property, returns, this_doc, typed, whole, with_doc,
 };
 use crate::cmd::appearance_owner;
 use crate::cmd::create::refuses_art;
@@ -1402,9 +1408,65 @@ fn path_set_guides(h: &super::Host, a: &[Data]) -> Answer {
     Ok(Data::Undefined)
 }
 
+/// The error of assigning `clipping` on a path inside a compound path.
+pub const COMPOUND_MEMBER_CLIPPING: &str = "Changing clipping on a path inside a compound path is not available yet";
+
+/// Whether the path `n` is the clipping path of the group or layer it is in.
+pub(super) fn clips_parent(d: &Document, n: &crate::doc::Node) -> bool {
+    d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| p.clips_by(n))
+}
+
+/// Whether the path clips the group or layer it is in, or is to clip the group it goes into
+/// ([`super::State`]).
 fn path_clipping(h: &super::Host, a: &[Data]) -> Answer {
     let item = this_path(h, a)?;
-    read_path(h, item, |_, n, _| Data::Bool(n.is_clipping_path()))
+    read_path(h, item, |st, n, _| Data::Bool(h.dom.clip_marks.borrow().contains(&clip_mark(st, n.id)) || clips_parent(&st.doc, n)))
+}
+
+/// `clipping = true` on a path in a group makes it the group's clipping path
+/// ([`super::layers::clip_group_by`]). In a layer, setting `true` marks the path for
+/// `clipped = true` to use when it joins a group. Setting `false` clears the mark and releases
+/// any mask the path provides for its group or layer. Setting `true` throws an error for a guide
+/// or a path whose parent is neither a plain group nor a layer. A group that takes no new art
+/// ([`refuses_art`]) is not a plain one.
+fn path_set_clipping(h: &super::Host, a: &[Data]) -> Answer {
+    let on = boolean(arg(a, 1), "clipping")?;
+    let item = this_path(h, a)?;
+    let (mark, now, guide) = read_path(h, item, |st, n, _| (clip_mark(st, n.id), clips_parent(&st.doc, n), n.is_guide()))?;
+    if now == on {
+        if !on {
+            h.dom.clip_marks.borrow_mut().remove(&mark);
+        }
+        return Ok(Data::Undefined);
+    }
+    let (refused, parent) = with_doc(h, item.doc, |_, st| {
+        let parent = st.doc.parent_of(item.id).and_then(|p| st.doc.node(p));
+        (protected(h, st, item.id), parent.map(|p| (p.id, super::typename(p))))
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    let Some((id, class)) = parent else { return Err(HostError::Error(STALE_ITEM.into())) };
+    let parent = Item { doc: item.doc, id };
+    match class {
+        _ if !on => {
+            super::layers::toggle_clip(h, parent)?;
+            h.dom.clip_marks.borrow_mut().remove(&mark);
+        }
+        Some("CompoundPathItem") => return Err(HostError::Error(COMPOUND_MEMBER_CLIPPING.into())),
+        _ if guide => return Err(HostError::Error(format!("Cannot clip with PathItem {}: it is a guide", item.id.0))),
+        Some("GroupItem") => {
+            if let Some(why) = with_doc(h, item.doc, |_, st| refuses_art(&st.doc, parent.id, false)) {
+                return Err(HostError::Error(format!("Cannot clip with PathItem {}: {why}", item.id.0)));
+            }
+            super::layers::clip_group_by(h, parent, item.id)?;
+        }
+        None => {
+            h.dom.clip_marks.borrow_mut().insert(mark);
+        }
+        Some(class) => return Err(HostError::Error(format!("Cannot clip with PathItem {}: a path cannot clip the {class} it is in", item.id.0))),
+    }
+    Ok(Data::Undefined)
 }
 
 /// `setEntirePath([[x, y], ...])`: corner points with no handles in place of every point, in one
@@ -2583,7 +2645,7 @@ pub(super) fn path_item_members(l: &Link) -> Vec<Described> {
         ("polarity", property(l, path_polarity, path_set_polarity), typed("PolarityValues")),
         ("length", get(l, path_length), typed("number")),
         ("guides", property(l, path_guides, path_set_guides), typed("boolean")),
-        ("clipping", get(l, path_clipping), typed("boolean")),
+        ("clipping", property(l, path_clipping, path_set_clipping), typed("boolean")),
         ("setEntirePath", point_method(l, path_set_entire), returns("undefined", &[("pathPoints", "Array")])),
         ("selectedPathPoints", get(l, path_selected_points), typed("Array")),
     ]);

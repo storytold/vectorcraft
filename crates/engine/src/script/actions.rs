@@ -101,6 +101,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
         super::dom::flush(h)?;
         super::dom::settle_text_selection(h)?;
+        super::dom::settle_clip_marks(h)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
         // A document whose active artboard the script chose, or whose artboards the script added or
@@ -133,6 +134,7 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
             save_without_file(&s.id, &reply).map_or(Ok(()), |reason| Err(HostError::Error(reason.to_string())))
         });
         h.session.borrow_mut().set_replaying(outer);
+        super::dom::settle_clip_marks(h)?;
         super::dom::forget_removed(h)?;
         if let Err(e) = r {
             let named = |m: String| format!("action step {} of “{}” (`{}`) failed: {m}", s.place, shown(&p.name), shown(&s.id));

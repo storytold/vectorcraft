@@ -304,12 +304,12 @@ pub(crate) fn command_chords(app: &VectorcraftApp) -> impl Fn(&CommandRef) -> Ar
     let window = ctx.and_then(commands::keymap);
     // The window's keymap takes a change of the set (`shortcuts.set`) from its next frame; the set is read until then.
     let pending = window.as_ref().and_then(|window| {
-        let (now, built) = (&*app.shortcut_overrides, window.overrides());
+        let (now, built) = (crate::menus::model::window_overrides(app), window.overrides());
         if now.len() == built.len() && now.iter().all(|(k, texts)| built.get(k) == Some(texts)) {
             return None;
         }
         let mut keymap = (**window).clone();
-        keymap.set_overrides(now.clone());
+        keymap.set_overrides(craft::keymap::Overrides::clone(&now));
         Some(keymap)
     });
     move |command| {

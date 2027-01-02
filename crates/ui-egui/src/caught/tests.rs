@@ -271,6 +271,45 @@ fn a_document_that_stops_ends_what_its_tool_started_between_clicks() {
     assert!(!busy_tool(&app), "no pick holds up the shortcuts");
 }
 
+/// `ui.inspect` gives no rectangle for the bars of a canvas that stopped: its error shows in their place. After Try Again
+/// it gives none until the canvas draws them.
+#[test]
+fn inspection_hides_the_bars_of_a_stopped_canvas() {
+    let fails = Rc::new(Cell::new(false));
+    let failing = Rc::clone(&fails);
+    let mut window = Window::new(move |app, ui| {
+        let part = crate::doc_windows::docked_part(app);
+        dock_part(app, ui, &part, |_, _| assert!(!failing.get(), "the document failed"));
+    });
+    let fields = ["/taskBar/rect", "/quickPenToolbar/rect", "/freeTransformWidget"];
+    {
+        let mut app = window.app.borrow_mut();
+        let rect = Some(egui::Rect::from_min_size(pos2(10.0, 20.0), vec2(100.0, 30.0)));
+        app.canvas.bars =
+            crate::caches::ShownBars { window: crate::doc_windows::current_key(&app), task: rect, quick_pen: rect, free_transform: rect };
+        let inspected = crate::control::inspect(&app, window.fixture.ctx());
+        for field in fields {
+            assert_eq!(inspected.pointer(field), Some(&serde_json::json!([10.0, 20.0, 100.0, 30.0])));
+        }
+    }
+    fails.set(true);
+    assert_eq!(window.caught_in(4), ["the document failed", "the document failed"]);
+    for stopped in [true, false] {
+        if !stopped {
+            fails.set(false);
+            let again = window.fixture.by_label("Try Again").expect("the document has a Try Again button");
+            window.fixture.click(&again);
+            window.fixture.settle();
+        }
+        let app = window.app.borrow();
+        assert_eq!(crate::doc_windows::current_stopped(&app), stopped);
+        let inspected = crate::control::inspect(&app, window.fixture.ctx());
+        for field in fields {
+            assert_eq!(inspected.pointer(field), Some(&serde_json::Value::Null), "{field}, stopped: {stopped}");
+        }
+    }
+}
+
 /// Clicks both ends of a dimension, whose line then follows the pointer with no button held.
 fn place_dimension(app: &mut VectorcraftApp) {
     app.select_tool("dimension");

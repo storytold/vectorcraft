@@ -408,7 +408,7 @@ fn keyboard_shortcuts_export_text_writes_the_working_set_as_text() {
     let texts = texts.borrow();
     let [(path, text)] = texts.as_slice() else { panic!("{texts:?}") };
     assert_eq!(path, "/keys/list.txt");
-    assert!(text.starts_with("Keyboard Shortcuts · VectorCraft Defaults\n"), "{text}");
+    assert!(text.starts_with("Keyboard Shortcuts\nSet: VectorCraft Defaults\n"), "{text}");
     assert!(text.contains(&format!("\t{}\n", crate::keymap::chord_text("Ctrl+S"))), "{text}");
 }
 
@@ -422,7 +422,7 @@ fn keyboard_shortcuts_export_text_writes_the_format_picked_in_its_save_dialog() 
         ("/keys/list.csv", None, "/keys/list.csv", csv),
         ("/keys/table", Some(2), "/keys/table.csv", csv),
         ("/keys/sheet", Some(1), "/keys/sheet.pdf", &b"%PDF-"[..]),
-        ("/keys/plain", Some(0), "/keys/plain.txt", "Keyboard Shortcuts · ".as_bytes()),
+        ("/keys/plain", Some(0), "/keys/plain.txt", &b"Keyboard Shortcuts\nSet: "[..]),
     ] {
         let mut app = app();
         let picker = scripted(&mut app);

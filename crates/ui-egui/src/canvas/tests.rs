@@ -6696,6 +6696,37 @@ fn direct_selection_clears_the_anchor_highlight_when_the_pointer_leaves_the_canv
     assert!(!marked(&mut app), "leaving the canvas clears the ring");
 }
 
+/// The window's pointer leaves the canvas while a press that `ui.pointer` sent holds the tool. The press goes on, and the
+/// tool hears that the pointer left once the press is over: its brush then shows no circle. A move sent after the release,
+/// or in place of one, is a hover of its own, whose circle stays.
+#[test]
+fn a_pointer_that_leaves_during_a_sent_press_ends_the_hover_after_the_release() {
+    let (mut app, ctx, view) = rectangle_tool();
+    app.select_tool("anchorEraserBrush");
+    let at = Point::new(300.0, 250.0);
+    let circle = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.tool_pointer_circle(view).is_some()
+    };
+    let send = |app: &mut VectorcraftApp, kinds: &[&str]| {
+        let events: Vec<_> = kinds.iter().map(|kind| json!({"kind": kind, "x": at.x, "y": at.y})).collect();
+        let reply = crate::testing::control_reply(app, "ui.pointer", json!({"events": events}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    };
+    for (release, shown) in [(&["up"][..], false), (&["up", "move"][..], true), (&["move"][..], true)] {
+        app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(view.to_screen(at))]);
+        assert!(circle(&mut app), "the pointer is over the canvas");
+        send(&mut app, &["down"]);
+        app_step(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        app_step(&mut app, &ctx, vec![]);
+        assert!(app.hover_doc.is_none() && app.session.tool_holds_press(), "the press goes on without the window's pointer");
+        assert!(circle(&mut app), "the tool is not told during the press");
+        send(&mut app, release);
+        app_step(&mut app, &ctx, vec![]);
+        assert_eq!(circle(&mut app), shown, "after {release:?}");
+    }
+}
+
 /// While the wheel pans the view under a resting pointer, the canvas keeps the tool's last cursor instead of asking the
 /// tool for it in every frame, which hit-tests the art under the pointer each time (#2452). Once the view has been
 /// still for `HOVER_STILL_SECS`, the tool is asked again.
