@@ -147,6 +147,40 @@ fn an_open_window_shows_a_switch_set_outside_it() {
     assert!(!a.session.prefs.interpolate_control_points);
 }
 
+/// General has a row for Transform Each with Key Object, off at first. OK in the window turns the switch on, and the
+/// switch's command shows in the open window without OK writing it back.
+#[test]
+fn the_transform_each_row_and_its_switch_follow_each_other() {
+    const KEY: &str = "transformKeyObjectEach";
+    let mut a = app();
+    open(&mut a, Some("General"));
+    assert_eq!(row_state(&mut a, KEY).map(|(enabled, _)| enabled), Some(true), "General shows the row");
+    assert_eq!(field(&a, KEY), json!(false), "off at first");
+    set_field(&mut a, KEY, json!(true)).unwrap();
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.transform_key_object_each, "OK turns the switch on");
+
+    open(&mut a, Some("General"));
+    a.take_prefs_changed();
+    a.run("object.transformEachByKey", json!({})).unwrap();
+    assert!(a.take_prefs_changed(), "the host is asked to save it");
+    assert_eq!(a.ui.engine_prefs[KEY], json!(false), "with the preferences it saves");
+    assert_eq!(field(&a, KEY), json!(false), "the row shows it");
+    assert!(!a.prefs.as_ref().unwrap().edited(KEY), "OK has nothing to write");
+
+    a.run("object.transformEachByKey", json!({"on": "yes"})).unwrap_err();
+    assert!(!a.take_prefs_changed(), "a refused value leaves nothing to save");
+    let step = json!({"command": "object.transformEachByKey", "params": {"on": true}});
+    a.run("command.batch", json!({ "commands": [step] })).unwrap();
+    assert!(a.take_prefs_changed(), "a batch's step is saved too");
+    assert_eq!((&a.ui.engine_prefs[KEY], field(&a, KEY)), (&json!(true), json!(true)), "and the row shows it");
+
+    a.run("prefs.set", json!({"key": KEY, "value": false})).unwrap();
+    a.run("object.transformEachByKey", json!({"on": false})).unwrap();
+    assert!(a.take_prefs_changed(), "the switch's command saves a value that is set already");
+    assert_eq!(field(&a, KEY), json!(false), "and the row shows it");
+}
+
 /// A tool's settings are saved together: a refused value leaves the others as they were, in the preferences in use and in
 /// those the host writes, and asks for no save.
 #[test]

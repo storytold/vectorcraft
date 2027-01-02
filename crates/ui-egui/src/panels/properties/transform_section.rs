@@ -20,9 +20,10 @@ use crate::VectorcraftApp;
 use crate::panels::{self, first_selected, transform};
 
 /// The Transform section for the selection: its position and size about the reference point, the
-/// rotation, the two flips, Keep Bounding Box Square to the Page and the More Options popover, then the
-/// rows of a selected live shape. In a panel too narrow for that line, More Options has Keep Bounding Box
-/// Square to the Page.
+/// rotation, the two flips, Keep Bounding Box Square to the Page and the More Options popover, then
+/// Transform Each for several objects, then the rows of a selected live shape. In a panel too
+/// narrow for the line of the rotation and the flips, More Options has Keep Bounding Box Square to the
+/// Page.
 /// "No Selection" in place of the section when nothing is selected.
 pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
@@ -61,6 +62,7 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             more_options(app, ui, !fits);
         });
+        transform::transform_each_check(app, ui);
         if let Some(angle) = selected_segment_angle(app) {
             Field::new(tl!("Segment Angle")).show(ui, |ui, _| {
                 Text::new(format!("{angle:.1}°")).show(ui);

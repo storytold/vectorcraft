@@ -1036,6 +1036,22 @@ pub(crate) fn save_switch(app: &mut VectorcraftApp, key: &str, on: bool) -> Resu
     Ok(())
 }
 
+/// After command `id`, which began with the Transform Each switch at `before` and ran without an error when `ran`: when it
+/// was `object.transformEachByKey`, or a batch or another command that changed the switch, the switch's preference is
+/// saved with the UI state, the host is asked to save it, and an open Preferences window shows its value unless its row
+/// was edited there. The commands of the preferences (`prefs.set`, `prefs.reset`, `prefs.import`) have their own callers
+/// for that.
+pub(crate) fn transform_each_switched(app: &mut VectorcraftApp, id: &str, before: bool, ran: bool) {
+    let on = app.session.prefs.transform_key_object_each;
+    let set = ran && id == "object.transformEachByKey";
+    if !set && (on == before || id.starts_with("prefs.")) {
+        return;
+    }
+    snapshot(app);
+    show_saved(app, "transformKeyObjectEach", &json!(on));
+    app.prefs_changed = true;
+}
+
 /// The default of each UI-only row ([`UI_FIELDS`]), by key. Enable Contextual Task Bar takes the value the current
 /// workspace was saved with, so a reset leaves the workspace as it was saved.
 fn default_ui_fields(ui: &crate::UiState) -> [(&'static str, bool); 3] {

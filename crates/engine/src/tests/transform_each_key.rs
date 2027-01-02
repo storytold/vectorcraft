@@ -61,8 +61,8 @@ fn the_switch_is_off_at_first_and_saved_with_the_preferences() {
     assert!(!s.prefs.transform_key_object_each, "a refused value changes nothing");
 }
 
-/// The switch is the preference `transformKeyObjectEach`: `prefs.set` turns it on, `prefs.list` names the Control bar as
-/// its place, and a reset of General turns it off.
+/// The switch is the preference `transformKeyObjectEach`: `prefs.set` turns it on, `prefs.list` lists it with a row in the
+/// Preferences window, and a reset of General turns it off.
 #[test]
 fn the_switch_is_a_preference_that_a_reset_turns_off() {
     const KEY: &str = "transformKeyObjectEach";
@@ -71,7 +71,7 @@ fn the_switch_is_a_preference_that_a_reset_turns_off() {
     assert!(s.prefs.transform_key_object_each);
     let list = s.execute("prefs.list", &json!({})).unwrap();
     let row = list.as_array().unwrap().iter().find(|row| row["key"] == KEY).expect("listed");
-    assert_eq!((&row["value"], &row["control"]), (&json!(true), &json!("Control bar with a key object: Transform Each")));
+    assert_eq!((&row["value"], &row["category"], row.get("control")), (&json!(true), &json!("General"), None));
     s.execute("prefs.reset", &json!({"category": "Type"})).unwrap();
     assert!(s.prefs.transform_key_object_each, "a reset of another category keeps it");
     s.execute("prefs.reset", &json!({"category": "General"})).unwrap();

@@ -165,9 +165,9 @@ pub struct Prefs {
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
     pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
-    /// The Control bar's Transform Each switch (`object.transformEachByKey`, off by default): with a
-    /// key object set, a drag of the bounding box or with a transform tool transforms each selected
-    /// object about its own center. The switch is its control: the Preferences window has no row for it.
+    /// General › Transform Each with Key Object and the Control bar's Transform Each switch
+    /// (`object.transformEachByKey`, off by default): with a key object set, a drag of the bounding box or
+    /// with a transform tool transforms each selected object about its own center.
     pub transform_key_object_each: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,

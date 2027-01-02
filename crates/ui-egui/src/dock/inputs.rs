@@ -421,7 +421,7 @@ pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
         prefs.transform_pattern_tiles,
         (prefs.scale_corners, prefs.scale_strokes, prefs.show_on_shape_creation),
         prefs.use_preview_bounds,
-        (prefs.type_glyph_bounds, prefs.bounding_box_stays_square),
+        (prefs.type_glyph_bounds, prefs.bounding_box_stays_square, prefs.transform_key_object_each),
     )
 }
 

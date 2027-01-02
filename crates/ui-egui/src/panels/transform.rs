@@ -1192,6 +1192,63 @@ pub(crate) fn square_box_button(app: &VectorcraftApp, ui: &mut Ui) {
     IconButton::command(IconId::new(SQUARE_BOX_ICON), SQUARE_BOX).label(tl!("Keep Bounding Box Square to the Page")).selected(on).show(ui);
 }
 
+/// What the Transform Each controls of the Control bar, the Transform panel and the Properties panel show for a selection
+/// of several objects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransformEach {
+    /// A key object is set that the transform drags can measure by ([`VectorcraftApp::key_object_box`]): the control
+    /// shows the switch, on or off.
+    Keyed {
+        /// Whether the switch is on.
+        on: bool,
+    },
+    /// The selection has no key: the control shows off, as a drag transforms the selection as one, and turning it on makes
+    /// this object the key object.
+    Unkeyed(vectorcraft_doc::NodeId),
+}
+
+impl TransformEach {
+    /// What the controls show for the selection. `None`: they do not show.
+    pub(crate) fn of(app: &mut VectorcraftApp) -> Option<Self> {
+        if app.key_object_box().is_some() {
+            return Some(Self::Keyed { on: app.session.prefs.transform_key_object_each });
+        }
+        app.transform_each_pick().map(Self::Unkeyed)
+    }
+
+    /// The controls' tool tip.
+    pub(crate) fn tip(self) -> &'static str {
+        match self {
+            Self::Keyed { .. } => tl!("Transform Each: each selected object turns and scales about its own center"),
+            Self::Unkeyed(_) => {
+                tl!("Transform Each: each selected object turns and scales about its own center. A click makes the topmost object the key object.")
+            }
+        }
+    }
+
+    /// Turns Transform Each on or off, first making the picked object the key object when there is none. Both steps are
+    /// commands, which a recorded action keeps.
+    pub(crate) fn turn(self, app: &mut VectorcraftApp, on: bool) {
+        let keyed = match self {
+            Self::Unkeyed(id) if on => app.run("select.key", json!({ "id": id.0 })).map(drop),
+            _ => Ok(()),
+        };
+        if let Err(e) = keyed.and_then(|()| app.run("object.transformEachByKey", json!({ "on": on })).map(drop)) {
+            app.status(e);
+        }
+    }
+}
+
+/// The Transform Each check box of the panel and of the Properties panel's Transform section, shown for the selections
+/// that [`TransformEach::of`] names. The Control bar has the same switch as a button, and the Essentials workspace hides
+/// that bar.
+pub(crate) fn transform_each_check(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(shown) = TransformEach::of(app) else { return };
+    let on = shown == TransformEach::Keyed { on: true };
+    let out = Checkbox::new(Bind::given(on)).label(tl!("Transform Each")).tooltip(shown.tip()).show(ui);
+    apply_edits(app, &out, EditPath::Scope, |app, v, _| shown.turn(app, *v));
+}
+
 /// Whether the panel shows the object controls, whose options have two display sizes.
 pub(crate) fn has_object_options(app: &VectorcraftApp) -> bool {
     app.session.active().is_some() && tool_artboard(app).is_none() && selected_guides(app).is_none()
@@ -1223,6 +1280,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         square_box_button(app, ui);
     });
+    transform_each_check(app, ui);
     // Live shape properties (a path with live corners is no shape), ruled off from the fields as the options are.
     if let Some(n) = first_selected(app)
         && let NodeKind::Path { live: Some(live), .. } = &n.kind

@@ -56,6 +56,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "alignOpticalCenters",
                     "alignOutsideEdges",
                     "alignPushTogether",
+                    "transformKeyObjectEach",
                     "transformPatternTiles",
                     "scaleCorners",
                     "scaleStrokes",

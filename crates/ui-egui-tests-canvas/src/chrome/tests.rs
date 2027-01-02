@@ -5271,8 +5271,7 @@ fn the_control_bar_transform_each_switch_shows_with_a_key_object() {
     app.run("select.set", json!({"ids": [key, other]})).unwrap();
     app.select_tool("selection");
     let mut bar = control_shown(app);
-    bar.room(egui::vec2(2400.0, 300.0));
-    assert!(bar.settle().find(SWITCH).is_none(), "no key object");
+    bar.room(egui::vec2(1280.0, 300.0));
     bar.app().run("select.key", json!({"id": key})).unwrap();
     let on = |bar: &mut Shown| {
         let switch = bar.settle().named(SWITCH);
@@ -5304,8 +5303,112 @@ fn the_control_bar_transform_each_switch_shows_with_a_key_object() {
     assert_eq!(on(&mut bar), Some(Mixed::Same(false)));
     // The corner is no handle of the box around both objects.
     assert_eq!(drag(&bar).1, 40.0);
+    bar.click(SWITCH);
+    assert_eq!(on(&mut bar), Some(Mixed::Same(true)));
     bar.app().run("select.key", json!({})).unwrap();
-    assert!(bar.settle().find(SWITCH).is_none(), "the key object is let go");
+    assert_eq!(on(&mut bar), Some(Mixed::Same(false)), "the key object is let go, and the preference stays on");
+    assert!(bar.app().session.prefs.transform_key_object_each);
+}
+
+/// With two rectangles selected and no key object, bars of 1280 and 1920 points show the Transform Each button beside
+/// every control they show without it, and a bar that runs short of room keeps Width longer. A click makes the topmost
+/// object the key object and turns the switch on, a second click turns it off and keeps the key object, and neither is an
+/// undo step. One selected object gets no button.
+#[test]
+fn the_transform_each_button_makes_the_topmost_object_the_key() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    const BUTTON: &str = "Transform Each";
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+    let [below, top] = [100, 500].map(|x| app.run("shape.rectangle", json!({"x": x, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone());
+    app.run("select.set", json!({"ids": [top, below]})).unwrap();
+    app.select_tool("selection");
+    let mut bar = control_shown(app);
+
+    // Object Options off takes the button out of the bar, and Select Similar, which both bars have left out.
+    for width in [1280.0, 1920.0] {
+        bar.room(egui::vec2(width, 300.0));
+        let mut names = |visible: bool| {
+            bar.app().run("window.control.options", json!({"group": "objectOptions", "visible": visible})).unwrap();
+            bar.settle().names()
+        };
+        let (before, with) = (names(false), names(true));
+        assert!(!before.iter().any(|name| name == BUTTON) && before.iter().any(|name| name == "Width"), "{width}: {before:?}");
+        assert!(with.iter().any(|name| name == BUTTON), "{width}: {with:?}");
+        let gone: Vec<_> = before.iter().filter(|name| !with.contains(name)).collect();
+        assert!(gone.is_empty(), "a bar of {width} points lost {gone:?}");
+    }
+    let seen = control_bar_widths(&mut bar, &[BUTTON, "Width"]);
+    assert!(seen.iter().any(|s| s[0]), "a wide bar shows the button");
+    assert!(seen.iter().all(|s| !s[0] || s[1]), "the button leaves before Width");
+
+    bar.room(egui::vec2(1280.0, 300.0)).settle();
+    let state = |bar: &mut Shown| {
+        let button = bar.settle().named(BUTTON);
+        let on = bar.checked(&button);
+        let app = bar.app();
+        let st = app.session.active().unwrap();
+        (on, st.selection.key.map(|id| json!(id.0)), st.history.undo.len())
+    };
+    let (on, key, steps) = state(&mut bar);
+    assert_eq!((on, key), (false, None));
+    bar.click(BUTTON);
+    assert_eq!(state(&mut bar), (true, Some(top.clone()), steps));
+    bar.click(BUTTON);
+    assert_eq!(state(&mut bar), (false, Some(top), steps));
+    bar.app().run("select.set", json!({"ids": [below]})).unwrap();
+    assert!(bar.settle().find(BUTTON).is_none(), "one object");
+}
+
+/// Without a key object, the Transform Each button leaves a narrow bar before Width also where the object's fields leave
+/// early: beside the type groups and beside a shape tool's fields.
+#[test]
+fn the_transform_each_button_leaves_before_width_beside_type_and_shape_tool_fields() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let words = ("text.create", json!({"x": 300, "y": 100, "text": "Hi"}));
+    let shape = ("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40}));
+    for (tool, (command, params)) in [("selection", words), ("polygon", shape)] {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+        for _ in 0..2 {
+            app.run(command, params.clone()).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app.select_tool(tool);
+        let mut bar = control_shown(app);
+        let seen = control_bar_widths_from(&mut bar, &["Transform Each", "Width"], 3000);
+        assert!(seen.iter().any(|s| s[0]), "{tool}: a wide bar shows the button");
+        assert!(seen.iter().all(|s| !s[0] || s[1]), "{tool}: the button leaves before Width");
+    }
+}
+
+/// The Control bar of an ordinary window has the Transform Each switch for every kind of selected art, and so has the
+/// bar of a window 1026 pixels wide at 125% UI scaling: the groups beside it leave first.
+#[test]
+fn the_transform_each_switch_shows_in_an_ordinary_window() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let path = half_png("control-bar-transform-each");
+    let shape = ("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40}));
+    let words = ("text.create", json!({"x": 300, "y": 100, "text": "Hi"}));
+    let image = ("file.place", json!({"path": path, "link": false}));
+    for (case, art) in
+        [("shapes", [&shape, &shape]), ("type", [&words, &words]), ("a shape and type", [&shape, &words]), ("images", [&image, &image])]
+    {
+        let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 800, "height": 400})).unwrap();
+        for (command, params) in art {
+            app.run(command, params.clone()).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        app.select_tool("selection");
+        let key = app.session.active().unwrap().selection.objects[0];
+        app.run("select.key", json!({"id": key.0})).unwrap();
+        let mut bar = control_shown(app);
+        for width in [1280.0, 1026.0 / 1.25] {
+            bar.room(egui::vec2(width, 300.0)).settle();
+            assert!(bar.find("Transform Each").is_some(), "{case}, a bar of {width} points: {:?}", bar.names());
+        }
+    }
 }
 
 /// The Control bar has the Keep Bounding Box Square to the Page button with the Selection and Free Transform tools. A

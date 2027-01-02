@@ -175,16 +175,24 @@ pub fn outermost(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
 }
 
 /// The key object that Transform Each measures a drag of `selection` by, when each selected object can
-/// transform about a center of its own: two or more whole objects are selected, with no anchors and no
-/// ruler guides, and the key object is one of them and not inside another. A key object without bounds,
+/// transform about a center of its own: two or more whole objects are selected, with no anchors, no type
+/// paths or other parts of an object ([`Selection::is_part_selected`]) and no ruler guides, and the key object is one of them and not inside another. A key object without bounds,
 /// such as an empty group, has no box to drag and counts as no key object.
 pub fn transform_each_key(doc: &Document, selection: &Selection) -> Option<NodeId> {
-    let key = selection.key?;
+    selection.key.filter(|key| can_transform_each_by(doc, selection, *key))
+}
+
+/// Whether Transform Each can measure a drag of `selection` by `key` ([`transform_each_key`]) when `key` is its key
+/// object.
+pub fn can_transform_each_by(doc: &Document, selection: &Selection, key: NodeId) -> bool {
     if !selection.anchors.is_empty() || !selection.guides.is_empty() || selection.objects.len() < 2 {
-        return None;
+        return false;
+    }
+    if selection.objects.iter().any(|id| selection.is_part_selected(*id)) {
+        return false;
     }
     let roots = outermost(doc, &selection.objects);
-    (roots.len() > 1 && roots.contains(&key) && doc.oriented_bounds(&[key], false).is_some()).then_some(key)
+    roots.len() > 1 && roots.contains(&key) && doc.oriented_bounds(&[key], false).is_some()
 }
 
 /// A blend's key as the blend drew it before an edit of what the key holds.

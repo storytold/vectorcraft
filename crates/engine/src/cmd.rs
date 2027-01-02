@@ -131,6 +131,7 @@ pub(crate) mod relative_point;
 pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
+pub use select::can_be_key_object;
 pub(crate) mod shaper;
 pub mod shortcutset;
 pub(crate) mod slices;

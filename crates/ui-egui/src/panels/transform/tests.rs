@@ -1024,6 +1024,93 @@ fn the_square_box_button_shows_and_sets_the_preference() {
     }
 }
 
+/// Without a key object, the Transform Each check box of the Transform and Properties panels shows off for two objects and
+/// not for one, also while the preference is on. A click makes the topmost object the key object and turns the preference
+/// on, and a recorded action plays both back. Turning it off keeps the key object.
+#[test]
+fn the_transform_each_check_box_makes_the_topmost_object_the_key() {
+    use craft::behavior::Mixed;
+    const BOX: &str = "Transform Each";
+    let two = || {
+        let mut app = new_app();
+        let ids = [10, 60].map(|x| app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 30, "height": 10})).unwrap()["id"].clone());
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        (app, ids)
+    };
+    let key = |app: &VectorcraftApp| app.session.active().unwrap().selection.key.map(|id| json!(id.0));
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        for preference in [false, true] {
+            let (mut app, ids) = two();
+            app.run("prefs.set", json!({"key": "transformKeyObjectEach", "value": preference})).unwrap();
+            let steps = undo_depth(&app);
+            let mut p = Panel::new(app, draw);
+            p.frame();
+            assert_eq!(p.toggled(BOX), Some(Mixed::Same(false)), "a drag acts on the whole selection, preference {preference}");
+            let start = p.app().session.journal.len();
+            p.click(BOX);
+            p.frame();
+            assert_eq!((key(&p.app()), p.toggled(BOX)), (Some(ids[1].clone()), Some(Mixed::Same(true))));
+            assert!(p.app().session.prefs.transform_key_object_each);
+            let recorded = p.app().session.journal_for_action(start);
+            let expected = [("select.key".to_owned(), json!({"id": ids[1]})), ("object.transformEachByKey".to_owned(), json!({"on": true}))];
+            assert_eq!(recorded, expected);
+
+            let (mut played, _) = two();
+            for (id, params) in recorded {
+                played.replay(&id, params).unwrap();
+            }
+            assert_eq!((key(&played), played.session.prefs.transform_key_object_each), (Some(ids[1].clone()), true));
+
+            p.click(BOX);
+            p.frame();
+            assert_eq!((key(&p.app()), p.toggled(BOX)), (Some(ids[1].clone()), Some(Mixed::Same(false))), "the key object stays");
+            assert_eq!(undo_depth(&p.app()), steps, "no undo step");
+            p.app().run("select.set", json!({"ids": [ids[0]]})).unwrap();
+            p.frame();
+            assert!(!p.shows(BOX), "one object");
+        }
+    }
+}
+
+/// The Transform Each check box of the Transform and Properties panels turns the preference on and off while a key object
+/// is set, follows the Control bar's switch, and leaves the art and the undo steps alone.
+#[test]
+fn the_transform_each_check_box_shows_with_a_key_object() {
+    use craft::behavior::Mixed;
+    const BOX: &str = "Transform Each";
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut app = new_app();
+        let ids = [10, 60].map(|x| app.run("shape.rectangle", json!({"x": x, "y": 20, "width": 30, "height": 10})).unwrap()["id"].clone());
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        let mut p = Panel::new(app, draw);
+        p.frame();
+        p.app().run("select.key", json!({"id": ids[0]})).unwrap();
+        p.frame();
+        let state = |p: &Panel| {
+            let app = p.app();
+            (app.session.active().unwrap().doc.clone(), undo_depth(&app))
+        };
+        let before = state(&p);
+        assert_eq!(p.toggled(BOX), Some(Mixed::Same(false)), "off by default");
+        for on in [true, false] {
+            let start = p.app().session.journal.len();
+            p.click(BOX);
+            p.frame();
+            assert_eq!((p.app().session.prefs.transform_key_object_each, p.toggled(BOX)), (on, Some(Mixed::Same(on))));
+            let step = ("object.transformEachByKey".to_owned(), json!({ "on": on }));
+            assert_eq!(p.app().session.journal_for_action(start), [step], "a recorded action keeps the click");
+        }
+        p.app().run("object.transformEachByKey", json!({"on": true})).unwrap();
+        p.frame();
+        assert_eq!(p.toggled(BOX), Some(Mixed::Same(true)), "it follows the Control bar's switch");
+        assert!(state(&p) == before, "no edit and no undo step");
+        p.app().run("select.key", json!({})).unwrap();
+        p.frame();
+        assert!(p.app().session.prefs.transform_key_object_each);
+        assert_eq!(p.toggled(BOX), Some(Mixed::Same(false)), "the key object is let go");
+    }
+}
+
 /// The panel's flip buttons mirror a turned selection along the page's axes about the reference point of
 /// the box square to the page, which X and Y show, with its bounding box still turned and after Reset
 /// Bounding Box. A turned box flips with the selection.
