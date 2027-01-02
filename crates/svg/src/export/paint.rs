@@ -105,6 +105,8 @@ fn serving_pattern<'w>(
 pub const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
 /// The warning for CMYK images the file only links to.
 const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
+/// SVG Source always links its images and uses this warning for CMYK links.
+const CMYK_SOURCE_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all";
 /// The warning for embedded CMYK images whose inks there isn't enough memory for.
 pub const CMYK_NO_MEMORY: &str =
     "there isn't enough memory for the inks of a CMYK image: it isn't written with the colors the canvas shows, and browsers may not show it";
@@ -721,9 +723,8 @@ impl<'a> Writer<'a> {
     /// one `<image>`.
     pub(super) fn note_image(&mut self, im: &vectorcraft_doc::ImageObject) {
         if let Some(link) = self.external_image_link(im) {
-            // SVG Source always links its images, so it can't follow the warning's advice to embed them.
-            if !self.opts.editor_markers && self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
-                self.warn(CMYK_LINKS);
+            if self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
+                self.warn(if self.opts.editor_markers { CMYK_SOURCE_LINKS } else { CMYK_LINKS });
             }
             if let Some(observe) = self.observe_image {
                 observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });

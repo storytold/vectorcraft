@@ -192,9 +192,8 @@ fn a_cmyk_tiff_read_in_parts_is_reported() {
     });
 }
 
-/// Linked CMYK files that stay links are named in a warning. With linked images, an embedded CMYK
-/// image is written beside the SVG in sRGB. SVG Source always links its images, so it gives no advice to embed
-/// them.
+/// Export writes an embedded CMYK image beside the SVG in sRGB and warns about CMYK links it keeps.
+/// SVG Source reports one warning about the browser limitation for linked CMYK images.
 #[test]
 fn links_to_cmyk_images_are_reported() {
     let link = ExportOptions { images: ImageMode::Link, ..Default::default() };
@@ -202,17 +201,21 @@ fn links_to_cmyk_images_are_reported() {
     let beside = export_full(&d, &link, None);
     assert_eq!(beside.linked.len(), 1);
     assert_eq!(jpeg_components(&beside.linked[0].bytes), Some(3));
-    assert!(!beside.warnings.iter().any(|w| w.contains("links to CMYK")), "{:?}", beside.warnings);
+    assert_eq!(beside.warnings.iter().filter(|w| w.contains("links to CMYK")).count(), 0, "{:?}", beside.warnings);
 
     let id = d.layers[0].children().unwrap()[0].id;
     let NodeKind::Image(im) = &mut d.node_mut(id).unwrap().kind else { panic!("an image") };
     im.link = Some(LinkInfo { path: "photo.jpg".into(), ..Default::default() });
     let linked = export_full(&d, &link, None);
     assert!(linked.svg.contains("href=\"photo.jpg\"") && linked.linked.is_empty(), "{}", linked.svg);
-    assert!(linked.warnings.iter().any(|w| w.contains("links to CMYK")), "{:?}", linked.warnings);
+    let cmyk_notes = |warnings: &[String]| warnings.iter().filter(|w| w.contains("links to CMYK")).cloned().collect::<Vec<_>>();
+    assert_eq!(
+        cmyk_notes(&linked.warnings),
+        ["SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB"]
+    );
     let shown = vectorcraft_svg::source::project(&d);
     assert!(shown.source.contains("href=\"photo.jpg\""), "{}", shown.source);
-    assert_eq!(shown.warnings.iter().filter(|w| w.contains("links to CMYK")).count(), 0, "{:?}", shown.warnings);
+    assert_eq!(cmyk_notes(&shown.warnings), ["SVG links to CMYK images: browsers show them in other colors or not at all"]);
 }
 
 /// RGB and gray files are written byte for byte, a profile in them included.

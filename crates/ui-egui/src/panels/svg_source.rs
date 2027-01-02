@@ -37,7 +37,11 @@ struct Draft {
 impl Draft {
     /// Tells screen readers the warnings that were not in the notes before.
     fn announce_warnings(&mut self, ui: &egui::Ui) {
-        if self.error.is_some() || self.announced == self.warnings || ui.is_sizing_pass() {
+        if self.error.is_some() {
+            self.announced.clear();
+            return;
+        }
+        if self.announced == self.warnings || ui.is_sizing_pass() {
             return;
         }
         for warning in self.warnings.iter().filter(|w| !self.announced.contains(w)) {
@@ -309,6 +313,7 @@ mod tests {
         app.session.add_document(nested, None);
 
         let noted = |panel: &Panel| !panel.painted(NOTE).is_empty();
+        let told = |panel: &Panel| panel.statuses().iter().filter(|status| status.contains(NOTE)).count();
         let mut panel = Panel::new(app, show);
         for height in [150.0, 360.0] {
             panel.room(egui::vec2(300.0, height)).frame();
@@ -326,9 +331,12 @@ mod tests {
         panel.frame();
         let error = panel.app().ui.svg_source_editor.current.error.clone().unwrap();
         assert_eq!((panel.painted(&error).len(), noted(&panel)), (1, false), "the error takes the place of the notes: {error}");
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(told(&panel), 0, "the earlier announcement has expired");
         panel.click("Refresh");
         panel.frame();
-        assert!(noted(&panel), "the refreshed source names the loss");
+        assert_eq!((noted(&panel), told(&panel)), (true, 1), "the refreshed source shows and announces the note");
 
         assert!(panel.app().session.set_active(0));
         panel.frame();
@@ -346,12 +354,12 @@ mod tests {
         assert!(!noted(&panel), "the note goes with the symbol");
         panel.advance(0.4);
         panel.frame();
-        let told = |panel: &Panel| panel.statuses().iter().filter(|status| status.contains(NOTE)).count();
         assert_eq!(told(&panel), 0, "the note is gone");
         panel.app().run("edit.undo", json!({})).unwrap();
         panel.frame();
         assert_eq!(told(&panel), 1, "the returning note is announced");
         panel.advance(0.4);
+        panel.frame();
         panel.click("Refresh");
         panel.frame();
         assert_eq!((noted(&panel), told(&panel)), (true, 0), "the same note is not announced again");

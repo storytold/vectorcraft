@@ -572,6 +572,28 @@ fn is_empty_type(n: &Node) -> bool {
         && !node_appearances(n).skip(1).any(|ap| ap.items.iter().any(item_shows))
 }
 
+/// Checks whether the node can show art on the canvas. Groups reuse the answers for their members.
+fn node_shows_art(n: &Node, members_show: impl FnOnce() -> bool) -> bool {
+    let visible = n.visible && n.opacity > 0.0;
+    if !visible || shapeless(n) || is_empty_type(n) {
+        return false;
+    }
+    let has_paint_or_effects = |n: &Node| {
+        n.extras().shaper.is_some()
+            || n.appearance.effects.iter().any(|e| e.visible)
+            || n.appearance.items.iter().any(|i| item_shows(i) || i.effects().iter().any(|e| e.visible))
+            || brushed(n)
+    };
+    match &n.kind {
+        NodeKind::Path { live, .. } => live.is_some() || has_paint_or_effects(n),
+        NodeKind::Compound { children, .. } => has_paint_or_effects(n) || visible_compound_paths(children).any(|(c, _)| has_paint_or_effects(c)),
+        NodeKind::Text(_) => has_paint_or_effects(n) || type_shows_below_items(n),
+        NodeKind::Layer { template: true, .. } => false,
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => has_paint_or_effects(n) || members_show(),
+        _ => true,
+    }
+}
+
 /// Can a fill or stroke of `n`, or inline art of its type, blend with the art below it? Brush art
 /// and inline art count as if they had a blend mode.
 fn blends_inside(n: &Node) -> bool {
@@ -961,6 +983,8 @@ pub(super) struct BlendsInside {
     /// fully transparent members, and art flattened by a raster effect do not count. This is true only
     /// when `any` is true.
     on_canvas: bool,
+    /// This is true when the object can show art on the canvas, even if it has no blend modes.
+    shows_art: bool,
     /// Whether the file has any, those on paths that paint nothing too: import looks for blend modes
     /// in the file, painted or not. `any` is never set without it.
     written: bool,
@@ -974,7 +998,8 @@ pub(super) struct BlendsInside {
 }
 
 /// No blend modes.
-const NO_BLENDS: BlendsInside = BlendsInside { any: false, on_canvas: false, written: false, sole: None, knockout: false, masked: false };
+const NO_BLENDS: BlendsInside =
+    BlendsInside { any: false, on_canvas: false, shows_art: false, written: false, sole: None, knockout: false, masked: false };
 
 /// Whether one of `effects` makes a picture of the art, in which its blend modes have nothing below them.
 fn makes_picture(effects: &[vectorcraft_doc::Effect]) -> bool {
@@ -1066,7 +1091,7 @@ pub(super) struct BlendSearch {
 
 struct SearchedArt {
     art: Arc<Node>,
-    /// What has been found in it so far. It has no [`BlendsInside::sole`].
+    /// What has been found in it so far, without [`BlendsInside::sole`] and [`BlendsInside::shows_art`].
     found: BlendsInside,
     /// The art that shows it, by index.
     shown_in: BTreeSet<usize>,
@@ -1145,7 +1170,7 @@ impl BlendSearch {
             self.stack.append(&mut first);
             return;
         }
-        let found = BlendsInside { sole: None, ..found };
+        let found = BlendsInside { sole: None, shows_art: false, ..found };
         let art = &mut self.arts[index];
         (art.step, art.is_final) = (SearchStep::Done, is_final);
         if art.found == found {
@@ -2151,7 +2176,7 @@ impl Writer<'_> {
             let (own, own_written) = (blends(item_shows), blends(item_paints));
             let shown = self.blends_shown(n);
             let sole = if own && !shown.written { self.sole_blend(n) } else { None };
-            let on_canvas = (own || shown.on_canvas) && !shapeless(n) && !is_empty_type(n);
+            let on_canvas = (own || shown.on_canvas) && shown.shows_art;
             return BlendsInside { any: own || shown.any, on_canvas, written: own_written || shown.written, sole, ..shown };
         };
         let live = !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
@@ -2170,8 +2195,18 @@ impl Writer<'_> {
             children.iter().enumerate().filter(|(i, c)| !c.is_guide() || clip == Some(*i)).map(|(_, c)| c.clone()).collect();
         // Its place among those written.
         let clip = clip.map(|at| children.iter().take(at).filter(|c| !c.is_guide()).count());
+        let member_shows = |c: &Arc<Node>| match c.kind {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => self.blends_of(c).shows_art,
+            _ => node_shows_art(c, || false),
+        };
         let written = Node::children_blend(&in_file, &mut |c| self.blends_of(c).written);
-        let mut found = BlendsInside { written, ..NO_BLENDS };
+        let shows_art = node_shows_art(n, || {
+            in_file
+                .iter()
+                .enumerate()
+                .any(|(i, c)| c.visible && (clip != Some(i) || self.clip_regions.paints(c, self.opts.hidden_layers)) && member_shows(c))
+        });
+        let mut found = BlendsInside { written, shows_art, ..NO_BLENDS };
         if !written {
             return found;
         }
@@ -2195,11 +2230,12 @@ impl Writer<'_> {
         }
         // The blend mode of a member itself counts only if it draws on the canvas. Live objects can
         // make art from members that do not draw on their own.
-        let shown: Vec<Arc<Node>> = members.iter().filter(|c| live || (c.opacity > 0.0 && !shapeless(c) && !is_empty_type(c))).cloned().collect();
-        found.on_canvas = Node::children_blend(&shown, &mut |c| {
-            let inner = self.blends_of(c);
-            !makes_picture(&c.appearance.effects) && if live { inner.written } else { inner.on_canvas }
-        });
+        let shown: Vec<Arc<Node>> = members.iter().filter(|c| live || member_shows(c)).cloned().collect();
+        found.on_canvas = shows_art
+            && Node::children_blend(&shown, &mut |c| {
+                let inner = self.blends_of(c);
+                !makes_picture(&c.appearance.effects) && if live { inner.written } else { inner.on_canvas }
+            });
         found.sole = self.sole_blend(n);
         for c in members.iter().filter(|c| c.visible && !c.isolate) {
             let masked = c.extras().mask.as_deref().is_some_and(|m| !m.disabled);
@@ -2216,10 +2252,11 @@ impl Writer<'_> {
     /// type, as a placed document or with the brushes of its strokes, that reach the art below `n`
     /// ([`vectorcraft_doc::SymbolBoxes::shown_art_blends`]).
     fn blends_shown(&self, n: &Node) -> BlendsInside {
-        let mut found = NO_BLENDS;
+        let shows_art = node_shows_art(n, || false);
+        let mut found = BlendsInside { shows_art, ..NO_BLENDS };
         let mut add = |inner: BlendsInside| {
             found.any |= inner.any;
-            found.on_canvas |= inner.on_canvas;
+            found.on_canvas |= shows_art && inner.on_canvas;
             found.written |= inner.written;
             found.knockout |= inner.knockout;
             found.masked |= inner.masked;
@@ -2281,7 +2318,7 @@ impl Writer<'_> {
     /// them is not known.
     fn file_blends(&self, p: &vectorcraft_doc::PlacedDocument) -> BlendsInside {
         if !self.doc.prepared_placement(&p.key) {
-            return BlendsInside { any: true, on_canvas: true, written: true, ..NO_BLENDS };
+            return BlendsInside { any: true, on_canvas: true, shows_art: true, written: true, ..NO_BLENDS };
         }
         // Another placement of the same file can have a size: the answer for this one is not kept.
         if p.width <= 0.0 || p.height <= 0.0 {

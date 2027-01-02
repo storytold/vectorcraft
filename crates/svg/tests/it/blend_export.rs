@@ -2323,6 +2323,31 @@ fn an_empty_path_does_not_blend_with_its_shadow_or_its_groups_shadow() {
     }
 }
 
+/// A Multiply member blends with its group's shadow only when the member shows art.
+#[test]
+fn transparent_paint_does_not_blend_with_its_groups_shadow() {
+    let opts = ExportOptions::default();
+    for nested in [false, true] {
+        let mut d = group_with_effects("isolated", "Multiply", &[drop_shadow()]);
+        let group = d.layers[0].children().unwrap().last().unwrap();
+        let group_id = group.id;
+        let mut cyan = Node::clone(group.children().unwrap().last().unwrap());
+        let cyan_id = cyan.id;
+        if nested {
+            cyan.blend = BlendMode::Normal;
+            let mut member = Node::group(d.alloc_id(), vec![cyan.into()]);
+            member.blend = BlendMode::Multiply;
+            *d.node_mut(group_id).unwrap().children_mut().unwrap().last_mut().unwrap() = member.into();
+        }
+        for (opacity, expected) in [(0.0, 0), (1.0, 1)] {
+            d.node_mut(cyan_id).unwrap().appearance.fill_mut().unwrap().opacity = opacity;
+            let (warnings, svg) = all_lost_blends(&d, &opts);
+            let shadow_warnings = warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count();
+            assert_eq!(shadow_warnings, expected, "nested {nested}, opacity {opacity}: {warnings:?}\n{svg}");
+        }
+    }
+}
+
 /// The loss is reported once for two such groups and for a symbol that holds one. It is not reported for a
 /// hidden group that the options keep in the file, or for SVG Tiny, which has no blend modes at all.
 #[test]
