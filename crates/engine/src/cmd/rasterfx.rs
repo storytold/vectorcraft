@@ -1487,8 +1487,9 @@ fn replace_with_hidden_members(out: &mut Document, v: Node, mut image: Node, rep
     }
     let enclosing = report.knocked_out;
     report.knocked_out = v.knocks_out(enclosing);
-    // Keep a group when the image would take its place directly.
-    if !v.is_layer() && !is_container(&image) && (image.blend == BlendMode::Normal || v.has_default_transparency()) {
+    // Keep a group when the image, or the clip group of an image with a clipping mask, would take its place
+    // directly.
+    if !v.is_layer() && (!is_container(&image) || image.clips()) && (image.blend == BlendMode::Normal || v.has_default_transparency()) {
         let blend = std::mem::take(&mut image.blend);
         image = Node::group(out.alloc_id(), vec![Arc::new(image)]);
         image.blend = blend;
@@ -3125,9 +3126,15 @@ fn placed_instance_art(d: &Document, source: &Node, n: &Node, report: &mut Flatt
 }
 
 /// Does live object `n` draw its members' own images, as a group does ([`draws_member_images`]), and hold
-/// one that the Transform effects after a Rasterize effect move ([`holds_stage`])?
+/// one that the Transform effects after a Rasterize effect move ([`holds_stage`])? A hidden member counts only
+/// where the steps of a blend can show it or the file keeps it ([`hidden::written`]).
 fn moves_live_images(n: &Node) -> bool {
-    draws_member_images(n) && n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
+    fn members_move(n: &Node, in_blend: bool) -> bool {
+        let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        let moves = |c: &Node| (in_blend || hidden::written(c)) && (lists_stage(c) || members_move(c, in_blend));
+        n.children().is_some_and(|ch| ch.iter().any(|c| moves(c)))
+    }
+    draws_member_images(n) && members_move(n, false)
 }
 
 /// Does live object `n` draw its members' own images, as a group does ([`effects::keeps_canvas_type`])?
@@ -3152,24 +3159,51 @@ fn holds_raster_clip(n: &Node) -> bool {
     n.clipping_path().is_some_and(|clip| has_raster(clip)) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_raster_clip(c)))
 }
 
-/// [`live_images_group`] of `n` with [`staged_with_own_effects`] applied. When only the symbols that its
-/// members show hold images that move, and one of its objects does not get its images, record the fallback
-/// for `n` and return `None`: `n` stays as it is, so that all its copies look the same. The images and places
-/// that its other objects took are free again. Their pixels stay taken, which limits the drawing in one export.
+/// [`live_images_group`] of `n` with [`staged_with_own_effects`] applied. All copies in `n` look the same, also
+/// when one of its objects does not get its images:
+///
+/// - When only the symbols that its members show hold images that move, record the fallback for `n` and return
+///   `None`: `n` stays as it is.
+/// - When its members move images of their own too, those images stay, and no object gets the images that its
+///   symbols need. A group with another such live object in it keeps what each object got.
+///
+/// The images and places that its objects took in vain are free again. Their pixels stay taken, which limits
+/// the drawing in one export.
 fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_own: bool) -> Option<Node> {
-    let LiveRasterBudget { images, placements, .. } = report.live_raster;
+    let taken = |report: &FlattenReport| (report.live_raster.images, report.live_raster.placements, report.placements_left);
+    let give_back = |report: &mut FlattenReport, (images, placements, left): (usize, usize, usize)| {
+        (report.live_raster.images, report.live_raster.placements, report.placements_left) = (images, placements, left);
+    };
+    let unreserved = taken(report);
     let graphics = report.symbols.graphics.checkpoint();
     let (group, stage_group_own) = live_images_group(out, n, report)?;
-    let before = report.checkpoint();
-    let made = staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group);
-    if !moves_live_images(n) && report.checkpoint().2 > before.2 {
-        report.forget_since(before);
-        inline::forget_graphics_since(graphics, out, report);
+    let stage_own = stage_own && stage_group_own;
+    let (before, reserved) = (report.checkpoint(), taken(report));
+    let made = staged_with_own_effects(out, &group, report, stage_own);
+    let moves = moves_live_images(n);
+    if report.checkpoint().2 <= before.2 || (moves && moves_nested_images(n, false)) {
+        return Some(made.unwrap_or(group));
+    }
+    report.forget_since(before);
+    inline::forget_graphics_since(graphics, out, report);
+    if !moves {
         report.record_staging_fallback(n);
-        (report.live_raster.images, report.live_raster.placements) = (images, placements);
+        give_back(report, unreserved);
         return None;
     }
-    Some(made)
+    // The images of the members themselves are reserved already. Without room for others, no symbol gets its own.
+    give_back(report, (0, 0, reserved.2));
+    let made = staged_with_own_effects(out, &group, report, stage_own);
+    give_back(report, (reserved.0, reserved.1, report.placements_left));
+    Some(made.unwrap_or(group))
+}
+
+/// Does `n` draw a live object in it whose members' images move ([`moves_live_images`]), which reserves images
+/// of its own? `in_blend`: the steps of a blend around `n` can show its hidden members.
+fn moves_nested_images(n: &Node, in_blend: bool) -> bool {
+    let in_blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+    let moves = |c: &Node| (in_blend || hidden::written(c)) && (moves_live_images(c) || moves_nested_images(c, in_blend));
+    n.children().is_some_and(|ch| ch.iter().any(|c| moves(c)))
 }
 
 /// Remove the raster effects of the members of live object `n`, at any depth, that `which` turns into
@@ -3250,9 +3284,6 @@ fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -
 }
 
 fn reserve_live_images_group(out: &Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
-    if report.live_raster.images == 0 || report.live_raster.pixels == 0 {
-        return None;
-    }
     // A translated grid uses the same image sizes in each cell. Check one cell before making copies, unless
     // the images are made of recolored art, which can have other spot inks.
     if let NodeKind::Repeat(r) = &n.kind
@@ -3366,13 +3397,31 @@ fn stage_raster_work(out: &Document, n: &Node, spot_plates: Option<&BTreeSet<Str
 }
 
 /// Estimate each placed image on its own pixel grid before its Transform effects place it, those in a symbol
-/// instance at its size and those in a blend, repeat or Intertwine group once for each object it draws.
-/// A traversal that exceeds a work limit or revisits a symbol on the same branch exceeds the pixel budget.
+/// instance or an inline graphic of type at its size and those in a blend, repeat or Intertwine group once for
+/// each object it draws. The image of the frame or path of type counts too. A traversal that exceeds a work
+/// limit or revisits a symbol on the same branch exceeds the pixel budget.
 fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
-    // `copies` is how many objects placing symbols and expanding live objects may still make. It counts
-    // those that the visit leaves out too, such as those in a hidden group.
-    fn visit(out: &Document, art: &Node, left: usize, depth: usize, visits: &mut usize, copies: &mut usize, symbols: &mut Vec<usize>) -> Option<u64> {
-        *visits = visits.checked_sub(1)?;
+    let limit = 2 * effects::MAX_IMAGE_DRAWS + 1;
+    let mut nested = NestedStages { out, visits: limit, copies: limit, symbols: vec![] };
+    nested.pixels(art, left, MAX_DEPTH).unwrap_or(u64::MAX)
+}
+
+/// The work of one [`nested_stage_pixels`]. Its functions return `None` past a limit.
+struct NestedStages<'a> {
+    out: &'a Document,
+    /// How many objects it may still look at.
+    visits: usize,
+    /// How many objects placing symbols and expanding live objects may still make. It counts those that the
+    /// estimate leaves out too, such as those in a hidden group.
+    copies: usize,
+    /// The places of the symbols around the art that it looks at.
+    symbols: Vec<usize>,
+}
+
+impl NestedStages<'_> {
+    /// The pixels of the images in `art` and in its opacity mask.
+    fn pixels(&mut self, art: &Node, left: usize, depth: usize) -> Option<u64> {
+        self.visits = self.visits.checked_sub(1)?;
         if !art.visible || matches!(art.kind, NodeKind::Layer { template: true, .. }) {
             return Some(0);
         }
@@ -3380,65 +3429,99 @@ fn nested_stage_pixels(out: &Document, art: &Node, left: usize) -> u64 {
         let earlier = left.checked_sub(1)?;
         let mut pixels = 0u64;
         if let Some(mask) = art.extras().mask.as_ref().filter(|m| !m.disabled) {
-            pixels = visit(out, &mask.drawn_art(), left, depth, visits, copies, symbols)?;
+            pixels = self.pixels(&mask.drawn_art(), left, depth)?;
         }
-        let group = effects::placed_image_group(art);
-        if group.is_none()
-            && let Some((stage, _)) = vectorcraft_render::rasterize_stage(out, art).filter(|(_, maps)| maps.iter().any(|m| places(*m)))
+        if let Some(group) = effects::placed_image_group(art) {
+            return pixels.checked_add(self.members(&group, left, depth)?);
+        }
+        if let Some((stage, _)) = vectorcraft_render::rasterize_stage(self.out, art).filter(|(_, maps)| maps.iter().any(|m| places(*m)))
             && let Some(at) = stage.appearance.effects.iter().rposition(|e| e.visible && e.id == effects::RASTERIZE)
             && let [RasterFx::Rasterize(r)] = effects::raster_effects_of(&stage.appearance.effects[at..=at], stage.id.0)[..]
         {
             let mut source = effect_source(&stage);
             source.appearance.effects.truncate(at);
-            let inner = visit(out, &source, earlier, depth, visits, copies, symbols)?;
-            let own =
-                rasterize_pixels(out, &mut source, r).unwrap_or_else(|| effect_pixels(out, &stage, r.ppi.unwrap_or(out.raster_effects_ppi) / 72.0));
+            let inner = self.pixels(&source, earlier, depth)?;
+            let own = rasterize_pixels(self.out, &mut source, r)
+                .unwrap_or_else(|| effect_pixels(self.out, &stage, r.ppi.unwrap_or(self.out.raster_effects_ppi) / 72.0));
             return pixels.checked_add(inner)?.checked_add(own);
         }
-        let mut inner = 0u64;
-        for child in group.as_ref().unwrap_or(art).children().into_iter().flatten() {
-            inner = inner.checked_add(visit(out, child, left, depth, visits, copies, symbols)?)?;
-        }
-        if group.is_none() && effects::draws_members(art) {
-            // Each copy that its Transform effects make holds images of its own.
+        let inner = match &art.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                // The images in it have the size of the placed art.
+                let place = |out: &Document, source: &Arc<Node>, room: usize| {
+                    let shown = vectorcraft_render::instance_art(source, art);
+                    out.place_symbol_art_reserving(symbol, &shown, *xf, |pieces| pieces <= room as u64)
+                };
+                self.symbol(symbol, left, depth, place)?
+            }
+            NodeKind::Text(_) => self.type_art(art, left, depth)?,
+            _ => self.drawn_members(art, left, depth)?,
+        };
+        pixels.checked_add(inner)
+    }
+
+    /// The pixels of the images in the members of `group`.
+    fn members(&mut self, group: &Node, left: usize, depth: usize) -> Option<u64> {
+        group.children().into_iter().flatten().try_fold(0u64, |sum, child| sum.checked_add(self.pixels(child, left, depth)?))
+    }
+
+    /// [`Self::members`] as `art` draws them: in each copy that the Transform effects of a group make, and in
+    /// each object that a live object draws, at the size it has there.
+    fn drawn_members(&mut self, art: &Node, left: usize, depth: usize) -> Option<u64> {
+        let mut inner = self.members(art, left, depth)?;
+        if effects::draws_members(art) {
             inner = inner.checked_mul(effects::geometry_copies(&art.appearance.effects) as u64)?;
         }
-        if inner > 0 && group.is_none() && vectorcraft_doc::live::is_live(art) && effects::keeps_canvas_type(art) {
-            // Its members hold images: each object it draws makes them at the size it has.
-            let limit = (*visits).min(*copies);
-            let mut room = limit;
-            let (drawn, _) = effects::expanded_live_group_charged(Some(out), art, &mut room)?;
-            *copies = copies.checked_sub(limit.saturating_sub(room))?;
-            inner = 0;
-            for child in drawn.children().into_iter().flatten() {
-                inner = inner.checked_add(visit(out, child, left, depth, visits, copies, symbols)?)?;
-            }
+        if inner == 0 || !vectorcraft_doc::live::is_live(art) || !effects::keeps_canvas_type(art) {
+            return Some(inner);
         }
-        pixels = pixels.checked_add(inner)?;
-        if let NodeKind::SymbolInstance { symbol, xf } = &art.kind
-            && group.is_none()
-            && let Some(index) = out.symbols.iter().position(|s| s.name == *symbol)
-        {
-            let source = root_shown(&out.symbols.get(index)?.art);
-            let room = (*visits).min(*copies);
-            if symbols.contains(&index) || source.count_with_masks() > room {
-                return None;
-            }
-            // The images in it have the size of the placed art.
-            let shown = vectorcraft_render::instance_art(&source, art);
-            let placed = out.place_symbol_art_reserving(symbol, &shown, *xf, |pieces| pieces <= room as u64)?;
-            *copies = copies.checked_sub(placed.count_with_masks())?;
-            symbols.push(index);
-            let inner = visit(out, &placed, left, depth, visits, copies, symbols);
-            symbols.pop();
-            pixels = pixels.checked_add(inner?)?;
+        let limit = self.visits.min(self.copies);
+        let mut room = limit;
+        let (drawn, _) = effects::expanded_live_group_charged(Some(self.out), art, &mut room)?;
+        self.copies = self.copies.checked_sub(limit.saturating_sub(room))?;
+        self.members(&drawn, left, depth)
+    }
+
+    /// The pixels of the images in the frame or path of type `art` and in its inline graphics, at the size the
+    /// type places them.
+    fn type_art(&mut self, art: &Node, left: usize, depth: usize) -> Option<u64> {
+        let mut pixels = art.type_path_shape().map_or(Some(0), |frame| self.pixels(&frame, left, depth))?;
+        let NodeKind::Text(text) = &art.kind else { return Some(pixels) };
+        if effects::inline_symbols(art).next().is_none() {
+            return Some(pixels);
+        }
+        let out = self.out;
+        let text = out.inline_resolved(text);
+        for graphic in &vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).inlines {
+            let Some(shown) = text.runs.get(graphic.run).and_then(|run| run.inline.as_ref()) else { continue };
+            let placement = out.inline_placement(&shown.symbol, text.xf * graphic.xf);
+            let place = |_: &Document, source: &Arc<Node>, _: usize| {
+                let mut placed = Node::clone(source);
+                placement.place(&mut placed);
+                Some(placed)
+            };
+            pixels = pixels.checked_add(self.symbol(&shown.symbol, left, depth, place)?)?;
         }
         Some(pixels)
     }
 
-    let limit = 2 * effects::MAX_IMAGE_DRAWS + 1;
-    let (mut visits, mut copies) = (limit, limit);
-    visit(out, art, left, MAX_DEPTH, &mut visits, &mut copies, &mut Vec::new()).unwrap_or(u64::MAX)
+    /// The pixels of the images in the art of the symbol `name` where `place` puts it, given how many objects it
+    /// may make.
+    fn symbol(&mut self, name: &str, left: usize, depth: usize, place: impl FnOnce(&Document, &Arc<Node>, usize) -> Option<Node>) -> Option<u64> {
+        let out = self.out;
+        let Some(index) = out.symbols.iter().position(|s| s.name == name) else { return Some(0) };
+        let source = root_shown(&out.symbols.get(index)?.art);
+        let room = self.visits.min(self.copies);
+        if self.symbols.contains(&index) || source.count_with_masks() > room {
+            return None;
+        }
+        let placed = place(out, &source, room)?;
+        self.copies = self.copies.checked_sub(placed.count_with_masks())?;
+        self.symbols.push(index);
+        let pixels = self.pixels(&placed, left, depth);
+        self.symbols.pop();
+        pixels
+    }
 }
 
 /// The member of `group`, the images of `n` ([`effects::placed_image_group`]), whose image has nothing
@@ -3477,8 +3560,11 @@ fn without_art(mut n: Node) -> Node {
 }
 
 /// `v`, `n` without its raster effects, with the image of `n`, or the group of images its
-/// placements make, in place of its art. `None` when the image cannot be made.
+/// placements make, in place of its art. The image shows the knockout that `n` takes from the objects and the
+/// page around it ([`with_taken_knockout`]). `None` when the image cannot be made.
 fn staged_image(out: &mut Document, n: &Node, mut v: Node, report: &mut FlattenReport) -> Option<Node> {
+    let settled = with_taken_knockout(n, report.knocked_out);
+    let n = &*settled;
     let undecoded = vectorcraft_render::decode_failures();
     let image = raster_image_as(out, n, false, false, report.stored, None, Some(report))?;
     report.record_lost(n, undecoded);
@@ -3623,55 +3709,112 @@ fn placed_file_images(out: &mut Document, report: &mut FlattenReport, holds: imp
     made
 }
 
-/// The keys of the files reached from drawn layers, symbols, patterns, brush art and other placed files.
-/// Includes enabled opacity masks when `masks` is true.
+/// The keys of the files reached from drawn layers, symbols, patterns, other placed files and the art of the
+/// brushes that strokes in all of these draw with. Includes enabled opacity masks when `masks` is true.
 fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
-    // The root of a definition or mask can draw while hidden (`root`). So can everything in the keys of a
-    // blend (`stepped`): the steps show what the groups in the keys hold.
-    fn placed_in(n: &Node, root: bool, stepped: bool, masks: bool, keys: &mut Vec<String>) {
-        if !(root || stepped || hidden::written(n)) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
-            return;
-        }
-        if let NodeKind::PlacedDocument(p) = &n.kind {
-            keys.push(p.key.clone());
-        }
-        if let Some(m) = n.extras().mask.as_ref()
-            && masks
-            && !m.disabled
-        {
-            placed_in(&m.art, true, false, masks, keys);
-        }
-        let stepped = stepped || matches!(n.kind, NodeKind::Blend { .. });
-        for c in n.children().into_iter().flatten() {
-            placed_in(c, root && !n.visible, stepped, masks, keys);
-        }
-    }
-    let mut left = vec![];
+    let mut reached = ReachedFiles {
+        doc: d,
+        brushes: vectorcraft_brush::BrushLookup::default(),
+        masks,
+        files: vec![],
+        painting: vec![],
+        room: vectorcraft_doc::live::max_generated(),
+    };
     for n in &d.layers {
-        placed_in(n, false, false, masks, &mut left);
+        reached.add(n, false);
     }
     let _resources = WrittenHidden::in_resources();
     for n in d.patterns.iter().flat_map(|p| &p.art) {
-        placed_in(n, false, false, masks, &mut left);
+        reached.add(n, false);
     }
     for s in &d.symbols {
-        placed_in(&s.art, true, false, masks, &mut left);
+        reached.add(&s.art, true);
     }
-    let mounted = vectorcraft_brush::mounted_libraries(d).flat_map(|(_, brushes)| brushes.into_values());
-    for brush in vectorcraft_brush::library(d).into_iter().chain(mounted) {
-        for art in brush.art() {
-            placed_in(art, true, false, masks, &mut left);
+    let (mut found, mut painted) = (BTreeSet::new(), HashMap::new());
+    loop {
+        if let Some(brush) = reached.painting.pop() {
+            if painted.insert(Arc::as_ptr(&brush), brush.clone()).is_none() {
+                for art in brush.art() {
+                    reached.add(art, true);
+                }
+            }
+        } else if let Some(key) = reached.files.pop() {
+            if found.insert(key.clone())
+                && let Some(art) = d.placed_file_art(&key)
+            {
+                reached.add(&art, true);
+            }
+        } else {
+            return found;
         }
     }
-    let mut found = BTreeSet::new();
-    while let Some(key) = left.pop() {
-        if found.insert(key.clone())
-            && let Some(art) = d.placed_file_art(&key)
-        {
-            placed_in(&art, true, false, masks, &mut left);
+}
+
+/// The placed files and the brushes that [`drawn_files`] finds and still has to look into.
+struct ReachedFiles<'a> {
+    doc: &'a Document,
+    brushes: vectorcraft_brush::BrushLookup,
+    /// Whether enabled opacity masks draw.
+    masks: bool,
+    /// The keys of the files.
+    files: Vec<String>,
+    /// The brushes that strokes draw with.
+    painting: Vec<Arc<vectorcraft_brush::Brush>>,
+    /// How many objects the steps of blends can still hold.
+    room: usize,
+}
+
+impl ReachedFiles<'_> {
+    /// Add what `n` draws. The `root` of a definition or of an opacity mask draws while it is hidden.
+    fn add(&mut self, n: &Node, root: bool) {
+        if !(root || hidden::written(n)) || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+            return;
+        }
+        self.add_own(n);
+        if let Some(m) = n.extras().mask.as_ref().filter(|m| self.masks && !m.disabled) {
+            self.add(&m.art, true);
+        }
+        for c in n.children().into_iter().flatten() {
+            self.add(c, false);
+        }
+        if let NodeKind::Blend { children: keys, spec } = &n.kind {
+            self.add_steps(keys, spec);
         }
     }
-    found
+
+    /// Add the file that `n` itself places and the brushes of its visible strokes.
+    fn add_own(&mut self, n: &Node) {
+        if let NodeKind::PlacedDocument(p) = &n.kind {
+            self.files.push(p.key.clone());
+        }
+        for stroke in vectorcraft_doc::placed_document::brushed_strokes(n).filter(|s| s.visible) {
+            self.painting.extend(self.brushes.stroke(self.doc, stroke));
+        }
+    }
+
+    /// Add what the steps between `keys` draw of the hidden objects in them. Without room for the steps,
+    /// everything in the keys counts.
+    fn add_steps(&mut self, keys: &[Arc<Node>], spec: &vectorcraft_doc::live::BlendSpec) {
+        // Checked first: the steps are copies.
+        let mut listed = false;
+        for key in keys {
+            vectorcraft_doc::swatches::walk_with_masks(key, &mut |n| {
+                listed |= matches!(n.kind, NodeKind::PlacedDocument(_)) || vectorcraft_doc::placed_document::brushed_strokes(n).next().is_some();
+            });
+        }
+        let refused = listed
+            && vectorcraft_doc::blend::any_blend_step_from_hidden(keys, spec, |step| {
+                let Some(room) = self.room.checked_sub(step.count_with_masks()) else { return true };
+                self.room = room;
+                self.add(&step, false);
+                false
+            });
+        if refused {
+            for key in keys {
+                vectorcraft_doc::swatches::walk_with_masks(key, &mut |n| self.add_own(n));
+            }
+        }
+    }
 }
 
 /// [`staged`] for the art of a symbol. Effects in a symbol apply to the art of each instance, at its
@@ -3758,7 +3901,8 @@ type Prepare = fn(&mut Document, &Node, &mut FlattenReport) -> Option<Node>;
 /// tiles with what `tile` makes of it; `true` when any changed. All of it is made while `out` still
 /// has the definitions as they were, and only then replaced: an image of one definition shows the
 /// live art of the symbols in it, whatever the order of the definitions, and counts the images they
-/// place. Definitions that opacity masks draw are made as [`FlattenReport::in_definition`] says.
+/// place. The root of a symbol's art is drawn whatever its own visibility ([`root_shown`]), that of a symbol
+/// of a placed file too. Definitions that opacity masks draw are made as [`FlattenReport::in_definition`] says.
 /// `masks`: the tiles of the patterns that the art with its new symbols does not paint with keep
 /// their geometry effects live ([`FlattenReport::keeps_live`]), and whether opacity masks paint.
 /// The live art of symbols that staged objects show ([`symbols::live_art`]) is added here, and stays as it is.
@@ -3788,7 +3932,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     let _resources = WrittenHidden::in_resources();
     let (mut symbol_names, mut pattern_names) = (HashSet::new(), HashSet::new());
     let symbols: Vec<(String, Arc<Node>, bool)> =
-        out.symbols.iter().map(|s| (s.name.clone(), s.art.clone(), symbol_names.insert(s.name.clone()))).collect();
+        out.symbols.iter().map(|s| (s.name.clone(), root_shown(&s.art), symbol_names.insert(s.name.clone()))).collect();
     let mut tiles: Vec<(String, Arc<Node>, bool)> = vec![];
     for pattern in &out.patterns {
         let first = pattern_names.insert(pattern.name.clone());
@@ -4278,7 +4422,7 @@ fn keep_written_reductions(
 
 /// [`keep_written_reductions`] for a file that shows what `shown` keeps of `doc` and of `written`.
 fn keep_shown_reductions(report: &mut FlattenReport, doc: &Document, written: &Document, shown: impl Fn(&Document) -> Document) {
-    use super::fileio::{drawn_definitions, drawn_ids, ids_with_masks};
+    use super::fileio::{UndrawnInDefinitions, drawn_definitions, drawn_ids, ids_with_masks};
 
     let (before, after) = (OnceCell::new(), OnceCell::new());
     let art_before = || {
@@ -4294,9 +4438,12 @@ fn keep_shown_reductions(report: &mut FlattenReport, doc: &Document, written: &D
     let shown_ids = || &drawn_ids(art_before()) | &drawn_ids(art_after());
     let drawn_before = || used_before.get_or_init(|| drawn_definitions(art_before()));
     let drawn_after = || used_after.get_or_init(|| drawn_definitions(art_after()));
+    let undrawn = UndrawnInDefinitions::default();
     let shows = |id: NodeId, definition: Option<&report::Definition>| match definition {
-        Some(made) if made.staged => drawn_before().0.contains(&made.key),
-        Some(made) => drawn_after().0.contains(&made.key),
+        Some(made) => {
+            let used = if made.staged { drawn_before() } else { drawn_after() };
+            used.0.contains(&made.key) && undrawn.draws(art_before(), &made.key, id)
+        }
         None => !in_layers.get_or_init(|| ids_with_masks(doc)).contains(&id) || on_pages.get_or_init(shown_ids).contains(&id),
     };
     report.keep_reductions(shows, |file| drawn_before().1.contains(file) || drawn_after().1.contains(file));
@@ -4316,11 +4463,13 @@ fn keep_written_losses(
         // pages. The pages write the objects within 1 pt of their area.
         let hidden = pdf_hidden_artwork(doc, opts)?;
         let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
-        if !super::fileio::writes_blend_loss(written, &shown, hidden, &report.blends_lost) {
+        // The pages leave out template layers and, by the settings, those that do not print.
+        let paged = super::fileio::pdf::pdf_art(written, &opts.settings);
+        if !super::fileio::writes_blend_loss(&paged, &shown, hidden, &report.blends_lost) {
             report.blends_lost.clear();
         }
         // The writer puts spot inks into process colors in a PDF/A file, and tells of it.
-        if opts.settings.standard == vectorcraft_pdf::Standard::PdfA2b || !writes_ink_mix(written, &shown, hidden, &report.inks_mixed) {
+        if opts.settings.standard == vectorcraft_pdf::Standard::PdfA2b || !writes_ink_mix(&paged, &shown, hidden, &report.inks_mixed) {
             report.inks_mixed.clear();
         }
     }
@@ -4907,18 +5056,40 @@ mod tests {
         placed.visible = false;
         placed.id = d.alloc_id();
         let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
-        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed.clone(), true)));
         let masked_id = masked.id;
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
         assert!(draws(&d, true));
         assert!(!draws(&d, false), "a format without masks draws none");
         d.node_mut(masked_id).unwrap().extras_mut().mask.as_mut().unwrap().disabled = true;
         assert!(!draws(&d, true));
+
+        for visible in [false, true] {
+            placed.visible = visible;
+            let mut root = Node::group(d.alloc_id(), vec![std::sync::Arc::new(placed.clone())]);
+            root.visible = false;
+            d.node_mut(masked_id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(root, true)));
+            assert_eq!(draws(&d, true), visible, "a file in the hidden root group of a mask, itself visible: {visible}");
+        }
+    }
+
+    /// A symbol of a placed file whose art has a hidden root gets its image: every instance draws that root.
+    #[test]
+    fn a_placed_files_symbol_with_a_hidden_root_gets_its_image() {
+        let (mut file, mut turned) = turned_square();
+        turned.visible = false;
+        file.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Turned".into(), art: std::sync::Arc::new(turned) });
+        let instance = instance_of(&mut file, "Turned");
+        let (d, _) = placing("engine-hidden-symbol-root", 149, file, vec![instance]);
+        let flat = super::flatten_raster_effects(&d).unwrap();
+        let made: Vec<_> = flat.symbols.iter().map(|s| images_and_effects(&s.art)).collect();
+        assert_eq!(made, [(1, vec![])]);
     }
 
     /// The steps of a blend show a placed file that is hidden in a group of the blend's keys, so the file
-    /// gets its images. An opacity mask in the keys draws only what it shows, and without the blend the
-    /// file does not draw.
+    /// gets its images. The file does not draw without the blend, in a blend with one key, which makes no
+    /// steps, or beside a key of another kind, where each step is a copy of a key. An opacity mask in the keys
+    /// draws only what it shows.
     #[test]
     fn a_file_hidden_in_the_groups_of_blend_keys_draws_in_the_steps() {
         use std::sync::Arc;
@@ -4943,7 +5114,15 @@ mod tests {
             group(&mut d, masked)
         };
         let [plain, masked] = [false, true].map(|in_mask| [group_of(&placed, in_mask), group_of(&placed, in_mask)]);
-        for (keys, blended, draws) in [(&plain, true, true), (&plain, false, false), (&masked, true, false)] {
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+        let beside_path = [plain[0].clone(), square];
+        for (case, keys, blended, draws) in [
+            ("two groups", &plain[..], true, true),
+            ("two groups without a blend", &plain[..], false, false),
+            ("one group", &plain[..1], true, false),
+            ("a group and a path", &beside_path[..], true, false),
+            ("two groups with masks", &masked[..], true, false),
+        ] {
             let mut doc = d.clone();
             let children: Vec<_> = keys.iter().cloned().map(Arc::new).collect();
             let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..BlendSpec::default() });
@@ -4951,10 +5130,12 @@ mod tests {
             let art = if blended { Node::new(id, NodeKind::Blend { children, spec }) } else { Node::group(id, children) };
             doc.insert(Some(doc.layers[0].id), 0, art).unwrap();
             let found = super::drawn_files(&doc.with_placed_art(), true).contains(key);
-            assert_eq!(found, draws, "in a blend: {blended}, in a mask: {}", std::ptr::eq(keys, &masked));
+            assert_eq!(found, draws, "{case}");
         }
     }
 
+    /// The art of a brush reaches the file placed in it when a visible stroke draws with the brush, also in a
+    /// placed file. A brush that no stroke draws with reaches nothing.
     #[test]
     fn a_visible_brush_reaches_a_file_also_placed_on_a_hidden_layer() {
         use craft_geom::{Rect, shapes};
@@ -4975,11 +5156,12 @@ mod tests {
         vectorcraft_brush::store(&mut d, &[brush]);
         let stroke = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), appearance);
         let visible = d.add_layer(Some("Visible"));
-        d.insert(Some(visible), 0, stroke).unwrap();
+        let stroke = d.insert(Some(visible), 0, stroke).unwrap();
 
-        {
+        for shown in [false, true] {
+            d.node_mut(stroke).unwrap().appearance.stroke_mut().unwrap().visible = shown;
             let scoped = vectorcraft_brush::with_placed_brushes(&d);
-            assert!(super::drawn_files(&scoped.with_placed_art(), true).contains(key));
+            assert_eq!(super::drawn_files(&scoped.with_placed_art(), true).contains(key), shown, "the stroke shows: {shown}");
         }
 
         // The brush of a placed file reaches a file placed in that one.
@@ -6262,15 +6444,107 @@ mod tests {
             let mut report = super::FlattenReport::new(super::Which::All, &doc);
             report.symbols = super::StagedSymbols::of(&doc, &Default::default());
             report.live_raster.images = room;
+            let room_for_copies = report.placements_left;
             let staged = super::staged(&mut doc, &repeat, &mut report);
             assert_eq!(staged.is_some(), moved, "moved: {moved}, room for {room} images");
             assert_eq!(report.checkpoint(), (0, 0, usize::from(!moved)), "moved: {moved}, room for {room} images");
-            assert_eq!(report.live_raster.images, room, "moved: {moved}: the images of a repeat that stays are free again");
+            let left = (report.live_raster.images, report.placements_left);
+            assert_eq!(left, (room, room_for_copies), "moved: {moved}: the images of a repeat that stays are free again");
             let repeat = staged.unwrap_or(repeat);
             let NodeKind::SymbolInstance { symbol, .. } = &repeat.children().unwrap()[0].children().unwrap()[0].kind else {
                 panic!("the instance stays")
             };
             assert_eq!(report.symbols.is_live_art(symbol), moved, "moved: {moved}");
+        }
+    }
+
+    /// A grid repeat of `members` with two cells side by side.
+    fn two_cells(doc: &mut vectorcraft_doc::Document, members: Vec<vectorcraft_doc::Node>) -> vectorcraft_doc::Node {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+        let mut grid = RepeatSpec::grid(members.into_iter().map(std::sync::Arc::new).collect(), 40.0, 40.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+        (*rows, *cols) = (1, 2);
+        vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::Repeat(grid))
+    }
+
+    /// A repeat of an image that a Transform effect moves and of a group that reshapes the image in a symbol keeps
+    /// the cells alike: there is room for the images of both in every cell, or only the moved images are made.
+    #[test]
+    fn the_cells_of_a_repeat_get_the_same_images_when_there_is_no_room_for_all() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        // A hidden repeat in the cells takes no image, so it changes nothing.
+        for (room, each, refused, left, beside_hidden) in
+            [(4, 2, false, 0, false), (3, 1, true, 1, false), (3, 1, true, 1, true), (2, 1, true, 0, false)]
+        {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
+            let instance = instance_of(&mut doc, "S");
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+            group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            let hidden = beside_hidden.then(|| {
+                let mut nested = two_cells(&mut doc, vec![turned.clone()]);
+                nested.visible = false;
+                nested
+            });
+            let repeat = two_cells(&mut doc, [turned, group].into_iter().chain(hidden).collect());
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.images = room;
+            let staged = super::staged(&mut doc, &repeat, &mut report).unwrap();
+            let case = format!("room for {room} images, a hidden repeat in the cells: {beside_hidden}");
+            let images: Vec<usize> = staged.children().unwrap().iter().filter(|n| n.visible).map(|n| images_and_effects(n).0).collect();
+            assert!(matches!(images[..], [a, b, c, d] if (a, b) == (c, d) && a + b == each), "{case}: {images:?}");
+            assert_eq!((report.checkpoint().2 > 0, report.live_raster.images), (refused, left), "{case}");
+        }
+    }
+
+    /// Offset Path on a symbol instance in a repeat reshapes the live art of the symbol in every cell. That takes
+    /// no image, so a repeat without room for images gets it too.
+    #[test]
+    fn a_repeat_reshapes_its_instances_without_room_for_images() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+        let mut instance = instance_of(&mut doc, "S");
+        instance.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+        let repeat = two_cells(&mut doc, vec![instance]);
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+        report.live_raster.images = 0;
+        let staged = super::staged(&mut doc, &repeat, &mut report).unwrap();
+        let live = staged.children().unwrap().iter().map(|cell| match &cell.kind {
+            NodeKind::SymbolInstance { symbol, .. } => report.symbols.is_live_art(symbol),
+            _ => false,
+        });
+        assert_eq!(live.collect::<Vec<_>>(), [true, true]);
+        assert_eq!(report.checkpoint(), (0, 0, 0));
+    }
+
+    /// A hidden member of a repeat takes no image, so without room for images the repeat is not reported as one
+    /// that lost the image of a member.
+    #[test]
+    fn a_repeat_without_room_for_images_loses_none_that_it_does_not_draw() {
+        use vectorcraft_doc::{Appearance, Node};
+
+        for hidden in [true, false] {
+            let (mut doc, mut turned) = turned_square();
+            turned.visible = !hidden;
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(40.0, 10.0, 60.0, 30.0));
+            let plain = Node::path(doc.alloc_id(), square, Appearance::default_art());
+            let repeat = two_cells(&mut doc, vec![turned, plain]);
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.live_raster.images = 0;
+            super::staged(&mut doc, &repeat, &mut report);
+            let left_out = !report.members_left.stripped.is_empty();
+            assert_eq!((report.checkpoint().2, left_out), (usize::from(!hidden), !hidden), "the member is hidden: {hidden}");
         }
     }
 
@@ -6683,6 +6957,83 @@ mod tests {
 
         let pixels = [turned, twice, repeat, copied].map(|n| super::nested_stage_pixels(&doc, &n, 2));
         assert_eq!(pixels, [400, 1600, 2400, 1200]);
+    }
+
+    /// The image in an inline graphic of type counts at the size that the type gives the graphic, and the image of
+    /// the frame of area type counts too, in a symbol instance at the size of the instance.
+    #[test]
+    fn nested_images_in_type_count() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, CharStyle, Node, Symbol, TextKind, TextObject};
+
+        let (mut doc, mut turned) = turned_square();
+        turned.appearance.effects[0].params = json!({"useDocumentResolution": false, "resolution": 72, "addAround": 0});
+        let mut frame_paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        frame_paint.effects.clone_from(&turned.appearance.effects);
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+
+        let text = type_showing(&mut doc, "S");
+        let NodeKind::Text(line) = &text.kind else { panic!("type") };
+        let graphic = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(line)).inlines[0].xf;
+        let mut placed = Node::clone(&doc.symbols[0].art);
+        doc.inline_placement("S", line.xf * graphic).place(&mut placed);
+        let [inline, alone] = [&text, &placed].map(|n| super::nested_stage_pixels(&doc, n, 2));
+        assert!(alone > 0);
+        assert_eq!(inline, alone);
+
+        let mut framed = TextObject::point(craft_geom::Point::ZERO, "A", CharStyle::default());
+        framed.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(10.0, 10.0, 30.0, 30.0)) };
+        framed.type_path_paint = Some(Box::new(frame_paint));
+        let framed = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(framed)));
+        doc.symbols.push(Symbol { dynamic: false, name: "Framed".into(), art: Arc::new(framed.clone()) });
+        let mut twice = instance_of(&mut doc, "Framed");
+        twice.kind = NodeKind::SymbolInstance { symbol: "Framed".into(), xf: craft_geom::Affine::scale(2.0) };
+        let pixels = [framed, twice].map(|n| super::nested_stage_pixels(&doc, &n, 2));
+        assert_eq!(pixels, [400, 1600]);
+    }
+
+    /// The image that a Transform effect turns shows a group on a knockout page as the page does: its translucent
+    /// members do not show each other, unless the group sets its own knockout to off.
+    #[test]
+    fn a_turned_image_of_a_group_shows_the_knockout_of_the_page() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, Knockout, Node};
+
+        for (page, own, shows_through) in
+            [(false, Knockout::Neutral, true), (true, Knockout::Neutral, false), (true, Knockout::Off, true), (false, Knockout::On, false)]
+        {
+            let mut doc = Document::new(100.0, 100.0);
+            (doc.color_mode, doc.page_knockout) = (ColorMode::Rgb, page);
+            let mut half = |x: f64, color: Color| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 10.0, x + 40.0, 50.0));
+                let mut n = Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+                n.opacity = 0.5;
+                Arc::new(n)
+            };
+            let members = vec![half(10.0, Color::rgb(1.0, 0.0, 0.0)), half(30.0, Color::rgb(0.0, 0.0, 1.0))];
+            let mut group = Node::group(doc.alloc_id(), members);
+            group.knockout = own;
+            let rasterize = json!({"useDocumentResolution": false, "resolution": 72, "addAround": 0, "background": "transparent"});
+            group.appearance.effects = vec![
+                Effect { id: "rasterize".into(), params: rasterize, visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true },
+            ];
+            doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            let staged = super::staged_document(&doc, &mut report).unwrap();
+            let mut reds = vec![];
+            staged.layers[0].walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    let (w, h, pixels) = staged.image_blob(im).unwrap().rgba().unwrap();
+                    // Where the blue square lies over the red one.
+                    reds.push(pixels[((h / 2 * w + w / 2) * 4) as usize]);
+                }
+            });
+            assert!(matches!(reds[..], [red] if (red > 40) == shows_through), "page {page}, own {own:?}: {reds:?}");
+        }
     }
 
     /// Each instance of a symbol, and each cell of a repeat, counts all objects in its art against the work

@@ -11,12 +11,12 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::swatches::{node_paints, node_paints_mut};
-use vectorcraft_doc::{Document, ImageBlob, Node};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId};
 use vectorcraft_render::DecodeFailures;
 
 use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
-use crate::cmd::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, shown_art};
+use crate::cmd::fileio::{HiddenArtwork, UndrawnInDefinitions, drawn_definitions, drawn_ids, shown_art};
 use crate::cmd::fonts::{PrintedImage, PrintedObjects, SharedArt, exported_art, image_holds_members};
 
 /// The images left out while the raster effects of the document were rendered, those that
@@ -99,16 +99,22 @@ impl LostImages {
     /// The warnings about the images that a size limit made coarser than they were asked for, one for
     /// each of the written `objects` of `doc`. An image made for a symbol instance that has raster effects
     /// of its own counts with the instance. An object in a symbol or pattern counts when `draws` says that
-    /// the written art uses the symbol (`false`) or pattern (`true`) with that name. It is also told whether
-    /// staging made the image, which can be drawn into another image. An object of a placed file counts when
-    /// that file's own objects with its id print, and a piece of no object when any of the file does.
-    pub fn resolution_warnings(&self, doc: &Document, objects: &PrintedObjects, draws: impl Fn(bool, &(bool, String)) -> bool) -> Vec<String> {
+    /// the written art uses the symbol (`false`) or pattern (`true`) with that name and draws the object in it.
+    /// It is also told whether staging made the image, which can be drawn into another image. An object of a
+    /// placed file counts when that file's own objects with its id print, and a piece of no object when any of
+    /// the file does.
+    pub fn resolution_warnings(
+        &self,
+        doc: &Document,
+        objects: &PrintedObjects,
+        draws: impl Fn(bool, &(bool, String), NodeId) -> bool,
+    ) -> Vec<String> {
         let first_new_id = doc.peek_next_id();
         let written = |r: &&Reduction| {
-            if let Some(made) = r.definition.as_ref().filter(|_| r.file.is_none()) {
-                return draws(made.staged, &made.key);
-            }
             let id = r.instance.unwrap_or(r.id);
+            if let Some(made) = r.definition.as_ref().filter(|_| r.file.is_none()) {
+                return draws(made.staged, &made.key, id);
+            }
             match &r.file {
                 Some(file) => {
                     let in_file = objects.in_files.get(file).is_some_and(|ids| ids.contains(&id));
@@ -155,17 +161,20 @@ impl LostImages {
         };
         let after = art(&prepared.without_template_layers());
         objects.ids.extend(drawn_ids(&after));
-        let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
-        let draws = |staged: bool, key: &(bool, String)| {
+        let (before, used_before, used_after) = (OnceCell::new(), OnceCell::new(), OnceCell::new());
+        let art_before = || before.get_or_init(|| art(&mounted));
+        let undrawn = UndrawnInDefinitions::default();
+        let draws = |staged: bool, key: &(bool, String), id: NodeId| {
             if self.omit_pattern_tiles && key.0 {
-                return written.raster_patterns.contains(&key.1);
+                // The art before the export has no tiles here, so they are looked up in the document.
+                return written.raster_patterns.contains(&key.1) && undrawn.draws(&mounted, key, id);
             }
             let used = if staged {
-                used_before.get_or_init(|| drawn_definitions(&art(&mounted)).0)
+                used_before.get_or_init(|| drawn_definitions(art_before()).0)
             } else {
                 used_after.get_or_init(|| drawn_definitions(&after).0)
             };
-            used.contains(key)
+            used.contains(key) && undrawn.draws(art_before(), key, id)
         };
         // Each is of another object, also where files with one name give two of them the same text.
         warnings.extend(self.resolution_warnings(doc, &objects, draws));

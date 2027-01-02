@@ -1872,21 +1872,30 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
             assert_eq!(glow_loses_blend(d, mesh, mode, in_group), warned, "a mesh point at {opacity}, {mode} glow, in a group {in_group}");
         }
-        // Whether the letter is filled, what follows it with a stroke and no fill, the leader of the
-        // tab stop, and the glow.
-        for (filled, after, leader, mode, warned) in [
-            (true, "", "", "multiply", false),
-            (true, " \n", "", "multiply", false),
-            (true, "\t", "", "multiply", false),
-            (true, "\t", ". ", "multiply", true),
-            (true, " \n", ". ", "multiply", false),
-            (true, "H", "", "multiply", true),
-            (false, "", "", "multiply", true),
-            (false, "", "", "normal", false),
+        // Whether the letter is filled, what follows it with a stroke and no fill, the leaders of the
+        // tab stop after the letter and of the one after that, and the glow.
+        for (filled, after, leaders, mode, warned) in [
+            (true, "", ["", ""], "multiply", false),
+            (true, " \n", ["", ""], "multiply", false),
+            (true, "\t", ["", ""], "multiply", false),
+            (true, "\t", [". ", ""], "multiply", true),
+            (true, "\t", ["", ". "], "multiply", false),
+            (true, "\t\t", ["", ". "], "multiply", true),
+            (true, " \n", [". ", ""], "multiply", false),
+            (true, "H", ["", ""], "multiply", true),
+            (false, "", ["", ""], "multiply", true),
+            (false, "", ["", ""], "normal", false),
         ] {
             let (d, mut n) = over_blue_square(true);
             let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
+            let stop = |(position, leader): (f64, &str)| vectorcraft_doc::TabStop {
+                position,
+                align: Default::default(),
+                leader: leader.into(),
+                align_on: '.',
+            };
+            // The letter is less than 130 pt wide, which leaves room for the leader of each stop.
+            t.para.tabs = [250.0, 500.0].into_iter().zip(leaders).map(stop).collect();
             let style = &mut t.runs[0].style;
             (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
             let stroked = style.clone();
@@ -1896,7 +1905,7 @@ fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() 
             if !after.is_empty() {
                 t.runs.push(vectorcraft_doc::TextRun::new(after, stroked));
             }
-            let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
+            let what = format!("filled type {filled}, stroked {after:?} after it, leaders {leaders:?}, {mode} glow, in a group {in_group}");
             assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
         }
     }
@@ -2167,6 +2176,32 @@ fn pdf_warns_of_lost_blend_modes_only_on_the_artboards_that_show_them() {
             export_pdf_with_report(&d, &opts).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
         });
         assert_eq!(warned, shown, "{what}: {own:?}");
+    }
+}
+
+/// The export says that images lose a blend mode on a layer that does not print only when the file holds
+/// such layers.
+#[test]
+fn pdf_warns_of_a_lost_blend_mode_on_a_non_printing_layer_only_when_it_writes_the_layer() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for (prints, include, warned) in [(true, false, true), (false, false, false), (false, true, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let beside = rect(&mut d, Rect::new(150.0, 150.0, 170.0, 170.0), Color::BLACK);
+        add(&mut d, beside);
+        let mut n = rect(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), Color::rgb(0.2, 0.4, 0.9));
+        n.appearance.effects = vec![blur(), multiply.clone()];
+        let notes = d.add_layer(Some("Notes"));
+        d.insert(Some(notes), 0, n).unwrap();
+        let NodeKind::Layer { printable, .. } = &mut d.node_mut(notes).unwrap().kind else { panic!("a layer") };
+        *printable = prints;
+
+        let mut opts = vectorcraft_pdf::PdfOptions::default();
+        opts.settings.include_non_printing = include;
+        let pdf = export_pdf_with_report(&d, &opts).unwrap();
+        let what = format!("the layer prints {prints}, layers that do not print are written {include}");
+        assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), warned, "{what}: {:?}", pdf.warnings);
     }
 }
 
