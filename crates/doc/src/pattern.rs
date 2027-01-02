@@ -2879,6 +2879,15 @@ pub(crate) fn holds_repeat(node: &Node) -> bool {
     matches!(node.kind, NodeKind::Repeat(_)) || node.children().into_iter().flatten().any(|child| holds_repeat(child))
 }
 
+/// Whether a Repeat in `node` can turn or flip a Repeat that it draws ([`RepeatSpec::turns_nested_repeats`]),
+/// symbols aside. With `turned`, `node` itself is drawn turned or flipped, and any Repeat in it counts.
+pub(crate) fn turns_repeats(node: &Node, turned: bool) -> bool {
+    match &node.kind {
+        NodeKind::Repeat(r) => turned || r.repeated().iter().any(|c| turns_repeats(c, r.may_turn_sources())),
+        _ => node.children().into_iter().flatten().any(|c| turns_repeats(c, turned)),
+    }
+}
+
 /// Whether `node` holds Repeats, or symbol instances, whose art can hold them.
 fn may_hold_repeat(node: &Node) -> bool {
     matches!(node.kind, NodeKind::Repeat(_) | NodeKind::SymbolInstance { .. })
@@ -3432,12 +3441,17 @@ impl RepeatSpec {
     /// lays its own copies out again ([`turned_grid_excess`]), past the placed box of the source.
     /// Any Repeat in the sources of a Template counts.
     pub(crate) fn turns_nested_repeats(&self, symbols: &SymbolBoxes<'_>) -> bool {
-        let turned = match &self.kind {
+        let turned = self.may_turn_sources();
+        self.repeated().iter().any(|n| symbols.turns_repeats(n, turned))
+    }
+
+    /// Whether a copy of this Repeat can turn or flip its sources, as those of any Template count to do.
+    fn may_turn_sources(&self) -> bool {
+        match &self.kind {
             RepeatKind::Grid { flip_rows, flip_cols, .. } => *flip_rows || *flip_cols,
             RepeatKind::Mirror { .. } | RepeatKind::Radial { .. } => true,
             RepeatKind::Repeater(grid) => self.template_layout() || !Placing::of_copies(grid, 1.0).keeps_layout(),
-        };
-        self.repeated().iter().any(|n| symbols.turns_repeats(n, turned))
+        }
     }
 
     /// How far the paint of the sources reaches past the copies in the frame `to_frame`.

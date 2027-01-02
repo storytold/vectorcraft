@@ -1882,8 +1882,22 @@ mod tests {
         let crate::RepeatKind::Grid { rows, cols, .. } = &mut moving.kind else { panic!("expected a grid") };
         (*rows, *cols) = (1, 2);
         let moving = Node::new(NodeId(42), NodeKind::Repeat(moving));
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(mirror.clone())],
+            kind: Box::new(crate::EnvelopeKind::top_object(craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 200.0, 50.0)))),
+            fidelity: 50.0,
+            editing: false,
+            options: crate::live::EnvelopeOptions::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let envelope = Node::new(NodeId(42), envelope);
         let d = with_symbols(Document::new(300.0, 300.0), vec![("Row", row)]);
+        for (x, art, shows) in [(241.0, &mirror, true), (241.0, &moving, false)] {
+            assert_eq!(clipped(50, x, art.clone()).shows_image_in(None).shows, shows, "without a document: {:?}", art.kind);
+        }
         for (what, art, x, shows) in [
+            ("an envelope of a flipped copy", envelope.clone(), 241.0, true),
+            ("an envelope of a flipped copy in two clips that do not meet", clipped(60, 100.0, envelope), 241.0, false),
             ("a flipped copy", mirror.clone(), 241.0, true),
             ("past a flipped copy", mirror.clone(), 280.0, false),
             ("past a copy that moves", moving, 241.0, false),
@@ -1893,7 +1907,6 @@ mod tests {
         ] {
             assert_eq!(clipped(50, x, art).shows_image_in(Some(&d)).shows, shows, "{what}");
         }
-        assert!(clipped(50, 241.0, mirror).shows_image_in(None).shows, "a flipped copy, without a document");
     }
 
     /// The search for an image counts the objects of a clipping path toward its limit at each place: art

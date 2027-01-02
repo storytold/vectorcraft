@@ -156,17 +156,20 @@ pub(super) fn has_visible_effects(n: &Node) -> bool {
 /// Can a Repeat that the live object `n` draws at `place` lay its copies out again into `clip`, past the box
 /// of `n`? One lays them out again when a copy in `n` or `place` turns, flips or stretches it, and `n` is
 /// then measured as it is placed. An envelope around such a Repeat can draw it past its own shape, so it
-/// counts wherever `clip` is. So does, without `place`, any Repeat among the objects that `n` holds.
+/// counts wherever `clip` is, unless `clip` is empty. So does such a Repeat without `place`. `n` holds no
+/// symbol instances.
 fn lays_out_copies_into(n: &Node, place: Option<Place<'_>>, clip: Rect) -> bool {
     fn bends_repeat(n: &Node) -> bool {
         let bends = matches!(n.kind, NodeKind::Envelope { .. }) && crate::pattern::holds_repeat(n);
         bends || n.children().into_iter().flatten().any(|c| bends_repeat(c))
     }
-    let Some(place) = place else {
-        return n.children().into_iter().flatten().any(|c| crate::pattern::holds_repeat(c));
-    };
+    if clip.area() <= 0.0 {
+        return false;
+    }
+    let turned = crate::pattern::turns_repeats(n, false);
+    let Some(place) = place else { return turned };
     let boxes = place.symbols.symbol_boxes();
-    if !boxes.turns_repeats(n, false) && !boxes.lays_out_repeats_again(n, place.xf) {
+    if !turned && !boxes.lays_out_repeats_again(n, place.xf) {
         return false;
     }
     if bends_repeat(n) {
