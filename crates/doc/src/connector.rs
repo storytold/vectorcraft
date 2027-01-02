@@ -344,7 +344,7 @@ impl Node {
     /// that is fitted to them stays fitted.
     fn move_path_ends(&mut self, moves: &HashMap<NodeId, [Vec2; 2]>) {
         if let Some(&[start, end]) = moves.get(&self.id) {
-            let before = self.geometric_bounds();
+            let before = if self.appearance.has_positioned_gradient() { self.geometric_bounds() } else { None };
             if let Some(part) = self.path_data_mut().and_then(|path| path.subpaths.first_mut()) {
                 let last = part.anchors.len().saturating_sub(1);
                 for (i, a) in part.anchors.iter_mut().enumerate() {
@@ -352,7 +352,9 @@ impl Node {
                     (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
                 }
             }
-            if let Some((from, to)) = before.zip(self.geometric_bounds()) {
+            if let Some(from) = before
+                && let Some(to) = self.geometric_bounds()
+            {
                 self.appearance.refit_gradients(from, to);
             }
         }
@@ -734,7 +736,7 @@ mod tests {
             let mut expected = anchors.clone();
             let mut glow = GradientPaint::new(Gradient { kind: GradientKind::Radial, ..Gradient::default() });
             glow.geom = Some(fit(wire));
-            wire.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(glow)), WEIGHT);
+            wire.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(glow)), WEIGHT).into();
             for (a, by) in expected.iter_mut().zip(want) {
                 (a.p, a.h_in, a.h_out) = (a.p + by, a.h_in + by, a.h_out + by);
             }
