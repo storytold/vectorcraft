@@ -15343,7 +15343,9 @@ leaves out a graphic that builds no solid, such as one with an image in its art,
 type builds from the letters alone. `text.insertInline`, `effect.apply`, `effect.setParams` and `effect.expandAppearance`
 then give the reason in `warning`, and `assets.export3D` gives it in `warnings`. When several objects around the type have
 3D effects, the outermost one whose solids can be built draws the type and decides. `text.insertInline` warns about the
-inserted graphic alone, in the frame that shows it after the insertion.
+inserted graphic alone, in the frame that shows it after the insertion. For a symbol instance that it makes an image of,
+`effect.expandAppearance` warns only about the type that the instance draws, so hidden type in the art of the symbol gives
+no warning unless the steps of a blend show it.
 
 ## Flatten Transparency
 
