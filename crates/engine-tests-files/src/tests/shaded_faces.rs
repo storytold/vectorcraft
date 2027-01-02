@@ -839,13 +839,14 @@ fn an_export_tells_of_the_shaded_faces_in_a_group_where_its_effect_draws_them() 
 }
 
 /// A clipping path that hides a 3D object in a group with an effect hides its reason too, also where a Transform effect
-/// moves both.
+/// moves both, and where the shadow of the hidden object would fall inside the clipping path.
 #[test]
 fn an_export_does_not_tell_of_shaded_faces_that_a_clip_group_with_an_effect_hides() {
     for (side, want) in [(60.0, [0, 0]), (180.0, [1, 0])] {
         for look in [
             effects::new_effect("distort.transform", &json!({"moveH": 30})).unwrap(),
             effects::new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5, "blur": 2})).unwrap(),
+            effects::new_effect("stylize.dropShadow", &json!({"x": -60, "y": 5, "blur": 2})).unwrap(),
         ] {
             let (mut s, [first, second, _]) = squares();
             let outline = super::rect(&mut s, 0.0, 0.0, side, 100.0);
@@ -863,7 +864,7 @@ fn an_export_does_not_tell_of_shaded_faces_that_a_clip_group_with_an_effect_hide
             })
             .unwrap();
             let reply = s.execute("document.export", &json!({"format": "svg", "artboard": 0})).unwrap();
-            assert_eq!(reasons(&reply), want, "a clipping path {side} pt wide, {}", look.id);
+            assert_eq!(reasons(&reply), want, "a clipping path {side} pt wide, {} {}", look.id, look.params);
         }
     }
 }

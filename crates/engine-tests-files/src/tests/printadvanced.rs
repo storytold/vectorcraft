@@ -687,6 +687,116 @@ fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity() {
     }
 }
 
+/// An incomplete effect of a member at 0% opacity gives a picture no warning in a group whose effect draws each member
+/// as it would without the others. With a Warp, a fill of the group or a knockout group, the member still counts.
+#[test]
+fn a_picture_does_not_tell_of_an_incomplete_effect_at_0_opacity_in_a_group_with_an_effect() {
+    use vectorcraft_doc::Knockout;
+    use vectorcraft_render::effects::new_effect;
+
+    let transform = || Some(new_effect("distort.transform", &json!({"moveH": 5})).unwrap());
+    let shadow = || Some(new_effect("stylize.dropShadow", &json!({"x": 5, "y": 5, "blur": 2})).unwrap());
+    let warp = || Some(new_effect("warp.arc", &json!({"bend": 10})).unwrap());
+    for (case, opacity, effect, want) in [
+        ("a group with a Transform", 1.0, transform(), 1),
+        ("a group with a Transform", 0.0, transform(), 0),
+        ("a group in a group with a Transform", 1.0, transform(), 1),
+        ("a group in a group with a Transform", 0.0, transform(), 0),
+        ("a knockout group with a Transform", 0.0, transform(), 1),
+        ("a group with a shadow", 0.0, shadow(), 0),
+        ("a group with a Warp", 0.0, warp(), 1),
+        ("a group with a fill", 0.0, None, 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [object, other] = [20.0, 100.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let mut group = s.execute("object.group", &json!({"ids": [object.0, other.0]})).unwrap()["id"].as_u64().unwrap();
+        if case == "a group in a group with a Transform" {
+            let beside = super::rect(&mut s, 60.0, 20.0, 20.0, 20.0);
+            group = s.execute("object.group", &json!({"ids": [group, beside.0]})).unwrap()["id"].as_u64().unwrap();
+        }
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let member = d.node_mut(object).unwrap();
+            member.appearance.effects = vec![absent];
+            member.opacity = opacity;
+            let around = d.node_mut(NodeId(group)).unwrap();
+            if case == "a group with a fill" {
+                around.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+            if case == "a knockout group with a Transform" {
+                around.knockout = Knockout::On;
+            }
+            around.appearance.effects.extend(effect);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "{case}, a member at opacity {opacity}");
+    }
+}
+
+/// An incomplete effect of a member of a clip group counts in a picture where the clipping path shows the stroke of the
+/// member. A Transform effect that scales the two and not the stroke moves the stroke into the clipping path.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_when_a_scale_moves_the_stroke_into_the_clipping_path() {
+    use vectorcraft_render::effects::new_effect;
+
+    for (params, want) in [(json!({"moveH": 5}), 0), (json!({"scaleH": 50, "scaleV": 50}), 1)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let [outline, shown] = [(0.0, 40.0), (10.0, 20.0)].map(|(x, width)| super::rect(&mut s, x, 20.0, width, 20.0));
+        // The stroke begins 10 pt beside the clipping path, and 5 pt inside it at half the size.
+        let object = super::rect(&mut s, 70.0, 20.0, 20.0, 20.0);
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let member = d.node_mut(object).unwrap();
+            member.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0).into();
+            member.appearance.effects = vec![absent];
+            let mut members: Vec<Arc<Node>> = [outline, shown, object].iter().map(|id| d.remove(*id).unwrap()).collect();
+            let path = Arc::make_mut(&mut members[0]);
+            path.appearance = Appearance::default().into();
+            path.set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), members);
+            group.set_clips(true);
+            group.appearance.effects = vec![new_effect("distort.transform", &params).unwrap()];
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), want, "{params}");
+    }
+}
+
+/// An incomplete effect of a member of a group that clips counts in a picture at 0% opacity too, because the clipping
+/// region has the shape of the member.
+#[test]
+fn a_picture_tells_of_an_incomplete_effect_at_0_opacity_in_a_clipping_path() {
+    use vectorcraft_render::effects::new_effect;
+
+    for effect in [None, Some(new_effect("distort.transform", &json!({"moveH": 5})).unwrap())] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        let ids = [20.0, 60.0, 20.0].map(|x| super::rect(&mut s, x, 20.0, 20.0, 20.0));
+        let moves = effect.is_some();
+        s.edit("Set Up", |d, _| {
+            let absent = vectorcraft_doc::Effect { id: "plugin.test.engine.exportabsent".into(), params: json!({}), visible: true };
+            let member = d.node_mut(ids[0]).unwrap();
+            member.appearance.effects = vec![absent];
+            member.opacity = 0.0;
+            let [first, second, shown] = ids.map(|id| d.remove(id).unwrap());
+            let mut outline = Node::group(d.alloc_id(), vec![first, second]);
+            outline.set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(outline), shown]);
+            group.set_clips(true);
+            group.appearance.effects.extend(effect);
+            d.insert(Some(d.layers[0].id), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(picture_incomplete_warnings(&mut s), 1, "with a Transform effect: {moves}");
+    }
+}
+
 /// An incomplete effect of a member of a group with a Transform effect counts in a picture where the group draws the
 /// member. With a Warp, which bends the members together, it counts wherever the member is.
 #[test]

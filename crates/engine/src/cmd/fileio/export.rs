@@ -1594,36 +1594,112 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
     }
 }
 
-/// Leaves out of the layers of `doc` the objects at 0% opacity that a picture shows nothing of. They stay where they
-/// can change other art: as members of a knockout group or page, unless their knockout shape follows their opacity, as
-/// clipping paths, and in live objects and in groups and layers with a look of their own.
+/// Leaves out of the layers of `doc` the objects at 0% opacity that a picture shows nothing of. In a group or layer whose
+/// effects draw each member as they would without the others ([`members_map`]), such an object stays
+/// [`with_effects_off`], because the effects measure it with the other members. The objects stay as they are in a
+/// knockout group or page, unless their knockout shape follows their opacity, in clipping paths, in live objects and
+/// Image Trace objects, in opacity masks, and in groups and layers with a fill, a stroke or any other effect.
+///
+/// [`members_map`]: vectorcraft_render::effects::preview::members_map
 fn leave_out_clear_art(doc: &mut Document) {
-    use vectorcraft_render::effects::holds_or_clips_members;
+    use vectorcraft_render::effects::{holds_or_clips_members, preview::members_map};
 
-    /// `art`, whose objects knock each other out with `knockout`, without these objects. Nothing is copied where there
-    /// are none.
-    fn leave_out(art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: bool) {
-        let mut at = 0;
-        art.retain(|n| {
-            let stays = clip == Some(at) || n.opacity > 0.0 || n.opacity.is_nan() || knockout && !n.knockout_shape;
-            at += 1;
-            stays
-        });
+    /// Takes these objects out of `art`, whose objects knock each other out with `knockout`, or turns their effects off
+    /// when an effect around `art` has `measured` it. Nothing is copied where there are none.
+    fn leave_out(doc: &Document, art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: bool, measured: bool) {
+        let clear = |at: usize, n: &Node| clip != Some(at) && n.opacity <= 0.0 && !(knockout && !n.knockout_shape);
+        let path = clip.and_then(|at| art.get(at)).map(Arc::as_ptr);
+        if measured {
+            for (at, n) in art.iter_mut().enumerate() {
+                if clear(at, n) && effects_to_turn_off(n) {
+                    *n = Arc::new(with_effects_off(n));
+                }
+            }
+        } else {
+            let mut at = 0;
+            art.retain(|n| {
+                let stays = !clear(at, n);
+                at += 1;
+                stays
+            });
+        }
         for n in art {
+            // The members of a group that clips give it their shapes, whatever their opacity.
+            if path == Some(Arc::as_ptr(n)) {
+                continue;
+            }
+            let plain = has_plain_look(n);
             if n.try_walk(&mut |c| if c.opacity <= 0.0 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_continue()
-                || !has_plain_look(n)
                 || !holds_or_clips_members(n)
                 || n.extras().trace.is_some()
+                || !plain && members_map(doc, n).is_none()
             {
                 continue;
             }
             let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout));
             if let Some(members) = Arc::make_mut(n).children_mut() {
-                leave_out(members, clip, knockout);
+                leave_out(doc, members, clip, knockout, measured || !plain);
             }
         }
     }
-    leave_out(&mut doc.layers, None, doc.page_knockout);
+    let whole = doc.clone();
+    leave_out(&whole, &mut doc.layers, None, whole.page_knockout, false);
+}
+
+/// Whether `n` or an object in it has something that [`with_effects_off`] turns off or takes away.
+fn effects_to_turn_off(n: &Node) -> bool {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::swatches::node_paints;
+
+    let has = |n: &Node| {
+        n.appearance.effects.iter().any(|fx| fx.visible)
+            || n.appearance
+                .items
+                .iter()
+                .any(|i| i.effects().iter().any(|fx| fx.visible) || matches!(i, AppearanceItem::Stroke(stroke) if stroke.brush.is_some()))
+            || n.extras().mask.is_some()
+            || !n.extras().symbol_overrides.is_empty()
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())
+            || node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. }))
+    };
+    n.try_walk(&mut |c| if has(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// `n` with its effects and those of the objects in it turned off, and without their opacity masks and brushes. Black
+/// takes the place of their patterns.
+fn with_effects_off(n: &Node) -> Node {
+    use vectorcraft_color::{Color, Paint};
+
+    fn turn_off(look: &mut vectorcraft_doc::Appearance) {
+        look.effects.iter_mut().for_each(|fx| fx.visible = false);
+        for item in &mut look.items {
+            item.effects_mut().iter_mut().for_each(|fx| fx.visible = false);
+            if let AppearanceItem::Stroke(stroke) = item {
+                stroke.brush = None;
+            }
+        }
+    }
+    fn without_pattern(paint: &mut Paint) {
+        if matches!(paint, Paint::Pattern { .. }) {
+            *paint = Paint::solid(Color::BLACK);
+        }
+    }
+
+    let mut n = n.clone().with_mask(None);
+    turn_off(&mut n.appearance);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(look) = &mut t.type_path_paint
+    {
+        turn_off(look);
+    }
+    vectorcraft_doc::swatches::node_paints_mut(&mut n).for_each(without_pattern);
+    if let Some(extras) = n.extras_if_any() {
+        extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(without_pattern);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        *c = Arc::new(with_effects_off(c));
+    }
+    n
 }
 
 /// `doc` with the art of the brushes that its strokes draw with, in a file that holds `held`. `None` when no
@@ -2551,10 +2627,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
         // The live effects in brush art can paint past the room measured from the brushes.
         let live = || {
-            use vectorcraft_render::effects::BrushArtBaker;
-
-            let (brushes, effects) = (vectorcraft_brush::BrushLookup::of(symbols), symbols.kept("effects in brushes", "", BrushArtBaker::default));
-            let past = effects.reach(symbols, &brushes, n);
+            let past = live_brush_reach(n, symbols);
             past > 0.0 && n.visual_bounds_with(symbols).is_some_and(|b| over(b.inflate(reach + past, reach + past)))
         };
         let prepared = || match crop {
@@ -2573,6 +2646,21 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             || painted()
             || prepared()
             || live()
+    }
+    /// How far the live effects in the brush art of `n` can paint past the room measured from its brushes.
+    fn live_brush_reach(n: &Node, symbols: &SymbolBoxes) -> f64 {
+        use vectorcraft_render::effects::BrushArtBaker;
+
+        let (brushes, effects) = (vectorcraft_brush::BrushLookup::of(symbols), symbols.kept("effects in brushes", "", BrushArtBaker::default));
+        effects.reach(symbols, &brushes, n)
+    }
+    /// The box around all that [`reaches`] measures of `n`. `None` when its effects leave nothing to measure.
+    fn painted_box(n: &Arc<Node>, symbols: &SymbolBoxes, renderer: &mut vectorcraft_render::Renderer) -> Option<craft_geom::Rect> {
+        let room = vectorcraft_brush::reach_within(symbols, n) + live_brush_reach(n, symbols);
+        let drawn = renderer.effect_bounds(symbols, n)?.inflate(room, room);
+        let own = if reshaped(n) { None } else { n.visual_bounds_with(symbols).map(|b| b.inflate(room, room)) };
+        let placed = vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n);
+        Some([own, placed].into_iter().flatten().fold(drawn, |all, b| all.union(b)))
     }
     /// Whether geometry effects can draw `n` elsewhere than its own bounds. A clip group without effects of
     /// its own keeps the region that its clipping path gives, and its members are looked at one by one.
@@ -2669,7 +2757,8 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         around.push(Around { empty, map, clip: clip.and_then(|at| children.get(at)) });
         let mut left = Vec::with_capacity(children.len());
         for (i, c) in children.iter().enumerate() {
-            if i < skipped || clip == Some(i) || !effects_off && !can_have_faces(c) {
+            let counts = if effects_off { effects_to_turn_off(c) } else { can_have_faces(c) };
+            if i < skipped || clip == Some(i) || !counts {
                 left.push(c.clone());
                 continue;
             }
@@ -2687,42 +2776,6 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             *members = left;
         }
         Arc::new(out)
-    }
-    /// `n` with its effects and those of the objects in it turned off, and without their opacity masks and brushes. Black
-    /// takes the place of their patterns.
-    fn with_effects_off(n: &Node) -> Node {
-        use vectorcraft_color::{Color, Paint};
-
-        fn turn_off(look: &mut vectorcraft_doc::Appearance) {
-            look.effects.iter_mut().for_each(|fx| fx.visible = false);
-            for item in &mut look.items {
-                item.effects_mut().iter_mut().for_each(|fx| fx.visible = false);
-                if let AppearanceItem::Stroke(stroke) = item {
-                    stroke.brush = None;
-                }
-            }
-        }
-        fn without_pattern(paint: &mut Paint) {
-            if matches!(paint, Paint::Pattern { .. }) {
-                *paint = Paint::solid(Color::BLACK);
-            }
-        }
-
-        let mut n = n.clone().with_mask(None);
-        turn_off(&mut n.appearance);
-        if let NodeKind::Text(t) = &mut n.kind
-            && let Some(look) = &mut t.type_path_paint
-        {
-            turn_off(look);
-        }
-        vectorcraft_doc::swatches::node_paints_mut(&mut n).for_each(without_pattern);
-        if let Some(extras) = n.extras_if_any() {
-            extras.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten().for_each(without_pattern);
-        }
-        for c in n.children_mut().into_iter().flatten() {
-            *c = Arc::new(with_effects_off(c));
-        }
-        n
     }
     /// Can `n`, an object in it, or a symbol, a pattern or a brush that they draw with have a 3D effect in Rendered
     /// mode?
@@ -2742,7 +2795,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     }
     /// [`reaches`] of `n` where the groups and layers `around` it, the outermost first, draw it. Each one is
     /// measured with `n` alone in it. The place of its reference point is then another one than with all members,
-    /// so what is measured lies beside its place by a move, which the maps of the two tell.
+    /// so what is measured lies beside its place by a move, which the maps of the two tell. A rectangle stands for
+    /// what the clipping path of a group leaves of `n`, when only raster effects and Transform effects that change no
+    /// length draw after the clipping.
     fn reaches_around(
         n: &Arc<Node>,
         around: &[Around<'_>],
@@ -2751,9 +2806,29 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         renderer: &mut vectorcraft_render::Renderer,
         crop: ArtboardCrop,
     ) -> bool {
+        use craft_geom::shapes;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::Appearance;
+        use vectorcraft_render::effects::is_geometry;
+
+        let keeps_lengths = |map: craft_geom::Affine| {
+            let [a, b, c, d, ..] = map.as_coeffs();
+            (a.hypot(b) - 1.0).abs() < 1e-9 && (c.hypot(d) - 1.0).abs() < 1e-9 && (a * c + b * d).abs() < 1e-9
+        };
+
         // The map takes `drawn` to its place.
         let (mut drawn, mut to_place) = (n.clone(), craft_geom::Affine::IDENTITY);
         for group in around.iter().rev() {
+            let reshapes = group.empty.appearance.effects.iter().any(|e| e.visible && is_geometry(&e.id) && e.id != "distort.transform");
+            let cuts_first = !reshapes && keeps_lengths(group.map);
+            if let Some(clip) = group.clip.filter(|_| cuts_first)
+                && let Some(b) = painted_box(&drawn, symbols, renderer)
+            {
+                let Some(left) = clipped_regions(clip, symbols, &[b + to_place.translation()]).first().copied() else { return false };
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                drawn = Arc::new(Node::path(n.id, shapes::rectangle(left), look));
+                to_place = craft_geom::Affine::IDENTITY;
+            }
             let mut alone = group.empty.clone();
             if let Some(members) = alone.children_mut() {
                 members.push(drawn);
@@ -2765,8 +2840,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             if !to_place.is_finite() || !back.is_finite() {
                 return true;
             }
-            // A Transform effect moves the clipping path too, so the two are compared before it.
-            if let Some(clip) = group.clip {
+            // Offset Path also grows the clipping path, and a Transform effect can scale it and not the strokes of
+            // the members, so the two are compared after such an effect.
+            if let Some(clip) = group.clip.filter(|_| !cuts_first) {
                 let reach = vectorcraft_brush::reach_within(symbols, &drawn);
                 let bounds = renderer.effect_bounds(symbols, &drawn).map(|b| b.inflate(reach, reach) + to_place.translation());
                 if bounds.is_some_and(|b| clipped_regions(clip, symbols, &[back.transform_rect_bbox(b)]).is_empty()) {
