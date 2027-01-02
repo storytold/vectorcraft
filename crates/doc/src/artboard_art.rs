@@ -1,6 +1,7 @@
 //! Which art lies on which artboards: each object is measured once for all the artboards asked about.
 
 use std::cell::OnceCell;
+use std::sync::Arc;
 
 use craft_geom::Rect;
 
@@ -94,6 +95,16 @@ impl Areas {
         }
     }
 
+    /// [`Self::look`] at each of `nodes`, until every area has art on it.
+    fn look_at_each<'n>(&mut self, nodes: impl IntoIterator<Item = &'n Arc<Node>>, symbols: &SymbolBoxes, exact: bool, brush: BrushOn) {
+        for c in nodes {
+            if self.left == 0 {
+                return;
+            }
+            self.look(c, symbols, exact, brush);
+        }
+    }
+
     /// Finds the areas that `c` or the art in it lies on.
     fn look(&mut self, c: &Node, symbols: &SymbolBoxes, exact: bool, brush: BrushOn) {
         if self.left == 0 {
@@ -110,14 +121,14 @@ impl Areas {
                 self.find_brush(c, false, exact, brush);
                 if !exact {
                     // The part of an area inside the clip's box lies inside the area.
-                    rest.for_each(|m| self.look(m, symbols, false, brush));
+                    self.look_at_each(rest, symbols, false, brush);
                     return;
                 }
                 // The members show only inside the clip's box.
                 let Some(b) = clip.clip_box(Some(symbols)).filter(|_| self.left > 0) else { return };
                 let open: Vec<usize> = self.open_at(b).into_iter().filter(|i| b.overlaps(self.rects[*i])).collect();
                 let mut inside = Self::new(open.iter().map(|i| b.intersect(self.rects[*i])).collect());
-                rest.for_each(|m| inside.look(m, symbols, true, brush));
+                inside.look_at_each(rest, symbols, true, brush);
                 for (i, found) in open.into_iter().zip(inside.found) {
                     if found {
                         self.find(i);
@@ -126,7 +137,7 @@ impl Areas {
             }
             NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
                 self.find_brush(c, false, exact, brush);
-                children.iter().for_each(|m| self.look(m, symbols, exact, brush));
+                self.look_at_each(children, symbols, exact, brush);
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
             _ => {
@@ -177,7 +188,7 @@ impl Document {
     fn areas_with_art(&self, symbols: &SymbolBoxes, rects: &[Rect], exact: bool, brush: BrushOn) -> Vec<bool> {
         // As in `art_on_artboard`: a millionth of a point covers rounding at the edges.
         let mut areas = Areas::new(rects.iter().map(|r| r.inflate(1e-6, 1e-6)).collect());
-        self.layers.iter().for_each(|l| areas.look(l, symbols, exact, brush));
+        areas.look_at_each(&self.layers, symbols, exact, brush);
         areas.found
     }
 
@@ -230,8 +241,8 @@ impl Document {
             let rect = if self.setup.has_bleed() { rect.union(self.setup.bleed_rect(rect)) } else { rect };
             rect.inflate(2e-6, 2e-6)
         };
-        let areas: Vec<(Rect, usize)> = self.artboards.iter().map(|a| area(a.rect)).zip(0..).collect();
-        let asked = Boxes::new(areas.iter().zip(&arts).filter(|(_, art)| art.is_some()).map(|(a, _)| *a).collect());
+        let areas = || self.artboards.iter().zip(0..);
+        let asked = Boxes::new(areas().zip(&arts).filter(|(_, art)| art.is_some()).map(|((a, i), _)| (area(a.rect), i)).collect());
         let all = arts.iter().all(Option::is_some);
         // Only an object on an artboard of `indices` is looked for on the other ones, which can own it.
         let boards = OnceCell::new();
@@ -244,8 +255,8 @@ impl Document {
             let found = OnceCell::new();
             let owner = || {
                 *found.get_or_init(|| {
-                    let mut near: Vec<usize> =
-                        if all { on.clone() } else { boards.get_or_init(|| Boxes::new(areas.clone())).meeting(b).map(|(_, i)| *i).collect() };
+                    let every = || Boxes::new(areas().map(|(a, i)| (area(a.rect), i)).collect());
+                    let mut near: Vec<usize> = if all { on.clone() } else { boards.get_or_init(every).meeting(b).map(|(_, i)| *i).collect() };
                     // Of equal overlaps, the first artboard's counts.
                     near.sort_unstable();
                     self.owner_among(near.iter().copied(), b)
@@ -299,7 +310,6 @@ fn each_riding(n: &Node, locked_and_hidden: bool, place: &mut dyn FnMut(&Node)) 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::sync::Arc;
 
     use craft_geom::shapes;
 

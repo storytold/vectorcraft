@@ -1334,8 +1334,10 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
             };
             found = craft_geom::union_opt(found, b);
         }
-        let entry = LayerBoxes { layer: n.clone(), brushes: m.brushes.is_some(), frames: m.frames, boxes: Boxes::new(boxes), others };
-        if let Some(layers) = &mut r.pass_layers {
+        // Once the first object on an artboard is found, no other artboard is measured.
+        let done = m.brushes.is_some_and(|b| b.done.get());
+        if let Some(layers) = r.pass_layers.as_mut().filter(|_| !done) {
+            let entry = LayerBoxes { layer: n.clone(), brushes: m.brushes.is_some(), frames: m.frames, boxes: Boxes::new(boxes), others };
             layers.insert(key, Arc::new(entry));
         }
         found
