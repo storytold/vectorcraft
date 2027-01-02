@@ -1095,9 +1095,9 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         NoAnchors(Of),
         /// The first anchor, in the replace mode of `select.anchorsMany`.
         First(Of),
-        /// Moves the object without a change of the selection.
+        /// Moves the object by its id, which selects it alone.
         Move(Of),
-        /// Adds an anchor to the path.
+        /// Adds an anchor to the path, which leaves the selection as it is when the path is selected.
         Insert(Of),
     }
     #[derive(Clone, Copy, Debug)]
@@ -1151,7 +1151,10 @@ fn action_studio_links_a_batch_by_what_picks_of_anchors_and_segments_leave_selec
         (&[], &[Set(&[Stroke]), First(Stroke), Parts(ANCHORS, "toggle", Stroke, true)], true, true),
         (&[], &[Insert(Sibling), Set(&[Stroke, Sibling]), Parts(ANCHORS, "toggle", Sibling, true)], true, false),
         // The picked anchors stay picked after an edit.
-        (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], false, false),
+        (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Insert(Seed), Parts(ANCHORS, "toggle", Stroke, false)], false, false),
+        // A move of another object by its id leaves that object selected in place of the stroke and its anchors.
+        (&[], &[Set(&[Stroke]), Move(Seed)], false, false),
+        (&[], &[Set(&[Seed]), Parts(ANCHORS, "add", Stroke, false), Move(Sibling), Parts(ANCHORS, "toggle", Stroke, false)], true, false),
     ];
     for &(before, picks, moves, merges) in cases {
         for (step, linked) in [

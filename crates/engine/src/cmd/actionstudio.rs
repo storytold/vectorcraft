@@ -649,6 +649,12 @@ impl StrokeSelectionSnapshot {
             if self.picks(command, params, pick) {
                 return false;
             }
+            // Such a step selects the objects that it names, and they stay selected after it.
+            if crate::SELECTS_GIVEN_IDS.contains(&command)
+                && let Some(ids) = named_ids(params)
+            {
+                pick.replace(StrokeSelection::of(ids));
+            }
             // A step that merges only with the selection may merge with the other objects that a step before it picked,
             // or that were selected without the stroke when the batch started.
             let merges_with_others = !pick.carried && pick.selection.has_others(self.art) && merges_only_with_selection(command, params);
