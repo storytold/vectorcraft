@@ -4125,6 +4125,27 @@ fn crop_marks_of_clipping_type_go_around_its_inline_graphics() {
     let (got, want_copied) = (marks(Some(&d), &copied_box), marks(Some(&d), &reference));
     assert!(near_rect(got, want_copied), "with a reflected copy: {got:?}, want {want_copied:?}");
 
+    // Marks that each copy carries go around the graphic too, in a group as well, when an effect before
+    // them moves the type.
+    let moves = [fx("distort.transform", json!({"moveH": 30})), fx(crate::CROP_MARKS, json!({}))];
+    let effects: Vec<Effect> = moves.into_iter().chain([fx("distort.transform", json!({"moveV": 300, "copies": 1}))]).collect();
+    let mut carried = text.clone();
+    carried.appearance.effects.clone_from(&effects);
+    let carried_box = carried.clip_paint().stroke.expect("the copies have marks");
+    reference.appearance.effects.clone_from(&effects);
+    let in_group = |n: &Node| {
+        let mut member = n.clone();
+        let mut group = Node::group(NodeId(7), vec![]);
+        group.appearance.effects = std::mem::take(&mut member.appearance.effects);
+        *group.children_mut().unwrap() = vec![Arc::new(member)];
+        group
+    };
+    let drawn = |n: &Node| crate::reshape(Some(&d), n, None).expect("the copies are drawn").visual_bounds().unwrap();
+    let drawn_group = |n: &Node| crate::evaluate_container(Some(&d), &in_group(n)).expect("the copies are drawn").visual_bounds().unwrap();
+    for (got, want) in [(drawn(&carried_box), drawn(&reference)), (drawn_group(&carried_box), drawn_group(&reference))] {
+        assert!(near_rect(got, want), "carried by copies: {got:?}, want {want:?}");
+    }
+
     // The marks of a group of the type and a smaller square go around the graphic too.
     let mut piece = text;
     piece.appearance.effects.clear();

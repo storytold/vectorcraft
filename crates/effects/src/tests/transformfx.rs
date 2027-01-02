@@ -168,6 +168,11 @@ fn transform_places_are_where_the_art_draws_each_copy() {
         let placed = in_order(places.iter().map(|(map, by)| row(n.path_data().unwrap().transformed(*map).bounds().unwrap(), 2.0 * by)).collect());
         assert_eq!(placed, drawn, "{list:?}");
     }
+
+    // Without a Transform effect that shows, the object has its own place alone.
+    let mut still = stroked(json!({}));
+    still.appearance.effects = vec![Effect { visible: false, ..transform(json!({"copies": 2})) }];
+    assert_eq!([0, 1].map(|most| transform_places(&still, most).map(|places| places.len())), [None, Some(1)]);
 }
 
 /// The copies of a group are placed where its Transform only moves them, whether patterns and strokes

@@ -829,8 +829,8 @@ fn the_own_fill_of_a_moved_group_follows_type_that_a_group_in_it_scales() {
     let art = evaluate_container(None, &group).unwrap();
     let (own, letters): (Vec<_>, Vec<_>) = leaf_boxes(&art).into_iter().partition(|(id, _)| *id == NodeId(8));
     let ([(_, own)], [(_, letters), _]) = (&own[..], &letters[..]) else { panic!("the own fill, and the letters and their stroke") };
-    let apart = (own.x0 - letters.x0).abs().max((own.x1 - letters.x1).abs());
-    assert!(apart < 1e-6, "{own:?} and {letters:?}");
+    let sides = [(own.x0, letters.x0), (own.x1, letters.x1), (own.y0, letters.y0), (own.y1, letters.y1)];
+    assert!(sides.iter().all(|(a, b)| (a - b).abs() < 1e-6), "{own:?} and {letters:?}");
 }
 
 /// The own fill and stroke of a group go along the letters of type with a painted frame or an inline graphic

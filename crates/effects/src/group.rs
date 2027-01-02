@@ -6049,6 +6049,9 @@ fn differing_art<'a>(members: &'a [Arc<Node>], others: &[Arc<Node>], rows: &mut 
 /// ([`crate::marks::measured_art`]). The copies of clipping pieces are placed about the art of all
 /// the pieces with all their paint ([`vectorcraft_doc::NodeExtras::measured_as`]).
 fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&AppearanceItem) -> bool, settled: bool) -> (Node, crate::Carry) {
+    // The marks go around the inline graphics of clipping type, whose box the effects can move.
+    let resolved = crate::marks::with_inline_boxes(doc, n);
+    let n = &*resolved;
     // An effect after the copies runs on the art of the own fills, and can close an open subpath.
     let settled = settled || n.appearance.effects.iter().skip(t + 1).any(can_close);
     let before = Charged::now();

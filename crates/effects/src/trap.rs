@@ -731,6 +731,12 @@ fn layered(a: f32, b: f32) -> f32 {
     1.0 - (1.0 - a) * (1.0 - b)
 }
 
+/// How much of an ink prints with `over` of it to give `both` together ([`layered`]). None where `over` is
+/// as much as `both`.
+fn under(both: f32, over: f32) -> f32 {
+    if both <= over { 0.0 } else { (both - over) / (1.0 - over) }
+}
+
 /// The process inks that stop `s` of a gradient of `source` prints. `None` for an RGB or Lab color, whose
 /// plates are only known once it is converted.
 fn stop_process(source: &TrapSource, s: &GradientStop) -> Option<[f32; 4]> {
@@ -881,13 +887,19 @@ fn with_process(source: &TrapSource, paint: &Paint, change: impl Fn([f32; 4]) ->
                     continue;
                 };
                 // The color of the stop shows its process inks layered over the tint of its spot ink.
-                if let Some(color) = source.stop_spots.get(&name).copied().flatten() {
-                    let cms = vectorcraft_doc::color::cms::active();
-                    let ink = cms.to_cmyk(&color.tinted(ink_amount(s.tint)), cms.settings().intent);
-                    let [c, m, y, k] = std::array::from_fn(|i| layered(ink[i], inks[i]));
-                    let tint = s.tint;
-                    s.set_color(Color::cmyk(c, m, y, k), Some((name, tint)));
-                }
+                let cms = vectorcraft_doc::color::cms::active();
+                let intent = cms.settings().intent;
+                let ink: [f32; 4] = match source.stop_spots.get(&name).copied().flatten() {
+                    Some(color) => cms.to_cmyk(&color.tinted(ink_amount(s.tint)), intent),
+                    // A spot ink whose color is not known looks as the color of the stop shows it over its plates.
+                    None => {
+                        let shown = cms.to_cmyk(&s.color, intent);
+                        std::array::from_fn(|i| under(ink_amount(shown[i]), before[i]))
+                    }
+                };
+                let [c, m, y, k] = std::array::from_fn(|i| layered(ink[i], inks[i]));
+                let tint = s.tint;
+                s.set_color(Color::cmyk(c, m, y, k), Some((name, tint)));
                 s.plates = Some(inks);
             }
         }
@@ -896,10 +908,24 @@ fn with_process(source: &TrapSource, paint: &Paint, change: impl Fn([f32; 4]) ->
     paint
 }
 
-/// The points where the inks of two fills are compared in the trap `band`: points around it and the corners of
-/// each of its contours, however short.
+/// The points where the inks of two fills are compared in the trap `band`: points around it, the corners of
+/// each of its contours, however short, and points inside it ([`inside`]).
 fn trap_points(band: &PathData) -> Vec<Point> {
-    around(band).into_iter().chain(band.subpaths.iter().flat_map(|contour| contour.anchors.iter().map(|a| a.p))).collect()
+    let corners = band.subpaths.iter().flat_map(|contour| contour.anchors.iter().map(|a| a.p));
+    around(band).into_iter().chain(corners).chain(inside(band)).collect()
+}
+
+/// Points in `band` in a grid twice as wide as the distance between the points [`around`] it: at most 32 by 32,
+/// and none in a band with less area than a cell of the grid.
+fn inside(band: &PathData) -> Vec<Point> {
+    let outline = band.to_bezpath();
+    let step = outline.perimeter(1e-3) * 2.0 / EDGE_SAMPLES as f64;
+    if !(step.is_finite() && step > 0.0) || outline.area().abs() < step * step {
+        return vec![];
+    }
+    let b = outline.bounding_box();
+    let across = |from: f64, to: f64| (0..EDGE_SAMPLES / 4).map(move |i| from + step * (i as f64 + 0.5)).take_while(move |at| *at < to);
+    across(b.y0, b.y1).flat_map(|y| across(b.x0, b.x1).map(move |x| Point::new(x, y))).filter(|p| outline.contains(*p)).collect()
 }
 
 /// The paint of a trap that spreads `spreads`, the fill of source `from`, into `fill`, that of source `into`,
@@ -2000,23 +2026,44 @@ mod tests {
         }
     }
 
-    /// A spot ink of a gradient stays in its trap, over the process inks of the color below.
+    /// A spot ink of a gradient stays in its trap, over the process inks of the color below, also where the color of
+    /// the ink is not known.
     #[test]
     fn a_trap_of_a_spot_gradient_keeps_its_ink_and_the_process_inks_below() {
-        let mut s = ramp(cyan(), cyan());
-        for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
-            (stop.swatch, stop.plates) = (Some("Pale".into()), Some([0.0, 0.5, 0.0, 0.0]));
+        let over_magenta = Color::cmyk(0.5, 0.5, 0.0, 0.0);
+        for known in [Some(cyan()), None] {
+            let mut s = ramp(over_magenta, over_magenta);
+            for stop in &mut gradient_mut(&mut s.fill).gradient.stops {
+                (stop.swatch, stop.plates) = (Some("Pale".into()), Some([0.0, 0.5, 0.0, 0.0]));
+            }
+            s.stop_spots.insert("Pale".into(), known);
+            let paint = trap_between(&s, &src(RIGHT, Color::cmyk(0.0, 0.8, 0.0, 0.5)), &TrapOptions::default()).unwrap();
+            let stops = &gradient(&paint).gradient.stops;
+            assert_eq!(stops.len(), 2);
+            for stop in stops {
+                assert_eq!((stop.swatch.as_deref(), stop.plates), (Some("Pale"), Some([0.0, 0.8, 0.0, 0.5])));
+                assert!((stop.tint - 0.4).abs() < 1e-6);
+                // Its color shows the cyan look of the ink at its tint under those plates.
+                let shown = stop.color.to_cmyk().iter().zip([0.2, 0.8, 0.0, 0.5]).filter(|(got, want)| (**got - want).abs() < 1e-5).count();
+                assert_eq!(shown, 4, "{known:?}: {stop:?}");
+            }
         }
-        s.stop_spots.insert("Pale".into(), Some(cyan()));
-        let paint = trap_between(&s, &src(RIGHT, Color::cmyk(0.0, 0.8, 0.0, 0.5)), &TrapOptions::default()).unwrap();
-        let stops = &gradient(&paint).gradient.stops;
-        assert_eq!(stops.len(), 2);
-        for stop in stops {
-            assert_eq!((stop.swatch.as_deref(), stop.plates), (Some("Pale"), Some([0.0, 0.8, 0.0, 0.5])));
-            assert!((stop.tint - 0.4).abs() < 1e-6);
-            // Its color shows the cyan look of the ink at its tint under those plates.
-            let shown = stop.color.to_cmyk().iter().zip([0.2, 0.8, 0.0, 0.5]).filter(|(got, want)| (**got - want).abs() < 1e-5).count();
-            assert_eq!(shown, 4, "{stop:?}");
+    }
+
+    /// Two gradients are compared inside a wide trap too, where neither its outline nor its corners show the yellow
+    /// of the one it lies on.
+    #[test]
+    fn a_wide_trap_leaves_out_an_ink_that_it_lowers_only_inside() {
+        let magenta = |y| Color::cmyk(0.0, 1.0, y, 0.2);
+        let green = Color::cmyk(0.5, 0.0, 1.0, 0.0);
+        let mut dark = ramp_of(GradientKind::Radial, RIGHT, magenta(1.0), magenta(0.0));
+        gradient_mut(&mut dark.fill).geom =
+            Some(GradientGeom { start: Point::new(60.0, 20.0), end: Point::new(68.0, 20.0), aspect: 1.0, focal: None });
+        let wide = TrapOptions { thickness: 20.0, ..Default::default() };
+        let paint = trap_between(&ramp(green, green), &dark, &wide).unwrap();
+        for stop in &gradient(&paint).gradient.stops {
+            let near = stop.color.to_cmyk().iter().zip([0.2, 0.0, 0.0, 0.0]).filter(|(got, want)| (**got - want).abs() < 1e-5).count();
+            assert_eq!(near, 4, "{stop:?}");
         }
     }
 

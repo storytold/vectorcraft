@@ -3,10 +3,12 @@
 //! place in the stacking order.
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, shapes};
 use craft_pathops::{BoolOp, DEFAULT_PRECISION, try_boolean};
+use vectorcraft_brush::{BrushKind, BrushLookup, Colorization};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::live::{is_live, reserve_placement_work, with_placement_work};
@@ -155,6 +157,41 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
     let mut below = walk.below;
     below.extend(through);
     Unstroked { art, shape, below, above, uncut: walk.deep }
+}
+
+/// Whether stroke `s`, drawn in `doc`, paints all it draws in its own color ([`Rules::whole`]): a brush,
+/// with the settings the stroke has for it, may paint in the colors of its art instead.
+pub fn draws_whole(doc: &Document, brushes: &BrushLookup, s: &StrokeLayer) -> bool {
+    let Some(brush) = brushes.stroke(doc, s) else { return true };
+    let own = brush.with_stroke_options(&s.brush_options);
+    let brush = own.as_ref().unwrap_or(&brush);
+    if matches!(&brush.kind, BrushKind::Scatter(scatter) if scatter.brightness_jitter != 0.0) {
+        return false;
+    }
+    matches!(&brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_))
+        || (brush.kind.colorization() == Colorization::Tints && brush.art().into_iter().all(tints_art))
+}
+
+fn tints_art(art: &Node) -> bool {
+    let tints_paint = |paint: &Paint| matches!(paint, Paint::None | Paint::Solid { .. });
+    let keeps_color = |effect: &Effect| !effect.visible || crate::is_geometry_only(&effect.id);
+    let tints_item = |item: &AppearanceItem| item.blend() == BlendMode::Normal && tints_paint(item.paint()) && item.effects().iter().all(keeps_color);
+    art.try_walk(&mut |n| {
+        let tints_kind = match &n.kind {
+            NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+            NodeKind::Text(t) => {
+                t.runs.iter().all(|r| r.inline.is_none() && tints_paint(&r.style.fill) && tints_paint(&r.style.stroke))
+                    && t.type_path_appearance().is_none()
+            }
+            _ => false,
+        };
+        if tints_kind && n.blend == BlendMode::Normal && n.appearance.items.iter().all(tints_item) && n.appearance.effects.iter().all(keeps_color) {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    })
+    .is_continue()
 }
 
 /// Is `c` white: no ink, or full light, in its own mode?

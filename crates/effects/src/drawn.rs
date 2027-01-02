@@ -39,11 +39,13 @@ pub fn item_draws(doc: &Document, n: &Node, item: &AppearanceItem, left: &mut us
     without_lobe_fallback(|| Drawn::new(doc, false, left, brush_art).item(n, item))
 }
 
-/// Does `n` draw Crop Marks in `doc`? It draws none where it has no bounds for them to go around. Finding those
-/// measures the whole object, so all the objects in it come off `left`, as in [`art_draws`], and with fewer left
-/// it counts as drawing them.
+/// Does `n` draw Crop Marks in `doc`? A guide draws none, and neither does an object without bounds for them to
+/// go around. Finding those measures the whole object, so all the objects in it come off `left`, as in
+/// [`art_draws`], and with fewer left it counts as drawing them.
 pub fn crop_marks_draw(doc: &Document, n: &Node, left: &mut usize) -> bool {
-    crate::has_crop_marks(n) && (!take(left, n.count_with_masks()) || without_lobe_fallback(|| crate::marks::has_marked_bounds(doc, n)))
+    !n.is_guide()
+        && crate::has_crop_marks(n)
+        && (!take(left, n.count_with_masks()) || without_lobe_fallback(|| crate::marks::has_marked_bounds(doc, n)))
 }
 
 /// The path a brush of path or compound path `n` draws along.

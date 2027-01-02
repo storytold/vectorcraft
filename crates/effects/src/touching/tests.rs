@@ -310,6 +310,26 @@ fn partly_shared_edges_rows_tiles_and_slanted_edges_close() {
     }
 }
 
+/// An edge goes on the nearest of two shapes behind it that are both near enough, in either order of those, and
+/// past a shape behind both that does not end in the gap.
+#[test]
+fn an_edge_closes_on_the_nearest_shape() {
+    let (far, thin, front) = (rect(0.0, 0.0, 10.0, 10.0), rect(10.004, 0.0, 10.006, 10.0), rect(10.008, 0.0, 20.0, 10.0));
+    for behind in [[far.clone(), thin.clone()], [thin, far.clone()]] {
+        let mut closed = [behind.to_vec(), vec![front.clone()]].concat();
+        for (i, path) in close_gaps(&non_zero(&closed.clone()), PRECISION).unwrap() {
+            closed[i] = path;
+        }
+        let mut spans: Vec<(f64, f64)> = closed.iter().filter_map(PathData::bounds).map(|b| (b.x0, b.x1)).collect();
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for side_by_side in spans.windows(2) {
+            assert!((side_by_side[0].1 - side_by_side[1].0).abs() < 1e-9, "{spans:?}");
+        }
+    }
+    let moved = close_gaps(&non_zero(&[rect(-5.0, -5.0, 25.0, 15.0), far, front]), PRECISION).unwrap();
+    assert_eq!(moved.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2]);
+}
+
 /// An open path fills up to the line between its ends, and that edge closes too.
 #[test]
 fn the_closing_edge_of_an_open_path_closes() {
@@ -411,6 +431,27 @@ fn shapes_that_may_leave_a_gap_after_a_cut_are_told() {
     for (x, right, expected) in [(0.004, true, true), (0.0, true, false), (0.0, false, false), (-0.004, false, true)] {
         assert_eq!(leaves(half_disk(0.0, false), half_disk(x, right), true), expected, "{x}, right {right}");
     }
+}
+
+/// A curve that runs to the right but turns upright for a small part of its length, beside an edge of a thin bar
+/// there, can leave a gap to it. Its directions at the ends of the pieces that are looked at tell nothing of that.
+#[test]
+fn a_curve_that_turns_between_its_ends_may_leave_a_gap() {
+    let c = 65.0 / 128.0;
+    // The curve x = 1e8 ((t - c)³ / 3 - 1e-6 (t - c)), y = 1000 t by the powers of t.
+    let powers = [1e8 * (1e-6 * c - c * c * c / 3.0), 1e8 * (c * c - 1e-6), -1e8 * c, 1e8 / 3.0];
+    let first = powers[0] + powers[1] / 3.0;
+    let second = powers[0] + 2.0 * powers[1] / 3.0 + powers[2] / 3.0;
+    let mut curve = BezPath::new();
+    curve.move_to((powers[0], 0.0));
+    curve.curve_to((first, 1000.0 / 3.0), (second, 2000.0 / 3.0), (powers.iter().sum::<f64>(), 1000.0));
+    curve.line_to((-1e7, 1000.0));
+    curve.line_to((-1e7, 0.0));
+    curve.close_path();
+    let left = 0.067_666_666_666_7;
+    let paths = [PathData::from_bezpath(&curve), rect(-1e7, 506.7925, 1e7, 506.8325), rect(left, 0.0, left + 1.0, 1000.0)];
+    let paths = paths.map(|path| (path, FillRule::NonZero));
+    assert_eq!(may_leave_gaps(&paths, &[false, false, true], PRECISION), Ok(true));
 }
 
 /// Merge closes gaps between shapes of one fill only, and Divide closes none.

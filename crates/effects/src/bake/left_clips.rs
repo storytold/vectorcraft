@@ -368,15 +368,28 @@ struct ArtAround {
 struct SharedArt<'a> {
     symbols: HashMap<&'a str, &'a Arc<Node>>,
     files: HashMap<String, Arc<Node>>,
+    /// Whether to look into opacity masks.
+    masks: bool,
 }
 
 impl ArtAround {
+    /// What the layers, symbols and placed files of `d` show outside opacity masks.
     fn of(d: &Document) -> Self {
+        Self::noted(d, false)
+    }
+
+    /// [`Self::of`] with what the opacity masks and the pattern tiles of `d` show too.
+    fn with_masks_and_tiles(d: &Document) -> Self {
+        Self::noted(d, true)
+    }
+
+    fn noted(d: &Document, masks_and_tiles: bool) -> Self {
         let symbols = d.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect();
-        let art = SharedArt { symbols, files: d.placed_art().into_iter().collect() };
+        let art = SharedArt { symbols, files: d.placed_art().into_iter().collect(), masks: masks_and_tiles };
         let mut found = Self::default();
         let layers = d.layers.iter().map(|layer| (&**layer, Around { shown: !layer.is_template(), ..Around::default() }));
-        let shared = d.symbols.iter().map(|symbol| &symbol.art).chain(art.files.values());
+        let tiles = d.patterns.iter().filter(|_| masks_and_tiles).flat_map(|pattern| &pattern.art);
+        let shared = d.symbols.iter().map(|symbol| &symbol.art).chain(art.files.values()).chain(tiles);
         // Symbols can show one another in a chain of any length, so what they show waits here.
         let mut left: Vec<(&Node, Around)> = shared.map(|n| (&**n, Around::default())).chain(layers).collect();
         while let Some((n, around)) = left.pop() {
@@ -407,6 +420,10 @@ impl ArtAround {
         }
         for (i, c) in n.children().into_iter().flatten().enumerate() {
             self.note(art, c, here.member(n, i), left);
+        }
+        // Nothing around the masked object paints the shapes in its mask.
+        if let Some(mask) = n.extras().mask.as_ref().filter(|_| art.masks) {
+            self.note(art, &mask.art, Around::default(), left);
         }
     }
 
@@ -490,7 +507,7 @@ fn with_clips_dropped(d: &Document, layers: &[Arc<Node>], dropped: Dropped) -> D
     let painted: HashSet<String> = if dropped.painted == PaintedClips::Dropped {
         HashSet::new()
     } else {
-        ArtAround::of(&out).files.into_iter().filter(|(_, around)| around.painted).map(|(key, _)| key).collect()
+        ArtAround::with_masks_and_tiles(&out).files.into_iter().filter(|(_, around)| around.painted).map(|(key, _)| key).collect()
     };
     drop_from_clips(&mut out, true, dropped);
     Clips::new(true, dropped).settle_files(&mut out, &painted);

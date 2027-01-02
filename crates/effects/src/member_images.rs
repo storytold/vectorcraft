@@ -386,8 +386,7 @@ fn each_named(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
 pub(crate) fn follow_transform(n: &mut Node, transform: Option<(Affine, usize, TransformOptions, Affine)>) {
     match transform {
         Some((_, _, options, map)) if !options.objects => {
-            let scale = vectorcraft_doc::Scaling::factor(map).filter(|k| options.strokes && (k - 1.0).abs() > 1e-12);
-            let moves_patterns = options.patterns && map != Affine::IDENTITY;
+            let (scale, moves_patterns) = changes_in_place(options, map);
             if keeps_places() && (scale.is_some() || moves_patterns) {
                 each_named(n, &mut |leaf| {
                     if !is_path(leaf) || changes_placed_appearance(leaf, scale, moves_patterns) {
@@ -399,6 +398,13 @@ pub(crate) fn follow_transform(n: &mut Node, transform: Option<(Affine, usize, T
         Some((map, 0, _, _)) => follow(n, map),
         _ => {}
     }
+}
+
+/// What a Transform effect with Transform Objects off, these options and `map` changes in the art that it
+/// leaves in place: the factor that it scales strokes and effects by, and whether it moves patterns.
+fn changes_in_place(options: TransformOptions, map: Affine) -> (Option<f64>, bool) {
+    let scale = vectorcraft_doc::Scaling::factor(map).filter(|k| options.strokes && (k - 1.0).abs() > 1e-12);
+    (scale, options.patterns && map != Affine::IDENTITY)
 }
 
 /// Does the transform change what the path's placed image draws?
@@ -571,9 +577,17 @@ impl Spread {
     pub(crate) const MANY: Spread = Spread { places: u64::MAX, smallest: 1.0 };
 
     /// The places that the visible Transform effects of group or layer `n` give what is in it, when `n` has
-    /// these places.
+    /// these places. [`Self::MANY`] when one with Transform Objects off scales the strokes or moves the
+    /// patterns in it, as no image is then placed ([`follow_transform`]).
     pub(crate) fn in_group(self, n: &Node) -> Spread {
-        self.moved_by(n.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform"), n.id.0)
+        let transforms = || n.appearance.effects.iter().filter(|e| e.visible && e.id == "distort.transform");
+        let changes_look = transforms().any(|e| {
+            let p = crate::merged_params(&e.id, &e.params);
+            let options = TransformOptions::of(&p);
+            let map = || crate::distort::transform_affine(craft_geom::Rect::ZERO, &p, n.id.0);
+            !options.objects && options.reach_appearance() && matches!(changes_in_place(options, map()), (Some(_), _) | (_, true))
+        });
+        if changes_look { Self::MANY } else { self.moved_by(transforms(), n.id.0) }
     }
 
     /// These places, each moved and copied by the Transform effects `effects` of the object with this `seed`.
