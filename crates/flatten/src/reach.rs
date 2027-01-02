@@ -246,18 +246,30 @@ impl Cells {
     /// The cells of `lines`, about as many as there are lines, and none smaller than the mean
     /// length of these, so that a line is in few of them.
     fn new(lines: &[(Point, Point)]) -> Self {
-        let boxes: Vec<_> = lines.iter().map(|(a, b)| Some(Rect::from_points(*a, *b))).collect();
-        let (all, n) = (union(&boxes), lines.len().max(1) as f64);
-        let length: f64 = lines.iter().map(|(a, b)| a.distance(*b)).sum();
-        let size = (all.area() / n).sqrt().max(length / n).max(all.width().max(all.height()) / n);
+        Self::listing(lines.iter().enumerate().map(|(i, l)| (i, *l)), 0.0)
+    }
+
+    /// The cells of the lines of all `outlines`, no smaller than `least`. Each lists the outlines that have
+    /// a line in it instead of the lines.
+    fn of_areas(outlines: &[Outline], least: f64) -> Self {
+        Self::listing(outlines.iter().enumerate().flat_map(|(i, outline)| outline.lines.iter().map(move |l| (i, (l.a, l.b)))), least)
+    }
+
+    /// The cells of `lines`, no smaller than `least`. Each line is listed by the number given with it: these
+    /// are in ascending order, and a cell lists each of them once.
+    fn listing(lines: impl Iterator<Item = (usize, (Point, Point))> + Clone, least: f64) -> Self {
+        let all = lines.clone().map(|(_, (a, b))| Rect::from_points(a, b)).reduce(|a, b| a.union(b)).unwrap_or_default();
+        let (count, length) = lines.clone().fold((0_usize, 0.0), |(n, length), (_, (a, b))| (n + 1, length + a.distance(b)));
+        let n = count.max(1) as f64;
+        let size = (all.area() / n).sqrt().max(length / n).max(all.width().max(all.height()) / n).max(least);
         let size = if size.is_finite() && size > 0.0 { size } else { 1.0 };
         // Off the edges of the art, so that no line that runs along them lies in the middle of cells.
         let start = Point::new(all.x0 - 0.137 * size, all.y0 - 0.137 * size);
         let count = |length: f64| (length / size).ceil() as usize + 1;
         let (columns, rows) = (count(all.width()), count(all.height()));
         let mut cells = Self { start, size, columns, lists: vec![vec![]; columns * rows], winding: vec![] };
-        for (i, (a, b)) in lines.iter().enumerate() {
-            let (a, b) = if a.y <= b.y { (*a, *b) } else { (*b, *a) };
+        for (i, (a, b)) in lines {
+            let (a, b) = if a.y <= b.y { (a, b) } else { (b, a) };
             // A little more than each cell, so that rounding puts no line beside its cell.
             let more = 1e-6 * size;
             for row in cells.place(a.y - more, start.y, rows)..=cells.place(b.y + more, start.y, rows) {
@@ -266,24 +278,11 @@ impl Cells {
                 let (from, to) = if b.y > a.y { (at(top - more), at(top + size + more)) } else { (a.x, b.x) };
                 let across = cells.place(from.min(to) - more, start.x, columns)..=cells.place(from.max(to) + more, start.x, columns);
                 for list in cells.lists.get_mut(row * columns + across.start()..=row * columns + across.end()).into_iter().flatten() {
-                    list.push(i);
+                    if list.last() != Some(&i) {
+                        list.push(i);
+                    }
                 }
             }
-        }
-        cells
-    }
-
-    /// The cells of the lines of all `outlines`. Each lists the outlines that have a line in it instead of
-    /// the lines.
-    fn of_areas(outlines: &[Outline]) -> Self {
-        let lines = || outlines.iter().enumerate().flat_map(|(i, outline)| outline.lines.iter().map(move |l| (i, l)));
-        let mut cells = Self::new(&lines().map(|(_, l)| (l.a, l.b)).collect::<Vec<_>>());
-        let areas: Vec<usize> = lines().map(|(i, _)| i).collect();
-        for list in &mut cells.lists {
-            for entry in list.iter_mut() {
-                *entry = areas.get(*entry).copied().unwrap_or_default();
-            }
-            list.dedup();
         }
         cells
     }
@@ -999,8 +998,8 @@ impl Areas {
             return over;
         }
         let Some(outline) = self.outlines.get(k) else { return over };
-        let cells = self.together.get_or_insert_with(|| Cells::of_areas(&self.outlines));
         let far = REACH + self.margin + STEP;
+        let cells = self.together.get_or_insert_with(|| Cells::of_areas(&self.outlines, far));
         let mut found = vec![false; over.len()];
         let looked = with_most(over.len() * OVER_LOOKS, work, |left| {
             for l in &outline.lines {
@@ -2058,8 +2057,8 @@ mod tests {
         assert!(2 * less < more, "{more} comparisons step by step and {less} from cell to cell");
     }
 
-    /// A curved line is looked at step by step. Its places lie further out in the middle than the straight
-    /// way from the first one to the last, and only they lie in a slot that ends between the two.
+    /// The places beside a curved line lie further out in the middle than the straight way from the first one
+    /// to the last, and only they lie in a slot that ends between the two. The slot is found all the same.
     #[test]
     fn a_slot_beside_a_curved_line_has_an_edge_of_its_own() {
         // The upper side of the bar is a little less than `FLAT` from its chord, so one line stands for it.
