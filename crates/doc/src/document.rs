@@ -752,7 +752,8 @@ impl Document {
     /// The nodes of the ids in `ids` that are in the tree, in no set order, each as
     /// [`Document::node`] finds it: for many ids of which some or all may be gone. The lookup cache
     /// ([`id_index`]), which this builds when there is none, answers for the ids it places, and one
-    /// walk of the tree looks for all the others, however many are missing.
+    /// walk of the tree looks for all the others, however many are missing. Give each id once: how
+    /// often the node of a repeated one comes is not set.
     pub fn nodes_present(&self, ids: impl IntoIterator<Item = NodeId>) -> Vec<&Node> {
         let mut ids = ids.into_iter().peekable();
         let mut out = Vec::new();

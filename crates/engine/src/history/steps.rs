@@ -70,13 +70,13 @@ impl HistorySteps {
         *self = Self::default();
     }
 
-    /// Removes the first `n` steps and returns them.
-    pub(crate) fn take_first(&mut self, n: usize) -> Vec<HistoryEntry> {
+    /// Removes the first `n` steps and gives them one after the other.
+    pub(crate) fn take_first(&mut self, n: usize) -> std::vec::Drain<'_, HistoryEntry> {
         let n = n.min(self.list.len());
         let counted = n.min(self.counted);
         self.counted_bytes -= sum(self.list.get(..counted).unwrap_or_default());
         self.counted -= counted;
-        self.list.drain(..n).collect()
+        self.list.drain(..n)
     }
 
     /// Removes the steps from index `at` on and returns them.
@@ -215,7 +215,7 @@ mod tests {
         let mut steps = HistorySteps::default();
         assert!(steps.pop().is_none());
         assert!(steps.last_mut().is_none());
-        assert!(steps.take_first(3).is_empty());
+        assert_eq!(steps.take_first(3).len(), 0);
         assert!(steps.split_off(3).is_empty());
         assert_eq!(steps.bytes(), 0);
     }

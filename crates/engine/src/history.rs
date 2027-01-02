@@ -1423,7 +1423,7 @@ impl History {
             return;
         }
         self.note_kept(n);
-        let mut dropped = self.undo.take_first(n);
+        let mut dropped: Vec<HistoryEntry> = self.undo.take_first(n).collect();
         if let Some(seen) = &mut self.seen_now {
             // A zero limit can remove even the newest step of the tracked state.
             if self.undo.is_empty() && seen.undo == n && seen.last == dropped.last().map(|e| e.serial) {
@@ -1446,7 +1446,7 @@ impl History {
         if n == 0 {
             return;
         }
-        self.redo.take_first(n);
+        drop(self.redo.take_first(n));
         if let Some(seen) = &mut self.seen_now {
             seen.redo = seen.redo.saturating_sub(n);
         }
