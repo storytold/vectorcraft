@@ -256,8 +256,8 @@ type PlacedGlyph = (u128, u32, String);
 /// The forms that the glyphs of a file draw their characters in, each looked for once.
 pub(crate) struct FormSearch {
     found: RefCell<HashMap<Looked, Option<Arc<DrawnForm>>>>,
-    /// The form that each glyph was last placed in.
-    placed: RefCell<HashMap<PlacedGlyph, Option<Arc<DrawnForm>>>>,
+    /// The outline of each glyph, and the cell in a column that it was last placed by.
+    placed: RefCell<HashMap<PlacedGlyph, (BezPath, Option<ColumnCell>)>>,
     /// How many more times a glyph is looked for among those the features of a face give.
     left: Cell<usize>,
     /// Whether one was not looked for because there was no search left, or was not found where the search
@@ -294,19 +294,21 @@ impl FormSearch {
     }
 
     /// Notes that glyph `glyph` of font `font`, which draws `text`, was placed by the cell that `form` has in a
-    /// column, or on a horizontal line when it has none.
-    pub fn note_placed(&self, (font, glyph): (u128, u32), text: &str, form: Option<&Arc<DrawnForm>>) {
-        self.placed.borrow_mut().insert((font, glyph, text.to_string()), form.cloned());
+    /// column, or on a horizontal line when it has none. `outline` gives the glyph's outline.
+    pub fn note_placed(&self, (font, glyph): (u128, u32), text: &str, form: Option<&Arc<DrawnForm>>, outline: impl FnOnce() -> BezPath) {
+        if DrawnForm::may_be_of(text) {
+            let mut placed = self.placed.borrow_mut();
+            let (_, cell) = placed.entry((font, glyph, text.to_string())).or_insert_with(|| (outline(), None));
+            *cell = form.and_then(|form| form.column);
+        }
     }
 
     /// Was a glyph of font `font` [placed](Self::note_placed) by another cell than the one `face` gives it, or
-    /// does only one of the two exist? A glyph that no form was looked for in `face` counts as placed right.
-    pub fn is_moved_by(&self, font: u128, face: &FontFace) -> bool {
-        let (placed, found) = (self.placed.borrow(), self.found.borrow());
-        let cell = |form: &Option<Arc<DrawnForm>>| form.as_ref().and_then(|form| form.column);
-        placed.iter().filter(|((of, ..), _)| *of == font).any(|((_, glyph, text), before)| {
-            let now = found.get(&(font, *glyph, face.id(), text.clone()));
-            now.is_some_and(|now| cell(now) != cell(before))
+    /// does only one of the two exist?
+    pub fn is_moved_by(&self, font: u128, face: &Arc<FontFace>) -> bool {
+        self.placed.borrow().iter().filter(|((of, ..), _)| *of == font).any(|((_, glyph, text), (outline, cell))| {
+            let form = self.find((font, *glyph), face, text, || outline.clone());
+            form.and_then(|form| form.column) != *cell
         })
     }
 
@@ -959,6 +961,35 @@ mod tests {
         for face in [newer.clone(), db.face(SANS, "Regular").expect("a bundled face")] {
             search.take_face(&mut form, &face);
             assert_eq!(told(&form), (1, newer.id(), Some(vec!["ss01".to_string()])), "after {}", face.family);
+        }
+    }
+
+    /// A mark that one version of a font has as a form for a column and another version draws by default is moved by
+    /// the version that it was not placed with. No form of it was looked for in that version before.
+    #[test]
+    fn a_mark_is_moved_by_a_version_that_draws_it_by_default() {
+        use vectorcraft_text::test_fonts::{Substitution, upright_punctuation_font, vertical_punctuation_font, with_features};
+        const FAMILY: &str = "Form Defaulttest Sans";
+        let db = FontDb::global();
+        // The form of the exclamation mark, and of the question mark.
+        let forms = [Substitution::Single(&[('!', 'I')]), Substitution::Single(&[('?', 'J')])];
+        let [in_form, by_default] = [("Version 1.000", vertical_punctuation_font(false), 0), ("Version 2.000", upright_punctuation_font(), 1)].map(
+            |(version, base, lookup)| {
+                let names = (FAMILY, "Regular", version, "FormDefaulttestSans-Regular");
+                let font = with_features(&base.expect("the base font builds"), names, &[(b"vert", &[lookup])], &forms);
+                db.add_font(font.expect("the test font builds"));
+                let face = db.face(FAMILY, "Regular").expect("the test face");
+                db.versions(&face).into_iter().find(|face| face.version == version).expect("the version")
+            },
+        );
+        let outline = || in_file_space(&in_form, in_form.glyph_for('I'));
+        let form = FormSearch::new().find((1, 9), &in_form, "！", outline).expect("the form for a column");
+        assert!(form.is_vertical(), "a cell in a column");
+        for (placed, same, other) in [(Some(&form), &in_form, &by_default), (None, &by_default, &in_form)] {
+            let search = FormSearch::new();
+            search.note_placed((1, 9), "！", placed, outline);
+            let moved = [(1, same), (1, other), (2, other)].map(|(font, face)| search.is_moved_by(font, face));
+            assert_eq!(moved, [false, true, false], "placed with {}", same.version);
         }
     }
 

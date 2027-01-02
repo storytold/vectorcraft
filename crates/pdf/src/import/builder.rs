@@ -4677,10 +4677,10 @@ impl<'p> Builder<'p> {
 
     /// Notes the `form` that a glyph, by its font and its id, draws `text` in, if the glyph is placed `by_form`:
     /// one that the file sets vertically is placed by the metrics of the file. Only for a font whose face a later
-    /// glyph can still tell.
-    fn note_placed(&mut self, glyph: (u128, u32), text: &str, form: Option<&Arc<DrawnForm>>, by_form: bool) {
+    /// glyph can still tell. `outline` gives the glyph's outline.
+    fn note_placed(&self, glyph: (u128, u32), text: &str, form: Option<&Arc<DrawnForm>>, by_form: bool, outline: impl FnOnce() -> BezPath) {
         if by_form && self.undecided.contains_key(&glyph.0) {
-            self.forms.note_placed(glyph, text, form);
+            self.forms.note_placed(glyph, text, form, outline);
         }
     }
 
@@ -5018,7 +5018,7 @@ impl<'p> Builder<'p> {
         };
         if let Some(face) = &told {
             self.settle_face(&look, face);
-            self.note_placed((key, glyph), &text, form.as_ref(), !upright && drawn.is_some());
+            self.note_placed((key, glyph), &text, form.as_ref(), !upright && drawn.is_some(), || o.outline());
         }
         if authored {
             let stroke = drawn.and_then(|(_, stroke)| stroke);
