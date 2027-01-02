@@ -12696,13 +12696,14 @@ impl Step<'_> {
                     return;
                 }
             }
-            let map = transform.as_ref().filter(|(_, copies, ..)| *copies > 0 && self.offset_later()).map(|(m, ..)| *m);
-            let copied = crate::geometry::Copied { map, rule };
-            let whole = path;
-            let path = copied.source(&whole);
             let stage = self.effect.map(|effect| vectorcraft_plugins::deferred::Stage { object: seed, effect, item: None });
             let ctx = GeomContext::of(leaf);
             let ctx = GeomContext { seed, stage, joined: self.joined(ctx.stroke), ..ctx };
+            let joins = self.offset_later() && !crate::geometry::outlines_copies(&ctx);
+            let map = transform.as_ref().filter(|(_, copies, ..)| *copies > 0 && joins).map(|(m, ..)| *m);
+            let copied = crate::geometry::Copied { map, rule };
+            let whole = path;
+            let path = copied.source(&whole);
             let out = charging_members(|| apply_counted(&e.id, params, &path, bounds, &ctx, room, self.strict)).and_then(|out| {
                 // The subpaths that a fill of the path keeps ([`one_piece`]) take the effect with it.
                 let effect = (e.id.as_str(), params, bounds);

@@ -170,6 +170,36 @@ fn the_first_of_outline_stroke_and_offset_path_decides_the_direction_of_mirrored
     }
 }
 
+/// The even-odd rule would leave holes where copies overlap, so an Offset Path takes the outline of all of them. An
+/// Outline Stroke that runs before it draws the dashes along each copy, also where the copies overlap.
+#[test]
+fn dashes_of_copies_by_the_even_odd_rule_run_along_each_copy_before_an_offset() {
+    let mut n = painted(SQUARE, vec![stroke(|s| s.dash = Some(Dash { pattern: vec![3.0], ..Dash::default() }))]);
+    let NodeKind::Path { rule, .. } = &mut n.kind else { panic!("a path") };
+    *rule = FillRule::EvenOdd;
+    let (outline, grow) = (fx("path.outlineStroke", json!({})), fx("path.offsetPath", json!({"offset": 2})));
+    let square = path(SQUARE);
+    for mirror in [false, true] {
+        let copy = fx("distort.transform", json!({"moveV": 12, "reflectX": mirror, "copies": 1}));
+        let (map, _) = crate::distort::transform_map(square.bounds().unwrap(), &copy.params, 1);
+        let copies = PathData::new([square.clone(), square.transformed(map)].into_iter().flat_map(|copy| copy.subpaths).collect());
+        for (what, later, apart) in [("Outline Stroke first", [&outline, &grow], true), ("Offset Path first", [&grow, &outline], false)] {
+            let what = format!("{what}, mirrored {mirror}");
+            let mut own = n.clone();
+            own.appearance.items[0].effects_mut().extend(later.map(Clone::clone));
+            assert_eq!(made(&own, copy.clone(), false).subpaths == copies.subpaths, apart, "{what}, on the stroke");
+            let _group = crate::raster::LaterGroups::enter_listed(&later, 9);
+            assert_eq!(made(&n, copy.clone(), false).subpaths == copies.subpaths, apart, "{what}, on a group");
+        }
+        let ctx = GeomContext::of(&n).item(&n.appearance.items[0]);
+        let run = |effects: &[Effect], path: &PathData| apply_geometry_with(effects, path, path.bounds().unwrap(), &ctx);
+        let want = run(&[outline.clone(), grow.clone()], &copies);
+        assert!(!want.is_empty(), "the effects leave an outline");
+        let listed = run(&[copy, outline.clone(), grow.clone()], &square);
+        assert_eq!(listed.subpaths, want.subpaths, "in the list, mirrored {mirror}");
+    }
+}
+
 /// Where Outline Stroke and Offset Path are in different places, the one that runs first decides: one after the Transform
 /// effect in its list, then one on the stroke, then one on a group around the path.
 #[test]

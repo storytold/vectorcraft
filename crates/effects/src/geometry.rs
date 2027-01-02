@@ -308,8 +308,7 @@ fn fills_copies_together(ctx: &GeomContext) -> bool {
     }
     let mut takes_area = region || clips || !appearance.items.iter().any(crate::draws);
     for item in appearance.items.iter().filter(|i| crate::draws(i)) {
-        let stroke = if let AppearanceItem::Stroke(s) = item { Some(s) } else { ctx.stroke };
-        takes_area |= match (joins_area(item.effects(), stroke).or_else(|| LaterGroups::joined(stroke)), item) {
+        takes_area |= match (item_joins(ctx, item), item) {
             // An Offset Path makes its outline anew.
             (Some(true), _) => true,
             (Some(false), _) => return false,
@@ -319,6 +318,27 @@ fn fills_copies_together(ctx: &GeomContext) -> bool {
         };
     }
     takes_area
+}
+
+/// [`joins_area`] of what runs on `item`, a fill or stroke drawn along the object's path: its own effects, then
+/// those of the groups around the object.
+fn item_joins(ctx: &GeomContext, item: &AppearanceItem) -> Option<bool> {
+    let stroke = if let AppearanceItem::Stroke(s) = item { Some(s) } else { ctx.stroke };
+    joins_area(item.effects(), stroke).or_else(|| crate::raster::LaterGroups::joined(stroke))
+}
+
+/// Does an Outline Stroke that runs before any Offset Path draw a stroke along each copy that a Transform effect
+/// with context `ctx` makes ([`joins_area`])? The copies then stay as they are, and are not put together
+/// ([`Copied`]). The first later effect that decides counts, as in [`fills_copies_together`].
+pub(crate) fn outlines_copies(ctx: &GeomContext) -> bool {
+    if let Some(joined) = ctx.joined {
+        return !joined;
+    }
+    let on_object = ctx.item.is_none() && !crate::reshape::PathShapes::on();
+    match ctx.appearance.filter(|a| on_object && a.items.iter().any(crate::draws)) {
+        Some(a) => a.items.iter().filter(|i| crate::draws(i)).any(|item| item_joins(ctx, item) == Some(false)),
+        None => crate::raster::LaterGroups::joined(ctx.stroke) == Some(false),
+    }
 }
 
 /// [`apply_geometry_with`] whose effects keep to `budget`, raised to what `path` costs where that
@@ -1330,7 +1350,7 @@ fn run(
         if work.as_deref().is_some_and(|left| !left.fits(expected(&e.id, &p, &cur, b, ctx.seed, limit))) {
             return None;
         }
-        // Whether this effect makes copies that an Offset Path takes.
+        // Whether this effect makes copies that an Offset Path takes. [`outlines_copies`] leaves some of them out.
         let offset_here = last_offset.is_some_and(|offset| at < offset);
         let copied = ((offset_later || offset_here) && e.id == "distort.transform")
             .then(|| distort::transform_map(b, &p, ctx.seed))
@@ -1342,7 +1362,7 @@ fn run(
             ..*ctx
         };
         let place = StepAt { list: ctx.item, again, part: false, effect: at };
-        let copied = Copied { map: copied, rule: ctx.rule };
+        let copied = Copied { map: copied.filter(|_| !outlines_copies(&ctx)), rule: ctx.rule };
         let link = Link { e, p: &p, bounds: b, limit, ctx: &ctx.at(effects, e), at: place, copied };
         let next = match &part {
             None => link.apply(&cur, &mut showing)?.map(|next| (next, None)),

@@ -84,7 +84,8 @@ fn needs_paths(n: &Node) -> bool {
         || (n.children().is_some() && n.appearance.items.iter().any(effects::draws))
 }
 
-fn changes_symbol_art(n: &Node) -> bool {
+/// Does instance `n` change the art of its symbol: parts of it, its colors or the width of its strokes?
+pub(super) fn changes_symbol_art(n: &Node) -> bool {
     let extras = n.extras();
     !extras.symbol_overrides.is_empty() || extras.repeater_color.is_some() || stain(n).is_some() || scales_art_strokes(n)
 }

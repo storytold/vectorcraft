@@ -1,7 +1,7 @@
 //! Symbols whose art holds an image that staging makes ([`holds_stage`]), such as a Rasterize image that
 //! Transform effects move.
 //!
-//! Staging puts such images in the art of a symbol once, for all its instances. Two kinds of objects need
+//! Staging puts such images in the art of a symbol once, for all its instances. Three kinds of objects need
 //! more than that image:
 //!
 //! - An object that builds its art from the outlines of its members ([`super::builds_from_outlines`]), and an
@@ -11,9 +11,11 @@
 //!   them. They would reshape the images and not the art the images are made of. An instance of such a symbol
 //!   is staged as the group of its placed art, and so is one of a symbol whose adjusted and live objects, and
 //!   groups that become one image ([`staged_whole`]), stay as they are because other instances change parts of
-//!   it. The same holds for a symbol with changed parts whose type becomes one image with its painted frame: the
-//!   image in the symbol has the colors of the symbol, and each instance gets one with its own. An inline
-//!   graphic of type that shows such a symbol gets a symbol of its own with that art ([`super::inline`]).
+//!   it. An inline graphic of type that shows such a symbol gets a symbol of its own with that art
+//!   ([`super::inline`]).
+//! - Type that becomes one image with its painted frame has the colors of the symbol in that image. An instance
+//!   that changes parts of such a symbol is staged as the group of its placed art too. The other instances show
+//!   the image in the symbol.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -24,6 +26,7 @@ use vectorcraft_doc::{Document, Node, NodeKind, Symbol, symbol_overrides};
 use vectorcraft_render::effects;
 
 use super::inline::StagedGraphics;
+use super::moved::changes_symbol_art;
 use super::report::{FlattenReport, Target};
 use super::{builds_from_outlines, holds_shown_stage, holds_stage, is_container, moves_live_images, staged_masks, staged_whole};
 
@@ -38,9 +41,11 @@ pub(super) struct StagedSymbols {
     /// Those of `moving` with groups that staging leaves live in the symbol, also through its instances.
     groups: BTreeSet<String>,
     /// Those of `moving` with adjusted and live objects and groups that staging leaves as they are
-    /// ([`FlattenReport::keeps_parts`]), or with changed type that becomes one image with its frame, also through
-    /// its instances.
+    /// ([`FlattenReport::keeps_parts`]), also through its instances. A symbol with changed parts that shows one of
+    /// `framed` counts too.
     parts: BTreeSet<String>,
+    /// Those of `moving` with changed parts and with type that becomes one image with its painted frame.
+    framed: BTreeSet<String>,
     /// Starts the names of the symbols with live art. Empty before the document is looked at.
     prefix: String,
     /// The symbols whose live art objects show, still to be added to the document.
@@ -72,7 +77,12 @@ impl StagedSymbols {
         found.prefix = format!("{LIVE}{free}:");
         let moving = |s: &Symbol| found.moving.contains(&s.name);
         let groups = named(&|s| moving(s) && drawn(&s.art, true) && found.keeps_groups(&s.art, to, (false, repainted.contains(s.name.as_str()))));
-        let parts = named(&|s| moving(s) && overridden.contains(&s.name) && found.keeps_parts(&s.art, to, true));
+        let changed = |s: &Symbol| moving(s) && overridden.contains(&s.name);
+        let mut parts = named(&|s| changed(s) && found.keeps_parts(&s.art, to, true));
+        let framed = named(&|s| changed(s) && frames_type(&s.art, to, true));
+        let around = framed.iter().filter_map(|name| shown_by.get(name.as_str())).flatten().map(|name| (*name).to_string()).collect();
+        parts.extend(with_symbols_around(&shown_by, around).into_iter().filter(|name| overridden.contains(name)));
+        found.framed = framed;
         found.groups = with_symbols_around(&shown_by, groups);
         found.parts = with_symbols_around(&shown_by, parts);
         found
@@ -186,6 +196,12 @@ impl StagedSymbols {
         self.parts.contains(symbol) || (!groups_live && self.groups.contains(symbol))
     }
 
+    /// Does instance `n` of `symbol` change parts of it that hold type with a painted frame, which is one image in
+    /// the symbol? Such an instance is staged as the group of its art.
+    pub fn changes_framed_type(&self, n: &Node, symbol: &str) -> bool {
+        self.framed.contains(symbol) && changes_symbol_art(n)
+    }
+
     /// Does `n`, art of a symbol, show a group or layer that staging leaves live there, with an image that
     /// moves in it: one whose own effects, fills or strokes change more than the place of the image, or an
     /// object with crop marks around it? Or an object that builds from the outlines of live art or reshapes it
@@ -212,7 +228,8 @@ impl StagedSymbols {
     /// Does live object `n` show, at any depth and in the opacity masks of its members, an object whose own
     /// effects draw more than the finished images in the symbols that object shows ([`Self::reshapes_shown`]),
     /// or an instance or inline graphic of a symbol that leaves such an object to its instances
-    /// ([`Self::placed_apart`])? Staging has to look at each of them.
+    /// ([`Self::placed_apart`]), or an instance of one whose framed type instances change
+    /// ([`Self::changes_framed_type`])? Staging has to look at each of them.
     pub fn reshapes_inside(&self, n: &Node, to: Target) -> bool {
         !self.moving.is_empty() && self.reshapes_member(n, to, false)
     }
@@ -225,23 +242,21 @@ impl StagedSymbols {
     /// [`Self::reshapes_member`] for `n` itself, its opacity mask included.
     fn reshapes_drawn(&self, n: &Node, to: Target, in_blend: bool) -> bool {
         self.reshapes_shown(n, to, ClipGraphics::of_symbol(in_blend))
-            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.placed_apart(symbol, false))
+            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.placed_apart(symbol, false) || self.framed.contains(symbol))
             || effects::inline_symbols(n).any(|symbol| self.placed_apart(symbol, false))
             || mask_art(n).is_some_and(|art| self.reshapes_drawn(art, to, false))
             || self.reshapes_member(n, to, in_blend)
     }
 
     /// Does `n`, art of a symbol with changed parts, show an adjusted or live object that staging leaves as it
-    /// is there, with an image that moves in it, or a group or type that becomes one image ([`staged_whole`])?
-    /// An image in the symbol cannot show the paints that an instance gives the parts of these. The opacity
-    /// masks in `n` count too.
+    /// is there, with an image that moves in it, or a group that it makes one image of elsewhere
+    /// ([`staged_whole`])? The opacity masks in `n` count too.
     fn keeps_parts(&self, n: &Node, to: Target, root: bool) -> bool {
         if !drawn(n, root) {
             return false;
         }
         let kept = match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => effects::has_adjustment(n) && self.moves(symbol),
-            NodeKind::Text(_) => staged_whole(n, to),
             _ if is_container(n) => staged_whole(n, to) || (effects::has_adjustment(n) && holds_stage(n, to)),
             _ => moves_live_images(n, to),
         };
@@ -294,6 +309,15 @@ impl StagedSymbols {
             });
         });
     }
+}
+
+/// Does `n`, art of a symbol, show type that becomes one image with its painted frame ([`staged_whole`])? The opacity
+/// masks in `n` count too.
+fn frames_type(n: &Node, to: Target, root: bool) -> bool {
+    drawn(n, root)
+        && ((matches!(n.kind, NodeKind::Text(_)) && staged_whole(n, to))
+            || mask_art(n).is_some_and(|art| frames_type(art, to, true))
+            || n.children().is_some_and(|ch| ch.iter().any(|c| frames_type(c, to, false))))
 }
 
 /// Run `edit` on the name of the symbol that instance `n` shows, or of each that type `n` shows inline.

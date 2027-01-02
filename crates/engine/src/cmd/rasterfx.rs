@@ -3272,16 +3272,16 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
 
 /// Symbol instance `n` as the group of the art that the canvas draws for it, when that art holds an image
 /// that moves ([`holds_stage`]) and the symbol cannot hold the image for `n`: `n` has a color adjustment,
-/// which recolors the art here, or staging leaves groups live in the symbol, or instances change parts of it
-/// that an image in it cannot show ([`StagedSymbols::placed_apart`]). When the staging budget has room, [`staged`] makes the images.
-/// Otherwise the bake makes those of a recolored instance from its moved art, and any other instance shows the
-/// images in its symbol. `None` for that instance and any other object, for an instance whose placement exceeds
-/// the remaining work, for one with raster effects on a clipping path in it, and inside the art of its own
-/// symbol or of [`MAX_DEPTH`] placed instances.
+/// which recolors the art here, staging leaves groups or changed parts live in the symbol
+/// ([`StagedSymbols::placed_apart`]), or `n` changes type that is one image with its frame there
+/// ([`StagedSymbols::changes_framed_type`]). When the staging budget has room, [`staged`] makes the images. Otherwise the bake makes those of a recolored instance from its moved art, and
+/// any other instance shows the images in its symbol. `None` for that instance and any other object, for an
+/// instance whose placement exceeds the remaining work, for one with raster effects on a clipping path in it,
+/// and inside the art of its own symbol or of [`MAX_DEPTH`] placed instances.
 fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
     let adjusted = effects::has_adjustment(n);
-    let apart = report.symbols.placed_apart(symbol, report.groups_live);
+    let apart = report.symbols.placed_apart(symbol, report.groups_live) || report.symbols.changes_framed_type(n, symbol);
     if report.keeps_parts || !(adjusted || apart) || !effects::keeps_canvas_type(n) {
         return None;
     }
@@ -7767,6 +7767,39 @@ mod tests {
         // Blue that multiplies with white stays blue.
         let off = [32, 96, 208, 255].iter().zip(&drawn.pixels[..4]).map(|(want, got)| got.abs_diff(*want)).max();
         assert!(off < Some(4), "{:?}", &drawn.pixels[..4]);
+    }
+
+    /// An instance that gives the framed type of its symbol another color gets an image of its own. An instance
+    /// without changes stays an instance, which shows the image in the symbol and takes none from the limit.
+    #[test]
+    fn only_the_instance_that_changes_framed_type_gets_an_image_of_its_own() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Symbol, SymbolOverride};
+
+        let (mut doc, text) = framed_type_that_mixes();
+        doc.symbols.push(Symbol { dynamic: true, name: "S".into(), art: Arc::new(text) });
+        let [plain, mut changed] = [(); 2].map(|()| instance_of(&mut doc, "S"));
+        let (plain_id, changed_id) = (plain.id, changed.id);
+        let fill = Some(Paint::solid(Color::WHITE));
+        changed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
+        for n in [plain, changed] {
+            doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+        }
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.mixing = super::Mixing::Opaque;
+        report.live_raster.mixing = super::Mixing::Opaque;
+        let out = super::staged_document(&doc, &mut report).unwrap();
+        let mut instances = vec![];
+        out.layers[0].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                instances.push(n.id);
+            }
+        });
+        assert_eq!(instances, [plain_id], "instead of {changed_id:?} there is an image");
+        assert_eq!(images_and_effects(&out.layers[0]).0, 1, "images in the layer");
+        assert_eq!(images_and_effects(&out.symbol("S").unwrap().art).0, 1, "images in the symbol");
     }
 
     /// On a page whose objects knock each other out, the image of a group whose fill mixes shows the top member
