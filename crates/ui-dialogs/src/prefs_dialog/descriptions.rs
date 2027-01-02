@@ -506,6 +506,10 @@ pub const DESCRIPTIONS: &[(&str, &str)] = &[
         "The lines between the sections of panels and between the groups of the toolbars, the Control bar, the Document Bar and the status bar. In these bars Accent Glow is a plain line. Accent Tint and Accent Glow use the accent color of the interface. With high contrast the lines keep their high contrast color, and this setting has no effect.",
     ),
     (
+        "underlinePanelLabels",
+        "Underlines the labels in the Control bar and the panels that open a panel or more settings, such as Stroke, Opacity and Style; off, a label is underlined only while the pointer is over it or it has the keyboard focus. With high contrast the labels stay underlined.",
+    ),
+    (
         "autoCollapseIconPanels",
         "A panel opened from its icon closes when you press Esc or click outside it; off, it stays open until you click an icon.",
     ),
