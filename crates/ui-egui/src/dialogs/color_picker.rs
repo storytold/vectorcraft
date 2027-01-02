@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::recolor::ColorKey;
 use vectorcraft_color::{Color, GradientKind, GradientStop, Paint};
-use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId};
+use vectorcraft_doc::{ColorMode, ColorProfiles, Document, NodeId, NodeKind};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::swatchlib;
 use vectorcraft_engine::script::DialogAnswer;
@@ -91,6 +91,8 @@ pub(crate) enum Target {
         index: usize,
         /// The stops of each gradient when the picker opened, per object and run. Empty for runs without stops.
         stops: RunSnapshots<StopLook>,
+        /// Where the runs of the type objects in `stops` started then ([`starts_without_preview`]).
+        starts: BTreeMap<NodeId, Vec<usize>>,
     },
     /// The active point of the freeform gradient in the fill or stroke proxy (`characters`: as for a stop).
     FreeformPoint {
@@ -98,11 +100,14 @@ pub(crate) enum Target {
         reverts: u64,
         stroke: bool,
         owner: Option<(NodeId, Option<usize>)>,
+        /// The objects selected when the picker opened. The color goes to the point of each of their freeform gradients.
+        objects: BTreeSet<NodeId>,
         /// Type frames selected when the picker opened.
         type_paths: BTreeSet<NodeId>,
         characters: Characters,
         index: usize,
-        /// The document positions per run when the picker opened, used to detect points shifting indices.
+        /// The document positions of each gradient's points when the picker opened, per object and run, used to detect
+        /// points shifting indices. Only the new point of each for a point in `added`. Empty for paints without points.
         points: RunSnapshots<Point>,
         added: Option<(u64, Vec<NodeId>)>,
     },
@@ -162,8 +167,8 @@ impl Target {
     /// row sits at its index), its preview and OK would land on an unrelated gradient. The same goes
     /// for one opened on the default for new art when art comes behind the proxy, or when a text
     /// range supplies a solid color or None while the object and row stay the same, or for one opened on
-    /// selected characters when others are selected. A stop's picker writes to each selected gradient,
-    /// and a picker for a stop or point of type frames writes to each selected frame, so the same goes
+    /// selected characters when others are selected. A picker for a stop or freeform point writes to each
+    /// selected gradient, and one for type frames writes to each selected frame, so the same goes
     /// when the set of selected objects or frames changes. It also goes for a stop or freeform point
     /// when another one took its index ([`stop_replaced`], [`point_replaced`]).
     /// An artboard's picker has nothing to color once its artboard is gone.
@@ -183,18 +188,26 @@ impl Target {
         };
         let on_characters = characters.is_some();
         let replaced = match self {
-            Self::GradientStop { index, stops, .. } => {
-                runs_replaced(stops, &stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index), stop_replaced)
+            Self::GradientStop { index, stops, starts, .. } => {
+                let now = stops_at(app, stroke, owner, !type_paths.is_empty(), on_characters, defaults_only, *index);
+                stop_runs_replaced(stops, &now, *starts == starts_without_preview(app, stops, characters))
             }
-            Self::FreeformPoint { index, points, .. } => {
-                runs_replaced(points, &points_at(app, stroke, owner, on_characters), |before, after| point_replaced(before, after, *index))
+            Self::FreeformPoint { index, points, added, .. } => {
+                let tag = added.as_ref().map(|(tag, _)| *tag);
+                // The snapshot of a point added to several gradients at once has only that point of each.
+                let index = if tag.is_some() { 0 } else { *index };
+                runs_replaced(points, &points_at(app, stroke, owner, on_characters, tag), |before, after| point_replaced(before, after, index))
             }
             _ => false,
         };
         let other_targets = match self {
             Self::GradientStop { objects, .. } => characters.is_none() && !defaults_only && *objects != selected_objects(app),
-            Self::FreeformPoint { added: Some((tag, ids)), index, .. } => {
-                app.session.added_freeform_point_tag(*index) != Some(*tag) || app.session.active().is_none_or(|doc| doc.selection.subjects() != ids)
+            Self::FreeformPoint { objects, added, index, .. } => {
+                let new_point_gone = added.as_ref().is_some_and(|(tag, ids)| {
+                    app.session.added_freeform_point_tag(*index) != Some(*tag)
+                        || app.session.active().is_none_or(|doc| doc.selection.subjects() != ids)
+                });
+                new_point_gone || (characters.is_none() && *objects != selected_objects(app))
             }
             _ => false,
         };
@@ -567,14 +580,15 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
             if !f.points.is_empty() {
                 let index = app.session.selected_freeform_point().filter(|i| in_front && *i < f.points.len()).unwrap_or(0);
                 let color = f.points[index].color;
-                let points = points_at(app, stroke, owner, characters.is_some());
+                let objects = selected_objects(app);
                 let added = app
                     .session
                     .added_freeform_point_tag(index)
                     .filter(|_| in_front)
                     .zip(app.session.active().map(|doc| doc.selection.subjects().to_vec()));
+                let points = points_at(app, stroke, owner, characters.is_some(), added.as_ref().map(|(tag, _)| *tag));
                 return (
-                    Target::FreeformPoint { document, reverts, stroke, owner, type_paths, characters, index, points, added },
+                    Target::FreeformPoint { document, reverts, stroke, owner, objects, type_paths, characters, index, points, added },
                     color,
                     Unchanged::Keep(color),
                 );
@@ -587,8 +601,9 @@ fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Ta
             let color = g.gradient.stops[index].color;
             let stops = stops_at(app, stroke, owner, !type_paths.is_empty(), characters.is_some(), defaults_only, index);
             let objects = selected_objects(app);
+            let starts = starts_without_preview(app, &stops, characters);
             (
-                Target::GradientStop { document, reverts, stroke, owner, objects, type_paths, characters, defaults_only, index, stops },
+                Target::GradientStop { document, reverts, stroke, owner, objects, type_paths, characters, defaults_only, index, stops, starts },
                 color,
                 Unchanged::Keep(color),
             )
@@ -1950,10 +1965,68 @@ fn stops_at(
 
 /// Match both sets of starts so a run can split or merge during a preview.
 fn runs_replaced<T>(then: &RunSnapshots<T>, now: &RunSnapshots<T>, replaced: impl Fn(&[T], &[T]) -> bool) -> bool {
-    fn at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
-        runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
-    }
-    then.iter().any(|(&start, before)| replaced(before, at(now, start))) || now.iter().any(|(&start, after)| replaced(at(then, start), after))
+    then.iter().any(|(&start, before)| replaced(before, run_at(now, start))) || now.iter().any(|(&start, after)| replaced(run_at(then, start), after))
+}
+
+/// The values of the run of an object that the byte of `start` is in.
+fn run_at<T>(runs: &RunSnapshots<T>, (id, byte): (NodeId, usize)) -> &[T] {
+    runs.range((id, 0)..=(id, byte)).next_back().map(|(_, values)| values.as_slice()).unwrap_or_default()
+}
+
+/// Where the runs of each type object in `runs` start in the document without the preview on show. Of a type object in
+/// which the picker edits `characters`, only the starts between these.
+fn starts_without_preview(app: &VectorcraftApp, runs: &RunSnapshots<StopLook>, characters: Characters) -> BTreeMap<NodeId, Vec<usize>> {
+    let Some(st) = app.session.active() else { return BTreeMap::new() };
+    let doc = st.history_document();
+    let edited = |start: &usize| characters.is_none_or(|(_, from, to, story)| story || (from < *start && *start < to));
+    let starts = |id| -> Option<Vec<usize>> {
+        let NodeKind::Text(text) = &doc.node(id)?.kind else { return None };
+        let starts = text.runs.iter().scan(0, |end, run| Some(std::mem::replace(end, *end + run.text.len())));
+        Some(starts.filter(edited).collect())
+    };
+    let ids: BTreeSet<NodeId> = runs.keys().map(|(id, _)| *id).collect();
+    ids.into_iter().filter_map(|id| Some((id, starts(id)?))).collect()
+}
+
+/// Whether [`stop_replaced`] finds another stop in a run of `now`, except in a run that [`merged_by_color`]. `previewed`: the
+/// runs start where they did in the document without the preview. Each preview and the OK run on that document, so a run
+/// then still has the picker's stop that it had in `then`.
+fn stop_runs_replaced(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>, previewed: bool) -> bool {
+    let opened;
+    let now = if !previewed || then.keys().eq(now.keys()) {
+        now
+    } else {
+        opened = with_flags_of(then, now);
+        &opened
+    };
+    let kept = then.iter().filter(|(start, before)| now.contains_key(*start) || !merged_by_color(before, run_at(now, **start)));
+    runs_replaced(&kept.map(|(start, before)| (*start, before.clone())).collect(), now, stop_replaced)
+}
+
+/// The runs `now` with the flag of each run on the stop at the index that has it in `then`. Runs that start at other places
+/// are matched anew, which can give a run a stop that goes with the picker's although it had none.
+fn with_flags_of(then: &RunSnapshots<StopLook>, now: &RunSnapshots<StopLook>) -> RunSnapshots<StopLook> {
+    let flagged = |start, stops: &[StopLook]| {
+        let index = run_at(then, start).iter().position(|stop| stop.recolors);
+        stops.iter().enumerate().map(|(i, stop)| StopLook { recolors: index == Some(i), ..stop.clone() }).collect()
+    };
+    now.iter().map(|(start, stops)| (*start, flagged(*start, stops))).collect()
+}
+
+/// Whether a run with the stops `then` looks like `now`, the run that it is now part of, once its flagged stop takes the color
+/// of the flagged stop of `now`. The two flagged stops can have different indices.
+fn merged_by_color(then: &[StopLook], now: &[StopLook]) -> bool {
+    let picked = now.iter().find(|stop| stop.recolors).map(|stop| &stop.paint);
+    then.len() == now.len()
+        && then.iter().zip(now).all(|(old, new)| {
+            let mut paint = old.paint.clone();
+            if let Some(picked) = picked.filter(|_| old.recolors) {
+                paint = picked.clone();
+                // The edit of the color keeps the opacity of each stop.
+                paint.1 = old.paint.1;
+            }
+            old.offset == new.offset && paint == new.paint
+        })
 }
 
 /// Detect another index or offset of the stop that the picker recolors, a change in the number of stops at that offset, or
@@ -1976,11 +2049,15 @@ fn stop_replaced(then: &[StopLook], now: &[StopLook]) -> bool {
                 .any(|(j, previous)| j != index && previous.paint == new.paint && now.get(j).is_none_or(|current| current.paint != new.paint)))
 }
 
-/// Where the points of the freeform gradient behind the fill or stroke proxy are in the document. Empty without one,
-/// and for an object of a symbol instance, whose points are in the symbol's coordinates.
-fn points_at(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>, characters: bool) -> RunSnapshots<Point> {
-    let positions =
-        |freeform: Option<vectorcraft_color::Freeform>| freeform.map(|f| f.points.iter().map(|point| point.at).collect()).unwrap_or_default();
+/// Where the points of each freeform gradient that the picker recolors are in the document: the one behind the fill or
+/// stroke proxy and those of the other selected objects. Empty for paints without points, and for an object of a symbol
+/// instance, whose points are in the symbol's coordinates. With `tag`, only the point that one edit added to each gradient
+/// with that tag, which can have another index in each.
+fn points_at(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<usize>)>, characters: bool, tag: Option<u64>) -> RunSnapshots<Point> {
+    let positions = |freeform: Option<vectorcraft_color::Freeform>| -> Vec<Point> {
+        let points = freeform.map(|f| f.points).unwrap_or_default();
+        points.iter().filter(|point| tag.is_none_or(|tag| point.selection_tag == tag)).map(|point| point.at).collect()
+    };
     if characters {
         return app.session.proxy_character_freeforms(stroke).into_iter().map(|(id, byte, f)| ((id, byte), positions(f))).collect();
     }
@@ -1991,7 +2068,11 @@ fn points_at(app: &VectorcraftApp, stroke: bool, owner: Option<(NodeId, Option<u
         Some(((id, item), st)) if !st.selection.is_type_paths() => st.doc.node(id).and_then(|node| node.proxy_freeform(stroke, item)),
         _ => app.session.proxy_freeform(stroke),
     };
-    BTreeMap::from([(OBJECT_RUN, positions(freeform.map(|(f, _)| f)))])
+    let mut runs = BTreeMap::from([(OBJECT_RUN, positions(freeform.map(|(f, _)| f)))]);
+    if owner.is_some() {
+        runs.extend(app.session.proxy_object_freeforms(stroke).into_iter().map(|(id, byte, f)| ((id, byte), positions(f))));
+    }
+    runs
 }
 
 /// Whether another freeform point may have taken this index: points were removed, or the points are placed as if
@@ -2019,6 +2100,12 @@ fn artboard_index(app: &VectorcraftApp, artboard: u32) -> Option<usize> {
     app.session.active()?.doc.artboards.iter().position(|board| board.id == artboard)
 }
 
+/// Whether the picker's edit names the object it opened on. A picker opened on a type object (`characters` false) still
+/// edits all of it when some of its characters are selected later. Any other edit goes to the selection.
+fn names_whole_type(app: &VectorcraftApp, characters: bool) -> bool {
+    !characters && app.session.proxy_text_selection().is_some()
+}
+
 /// The params of the `paint.editGradient` that recolors stop `index` of the picker's gradient and the stop that goes with it
 /// in each other gradient, still without a color.
 fn stop_color_params(
@@ -2030,9 +2117,7 @@ fn stop_color_params(
     index: usize,
 ) -> Value {
     let mut params = json!({"stroke": stroke, "stop": {"index": index, "matching": true, "skipFreeform": true}, "keepModel": true});
-    // A picker opened on a type object still edits all of it when some of its characters are selected later.
-    let whole_type = !characters && app.session.proxy_text_selection().is_some();
-    if whole_type {
+    if names_whole_type(app, characters) {
         set_owner(&mut params, owner, false);
     }
     if defaults_only {
@@ -2060,11 +2145,15 @@ fn paint_command(app: &VectorcraftApp, target: &Target, c: Color) -> (&'static s
             params["stop"]["color"] = color_json(&c);
             ("paint.editGradient", params)
         }
-        Target::FreeformPoint { stroke, owner, type_paths, index, added, .. } => {
+        // Each selected freeform gradient that has the point recolors it. The other selected art stays as it is.
+        Target::FreeformPoint { stroke, owner, type_paths, characters, index, added, .. } => {
             let mut params = json!({ "color": color_json(&c), "stroke": stroke, "keepModel": true, "skipMissing": true });
             if added.is_none() {
                 params["index"] = json!(index);
-                set_owner(&mut params, *owner, !type_paths.is_empty());
+                let frames = !type_paths.is_empty();
+                if frames || names_whole_type(app, characters.is_some()) {
+                    set_owner(&mut params, *owner, frames);
+                }
             }
             ("paint.freeform.setPoint", params)
         }

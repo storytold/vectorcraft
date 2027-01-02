@@ -141,6 +141,26 @@ impl Session {
             .collect()
     }
 
+    /// The freeform gradients that a point edit without explicit targets writes on the selected objects when no characters
+    /// and no type paths are selected, in document coordinates: the object, the byte at which the run starts in its text
+    /// (0 for a row of its appearance), and the gradient. `None` stands for a paint that is no freeform gradient.
+    pub fn proxy_object_freeforms(&self, stroke: bool) -> Vec<(NodeId, usize, Option<Freeform>)> {
+        let mut out = vec![];
+        for (node, index) in self.edited_rows(stroke).unwrap_or_default() {
+            match &node.kind {
+                NodeKind::Text(text) if index.is_none() => {
+                    let mut byte = 0;
+                    for run in &text.runs {
+                        out.push((node.id, byte, character_freeform(text, &run.style, stroke).map(|(f, _)| f)));
+                        byte += run.text.len();
+                    }
+                }
+                _ => out.push((node.id, 0, node.proxy_freeform(stroke, index).map(|(f, _)| f))),
+            }
+        }
+        out
+    }
+
     /// Each selected type path's freeform gradient in document coordinates.
     pub fn proxy_type_path_freeforms(&self, stroke: bool) -> Vec<(NodeId, Option<Freeform>)> {
         let Some(st) = self.active().filter(|st| st.selection.is_type_paths()) else { return vec![] };

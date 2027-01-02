@@ -1175,6 +1175,116 @@ fn invalid_counted_gradients_are_refused() {
     }
 }
 
+/// A contour gradient comes before a freeform one. The Selection tool's proxy shows the first, and the Gradient tool's the
+/// second. A recorded sample keeps which of the two sorts takes the color, and recolors the same art with the other tool.
+#[test]
+fn a_saved_sample_recolors_freeform_art_as_it_did_at_first() {
+    let even = |hex: &str| ramp([(hex, 0.0), (hex, 100.0)]);
+    for (record, play, freeform) in [("gradient", "selection", true), ("selection", "gradient", false)] {
+        let mut two = Two::new(Place::Fills, [even("#808080"), even("#336699")]);
+        for (i, kind) in ["contour", "freeform"].into_iter().enumerate() {
+            two.select(Some(i));
+            two.edit(json!({"kind": kind}));
+        }
+        two.select(None);
+        two.s.select_tool(record, ViewInfo::default()).unwrap();
+        let paints = |two: &Two| two.ids.iter().flat_map(|id| two.paints(*id)).collect::<Vec<_>>();
+        let before = paints(&two);
+        let start = two.s.journal.len();
+        run(&mut two.s, "paint.sampleColor", json!({"color": "#aa0000", "stop": 1, "stroke": false}));
+        let after = paints(&two);
+        assert_eq!(ramp_of(&after[0])[1].0, "#aa0000", "recorded with {record}: the contour gradient");
+        let mut points = colored_points(&before[1]);
+        if freeform {
+            points[1].1 = "#aa0000".to_owned();
+        }
+        assert_eq!(colored_points(&after[1]), points, "recorded with {record}: the freeform gradient");
+
+        let action = two.s.journal_for_action(start);
+        assert_eq!(action.len(), 1, "recorded with {record}");
+        let (id, saved) = &action[0];
+        assert_eq!(saved["recolorFreeform"], freeform, "recorded with {record}");
+        run(&mut two.s, "edit.undo", json!({}));
+        two.select(None);
+        two.s.select_tool(play, ViewInfo::default()).unwrap();
+        assert_eq!(paints(&two), before, "recorded with {record}: undo");
+        two.s.replay(id, saved).unwrap();
+        assert_eq!(paints(&two), after, "played with {play}");
+    }
+}
+
+/// `recolorFreeform` says whether freeform art takes a sample into a stop, whatever gradient the proxy shows. It needs a
+/// `stop`, and true is refused with `countIn` and for a stop that no gradient has.
+#[test]
+fn a_sample_recolors_freeform_art_as_its_params_say() {
+    let mut two = Two::new(Place::Fills, [grays(), short()]);
+    two.select(Some(1));
+    two.edit(json!({"kind": "freeform"}));
+    two.select(None);
+    let points = colored_points(&two.gradients(true)[0]);
+    assert_eq!(points.len(), 8, "more points than the other gradient has stops");
+    let sample = |stop: Value, freeform: Value| json!({"color": "#aa0000", "stop": stop, "recolorFreeform": freeform, "stroke": false});
+    let mut counted = sample(json!(0), json!(true));
+    counted["countIn"] = json!(0);
+    let cases = [
+        (sample(Value::Null, json!(true)), "recolorFreeform"),
+        (sample(json!(0), Value::Null), "recolorFreeform"),
+        (sample(json!(0), json!(1)), "recolorFreeform"),
+        (counted, "recolorFreeform"),
+        (sample(json!(8), json!(true)), "no stop 8 "),
+        (sample(json!(4), json!(false)), "no stop 4 "),
+    ];
+    let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
+    for (params, want) in cases {
+        let error = two.s.execute("paint.sampleColor", &params).unwrap_err().to_string();
+        assert!(error.contains(want), "{params}: {error}");
+        assert_eq!(two.s.doc().unwrap().doc, doc, "{params}");
+        assert_eq!(two.steps(), steps, "{params}");
+    }
+    for (freeform, point) in [(false, points[1].1.as_str()), (true, "#aa0000")] {
+        run(&mut two.s, "paint.sampleColor", sample(json!(1), json!(freeform)));
+        assert_eq!(two.stops_of("#aa0000"), [[1]], "recolorFreeform: {freeform}");
+        assert_eq!(colored_points(&two.gradients(true)[0])[1].1, point, "recolorFreeform: {freeform}");
+        run(&mut two.s, "edit.undo", json!({}));
+    }
+    run(&mut two.s, "paint.sampleColor", sample(json!(4), json!(true)));
+    assert_eq!(two.stops_of("#aa0000"), [Vec::<usize>::new()], "the gradient without the stop");
+    assert_eq!(colored_points(&two.gradients(true)[0])[4].1, "#aa0000", "the freeform gradient, which has it");
+}
+
+/// A saved sample without `countIn` counts in the first gradient that it changes, also when the Gradient tool shows the next
+/// one and that one has another number of stops.
+#[test]
+fn a_saved_sample_without_a_count_checks_the_stop_in_the_first_gradient() {
+    for (kind, ramps, want) in [
+        ("contour", [short(), grays()], None),
+        ("freeform", [short(), grays()], None),
+        ("contour", [grays(), short()], Some([vec![3_usize], vec![]])),
+    ] {
+        let mut two = Two::new(Place::Fills, ramps);
+        two.select(Some(0));
+        two.edit(json!({"kind": kind}));
+        if kind == "freeform" {
+            for _ in 2..colored_points(&two.gradients(true)[0]).len() {
+                run(&mut two.s, "paint.freeform.deletePoint", json!({"stroke": false, "index": 0}));
+            }
+        }
+        two.select(None);
+        two.s.select_tool("gradient", ViewInfo::default()).unwrap();
+        let (doc, steps) = (two.s.doc().unwrap().doc.clone(), two.steps());
+        let result = two.s.replay("paint.sampleColor", &json!({"color": "#aa0000", "stop": 3, "stroke": false}));
+        if let Some(want) = want {
+            result.unwrap();
+            assert_eq!(two.stops_of("#aa0000"), want);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no stop 3 (the gradient has 2)"), "{kind}: {error}");
+            assert_eq!(two.s.doc().unwrap().doc, doc);
+            assert_eq!(two.steps(), steps);
+        }
+    }
+}
+
 /// The stop of a sample is one of the gradient that `countIn` names, whichever gradient the proxy shows. A sample into a stop
 /// that this gradient does not have, or into art without gradients, is an error.
 #[test]

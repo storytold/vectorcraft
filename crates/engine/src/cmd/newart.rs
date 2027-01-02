@@ -960,10 +960,10 @@ impl Session {
     /// The [`SelectionPaints`] of a whole-object selection ([`objects_only`]), read now and kept
     /// in its [`SelectionRecord`] when the record holds none. A character range can override
     /// either paint comparison while the tally still supplies the weight comparison.
-    /// Returns `None` with an active Appearance item, a selected object in a Live Paint group,
-    /// or picked gradient mesh points.
+    /// Returns `None` with an active Appearance item that the proxies show ([`Session::proxy_item`]),
+    /// a selected object in a Live Paint group, or picked gradient mesh points.
     fn read_selection_paints(&mut self) -> Option<SelectionPaints> {
-        if self.appearance_item().is_some() {
+        if self.proxy_item().is_some() {
             return None;
         }
         let st = self.active_mut()?;

@@ -39,19 +39,37 @@ impl Ramp {
         self.edits.push(json!({ "action": "copy", "index": i, "offset": offset }));
     }
 
-    /// Add a stop. The edit names no color, so each gradient gives it the color it has there.
-    fn add(&mut self, offset: f32) {
+    /// Add a stop and return its index. The edit names no color and no opacity, so each gradient gives the stop those it
+    /// has there.
+    fn add(&mut self, offset: f32) -> usize {
         let (stops, at) = add_stop(&self.stops, GradientStop::new(offset, Color::BLACK));
         self.tags.insert(at, 0);
         self.stops = stops;
         self.edits.push(json!({ "action": "add", "offset": offset }));
+        at
     }
 }
 
+/// The place where the slider inserted each of its new stops, and the location that the stop has now, in the order of the
+/// insertions. `locations` are those of the new stops, and `sampled` starts with the places where the slider inserted a
+/// stop. An arrow key moves the last one only. Without such places, each stop is where it was inserted.
+fn insertions(locations: &[f32], sampled: &[f32]) -> Vec<(f32, f32)> {
+    let moved = || {
+        let (&last, others) = sampled.get(..locations.len())?.split_last()?;
+        let mut left = locations.to_vec();
+        for at in others {
+            left.remove(left.iter().position(|location| location == at)?);
+        }
+        Some(others.iter().map(|at| (*at, *at)).chain([(last, *left.first()?)]).collect())
+    };
+    moved().unwrap_or_else(|| locations.iter().map(|at| (*at, *at)).collect())
+}
+
 /// The `stop` edits of `paint.editGradient` that turn `before`, the slider's stops of a gradient with the stops `base`,
-/// into `after`. Each edit counts the stops as the edits ahead of it leave them. Stops that stay as they are take no
-/// edit. `None` when such edits do not give those stops.
-pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &GradientStops) -> Option<Vec<Value>> {
+/// into `after`. `sampled` are the places whose color the slider asked for, in order: first those where it inserted a stop.
+/// Each edit counts the stops as the edits ahead of it leave them. Stops that stay as they are take no edit. `None` when
+/// such edits do not give those stops.
+pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &GradientStops, sampled: &[f32]) -> Option<Vec<Value>> {
     let (before, after) = (&before.color, &after.color);
     if let Some((i, j)) = swapped(before, after) {
         return Some(vec![json!({ "action": "swapColors", "index": i, "with": j })]);
@@ -66,12 +84,16 @@ pub(super) fn stop_edits(base: &[GradientStop], before: &GradientStops, after: &
     for i in (0..before.len()).rev().filter(|i| uses[*i] == 0) {
         ramp.remove(i)?;
     }
+    let new: Vec<f32> = after.iter().filter(|stop| source(stop).is_none()).map(|stop| stop.location).collect();
+    for (from, to) in insertions(&new, sampled) {
+        let at = ramp.add(from);
+        if from != to {
+            ramp.move_to(at, to);
+        }
+    }
     let mut in_place = vec![false; before.len()];
     for stop in after {
-        let Some(i) = source(stop) else {
-            ramp.add(stop.location);
-            continue;
-        };
+        let Some(i) = source(stop) else { continue };
         if stop.color.a != before[i].color.a {
             return None;
         }
@@ -114,6 +136,9 @@ fn swapped(before: &[ColorStop], after: &[ColorStop]) -> Option<(usize, usize)> 
 
 #[cfg(test)]
 mod tests {
+    use craft::color_ui::gradient::stops as slider;
+    use craft::color_ui::ui::gradient::{StopRow, StopRows, StopRules, default_sampler};
+
     use super::*;
     use crate::panels::gradient::editor_stops;
 
@@ -127,7 +152,46 @@ mod tests {
         let before = editor_stops(&base);
         let mut after = before.clone();
         change(&mut after.color);
-        stop_edits(&base, &before, &after)
+        stop_edits(&base, &before, &after, &[])
+    }
+
+    /// The Insert key adds a stop halfway to the next one, and an arrow key in the same pass moves it. The edits add the
+    /// stop where the key inserted it, so each gradient gives it the color and opacity of that place. The slider shows one
+    /// color everywhere, so the color of the stop does not tell the place.
+    #[test]
+    fn a_stop_that_is_moved_in_the_pass_that_inserts_it_is_added_where_it_was_inserted() {
+        let sampler = default_sampler(StopRows::Combined);
+        let rules = StopRules::new(StopRows::Combined);
+        let add = |stops: &GradientStops, at: f32| slider::add(stops, StopRow::Color, at, &sampler, &rules).unwrap();
+        let nudge = |stops: &GradientStops, i: usize, to: f32| slider::move_to(stops, StopRow::Color, i, to, &rules).unwrap().0;
+        let base = [GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::WHITE)];
+        let before = editor_stops(&base);
+        let (one, i) = add(&before, 0.5);
+        let (two, j) = add(&one, 0.75);
+        // The slider asks for the colors that it paints after those of its insertions.
+        let once = [0.5_f32, 0.0, 0.25, 1.0];
+        let twice = [0.5, 0.75, 0.0, 1.0];
+        let cases = [
+            ("a click", add(&before, 0.3).0, [0.3, 0.0, 0.5, 1.0], json!([{ "action": "add", "offset": 0.3_f32 }])),
+            ("one key", one.clone(), once, json!([{ "action": "add", "offset": 0.5 }])),
+            ("a move to the right", nudge(&one, i, 0.625), once, json!([{ "action": "add", "offset": 0.5 }, { "index": 1, "offset": 0.625 }])),
+            ("a move to the left", nudge(&one, i, 0.375), once, json!([{ "action": "add", "offset": 0.5 }, { "index": 1, "offset": 0.375 }])),
+            (
+                "a move of the second of two",
+                nudge(&two, j, 0.875),
+                twice,
+                json!([{ "action": "add", "offset": 0.5 }, { "action": "add", "offset": 0.75 }, { "index": 2, "offset": 0.875 }]),
+            ),
+            (
+                "a move of the second past the first",
+                nudge(&two, j, 0.375),
+                twice,
+                json!([{ "action": "add", "offset": 0.5 }, { "action": "add", "offset": 0.75 }, { "index": 2, "offset": 0.375 }]),
+            ),
+        ];
+        for (what, after, sampled, want) in cases {
+            assert_eq!(stop_edits(&base, &before, &after, &sampled).map(Value::from), Some(want), "{what}");
+        }
     }
 
     #[test]

@@ -2970,6 +2970,49 @@ fn a_slider_gesture_edits_one_stop_of_each_selected_ramp() {
     }
 }
 
+/// Insert adds a stop halfway to the next one, and an arrow key in the same pass moves it. The stop of each selected ramp
+/// has the color and opacity that the ramp shows where the stop was inserted. That is so when the slider shows one color from
+/// the second stop on, and when the minus key selects the second stop in the same pass.
+#[test]
+fn a_stop_moved_in_the_pass_that_inserts_it_keeps_the_color_of_its_first_place() {
+    let key = |key: Key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let add = [Key::Insert, Key::ArrowRight].map(key).to_vec();
+    let step_and_add = [Key::Minus, Key::Insert, Key::ArrowRight].map(key).to_vec();
+    for (what, flat, selected, keys) in [
+        ("a fade", false, "Color stop 2 of 4", add.clone()),
+        ("one color", true, "Color stop 2 of 4", add),
+        ("one color, after a step back", true, "Color stop 3 of 4", step_and_add),
+    ] {
+        let (mut app, ids) = two_ramps();
+        app.run("paint.editGradient", json!({"stop": {"index": 2, "opacity": 0.2}})).unwrap();
+        if flat {
+            for index in [1, 2, 3] {
+                let stop = json!({"index": index, "color": "#808080", "opacity": 0.5});
+                app.run("paint.editGradient", json!({"ids": [ids[0].0], "stop": stop})).unwrap();
+            }
+        }
+        let original = ramps_of(&app, ids);
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let stops = fill(&app).gradient.stops;
+        assert_eq!(stops, original[0], "{what}: the slider shows the first ramp");
+        let from = ((stops[1].offset + stops[2].offset) / 2.0 * 1000.0).round() / 1000.0;
+        let to = from + 0.01;
+        let mut rig = Rig::new(app);
+        rig.click(selected);
+        rig.fixture.frame(keys).settle();
+        let expected = original.clone().map(|mut ramp| {
+            let (color, opacity) = Gradient::new(GradientKind::Linear, ramp.clone()).sample(from);
+            let at = ramp.iter().filter(|stop| stop.offset <= to).count();
+            ramp.insert(at, GradientStop { opacity, ..GradientStop::new(to, color) });
+            ramp
+        });
+        assert_eq!(ramps_of(&rig.app(), ids), expected, "{what}");
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "{what}: the keys are one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(ramps_of(&rig.app(), ids), original, "{what}: undone");
+    }
+}
+
 /// A copy, a removal and an exchange of colors on the slider go to the stop that an earlier edit moved in each selected
 /// ramp, also when the move gave it another index in one of them.
 #[test]
@@ -3019,7 +3062,8 @@ fn a_slider_edit_goes_to_the_stops_that_were_moved_together() {
         let g = current(&app).expect("the panel shows a gradient").gradient;
         let mut slider = editor_stops(&shown_stops(&app, &g.stops));
         edit(&mut slider.color);
-        write_ramp(&mut app, &g, &g.stops, &slider, None, None, Live::Released);
+        let colors = RampColors { spots: None, sampled: &[] };
+        write_ramp(&mut app, &g, &g.stops, &slider, &colors, None, Live::Released);
         let mut expected = original.clone();
         for ramp in &mut expected {
             change(ramp, moved_stop(ramp));

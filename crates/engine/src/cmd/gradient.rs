@@ -685,7 +685,7 @@ impl Session {
 
     /// The objects that a gradient edit without explicit targets writes when no characters and no type paths are selected,
     /// each with its row. `None` stands for the topmost row, or for the characters of type without one.
-    fn edited_rows(&self, stroke: bool) -> Result<Vec<(&Node, Option<usize>)>> {
+    pub(super) fn edited_rows(&self, stroke: bool) -> Result<Vec<(&Node, Option<usize>)>> {
         const CMD: &str = "paint.editGradient";
         let p = json!({ "stroke": stroke });
         let doc = &self.doc()?.doc;
@@ -2009,45 +2009,47 @@ impl GradientTargets {
 
     /// The places and stops of the edited gradients, in edit order. Freeform gradients and the default for new art have no entry.
     fn ramps<'a>(&self, s: &'a Session, p: &Value, cmd: &str) -> Result<Vec<EditedRamp<'a>>> {
+        let ramp = |(id, byte, paint)| ramp_stops(paint).map(|stops| EditedRamp { id, byte, stops });
+        Ok(self.paints(s, p, cmd)?.into_iter().filter_map(ramp).collect())
+    }
+
+    /// The paints that the edit looks at, in edit order: the object of each, and the byte where the run of selected
+    /// characters with it starts, or 0. The default for new art has no entry.
+    fn paints<'a>(&self, s: &'a Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, usize, &'a Paint)>> {
         if self.ids.is_empty() {
             return Ok(vec![]);
         }
         let stroke = self.stroke;
         let doc = &s.doc()?.doc;
         if self.on_characters {
-            return Ok(s
-                .proxy_character_paints(stroke)
-                .into_iter()
-                .filter(|(id, _, _)| !doc.is_graph_design_art(*id))
-                .filter_map(|(id, byte, paint)| ramp_stops(paint).map(|stops| EditedRamp { id, byte, stops }))
-                .collect());
+            return Ok(s.proxy_character_paints(stroke).into_iter().filter(|(id, _, _)| !doc.is_graph_design_art(*id)).collect());
         }
-        let mut ramps = Vec::new();
+        let mut paints = Vec::new();
         if !self.type_paths.is_empty() {
             let rows = super::typepath::row_items(s, p, &self.type_paths, !stroke, cmd)?;
             for id in &self.ids {
                 if let Some(NodeKind::Text(t)) = doc.node(*id).map(|n| &n.kind)
                     && let Some(&row) = rows.get(id)
-                    && let Some(stops) = t.type_path_paint.as_deref().and_then(|ap| ap.paint_at(row, !stroke)).and_then(ramp_stops)
+                    && let Some(paint) = t.type_path_paint.as_deref().and_then(|ap| ap.paint_at(row, !stroke))
                 {
-                    ramps.push(EditedRamp { id: *id, byte: 0, stops });
+                    paints.push((*id, 0, paint));
                 }
             }
-            return Ok(ramps);
+            return Ok(paints);
         }
         let of = super::appearance::reference_of(s, p, &self.ids, self.item, cmd)?;
         for (id, row) in super::appearance::item_targets(s, &self.ids, self.item, of, cmd, !stroke)? {
             let Some((n, row)) = doc.node(id).zip(row) else { continue };
             let index = row.resolve(&n.appearance, !stroke, cmd)?;
-            let at_object = |stops| EditedRamp { id, byte: 0, stops };
+            let at_object = |paint| (id, 0, paint);
             match (&n.kind, index) {
                 (NodeKind::Text(t), None) => {
-                    ramps.extend(t.proxy_styles().filter_map(|st| ramp_stops(if stroke { &st.stroke } else { &st.fill })).map(at_object));
+                    paints.extend(t.proxy_styles().map(|st| if stroke { &st.stroke } else { &st.fill }).map(at_object));
                 }
-                (_, index) => ramps.extend(n.appearance.paint_at(index, !stroke).and_then(ramp_stops).map(at_object)),
+                (_, index) => paints.extend(n.appearance.paint_at(index, !stroke).map(at_object)),
             }
         }
-        Ok(ramps)
+        Ok(paints)
     }
 
     /// The stops that the indices count when the edit has `matching`: those at the place `count_in` in [`Self::ramps`].
@@ -2129,6 +2131,19 @@ pub(super) fn counted_stop_count(s: &Session, p: &Value) -> Result<Option<usize>
     let ramps = targets.ramps(s, p, C)?;
     let (stops, _) = targets.counted(s, p, count_in, &ramps)?;
     Ok(stops.map(<[GradientStop]>::len))
+}
+
+/// The paints that a `paint.editGradient` with the params `p` looks at, in edit order: those of the given or selected
+/// objects, or the default for new art without any.
+pub(super) fn edited_paints<'a>(s: &'a Session, p: &Value) -> Result<Vec<&'a Paint>> {
+    const C: &str = "paint.editGradient";
+    let setup = gradient_edit_setup(s, p, C)?;
+    let p = setup.params(p);
+    let targets = GradientTargets::resolve(s, p, &setup, C)?;
+    if targets.ids.is_empty() && !targets.has_art(s, p)? {
+        return Ok(vec![if targets.stroke { &s.paint.stroke } else { &s.paint.fill }]);
+    }
+    Ok(targets.paints(s, p, C)?.into_iter().map(|(_, _, paint)| paint).collect())
 }
 
 impl Session {

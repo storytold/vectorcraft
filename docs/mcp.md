@@ -2362,7 +2362,13 @@ last paint, when it is kept, and a batch with `discard: true` that succeeds reme
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy). While the Type tool has
 characters selected, each proxy shows the first selected character's paint and compares only those characters.
 When a whole text object's characters supply the paint, the proxy shows the first nonempty run and compares all
-nonempty runs. Empty text shows its insertion paint.
+nonempty runs. Empty text shows its insertion paint. The art that a graph draws from a graph design counts only when
+nothing else is selected, because the paint commands leave it out. With other objects selected, the proxies, the paint
+and stroke weight for new art, `paint.swap` and `color.contrast` pass over that art and use the other objects, also when
+a row of that art is the Appearance panel's active item. An object without paint, such as an empty group, counts as
+another object too: with only such objects beside the art, the proxies show the paint for new art and no "?". The same
+holds in the Gradient tool when only that art is selected. A Live Paint group without faces does not count for the fill,
+and one without edges does not count for the stroke.
 
 In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active document's RGB space: its assigned
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
@@ -2396,6 +2402,11 @@ until a mode is picked for it.
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
+When the proxy shows a freeform gradient, the picker recolors its selected point (the first point when none is
+selected) and the point with the same index in each other selected freeform gradient. A point that was just added to
+several gradients at once can have a different index in each, and the picker recolors the added point in all of them.
+Selected art without that point keeps its paint. OK records one undo step for all of them. The picker changes nothing
+when other objects are selected while it is open, or when the point was deleted in one of the gradients.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
 Selecting a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch. An
 RGB color still becomes CMYK in a CMYK drawing. When the picker opens without `color` on a
@@ -2737,7 +2748,10 @@ A `paint.editGradient` step recorded with several editable type paths selected a
 its frame row. It replays on the selected text frames, including when they are selected as objects. A legacy
 step recorded with one frame keeps its single-frame replay requirement.
 A recorded `stop` edit with `matching` that changes several gradients keeps the one in which its indices count, as
-`countIn`. A replay without `countIn` counts in the first gradient that the edit changes.
+`countIn`. A replay without `countIn` counts in the first gradient that the edit changes. A recorded
+`paint.sampleColor` with a `stop` also keeps whether it recolored freeform art, as `recolorFreeform`, when the proxy
+showed one of several gradients and some of them, but not all, were freeform gradients. A replay without `countIn`,
+`recolorFreeform`, `ids` and `defaultsOnly` takes the first gradient that the edit changes as the source of the sample.
 The gradient placement and freeform edits leave out art of graph designs on replay as they do live. A step given
 `typePath: objectId` keeps that id, and still needs that type path selected.
 With `aligned: true` and an explicit `item`, fill, stroke, gradient,
@@ -5270,8 +5284,9 @@ label shows when the graph keeps none for that kind. When the selected character
 of one `stop` or one point changes the one with that index in each of them and keeps the others. Characters without
 that stop stay as they are. If the edited fill or stroke of any selected character is a freeform gradient, a
 `stop` edit is an error and changes no gradient. `"skipFreeform": true` inside `stop` leaves the freeform gradients
-as they are and edits the others, and `"recolorFreeform": true` inside `stop` edits them too. Characters without that
-point make the point edit an error, and nothing changes.
+as they are and edits the others, and `"recolorFreeform": true` inside `stop` edits them too. By default, a point edit
+is an error and changes nothing when any selected character lacks that point. With `"skipMissing": true`,
+`paint.freeform.setPoint` leaves those characters as they are, and it is an error only when none of them has the point.
 When a whole text object's characters supply the paint, `paint.editGradient`, `paint.setGradientGeom` and the point and
 line commands use the runs containing text, or the insertion style for empty text. The Gradient panel compares
 those same runs when deciding whether to show the existing gradient or offer a replacement. The color of a point colored along
@@ -16851,6 +16866,10 @@ With `countIn`, `stop` counts in the gradient that `countIn` names, as in
 `paint.editGradient`, and a stop that this gradient does not have is an error. A sample into objects without a gradient
 whose stops can be edited is an error too. The art of a graph design in a series is such an object. A recorded sample
 that changes several gradients keeps `countIn`.
+`recolorFreeform`, given beside `stop`, says whether freeform art takes the color, whatever the source is. With true,
+the sample recolors the stop with the index `stop` in each targeted gradient, freeform art included. It is an error when
+no targeted gradient has that stop, and with `countIn`. With false, freeform art stays as it is, and `stop` counts as in
+a `stop` edit of `paint.editGradient` with `matching`.
 Clicking an image samples its pixels. For a CMYK image (a four-component JPEG or a supported CMYK TIFF), it
 samples the ink amounts. In a CMYK TIFF of 16-bit samples, or of 32-bit or 64-bit unsigned integers, each ink value
 rounds to 8 bits for sampling. Sampling does not change the stored image. An RGB image's sRGB pixel is converted into
