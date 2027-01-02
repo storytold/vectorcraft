@@ -1604,6 +1604,11 @@ fn a_warped_rendered_member_in_perspective_copies_as_one_image() {
     let (mut s, instance, text) = in_perspective();
     s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
     box_with_solid(&mut s, true, false);
+    // At half its usual size, the image takes fewer pixels and mesh cells to draw.
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let sym = d.symbols.iter_mut().find(|sym| sym.name == "Box").unwrap();
+    Arc::make_mut(&mut sym.art).appearance.effects[0].params = json!({"scaleH": 25, "scaleV": 25});
+    d.resolve_inline_art();
     let mut plain = s.doc().unwrap().doc.node(text).unwrap().clone();
     warp(&mut plain);
     let mut group = Node::group(NodeId(9000), vec![Arc::new(plain)]);
@@ -2997,25 +3002,54 @@ fn group_with_distorted_images(boxes: &[Rect]) -> Clipboard {
     Clipboard { nodes: vec![group], images: [(key, blob)].into(), ..Clipboard::default() }
 }
 
+/// Distorted images are drawn at 2 pixels a point while there are at most 16, each has at most 4096 pixels
+/// a side and together they have no more than 4096 by 4096 pixels.
+#[test]
+fn distorted_images_are_drawn_up_to_4096_pixels_a_side() {
+    let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
+    for (what, boxes, fits) in [
+        ("4080 pixels wide", vec![sized(2040.0, 10.0)], true),
+        ("4104 pixels wide", vec![sized(2052.0, 10.0)], false),
+        ("4104 pixels high", vec![sized(10.0, 2052.0)], false),
+        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
+        ("two of 4000 by 2120 pixels", vec![sized(2000.0, 1060.0); 2], false),
+        ("16 images", vec![sized(20.0, 10.0); 16], true),
+        ("17 images", vec![sized(20.0, 10.0); 17], false),
+    ] {
+        let clip = group_with_distorted_images(&boxes);
+        let mut art: Vec<Node> = clip.nodes[0].children().unwrap()[1..].iter().map(|n| (**n).clone()).collect();
+        assert_eq!(art.len(), boxes.len(), "{what}");
+        let drawn = super::write::Writer::new(&clip, usize::MAX).draw_distorted_images(&mut art, 1.0, None);
+        assert_eq!(drawn.is_some(), fits, "{what}");
+        assert_eq!(art.iter().filter(|n| n.is_distorted_image()).count(), if fits { 0 } else { boxes.len() }, "{what}");
+    }
+}
+
 /// Distorted images paste as images of their own beside the paths of their group while each fits in
-/// 4096 pixels a side at 2 pixels a point and together they have no more than 4096 by 4096 pixels.
-/// Past either limit the group pastes as one image.
+/// the pixels a side that a fallback can have, here 256, at 2 pixels a point, and together they have no
+/// more than a square of that side. Past either limit the group pastes as one image.
 #[test]
 fn distorted_images_too_large_to_draw_paste_as_one_image_of_their_group() {
     use crate::tests_persp_select::images_and_paths;
 
     let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
     for (what, boxes, own) in [
-        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
-        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
-        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
-        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+        ("220 pixels wide", vec![sized(110.0, 10.0)], true),
+        ("280 pixels wide", vec![sized(140.0, 10.0)], false),
+        ("two of 220 by 20 pixels", vec![sized(110.0, 10.0); 2], true),
+        ("two of 220 by 160 pixels", vec![sized(110.0, 80.0); 2], false),
     ] {
-        let (back, _) = round_trip(&group_with_distorted_images(&boxes));
+        let (back, _) = super::write::with_fallback_side(256.0, || round_trip(&group_with_distorted_images(&boxes)));
         assert_eq!(back.nodes.len(), 1, "{what}");
         let (images, paths) = images_and_paths(&back.nodes[0]);
         assert_eq!((images, paths > 0), (if own { boxes.len() } else { 1 }, own), "{what}: {paths} paths");
         assert_images_show(&back, what);
+        // A side can be rounded up by a pixel.
+        back.nodes[0].walk(&mut |c| {
+            if let NodeKind::Image(im) = &c.kind {
+                assert!(im.width.max(im.height) <= 257, "{what}: an image of {} by {} pixels", im.width, im.height);
+            }
+        });
     }
 }
 
@@ -5486,17 +5520,21 @@ fn a_group_with_an_effect_whose_distorted_images_do_not_fit_leaves_the_format_ou
 
 /// The same when the distorted images are more than 16, or larger than their pictures may be: a group
 /// with an effect of its own and a Repeat, both too large for a PNG, leave this format out. A group that
-/// loses nothing without its fallback keeps it: a fill of its own paints none of its images.
+/// loses nothing without its fallback keeps it: a fill of its own paints none of its images. Fallbacks
+/// have at most 256 pixels a side here.
 #[test]
 fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
+    use super::write::with_fallback_side;
+
+    let to_objects = |clip: &Clipboard| with_fallback_side(256.0, || super::to_objects_with_limit(clip, usize::MAX));
     let sized = |width: f64, height: f64| Rect::new(0.0, 0.0, width, height);
     for (what, boxes, fits) in [
         ("16 images", vec![sized(20.0, 10.0); 16], true),
         ("17 images", vec![sized(20.0, 10.0); 17], false),
-        ("4000 pixels wide", vec![sized(2000.0, 10.0)], true),
-        ("4200 pixels wide", vec![sized(2100.0, 10.0)], false),
-        ("two of 4000 by 200 pixels", vec![sized(2000.0, 100.0); 2], true),
-        ("two of 4000 by 2200 pixels", vec![sized(2000.0, 1100.0); 2], false),
+        ("220 pixels wide", vec![sized(110.0, 10.0)], true),
+        ("280 pixels wide", vec![sized(140.0, 10.0)], false),
+        ("two of 220 by 20 pixels", vec![sized(110.0, 10.0); 2], true),
+        ("two of 220 by 160 pixels", vec![sized(110.0, 80.0); 2], false),
     ] {
         let mut clip = group_with_distorted_images(&boxes);
         let group = &mut clip.nodes[0];
@@ -5506,7 +5544,7 @@ fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
         clip.nodes[0].appearance.items.clear();
         clip.nodes[0].appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
 
-        let payload = super::to_objects_with_limit(&clip, usize::MAX);
+        let payload = to_objects(&clip);
         assert_eq!(payload.is_some(), fits, "{what} under an effect");
         assert!(payload.is_none_or(|p| matches!(p.nodes[0].fallback, Some(Fallback::Nodes(_)))), "{what} under an effect");
 
@@ -5515,7 +5553,7 @@ fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
         away.id = NodeId(101);
         away.transform(Affine::translate((1_000_000.0, 0.0)), true);
         painted.nodes[0].children_mut().unwrap().push(Arc::new(away));
-        assert!(super::to_objects_with_limit(&painted, usize::MAX).is_some(), "{what} under a fill that paints none of them");
+        assert!(to_objects(&painted).is_some(), "{what} under a fill that paints none of them");
     }
 
     let small = group_with_distorted_images(&[sized(20.0, 10.0)]);
@@ -5523,7 +5561,7 @@ fn distorted_images_past_the_limits_on_their_pictures_leave_the_format_out() {
     for (copies, fits) in [(16, true), (17, false)] {
         let spec = vectorcraft_doc::RepeatSpec::radial(vec![image.clone()], copies, Some(500_000.0));
         let clip = Clipboard { nodes: vec![Node::new(NodeId(9001), NodeKind::Repeat(spec))], ..small.clone() };
-        assert_eq!(super::to_objects_with_limit(&clip, usize::MAX).is_some(), fits, "a Repeat with {copies} copies");
+        assert_eq!(to_objects(&clip).is_some(), fits, "a Repeat with {copies} copies");
     }
 }
 
