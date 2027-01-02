@@ -107,6 +107,26 @@ fn agents_reach_the_window_only_inside_the_agent_folders() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+// Once agents can use the window, the color profiles installed in the operating system are no longer listed.
+#[test]
+fn a_window_that_agents_use_lists_no_installed_profiles() {
+    use vectorcraft_color::cms::installed;
+    if !crate::testing::in_own_process("agents::tests::a_window_that_agents_use_lists_no_installed_profiles") {
+        return;
+    }
+    let base = folders("profiles");
+    std::fs::write(base.join("in/press.icc"), crate::testing::named_cmyk_profile("Agent Press")).unwrap();
+    installed::use_folders(vec![base.join("in")]);
+    for (allowed, listed) in [(false, 1), (true, 0)] {
+        let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, allowed));
+        let ctx = app.ui_ctx.clone().unwrap_or_default();
+        super::sync(&mut app, &ctx);
+        assert_eq!(app.agents.as_ref().is_some_and(|a| a.status().port.is_some()), allowed);
+        assert_eq!((installed::folders().len(), installed::list().len()), (listed, listed), "allowed: {allowed}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // With the switch off, nothing listens and no connection file is published.
 #[test]
 fn with_the_switch_off_nothing_listens() {
