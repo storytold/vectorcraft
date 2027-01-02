@@ -534,8 +534,9 @@ pub fn with_png_export_warnings<R>(
     }
     warnings.extend(notes.into_iter().map(str::to_owned));
     let areas = [area];
-    super::fileio::note_incomplete_effects(shown, Some(&areas), super::fileio::HeldArt::default(), &mut warnings);
-    super::fileio::note_shaded_faces(shown, Some(&areas), super::fileio::HeldArt::default(), &mut warnings);
+    let held = super::fileio::HeldArt::picture();
+    super::fileio::note_incomplete_effects(shown, Some(&areas), held, &mut warnings);
+    super::fileio::note_shaded_faces(shown, Some(&areas), held, &mut warnings);
     let hidden = super::fileio::HiddenArtwork::Omitted;
     warnings.extend(super::fonts::export_font_warnings(shown, &shown.layers, Some(&areas), hidden));
     warnings.extend(super::fonts::drawn_bitmap_preview_warnings(&linked, shown, &[], Some(&areas), hidden, trace_options));

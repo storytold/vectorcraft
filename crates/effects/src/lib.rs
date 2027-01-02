@@ -219,7 +219,8 @@ pub use revolve::{
     validate_revolve, validate_revolve_in,
 };
 pub use solids::rendered::{
-    members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_art_drawn_in, three_d_bounds_art_in,
+    draws_base_color, members_rendered_warning, own_rendered_warning, rendered_warning, reshapes_paths_only, three_d_art_drawn_in,
+    three_d_bounds_art_in,
 };
 pub use solids::{
     BEVEL_NAME, BEVEL_PROFILE, CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, GRAPHICS, GraphicFrame, INFLATE, MATERIAL, MAX_GRAPHICS, MappedGraphic,

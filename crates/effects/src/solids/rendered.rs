@@ -197,6 +197,21 @@ fn built_effect(effects: &[Effect], revolves: bool) -> Option<usize> {
     if revolves { effects.iter().position(|fx| fx.visible && crate::is_revolve(&fx.id)) } else { super::solid(effects).map(|(at, _)| at) }
 }
 
+/// Whether a 3D effect draws the base color of its library surface in place of the paint of `item`, a fill or stroke of
+/// `n`. With `None`, whether the 3D effect of `n` itself does so, which it then does for every paint of `n` and of the
+/// objects in it. The faces and the rendered image show the base color, and the edges of wireframe mode show the
+/// paints. An object whose art no 3D effect takes keeps its paints, and so does a symbol mapped onto the faces.
+pub fn draws_base_color(doc: &Document, n: &Node, item: Option<&AppearanceItem>) -> bool {
+    let has_base_color = |fx: &Effect| {
+        !super::wireframe::wireframe_params(&fx.id, &fx.params)
+            && super::material::surface(&fx.id, &fx.params).is_some_and(|surface| surface.base_color.is_some())
+    };
+    let revolves = super::builds_revolve(n);
+    let own = &n.appearance.effects;
+    let effects = if built_effect(own, revolves).is_some() { own.as_slice() } else { item.map_or(&[][..], |item| item.effects().as_slice()) };
+    built_effect(effects, revolves).is_some_and(|at| has_base_color(&effects[at])) && super::takes_three_d_art(Some(doc), n)
+}
+
 /// The fills and strokes of `n` that draw a 3D effect of their own in rendered mode ([`built_effect`]), each
 /// with that effect and the effects after it. None when the object itself has a 3D effect, which is then
 /// the only one drawn.

@@ -2273,13 +2273,15 @@ pub(super) fn note_left_out_of_files(enc: &mut Encoded, doc: &Document, format: 
         if pictures.is_empty() {
             pictures.push((Cow::Borrowed(doc), areas));
         }
-        if super::format(format).is_some_and(|f| f.raster) {
+        let raster = super::format(format).is_some_and(|f| f.raster);
+        let held = if raster { enc.held.in_picture() } else { enc.held };
+        if raster {
             for (drawn, areas) in &pictures {
-                super::export::note_incomplete_effects(drawn, *areas, enc.held, &mut enc.warnings);
+                super::export::note_incomplete_effects(drawn, *areas, held, &mut enc.warnings);
             }
         }
         for (drawn, areas) in &pictures {
-            super::export::note_shaded_faces(drawn, *areas, enc.held, &mut enc.warnings);
+            super::export::note_shaded_faces(drawn, *areas, held, &mut enc.warnings);
         }
     }
 }

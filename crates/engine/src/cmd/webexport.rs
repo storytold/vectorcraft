@@ -1572,7 +1572,7 @@ fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Opt
 fn with_effect_warnings(doc: &Document, written: &[Rect], warnings: Vec<&'static str>) -> Vec<String> {
     let mut warnings: Vec<String> = warnings.into_iter().map(str::to_string).collect();
     let doc = &*doc.without_edit_modes();
-    let held = super::fileio::HeldArt::default();
+    let held = super::fileio::HeldArt::picture();
     super::fileio::note_incomplete_effects(doc, Some(written), held, &mut warnings);
     super::fileio::note_shaded_faces(doc, Some(written), held, &mut warnings);
     warnings
