@@ -2596,7 +2596,8 @@ The dialog gives the command, the effect or the plug-in the same color in the nu
 or an effect are those of the document's RGB space. The dialogs of Remove Background and Color Mask
 (`addon.image.removeBackground` and `addon.image.colorMask`) give display sRGB instead and run the command with
 `colorSpace: "srgb"`, so a picked color matches the pixels that show it in an image with any RGB or gray color profile.
-When `ui.paramDialog` opens one of these two dialogs, the `colors` in its `params` keep the `colorSpace` given in
+Pixels with a color outside sRGB are the exception: they show as a color inside it, which has other numbers in the image,
+so they can stay as they are. `colorSpace` in the section on Remove Background tells how to match them. When `ui.paramDialog` opens one of these two dialogs, the `colors` in its `params` keep the `colorSpace` given in
 `params` or in `params.__params`, or none, until another color is picked. A list of several colors, as text or as an
 array, opens in a text field and keeps that space when its text is edited. Fixed `colors` in `params.__params` always
 keep it. A `colorSpace` that the command does not take is refused.
