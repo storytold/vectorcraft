@@ -566,8 +566,8 @@ impl Session {
         // Objects given as `id` (where it stands for `ids` of one) or as `ids` beside it are checked
         // before anything else: a malformed one, or one naming no object, is an error under this
         // command's id, never the selection in its place. `effect.apply {id: "stylize.dropShadow"}`
-        // without `effect` names the effect (its older key), not an object.
-        let effect_named = id == "effect.apply"
+        // and `appearance.addEffect` without `effect` name the effect (its older key), not an object.
+        let effect_named = matches!(id, "effect.apply" | "appearance.addEffect")
             && params.get("effect").is_none()
             && params.get("ids").is_none_or(Value::is_null)
             && params.get("id").and_then(Value::as_str).is_some_and(|e| !e.starts_with('$'));

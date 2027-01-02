@@ -41,59 +41,80 @@ pub enum Values {
 }
 
 impl Values {
-    fn resolve(&self, b: &mut dyn Backend) -> Vec<String> {
+    /// Calls `take` with each value.
+    fn each(&self, b: &mut dyn Backend, take: &mut dyn FnMut(&str)) {
         match self {
-            Values::Fixed(v) => v.iter().map(|s| (*s).to_string()).collect(),
-            Values::Live(live) => live_values(b, *live),
+            Values::Fixed(values) => values.iter().for_each(|value| take(value)),
+            Values::Live(live) => each_live(b, *live, take),
         }
     }
 }
 
-/// The values of one live catalogue, read fresh so a suggestion is never stale.
-pub(crate) fn live_values(b: &mut dyn Backend, live: Live) -> Vec<String> {
+/// Calls `take` with each value of a live list, read fresh so a suggestion is never stale.
+fn each_live(b: &mut dyn Backend, live: Live, take: &mut dyn FnMut(&str)) {
     match live {
-        Live::Formats => written_formats().map(|f| f.id.to_string()).collect(),
-        Live::TracePresets => names(b, "imageTrace.presets", Some("presets")),
-        Live::Effects => names(b, "effect.list", Some("catalog")),
+        Live::Formats => written_formats().for_each(|format| take(format.id)),
+        Live::TracePresets => each_name(b, "imageTrace.presets", "presets", take),
+        Live::Effects => each_name(b, "effect.list", "catalog", take),
         // The command catalogue is a control method, not an engine command.
-        Live::Commands => b.call("engine.commands", json!({})).map(|v| ids_in(&v, None)).unwrap_or_default(),
-        Live::Swatches => names(b, "swatch.list", Some("swatches")),
-        Live::Objects => object_ids(b),
+        Live::Commands => each_id(b.call("engine.commands", json!({})), None, take),
+        Live::Swatches => each_name(b, "swatch.list", "swatches", take),
+        Live::Objects => each_object(b, take),
     }
 }
 
-/// The `id` or `name` of every entry a query command returns, optionally under one key.
+/// Calls `take` with the `id` or `name` of every entry a query command returns under `key`.
 ///
 /// These are engine commands, so they go through `engine.execute`; that reaches the same commands
 /// in both backends, where a control method the headless session doesn't implement would not.
-fn names(b: &mut dyn Backend, command: &str, key: Option<&str>) -> Vec<String> {
-    b.call("engine.execute", json!({"command": command, "params": {}})).map(|v| ids_in(&v, key)).unwrap_or_default()
+fn each_name(b: &mut dyn Backend, command: &str, key: &str, take: &mut dyn FnMut(&str)) {
+    each_id(b.call("engine.execute", json!({"command": command, "params": {}})), Some(key), take);
 }
 
-fn ids_in(reply: &Value, key: Option<&str>) -> Vec<String> {
-    let items = match key {
-        Some(k) => reply.get(k).and_then(Value::as_array).map_or(&[][..], Vec::as_slice),
-        None => reply.as_array().map_or(&[][..], Vec::as_slice),
+/// Calls `take` with the `id` or `name` of every entry of a reply, and not at all for an error.
+fn each_id(reply: Result<Value, String>, key: Option<&str>, take: &mut dyn FnMut(&str)) {
+    let reply = reply.unwrap_or_default();
+    entries(&reply, key).iter().filter_map(|i| i.get("id").or_else(|| i.get("name"))).filter_map(Value::as_str).for_each(take);
+}
+
+/// Every entry of a reply: the list under `key`, or the reply itself.
+pub(crate) fn entries<'a>(reply: &'a Value, key: Option<&str>) -> &'a [Value] {
+    let list = match key {
+        Some(key) => reply.get(key),
+        None => Some(reply),
     };
-    // Catalogs are small, but never trust a document that grew one.
-    items.iter().take(MAX_VALUES * 8).filter_map(|i| i.get("id").or_else(|| i.get("name"))).filter_map(Value::as_str).map(str::to_string).collect()
+    list.and_then(Value::as_array).map_or(&[][..], Vec::as_slice)
 }
 
-/// Ids of every layer and object in the active document, for `vectorcraft://object/{id}`.
-fn object_ids(b: &mut dyn Backend) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(v) = b.call("document.inspect", json!({})) else { return out };
-    let Some(layers) = v.get("layers").and_then(Value::as_array) else { return out };
+/// Calls `take` with the id of every layer and object in the active document, for `vectorcraft://object/{id}`.
+fn each_object(b: &mut dyn Backend, take: &mut dyn FnMut(&str)) {
+    let Ok(v) = b.call("document.inspect", json!({})) else { return };
+    let Some(layers) = v.get("layers").and_then(Value::as_array) else { return };
     let mut stack: Vec<&Value> = layers.iter().rev().collect();
     while let Some(node) = stack.pop() {
         if let Some(id) = node.get("id").and_then(Value::as_i64) {
-            out.push(id.to_string());
+            take(&id.to_string());
         }
         if let Some(kids) = node.get("children").and_then(Value::as_array) {
             stack.extend(kids.iter().rev());
         }
     }
-    out
+}
+
+/// The first [`MAX_VALUES`] values of a completion, and how many there are in all.
+#[derive(Default)]
+struct Matches {
+    first: Vec<String>,
+    total: usize,
+}
+
+impl Matches {
+    fn add(&mut self, value: &str) {
+        self.total += 1;
+        if self.first.len() < MAX_VALUES {
+            self.first.push(value.to_string());
+        }
+    }
 }
 
 /// One prompt argument.
@@ -404,8 +425,9 @@ Method:
 1. inspect_document to see the selection and type objects.
 2. run_command text.spelling.check (and text.spelling.suggest for each unknown word). Offsets are
    byte ranges for text.editRange / text.spelling.changeWord.
-3. For a fix, text.spelling.changeWord; for the custom dictionary, text.spelling.addWord /
-   removeWord / dictionary; for this document only, text.spelling.ignoreAll.
+3. For a fix, text.spelling.changeWord; for the custom dictionary, text.spelling.addWord,
+   text.spelling.removeWord and text.spelling.dictionary; for this document only,
+   text.spelling.ignoreAll.
 4. Prefer those commands over inventing replacements. screenshot if the layout may reflow.
 
 Desktop-only Auto Spell Check is edit.autoSpellCheck (ui: true); the underlines need the open window.",
@@ -438,7 +460,7 @@ Method:
 2. variable.define / variable.bind for text, visibility, image or graph bindings; one text
    variable per type object.
 3. For CSV/TSV, dataset.import; for a library file, variable.loadLibrary / variable.saveLibrary.
-4. Switch data sets with dataset.apply and verify with inspect_document / screenshot.
+4. Switch data sets with dataset.select and verify with inspect_document / screenshot.
 5. Prefer run_command over inventing panel clicks. Undo covers each binding step.",
     },
     PromptDef {
@@ -464,11 +486,15 @@ Method:
 Perform this Path Tools task in VectorCraft: {task}.
 
 Method:
-1. command_list with filter \"addon.pathtools\" for the command ids (extend, close, addPoints,
-   simplify, crossings, shape.create, …). Those are commands.
-2. Live Path Effects keep the effect ids addon.path.* (dashes, addAnchors, extend, close,
-   smooth, retract, reverse, simplify, split). Apply them with apply_effect / effect.apply;
-   they are not command ids.
+1. command_list with filter \"addon.pathtools\" for the command ids, such as
+   addon.pathtools.extend, addon.pathtools.close, addon.pathtools.addPoints,
+   addon.pathtools.expandDashes, addon.pathtools.crossings and addon.pathtools.shape.create.
+   Two tasks have their command in another group: object.path.simplify simplifies paths, and
+   path.cutAtAnchors splits them at their direct-selected anchors.
+2. Live Path Effects keep the effect ids addon.path.* (addon.path.dashes, addon.path.addAnchors,
+   addon.path.extend, addon.path.close, addon.path.smooth, addon.path.retract,
+   addon.path.reverse, addon.path.simplify, addon.path.split). Apply them with apply_effect /
+   effect.apply; they are not command ids.
 3. inspect_document the selection, run the command or effect, then screenshot.
 4. Expand Appearance (effect.expandAppearance) only when the brief needs baked geometry.",
     },
@@ -568,39 +594,101 @@ pub fn complete(b: &mut dyn Backend, params: &Value) -> Value {
     let typed = params.get("argument").and_then(|a| a.get("value")).and_then(Value::as_str).unwrap_or("");
     let name = params.get("argument").and_then(|a| a.get("name")).and_then(Value::as_str).unwrap_or("");
 
-    let values = match reference.get("type").and_then(Value::as_str) {
-        Some("ref/prompt") => match reference.get("name").and_then(Value::as_str).and_then(|n| PROMPTS.iter().find(|p| p.name == n)) {
-            Some(p) => match p.arguments.iter().find(|a| a.name == name) {
-                Some(a) => a.values.resolve(b),
-                None => Vec::new(),
-            },
-            None => Vec::new(),
-        },
-        Some("ref/resource") => match reference.get("uri").and_then(Value::as_str).map(crate::resources::template_source) {
-            Some((_, Some(live))) => live_values(b, live),
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-
-    // Rank by prefix first (what the user is typing), then by substring.
+    // The values that start with what the user typed, or those that contain it when none does.
     let needle = typed.to_lowercase();
-    let mut matches: Vec<String> = values.iter().filter(|v| v.to_lowercase().starts_with(&needle)).cloned().collect();
-    if matches.is_empty() && !needle.is_empty() {
-        matches = values.iter().filter(|v| v.to_lowercase().contains(&needle)).cloned().collect();
+    let (mut starting, mut containing) = (Matches::default(), Matches::default());
+    let mut take = |value: &str| {
+        let lower = value.to_lowercase();
+        if lower.starts_with(&needle) {
+            starting.add(value);
+        } else if lower.contains(&needle) {
+            containing.add(value);
+        }
+    };
+    match reference.get("type").and_then(Value::as_str) {
+        Some("ref/prompt") => {
+            let prompt = reference.get("name").and_then(Value::as_str).and_then(|n| PROMPTS.iter().find(|p| p.name == n));
+            if let Some(argument) = prompt.and_then(|p| p.arguments.iter().find(|a| a.name == name)) {
+                argument.values.each(b, &mut take);
+            }
+        }
+        Some("ref/resource") => {
+            if let Some((_, Some(live))) = reference.get("uri").and_then(Value::as_str).map(crate::resources::template_source) {
+                each_live(b, live, &mut take);
+            }
+        }
+        _ => {}
     }
-    let total = matches.len();
-    let has_more = total > MAX_VALUES;
-    matches.truncate(MAX_VALUES);
-    json!({"completion": {"values": matches, "total": total, "hasMore": has_more}})
+    let Matches { first, total } = if starting.total > 0 { starting } else { containing };
+    json!({"completion": {"values": first, "total": total, "hasMore": total > MAX_VALUES}})
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     fn b() -> Box<dyn Backend> {
         Box::new(crate::Headless::with_document())
+    }
+
+    /// The texts of prompt `p` that can name a command: its own, and those of its arguments.
+    fn texts(p: &PromptDef) -> Vec<&'static str> {
+        let mut texts = vec![p.description, p.text];
+        for a in p.arguments {
+            texts.extend([a.description, a.default]);
+            if let Values::Fixed(values) = a.values {
+                texts.extend(values);
+            }
+        }
+        texts
+    }
+
+    /// Each command, effect and tool that a prompt names exists, so an agent can run it as it is written. `addon.path.*`
+    /// and the filter `addon.pathtools` stand for a group, which has at least one.
+    #[test]
+    fn the_prompts_name_commands_effects_and_tools_that_exist() {
+        let mut b = b();
+        let mut ids: HashSet<String> = HashSet::new();
+        for live in [Live::Commands, Live::Effects] {
+            each_live(b.as_mut(), live, &mut |id| {
+                ids.insert(id.to_string());
+            });
+        }
+        ids.extend(crate::tool_definitions().iter().filter_map(|t| t["name"].as_str()).map(str::to_string));
+        let (mut known, mut unknown) = (HashSet::new(), vec![]);
+        for (p, text) in PROMPTS.iter().flat_map(|p| texts(p).into_iter().map(move |text| (p.name, text))) {
+            let words = text.split(|c: char| !(c.is_ascii_alphanumeric() || "._*".contains(c))).map(|word| word.trim_matches('.'));
+            for name in words.filter(|word| word.contains(['.', '_'])) {
+                let group = name.strip_suffix('*').or_else(|| text.contains(&format!("filter \"{name}\"")).then_some(name));
+                if group.map_or_else(|| ids.contains(name), |group| ids.iter().any(|id| id.starts_with(group))) {
+                    known.insert(name);
+                } else {
+                    unknown.push((p, name));
+                }
+            }
+        }
+        for name in ["dataset.select", "addon.path.*", "addon.pathtools", "stylize.scribble", "edit.autoSpellCheck", "run_command"] {
+            assert!(known.contains(name), "{name}: {known:?}");
+        }
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    /// The completions of a command id find each group whole, also one that stands late in the list.
+    #[test]
+    fn completions_read_every_command() {
+        let mut b = b();
+        let all = b.call("engine.commands", json!({})).unwrap();
+        let ids: Vec<&str> = all.as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        for group in ["select.", "view.", "window."] {
+            let of_group: Vec<&str> = ids.iter().copied().filter(|id| id.starts_with(group)).collect();
+            assert!(!of_group.is_empty(), "{group}");
+            let uri = "vectorcraft://command/{id}";
+            let v = complete(b.as_mut(), &json!({"ref": {"type": "ref/resource", "uri": uri}, "argument": {"name": "id", "value": group}}));
+            assert_eq!(v["completion"]["total"], of_group.len(), "{group}");
+            assert_eq!(v["completion"]["values"], json!(&of_group[..of_group.len().min(MAX_VALUES)]), "{group}");
+        }
     }
 
     #[test]

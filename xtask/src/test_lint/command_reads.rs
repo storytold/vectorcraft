@@ -2,9 +2,8 @@
 //! and the tests that call them.
 //!
 //! `Session::execute` refuses a parameter that the command's params text does not list. When the code
-//! of a command reads such a parameter, every use of it fails, and for a command in `UNCHECKED` the text
-//! hides it. The step reads the whole tree, because an edit of a text breaks tests that the change does
-//! not touch. It reports five things:
+//! of a command reads such a parameter, every use of it fails. The step reads the whole tree, because an
+//! edit of a text breaks tests that the change does not touch. It reports five things:
 //!
 //! - A key that the code of a command reads and its text does not list ([`unlisted_reads`]).
 //! - A key that a test gives a command and its text does not list: every hit of the `unlisted-param` rule

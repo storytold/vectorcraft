@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::cmd::params::{UNCHECKED, check_effect_params, check_keys, check_params, doc_keys};
+use crate::cmd::params::{check_effect_params, check_keys, check_params, doc_keys};
 use crate::{EngineError, Session, command_specs, find_command};
 
 mod limits;
@@ -42,8 +42,6 @@ fn a_description_names_its_keys() {
 fn every_description_parses() {
     let bad: Vec<String> = command_specs().iter().filter_map(|c| doc_keys(c.params).err().map(|e| format!("{}: {e}", c.id))).collect();
     assert!(bad.is_empty(), "{} descriptions don't parse:\n{}", bad.len(), bad.join("\n"));
-    let stale: Vec<_> = UNCHECKED.iter().filter(|id| find_command(id).is_none()).collect();
-    assert!(stale.is_empty() && UNCHECKED.is_sorted(), "UNCHECKED: sorted ids of commands; not commands: {stale:?}");
 }
 
 #[test]
@@ -72,10 +70,9 @@ fn an_unknown_key_is_named_with_the_nearest_accepted_one() {
 }
 
 /// Params that are neither an object nor null are refused with the kind of value they are, also for a command
-/// whose keys aren't checked and one whose switch is checked first.
+/// whose switch is checked first.
 #[test]
 fn params_that_are_not_an_object_are_refused() {
-    assert!(UNCHECKED.contains(&"artboard.rearrange"));
     for (id, params, got) in [
         ("prefs.reset", json!("General"), "a string"),
         ("prefs.reset", json!(["General"]), "an array"),
@@ -453,7 +450,6 @@ fn a_saved_row_drops_the_keys_no_format_reads() {
 /// misnamed one is refused instead of answering `objects: 1` with nothing changed.
 #[test]
 fn stroke_set_refuses_an_unknown_key() {
-    assert!(!UNCHECKED.contains(&"stroke.set"));
     let e = refusal("stroke.set", json!({"ids": [7], "width": 0.5}));
     assert!(e.starts_with("unknown parameter `width`") && e.contains("weight"), "{e}");
     for ok in [
@@ -476,7 +472,6 @@ fn stroke_set_refuses_an_unknown_key() {
 #[test]
 fn set_live_shape_refuses_an_unknown_key() {
     const ID: &str = "object.setLiveShape";
-    assert!(!UNCHECKED.contains(&ID));
     let e = refusal(ID, json!({"id": 3, "path": [[0, 0], [1, 1]], "radius": 5}));
     assert!(e.starts_with("unknown parameter `path`; the command takes: ") && e.contains("relativeRadii"), "{e}");
     let e = refusal(ID, json!({"radiuss": 5}));
@@ -754,20 +749,101 @@ fn a_malformed_required_integer_is_not_reported_as_missing() {
     s.execute("document.activate", &json!({"index": 0})).unwrap();
 }
 
-/// A command that takes the keys of one that isn't checked yet isn't checked either.
+/// Every command refuses a key it does not know and names it, on its own and as a step of a batch. `plugin.run` knows
+/// its keys by the filter it runs ([`a_plugin_run_refuses_a_key_its_plugin_does_not_declare`]).
 #[test]
-fn a_reference_to_an_unchecked_command_is_unchecked() {
-    assert!(UNCHECKED.contains(&"paint.setFill") && !UNCHECKED.contains(&"paint.setStroke"), "pick another pair");
-    assert!(check_params("paint.setStroke", &json!({"zzz": 1})).is_ok());
-    assert!(check_keys("x", "{a, …as paint.setFill}", &json!({"zzz": 1})).is_ok());
+fn every_command_refuses_a_key_it_does_not_know() {
+    let mut taken = vec![];
+    for spec in command_specs() {
+        let given = json!({"noSuchKey": 1});
+        let step = json!({"commands": [{"command": spec.id, "params": given}]});
+        for (id, params) in [(spec.id, &given), ("command.batch", &step)] {
+            match check_params(id, params) {
+                Err(EngineError::BadParams { cmd, msg }) if cmd == spec.id && msg.starts_with("unknown parameter `noSuchKey`") => {}
+                _ => taken.push((id, spec.id)),
+            }
+        }
+    }
+    assert_eq!(taken, [("plugin.run", "plugin.run"), ("command.batch", "plugin.run")]);
 }
 
-/// The keys of listed gradient mesh points are checked, also for a command whose own keys are not.
+/// A `…` entry leaves out the keys it gives after `without`: the command refuses them.
+#[test]
+fn a_key_after_without_is_left_out_of_the_entry() {
+    let doc = "{a, …settings as file.new without width and height (they come from a)}";
+    for (key, taken) in [("a", true), ("title", true), ("width", false), ("height", false)] {
+        assert_eq!(check_keys("x", doc, &json!({key: 1})).is_ok(), taken, "{key}");
+    }
+    // Kept settings write no file, so they leave out what only an export takes.
+    for (id, key) in [
+        ("webExport.settings", "path"),
+        ("webExport.presets.save", "richBlack"),
+        ("document.exportForWeb.preview", "acknowledgeLoss"),
+        ("flattener.presets.save", "ids"),
+        ("pdf.preset.save", "format"),
+    ] {
+        let e = refusal(id, json!({key: null}));
+        assert!(e.starts_with(&format!("unknown parameter `{key}`")), "{id}: {e}");
+    }
+}
+
+/// `plugin.run` refuses a key that neither it nor the manifest of its filter names, in `params` and beside it, and a
+/// parameter that `params` would hide, and so does a command of the plug-in, also when a run is prepared on its own.
+/// A saved step with a parameter that the plug-in no longer declares plays.
+#[test]
+fn a_plugin_run_refuses_a_key_its_plugin_does_not_declare() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let id = "test.engine.params.keys";
+    let number = json!({"type": "number", "min": 0, "max": 10, "default": 0});
+    let manifest = json!({
+        "id": id, "name": "Parameter Keys Test", "version": "1", "kind": "filter", "params": {"amount": number},
+        "commands": [{"id": "count", "label": "Count", "params": {"steps": number}}],
+    });
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    s.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let count = find_command(&crate::cmd::plugin::command_id(id, "count")).unwrap().id;
+    let rectangle = json!({"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 10, "height": 10}});
+    let before = s.active().unwrap().doc.clone();
+    for (command, params, says) in [
+        ("plugin.run", json!({"id": id, "amout": 1}), "unknown parameter `amout`; did you mean `amount`?"),
+        ("plugin.run", json!({"id": id, "steps": 1}), "unknown parameter `steps`; the command takes: id, ids, params, useSelection, amount"),
+        ("plugin.run", json!({"id": id, "params": {"amout": 1}}), "unknown parameter `params.amout`; did you mean `params.amount`?"),
+        ("plugin.run", json!({"id": id, "params": {"steps": 1}}), "unknown parameter `params.steps`; `params` takes: amount"),
+        ("plugin.run", json!({"id": id, "params": {}, "amount": 1}), "`amount` is not read beside `params`: give it in `params`"),
+        (count, json!({"step": 1}), "unknown parameter `step`; did you mean `steps`?"),
+        (count, json!({"params": {"amount": 1}}), "unknown parameter `params.amount`; `params` takes: steps"),
+        (count, json!({"params": null, "steps": 1}), "`steps` is not read beside `params`: give it in `params`"),
+    ] {
+        assert_eq!(refusal(command, params.clone()), says);
+        let prepared = crate::cmd::plugin::FilterRun::prepare_for(&s, command, &params).map(drop).unwrap_err().to_string();
+        assert!(prepared.contains(says), "{command} {params}: {prepared}");
+        let batch = json!({"commands": [rectangle, {"command": command, "params": params}]});
+        let refused = s.execute("command.batch", &batch).unwrap_err().to_string();
+        assert!(refused.contains(says), "{command} {params}: {refused}");
+        assert_eq!(s.active().unwrap().doc, before, "{command} {params}: no step ran");
+    }
+    for (command, params) in [
+        ("plugin.run", json!({"id": id, "ids": [], "amount": 1})),
+        ("plugin.run", json!({"id": id, "ids": [], "params": {"amount": 1}})),
+        (count, json!({"ids": [], "steps": 1})),
+        (count, json!({"ids": [], "params": {"steps": 1}})),
+    ] {
+        assert_eq!(s.execute(command, &params).unwrap()["plugin"], id, "{command} {params}");
+    }
+    for (command, params) in
+        [("plugin.run", json!({"id": id, "ids": [], "params": {"amount": 1, "old": 2}})), (count, json!({"ids": [], "steps": 1, "old": 2}))]
+    {
+        assert_eq!(s.replay(command, &params).unwrap()["plugin"], id, "{command} {params}");
+    }
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// The keys of listed gradient mesh points are checked.
 #[test]
 fn a_misspelled_key_of_a_mesh_point_is_refused() {
     let points = |key: &str| json!({"color": "#0000ff", "meshPoints": [{"id": 1, "index": 0, key: [1]}]});
-    for (id, unchecked) in [("paint.setFill", true), ("paint.lastColor", true), ("paint.sampleColor", false), ("transparency.set", false)] {
-        assert_eq!(UNCHECKED.contains(&id), unchecked, "{id}");
+    for id in ["paint.setFill", "paint.lastColor", "paint.sampleColor", "transparency.set"] {
         let step = |key: &str| json!({"commands": [{"command": id, "params": {"meshPoints": points(key)["meshPoints"]}}]});
         for (command, params) in [(id, json!({"meshPoints": points("point")["meshPoints"]})), ("command.batch", step("point"))] {
             match check_params(command, &params) {
@@ -796,6 +872,36 @@ fn a_batch_checks_its_steps() {
         refusal("command.batch", json!({"steps": []})),
         "unknown parameter `steps`; the command takes: label, commands, requireSavePath, artboard, fileAccess, discard, preview"
     );
+    let settings_step = |params| json!({"commands": [{"command": "webExport.presets.save", "params": params}]});
+    for (params, expected) in [
+        (json!({"name": "Mine", "settings": {"quailty": 10}}), "`settings.quailty`; did you mean `settings.quality`?"),
+        (json!({"nmae": "Mine", "settings": {"quailty": 10}}), "`nmae`; did you mean `name`?"),
+    ] {
+        match check_params("command.batch", &settings_step(params)) {
+            Err(EngineError::BadParams { cmd, msg }) => {
+                assert_eq!(cmd, "webExport.presets.save");
+                assert_eq!(msg, format!("unknown parameter {expected}"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    for (command, key, value, expected) in [
+        ("webExport.presets.save", "settings", json!(5), "`settings` must be an object"),
+        ("object.flattenTransparency", "options", json!([]), "`options` must be an object"),
+    ] {
+        let batch = |value| {
+            let mut params = json!({});
+            params[key] = value;
+            json!({"commands": [{"command": "select.all"}, {"command": command, "params": params}]})
+        };
+        match check_params("command.batch", &batch(value)) {
+            Err(EngineError::BadParams { cmd, msg }) => assert_eq!((cmd.as_str(), msg.as_str()), (command, expected)),
+            other => panic!("{other:?}"),
+        }
+        let left_out = check_params("command.batch", &batch(Value::Null));
+        assert!(left_out.is_ok(), "{command}: {left_out:?}");
+    }
 }
 
 /// A texture file named by anything but text is refused before a batch's first step runs. The file itself is not read

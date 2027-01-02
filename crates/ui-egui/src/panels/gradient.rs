@@ -1112,10 +1112,15 @@ pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], ke
 /// An open preview's command and params.
 type PreviewCommand = (String, Value);
 
+/// The command and params that run the active document's open preview again, alone or as a step of a batch.
+fn open_preview(app: &VectorcraftApp) -> Option<PreviewCommand> {
+    app.session.active()?.interaction.as_ref()?.preview_to_run()
+}
+
 /// The open preview that an edit of a stop runs after: one that shows a stop, or one that only edits or reverses the
 /// stops of the active proxy and names no target.
 fn joined_preview(app: &VectorcraftApp) -> Option<PreviewCommand> {
-    let preview = app.session.active()?.interaction.as_ref()?.preview.clone()?;
+    let preview = open_preview(app)?;
     (app.session.previews_stop() || ramp_preview(&preview.0, &preview.1, !app.session.fill_active)).then_some(preview)
 }
 
@@ -1145,7 +1150,7 @@ pub(crate) fn edit_stop(
     let stroke = !app.session.fill_active;
     let previous = joined_preview(app).or_else(|| {
         if ramp_owns_open_preview(app) && ramp_marks(app, index) {
-            return app.session.active()?.interaction.as_ref()?.preview.clone();
+            return open_preview(app);
         }
         None
     });
@@ -1158,8 +1163,17 @@ pub(crate) fn edit_stop(
     if previous.is_some() {
         let (mut batch, mut steps) = preview_steps(previous);
         let last_move = moved.and_then(|_| steps.pop());
+        let active_row = json!(app.session.appearance_item());
+        // What a step edits, without the values. To a step that names no target, the engine adds the one it found: the
+        // type path of the selected type, and the active or the topmost (null) row.
         let fields = |params: &Value| {
             let mut fields = params.clone();
+            if let Some(given) = fields.as_object_mut() {
+                given.remove("typePath");
+                if given.get("item").is_some_and(|item| item.is_null() || *item == active_row) {
+                    given.remove("item");
+                }
+            }
             if let Some(stop) = fields.get_mut("stop").and_then(Value::as_object_mut) {
                 for (key, value) in stop {
                     if key != "index" {
@@ -1235,8 +1249,7 @@ fn open_move(app: &VectorcraftApp, preview: &PreviewCommand) -> Option<MovedStop
 
 /// Keep `moved` as the stop that the last step of the open preview moves, with that preview.
 fn keep_move(app: &mut VectorcraftApp, moved: Option<MovedStop>) {
-    let preview = app.session.active().and_then(|st| st.interaction.as_ref()?.preview.clone());
-    app.ui.gradient_panel.moved = moved.zip(preview);
+    app.ui.gradient_panel.moved = moved.zip(open_preview(app));
 }
 
 /// Move the stop shown at `index` of `stops`, the gradient's stops now, to `offset`. Each targeted paint moves its own
@@ -1660,10 +1673,9 @@ fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed
 /// A number scrub reapplies its edit to the original paint on every preview. Keep the draft
 /// from the first edit even after the preview itself is displayed as a gradient.
 fn edit_placement(app: &mut VectorcraftApp, key: &str, value: f64, phase: Live, draft: Option<&GradientPaint>) {
-    let preview = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.as_ref());
-    let params = preview
+    let params = open_preview(app)
         .filter(|(command, params)| command == "paint.setFill" && params.get("gradient").is_some_and(|g| g.get(key).is_some()))
-        .map(|(_, params)| params.clone())
+        .map(|(_, params)| params)
         .or_else(|| draft.map(|ramp| super::swatch_paint_params(&Paint::Gradient(Box::new(ramp.clone())))));
     if let Some(mut params) = params {
         params["gradient"][key] = json!(value);
@@ -1870,8 +1882,7 @@ pub(crate) fn point_edit_params(app: &VectorcraftApp, mut params: Value) -> Valu
 /// fields.
 pub(crate) fn try_edit_point(app: &mut VectorcraftApp, label: &str, params: Value, phase: Live) -> Result<(), String> {
     let params = point_edit_params(app, params);
-    let previous = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.clone());
-    let previous = previous.filter(|(command, previous)| {
+    let previous = open_preview(app).filter(|(command, previous)| {
         let stroke = !app.session.fill_active;
         if let Some(index) = params["index"].as_u64() {
             point_preview(command, previous, index as usize, stroke)

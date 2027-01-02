@@ -468,9 +468,11 @@ impl PresetTarget {
 /// What a [`PluginDialog`] is for. `params` is every row the plug-in declares, hidden ones too: the
 /// dialog shows only those whose `visibleWhen` holds, and its values keep the rest.
 pub(crate) enum Opened {
-    /// A filter's own dialog (`command` is `None`), or the dialog of one of its commands.
+    /// A filter's own dialog (`command` is `None`), or the dialog of one of its commands. `serial` is the
+    /// installation ([`Plugin::serial`]) whose parameters the rows are.
     Filter {
         plugin: String,
+        serial: u64,
         command: Option<String>,
         /// The undo step's name, as the preview and the commit report it.
         label: String,
@@ -488,7 +490,7 @@ pub(crate) enum Opened {
         /// The only document a dialog with an explicit target can filter.
         doc: Option<u64>,
         /// The files a person chose in it, when it has file rows.
-        files: Option<FileRows>,
+        files: Option<Box<FileRows>>,
     },
     /// A generator's parameters: for new generated art (`edit` is `None`), or for drawing the
     /// generated art object `edit` names again. `serial` is the installation ([`Plugin::serial`])
@@ -1041,6 +1043,7 @@ fn open_filter(
     let (id, params, presets) = open_hosted(app, KIND, &instance, m, values, look)?;
     let kind = Opened::Filter {
         plugin: plugin.id().to_string(),
+        serial: plugin.serial(),
         command,
         label: heading,
         preview: Default::default(),
@@ -1051,7 +1054,7 @@ fn open_filter(
         ids,
         use_selection,
         doc,
-        files,
+        files: files.map(Box::new),
     };
     app.plugin_dialog = Some(PluginDialog { id, kind, presets });
     Ok(())
@@ -1325,10 +1328,11 @@ fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<Strin
     if kind.elsewhere(app) {
         return Err(FILTER_DOCUMENT_CHANGED.into());
     }
-    let Opened::Filter { plugin, command: own, preview, light, previewing, refused, ids, use_selection, .. } = kind else {
+    let Opened::Filter { plugin, serial, command: own, preview, light, previewing, refused, ids, use_selection, .. } = kind else {
         return Ok(Value::Null);
     };
     let preview = std::mem::take(preview);
+    let values = filter_answers(plugin, *serial, own.as_deref(), values);
     let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
     let kept = *light && *previewing && app.session.in_interaction() && !*refused;
     match registry::get(plugin) {
@@ -1378,7 +1382,21 @@ fn still_taken(id: &str, serial: u64, saved: Map<String, Value>, values: Map<Str
     let Some(plugin) = registry::get(id).filter(|p| p.serial() != serial) else { return values };
     let mut answers = saved;
     answers.extend(values);
-    let m = plugin.manifest();
+    taken_by(plugin.manifest(), answers)
+}
+
+/// The answers `values` of the dialog of filter `id`, or of its command `own`, as the run takes them now
+/// ([`still_taken`]).
+fn filter_answers(id: &str, serial: u64, own: Option<&str>, values: Map<String, Value>) -> Map<String, Value> {
+    let Some(plugin) = registry::get(id).filter(|p| p.serial() != serial) else { return values };
+    match own.and_then(vectorcraft_engine::cmd::plugin::command_of) {
+        Some((_, c)) => taken_by(&plugin.manifest().for_command(&c), values),
+        None => taken_by(plugin.manifest(), values),
+    }
+}
+
+/// The `answers` that `m` declares a parameter for, brought into range, and the default for a value it does not take.
+fn taken_by(m: &Manifest, answers: Map<String, Value>) -> Map<String, Value> {
     let mut defaults = m.defaults();
     let taken = |(k, v): (String, Value)| {
         let v = match m.resolve_params(&Value::Object(Map::from_iter([(k.clone(), v)]))) {
@@ -1477,9 +1495,10 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             app.plugin_dialog = Some(open);
             return;
         }
-        if let Opened::Filter { plugin, command: own, label, preview, previewing, refused, light, ids, use_selection, .. } = &mut open.kind {
+        if let Opened::Filter { plugin, serial, command: own, label, preview, previewing, refused, light, ids, use_selection, .. } = &mut open.kind {
             *previewing = on;
             if *light {
+                let values = filter_answers(plugin, *serial, own.as_deref(), values);
                 let (cmd, p) = command(plugin, own.as_deref(), ids.as_ref(), values, *use_selection);
                 if let Some(answer) = preview.run(app, on, label, &cmd, &p) {
                     *refused = answer.is_err();

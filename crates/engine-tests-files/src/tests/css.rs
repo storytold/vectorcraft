@@ -238,10 +238,11 @@ fn every_object_refuses_malformed_ids_it_does_not_use() {
     run(&mut s, "shape.ellipse", json!({"x": 60, "y": 0, "width": 40, "height": 40}));
     for (cmd, base) in [("css.generate", json!({})), ("css.export", json!({"scope": "all"}))] {
         for (key, value, says) in [
-            ("ids", json!("abc"), "`ids` must be an array of object ids, not \"abc\""),
-            ("ids", json!([1.5]), "object ids are non-negative integers, not 1.5"),
-            ("id", json!(-1), "object ids are non-negative integers, not -1"),
+            ("ids", json!("abc"), "ids must be an array of non-negative integer object ids"),
+            ("ids", json!([1.5]), "`ids` entry 0 is 1.5, not a non-negative integer object id"),
+            ("id", json!(-1), "invalid object id -1: expected a non-negative integer"),
             ("id", json!("$step"), "`id` is the step reference \"$step\""),
+            ("id", json!(999_999), "no such object id 999999"),
         ] {
             let mut p = base.clone();
             p[key] = value;

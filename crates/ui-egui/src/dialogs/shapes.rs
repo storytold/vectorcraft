@@ -806,6 +806,8 @@ fn confirm(
         "rectangularGrid" | "polarGrid" => {
             let top_left = placed(click, reference_index(fields, "reference"), width, height);
             let mut grid = grid_options(kind, fields);
+            // The corner has its place from the reference point; the commands take no `reference`.
+            grid.remove("reference");
             grid.insert("x".into(), json!(top_left.x));
             grid.insert("y".into(), json!(top_left.y));
             (if kind == "polarGrid" { "shape.polarGrid" } else { "shape.rectangularGrid" }, Value::Object(grid))

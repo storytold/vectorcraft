@@ -66,9 +66,14 @@ pub(crate) struct Shown {
     warnings: Vec<String>,
 }
 
-/// The command params of `opts` for `scope` (`selection` or `all`).
+/// The params of `css.selection` and `css.generate` for `opts`.
+fn options_of(opts: &CssOptions) -> Value {
+    serde_json::to_value(opts).unwrap_or_else(|_| json!({}))
+}
+
+/// The params of `css.copy` and `css.exportFile` for `opts` and `scope` (`selection` or `all`).
 fn params(opts: &CssOptions, scope: &str) -> Value {
-    let mut p = serde_json::to_value(opts).unwrap_or_else(|_| json!({}));
+    let mut p = options_of(opts);
     p["scope"] = json!(scope);
     p
 }
@@ -106,8 +111,8 @@ fn shown(app: &mut VectorcraftApp, opts: &CssOptions, all: bool) -> Option<Arc<S
     {
         return Some(Arc::clone(v));
     }
-    let (id, scope) = if all { ("css.generate", "all") } else { ("css.selection", "selection") };
-    let out = app.session.with_layout_now(|s| s.execute(id, &params(opts, scope))).unwrap_or_default();
+    let id = if all { "css.generate" } else { "css.selection" };
+    let out = app.session.with_layout_now(|s| s.execute(id, &options_of(opts))).unwrap_or_default();
     let mut rules = out["rules"].as_array().into_iter().flatten().filter_map(|r| r["css"].as_str());
     let text: Vec<String> = rules.by_ref().take(MAX_SHOWN).map(str::to_owned).collect();
     let more = rules.count();
@@ -217,7 +222,12 @@ pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
             return Err(EngineError::BadParams { cmd: "css.copy".into(), msg }.to_string());
         }
     };
-    let r = app.session.with_layout_now(|s| s.execute(id, p)).map_err(|e| e.to_string())?;
+    // The scope chose the command, which takes the other params.
+    let mut options = p.clone();
+    if let Some(o) = options.as_object_mut() {
+        o.remove("scope");
+    }
+    let r = app.session.with_layout_now(|s| s.execute(id, &options)).map_err(|e| e.to_string())?;
     let css = r["css"].as_str().filter(|c| !c.is_empty()).ok_or("no CSS to copy: select objects with CSS of their own")?.to_string();
     let rules = r["rules"].as_array().map_or(0, Vec::len);
     app.clipboard_out = Some(css.clone());
@@ -408,7 +418,7 @@ mod tests {
             text.cached_bounds = Some(sized);
         }
         doc.type_measured.set(0);
-        let open = app.session.execute("css.generate", &params(&options, "all")).unwrap();
+        let open = app.session.execute("css.generate", &options_of(&options)).unwrap();
         assert_ne!(open["rules"][0]["css"], json!(laid_out[0]), "the open document has the other fonts' frame");
         assert_eq!(shown(&mut app, &options, true).unwrap().text, laid_out);
         assert!(app.session.tool_busy(), "the first point still waits for the second");
