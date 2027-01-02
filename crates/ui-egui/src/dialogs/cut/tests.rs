@@ -1173,6 +1173,8 @@ fn stop_waiting_ends_a_send_whose_cutter_does_not_take_the_end() {
     show_sending(&mut app);
     let sent = reply(&app, SENT);
     assert_eq!((&sent["ok"], &sent["confirmed"]), (&json!(true), &json!(false)), "{sent}");
+    let text = sent_text(&sent);
+    assert!(text.ends_with("took all of them. The blade may still be down. Check it before the next job."), "{text}");
 }
 
 #[test]
@@ -1535,14 +1537,16 @@ fn the_progress_and_the_result_of_a_send_name_the_cutter() {
     assert_eq!(sending_text(Some("10.0.0.1"), 512, 2048), "Sending to 10.0.0.1: 512 of 2048 bytes.");
     assert_eq!(sending_text(None, 512, 2048), "Sending: 512 of 2048 bytes.");
     for (sent, text) in [
-        (json!({"bytes": 12, "to": "10.0.0.1"}), "Sent 12 bytes to 10.0.0.1."),
+        (json!({"ok": true, "bytes": 12, "to": "10.0.0.1"}), "Sent 12 bytes to 10.0.0.1."),
         (
-            json!({"bytes": 12, "to": "10.0.0.1", "confirmed": false}),
-            "Sent 12 bytes to 10.0.0.1. The plotter has not confirmed that it took all of them.",
+            json!({"ok": true, "bytes": 12, "to": "10.0.0.1", "confirmed": false}),
+            "Sent 12 bytes to 10.0.0.1. The plotter has not confirmed that it took all of them. The blade may still be down. Check it before the next job.",
         ),
-        (json!({"bytes": 12, "to": "/dev/ttyUSB0"}), "Sent 12 bytes to /dev/ttyUSB0."),
+        (json!({"ok": true, "bytes": 12, "to": "/dev/ttyUSB0"}), "Sent 12 bytes to /dev/ttyUSB0."),
     ] {
         assert_eq!(sent_text(&sent), text);
+        // The status line, once Cut has closed.
+        assert_eq!(ended_text(&sent), text);
     }
 }
 

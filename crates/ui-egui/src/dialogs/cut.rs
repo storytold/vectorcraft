@@ -2132,7 +2132,7 @@ fn send_ui(
         }
     } else if let Some(s) = sent {
         if s["ok"].as_bool() == Some(true) {
-            let tone = if s["confirmed"] == false { Tone::Info } else { Tone::Good };
+            let tone = if s["confirmed"] == false { Tone::Warn } else { Tone::Good };
             Notice::new(tone, sent_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         } else {
             Notice::new(Tone::Bad, failed_text(s)).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
@@ -2188,9 +2188,9 @@ fn failed_text(s: &Value) -> String {
     }
 }
 
-/// What a send that ended well (`s`, the `__sent` field) reports: the bytes sent to the cutter and
-/// whether the cutter confirmed them, or the bytes written to the file or device a `file` connection
-/// names, which may not be a cutter.
+/// What a send that ended well (`s`, the `__sent` field) reports: the bytes sent to the cutter, or the
+/// bytes written to the file or device a `file` connection names, which may not be a cutter. When the
+/// cutter has not confirmed the job, it also says so and that the blade may still be down.
 fn sent_text(s: &Value) -> String {
     let bytes = s["bytes"].to_string();
     let mut text = match (s["file"].as_str(), s["to"].as_str()) {
@@ -2201,6 +2201,8 @@ fn sent_text(s: &Value) -> String {
     if s["confirmed"] == false {
         text.push(' ');
         text.push_str(tl!("The plotter has not confirmed that it took all of them."));
+        text.push(' ');
+        text.push_str(tl!("The blade may still be down. Check it before the next job."));
     }
     text
 }
