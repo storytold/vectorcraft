@@ -4082,7 +4082,8 @@ are left out. This holds for `document.exportSelection`, `selectedOnly`, `assets
 `document.exportForScreens` with `selection`,
 `layers` or `assets`, in every format, and for the native document that a PDF, `.ai`, EPS or SVG file carries for
 editing. With `selectedOnly`, export starts with the document's artboards and all its slices. The format's
-artboard options apply the same way as for the whole document.
+artboard options apply the same way as for the whole document. While an opacity mask or a symbol is edited, these
+exports can write the objects on its editing layer. An export of the whole document or its artboards leaves that layer out.
 
 `file.exportAs` without `path` opens Export As. A `format` or `useArtboards` left out starts as in the last Export As
 that wrote its file, PNG and off before the first one. With `format` omitted, Export As opens on PNG if the plug-in
@@ -27450,7 +27451,8 @@ With `rasterize: true`, art that CSS can't describe exactly and that paints noth
 its box without a picture, and `warnings` says so. Art that CSS can describe keeps its own properties, without that
 warning, also when its clips hide it.
 `units` is `px` (1 px per point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
-`skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
+`skipped`). `css.generate` does the same for the whole document. It and `css.export {scope: "all"}` leave out the layer
+of an opacity mask or a symbol that is being edited. `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). With
 `rasterize`, an object that holds no art, such as an instance of a symbol with only template art, gets no rule, and is
 an error when no other object has one. A path without a fill or stroke, also as a clipping path, has a box and keeps its
