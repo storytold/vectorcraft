@@ -26,6 +26,9 @@ use crate::cancel;
 use crate::cmd::Result;
 use crate::cmd::colormgmt::{CMYK_BPC_WARNING, Grays, mode_converter};
 
+/// The id of a path with an RGB color, the color's numbers and its sRGB color ([`ShapeColor::Rgb`]).
+type RgbShape = (NodeId, Option<[f32; 3]>, [f32; 3]);
+
 /// The colors that the policies give the paths of a file's solid color shapes
 /// ([`ImagePolicies::shapes_of`]).
 #[derive(Default)]
@@ -78,9 +81,9 @@ impl ImagePolicies {
         if inks.is_empty() { Ok(TakenShapes::default()) } else { self.cmyk_shapes(&inks, &shapes.icc) }
     }
 
-    /// [`Self::shapes_of`] for RGB `shapes`, each path's id, its numbers in the profile `icc` (empty
-    /// for none) and its color in sRGB. A path without numbers has that color under every policy.
-    fn rgb_shapes(&self, shapes: &[(NodeId, Option<[f32; 3]>, [f32; 3])], icc: &[u8], untagged_rgb: bool) -> Result<TakenShapes> {
+    /// [`Self::shapes_of`] for RGB `shapes` with their numbers in the profile `icc` (empty for none). A
+    /// path without numbers has its sRGB color under every policy.
+    fn rgb_shapes(&self, shapes: &[RgbShape], icc: &[u8], untagged_rgb: bool) -> Result<TakenShapes> {
         let mut numbers: Vec<[f32; 3]> = shapes.iter().map(|(_, numbers, srgb)| numbers.unwrap_or(*srgb)).collect();
         let (mut changed, mut note) = (!untagged_rgb, None);
         let plan = if untagged_rgb { Plan::RgbNumbers } else { self.plan_rgb(icc) };
