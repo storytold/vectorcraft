@@ -30,11 +30,12 @@ use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_engine::cmd::TransparencyInfo;
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
-use super::{current_paints, current_transparency, live_run, selection_len};
+use super::{current_paints, live_run, selection_len};
 use crate::VectorcraftApp;
 use crate::edits::apply_number;
 use crate::fields::blend_entries;
@@ -52,8 +53,9 @@ pub(crate) struct TransparencyPanel {
     pub(crate) hide_options: bool,
 }
 
-/// The cache key of [`state`]: document, revision, selection size and ends, and the picked mesh points.
-pub(crate) type StateKey = (u64, u64, usize, Option<NodeId>, Option<NodeId>, Option<Vec<(NodeId, Vec<usize>)>>);
+/// The cache key of [`state`]: document, revision, selection size and ends, the picked mesh points and the active
+/// Appearance row.
+pub(crate) type StateKey = (u64, u64, usize, Option<NodeId>, Option<NodeId>, Option<Vec<(NodeId, Vec<usize>)>>, Option<usize>);
 
 /// The first mask target as the document holds it.
 fn first_mask_node(app: &VectorcraftApp) -> Option<Arc<Node>> {
@@ -61,21 +63,54 @@ fn first_mask_node(app: &VectorcraftApp) -> Option<Arc<Node>> {
     app.session.transparency_target().and_then(|id| super::layers::node_arc(&st.doc, id))
 }
 
-/// The panel's drawn transparency values and first mask target, recomputed when the document,
-/// selection or picked gradient mesh points change. The mask target is the `Arc` the document holds.
-pub(crate) fn state(app: &mut VectorcraftApp) -> (TransparencyInfo, Option<Arc<Node>>) {
-    let Some(st) = app.session.active() else { return Default::default() };
+/// The entry of the cache that [`state`] and [`shown`] read, brought up to date. `None` without a document.
+fn cached(app: &mut VectorcraftApp) -> Option<&(StateKey, TransparencyInfo, Option<Arc<Node>>)> {
+    let st = app.session.active()?;
     let sel = &st.selection.objects;
-    let key: StateKey = (st.uid, st.revision, sel.len(), sel.first().copied(), sel.last().copied(), app.session.mesh_points_picked());
-    if let Some((k, info, n)) = &app.canvas.transparency_state
-        && *k == key
-    {
-        return (info.clone(), n.clone());
+    let (points, row) = (app.session.mesh_points_picked(), app.session.appearance_item());
+    let key: StateKey = (st.uid, st.revision, sel.len(), sel.first().copied(), sel.last().copied(), points, row);
+    if app.canvas.transparency_state.as_ref().is_none_or(|(k, ..)| *k != key) {
+        app.canvas.transparency_state = Some((key, app.session.transparency_info(), first_mask_node(app)));
     }
-    let info = app.session.transparency_info();
-    let first = first_mask_node(app);
-    app.canvas.transparency_state = Some((key, info.clone(), first.clone()));
-    (info, first)
+    app.canvas.transparency_state.as_ref()
+}
+
+/// The panel's drawn transparency values and first mask target, recomputed when the document, selection, picked
+/// gradient mesh points or active Appearance row change. The mask target is the `Arc` the document holds.
+pub(crate) fn state(app: &mut VectorcraftApp) -> (TransparencyInfo, Option<Arc<Node>>) {
+    cached(app).map(|(_, info, first)| (info.clone(), first.clone())).unwrap_or_default()
+}
+
+/// What the Opacity and Blend Mode controls of the panel and of the Control bar show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shown {
+    /// In percent. `None` while the edited art differs, and for type paths without an active Appearance row.
+    pub(crate) opacity: Option<f64>,
+    /// `None` in the same cases.
+    pub(crate) blend: Option<BlendMode>,
+    /// Whether there is art to edit.
+    pub(crate) editable: bool,
+}
+
+/// The values of what `transparency.set` edits: the object whose mask is edited, else the selected symbol part, else
+/// the active Appearance row, else the picked gradient mesh points (their opacity), else the object, group or layer
+/// targeted in the Layers panel, else the selected objects. With none of these, the values are those of new art. The
+/// active row of several type paths stands for the matching row of each, which can differ. The active row of several
+/// objects is the first object's, and only rows equal to it change.
+pub(crate) fn shown(app: &mut VectorcraftApp) -> Shown {
+    // Whether type paths are selected. `None` while a mask or a symbol part is edited: neither has rows.
+    let with_rows = app.session.active().filter(|st| st.doc.mask_edit.is_none() && st.selection.symbol_part.is_none());
+    let type_paths = with_rows.map(|st| st.selection.is_type_paths());
+    let row = (type_paths == Some(false)).then(|| app.session.appearance_item_transparency()).flatten();
+    let editable = type_paths != Some(true) || app.session.appearance_item().is_some();
+    let Some((_, info, Some(_))) = cached(app) else {
+        return Shown { opacity: Some(100.0), blend: Some(BlendMode::Normal), editable: false };
+    };
+    match row {
+        // Rounded to hundredths of a percent, as the values of objects are.
+        Some((opacity, blend)) => Shown { opacity: Some((f64::from(opacity) * 10_000.0).round() / 100.0), blend: Some(blend), editable },
+        None => Shown { opacity: info.opacity, blend: info.blend, editable },
+    }
 }
 
 /// Whether the object-only controls apply: while a mask is edited, or when editing a whole object
@@ -272,38 +307,34 @@ pub(crate) fn apply_opacity(app: &mut VectorcraftApp, edit: &EditResponse<Option
     });
 }
 
+/// The check box of an option of the edited objects, mixed while they differ (`None`). Returns what a click sets: on
+/// for a mixed box.
+fn option_box(ui: &mut Ui, label: &'static str, on: Option<bool>, enabled: bool) -> Option<bool> {
+    let on = on.map_or(Mixed::Mixed, Mixed::Same);
+    Checkbox::new(Bind::given(on)).label(label).enabled(enabled).show(ui).events.committed().copied()
+}
+
 /// The Transparency panel: blend mode and opacity of the selection, or of the Appearance panel's active fill/stroke (whose object-only controls are greyed out), the opacity mask and the knockout options.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // While editing a mask the panel shows the masked object (the selection is its mask art).
-    let (editing, symbol_part) = app.session.active().map_or((false, false), |d| (d.doc.mask_edit.is_some(), d.selection.symbol_part.is_some()));
+    let editing = app.session.active().is_some_and(|d| d.doc.mask_edit.is_some());
     let (info, n) = state(app);
     let has = n.is_some();
-    let (isolate, knockout_shape) = (info.isolate.unwrap_or(false), info.knockout_shape.unwrap_or(false));
-    // The masked object's or selected symbol part's values take precedence over an Appearance item.
-    // Mixed target values show blank, and an empty selection shows the defaults for new art.
-    let item = (!editing && !symbol_part).then(|| app.session.appearance_item()).flatten().and_then(|_| current_transparency(app));
     let object = object_controls(app, editing);
-    let type_paths = app.session.active().is_some_and(|st| st.selection.is_type_paths());
-    let editable = has && (editing || symbol_part || !type_paths || item.is_some());
-    let (op, blend) = match item {
-        None if type_paths && !editing => (None, None),
-        Some((o, b)) => (Some(o), Some(b)),
-        None if has => (info.opacity.map(|o| (o / 100.0) as f32), info.blend),
-        None => (Some(1.0), Some(vectorcraft_color::BlendMode::Normal)),
-    };
+    let Shown { opacity, blend, editable } = shown(app);
     let (mut shown_blend, blend_before) = (blend.map_or(Mixed::Mixed, Mixed::Same), blend.map_or(Mixed::Mixed, Mixed::Same));
     let entries = blend_entries();
     let target = super::transparency_target(app);
-    let mut opacity = None;
+    let mut opacity_edit = None;
     Row::new().fill_width().show(ui, |ui, _| {
         Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries)
             .sizing(Sizing::FillWidth)
             .enabled(editable)
             .show(ui);
-        opacity = Field::new(tl!("Opacity"))
+        opacity_edit = Field::new(tl!("Opacity"))
             .sizing(Sizing::Content)
             .show(ui, |ui, _| {
-                NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
+                NumberField::new(tl!("Opacity"), Bind::given(opacity))
                     .unit_kind(UnitKind::Percent)
                     .range(0.0..=100.0)
                     .popup_slider(0.0..=100.0)
@@ -317,15 +348,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let (Mixed::Same(b), true) = (&shown_blend, shown_blend != blend_before) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
     }
-    if let Some(opacity) = opacity {
-        apply_opacity(app, &opacity, has);
+    if let Some(edit) = opacity_edit {
+        apply_opacity(app, &edit, has);
     }
     Divider::horizontal().show(ui);
 
     let mask = n.as_deref().and_then(|n| n.extras().mask.as_deref());
+    // The options of every mask that the two boxes edit, of which the first object can have none. Without any mask, the
+    // options that a new one starts with.
     let (new_clip, new_invert) = app.session.new_mask_defaults();
-    let (mut clip, mut invert) = mask.map_or((new_clip, new_invert), |m| (m.clip, m.invert));
-    let (clip_before, invert_before) = (clip, invert);
+    let (clip, invert) = if info.has_mask { (info.clip, info.invert) } else { (Some(new_clip), Some(new_invert)) };
     // Make Mask is off in isolation mode and pattern editing mode for one object, which it would take into mask editing.
     let can_make = has && !editing && crate::menus::enabled(app, "transparency.makeOpacityMask");
     let (hide_thumbs, hide_options) = (app.ui.transparency_panel.hide_thumbs, app.ui.transparency_panel.hide_options);
@@ -355,17 +387,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     cmds.push(("transparency.makeOpacityMask", json!({"gradient": true})));
                 }
             }
-            let with_mask = object && mask.is_some();
-            Checkbox::new(Bind::bound(&mut clip)).label(tl!("Clip")).enabled(with_mask).show(ui);
-            Checkbox::new(Bind::bound(&mut invert)).label(tl!("Invert Mask")).enabled(with_mask).show(ui);
+            let with_mask = object && info.has_mask;
+            cmds.extend(option_box(ui, tl!("Clip"), clip, with_mask).map(|on| ("transparency.setOpacityMask", json!({"clip": on}))));
+            cmds.extend(option_box(ui, tl!("Invert Mask"), invert, with_mask).map(|on| ("transparency.setOpacityMask", json!({"invert": on}))));
         });
     });
-    if clip != clip_before {
-        cmds.push(("transparency.setOpacityMask", json!({"clip": clip})));
-    }
-    if invert != invert_before {
-        cmds.push(("transparency.setOpacityMask", json!({"invert": invert})));
-    }
     for event in events {
         match (event, mask, &n) {
             (CollectionEvent::Item(_, RowEvent::ThumbClicked { target: ThumbTarget::First, .. }), _, _) if editing => {
@@ -384,7 +410,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if !hide_options {
         Divider::horizontal().show(ui);
         let enabled = has && object;
-        let (mut isolated, mut shape) = (isolate, knockout_shape);
+        // With nothing selected the options are off.
+        let (isolate, knockout_shape) = if has { (info.isolate, info.knockout_shape) } else { (Some(false), Some(false)) };
         // Neutral (and mixed) show a dash; a click moves on → neutral → off → on (mixed → on).
         let mut group = match info.knockout {
             Some(Knockout::On) => Mixed::Same(true),
@@ -392,18 +419,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => Mixed::Mixed,
         };
         let group_before = group;
-        Checkbox::new(Bind::bound(&mut isolated)).label(tl!("Isolate Blending")).enabled(enabled).show(ui);
+        cmds.extend(option_box(ui, tl!("Isolate Blending"), isolate, enabled).map(|on| ("transparency.set", json!({"isolate": on}))));
         Checkbox::new(Bind::bound_mixed(&mut group)).label(tl!("Knockout Group")).enabled(enabled).show(ui);
-        Checkbox::new(Bind::bound(&mut shape)).label(tl!("Opacity & Mask Define Knockout Shape")).enabled(enabled).show(ui);
-        if isolated != isolate {
-            cmds.push(("transparency.set", json!({"isolate": isolated})));
-        }
         if group != group_before {
             cmds.push(("transparency.set", json!({"knockout": info.knockout.map_or(Knockout::On, Knockout::cycle).label()})));
         }
-        if shape != knockout_shape {
-            cmds.push(("transparency.set", json!({"knockoutShape": shape})));
-        }
+        let shape = option_box(ui, tl!("Opacity & Mask Define Knockout Shape"), knockout_shape, enabled);
+        cmds.extend(shape.map(|on| ("transparency.set", json!({"knockoutShape": on}))));
     }
     if !has && selection_len(app) == 0 {
         Text::new(tl!("No Selection")).shade(Shade::Muted).show(ui);
@@ -847,7 +869,7 @@ mod tests {
         assert!(!panel.enabled_role("Opacity", Role::SPIN_BUTTON));
         assert!(!panel.enabled("Blend Mode"));
         assert!(!panel.enabled("Isolate Blending"));
-        assert!(current_transparency(&panel.app()).is_none());
+        assert_eq!(shown(&mut panel.app()), Shown { opacity: None, blend: None, editable: false });
         run_cmd(&mut panel.app(), "appearance.setActiveItem", json!({"index": 0}));
         panel.frame();
         assert!(panel.enabled_role("Opacity", Role::SPIN_BUTTON));
@@ -880,8 +902,8 @@ mod tests {
         run_cmd(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
         run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
         run_cmd(&mut app, "transparency.set", json!({"opacity": 40}));
-        let shown = crate::panels::current_transparency(&app).unwrap();
-        assert!((shown.0 - 0.4).abs() < 1e-6);
+        let values = shown(&mut app);
+        assert_eq!((values.opacity, values.editable), (Some(40.0), true));
         let info = app.session.transparency_info();
         assert!((info.opacity.unwrap() - 40.0).abs() < 1e-6);
     }

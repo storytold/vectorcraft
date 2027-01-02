@@ -581,7 +581,7 @@ pub fn stroke_options(st: &StrokeLayer) -> Value {
     })
 }
 
-/// Which Stroke panel values the selected objects don't share (their fields show blank), and
+/// Which Stroke panel values the selected objects don't share (their controls show blank or mixed), and
 /// whether Align Stroke applies to them (no open path or type among them).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StrokeMixed {
@@ -591,5 +591,18 @@ pub struct StrokeMixed {
     pub miter_limit: bool,
     pub align: bool,
     pub dash: bool,
+    /// The arrowhead at the start.
+    pub start_arrow: bool,
+    /// The arrowhead at the end.
+    pub end_arrow: bool,
+    /// Whether any of the strokes has an arrowhead at the start and at the end, also when it is the only stroke.
+    pub has_arrowhead: (bool, bool),
+    /// The arrowhead scale at the start and at the end.
+    pub arrow_scale: (bool, bool),
+    /// Where the arrowheads sit on the ends of the path.
+    pub arrow_align: bool,
+    /// The width profile. Where it differs, at least one stroke has one. A stroke with the width points of Uniform
+    /// counts as a stroke without a profile.
+    pub profile: bool,
     pub can_align: bool,
 }

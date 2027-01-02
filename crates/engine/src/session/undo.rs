@@ -684,6 +684,28 @@ impl Session {
         true
     }
 
+    /// Puts the document of `scope` back as it was when the scope began, for an edit that goes on from there, such as a
+    /// number field cleared while it is typed in. While the scope gave out no node ID, the IDs still name the objects they
+    /// named, so [`crate::DocState::history_restores`] stays the same, and so does [`crate::DocState::selections`] when
+    /// the selection does. Returns false when the scope cannot be taken back ([`Session::replay_paint_scope`]); it then
+    /// stays open with its edits.
+    pub fn take_back_undo_scope(&mut self, scope: UndoScope) -> bool {
+        let uid = scope.uid;
+        let before = self.document_mut(uid).map(|st| (st.history_restores, st.selections, st.selection.clone(), st.doc.peek_next_id()));
+        if !self.replay_paint_scope(scope, &[], |_, _, _| true) {
+            return false;
+        }
+        if let (Some(st), Some((restores, selections, selection, next_id))) = (self.document_mut(uid), before)
+            && st.doc.peek_next_id() == next_id
+        {
+            st.history_restores = restores;
+            if st.selection == selection {
+                st.selections = selections;
+            }
+        }
+        true
+    }
+
     /// Whether the undo group `scope` opened has a step to drop and nothing it could change differs from its start.
     fn undo_scope_is_unchanged(&self, scope: &UndoScope) -> bool {
         let Some(st) = self.docs.iter().find(|st| st.uid == scope.uid) else { return false };

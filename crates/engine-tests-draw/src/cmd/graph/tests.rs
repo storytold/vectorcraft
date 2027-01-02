@@ -627,6 +627,28 @@ fn stroke_edits_of_selected_design_art_leave_the_new_art_stroke() {
     assert_eq!(s.new_art_stroke().gradient_mode, mode, "paint.editGradient");
 }
 
+/// A flip leaves the art of a graph design out, so a width profile there is none to flip, alone and together with a mark
+/// that has no profile. A profile on the mark is.
+#[test]
+fn the_width_profile_of_a_graph_designs_art_is_not_one_to_flip() {
+    let (mut s, _, _, art, mark) = design_art();
+    let taper = vectorcraft_doc::WidthProfile::preset("taperStart");
+    for (id, expected) in [(art, [false, false]), (mark, [false, true])] {
+        let stroke = vectorcraft_doc::StrokeLayer { profile: taper.clone(), ..vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0) };
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(id).unwrap().appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+        let can_flip = [vec![art.0], vec![art.0, mark.0]].map(|ids| {
+            s.execute("select.set", &json!({ "ids": ids })).unwrap();
+            s.can_flip_profile().unwrap()
+        });
+        assert_eq!(can_flip, expected, "a profile on {id:?}");
+    }
+    let art_was = look(&s, art);
+    s.execute("stroke.setAdvanced", &json!({"flipProfile": "along"})).unwrap();
+    let flipped = s.doc().unwrap().doc.node(mark).unwrap().appearance.stroke().unwrap().profile.clone();
+    assert_eq!((look(&s, art), flipped), (art_was, vectorcraft_doc::WidthProfile::preset("taperEnd")));
+}
+
 /// With only the art of a graph design given or selected, the gradient, swap, default and recolor commands leave the
 /// paint for new art and the remembered colors as they are.
 #[test]

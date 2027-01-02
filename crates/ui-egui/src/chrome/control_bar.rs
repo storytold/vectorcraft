@@ -686,16 +686,17 @@ fn fill_and_stroke(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
-/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
-/// dock column wide, as the docked panel is.
-fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
+/// and scrubs the field, and the field, showing `opacity` in percent, or blank while the edited art differs (`None`).
+/// The field is off without anything to edit (`editable` is false). The popover's body is a dock column wide, as the
+/// docked panel is.
+fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: Option<f64>, editable: bool) {
     let label = tl!("Opacity:");
     let (mut link, mut edit) = (false, None);
     let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
-            let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
-                .enabled(selected)
+            let number = NumberField::new(label, Bind::given(opacity))
+                .enabled(editable)
                 .range(0.0..=100.0)
                 .unit("%")
                 .scrub_by_label()
@@ -715,7 +716,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
         note_popover_opener(app, ui, BarOpener::Opacity);
     });
     if let Some(edit) = edit {
-        crate::panels::transparency::apply_opacity(app, &edit, selected);
+        crate::panels::transparency::apply_opacity(app, &edit, editable);
     }
 }
 
@@ -984,7 +985,8 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let count = st.selection.objects.len();
-    let has_first = st.selection.objects.first().is_some_and(|id| st.doc.node(*id).is_some());
+    // Whether an object, group or layer is targeted in the Layers panel, or else an object is selected.
+    let has_subject = st.selection.subjects().first().is_some_and(|id| st.doc.node(*id).is_some());
     let show_count = app.session.prefs.show_selection_count_in_control_bar;
     if group_on(app, "snapping") {
         snapping_menus(app, ui);
@@ -1056,9 +1058,9 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         fill_and_stroke(app, ui);
     }
     if group_on(app, "opacity") {
-        let transparency = has_first.then(|| crate::panels::bar_transparency(app, ui.ctx())).flatten();
-        let opacity = transparency.map_or(1.0, |t| t.0);
-        opacity_field(app, ui, opacity, count > 0 && transparency.is_some());
+        // With nothing targeted or selected the field shows 100%, also while a mask is edited.
+        let shown = has_subject.then(|| crate::panels::transparency::shown(app));
+        opacity_field(app, ui, shown.map_or(Some(100.0), |s| s.opacity), shown.is_some_and(|s| s.editable));
     }
     if group_on(app, "graphicStyle") && count > 0 {
         style_group(app, ui);

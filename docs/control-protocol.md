@@ -1661,7 +1661,8 @@ Envelopes on the canvas: `pointer_gesture` with the Mesh tool (`mesh`) or Direct
 drags its points (a press on a point focuses it, and a press on one of the focused point's handle ends drags that
 handle); a Mesh tool click inside a mesh envelope adds a row and a column. While an envelope or its content is
 selected the Control bar shows its controls (Edit Envelope / Edit Contents, warp style, orientation, bend and
-distortions or mesh rows and columns, Reset, Envelope Options); each runs an `object.envelope.*` command.
+distortions or mesh rows and columns, Reset, Envelope Options); each runs an `object.envelope.*` command. A setting in
+which the selected envelopes differ is mixed, or blank in a number field, and a value set there goes to each of them.
 
 ## Retype commands
 

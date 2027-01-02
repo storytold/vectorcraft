@@ -687,6 +687,43 @@ fn info_reports_mixed_values_as_null() {
     assert_eq!(many["opacity"], json!(30.0));
 }
 
+/// The Clip and Invert Mask options are those of the masks that `transparency.setOpacityMask` edits: `None` where two
+/// masks differ. An object without a mask does not count, and a path of a compound path has its own mask.
+#[test]
+fn info_compares_the_options_of_the_masks() {
+    let mut s = session();
+    let (a, b, plain) = (rect(&mut s, 0.0, 50.0), rect(&mut s, 100.0, 50.0), rect(&mut s, 200.0, 50.0));
+    for (object, invert) in [(a, true), (b, false)] {
+        let art = rect(&mut s, 0.0, 20.0);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [object.0, art.0], "clip": true, "invert": invert})).unwrap();
+    }
+    let options = |info: vectorcraft_engine::cmd::TransparencyInfo| (info.has_mask, info.clip, info.invert);
+    assert_eq!(options(s.transparency_info_of(&[a])), (true, Some(true), Some(true)));
+    assert_eq!(options(s.transparency_info_of(&[a, b])), (true, Some(true), None), "only Invert Mask differs");
+    assert_eq!(options(s.transparency_info_of(&[plain, b])), (true, Some(true), Some(false)), "the first object has no mask");
+    assert_eq!(options(s.transparency_info_of(&[plain])), (false, None, None));
+
+    // The masks of the selection, which the command sets in one undo step.
+    s.execute("select.set", &json!({"ids": [plain.0, a.0, b.0]})).unwrap();
+    assert_eq!(options(s.transparency_info()), (true, Some(true), None));
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("transparency.setOpacityMask", &json!({"invert": true})).unwrap();
+    assert_eq!(options(s.transparency_info()), (true, Some(true), Some(true)));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("select.none", &json!({})).unwrap();
+    assert_eq!(options(s.transparency_info()), (false, None, None));
+
+    let (path, other) = (rect(&mut s, 0.0, 20.0), rect(&mut s, 10.0, 20.0));
+    s.execute("select.set", &json!({"ids": [path.0, other.0]})).unwrap();
+    let compound = NodeId(s.execute("object.compoundPath.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [path.0], "clip": false})).unwrap();
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    let member = s.transparency_info_of(&[path]);
+    assert_eq!(member.ids, [compound], "the compound path supplies the opacity");
+    assert_eq!(options(member), (true, Some(false), Some(false)), "the path supplies its own mask");
+    assert_eq!(options(s.transparency_info_of(&[compound])), (false, None, None));
+}
+
 #[test]
 fn named_transparency_info_defaults_without_a_document() {
     let s = Session::new();
