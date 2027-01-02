@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -42,9 +43,10 @@ class RaiseVersionTests(unittest.TestCase):
         # `answer` replaces the list of pull requests.
         self.pulls, self.calls, self.refuses, self.answer = [], [], False, None
         self.start_patch(patch.object(raise_version, "run", self.stand_in(raise_version.run)))
-        # What GitHub has found out about the pull requests after a wait, and the number of waits.
+        # What GitHub has found out about the pull requests after a wait, and the number of waits. Only the
+        # script gets the stand-in: `subprocess` calls `time.sleep` too while it waits for git to end.
         self.found, self.waits = "MERGEABLE", 0
-        self.start_patch(patch.object(raise_version.time, "sleep", self.wait))
+        self.start_patch(patch.object(raise_version, "time", SimpleNamespace(sleep=self.wait)))
 
     def wait(self, _):
         self.waits += 1
@@ -230,8 +232,10 @@ class RaiseVersionTests(unittest.TestCase):
 
     def test_only_the_workspace_version_is_read(self):
         self.assertEqual(raise_version.workspace_version('[package]\nversion = "1.0.0"\n' + manifest("0.28.0-dev")), "0.28.0-dev")
-        with self.assertRaises(raise_version.CommandError):
-            raise_version.workspace_version('[workspace.package]\nedition = "2024"\n\n[package]\nversion = "1.0.0"\n')
+        self.assertEqual(raise_version.workspace_version('[workspace.package]\nversion = "0.28.0-dev"'), "0.28.0-dev")
+        for without in ('[workspace.package]\nedition = "2024"\n\n[package]\nversion = "1.0.0"\n', '[package]\nversion = "1.0.0"\n', ""):
+            with self.subTest(without), self.assertRaises(raise_version.CommandError):
+                raise_version.workspace_version(without)
 
 
 if __name__ == "__main__":

@@ -141,6 +141,11 @@ pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[
 }
 
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
+    super::over_own_file_at(s, p, |s| export_document(s, p))
+}
+
+/// [`export`] while the document's own file is compared before it is replaced.
+fn export_document(s: &mut Session, p: &Value) -> Result<Value> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     let path = text_param(p, "path", "document.export")?;
@@ -171,6 +176,8 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         enc.add_setting_notes(unused);
         return Ok(json!({ "path": path, "bytes": bytes, "format": f.id, "warnings": enc.notes() }));
     }
+    // The files per artboard and the linked images get their names from the encoder.
+    super::will_write_beside(path);
     let name = export_reply_name(s.doc()?, doc, f.extensions[0]);
     name_for_exporter(f, &mut q, &name);
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
@@ -2697,6 +2704,11 @@ pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Do
 /// bounds of the art the options ask for ([`selection_page_params`]). Objects on template layers
 /// are guides, not artwork, and are left out.
 pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
+    super::over_own_file_at(s, p, |s| write_selection(s, p))
+}
+
+/// [`export_selection`] while the document's own file is compared before it is replaced.
+fn write_selection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = EXPORT_SELECTION;
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let _layouts = vectorcraft_text::OutputLayouts::begin();
@@ -2876,6 +2888,11 @@ impl NativeSelection {
 /// File → Save for Office Documents: one artboard as a PNG at `ppi`, on white unless
 /// `transparent`, with the encoder's warnings.
 pub(super) fn export_for_office(s: &mut Session, p: &Value) -> Result<Value> {
+    super::over_own_file_at(s, p, |s| write_for_office(s, p))
+}
+
+/// [`export_for_office`] while the document's own file is compared before it is replaced.
+fn write_for_office(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "document.exportForOffice";
     let path = text_param(p, "path", C)?;
     if let Some(path) = path {

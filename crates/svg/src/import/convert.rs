@@ -1,12 +1,11 @@
-use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, HashSet, Node, PathData, Point, XNode, roxmltree};
+use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
 use craft_geom::Rect;
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
 use vectorcraft_color::MidpointCurve;
 
-use super::budget::{link_of, svg_name};
-use super::linear_rgb::for_copies;
+use super::budget::{link_of, svg_name, value};
 use crate::export::{one_place, smooth_offset_decimals};
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
@@ -41,7 +40,10 @@ pub(super) fn unique_name(base: &str, next: &mut HashMap<String, usize>, taken: 
     }
 }
 
-/// A midpoint and the curve it is drawn with, as a stop's `data-vc-midpoint` gives them.
+/// The attribute our export gives a stop it adds for a moved midpoint.
+pub(super) const MIDPOINT: &str = "data-vc-midpoint";
+
+/// A midpoint and the curve it is drawn with, as a stop's [`MIDPOINT`] gives them.
 pub(super) type MidpointMark = (f32, MidpointCurve);
 
 /// The mark `v`: a midpoint, then its curve unless that is Straight. `None` when the midpoint is not
@@ -57,61 +59,55 @@ fn midpoint_mark(v: &str) -> Option<MidpointMark> {
 /// ([`whole_marks`]). A stop without one is an ordinary stop.
 pub(super) type MarkedStop = (f32, Option<MidpointMark>);
 
-/// The stops of the gradients our export added stops for midpoints to (`data-vc-midpoint`), by
-/// gradient id: the ones usvg reads ([`stops_read`]). The copies usvg makes of a gradient have the
-/// marks of that gradient ([`for_copies`]).
-pub(super) fn midpoint_stops(xml: &roxmltree::Document, tree: &usvg::Tree) -> HashMap<String, Vec<MarkedStop>> {
-    let mut named = HashSet::new();
-    let mut marked: HashMap<String, Vec<MarkedStop>> = xml
-        .descendants()
-        .filter(|n| matches!(n.tag_name().name(), "linearGradient" | "radialGradient"))
-        .filter_map(|g| {
-            let id = g.attribute("id")?;
-            named.insert(id);
-            let stops = || g.children().filter(|c| c.tag_name().name() == "stop");
-            let written: Vec<Option<&str>> = stops().map(|c| c.attribute("data-vc-midpoint")).collect();
-            let marks = whole_marks(&written);
-            if marks.iter().all(Option::is_none) {
-                return None;
-            }
-            let offsets = stops().scan(0.0, |before, c| {
-                *before = stop_offset(c.attribute("offset"), *before);
-                Some((*before as f32).clamp(0.0, 1.0))
-            });
-            let read = stops_read(offsets.zip(marks));
-            read.iter().any(|s| s.1.is_some()).then(|| (id.to_string(), read))
-        })
-        .collect();
-    if !marked.is_empty() {
-        let copies = for_copies(tree, &named, |id| marked.get(id).cloned());
-        marked.extend(copies);
+/// The stops that gradient element `g` has itself.
+pub(super) fn own_stops<'a, 'i>(g: XNode<'a, 'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    g.children().filter(|c| svg_name(*c) == Some("stop"))
+}
+
+/// The [`own_stops`] of `g`, each with the offset usvg reads for it.
+pub(super) fn stops_with_offsets<'a, 'i>(g: XNode<'a, 'i>) -> impl Iterator<Item = (f32, XNode<'a, 'i>)> {
+    own_stops(g).scan(0.0, |before, stop| {
+        *before = stop_offset(value(stop, "offset"), *before);
+        Some(((*before as f32).clamp(0.0, 1.0), stop))
+    })
+}
+
+/// The stops of gradient element `g` that usvg reads ([`stops_read`]), when our export added some of
+/// them for midpoints ([`MIDPOINT`]).
+pub(super) fn marked_stops(g: XNode) -> Option<Vec<MarkedStop>> {
+    let written: Vec<Option<&str>> = own_stops(g).map(|c| c.attribute(MIDPOINT)).collect();
+    let marks = whole_marks(&written);
+    if marks.iter().all(Option::is_none) {
+        return None;
     }
-    marked
+    let offsets = stops_with_offsets(g).map(|(offset, _)| offset);
+    // When usvg leaves out an ordinary stop, a mark can no longer tell which stops it lies between.
+    let mut lost_stop = false;
+    let read = stops_read(offsets.zip(marks), |mark| lost_stop |= mark.is_none());
+    (!lost_stop && read.iter().any(|s| s.1.is_some())).then_some(read)
 }
 
 /// The offset usvg reads from a stop's `offset` attribute: a number or a percentage, else that of
 /// the stop `before`.
 fn stop_offset(written: Option<&str>, before: f64) -> f64 {
-    let number = |v: &str| v.trim().parse::<f64>().ok().filter(|n| n.is_finite());
-    let read = |v: &str| match v.trim().strip_suffix('%') {
-        Some(percent) => number(percent).map(|n| n / 100.0),
-        None => number(v),
-    };
-    written.and_then(read).unwrap_or(before)
+    use svgtypes::LengthUnit;
+    match written.and_then(|v| v.parse::<svgtypes::Length>().ok()) {
+        Some(length) if length.unit == LengthUnit::None => length.number,
+        Some(length) if length.unit == LengthUnit::Percent => length.number / 100.0,
+        _ => before,
+    }
 }
 
 /// Those of a gradient's `stops` that usvg reads: it leaves out the middle one of three stops at
-/// [`one_place`]. When that is a stop without a mark, a mark could no longer tell which stops it lies
-/// between, so there are none.
-fn stops_read(stops: impl Iterator<Item = MarkedStop>) -> Vec<MarkedStop> {
-    let mut read: Vec<MarkedStop> = Vec::new();
+/// [`one_place`]. `left_out` gets what those come with.
+pub(super) fn stops_read<T>(stops: impl Iterator<Item = (f32, T)>, mut left_out: impl FnMut(T)) -> Vec<(f32, T)> {
+    let mut read: Vec<(f32, T)> = Vec::new();
     let mut stops = stops.peekable();
     while let Some(stop) = stops.next() {
-        let left_out = read.last().zip(stops.peek()).is_some_and(|(a, b)| one_place(a.0, stop.0) && one_place(stop.0, b.0));
-        if !left_out {
+        if read.last().zip(stops.peek()).is_some_and(|(a, b)| one_place(a.0, stop.0) && one_place(stop.0, b.0)) {
+            left_out(stop.1);
+        } else {
             read.push(stop);
-        } else if stop.1.is_none() {
-            return Vec::new();
         }
     }
     read
@@ -282,24 +278,6 @@ pub(super) fn mask_flags(xml: &roxmltree::Document, intact: bool) -> HashMap<Str
         Some((n.attribute("id")?.to_string(), MaskFlags { clip, invert, isolated: has("isolated"), knockout: intact && has("knockout") }))
     };
     xml.descendants().filter(|n| n.tag_name().name() == "mask" && n.has_attribute(attr)).filter_map(flags).collect()
-}
-
-/// The ids of the `<clipPath>` elements usvg reads: it may give the id of another one to a clip path it
-/// makes.
-pub(super) fn clip_path_ids(xml: &roxmltree::Document) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    // The elements left in one usvg doesn't read.
-    let mut unread = 0;
-    for n in xml.descendants().filter(XNode::is_element) {
-        if unread > 0 {
-            unread -= 1;
-        } else if svg_name(n).is_none() {
-            unread = n.descendants().skip(1).filter(XNode::is_element).count();
-        } else if svg_name(n) == Some("clipPath") {
-            ids.extend(n.attribute("id").map(str::to_string));
-        }
-    }
-    ids
 }
 
 /// Prefix of the ids [`prepass`] gives the elements it has to find again that have none.
@@ -536,17 +514,10 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
     if shapes.peek().is_none() {
         return true;
     }
-    let clip_data = match clips.as_slice() {
-        [((bp, rule), _)] => (PathData::from_bezpath(bp), *rule),
-        _ => {
-            let paths: Vec<(PathData, FillRule)> = clips.iter().map(|((bp, r), _)| (PathData::from_bezpath(bp), *r)).collect();
-            let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-            let Ok(united) = craft_pathops::try_unite_all(&refs) else {
-                out.extend(shapes.cloned());
-                return false;
-            };
-            (united, FillRule::NonZero)
-        }
+    let clips: Vec<_> = clips.into_iter().map(|(clip, _)| clip).collect();
+    let Some(clip_data) = united(&clips) else {
+        out.extend(shapes.cloned());
+        return false;
     };
     let mut cut = true;
     for (bp, r) in shapes {
@@ -564,10 +535,40 @@ fn intersect_shapes(shapes: &[(BezPath, FillRule)], clips: &[(BezPath, FillRule)
     cut
 }
 
-/// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave `art`,
-/// placed by `xf`, whole? (Only its bounds are checked: the box must be inside a clip shape.)
-pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
-    let Some(b) = art.visual_bounds() else { return false };
+/// The area that `shapes`, each with its own fill rule, fill together, with the rule to fill it by. `None` when a
+/// Boolean operation refuses them.
+fn united(shapes: &[&(BezPath, FillRule)]) -> Option<(PathData, FillRule)> {
+    if let [(bp, rule)] = shapes {
+        return Some((PathData::from_bezpath(bp), *rule));
+    }
+    let paths: Vec<(PathData, FillRule)> = shapes.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
+    let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    Some((craft_pathops::try_unite_all(&refs).ok()?, FillRule::NonZero))
+}
+
+/// Do `shapes`, each with its own fill rule, fill all of the area in `outline` together? False when a Boolean
+/// operation refuses them.
+fn cover(shapes: &[(BezPath, FillRule)], outline: &BezPath) -> bool {
+    let around = kurbo::Shape::bounding_box(outline);
+    // A shape whose edge does not reach the box fills all of it or nothing of it.
+    let fills = |(bp, rule): &(BezPath, FillRule)| {
+        let edge = || PathData::new(PathData::from_bezpath(bp).subpaths.iter().map(SubPath::closed_for_fill).collect());
+        craft_geom::hit::fill_contains(bp, *rule, around.center()) && !craft_geom::hit::intersects_rect(&edge(), around)
+    };
+    if shapes.iter().any(fills) {
+        return true;
+    }
+    let near: Vec<_> = shapes.iter().filter(|(bp, _)| clip_bounds(bp).is_some_and(|bounds| boxes_touch(bounds, around))).collect();
+    united(&near).is_some_and(|(area, rule)| {
+        let (outline, op) = (PathData::from_bezpath(outline), craft_pathops::BoolOp::Difference);
+        craft_pathops::try_boolean(&outline, FillRule::NonZero, &area, rule, op, craft_pathops::DEFAULT_PRECISION)
+            .is_ok_and(|rest| rest.subpaths.is_empty())
+    })
+}
+
+/// Does clip path `cp` (on an element whose user space `ts` maps to the document) leave art that paints in
+/// the box `b`, placed by `xf`, whole? The clip's shapes must [`cover`] the box.
+pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, b: Rect, xf: Affine, text: ClipText, clips: &dyn Fn(&usvg::ClipPath) -> bool) -> bool {
     if cp.clip_path().is_some() {
         return false;
     }
@@ -576,7 +577,9 @@ pub(super) fn uncut(cp: &usvg::ClipPath, ts: Affine, art: &Node, xf: Affine, tex
     let b = b.inflate(-e, -e);
     let (shapes, cut) = clip_shapes(cp, ts, text, clips);
     let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
-    cut && corners.iter().all(|c| shapes.iter().any(|(s, _)| kurbo::Shape::contains(s, xf * *c)))
+    // A corner outside all the shapes settles it. With every corner in one, a hole or a notch can still cut the box.
+    let holds = |corner: &Point| shapes.iter().any(|(s, rule)| craft_geom::hit::fill_contains(s, *rule, xf * *corner));
+    cut && corners.iter().all(holds) && cover(&shapes, &(xf * kurbo::Shape::to_path(&b, 0.1)))
 }
 
 /// Convert a usvg fill rule to the document model fill rule.

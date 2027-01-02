@@ -265,6 +265,12 @@ impl ParamsPlace {
         self.data || self.files
     }
 
+    /// Whether this is in the params of `prefs.set`, where `key` names the preference that `value` sets and each member of
+    /// `values` is a preference.
+    pub fn sets_preferences(self) -> bool {
+        self.command == Some("prefs.set") && !self.holds_names()
+    }
+
     /// Whether the command here takes a web link as well as a file in its param `key` ([`FILES_OR_LINKS`]).
     pub fn takes_web_link(self, key: &str) -> bool {
         self.top && self.command.is_some_and(|id| FILES_OR_LINKS.contains(&(id, key)))

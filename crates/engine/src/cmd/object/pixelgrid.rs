@@ -454,17 +454,10 @@ fn snap_mask(n: &mut Node, snapped: &mut bool, masks: &mut ChangedMasks, transfo
 /// move moves it ([`Node::transform_with`] `masks`), so the art of a linked opacity mask moves with it.
 fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>, masks: &mut TransformedMasks) -> bool {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return false };
-    let Some(nat) = natural.get(symbol.as_str()) else { return false };
-    let [a, b, c, d, e, f] = xf.as_coeffs();
-    let [na, _, _, nd, _, _] = nat.as_coeffs();
-    let near = |v: f64, to: f64| (v.abs() - to.abs()).abs() <= ACTUAL_SIZE_TOLERANCE * to.abs().max(1.0);
-    let actual =
-        near(a, na) && near(d, nd) && b.abs() <= ACTUAL_SIZE_TOLERANCE * na.abs().max(1.0) && c.abs() <= ACTUAL_SIZE_TOLERANCE * nd.abs().max(1.0);
-    // Flipped along both axes is a half turn, which counts as rotated.
-    let half_turn = a * na < 0.0 && d * nd < 0.0;
-    if !actual || half_turn || !e.is_finite() || !f.is_finite() {
+    if !natural.get(symbol.as_str()).is_some_and(|nat| at_actual_size(*xf, *nat)) {
         return false;
     }
+    let [a, b, c, d, e, f] = xf.as_coeffs();
     let (x, y) = (e.round(), f.round());
     if x == e && y == f {
         return false;
@@ -475,6 +468,18 @@ fn snap_instance(n: &mut Node, natural: &HashMap<String, Affine>, masks: &mut Tr
         *xf = Affine::new([a, b, c, d, x, y]);
     }
     true
+}
+
+/// Whether `xf` places the art of a symbol of natural size `nat` at that size, reflected across one axis or not.
+fn at_actual_size(xf: Affine, nat: Affine) -> bool {
+    let [a, b, c, d, e, f] = xf.as_coeffs();
+    let [na, _, _, nd, _, _] = nat.as_coeffs();
+    let near = |v: f64, to: f64| (v.abs() - to.abs()).abs() <= ACTUAL_SIZE_TOLERANCE * to.abs().max(1.0);
+    let actual =
+        near(a, na) && near(d, nd) && b.abs() <= ACTUAL_SIZE_TOLERANCE * na.abs().max(1.0) && c.abs() <= ACTUAL_SIZE_TOLERANCE * nd.abs().max(1.0);
+    // Flipped along both axes is a half turn, which counts as rotated.
+    let half_turn = a * na < 0.0 && d * nd < 0.0;
+    actual && !half_turn && e.is_finite() && f.is_finite()
 }
 
 /// After a pass that moved what objects `ids` hold (Objects on Path placing its members): snap the
@@ -602,6 +607,92 @@ pub(crate) fn snaps_after_edit(n: &Node, symbols: &HashMap<String, Affine>) -> b
 /// The pixel-aligned symbols of `d`, keyed by name, for [`snaps_after_edit`].
 pub(crate) fn aligned_symbols(d: &Document) -> HashMap<String, Affine> {
     d.pixel_aligned_symbols().into_iter().map(|name| (name, Affine::IDENTITY)).collect()
+}
+
+/// Tells whether the pixel grid can move art of the object at a path in `d`'s tree after an edit of it: one that
+/// [`snaps_after_edit`], and a path of a pixel-aligned compound path. On the layer that holds the art of a symbol being
+/// edited, the grid leaves instances where they are. When that symbol is pixel-aligned, the paths and compound paths there
+/// snap as they are written back to the symbol, those in opacity masks too. Type and images stay where they are.
+pub(crate) fn snaps_in(d: &Document) -> impl Fn(&[usize]) -> bool + '_ {
+    let symbols = aligned_symbols(d);
+    let editing = edited_symbol_layer(d);
+    move |path| {
+        let Some(n) = d.node_at(path) else { return false };
+        let snaps = match &editing {
+            Some((layer, aligned)) if path.starts_with(layer) => holds_aligned(n) || *aligned && holds_outline(n),
+            _ => snaps_after_edit(n, &symbols),
+        };
+        snaps || in_aligned_compound(d, path)
+    }
+}
+
+/// The path in `d`'s tree of the layer that holds the art of the symbol being edited, and whether that symbol is
+/// pixel-aligned.
+fn edited_symbol_layer(d: &Document) -> Option<(Vec<usize>, bool)> {
+    let edit = d.symbol_edit.as_ref()?;
+    Some((d.index_path(edit.layer)?, d.symbol_pixel_aligned(&edit.symbol)))
+}
+
+/// Whether `n` is or holds a path or compound path ([`can_align`]), in the art of an opacity mask too: what
+/// [`snap_symbol_art`] snaps.
+fn holds_outline(n: &Node) -> bool {
+    can_align(n)
+        || n.extras().mask.as_ref().is_some_and(|m| holds_outline(&m.art))
+        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_outline(c)))
+}
+
+/// How much of some objects the pixel grid moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GridMoves {
+    Nothing,
+    Part,
+    All,
+}
+
+impl GridMoves {
+    /// The answer for objects made of `parts`.
+    fn of(parts: impl Iterator<Item = Self>) -> Self {
+        parts.reduce(|a, b| if a == b { a } else { Self::Part }).unwrap_or(Self::Nothing)
+    }
+}
+
+/// How much of the objects `ids` of `d` the pixel grid moves at the end of an edit, every member of a group or layer
+/// included, where [`snaps_in`] looks for art that can move. An instance that is not at the actual size of its symbol stays
+/// where it is. The art of opacity masks doesn't count, as an object has the same bounds without it.
+pub(crate) fn grid_moves(d: &Document, ids: &[NodeId]) -> GridMoves {
+    let natural = aligned_symbol_transforms(d);
+    let (no_symbols, editing) = (HashMap::new(), edited_symbol_layer(d));
+    let paths = d.index_paths(ids.iter().copied());
+    GridMoves::of(ids.iter().map(|id| {
+        let Some((path, n)) = paths.get(id).and_then(|path| Some((path, d.node_at(path)?))) else { return GridMoves::Nothing };
+        if in_aligned_compound(d, path) {
+            return GridMoves::All;
+        }
+        match &editing {
+            Some((layer, aligned)) if path.starts_with(layer) => moves_of(n, &no_symbols, *aligned),
+            _ => moves_of(n, &natural, false),
+        }
+    }))
+}
+
+/// [`grid_moves`] for object `n`. `natural` has the natural size of each symbol whose instances the grid moves, by name.
+/// With `outlines`, it moves every path and compound path, pixel-aligned or not.
+fn moves_of(n: &Node, natural: &HashMap<String, Affine>, outlines: bool) -> GridMoves {
+    let whole = match &n.kind {
+        NodeKind::SymbolInstance { symbol, xf } => natural.get(symbol.as_str()).is_some_and(|nat| at_actual_size(*xf, *nat)),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => n.extras().pixel_aligned || outlines && can_align(n),
+        _ => false,
+    };
+    if whole {
+        return GridMoves::All;
+    }
+    let parts = GridMoves::of(n.children().into_iter().flatten().map(|c| moves_of(c, natural, outlines)));
+    match &n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => parts,
+        // A blend, an envelope or a Repeat draws more than the objects in it.
+        _ if parts == GridMoves::All => GridMoves::Part,
+        _ => parts,
+    }
 }
 
 /// Whether `n` or an object in it, or in the art of a linked opacity mask in it, is pixel-aligned.
@@ -864,4 +955,94 @@ pub(super) fn snap_crossing(half: f64) -> f64 {
 fn snapped(values: &[(f64, f64)], v: f64) -> f64 {
     let i = values.partition_point(|(x, _)| *x < v - EPS);
     values.get(i).filter(|(x, _)| (x - v).abs() <= EPS).map_or(v, |(_, to)| *to)
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_doc::OpacityMask;
+
+    use super::*;
+
+    fn made(s: &mut Session, command: &str, params: &Value) -> NodeId {
+        let reply = s.execute(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        NodeId(reply["id"].as_u64().unwrap())
+    }
+
+    fn square(s: &mut Session) -> NodeId {
+        made(s, "shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10}))
+    }
+
+    /// What [`grid_moves`] and [`snaps_in`] tell of a copy of `node` in `doc`, on the layer with the art of the symbol being
+    /// edited, or else on the first one.
+    fn moves_in(doc: &Document, node: &Node) -> (GridMoves, bool) {
+        let mut d = doc.clone();
+        let layer = d.symbol_edit.as_ref().map_or(d.layers[0].id, |edit| edit.layer);
+        let copy = d.reid(node);
+        let id = d.insert(Some(layer), usize::MAX, copy).unwrap();
+        let path = d.index_path(id).unwrap();
+        (grid_moves(&d, &[id]), snaps_in(&d)(&path))
+    }
+
+    /// The pixel grid moves pixel-aligned paths and, at actual size, instances of pixel-aligned symbols. In the art of a
+    /// symbol being edited it moves no instance, and every path when that symbol is pixel-aligned. It never moves type.
+    #[test]
+    fn the_pixel_grid_moves_paths_and_instances_at_actual_size_but_no_type() {
+        use GridMoves::{All, Nothing, Part};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let [dot, ..] = [("Dot", true), ("Px", true), ("Plain", false)].map(|(name, aligned)| {
+            let art = square(&mut s);
+            made(&mut s, "symbol.new", &json!({"name": name, "ids": [art.0], "alignToPixelGrid": aligned}))
+        });
+        let (plain, aligned) = (square(&mut s), square(&mut s));
+        s.execute("object.setPixelAligned", &json!({"ids": [aligned.0], "on": true})).unwrap();
+        let text = made(&mut s, "text.create", &json!({"x": 50, "y": 50, "text": "word", "size": 12}));
+        let on_layer = s.doc().unwrap().doc.clone();
+        let [in_aligned_symbol, in_other_symbol] = ["Px", "Plain"].map(|name| {
+            s.execute("symbol.edit", &json!({"name": name})).unwrap();
+            s.doc().unwrap().doc.clone()
+        });
+
+        let [dot, plain, aligned, text] = [dot, plain, aligned, text].map(|id| on_layer.node(id).unwrap().clone());
+        let mut large = dot.clone();
+        large.transform(Affine::scale(2.0), false);
+        let mut masked = text.clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(plain.clone(), true)));
+        let group = Node::group(NodeId(0), vec![Arc::new(plain.clone()), Arc::new(aligned.clone())]);
+        let keys = vec![Arc::new(aligned.clone()), Arc::new(aligned.clone())];
+        let blend = Node::new(NodeId(0), NodeKind::Blend { children: keys, spec: Default::default() });
+        // How much of each object moves, and whether any art of it can: on a layer, in the art of a pixel-aligned symbol and
+        // in that of another symbol.
+        for (name, node, expected) in [
+            ("square", &plain, [(Nothing, false), (All, true), (Nothing, false)]),
+            ("pixel-aligned square", &aligned, [(All, true); 3]),
+            ("group of the two squares", &group, [(Part, true), (All, true), (Part, true)]),
+            ("blend of pixel-aligned squares", &blend, [(Part, true); 3]),
+            ("instance", &dot, [(All, true), (Nothing, false), (Nothing, false)]),
+            ("instance at twice its size", &large, [(Nothing, true), (Nothing, false), (Nothing, false)]),
+            ("type", &text, [(Nothing, false); 3]),
+            ("type masked by a square", &masked, [(Nothing, false), (Nothing, true), (Nothing, false)]),
+        ] {
+            assert_eq!([&on_layer, &in_aligned_symbol, &in_other_symbol].map(|doc| moves_in(doc, node)), expected, "{name}");
+        }
+    }
+
+    /// The paths of a pixel-aligned compound path are not pixel-aligned themselves, and move with it.
+    #[test]
+    fn the_pixel_grid_moves_the_paths_of_a_pixel_aligned_compound_path() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids = [square(&mut s).0, square(&mut s).0];
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let compound = made(&mut s, "object.compoundPath.make", &json!({}));
+        for (on, expected) in [(false, GridMoves::Nothing), (true, GridMoves::All)] {
+            s.execute("object.setPixelAligned", &json!({"ids": [compound.0], "on": on})).unwrap();
+            let d = &s.doc().unwrap().doc;
+            let members: Vec<NodeId> = d.node(compound).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+            assert_eq!(members.len(), 2);
+            let found: Vec<_> = members.iter().map(|id| (d.node(*id).unwrap().extras().pixel_aligned, grid_moves(d, &[*id]))).collect();
+            assert_eq!(found, [(false, expected); 2], "pixel-aligned: {on}");
+        }
+    }
 }

@@ -105,9 +105,9 @@ fn pick(app: &mut VectorcraftApp) -> Result<(), String> {
     forget(app);
     let request = PickRequest::open("originalEditor");
     let request = if cfg!(target_os = "macos") {
-        request.filter("Applications", &["app"])
+        request.filter(crate::file_asks::filter_name(crate::i18n::current(), "Applications"), &["app"])
     } else if cfg!(windows) {
-        request.filter("Applications", &["exe"])
+        request.filter(crate::file_asks::filter_name(crate::i18n::current(), "Applications"), &["exe"])
     } else {
         request
     };

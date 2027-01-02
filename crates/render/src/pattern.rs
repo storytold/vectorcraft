@@ -97,7 +97,7 @@ struct Deps {
 
 impl Deps {
     fn art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
-        doc.patterns.iter().flat_map(|p| &p.art).chain(doc.symbols.iter().map(|s| &s.art))
+        doc.patterns.iter().flat_map(|p| p.color_roots()).chain(doc.symbols.iter().map(|s| &s.art))
     }
 
     fn pixels(doc: &Document) -> impl Iterator<Item = &Arc<Vec<u8>>> {
@@ -478,11 +478,12 @@ fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut
     })
 }
 
-/// Hash what pattern `def`'s tiling is drawn from, as the tile cache checks it: its name, the
-/// addresses of its art, its tile, tile type and overlap.
+/// Hash what pattern `def`'s tiling is drawn from, as the tile cache checks it: its name, the number
+/// of tile objects, the addresses of its art and stand-in art, its tile, tile type and overlap.
 pub(crate) fn hash_tiling(def: &PatternDef, h: &mut impl Hasher) {
     def.name.hash(h);
-    def.art.iter().for_each(|a| (Arc::as_ptr(a) as usize).hash(h));
+    def.art.len().hash(h);
+    def.color_roots().for_each(|a| (Arc::as_ptr(a) as usize).hash(h));
     [def.tile.x0, def.tile.y0, def.tile.x1, def.tile.y1].map(f64::to_bits).hash(h);
     std::mem::discriminant(&def.tile_type).hash(h);
     if let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = def.tile_type {
@@ -1230,8 +1231,8 @@ fn set_tile_paint(ctx: &mut RenderContext, pm: Arc<Pixmap>, xf: Affine, scale: (
 
 /// A swatch thumbnail of pattern `name`: the tiling around the tile, fitted into `size`². In a
 /// document the page draws through ink planes (a CMYK document), the swatch is drawn through them
-/// too, so its colors match the page's as drawn with the default display options (no proof and
-/// no rich black); translucent art is shown on no paper.
+/// too, so its colors match the page's as the canvas shows it without a proof
+/// ([`RenderOptions::for_preview`]); translucent art is shown on no paper.
 pub fn render_pattern_swatch(doc: &Document, name: &str, size: u32) -> Option<Rendered> {
     pattern_swatch(doc, name, size)
 }
@@ -1252,20 +1253,23 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     let px = size.clamp(1, 1024) as u16;
     let at = (region, (px, px), true);
     let images = (false, (true, false), true, false);
-    let opts = RenderOptions::default();
-    let tile = || TileDraw { brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
+    let opts = RenderOptions::for_preview();
+    let tile = |ink| TileDraw { ink, brush_plate: doc.brush_plate.as_ref(), ..Default::default() };
     crate::contour::begin_frame();
     // A document the page draws through ink planes ([`Renderer::blends_in_cmyk`]) shows its
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {
-        let (cmy, k) = with_tile_renderer(|r| {
-            let (cmy, ..) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
-            let (k, ..) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
-            (cmy, k)
+        let (cmy, k, rich) = with_tile_renderer(|r| {
+            let mut plane = |ink| rasterize_as(r, doc, def, at, tile(ink), images, <Vec<u8> as FramePixels>::finish).0;
+            let (cmy, k) = (plane(Ink::Cmy), plane(Ink::K));
+            let covers = crate::ink::needs_black_coverage(&opts) && crate::ink::holds_pure_black(&cmy, &k);
+            let rich = if covers { crate::ink::black_coverage(&plane(Ink::BlackCoverage)) } else { Vec::new() };
+            (cmy, k, rich)
         });
-        crate::ink::compose_as(&cmy, &k, &[], &opts, 0).0
+        crate::ink::compose_as(&cmy, &k, &rich, &opts, 0).0
     } else {
-        with_tile_renderer(|r| rasterize_as(r, doc, def, at, tile(), images, P::finish)).0
+        let ink = if opts.rich_black { Ink::RichBlack } else { Ink::Display };
+        with_tile_renderer(|r| rasterize_as(r, doc, def, at, tile(ink), images, P::finish)).0
     };
     Some(Rendered { width: px as u32, height: px as u32, pixels })
 }

@@ -354,7 +354,7 @@ fn a_documents_own_composite_font_draws_without_being_registered() {
     );
     let thumbnail = |d: &Document, id| Renderer::new().render_thumbnail(d, id, 64).map(|r| r.pixels);
     assert_eq!(thumbnail(&composite, id), thumbnail(&plain, plain_id), "thumbnail");
-    let placed = |d: &Document| crate::placed_document::render_inside(&mut Renderer::new(), d, &d.layers[0], 300, 150, view).map(|r| r.pixels);
+    let placed = |d: &Document| crate::placed_document::render_inside(&mut Renderer::new(), d, &d.layers[0], 300, 150, view, false).map(|r| r.pixels);
     assert_eq!(placed(&composite), placed(&plain), "a placed document's art");
     // A page that places the document, drawn exactly (no bitmap of the placed art).
     let page = |d: &Document, id: NodeId, key: &str| {

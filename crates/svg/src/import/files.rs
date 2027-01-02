@@ -31,13 +31,14 @@
 //! are in, one for all of them. A linked SVG counts once by file identity, using its largest count
 //! if it is shown in several places. The imported SVG and SVG data URLs count once per text hash.
 
+use std::any::Any;
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::cmyk::{TooLarge, image_format};
@@ -45,7 +46,7 @@ use vectorcraft_doc::links::missing_placeholder;
 use vectorcraft_doc::{LinkInfo, SvgFilter};
 
 use super::circles::{Images, Usage};
-use super::convert::clip_path_ids;
+use super::gradients::Gradients;
 use super::prepass::mixing_in_image;
 use super::{Edits, budget, circles, colors, depth, href, links, variables};
 use crate::chunks::{self, FileCredit, Past, Room};
@@ -126,8 +127,9 @@ pub(in crate::import) struct Files {
     /// The SVG images usvg is reading, innermost last: a linked SVG file, whose own links an href
     /// inside it is looked up in, or `None` for a data URL.
     within: Mutex<Vec<Option<Arc<SvgFile>>>>,
-    /// The link of each linked raster or placeholder, by the address of the bytes usvg got.
-    links: HashMap<usize, Linked>,
+    /// The link of each linked raster or placeholder, by the address of the bytes usvg got. No other bytes get
+    /// the address while the weak reference is here, also once these are dropped with the file they are in.
+    links: HashMap<usize, (Weak<Vec<u8>>, Linked)>,
     /// The warning of each placeholder and the path its link keeps, in the order warned of.
     pub(in crate::import) placeholders: Vec<(String, String)>,
     /// An SVG image had text (which isn't imported).
@@ -206,9 +208,8 @@ pub(in crate::import) struct Files {
     /// Why an SVG image refused the whole SVG: what usvg would make of it is past [`budget`]'s
     /// limits. The first one.
     refused: Mutex<Option<SvgError>>,
-    /// What the import has to know of each SVG image shown, by where its tree keeps the root's children:
-    /// the tree itself moves, into the tree of the SVG around it.
-    groups: Mutex<HashMap<usize, Groups>>,
+    /// What the import has to know of each SVG image read.
+    known: Mutex<Known>,
     /// The colors of SVG images that can't be read, where there is no other.
     unread_colors: Mutex<colors::Unread>,
     /// The warnings about changes to SVG images.
@@ -1023,7 +1024,7 @@ impl Files {
                     reading.warnings.push(warning.clone());
                     let bytes = Arc::new(reading.placeholder.get_or_insert_with(missing_placeholder).clone().ok_or(why)?);
                     self.placeholders.push((warning, path.clone()));
-                    self.links.insert(key(&bytes), Linked { link: LinkInfo::new(path), missing: true });
+                    self.note_link(&bytes, LinkInfo::new(path), true);
                     Ok::<_, &str>(Source::Raster(ImageKind::PNG, bytes, false))
                 });
                 let Ok(source) = source else { continue };
@@ -1228,7 +1229,7 @@ impl Files {
         let Some(shown) = shown(Arc::new(bytes), format)? else { return Ok(None) };
         let extra_channels = shown.extra_channels;
         let (kind, bytes) = self.keep(shown);
-        self.links.insert(key(&bytes), Linked { link, missing: false });
+        self.note_link(&bytes, link, false);
         Ok(Some(Source::Raster(kind, bytes, extra_channels)))
     }
 
@@ -1292,9 +1293,19 @@ impl Files {
         self.converted.lock().ok()?.get(&key(b)).and_then(|(_, tiff)| tiff.clone())
     }
 
+    /// Note `link`, the link of the image whose data usvg gets as `bytes`, and whether they are a placeholder.
+    fn note_link(&mut self, bytes: &Arc<Vec<u8>>, link: LinkInfo, missing: bool) {
+        self.links.insert(key(bytes), (Arc::downgrade(bytes), Linked { link, missing }));
+    }
+
+    /// The link noted for `bytes` ([`Self::note_link`]).
+    fn link_of(&self, bytes: &Arc<Vec<u8>>) -> Option<&Linked> {
+        self.links.get(&key(bytes)).map(|(_, linked)| linked)
+    }
+
     /// Is `source` a placeholder?
     fn missing(&self, source: &Source) -> bool {
-        matches!(source, Source::Raster(_, b, _) if self.links.get(&key(b)).is_some_and(|l| l.missing))
+        matches!(source, Source::Raster(_, b, _) if self.link_of(b).is_some_and(|l| l.missing))
     }
 
     /// What usvg gets for href `h` where it is read: inside a linked SVG file, from that file's
@@ -1329,7 +1340,7 @@ impl Files {
     /// The link of the image whose data usvg got as `kind`.
     pub(in crate::import) fn linked(&self, kind: &ImageKind) -> Option<&Linked> {
         match kind {
-            ImageKind::PNG(b) | ImageKind::JPEG(b) | ImageKind::GIF(b) | ImageKind::WEBP(b) => self.links.get(&key(b)),
+            ImageKind::PNG(b) | ImageKind::JPEG(b) | ImageKind::GIF(b) | ImageKind::WEBP(b) => self.link_of(b),
             ImageKind::SVG(_) => None,
         }
     }
@@ -1733,7 +1744,15 @@ impl Files {
 
     /// The groups of SVG image `tree`.
     pub(in crate::import) fn groups(&self, tree: &usvg::Tree) -> Groups {
-        self.groups.lock().ok().and_then(|all| all.get(&children_at(tree)).cloned()).unwrap_or_default()
+        self.known.lock().ok().and_then(|known| known.groups(tree).cloned()).unwrap_or_default()
+    }
+
+    /// What `xml` says about the gradients in `tree`, which usvg made of it and of the SVG images read
+    /// before.
+    pub(in crate::import) fn gradients(&self, xml: &roxmltree::Document, tree: &usvg::Tree) -> Arc<Gradients> {
+        let known = self.known.lock();
+        let of_image = |at: usize| known.as_ref().is_ok_and(|known| known.parts.contains_key(&at));
+        Arc::new(Gradients::new(xml, tree, of_image))
     }
 
     /// What was spent before SVG image `xml`, nested up to `left` deep, and what usvg would make of
@@ -1930,12 +1949,8 @@ impl Files {
             None => cost,
         };
         let read = edited.as_ref().unwrap_or(&xml);
-        let groups = Groups {
-            mixing,
-            clip_paths: clip_path_ids(&xml),
-            filters: Arc::new(super::fx::filter_metadata(read, text)),
-            filter_sources: super::fx::outlined_sources(read, &kept),
-        };
+        let filters = Arc::new(super::fx::filter_metadata(read, text));
+        let filter_sources = super::fx::outlined_sources(read, &kept);
         let reuse = circles::measure(read);
         // As in the SVG holding it (`import`): found in the text usvg gets, whose rules decide what is drawn.
         let mut circles_opened = Edits::default();
@@ -2021,8 +2036,9 @@ impl Files {
         };
         self.note_text(text);
         self.note_outside(&keyed, file_id, outside);
-        if let Ok(mut all) = self.groups.lock() {
-            all.insert(children_at(&tree), groups);
+        let gradients = self.gradients(&xml, &tree);
+        if let Ok(mut known) = self.known.lock() {
+            known.add(&tree, Groups { mixing, gradients, filters, filter_sources });
         }
         Some(ImageKind::SVG(tree))
     }
@@ -2053,23 +2069,63 @@ impl Files {
     }
 }
 
-/// Which groups of an SVG image SVG isolates ([`Importer::isolates`](super::Importer::isolates)), and what
-/// its filters record.
+/// Which groups of an SVG image SVG doesn't isolate ([`Importer::isolates`](super::Importer::isolates)), and
+/// what its gradients and filters record.
 #[derive(Clone, Default)]
 pub(in crate::import) struct Groups {
     /// The ids of the clip paths of those export marked as not isolated.
     pub(in crate::import) mixing: HashSet<String>,
-    /// The ids of its own clip paths.
-    pub(in crate::import) clip_paths: HashSet<String>,
+    /// What it says about its gradients.
+    pub(in crate::import) gradients: Arc<Gradients>,
     /// What export recorded on its filters.
     pub(in crate::import) filters: Arc<super::fx::RecordedFilters>,
     /// The filters needed by outlined effects that stay as SVG artwork.
     pub(in crate::import) filter_sources: HashMap<String, super::fx::Source>,
 }
 
-/// Where the children of the root of `tree` are.
-fn children_at(tree: &usvg::Tree) -> usize {
-    tree.root().children().as_ptr() as usize
+/// The [`Groups`] of the SVG images read so far, found by the clip paths, filters and gradients in the
+/// tree of each. usvg moves the tree into that of the SVG around it, and copies it with a pattern that
+/// holds the image, but all the copies share these.
+#[derive(Default)]
+struct Known {
+    groups: Vec<Groups>,
+    /// The index in `groups` of the image that each of them is of, by address. Held here, so that nothing
+    /// made later gets the address of one.
+    parts: HashMap<usize, (usize, Part)>,
+}
+
+/// A clip path, filter or gradient of a tree.
+type Part = Arc<dyn Any + Send + Sync>;
+
+impl Known {
+    /// Adds `groups`, those of the image that usvg made `tree` of.
+    fn add(&mut self, tree: &usvg::Tree, groups: Groups) {
+        for part in parts(tree) {
+            // Those of the images inside it are known already.
+            self.parts.entry(address(&part)).or_insert((self.groups.len(), part));
+        }
+        self.groups.push(groups);
+    }
+
+    /// Those of `tree`: of the images its parts are of, it is the last one read. One without any part of
+    /// its own needs none.
+    fn groups(&self, tree: &usvg::Tree) -> Option<&Groups> {
+        let image = parts(tree).filter_map(|part| self.parts.get(&address(&part))).map(|(image, _)| *image).max()?;
+        self.groups.get(image)
+    }
+}
+
+/// The clip paths, filters and gradients in `tree`, those of the images inside it included.
+fn parts(tree: &usvg::Tree) -> impl Iterator<Item = Part> {
+    let clips = tree.clip_paths().iter().map(|part| part.clone() as Part);
+    let filters = tree.filters().iter().map(|part| part.clone() as Part);
+    let linear = tree.linear_gradients().iter().map(|part| part.clone() as Part);
+    let radial = tree.radial_gradients().iter().map(|part| part.clone() as Part);
+    clips.chain(filters).chain(linear).chain(radial)
+}
+
+fn address(part: &Part) -> usize {
+    Arc::as_ptr(part).cast::<()>() as usize
 }
 
 /// How usvg holds a raster of `format`, for the formats it reads.
@@ -2782,6 +2838,28 @@ mod tests {
         assert_eq!(["a.svg", "b.svg"].map(|name| matches!(files.sources.get(name), Some(Source::Svg(_)))), [true, false]);
     }
 
+    /// The bytes of another image take no link from a placeholder that was let go with the SVG file that showed it,
+    /// wherever they are in memory.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn other_bytes_take_no_link_from_a_file_that_is_let_go() {
+        use vectorcraft_doc::source::with_free;
+
+        let a = linking(&["gone.png"]);
+        let before = MAX_NESTED_SVG_TEXT - a.len() as u64;
+        let served = [("a.svg", a)];
+        let read = || read_links(&["a.svg"], &served, 0, before);
+        let (_, files) = with_free(Some(0), None, || chunks::with_at_least(2, || chunks::reading("<svg/>", read)));
+        assert!(!matches!(files.sources.get("a.svg"), Some(Source::Svg(_))), "the file is let go");
+        // The links of the placeholder in the file and of the one for the file, each with its place still taken.
+        assert_eq!(files.links.len(), 2);
+        assert!(files.links.iter().all(|(place, (bytes, _))| bytes.as_ptr() as usize == *place));
+        // Enough that one of them gets the place of the placeholder when that is free.
+        let others: Vec<Arc<Vec<u8>>> = (0..4096u32).map(|i| Arc::new(i.to_le_bytes().to_vec())).collect();
+        let linked = others.iter().filter(|b| files.linked(&ImageKind::PNG(Arc::clone(b))).is_some()).count();
+        assert_eq!(linked, 0);
+    }
+
     /// A file that takes the files linked from linked SVG files past the limit of all the chunks is read before it is
     /// left out, so it needs its memory too.
     #[test]
@@ -3391,7 +3469,7 @@ mod tests {
         // link names no file there, so it shows nothing.
         assert_eq!(shown.len(), 3);
         assert_eq!(*shown[0], png);
-        assert!(shown[1..].iter().all(|b| **b != png && files.links.get(&key(b)).is_some_and(|l| l.missing)));
+        assert!(shown[1..].iter().all(|b| **b != png && files.link_of(b).is_some_and(|l| l.missing)));
         assert_eq!(files.data_number(&format!("{DATA_URL_KEY}00")), None);
         assert_eq!(files.data_number(&format!("{DATA_URL_KEY}+0")), None);
         assert_eq!(files.data_number(&format!("{DATA_URL_KEY}9")), None);

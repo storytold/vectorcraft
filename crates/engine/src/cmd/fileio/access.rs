@@ -390,6 +390,12 @@ pub(crate) fn read_limit() -> Option<usize> {
     READ_LIMIT.with(std::cell::Cell::get)
 }
 
+/// Sets the limit that [`read_limit`] gives on the calling thread, for the work of an export that another
+/// thread does for it.
+pub(crate) fn set_read_limit(limit: Option<usize>) {
+    READ_LIMIT.with(|current| current.set(limit));
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
     /// The paths [`read_file`] has read on this thread, in order.
@@ -856,9 +862,12 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Writes the file at `path`, which a command's params name, unless a read-only file is there
+/// ([`check_writable`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
-    write_file_leaving(path, bytes).map_err(|failed| failed.error)
+    let writable = |now: &str| check_writable(path, now);
+    write_bytes(path, bytes, || writable(path), writable).map_err(|failed| failed.error)
 }
 
 /// What a write that failed left at its path.
@@ -869,8 +878,8 @@ pub(crate) enum Left {
     Unchanged,
     /// The new content, whole: only the folder could not be flushed afterwards.
     Written,
-    /// A part of the new content. The error names where the whole content is kept, and the file as
-    /// it was.
+    /// A part of the new content or, on Windows, no file where there was one. The error names where the
+    /// whole content is kept, and the file as it was.
     Damaged,
 }
 
@@ -886,12 +895,31 @@ impl From<EngineError> for WriteFailed {
     }
 }
 
-/// [`write_file`], with what a failed write left at `path`.
+/// Whether a write may replace the file at the path that it gets. The writer asks right before it does
+/// ([`write_checked`]), and an error leaves the file as it is.
+pub(crate) type Replaceable<'a> = &'a dyn Fn(&str) -> Result<()>;
+
+/// Writes a file of the app's own folders, with what a failed write left at `path`. It does not look whether
+/// the file there is read-only. `replaceable` is for a file that another program can change meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Result<(), WriteFailed> {
+pub(crate) fn write_file_leaving(path: &str, bytes: &[u8], replaceable: Option<Replaceable<'_>>) -> std::result::Result<(), WriteFailed> {
+    write_bytes(path, bytes, || Ok(()), |now| replaceable.map_or(Ok(()), |replaceable| replaceable(now)))
+}
+
+/// Writes `bytes` to the file at `path`, with what a failed write left there. `writable` is asked before the
+/// write starts, and `replaceable` as [`Replaceable`] is.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_bytes(
+    path: &str,
+    bytes: &[u8],
+    writable: impl FnOnce() -> Result<()>,
+    replaceable: impl Fn(&str) -> Result<()>,
+) -> std::result::Result<(), WriteFailed> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
     vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
     may_write(path)?;
+    writable()?;
+    let own = super::own_file::may_replace(path)?;
     #[cfg(test)]
     if let Some(Some(left)) = WRITES_LEAVE.with(|w| w.borrow_mut().pop_front()) {
         let there = match left {
@@ -905,7 +933,26 @@ pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Resul
         return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
     }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| {
+    let (mut metadata, copied) = (None, std::cell::Cell::new(None));
+    let written = write_checked(
+        path,
+        (own, &copied),
+        |now| own_unchanged(path, now, own).and_then(|()| replaceable(now)),
+        |f| {
+            std::io::Write::write_all(f, bytes)?;
+            if own {
+                metadata = f.metadata().ok();
+            }
+            Ok(())
+        },
+    );
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+        && let Some(metadata) = copied.take().or(metadata)
+        && own
+    {
+        super::own_file::replaced(path, &metadata_of_written(metadata, path), <sha2::Sha256 as sha2::Digest>::digest(bytes).into());
+    }
+    written.map_err(|e| {
         let left = match &e {
             e if vectorcraft_format::put_in_place(e) => Left::Written,
             e if vectorcraft_format::overwrite_cut_short(e) => Left::Damaged,
@@ -989,11 +1036,21 @@ pub(crate) fn write_export_file(
 /// check does not redirect the write. A file put in place is given to the thread's write record
 /// ([`crate::file_access::with_write_record`]). A name noted as free ([`super::expect_new`]) is only
 /// created: a file there by now is kept, and the write after that refusal replaces it, unless the
-/// caller asks about the file first ([`super::asking_if_taken`]).
+/// caller asks about the file first ([`super::asking_if_taken`]). `replaceable` is asked just before
+/// the writer replaces the file, for `path` and for the file's path in the opened folder, which can
+/// have moved since. A folder that moved to a path that is not UTF-8 text gets no file. While writes
+/// are not checked `replaceable` is asked for `path` only. `own` says that `path` leads or led to the
+/// document's own file ([`super::own_file::may_replace`]). `copied` gets the metadata of the file when the
+/// content was copied into it.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+fn write_checked(
+    path: &str,
+    (own, copied): (bool, &std::cell::Cell<Option<std::fs::Metadata>>),
+    replaceable: impl Fn(&str) -> Result<()>,
+    fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if super::expects_new(path) {
-        return create_checked(path, fill).map_err(|e| {
+        return create_checked(path, |f| fill(f).and_then(|()| replaceable(path).map_err(std::io::Error::other))).map_err(|e| {
             if !vectorcraft_format::name_taken(&e) {
                 return e;
             }
@@ -1001,12 +1058,26 @@ fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
             std::io::Error::new(e.kind(), super::new_names::NAME_TAKEN)
         });
     }
-    let path = std::path::Path::new(path);
-    let committed = std::cell::RefCell::new(None);
+    let (named, path) = (path, std::path::Path::new(path));
+    let committed = std::cell::RefCell::new(None::<std::path::PathBuf>);
+    let check = || {
+        // The folder can be back at `path` after a move, which `committed` does not tell.
+        let opened = committed.borrow().clone();
+        let asked = replaceable(named).and_then(|()| match opened.as_deref().filter(|opened| *opened != path) {
+            None => Ok(()),
+            Some(opened) => match opened.to_str() {
+                Some(opened) => replaceable(opened),
+                None if leads_to(named, opened) => Ok(()),
+                None => Err(EngineError::Other("the folder moved while the file was written".into())),
+            },
+        });
+        asked.map_err(std::io::Error::other)
+    };
+    let before_replace = super::own_file::BeforeReplace { check, own, copied };
     let written = if !crate::file_access::writes_checked() {
-        vectorcraft_format::write_atomic_with(path, fill)
+        vectorcraft_format::write_atomic_with_check(path, fill, before_replace)
     } else {
-        vectorcraft_format::write_atomic_checked(path, fill, |opened| {
+        let allowed = |opened: &std::path::Path| {
             *committed.borrow_mut() = Some(opened.to_path_buf());
             // On Unix `opened` is the open folder's real path with the file's name: compared as it is,
             // without looking the folder up again. Elsewhere it is `path` itself.
@@ -1015,10 +1086,27 @@ fn write_checked(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::R
             #[cfg(not(unix))]
             let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
             checked.map_err(std::io::Error::other)
-        })
+        };
+        vectorcraft_format::write_atomic_checked_with(path, fill, allowed, before_replace)
     };
     note_in_place(committed.into_inner().as_deref().unwrap_or(path), &written);
     written
+}
+
+/// Whether `path`, with its links followed, is `real`, or would be once a file is there. A path that may
+/// not be written is not.
+#[cfg(not(target_arch = "wasm32"))]
+fn leads_to(path: &str, real: &std::path::Path) -> bool {
+    if crate::file_access::check_write_unrecorded(path).is_err() {
+        return false;
+    }
+    // A name alone has no folder to follow.
+    let Ok(path) = std::path::absolute(path) else { return false };
+    let followed = path.canonicalize().or_else(|_| {
+        let (folder, name) = path.parent().zip(path.file_name()).ok_or(std::io::ErrorKind::NotFound)?;
+        Ok::<_, std::io::Error>(folder.canonicalize()?.join(name))
+    });
+    followed.is_ok_and(|followed| followed == real)
 }
 
 /// Gives `path`, where a write put its file (the path its last check was given, when writes are
@@ -1036,53 +1124,186 @@ fn note_in_place(path: &std::path::Path, written: &std::io::Result<()>) {
     }
 }
 
-/// The error writing `path` failed with: [`EngineError::Cancelled`] for work canceled before the
-/// file was put in place ([`vectorcraft_format::write_atomic_with`]), otherwise the path and the reason.
+/// An own file (`own`) at `path`, which is at `now`, is compared again with the version that the write may
+/// replace ([`super::own_file::unchanged_at`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn own_unchanged(path: &str, now: &str, own: bool) -> Result<()> {
+    if own { super::own_file::unchanged_at(path, now) } else { Ok(()) }
+}
+
+/// Preserves cancellation, changed-file and read-only file errors. Other errors include the path and
+/// reason.
 #[cfg(not(target_arch = "wasm32"))]
 fn write_error(path: &str, error: std::io::Error) -> EngineError {
     if error.get_ref().is_some_and(|e| e.is::<vectorcraft_doc::cancel::Cancelled>()) {
         return EngineError::Cancelled;
     }
-    EngineError::Other(format!("{path}: {error}"))
+    match error.get_ref().and_then(|e| e.downcast_ref::<EngineError>()) {
+        Some(EngineError::ChangedOnDisk) => EngineError::ChangedOnDisk,
+        // [`refuse_read_only`]'s message has the path.
+        Some(EngineError::ReadOnlyLocation(why)) => EngineError::ReadOnlyLocation(why.clone()),
+        _ => EngineError::Other(format!("{path}: {error}")),
+    }
 }
 
-/// [`write_file`] with what `fill` writes into the file (a save streamed into it).
+/// Whether the limits in force allow `path` to be read ([`crate::file_access::check_read`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn readable(path: &std::path::Path) -> bool {
+    path.to_str().is_some_and(|path| crate::file_access::check_read(path).is_ok())
+}
+
+/// `why` the file at `path` could not be opened, with the copies that a save cut short left of a file of
+/// that name ([`vectorcraft_format::copies_left_by_a_save`]): the file itself can be cut short or
+/// missing then. Nothing is looked at when `path` may not be read, and only copies that may be read are
+/// named.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn naming_copies_left(path: &str, why: String) -> String {
+    const MOST: usize = 4;
+    let path = std::path::Path::new(path);
+    if !readable(path) {
+        return why;
+    }
+    let copies = vectorcraft_format::copies_left_by_a_save(path, readable);
+    let named: Vec<_> = copies.iter().filter_map(|copy| copy.to_str()).take(MOST).collect();
+    if named.is_empty() {
+        return why;
+    }
+    format!("{why}. A save that was cut short left these copies of a file with this name: {}", named.join(", "))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn naming_copies_left(_: &str, why: String) -> String {
+    why
+}
+
+/// [`naming_copies_left`] for `error`. A canceled open and other typed errors stay as they are.
+pub(super) fn naming_kept_copies(path: Option<&str>, error: EngineError) -> EngineError {
+    match (path, error) {
+        (Some(path), EngineError::Other(why)) => EngineError::Other(naming_copies_left(path, why)),
+        (_, error) => error,
+    }
+}
+
+/// [`write_file`] with what `fill` writes into the file (an export streamed into it).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    write_checked(path, |f| fill(f)).map_err(|e| write_error(path, e))
+    check_writable(path, path)?;
+    let own = super::own_file::may_replace(path)?;
+    let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+    let (mut metadata, copied) = (None, std::cell::Cell::new(None));
+    let written = write_checked(
+        path,
+        (own, &copied),
+        |now| check_writable(path, now).and_then(|()| own_unchanged(path, now, own)),
+        |f| {
+            if own {
+                fill(&mut super::save::Hashed { inner: f, hash: &mut hash })?;
+                metadata = f.metadata().ok();
+                Ok(())
+            } else {
+                fill(f)
+            }
+        },
+    );
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true)
+        && let Some(metadata) = copied.take().or(metadata)
+        && own
+    {
+        super::own_file::replaced(path, &metadata_of_written(metadata, path), sha2::Digest::finalize(hash).into());
+    }
+    written.map_err(|e| write_error(path, e))
 }
 
-/// The save commands' writer: preserves a filesystem location refusal as a typed error. Other
-/// writers keep their existing errors; an automation-root refusal is never reclassified.
+/// The save commands' writer: a location that the file system refuses is a typed error
+/// ([`EngineError::ReadOnlyLocation`]). The other writers give that error for a read-only file alone. An
+/// automation-root refusal is never reclassified.
 pub fn write_save_file(path: &str, bytes: &[u8]) -> Result<()> {
     write_save_file_with(path, &mut |w| w.write_all(bytes))
 }
 
-/// [`write_save_file`] for a streamed save.
+/// [`write_save_file`] for a streamed save. Under [`super::comparing_own_file`] it records what it wrote.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> Result<()> {
-    write_save_file_noted(path, fill).map(drop)
+    if !super::own_file::may_replace(path)? {
+        return write_save_file_noted(path, fill, &mut None);
+    }
+    let (mut hash, mut metadata) = (<sha2::Sha256 as sha2::Digest>::new(), None);
+    let written = write_save_file_noted(path, &mut |w| fill(&mut super::save::Hashed { inner: w, hash: &mut hash }), &mut metadata);
+    if let Some(metadata) = metadata {
+        super::own_file::replaced(path, &metadata, sha2::Digest::finalize(hash).into());
+    }
+    written
 }
 
-/// [`write_save_file_with`] → the metadata of the file written ([`metadata_of_written`]), when it
-/// could be read.
+/// An [`EngineError::ReadOnlyLocation`] when the file at `path` is read-only. The atomic writers put a
+/// new file at the path, which the folder allows for a read-only file too. The writers of saves and exports
+/// ask this themselves: a caller that writes several files asks it about all of them before the first one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn refuse_read_only(path: &str) -> Result<()> {
+    refuse_read_only_at(path, path)
+}
+
+/// The web replaces no files.
+#[cfg(target_arch = "wasm32")]
+pub fn refuse_read_only(_: &str) -> Result<()> {
+    Ok(())
+}
+
+/// [`refuse_read_only`] for the file of `path` that is at `now`. The error names `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn refuse_read_only_at(path: &str, now: &str) -> Result<()> {
+    crate::file_access::check_write_unguarded(now).map_err(EngineError::Other)?;
+    refuse_read_only_file(path, std::path::Path::new(now))
+}
+
+/// [`refuse_read_only_at`] for a caller that has checked the access to `now`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn refuse_read_only_file(path: &str, now: &std::path::Path) -> Result<()> {
+    if now.metadata().is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+        return Err(save_write_error(path, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    }
+    Ok(())
+}
+
+/// The check of a writer that replaces the file of `path`, which is at `now`: [`refuse_read_only_at`], except for
+/// a name noted as free. One taken since it was picked keeps its own refusal ([`write_checked`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn check_writable(path: &str, now: &str) -> Result<()> {
+    if super::expects_new(path) { Ok(()) } else { refuse_read_only_at(path, now) }
+}
+
+/// Writes a save's file, unless a read-only file is at `path`. Records the metadata of the file put
+/// in place, including when flushing its folder fails.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write_save_file_noted(
     path: &str,
     fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
-) -> Result<Option<std::fs::Metadata>> {
+    metadata: &mut Option<std::fs::Metadata>,
+) -> Result<()> {
     vectorcraft_doc::cancel::check()?;
     may_write(path)?;
-    let mut written = None;
-    write_checked(path, |f| {
-        fill(f)?;
-        written = f.metadata().ok();
-        Ok(())
-    })
-    .map_err(|e| save_write_error(path, e))?;
-    Ok(written.map(|w| metadata_of_written(w, path)))
+    check_writable(path, path)?;
+    let own = super::own_file::may_replace(path)?;
+    let (mut staged, copied) = (None, std::cell::Cell::new(None));
+    let written = write_checked(
+        path,
+        (own, &copied),
+        |now| check_writable(path, now).and_then(|()| own_unchanged(path, now, own)),
+        |f| {
+            fill(f)?;
+            staged = f.metadata().ok();
+            Ok(())
+        },
+    );
+    if written.as_ref().map_or_else(vectorcraft_format::put_in_place, |()| true) {
+        *metadata = copied.take().or(staged).map(|w| metadata_of_written(w, path));
+    }
+    written.map_err(|e| save_write_error(path, e))?;
+    let writable = |file: &std::path::Path| file.to_str().is_some_and(|file| crate::file_access::check_write_unrecorded(file).is_ok());
+    vectorcraft_format::remove_unfinished(std::path::Path::new(path), readable, writable);
+    Ok(())
 }
 
 /// The metadata of the file at `path` when it is the file that had the metadata `written` before it
@@ -1120,8 +1341,9 @@ pub fn write_save_file_with(path: &str, fill: &mut dyn FnMut(&mut dyn std::io::W
 pub(super) fn write_save_file_noted(
     path: &str,
     fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
-) -> Result<Option<std::fs::Metadata>> {
-    write_file_with(path, fill).map(|()| None)
+    _: &mut Option<std::fs::Metadata>,
+) -> Result<()> {
+    write_file_with(path, fill)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1289,13 +1511,10 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
     let m = file_metadata(path).filter(std::fs::Metadata::is_file)?;
-    let modified = m.modified().ok().map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
-        Ok(after) => (false, after),
-        Err(e) => (true, e.duration()),
-    });
+    let stamp = crate::SourceStamp::of(&m);
     // As [`file_stamp`] gives it, which links keep.
-    let ms = modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
-    Some(crate::SourceStamp { size: m.len(), modified, link_time: crate::cmd::links::settled(ms) })
+    let ms = stamp.modified.and_then(|(before, since)| (!before).then_some(since.as_millis() as u64));
+    Some(crate::SourceStamp { link_time: crate::cmd::links::settled(ms), ..stamp })
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1500,7 +1719,7 @@ pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
+pub(crate) fn write_file_leaving(path: &str, _: &[u8], _: Option<Replaceable<'_>>) -> std::result::Result<(), WriteFailed> {
     Err(no_fs(path).into())
 }
 
@@ -1585,7 +1804,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.vectorcraft");
         let name = path.to_str().unwrap();
-        let noted = write_save_file_noted(name, &mut |w| w.write_all(b"saved")).unwrap().unwrap();
+        let mut noted = None;
+        write_save_file_noted(name, &mut |w| w.write_all(b"saved"), &mut noted).unwrap();
+        let noted = noted.unwrap();
         let in_place = std::fs::metadata(&path).unwrap();
         let other = dir.join("b");
         std::fs::write(&other, b"another app's version").unwrap();

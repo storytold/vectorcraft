@@ -148,6 +148,11 @@ impl EventError {
         Self::new(-10000, message)
     }
 
+    /// [`Self::failed`] for a command that came while [`MAX_WAITING`] others waited.
+    fn too_many() -> Self {
+        Self::failed(format!("The command did not run, because {MAX_WAITING} commands that came before it still wait. Send it again later."))
+    }
+
     /// `errAECoercionFail`: a value is of the wrong type.
     pub fn wrong_type(message: impl Into<String>) -> Self {
         Self::new(-1700, message)
@@ -205,6 +210,9 @@ impl EventRequest {
 /// How long after its arrival an event may still start.
 const WAIT: Duration = Duration::from_secs(60);
 
+/// How many events wait at most while the app is not ready to run them.
+const MAX_WAITING: usize = 100;
+
 /// The events the app takes and those it has not answered yet.
 #[derive(Default)]
 pub(crate) struct AppleEvents {
@@ -214,6 +222,17 @@ pub(crate) struct AppleEvents {
     held: VecDeque<EventRequest>,
     /// The answer of `do script`, held until its run ends.
     script: Option<ScriptWait>,
+}
+
+impl AppleEvents {
+    /// Keeps `first` waiting before the events that came after it, and answers those past [`MAX_WAITING`], the newest,
+    /// with an error.
+    fn keep_waiting(&mut self, first: EventRequest) {
+        self.held.push_front(first);
+        for request in self.held.drain(self.held.len().min(MAX_WAITING)..) {
+            let _ = request.reply.send(Err(EventError::too_many()));
+        }
+    }
 }
 
 struct ScriptWait {
@@ -268,7 +287,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context) {
             || (app.menus.behind() && !app.viewport_hidden(ctx))
             || app.any_file_work_waits(ctx)
         {
-            app.apple_events.held.push_front(request);
+            app.apple_events.keep_waiting(request);
             ctx.request_repaint();
             return;
         }
@@ -313,7 +332,7 @@ fn access(app: &VectorcraftApp) -> Access {
         return Access::Open;
     }
     let agents = app.agents.as_deref();
-    let Some(agents) = agents.filter(|agents| agents.allowed() && agents.settings().allow_agent_control) else {
+    let Some(agents) = agents.filter(|agents| agents.lets_control()) else {
         return Access::Refused(EventError::not_allowed(agents));
     };
     let status = agents.status();
@@ -773,10 +792,11 @@ fn refuse_during_script(app: &VectorcraftApp) -> Result<(), EventError> {
     if app.session.script_running() { Err(EventError::failed(EngineError::Busy.to_string())) } else { Ok(()) }
 }
 
-/// Refuses to change or close the front document while a script, a dialog or a drag acts on it.
+/// Refuses to change or close the front document while a script, a dialog or a drag acts on it. The dialogs about the
+/// app's own update act on none.
 fn refuse_busy(app: &mut VectorcraftApp) -> Result<(), EventError> {
     refuse_during_script(app)?;
-    if opening::may_switch(app) {
+    if opening::may_switch_for_automation(app) {
         return Ok(());
     }
     Err(EventError::failed("VectorCraft cannot open, change to or close a document while a dialog is open or a drag goes on."))
@@ -788,7 +808,7 @@ fn refuse_busy(app: &mut VectorcraftApp) -> Result<(), EventError> {
 fn refuse_unfinished(app: &VectorcraftApp) -> Result<(), EventError> {
     refuse_during_script(app)?;
     let dragging = app.session.active().is_some_and(|doc| doc.interaction.as_ref().is_some_and(|it| it.label != "Typing"));
-    if dragging || app.asking_dialog_open() {
+    if dragging || app.dialog_stops_automation() {
         return Err(EventError::failed("VectorCraft cannot write a document while a dialog is open or a drag goes on."));
     }
     Ok(())
@@ -850,14 +870,28 @@ fn save(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: Option<&s
         None => allow_own_file(app, &target)?,
     }
     refuse_loss(app, &target)?;
-    // The window's Save asks before it replaces another program's version. The comparison knows the
-    // document's file by the document's own path, which the script may have written in another way.
-    let own = app.session.active().and_then(|doc| doc.path.as_deref()).filter(|own| io::save::same_file(Path::new(own), Path::new(&target)));
-    if app.saves.changed_on_disk(uid, Path::new(own.unwrap_or(&target))) {
+    // The window's Save asks before it replaces another program's version.
+    if other_version(app, uid, &target) {
         return Err(EventError::failed("Not saved: another program changed the file since VectorCraft read or wrote it. Save to another file."));
     }
     params["wait"] = json!(true);
-    send(app, ctx, "app.save", params).map(|_| ())
+    if send(app, ctx, "app.save", params)?["cancelled"] == true {
+        return Err(EventError::failed("Nothing was saved because the save was canceled."));
+    }
+    if app.ui.svg_source_editor.dirty_for(uid) {
+        return Err(EventError::failed(SAVED_WITHOUT_DRAFT));
+    }
+    Ok(())
+}
+
+/// The error of a save that wrote the file without the edit in the SVG Source panel. The edit stays there.
+const SAVED_WITHOUT_DRAFT: &str =
+    "The document was saved without the edit in the SVG Source panel, which could not be applied. The edit is still in the panel.";
+
+/// Whether `target` is the file of document `uid` and another program changed it.
+fn other_version(app: &mut VectorcraftApp, uid: u64, target: &str) -> bool {
+    io::own_file::wait_for_own_write(app, uid);
+    document(app, uid).is_ok_and(|(_, doc)| doc.own_file_at(target).is_some_and(|file| file.changed()))
 }
 
 /// Writes document `uid` to `file`; `format` names the format when the file's name does not.
@@ -865,11 +899,17 @@ fn export(app: &mut VectorcraftApp, ctx: &egui::Context, uid: u64, file: &str, f
     bring_to_write(app, ctx, uid)?;
     allow(app, file, file_access::Access::Write)?;
     refuse_loss(app, file)?;
+    if other_version(app, uid, file) {
+        return Err(EventError::failed("Not exported: another program changed the file since VectorCraft read or wrote it. Export to another file."));
+    }
     let mut params = json!({"path": file, "wait": true});
     if let Some(format) = format {
         params["format"] = json!(format);
     }
-    send(app, ctx, "app.export", params).map(|_| ())
+    if send(app, ctx, "app.export", params)?["cancelled"] == true {
+        return Err(EventError::failed("Nothing was exported because the export was canceled."));
+    }
+    Ok(())
 }
 
 /// What `close` does with unsaved changes.
