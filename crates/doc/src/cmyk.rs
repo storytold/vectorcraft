@@ -2650,7 +2650,9 @@ pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, 
     Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
 }
 
-fn has_cmyk_alpha(bytes: &[u8]) -> bool {
+/// Whether `bytes` are a CMYK TIFF with an alpha channel that [`extra_samples_tiff_inks`] reads. Only the
+/// tags of the file are read.
+pub fn has_cmyk_alpha(bytes: &[u8]) -> bool {
     let Some(mut d) = tiff_decoder(bytes) else { return false };
     let extras = extra_samples(&mut d);
     let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);

@@ -1,6 +1,7 @@
-//! The plates of PostScript separations: transparency is flattened on each plate by itself, so art
-//! in a spot ink stays on that ink's plate as it does in a PDF's separations. The spot inks of a
-//! composite page that is flattened first, and of the files whose transparency is flattened, too.
+//! The plates of PostScript separations: the process inks are composited together on one page, and the
+//! plate of each spot ink is flattened by itself, so art in a spot ink stays on that ink's plate as it
+//! does in a PDF's separations. The spot inks of a composite page that is flattened first, and of the
+//! files whose transparency is flattened, too.
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
@@ -8,7 +9,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::separated::{InkPlate, Separated};
 use vectorcraft_doc::{AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
-use vectorcraft_flatten::testing::regions_made;
+use vectorcraft_flatten::testing::{KEPT_SEEN, regions_made};
 use vectorcraft_render::{Rendered, Renderer};
 
 use crate::tests_links::{Folder, save};
@@ -47,7 +48,7 @@ fn black() -> Value {
 }
 
 /// The plate of `ink` that `format` prints, on paper the size of the artboard, drawn at one pixel
-/// per point, and the answer. `flattener` flattens each plate of "postscript" and the composite page
+/// per point, and the answer. `flattener` flattens the plates of "postscript" and the composite page
 /// of "flattened pdf"; "pdf" keeps its transparency.
 fn plate(s: &mut Session, format: &str, ink: &str, flattener: &str) -> (Rendered, Value) {
     plate_among(s, &INKS, format, ink, flattener)
@@ -55,6 +56,14 @@ fn plate(s: &mut Session, format: &str, ink: &str, flattener: &str) -> (Rendered
 
 /// [`plate`] of a document with these `inks`.
 fn plate_among(s: &mut Session, inks: &[&str], format: &str, ink: &str, flattener: &str) -> (Rendered, Value) {
+    let (page, v) = page_among(s, inks, format, ink, flattener);
+    let origin = page.artboards[0].rect.origin();
+    let drawn = Renderer::new().render_region(&page, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true);
+    (drawn, v)
+}
+
+/// The art that [`plate_among`] draws, as it is read from the file, and the answer.
+fn page_among(s: &mut Session, inks: &[&str], format: &str, ink: &str, flattener: &str) -> (Document, Value) {
     let inks: Vec<Value> = inks.iter().map(|name| json!({"name": name, "print": *name == ink})).collect();
     let settings = json!({"media": "custom", "width": 200, "height": 200, "autoRotate": false, "output": {"mode": "separations", "inks": inks}});
     let mut p = json!({"format": if format == "postscript" { "postscript" } else { "pdf" }, "settings": settings});
@@ -67,9 +76,7 @@ fn plate_among(s: &mut Session, inks: &[&str], format: &str, ink: &str, flattene
     assert_eq!(v["pages"], 1, "{format} {ink}: {v}");
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let page = if format == "postscript" { vectorcraft_eps::import(&bytes).unwrap().document } else { vectorcraft_pdf::import(&bytes).unwrap() };
-    let origin = page.artboards[0].rect.origin();
-    let drawn = Renderer::new().render_region(&page, Rect::from_origin_size(origin, (200.0, 200.0)), 1.0, true);
-    (drawn, v)
+    (page, v)
 }
 
 /// The percentage of ink at (`x`, `y`) of a drawn plate.
@@ -138,7 +145,7 @@ fn translucent_spot_art_stays_on_its_plate() {
     check(&mut s, &[((70, 70), &[("Red Ink", 50)]), ((160, 160), &[])]);
 }
 
-/// Each ink is composited by itself: a translucent process color lightens the spot ink under it.
+/// A translucent process color lightens the spot ink under it on the plate of that ink.
 #[test]
 fn process_art_over_spot_art_blends_on_each_plate() {
     let mut s = session();
@@ -727,7 +734,7 @@ fn a_preset_that_drops_overprints_drops_those_of_brush_art() {
     }
 }
 
-/// The plates are flattened one by one, and the job warns of it once.
+/// The process inks and the spot ink are flattened apart from each other, and the job warns of it once.
 #[test]
 fn the_plates_of_a_job_share_one_transparency_warning() {
     let mut s = session();
@@ -740,36 +747,233 @@ fn the_plates_of_a_job_share_one_transparency_warning() {
 }
 
 /// The plates hold the same outlines in other colors, so the regions that these cut each other into are made
-/// for the first plate only.
+/// only once: for the page of the process inks and the plate of the spot ink, and also for process plates
+/// that are flattened one by one because art overprints.
 #[test]
 fn the_plates_of_a_job_share_the_regions_of_their_art() {
     // Jobs that print at the same time share the regions that they keep, so the art of each lies in another place.
-    let made = |start: f64, printed: &[&str]| {
+    let made = |start: f64, overprint: bool, printed: &[&str]| {
         let mut s = session();
+        let fill = || json!({"color": {"c": 80, "m": 40, "y": 20, "k": 10}});
         for x in [start, start + 42.25] {
-            square(&mut s, x, 57.5, json!({"color": {"c": 80, "m": 40, "y": 20, "k": 10}}));
+            square(&mut s, x, 57.5, fill());
             run(&mut s, "transparency.set", json!({"opacity": 50}));
         }
+        let apart = square(&mut s, 160.0, 20.0, fill());
+        run(&mut s, "object.setOverprint", json!({"ids": [apart], "fill": overprint}));
         let inks: Vec<Value> = INKS.iter().map(|name| json!({"name": name, "print": printed.contains(name)})).collect();
         let before = regions_made();
         let v = run(&mut s, "file.print", json!({"format": "postscript", "settings": {"output": {"mode": "separations", "inks": inks}}}));
         (v["pages"].as_u64(), regions_made() - before)
     };
-    let (pages, times) = made(41.375, &["Cyan"]);
-    assert_eq!(pages, Some(1));
-    assert_ne!(times, 0, "the squares cut each other into regions");
-    assert_eq!(made(37.625, &INKS), (Some(5), times));
+    for (overprint, [one, all], printed) in [(false, [41.375, 37.625], &INKS[..]), (true, [33.875, 45.125], &INKS[..4])] {
+        let (pages, times) = made(one, overprint, &["Cyan"]);
+        assert_eq!(pages, Some(1));
+        assert_ne!(times, 0, "overprint {overprint}: the squares cut each other into regions");
+        assert_eq!(made(all, overprint, printed), (Some(printed.len() as u64), times), "overprint {overprint}");
+    }
+}
+
+/// The process inks of a job are composited together on one page that is flattened once, and print what
+/// the plates of a PDF with live transparency do. Art in a spot ink covers the process inks under it. Each
+/// process plate is flattened by itself where its overprints depend on its ink, and where the preset keeps
+/// alpha.
+#[test]
+fn the_process_plates_of_a_job_are_flattened_once() {
+    let mut s = session();
+    square(&mut s, 20.0, 100.0, json!({"color": {"c": 50, "m": 50, "y": 0, "k": 20}}));
+    square(&mut s, 60.0, 100.0, json!({"color": {"c": 50, "m": 0, "y": 60, "k": 20}}));
+    run(&mut s, "transparency.set", json!({"blend": "multiply"}));
+    square(&mut s, 30.0, 20.0, red_ink());
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    square(&mut s, 100.0, 15.0, red_ink());
+    // Two opaque squares apart from the other art.
+    square(&mut s, 2.0, 10.0, black());
+    let apart = square(&mut s, 170.0, 20.0, json!({"color": {"c": 80, "m": 40, "y": 20, "k": 10}}));
+    check(
+        &mut s,
+        &[
+            ((7, 7), &[("Black", 100)]),
+            ((25, 25), &[("Cyan", 50), ("Magenta", 50), ("Black", 20)]),
+            ((40, 40), &[("Cyan", 25), ("Magenta", 25), ("Black", 10), ("Red Ink", 50)]),
+            ((90, 90), &[("Cyan", 75), ("Magenta", 50), ("Yellow", 60), ("Black", 36)]),
+            ((107, 107), &[("Red Ink", 100)]),
+            ((140, 140), &[("Cyan", 50), ("Yellow", 60), ("Black", 20)]),
+            ((180, 180), &[("Cyan", 80), ("Magenta", 40), ("Yellow", 20), ("Black", 10)]),
+        ],
+    );
+
+    // How many objects the flattener looks at for a job that prints the inks `printed`.
+    let looked_at = |s: &mut Session, preset: &str, printed: &[&str]| {
+        let inks: Vec<Value> = INKS.iter().map(|name| json!({"name": name, "print": printed.contains(name)})).collect();
+        let settings = json!({"output": {"mode": "separations", "inks": inks}});
+        KEPT_SEEN.with_borrow_mut(Vec::clear);
+        let v = run(s, "file.print", json!({"format": "postscript", "flattenerPreset": preset, "settings": settings}));
+        assert_eq!(v["pages"].as_u64(), Some(printed.len() as u64), "{preset}: {v}");
+        KEPT_SEEN.take().len()
+    };
+    run(&mut s, "flattener.presets.save", json!({"name": "Knockout", "options": {"preserveOverprints": false}}));
+    run(&mut s, "flattener.presets.save", json!({"name": "Alpha", "options": {"preserveAlpha": true}}));
+    for (overprint, preset, times) in [(false, "medium", 1), (false, "Alpha", 4), (true, "medium", 4), (true, "Knockout", 1)] {
+        run(&mut s, "object.setOverprint", json!({"ids": [apart], "fill": overprint}));
+        let one = looked_at(&mut s, preset, &["Cyan"]);
+        let all = looked_at(&mut s, preset, &INKS[..4]);
+        assert_ne!(one, 0, "{preset}, overprint {overprint}: the opaque squares are looked at");
+        assert_eq!(all, times * one, "{preset}, overprint {overprint}");
+    }
+}
+
+/// Checks the ink of the plates that `format` prints from flattened art, at `points` as [`check`] does.
+fn check_flattened(s: &mut Session, format: &str, points: &[((u32, u32), Inks<'_>)]) {
+    for ink in INKS {
+        let page = plate(s, format, ink, "medium").0;
+        for (at, inks) in points {
+            let want = inks.iter().find(|(name, _)| *name == ink).map_or(0, |(_, percent)| *percent);
+            let got = ink_at(&page, *at);
+            assert!((got - want).abs() <= 3, "{format}: {ink} at {at:?}: {got}%, not {want}%");
+        }
+    }
 }
 
 /// Checks the ink of the plates of a PDF job whose composite page is flattened first, at `points`
 /// as [`check`] does.
 fn check_composite(s: &mut Session, points: &[((u32, u32), Inks<'_>)]) {
-    for ink in INKS {
-        let page = plate(s, "flattened pdf", ink, "medium").0;
-        for (at, inks) in points {
-            let want = inks.iter().find(|(name, _)| *name == ink).map_or(0, |(_, percent)| *percent);
-            let got = ink_at(&page, *at);
-            assert!((got - want).abs() <= 3, "{ink} at {at:?}: {got}%, not {want}%");
+    check_flattened(s, "flattened pdf", points);
+}
+
+/// `percents` of cyan, magenta, yellow and black.
+fn process(percents: [i32; 4]) -> Vec<(&'static str, i32)> {
+    INKS.into_iter().zip(percents).collect()
+}
+
+/// A selected square over 60..160 pt in dark red, which the mode `blend` mixes with the art below it.
+fn blending_square(s: &mut Session, blend: &str) {
+    square(s, 60.0, 100.0, json!({"color": {"c": 0, "m": 100, "y": 100, "k": 60}}));
+    run(s, "transparency.set", json!({"blend": blend}));
+}
+
+/// Hue, Saturation, Color and Luminosity blend cyan, magenta and yellow together, as the red, green and
+/// blue that they absorb. Black is that of the art below, and that of the art above with Luminosity. The
+/// PostScript plates and those of a flattened composite page agree.
+#[test]
+fn nonseparable_modes_blend_the_process_inks_together() {
+    for (blend, blended) in
+        [("hue", [0, 54, 54, 30]), ("saturation", [100, 11, 11, 30]), ("color", [0, 54, 54, 30]), ("luminosity", [100, 57, 57, 60])]
+    {
+        let mut s = session();
+        square(&mut s, 20.0, 100.0, json!({"color": {"c": 80, "m": 20, "y": 20, "k": 30}}));
+        blending_square(&mut s, blend);
+        let (below, blended) = (process([80, 20, 20, 30]), process(blended));
+        for format in ["postscript", "flattened pdf"] {
+            check_flattened(&mut s, format, &[((40, 40), below.as_slice()), ((90, 90), blended.as_slice())]);
+        }
+    }
+}
+
+/// A job whose process plates are flattened one by one warns once when art that prints blends with a mode
+/// that mixes the inks. A job with one page for these inks does not, nor does one whose modes blend each
+/// ink alone anyway, whose art with such a mode is see-through or off the artboard, or whose opacity mask
+/// holds the mode.
+#[test]
+fn process_plates_flattened_one_by_one_warn_of_modes_that_mix_the_inks() {
+    for (what, blend, preset, overprint, warned) in [
+        ("one page", "color", "medium", false, 0),
+        ("an overprint", "color", "medium", true, 1),
+        ("a dropped overprint", "color", "Knockout", true, 0),
+        ("alpha", "hue", "Alpha", false, 1),
+        ("a mode of each ink", "multiply", "medium", true, 0),
+        ("see-through", "color", "medium", true, 0),
+        ("off the artboard", "color", "medium", true, 0),
+        ("an opacity mask", "color", "medium", true, 0),
+        ("a symbol", "color", "medium", true, 1),
+    ] {
+        let mut s = session();
+        run(&mut s, "flattener.presets.save", json!({"name": "Knockout", "options": {"preserveOverprints": false}}));
+        run(&mut s, "flattener.presets.save", json!({"name": "Alpha", "options": {"preserveAlpha": true}}));
+        let below = square(&mut s, 20.0, 100.0, json!({"color": {"c": 80, "m": 20, "y": 20, "k": 30}}));
+        run(&mut s, "object.setOverprint", json!({"ids": [below], "fill": overprint}));
+        let start = if what == "off the artboard" { 300.0 } else { 60.0 };
+        let above = square(&mut s, start, 100.0, json!({"color": {"c": 0, "m": 100, "y": 100, "k": 60}}));
+        run(&mut s, "transparency.set", json!({"blend": blend}));
+        match what {
+            "see-through" => drop(run(&mut s, "transparency.set", json!({"opacity": 0}))),
+            "an opacity mask" => {
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let node = doc.node_mut(NodeId(above)).unwrap();
+                let art = node.clone();
+                node.blend = Default::default();
+                node.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            }
+            "a symbol" => drop(run(&mut s, "symbol.new", json!({"name": "Blended"}))),
+            _ => {}
+        }
+        let v =
+            run(&mut s, "file.print", json!({"format": "postscript", "flattenerPreset": preset, "settings": {"output": {"mode": "separations"}}}));
+        let warnings = v["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.as_str().unwrap().contains("Luminosity")).count(), warned, "{what}: {v}");
+    }
+}
+
+/// Art in a spot ink prints none of the process inks, so with Color it leaves the cyan, magenta and yellow
+/// below it gray. It covers the art below it on the plate of its ink.
+#[test]
+fn spot_art_with_a_nonseparable_mode_blends_as_white_with_the_process_inks() {
+    let mut s = session();
+    square(&mut s, 20.0, 100.0, json!({"color": {"c": 80, "m": 20, "y": 20, "k": 30}}));
+    square(&mut s, 60.0, 100.0, red_ink());
+    run(&mut s, "transparency.set", json!({"blend": "color"}));
+    let mut blended = process([38, 38, 38, 30]);
+    blended.push(("Red Ink", 100));
+    check_flattened(&mut s, "postscript", &[((40, 40), process([80, 20, 20, 30]).as_slice()), ((90, 90), blended.as_slice())]);
+}
+
+/// See-through gradients that are flattened to an image hold the amounts of all process inks, also where art
+/// blends with them: the plates are made from that one image.
+#[test]
+fn art_flattened_to_an_image_keeps_its_process_inks() {
+    for (blend, blended) in [("normal", [26, 56, 66, 48]), ("color", [26, 25, 35, 35])] {
+        let mut s = session();
+        square(&mut s, 20.0, 100.0, json!({"color": {"c": 80, "m": 20, "y": 20, "k": 30}}));
+        cross_gradients(&mut s);
+        blending_square(&mut s, blend);
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let page = page_among(&mut s, &INKS, "postscript", "Cyan", "medium").0;
+        assert!(!page.images.is_empty(), "{blend}: the plate has no image");
+        let blended = process(blended);
+        for format in ["postscript", "flattened pdf"] {
+            check_flattened(&mut s, format, &[((90, 90), blended.as_slice())]);
+        }
+    }
+}
+
+/// Art blends with the process inks that an image prints: the amounts of a CMYK image, and the separated
+/// pixels of an RGB image. The part of the image that no art covers prints as it is.
+#[test]
+fn art_blends_with_the_process_inks_of_an_image() {
+    let teal = vectorcraft_doc::cmyk::Inks::new(1, 1, vec![204, 51, 51, 77]).unwrap();
+    let mut png = vec![];
+    image::RgbImage::from_pixel(1, 1, image::Rgb([40, 160, 170])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    for (kind, blob) in [("CMYK", ImageBlob::cmyk_tiff(&teal).unwrap()), ("RGB", ImageBlob::png(png))] {
+        let mut s = session();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.images.insert("teal".into(), blob);
+        let xf = Affine::translate((20.0, 20.0)) * Affine::scale(100.0);
+        let image = ImageObject { key: "teal".into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        let node = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        doc.insert(doc.default_layer(), 0, node).unwrap();
+        blending_square(&mut s, "color");
+        for ink in INKS {
+            let [postscript, pdf] = ["postscript", "flattened pdf"].map(|format| {
+                let page = plate(&mut s, format, ink, "medium").0;
+                [(40, 40), (90, 90)].map(|at| ink_at(&page, at))
+            });
+            for (got, want) in postscript.into_iter().zip(pdf) {
+                assert!((got - want).abs() <= 3, "{kind}, {ink}: PostScript has {postscript:?}% and the flattened PDF {pdf:?}%");
+            }
+            if ink == "Cyan" {
+                let [image, blended] = postscript;
+                assert!(image > 60 && blended < 4, "{kind}: {postscript:?}% cyan");
+            }
         }
     }
 }

@@ -3,6 +3,8 @@
 //! DCS file prints its own plates ([`vectorcraft_doc::separated`]), and any other CMYK image its
 //! ink amounts ([`CmykImages`]).
 
+mod process;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -28,6 +30,8 @@ use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, Knockout, MAX_INLINE_DEPTH, MeshCorner, Node, NodeKind, PatternDef,
     PlacedDocument, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
+
+pub use process::ProcessPage;
 
 pub(super) use vectorcraft_doc::swatches::override_paints;
 
