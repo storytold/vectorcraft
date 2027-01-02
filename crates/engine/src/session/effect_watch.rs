@@ -56,9 +56,15 @@ impl Session {
     }
 
     /// Whether the effect at `slot` is watched, and no command has replaced it since. A replacement in a
-    /// preview counts once the preview is committed, and one in an undo group once the group ends.
+    /// preview counts once the preview is committed.
     pub fn watches_effect(&self, slot: &EffectSlot) -> bool {
-        self.watched_effects.contains(slot) && !self.replaced_effects.contains(slot)
+        self.watched_effects.contains(slot) && !self.replaced_effects.contains(slot) && !self.group_replaced_effects.contains(slot)
+    }
+
+    /// Whether a command in an open undo group replaced the watched effect at `slot`. Canceling the group can
+    /// put it back, and it is watched again then.
+    pub fn cancel_restores_effect(&self, slot: &EffectSlot) -> bool {
+        self.watched_effects.contains(slot) && self.group_replaced_effects.contains(slot)
     }
 
     /// Stops watching the effects at the places that `keep` turns down.

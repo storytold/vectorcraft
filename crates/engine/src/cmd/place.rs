@@ -1520,7 +1520,7 @@ fn pdf_art(
     let index = if alone { index } else { 0 };
     let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
-    let (nodes, bounds, approximated) = {
+    let (nodes, mut bounds, approximated) = {
         let drawn = doc.without_template_sublayers();
         let symbols = drawn.symbol_boxes();
         on_artboard(&symbols, pages, board, !bounding)
@@ -1530,7 +1530,7 @@ fn pdf_art(
     }
     let (mut nodes, flows_between_layers) = join_layers(&doc, pages, nodes);
     if flows_between_layers {
-        nodes = document::wrapped_together(&mut doc, nodes, &mut warnings);
+        (nodes, bounds) = document::wrapped_together(&mut doc, pages, (nodes, bounds), board, &mut warnings);
     }
     // The ids are those in the file, not in the document that it is placed in.
     warnings.extend(super::typecmd::hidden_text_warning(&doc, &nodes, false));

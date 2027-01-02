@@ -2491,6 +2491,41 @@ fn a_linked_file_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_aroun
     }
 }
 
+/// A file placed at its art's bounds is as high as its type is once it flows around the object of the other
+/// layer: a frame of Auto Height on the lower layer grows with the lines that the object moves down.
+#[test]
+fn a_linked_file_at_its_bounds_holds_type_that_grows_around_another_layer() {
+    let dir = vectorcraft_testkit::TempDir::new("linked-wrap-layers-bounds");
+    let path = dir.join("grows.vectorcraft");
+    let mut s = session();
+    let area = json!({"width": 200, "height": 200, "fit": "autoHeight"});
+    let lower = run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": area}))["id"].clone();
+    let height = |s: &Session, id: &Value| s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().geometric_bounds().unwrap().height();
+    let plain = height(&s, &lower);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    // Lower than the other type, whose lines then make the height of the art.
+    let area = json!({"width": 200, "height": 150});
+    run(&mut s, "text.create", json!({"x": 0, "y": 0, "text": "word ".repeat(50), "size": 12, "area": area}));
+    wrap_square(&mut s);
+    assert!(plain > 150.0, "setup: {plain}");
+    assert_eq!(height(&s, &lower), plain, "setup: the lower type does not flow around the object in its own file");
+    std::fs::write(&path, vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+
+    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
+    let placed = run(&mut s, "file.place", json!({"path": path, "link": true, "crop": "bounding"}));
+    assert!(warns_of_another_layer(&placed), "setup: {placed}");
+    let st = s.doc().unwrap();
+    let NodeKind::PlacedDocument(p) = &st.doc.node(st.selection.objects[0]).unwrap().kind else { panic!("{placed}") };
+    let mut grown = 0.0_f64;
+    p.art_read(Some(&st.doc)).0.unwrap().shown_art().walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            grown = grown.max(n.geometric_bounds().unwrap().height());
+        }
+    });
+    assert!(grown > plain + 10.0, "setup: the placed type grows by a line: {plain} to {grown}");
+    assert!(p.height > plain + 10.0, "{} for type that grew from {plain} to {grown}", p.height);
+}
+
 /// Update Link and Relink give that warning of the file they read, and none of a file without such type.
 #[test]
 fn reading_a_linked_file_again_warns_of_type_that_flows_around_another_layer() {

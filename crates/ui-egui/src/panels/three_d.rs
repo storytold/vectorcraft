@@ -214,6 +214,7 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
             .three_d
             .remembered
             .get(&slot)
+            .filter(|_| app.session.watches_effect(&slot))
             .and_then(|entry| entry.by_type.get(kind))
             .cloned()
             .unwrap_or_default()
@@ -263,6 +264,10 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
     };
     if result.is_ok() {
         for (slot, from, merged) in outgoing {
+            // The settings of an effect that an open undo group replaced are not those of the effect there now.
+            if app.session.cancel_restores_effect(&slot) {
+                app.three_d.remembered.remove(&slot);
+            }
             let entry = app.three_d.remembered.entry(slot).or_insert_with(|| RememberedEntry { reverts, by_type: HashMap::new() });
             entry.reverts = reverts;
             entry.by_type.insert(from, merged);
@@ -276,6 +281,8 @@ pub(crate) fn set_type(app: &mut VectorcraftApp, kind: &str) -> Result<(), Strin
 /// Drops remembered 3D settings whose document closed or reverted, whose effect a command replaced
 /// ([`vectorcraft_engine::Session::watches_effect`]), or whose slot no longer holds a 3D effect (removed or
 /// shifted to another slot). Undo/Redo of type switches keeps the entry because a 3D effect remains at the slot.
+/// Settings of an effect that an open undo group replaced stay until the group ends
+/// ([`vectorcraft_engine::Session::cancel_restores_effect`]).
 fn prune_remembered(app: &mut VectorcraftApp) {
     if app.three_d.remembered.is_empty() {
         return;
@@ -283,9 +290,9 @@ fn prune_remembered(app: &mut VectorcraftApp) {
     let (session, remembered) = (&mut app.session, &mut app.three_d.remembered);
     let docs = session.documents();
     remembered.retain(|slot, entry| {
-        let st = docs.iter().find(|st| st.uid == slot.0 && st.reverts == entry.reverts);
-        let effect = st.and_then(|st| effect_at(&st.doc, slot));
-        session.watches_effect(slot) && effect.is_some_and(|fx| type_of(&fx.id).is_some())
+        let Some(st) = docs.iter().find(|st| st.uid == slot.0 && st.reverts == entry.reverts) else { return false };
+        let shown = || effect_at(&st.doc, slot).is_some_and(|fx| type_of(&fx.id).is_some());
+        session.cancel_restores_effect(slot) || (session.watches_effect(slot) && shown())
     });
     session.retain_watched_effects(|slot| remembered.contains_key(slot));
 }

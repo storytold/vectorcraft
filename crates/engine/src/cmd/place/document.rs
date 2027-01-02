@@ -18,7 +18,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -341,7 +341,7 @@ fn loaded_art(
         l.doc = filled;
     }
     let layers = std::mem::take(&mut l.doc.layers);
-    let (nodes, bounds, approximated) = {
+    let (nodes, mut bounds, approximated) = {
         let drawn = l.doc.without_template_sublayers();
         let symbols = drawn.symbol_boxes();
         super::on_artboard(&symbols, &layers, board, !bounding)
@@ -351,7 +351,7 @@ fn loaded_art(
     }
     let (mut nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
     if flows_between_layers {
-        nodes = wrapped_together(&mut l.doc, nodes, &mut l.warnings);
+        (nodes, bounds) = wrapped_together(&mut l.doc, &layers, (nodes, bounds), board, &mut l.warnings);
     }
     // The ids are those in the file, not in the document that it is placed in.
     l.warnings.extend(crate::cmd::typecmd::hidden_text_warning(&l.doc, &nodes, false));
@@ -372,10 +372,16 @@ fn loaded_art(
     })
 }
 
-/// `nodes`, the art of several layers of `doc` that [`join_layers`] put on one, with its type wrapped around the
-/// objects it is together with there and measured again, in the composite fonts of `doc`. `doc` has no layers,
-/// before and after. `warnings` gets what that warns of, each once.
-pub(super) fn wrapped_together(doc: &mut Document, nodes: Vec<Node>, warnings: &mut Vec<String>) -> Vec<Node> {
+/// `nodes`, the art of `layers` on `board` that [`join_layers`] put on one layer, with its type wrapped around the
+/// objects it is together with there and measured again, in the composite fonts of `doc`. Its `bounds`, if any,
+/// are measured again too. `doc` has no layers, before and after. `warnings` gets what that warns of, each once.
+pub(super) fn wrapped_together(
+    doc: &mut Document,
+    layers: &[Arc<Node>],
+    (nodes, bounds): (Vec<Node>, Option<Rect>),
+    board: Rect,
+    warnings: &mut Vec<String>,
+) -> (Vec<Node>, Option<Rect>) {
     let mut layer = Node::layer(doc.alloc_id(), "", LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = nodes.into_iter().map(Arc::new).collect();
@@ -394,7 +400,33 @@ pub(super) fn wrapped_together(doc: &mut Document, nodes: Vec<Node>, warnings: &
             wrapped.extend(std::mem::take(children).into_iter().map(Arc::unwrap_or_clone));
         }
     }
-    wrapped
+    let bounds = bounds.and_then(|_| bounds_with_type_of(doc, layers, &wrapped, board));
+    (wrapped, bounds)
+}
+
+/// The bounds of the art of `layers` on `board`, as [`super::on_artboard`] measures them, with its type as it is
+/// in `nodes`, the same art put together by [`wrapped_together`]. `doc` has the resources of the art.
+fn bounds_with_type_of(doc: &Document, layers: &[Arc<Node>], nodes: &[Node], board: Rect) -> Option<Rect> {
+    fn replace(n: &mut Arc<Node>, types: &HashMap<NodeId, &NodeKind>) {
+        let n = Arc::make_mut(n);
+        if let Some(wrapped) = types.get(&n.id) {
+            n.kind = NodeKind::clone(wrapped);
+        }
+        n.children_mut().into_iter().flatten().for_each(|child| replace(child, types));
+    }
+
+    let mut types = HashMap::new();
+    for n in nodes {
+        n.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                types.insert(n.id, &n.kind);
+            }
+        });
+    }
+    let mut layers = layers.to_vec();
+    layers.iter_mut().for_each(|layer| replace(layer, &types));
+    let drawn = doc.without_template_sublayers();
+    super::on_artboard(&drawn.symbol_boxes(), &layers, board, false).1
 }
 
 /// The links of the document of `bytes` being resolved ([`Resolving::enter`]).

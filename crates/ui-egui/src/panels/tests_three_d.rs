@@ -615,6 +615,14 @@ fn a_3d_effect_replaced_in_an_undo_group_counts_once_the_group_is_kept() {
         })
     });
     assert_eq!(depths, [70.0, 50.0, 50.0].map(|depth| json!(depth)));
+
+    // The effect that replaces the first one does not take its settings while the group is open.
+    let in_the_group = depth_after(|app| {
+        app.run("edit.undoGroup.begin", json!({"label": "Turn"})).unwrap();
+        app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    });
+    assert_eq!(in_the_group, json!(50.0));
 }
 
 /// What other commands do beside the replacement in a preview: a copy leaves it to the preview, which Cancel
