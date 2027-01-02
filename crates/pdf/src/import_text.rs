@@ -17,7 +17,8 @@ use std::sync::Arc;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, OrientedBox, ParaDirection, TextKind, TextObject, TextRun,
+    CharStyle, Dash, FileFont, FileFonts, GlyphChoice, LineCap, LineJoin, Node, NodeId, NodeKind, OrientedBox, ParaDirection, TextKind, TextObject,
+    TextRun,
 };
 use vectorcraft_text::TextLayout;
 
@@ -181,6 +182,9 @@ pub(crate) struct Look {
     pub style: String,
     /// The installed version of the font when it isn't the one family and style resolve to.
     pub version: Option<String>,
+    /// The glyph its one character is drawn with, where the installed font's character map selects
+    /// another sign for it.
+    pub sign: Option<GlyphChoice>,
     pub size: f64,
     pub h_scale: f64,
     pub fill: Option<Paint>,
@@ -215,6 +219,11 @@ impl Look {
             && self.overprint_fill == other.overprint_fill
             && self.stroke == other.stroke
             && self.overprint_stroke == other.overprint_stroke
+    }
+
+    /// Is this or `other` drawn with a chosen glyph? That glyph is in a run of its own.
+    fn apart(&self, other: &Look) -> bool {
+        self.sign.is_some() || other.sign.is_some()
     }
 
     /// The opacity of its stroke where that isn't the line's ([`TypeStroke::opacity`]).
@@ -1480,7 +1489,9 @@ impl TextLine {
                 self.raised_ends.push(self.authored.len());
             }
         }
-        if last.takes(look) && (matches!(content, TextContent::Pen) || (!content.replaces() && !self.authored.last().copied().unwrap_or(false))) {
+        if last.takes(look)
+            && (matches!(content, TextContent::Pen) || (!last.apart(look) && !content.replaces() && !self.authored.last().copied().unwrap_or(false)))
+        {
             self.last_start = run.len();
             run.push_str(text);
         } else {
@@ -1621,7 +1632,7 @@ impl TextLine {
             }
             if last.takes(look)
                 && (*last_shift - shift).abs() < 1e-3
-                && (pen || (!content.replaces() && !self.authored.last().copied().unwrap_or(false)))
+                && (pen || (!last.apart(look) && !content.replaces() && !self.authored.last().copied().unwrap_or(false)))
             {
                 self.last_start = run.len();
                 run.push_str(text);
@@ -2628,7 +2639,7 @@ impl TextLine {
         // The stroked text joins the run before when nothing is left before it in its own run and
         // that run is drawn alike.
         let joins = match &previous {
-            Some((l, sh, _)) => head.is_empty() && *l == own && (sh - shift).abs() < 1e-3,
+            Some((l, sh, _)) => head.is_empty() && *l == own && !l.apart(&own) && (sh - shift).abs() < 1e-3,
             None => false,
         };
         let joined_at = previous.as_ref().map_or(0, |(.., len)| *len);
@@ -2800,7 +2811,8 @@ impl TextLine {
             && self.at.slant.abs() > 1e-3
             && self.runs.iter().any(|(look, ..)| look.stroke.as_ref().is_some_and(|s| !s.round_pen));
         let mut runs = self.runs.into_iter().map(|(look, shift, text)| {
-            let style = CharStyle { baseline_shift: round(shift), ..look.style() };
+            let glyph_alternate = look.sign.clone().filter(|sign| text.starts_with(sign.ch));
+            let style = CharStyle { baseline_shift: round(shift), glyph_alternate, ..look.style() };
             TextRun { text, style, inline: None }
         });
         let first = runs.next()?;
@@ -3399,6 +3411,12 @@ fn pens(laid: &TextLayout, chars: &[usize]) -> Vec<Option<(f64, f64)>> {
     at
 }
 
+/// Can text that starts with `first` and is set in `style` join run `last`? Only in the same style, and
+/// a character with a chosen glyph starts a run of its own: the choice is for a run's first character.
+pub(crate) fn joins_run(last: &TextRun, style: &CharStyle, first: char) -> bool {
+    last.style == *style && style.glyph_alternate.as_ref().is_none_or(|sign| sign.ch != first)
+}
+
 /// `t`'s runs with kerning `kern` and each character's tracking from `own` (points, one per
 /// character, in thousandths of each run's em as its Horizontal Scale draws it), characters alike
 /// kept in one run.
@@ -3419,9 +3437,10 @@ fn restyled(t: &TextObject, kern: Option<f64>, own: &[f64]) -> Vec<TextRun> {
             match out.last_mut() {
                 Some(last) if from == Some(i) && last.style.tracking == tracking => last.text.push(c),
                 last => {
-                    let style = CharStyle { tracking, kerning: kern, ..r.style.clone() };
+                    let glyph_alternate = r.style.glyph_alternate.clone().filter(|sign| sign.ch == c);
+                    let style = CharStyle { tracking, kerning: kern, glyph_alternate, ..r.style.clone() };
                     match last {
-                        Some(last) if last.style == style && last.inline == r.inline => last.text.push(c),
+                        Some(last) if joins_run(last, &style, c) && last.inline == r.inline => last.text.push(c),
                         _ => out.push(TextRun { text: c.to_string(), style, inline: r.inline.clone() }),
                     }
                 }
@@ -3667,7 +3686,7 @@ fn drawn_ligatures(t: &TextObject, glyphs: &[usize]) -> Option<Vec<TextRun>> {
             }
             k += 1;
             match runs.last_mut() {
-                Some(last) if last.style == style => last.text.push(c),
+                Some(last) if joins_run(last, &style, c) => last.text.push(c),
                 _ => runs.push(TextRun { text: c.to_string(), style, inline: None }),
             }
         }
@@ -3796,7 +3815,7 @@ fn tracked(runs: Vec<TextRun>, tracking: f64, spaces: &[(usize, f64)]) -> Vec<Te
             if !before.is_empty() {
                 out.push(TextRun { text: before.to_string(), style: style.clone(), inline: None });
             }
-            out.push(TextRun { text: space.to_string(), style: CharStyle { tracking: own, ..style.clone() }, inline: None });
+            out.push(TextRun { text: space.to_string(), style: CharStyle { tracking: own, glyph_alternate: None, ..style.clone() }, inline: None });
             from = at + len;
         }
         if let Some(rest) = r.text.get(from..).filter(|t| !t.is_empty()) {
@@ -4033,14 +4052,30 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
         order = reorder_file_glyphs(slots, order, &mut chars, &mut unpaired, file_glyph_text);
     }
     crate::import::type_unpaired(&mut chars, &order, &unpaired, direction);
-    let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
-    for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
+    // A chosen glyph is that of the first character of its run, which starts a run here too.
+    let mut signs = vec![];
+    let mut start = 0;
+    for run in &t.runs {
+        if run.style.glyph_alternate.is_some() {
+            signs.push(start);
+        }
+        start += run.text.chars().count();
+    }
+    let mut runs: Vec<(usize, bool, String)> = Vec::with_capacity(t.runs.len());
+    for &k in &order {
+        let Some(&(c, i)) = chars.get(k) else { continue };
+        let sign = signs.binary_search(&k).is_ok();
         match runs.last_mut() {
-            Some((run, text)) if *run == i => text.push(c),
-            _ => runs.push((i, c.to_string())),
+            Some((run, _, text)) if *run == i && !sign => text.push(c),
+            _ => runs.push((i, sign, c.to_string())),
         }
     }
-    let runs = runs.into_iter().filter_map(|(i, text)| Some(TextRun { text, style: t.runs.get(i)?.style.clone(), inline: None })).collect();
+    let styled = |(i, sign, text): (usize, bool, String)| {
+        let mut style = t.runs.get(i)?.style.clone();
+        style.glyph_alternate.take_if(|_| !sign);
+        Some(TextRun { text, style, inline: None })
+    };
+    let runs = runs.into_iter().filter_map(styled).collect();
     t.runs = runs;
     t.para.direction = Some(direction);
 }
@@ -4122,6 +4157,33 @@ mod tests {
         assert_eq!(read(&[("12", true), (" ", false), ("ב", true), ("א", false)]), ("אב 12".into(), right_to_left));
         assert_eq!(read(&[("PDF ", false), ("שלום עולם", true)]), ("שלום עולם PDF".into(), right_to_left), "all its letters count");
         assert_eq!(read(&[("ab א", true), (" c", false)]), ("ab א c".into(), Some(ParaDirection::LeftToRight)));
+    }
+
+    /// A sign with a chosen glyph keeps it in a line that is read from the right, where the space drawn after the sign
+    /// is typed before it. The choice is that of the first character of its run.
+    #[test]
+    fn a_chosen_glyph_stays_with_its_sign_in_right_to_left_type() {
+        let sign = |ch: char, gid: u32| Some(GlyphChoice { ch, gid, font: "Symbol".into(), version: String::new() });
+        for (drawn, typed) in [
+            (vec![("× ", sign('×', 7)), ("א", None)], vec![("א", None), (" ", None), ("×", sign('×', 7))]),
+            (
+                vec![("× ", sign('×', 7)), ("×", sign('×', 7)), ("÷ ", sign('÷', 8)), ("אב", None)],
+                vec![("בא", None), (" ", None), ("÷", sign('÷', 8)), ("×", sign('×', 7)), (" ", None), ("×", sign('×', 7))],
+            ),
+            (vec![("ab ", None), ("× ", sign('×', 7)), ("א", None)], vec![("ab ", None), ("× ", sign('×', 7)), ("א", None)]),
+        ] {
+            let mut text = TextObject::point(Point::ORIGIN, "", CharStyle::default());
+            let run = |(run, glyph_alternate): (&str, Option<GlyphChoice>)| TextRun {
+                text: run.into(),
+                style: CharStyle { glyph_alternate, ..CharStyle::default() },
+                inline: None,
+            };
+            text.runs = drawn.into_iter().map(run).collect();
+            let authored = vec![false; text.plain_text().chars().count()];
+            to_logical(&mut text, &authored, None, &HashMap::new());
+            let read: Vec<(&str, Option<GlyphChoice>)> = text.runs.iter().map(|r| (r.text.as_str(), r.style.glyph_alternate.clone())).collect();
+            assert_eq!(read, typed);
+        }
     }
 
     /// `visual` as a line of type is read, its characters at `authored` from an ActualText.
@@ -4362,6 +4424,7 @@ mod tests {
             family: "Source Sans 3".into(),
             style: "Regular".into(),
             version: None,
+            sign: None,
             size: 20.0,
             h_scale: 100.0,
             fill: Some(Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 0.0))),
@@ -4433,6 +4496,7 @@ mod tests {
             family: "Source Sans 3".into(),
             style: "Regular".into(),
             version: None,
+            sign: None,
             size: 20.0,
             h_scale: 100.0,
             fill: Some(black.clone()),

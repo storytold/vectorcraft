@@ -116,6 +116,114 @@ fn codes_of_symbol_and_dingbats_read_by_their_own_encodings() {
     assert_eq!(shown(&format!("/ZapfDingbatsCoded {set} (4\\360) show")), ["4ð"]);
 }
 
+/// The character map of the Symbol font for Windows has the font's own codes, so that it draws U+00B5
+/// with the glyph of code B5, which is another sign. Type of a file has the glyph of each code it shows.
+#[test]
+fn signs_of_symbol_have_the_glyphs_of_their_codes() {
+    use vectorcraft_text::test_fonts::{SYMBOL_CODES, remapped_source_sans, source_sans_gid, symbol_map_font};
+
+    let db = FontDb::global();
+    assert_eq!(db.add_font(symbol_map_font("Symbol Signs", "Symbol,Signs", SYMBOL_CODES).unwrap()), 1);
+    // The text shown in a font, and the letters whose outlines the test font draws it with.
+    let drawn_in = |font: &str, show: &str| {
+        let r = super::tests::read(&format!("/{font} findfont 20 scalefont setfont 10 60 moveto {show}"));
+        let (mut text, mut gids) = (String::new(), vec![]);
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                text.push_str(&t.plain_text());
+                gids.extend(vectorcraft_text::layout(FontDb::global(), t).glyphs.iter().map(|g| g.gid));
+            }
+        });
+        (text, gids)
+    };
+    let gids = |letters: &str| letters.chars().map(|c| u32::from(source_sans_gid(c).unwrap())).collect::<Vec<_>>();
+    // The current font with an encoding that has glyph names `names` at the codes of `A` and the letters after it, and at
+    // the codes that the font's own encoding gives the signs, in turn.
+    let encoded = |names: [&str; 6]| {
+        let at = |first: [u8; 6]| first.into_iter().zip(names).map(|(code, name)| format!("dup {code} /{name} put ")).collect::<String>();
+        let encoding = at([0x41, 0x42, 0x43, 0x44, 0x45, 0x46]) + &at([0xD2, 0xE2, 0xD3, 0xE3, 0xD4, 0xE4]);
+        format!(
+            "currentfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall \
+             /Encoding 256 array {encoding} def currentdict end /Encoded exch definefont setfont"
+        )
+    };
+    let swapped = encoded(["registersans", "registerserif", "copyrightsans", "copyrightserif", "trademarksans", "trademarkserif"]);
+    for (show, text, letters) in [
+        ("(5\\264m\\264\\264\\270) show", "5×µ××÷", "5XMXXD"),
+        ("(\\330\\322\\323\\260\\261) show", "¬®©°±", "NRCoz"),
+        // The serif and the sans serif signs are the same characters with different glyphs.
+        ("(\\322\\342\\323\\343\\324\\344) show", "®®©©™™", "RSCGTW"),
+        ("{pop pop 0 5 rmoveto} (\\342\\343\\324\\264) kshow", "®©™×", "SGTX"),
+        // Spaced after each character, after one of them, and by the program for each.
+        ("2 0 (\\264m\\264\\2641) ashow", "×µ××1", "XMXX1"),
+        ("3 0 8#264 (1\\264\\264m) widthshow", "1××µ", "1XXM"),
+        ("{pop pop 1 0 rmoveto} (\\264\\264m) kshow", "××µ", "XXM"),
+        ("(\\264m1\\264) [14 15 9 16] xshow", "×µ1×", "XM1X"),
+        // The glyph name tells the form of a sign, also of one shown by its name, and not the code.
+        (&*format!("{swapped} (ABCDEF) show"), "®®©©™™", "SRGCWT"),
+        (&*format!("{swapped} (\\322\\342\\323\\343\\324\\344) show"), "®®©©™™", "SRGCWT"),
+        (&*format!("{} (A\\322) show", encoded(["registered", "a", "b", "c", "d", "e"])), "®®", "RR"),
+        ("/registersans glyphshow /registerserif glyphshow /trademarksans glyphshow /mu glyphshow", "®®™µ", "SRWM"),
+    ] {
+        assert_eq!(drawn_in("Symbol,Signs", show), (text.to_string(), gids(letters)), "{show}");
+    }
+
+    // A sign keeps the form it is shown in when `kshow`'s procedure then gives its code another name. The
+    // moves keep both signs in one line of type, put them into two, and set each by itself.
+    for step in ["0 0", "-40 0", "0 5"] {
+        let changed = format!("currentfont /Encoding get 65 /registerserif put {step} rmoveto");
+        let show = format!("{swapped} 70 60 moveto {{pop pop {changed}}} (AD) kshow");
+        assert_eq!(drawn_in("Symbol,Signs", &show), ("®©".to_string(), gids("SC")), "{step}");
+    }
+    // The encoding is the one that the procedure changed, for what is shown next.
+    let show = format!("{swapped} {{pop pop currentfont /Encoding get 65 /registerserif put}} (AD) kshow (A) show");
+    assert_eq!(drawn_in("Symbol,Signs", &show), ("®©®".to_string(), gids("SCR")));
+
+    // A CMap asks for glyphs by names that the encoding of the font has no code for, then for a glyph by its
+    // code. The name at code 0 is that of another form.
+    let show = format!(
+        "{} currentfont /Encoding get 0 /registerserif put \
+         /CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /Signs-H def /CMapType 1 def /WMode 0 def \
+         1 begincodespacerange <00> <ff> endcodespacerange 0 usefont 1 beginbfchar <04> <D2> endbfchar \
+         1 beginbfrange <01> <03> [/registersans /copyrightsans /trademarksans] endbfrange \
+         endcmap CMapName currentdict /CMap defineresource pop end end \
+         /SignsByName /Signs-H [currentfont] composefont setfont <01020304> show",
+        encoded(["registerserif", "a", "b", "c", "d", "e"])
+    );
+    assert_eq!(drawn_in("Symbol,Signs", &show), ("®©™®".to_string(), gids("SGWR")));
+
+    // A Symbol font with a Unicode character map has the forms of a sign at characters for private use.
+    let forms = [('®', 'r'), ('\u{F6DA}', 'R'), ('\u{F8E8}', 'S'), ('™', 't'), ('\u{F6DB}', 'T'), ('©', 'c'), ('µ', 'M')];
+    assert_eq!(db.add_font(remapped_source_sans("Symbol Forms", "Symbol,Forms", &forms).unwrap()), 1);
+    assert_eq!(drawn_in("Symbol,Forms", "(\\322\\342\\324\\343m) show"), ("®®™©µ".to_string(), gids("RSTcM")));
+    // A form that this font lacks is drawn with its glyph for the sign.
+    assert_eq!(drawn_in("Symbol,Forms", &format!("{swapped} (\\322\\342\\323\\343\\324\\344) show")), ("®®©©™™".to_string(), gids("SRcctT")));
+
+    // A right-to-left letter between two signs turns them round, each with the glyph of its own code.
+    let names = encoded(["registersans", "afii57664", "registerserif", "a", "b", "c"]);
+    let r = super::tests::read(&format!("/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto {names} (ABC) show"));
+    let mut signs = vec![];
+    r.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let text = t.plain_text();
+            let glyphs = vectorcraft_text::layout(db, t).glyphs;
+            signs.extend(glyphs.iter().filter(|g| text[g.byte..].starts_with('®')).map(|g| (g.byte, g.gid)));
+        }
+    });
+    signs.sort_unstable();
+    assert_eq!(signs, [(0, gids("R")[0]), ("®א".len(), gids("S")[0])]);
+
+    // The current point moves by the advance of the glyph shown.
+    let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 20.0, ..Default::default() };
+    let sign = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, "M", style);
+    let advance: f64 = vectorcraft_text::layout(db, &sign).glyphs.iter().map(|g| g.advance).sum();
+    let r = super::tests::read("/Symbol,Signs findfont 20 scalefont setfont 10 60 moveto (m) show currentpoint 5 5 rectfill");
+    let drawn = super::tests::objects(&r.document);
+    assert_eq!(drawn.len(), 2);
+    let square = super::tests::bounds(&drawn[1]).x0;
+    assert!((square - 10.0 - advance).abs() < 0.01, "the square is at {square}, the sign is {advance} wide");
+}
+
 /// A family can hold hyphens: the name splits before the part that names the style, not at its
 /// first hyphen, and a name with several hyphens and no such part is all family (#13177).
 #[test]

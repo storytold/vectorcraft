@@ -2,6 +2,7 @@
 //! left to right, and type holds its characters in reading order: Hebrew and Arabic letters are turned
 //! round, as in PDF import, and the layout draws them where the file does.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use craft_geom::Vec2;
@@ -27,6 +28,9 @@ pub(super) struct Typed<'a> {
     pub in_place: bool,
     /// Is a bracket typed as the one that mirrors the one drawn?
     pub mirrors: bool,
+    /// The form of each registered, copyright and trademark sign whose glyph's name tells one, by code.
+    /// `None` when it is the one that the current font gives the code.
+    pub forms: Option<&'a BTreeMap<u32, char>>,
 }
 
 impl<'a> Typed<'a> {
@@ -39,7 +43,7 @@ impl<'a> Typed<'a> {
         let turned = if vertical || shown.contains(breaks_paragraph) { None } else { vectorcraft_text::logical_order(shown) };
         let Some((order, rtl)) = turned.filter(|(order, _)| order.len() == shown.chars().count()) else {
             let text = shown.to_string();
-            return Self { shown, codes, text, order: None, drawn_at: vec![], direction: None, in_place: true, mirrors: false };
+            return Self { shown, codes, text, order: None, drawn_at: vec![], direction: None, in_place: true, mirrors: false, forms: None };
         };
         let mut chars: Vec<char> = shown.chars().collect();
         let right_to_left = vectorcraft_text::set_right_to_left(shown, None);
@@ -73,7 +77,12 @@ impl<'a> Typed<'a> {
                 *at = place;
             }
         }
-        Self { shown, codes, text, order: Some(typed), drawn_at, direction, in_place, mirrors }
+        Self { shown, codes, text, order: Some(typed), drawn_at, direction, in_place, mirrors, forms: None }
+    }
+
+    /// The same text with `forms` as the forms of its signs ([`Self::forms`]).
+    pub fn with_forms(self, forms: &'a BTreeMap<u32, char>) -> Self {
+        Self { forms: Some(forms), ..self }
     }
 
     /// Return the characters in the order the codes are shown.
@@ -88,6 +97,15 @@ impl<'a> Typed<'a> {
         (0..shown.len()).map(move |i| {
             let at = self.order.as_ref().and_then(|order| order.get(i)).copied().unwrap_or(i);
             shown.get(at) == Some(&true)
+        })
+    }
+
+    /// The value of the code of each character, in typing order.
+    pub fn code_values(&self) -> impl Iterator<Item = Option<u32>> + '_ {
+        let shown: Vec<u32> = self.codes.iter().flat_map(|&(code, n)| std::iter::repeat_n(code, n)).collect();
+        (0..shown.len()).map(move |i| {
+            let at = self.order.as_ref().and_then(|order| order.get(i)).copied().unwrap_or(i);
+            shown.get(at).copied()
         })
     }
 
@@ -256,8 +274,9 @@ mod tests {
     #[test]
     fn a_codes_characters_keep_their_order() {
         // Lam and alef in one code, then beh.
-        let typed = Typed::of("\u{644}\u{627}\u{628}", &[(0, 2), (0, 1)], false);
+        let typed = Typed::of("\u{644}\u{627}\u{628}", &[(7, 2), (9, 1)], false);
         assert_eq!(typed.text, "\u{628}\u{644}\u{627}");
+        assert_eq!(typed.code_values().collect::<Vec<_>>(), [Some(9), Some(7), Some(7)]);
         assert_eq!(typed.as_typed(vec![1.0, 2.0, 3.0]), [3.0, 1.0, 2.0]);
         assert_eq!(typed.as_shown(vec![3.0, 1.0, 2.0]), [1.0, 2.0, 3.0]);
         // The lam is drawn at the ligature's right end, and the last letter of a Latin one is.

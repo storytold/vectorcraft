@@ -52,8 +52,8 @@ mod wanted;
 #[cfg(test)]
 pub(crate) use added::recently_added_of;
 pub use added::{RECENTLY_ADDED_WITHIN, RecentlyAdded};
-pub use alternates::GlyphAlternate;
 pub(crate) use alternates::listed;
+pub use alternates::{GlyphAlternate, is_symbol_font_name, symbol_sign_of};
 pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
