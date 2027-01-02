@@ -299,6 +299,8 @@ struct ShapeNumberGesture {
     displayed_arc_mode: Option<String>,
     tool: String,
     target: Option<(u64, u64, Vec<vectorcraft_doc::NodeId>)>,
+    /// The value the field had; `None` for a blank field and for shapes with different values.
+    start: Option<f64>,
     opening: Map<String, Value>,
     /// The tool's options as the field last wrote them ([`written_options`]), and `None` once another change has taken
     /// them over.
@@ -309,11 +311,17 @@ fn shape_target(app: &VectorcraftApp) -> Option<(u64, u64, Vec<vectorcraft_doc::
     app.session.active().map(|st| (st.uid, st.reverts, st.selection.objects.clone()))
 }
 
-/// Restores the tool options in field order. The radius writes the array with symmetry on, and the array writes the scalar.
-fn restore_tool_options(app: &mut VectorcraftApp, snapshot: &ShapeNumberGesture, keys: &[&str]) {
+/// The values that `options` has for `keys`.
+fn options_at(options: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter().filter_map(|key| options.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect()
+}
+
+/// Restores the active tool's `options` in field order. The radius writes the array with symmetry on, and the array writes
+/// the scalar.
+fn restore_tool_options(app: &mut VectorcraftApp, options: &Map<String, Value>, keys: &[&str]) {
     for key in keys {
-        if let Some(value) = snapshot.opening.get(*key)
-            && let Err(error) = app.run("tool.setOption", json!({"tool": snapshot.tool, "key": key, "value": value}))
+        if let Some(value) = options.get(*key)
+            && let Err(error) = app.run("tool.setOption", json!({"key": key, "value": value}))
         {
             app.status(error);
             break;
@@ -331,6 +339,12 @@ fn written_options(app: &VectorcraftApp) -> (u64, Value) {
 /// tool's options since.
 fn holds_gesture(app: &VectorcraftApp, snapshot: &ShapeNumberGesture) -> bool {
     snapshot.tool == app.session.tool_id() && snapshot.target == shape_target(app) && snapshot.latest == Some(written_options(app))
+}
+
+/// Whether `event` takes the field back to the value that the gesture of `snapshot` began with. An emptied field proposes
+/// that value until Enter or Escape.
+fn returns_to_start(snapshot: &ShapeNumberGesture, event: &EditEvent<Option<f64>>) -> bool {
+    matches!(event, EditEvent::Update { id, value, .. } if *id == snapshot.id && (value.is_none() || *value == snapshot.start))
 }
 
 /// Tracks the gesture's starting shape and restores the field's complete tool option group on cancel and when the field
@@ -364,7 +378,7 @@ fn shape_number_edits(
     let mut held = ctx.data(|data| data.get_temp::<ShapeNumberGesture>(key));
     for event in response.events.iter() {
         if fields.sets_tool
-            && let EditEvent::Begin { id, .. } = event
+            && let EditEvent::Begin { id, before, .. } = event
         {
             let (sets, latest) = written_options(app);
             held = Some(ShapeNumberGesture {
@@ -372,32 +386,41 @@ fn shape_number_edits(
                 displayed_arc_mode: fields.values["arcMode"].as_str().map(str::to_owned),
                 tool: app.session.tool_id().to_owned(),
                 target: shape_target(app),
-                opening: keys.iter().filter_map(|key| latest.get(*key).cloned().map(|value| ((*key).to_owned(), value))).collect(),
+                start: before.same().copied().flatten(),
+                opening: options_at(&latest, keys),
                 latest: Some((sets, latest)),
             });
         }
         // Another edit has made the value of a settled gesture an undo step, so the tool keeps it too.
         let settled = event.id().is_some_and(|id| app.settled_previews.contains(&id));
+        let returns = held.as_ref().is_some_and(|snapshot| returns_to_start(snapshot, event));
         let restore = match event {
             EditEvent::Cancel { id, before, reason, .. } if held.as_ref().is_some_and(|snapshot| snapshot.id == *id) => {
                 let restores = !settled && before.is_some() && !reason.document_moved() && *reason != CancelReason::Removed;
                 held.take().filter(|snapshot| restores && holds_gesture(app, snapshot))
             }
-            EditEvent::Update { id, value: None, .. } | EditEvent::Commit { id, after: None, .. } => {
+            EditEvent::Update { .. } if returns => held.clone().filter(|snapshot| !settled && holds_gesture(app, snapshot)),
+            EditEvent::Commit { id, after: None, .. } => {
                 held.clone().filter(|snapshot| !settled && snapshot.id == *id && holds_gesture(app, snapshot))
             }
             _ => None,
         };
-        // A blank update that restores nothing leaves the options to the change that was made outside the field.
-        let writes = restore.is_some() || matches!(event, EditEvent::Update { value: Some(_), .. });
+        // A return to the starting value that restores nothing leaves the options to the change that was made outside the
+        // field: what the preview of that value writes to them is put back.
+        let previews = matches!(event, EditEvent::Update { value: Some(_), .. });
+        let writes = restore.is_some() || (previews && !returns);
+        let options = match restore {
+            Some(snapshot) => Some(snapshot.opening),
+            None => (previews && returns && !settled).then(|| options_at(&app.session.tool_options(), keys)),
+        };
         let gesture = held.as_ref().filter(|snapshot| event.id() == Some(snapshot.id));
         if !matches!(event, EditEvent::Cancel { .. }) {
             edits::apply_number_event(app, event, &mut |app, value, phase| apply(app, value, phase, gesture));
         } else if !edits::discard_unowned_cancel(app, event) {
             edits::apply_event(app, event, &EditPath::Preview, &mut |_, _, _| {});
         }
-        if let Some(snapshot) = restore {
-            restore_tool_options(app, &snapshot, keys);
+        if let Some(options) = options {
+            restore_tool_options(app, &options, keys);
         }
         match event {
             EditEvent::Update { id, .. } => {

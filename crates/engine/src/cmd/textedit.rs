@@ -3165,7 +3165,7 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
             super::globaledit::follow_history(st);
             st.revision += 1;
             st.rollbacks += 1;
-            st.steps_taken_back += 1;
+            st.note_step_taken_back();
             return Ok(json!({"removed": true}));
         }
     }
