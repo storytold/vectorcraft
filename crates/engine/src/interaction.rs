@@ -781,6 +781,8 @@ pub struct UndoScope {
     /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
     /// group the scope opened from a later one ([`UndoGroup::id`]).
     pub(crate) id: Arc<()>,
+    /// The document's content when the scope began.
+    pub(crate) start: Arc<Document>,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
     /// The character settings for new type when the scope began, which canceling it puts back.

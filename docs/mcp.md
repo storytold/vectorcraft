@@ -17503,7 +17503,8 @@ none): arrows (`Arrow`, `NotchedArrow`, `LineArrow`, `Barbed`, `Concave`, `Doubl
 `Diamond`, `Hexagon`, `Star`, the `…Open` rings…) and marks (`Bar`, `DoubleBar`, `DotOnBar`, `Slash`, `DoubleSlash`,
 `Bracket`, `Fork`, `Cross`, `Plus`). Each head fits a box about four times its weight long and wide. A head's weight
 is the stroke weight scaled by `arrowScale`, at least 0.25 pt. `stroke.setAdvanced {arrowScale: [start, end]}` sets
-the scales in percent, and with `null` for an end each stroke keeps its own there; the Stroke panel shows a Scale field
+the scales in percent, and with `null` for an end each stroke keeps its own there. `null` for both ends is an error
+when the command has no other change to make. The Stroke panel shows a Scale field
 blank while the selected strokes differ in it. `LineArrow` has two arms of the head's weight (the
 line's weight at 100 % for lines of 0.25 pt or more) at right angles and spreads twice as wide. `NotchedArrow` is
 slender (2.4 weights across at its barbs), its sides bend in halfway back, and it has a V-shaped notch in its back.

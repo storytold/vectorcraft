@@ -581,6 +581,7 @@ impl Session {
         let new_type = NewTypeStart::of(self.active()?, self.held_interaction.as_deref());
         let st = self.active_mut()?;
         let uid = st.uid;
+        let start = st.doc.clone();
         let color_mode_paints = st
             .undo_group
             .as_ref()
@@ -639,6 +640,7 @@ impl Session {
         Some(UndoScope {
             uid,
             id,
+            start,
             outer_scopes,
             new_type,
             appearance_item,
@@ -706,9 +708,13 @@ impl Session {
     /// Puts the document of `scope` back as it was when the scope began, for an edit that goes on from there, such as a
     /// number field cleared while it is typed in. While the scope gave out no node ID, the IDs still name the objects they
     /// named, so [`crate::DocState::history_restores`] stays the same, and so does [`crate::DocState::selections`] when
-    /// the selection does. Returns false when the scope cannot be taken back ([`Session::replay_paint_scope`]); it then
-    /// stays open with its edits.
+    /// the selection does. Returns false when the scope cannot be taken back ([`Session::replay_paint_scope`]), or when no
+    /// undo step leads back to where it began, such as after an edit in an interaction that was open before the scope. It
+    /// then stays open with its edits.
     pub fn take_back_undo_scope(&mut self, scope: UndoScope) -> bool {
+        if !self.leads_back_to_scope_start(&scope) {
+            return false;
+        }
         let uid = scope.uid;
         let before = self.document_mut(uid).map(|st| (st.history_restores, st.selections, st.selection.clone(), st.doc.peek_next_id()));
         if !self.replay_paint_scope(scope, &[], |_, _, _| true) {
@@ -723,6 +729,19 @@ impl Session {
             }
         }
         true
+    }
+
+    /// Whether canceling `scope` leaves its document as it was when the scope began: the newest undo step is the one that
+    /// the cancel takes back and it leads there, or the document is there already.
+    fn leads_back_to_scope_start(&self, scope: &UndoScope) -> bool {
+        let Some(st) = self.docs.iter().find(|st| st.uid == scope.uid) else { return true };
+        let at_start = |doc: &Arc<Document>| Arc::ptr_eq(doc, &scope.start) || doc.is_back_at(&scope.start);
+        let step = st.undo_group.as_ref().filter(|group| group.has_undo_step(&st.history)).and_then(|group| group.first.as_ref());
+        let taken_back = step.is_some_and(|first| match &scope.joined {
+            Some((_, _, Some(joined))) => Arc::ptr_eq(first, joined),
+            _ => at_start(first),
+        });
+        taken_back || at_start(&st.doc)
     }
 
     /// Whether the undo group `scope` opened has a step to drop and nothing it could change differs from its start.

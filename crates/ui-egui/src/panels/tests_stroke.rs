@@ -116,17 +116,22 @@ fn a_number_typed_in_a_stroke_field_is_one_undo_step() {
     }
 }
 
+/// The Stroke panel with nothing selected, where new art's stroke has a start arrowhead and dashes.
+fn new_art_panel() -> Panel {
+    let (mut app, ..) = two_lines();
+    run(&mut app, "select.none", json!({}));
+    let head = serde_json::to_value(&vectorcraft_doc::Arrowhead::ALL[0]).unwrap();
+    run(&mut app, "stroke.set", json!({"dash": [12, 12], "startArrow": head}));
+    Panel::new(app, stroke::show)
+}
+
 /// Escape in a number field takes the typed number back from new art's stroke. An option that a command sets on that
 /// stroke while the number is typed stays.
 #[test]
 fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
     for (name, read) in NUMBER_FIELDS {
-        let (mut app, ..) = two_lines();
-        run(&mut app, "select.none", json!({}));
-        let head = serde_json::to_value(&vectorcraft_doc::Arrowhead::ALL[0]).unwrap();
-        run(&mut app, "stroke.set", json!({"dash": [12, 12], "startArrow": head}));
-        let before = app.session.new_art_stroke();
-        let mut p = Panel::new(app, stroke::show);
+        let mut p = new_art_panel();
+        let before = p.app().session.new_art_stroke();
         p.click_role(name, Role::SPIN_BUTTON);
         p.key(Key::A, Modifiers::COMMAND);
         p.type_text("25");
@@ -136,6 +141,59 @@ fn escape_in_a_stroke_field_keeps_an_option_set_on_new_art_meanwhile() {
         let after = p.app().session.new_art_stroke();
         assert_eq!(read(&after), read(&before), "{name}: Escape");
         assert_ne!(after.cap, before.cap, "{name}: the cap set while the number was typed");
+    }
+}
+
+/// A command that changes another option of new art's stroke, or the fill of new art, leaves the number that is being
+/// typed in a field. The next digit goes after it, and Enter keeps the number and the command's change.
+#[test]
+fn typing_in_a_stroke_field_goes_on_after_a_command_changes_something_else_of_new_art() {
+    let changes = [("stroke.set", json!({"cap": "round"})), ("paint.setFill", json!({"color": "#ff0000"}))];
+    for (name, read) in NUMBER_FIELDS {
+        for (command, params) in &changes {
+            let mut p = new_art_panel();
+            let other = |p: &Panel| {
+                let app = p.app();
+                (app.session.new_art_stroke().cap, app.session.paint.fill.clone())
+            };
+            let before = other(&p);
+            p.click_role(name, Role::SPIN_BUTTON);
+            p.key(Key::A, Modifiers::COMMAND);
+            p.type_text("2");
+            p.app().run(command, params.clone()).unwrap();
+            let changed = other(&p);
+            assert_ne!(changed, before, "{name}: {command}");
+            p.frame();
+            p.type_text("5");
+            assert_eq!(read(&p.app().session.new_art_stroke()), Some(25.0), "{name}: typed on after {command}");
+            p.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(read(&p.app().session.new_art_stroke()), Some(25.0), "{name}: entered after {command}");
+            assert_eq!(other(&p), changed, "{name}: {command} stays");
+        }
+    }
+}
+
+/// A command that sets the option a number is being typed for ends the typing. The field then has the command's number,
+/// and the next digit replaces it.
+#[test]
+fn a_command_that_sets_the_option_typed_in_a_stroke_field_ends_the_typing() {
+    let commands = [
+        ("stroke.setAdvanced", json!({"arrowScale": [7, 100]})),
+        ("stroke.set", json!({"miterLimit": 7})),
+        ("stroke.set", json!({"dash": [7, 12]})),
+        ("stroke.set", json!({"dashOffset": 7})),
+    ];
+    for ((name, read), (command, params)) in NUMBER_FIELDS.into_iter().zip(commands) {
+        let mut p = new_art_panel();
+        p.click_role(name, Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("2");
+        p.app().run(command, params).unwrap();
+        p.frame();
+        assert_eq!(read(&p.app().session.new_art_stroke()), Some(7.0), "{name}: the command's number");
+        p.type_text("9");
+        p.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(read(&p.app().session.new_art_stroke()), Some(9.0), "{name}: typed afterward");
     }
 }
 

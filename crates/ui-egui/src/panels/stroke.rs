@@ -306,6 +306,11 @@ pub(crate) struct ControlGesture {
 }
 
 /// The top stroke of the new-art template `p` holds, in use or not.
+fn template_stroke(p: &PaintDefaults) -> Option<&StrokeLayer> {
+    p.appearance.as_ref().and_then(Appearance::stroke)
+}
+
+/// [`template_stroke`] to change.
 fn template_stroke_mut(p: &mut PaintDefaults) -> Option<&mut StrokeLayer> {
     p.appearance.as_mut().and_then(Appearance::stroke_mut)
 }
@@ -314,7 +319,7 @@ fn template_stroke_mut(p: &mut PaintDefaults) -> Option<&mut StrokeLayer> {
 /// holds too.
 fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
     let mut a = PaintDefaults { fill: b.fill.clone(), stroke: b.stroke.clone(), places: b.places, stroke_width: b.stroke_width, ..a.clone() };
-    if let (Some(st), Some(other)) = (template_stroke_mut(&mut a), b.appearance.as_ref().and_then(Appearance::stroke)) {
+    if let (Some(st), Some(other)) = (template_stroke_mut(&mut a), template_stroke(b)) {
         st.width = other.width;
     }
     a == *b
@@ -349,20 +354,45 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &ControlGesture) {
         }
         return;
     }
-    fn stroke(p: &PaintDefaults) -> Option<&StrokeLayer> {
-        p.appearance.as_ref().and_then(Appearance::stroke)
-    }
     // A template without a stroke from before gives a new stroke's option.
-    let old = stroke(before).filter(|_| !replaced).cloned().unwrap_or_else(|| StrokeLayer::new(Paint::None, 1.0));
-    let (Some(last), Some(st)) = (stroke(applied), template_stroke_mut(paint)) else { return };
+    let old = template_stroke(before).filter(|_| !replaced).cloned().unwrap_or_else(|| StrokeLayer::new(Paint::None, 1.0));
+    let (Some(last), Some(st)) = (template_stroke(applied), template_stroke_mut(paint)) else { return };
+    if !same_option(gesture.control, st, last) {
+        return;
+    }
     match gesture.control {
-        "profile" if st.profile == last.profile => st.profile = old.profile,
-        "startArrow" if st.start_arrow == last.start_arrow => st.start_arrow = old.start_arrow,
-        "endArrow" if st.end_arrow == last.end_arrow => st.end_arrow = old.end_arrow,
-        "arrowScale" if st.arrow_scale == last.arrow_scale => st.arrow_scale = old.arrow_scale,
-        "miterLimit" if st.miter_limit == last.miter_limit => st.miter_limit = old.miter_limit,
-        "dash" if st.dash == last.dash => st.dash = old.dash,
+        "profile" => st.profile = old.profile,
+        "startArrow" => st.start_arrow = old.start_arrow,
+        "endArrow" => st.end_arrow = old.end_arrow,
+        "arrowScale" => st.arrow_scale = old.arrow_scale,
+        "miterLimit" => st.miter_limit = old.miter_limit,
+        "dash" => st.dash = old.dash,
         _ => {}
+    }
+}
+
+/// Whether `a` and `b` have the same value of the stroke option `control` ([`ControlGesture::control`]).
+fn same_option(control: &str, a: &StrokeLayer, b: &StrokeLayer) -> bool {
+    match control {
+        "profile" => a.profile == b.profile,
+        "startArrow" => a.start_arrow == b.start_arrow,
+        "endArrow" => a.end_arrow == b.end_arrow,
+        "arrowScale" => a.arrow_scale == b.arrow_scale,
+        "miterLimit" => a.miter_limit == b.miter_limit,
+        "dash" => a.dash == b.dash,
+        _ => false,
+    }
+}
+
+/// Whether a gesture of one of `controls` runs and new art's stroke still has the value that the gesture left in the
+/// option it edits. Something else can have changed the other new-art defaults since.
+fn own_option_stays(app: &VectorcraftApp, controls: &[&str]) -> bool {
+    let Some(gesture) = app.ui.stroke_panel.control_gesture.as_ref().filter(|gesture| controls.contains(&gesture.control)) else { return false };
+    let left = gesture.applied.as_ref().unwrap_or(&gesture.before);
+    match (template_stroke(left), template_stroke(&app.session.paint)) {
+        (Some(left), Some(now)) => same_option(gesture.control, left, now),
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -766,7 +796,7 @@ fn weight_row(
     place: WeightPlace,
 ) -> Inner<Response, NumberOutput> {
     let mut gesture = app.ui.stroke_panel.weight_gesture(place).clone();
-    let target = gesture_target(&mut gesture, edit_target(app, ui.ctx()));
+    let target = gesture_target(&mut gesture, edit_target(app, ui.ctx()), false);
     let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, &target).show(ui));
     if let Some(out) = &field.inner
         && !out.edit.events.is_empty()
@@ -852,9 +882,14 @@ pub(crate) fn miter_limit_override(lang: crate::i18n::Lang) -> Option<&'static s
     (translated != "Miter Limit" && crate::i18n::tr_id(lang, MITER_LIMIT.id, MITER_LIMIT.english) == MITER_LIMIT.english).then_some(translated)
 }
 
-/// Keeps a group's starting key while its own gesture runs in the same targeting state.
-fn gesture_target(gesture: &mut FieldGesture, target: EditTarget) -> EditTarget {
-    let changed = gesture.held.as_ref().is_some_and(|(_, produced)| produced != &target);
+/// Keeps a group's starting key while its own gesture runs in the same targeting state. With `option_stays`
+/// ([`own_option_stays`]), a change of nothing but the new-art defaults keeps it too.
+fn gesture_target(gesture: &mut FieldGesture, target: EditTarget, option_stays: bool) -> EditTarget {
+    let only_new_art = |produced: &EditTarget| match (produced, &target) {
+        (Some(produced), Some(target)) => *produced == Target { new_art: produced.new_art, ..target.clone() },
+        _ => false,
+    };
+    let changed = gesture.held.as_ref().is_some_and(|(_, produced)| *produced != target && !(option_stays && only_new_art(produced)));
     if changed {
         gesture.held = None;
         gesture.serial = gesture.serial.wrapping_add(1);
@@ -902,7 +937,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let style = style_of(st.as_ref());
     let mut gesture = app.ui.stroke_panel.editor_gesture.clone();
-    let editor_target = gesture_target(&mut gesture, target.clone());
+    let editor_target = gesture_target(&mut gesture, target.clone(), own_option_stays(app, &["miterLimit", "dash"]));
     let editor = StrokeEditor::new(tl!("Stroke"), Bind::given(style.clone()))
         .sections(StrokeSections::PANEL | StrokeSections::DASH_ALIGN)
         .closed(mixed.can_align)
@@ -946,7 +981,7 @@ fn typed_scales(ends: [Mixed<Option<f64>>; 2]) -> Option<[Option<f64>; 2]> {
 /// scale gestures.
 fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, differs: (bool, bool), target: EditTarget) {
     let mut gesture = app.ui.stroke_panel.scale_gesture.clone();
-    let scale_target = gesture_target(&mut gesture, target.clone());
+    let scale_target = gesture_target(&mut gesture, target.clone(), own_option_stays(app, &["arrowScale"]));
     let mut updated = false;
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
@@ -1692,14 +1727,14 @@ mod tests {
         let (mut app, _) = profiled_line(None);
         let ctx = egui::Context::default();
         let mut gesture = FieldGesture::default();
-        let start = gesture_target(&mut gesture, edit_target(&app, &ctx));
+        let start = gesture_target(&mut gesture, edit_target(&app, &ctx), false);
         app.run("stroke.set", json!({"weight": 7.0})).unwrap();
         let produced = edit_target(&app, &ctx);
         let events = craft::behavior::EditEvents::from(EditEvent::commit(GestureId::new(1), Mixed::Same(6.0), 7.0));
         remember_weight_target(&mut gesture, &start, &events, produced.clone());
-        assert_eq!(gesture_target(&mut gesture, produced), start);
+        assert_eq!(gesture_target(&mut gesture, produced, false), start);
         app.run("stroke.set", json!({"weight": 8.0})).unwrap();
-        assert_ne!(gesture_target(&mut gesture, edit_target(&app, &ctx)), start);
+        assert_ne!(gesture_target(&mut gesture, edit_target(&app, &ctx), false), start);
         assert!(gesture.held.is_none());
     }
 
@@ -1752,18 +1787,19 @@ mod tests {
         let fresh = edit_target(&app, &ctx);
         assert_ne!(shown(&fresh), shown(&start), "the gesture's own edit changes the stroke's target");
         remember_gesture(&mut gesture, &start, &craft::behavior::EditEvents::<f64>::new(), fresh.clone());
-        let held = gesture_target(&mut gesture, fresh.clone());
+        let held = gesture_target(&mut gesture, fresh.clone(), false);
         assert_eq!(shown(&held), shown(&start), "the running gesture keeps its starting target");
 
         remember_gesture(&mut gesture, &held, &event(EditEvent::commit(id, Mixed::Same(10.0), 22.0)), fresh.clone());
         let fresh = edit_target(&app, &ctx);
-        assert_eq!(shown(&gesture_target(&mut gesture, fresh)), shown(&edit_target(&app, &ctx)), "a commit ends it");
+        assert_eq!(shown(&gesture_target(&mut gesture, fresh, false)), shown(&edit_target(&app, &ctx)), "a commit ends it");
 
         let start = edit_target(&app, &ctx);
         remember_gesture(&mut gesture, &start, &event(EditEvent::begin(id, Mixed::Same(22.0), std::sync::Arc::from("Miter"), None)), start.clone());
         app.run("select.set", json!({"ids": [other["id"]]})).unwrap();
         let fresh = edit_target(&app, &ctx);
-        let now = gesture_target(&mut gesture, fresh);
+        // Another selection ends a running gesture even when the option it edits is unchanged.
+        let now = gesture_target(&mut gesture, fresh, true);
         assert_ne!(shown(&now), shown(&start), "another selection ends the held target");
         assert!(gesture.held.is_none());
     }
