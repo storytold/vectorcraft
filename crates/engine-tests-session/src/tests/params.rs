@@ -2709,7 +2709,12 @@ fn paint_defaults_refuse_null_targets_before_changing_state() {
                 assert_eq!(s.doc().unwrap().history.undo.len(), undo);
                 s.replay(command, &params).unwrap();
                 assert_ne!(s.paint, paint);
-                assert!(s.doc().unwrap().doc == before);
+                // A saved step changes only the defaults when it says so, and the selection otherwise.
+                let (mut painted, _) = square();
+                painted.execute(command, &json!({"color": "#123456"})).unwrap();
+                assert!(painted.doc().unwrap().doc != before, "{command} paints the selection");
+                let expected = if defaults_only { &before } else { &painted.doc().unwrap().doc };
+                assert!(s.doc().unwrap().doc == *expected, "{command} {params}");
             }
         }
     }

@@ -37,9 +37,9 @@ fn script_of(c: char) -> Option<usize> {
 fn is_usual(c: char) -> bool {
     matches!(
         u32::from(c),
-        // Latin: English and the languages of Europe. Greek: modern. Cyrillic: Russian, Ukrainian, Belarusian, Bulgarian
-        // and the je of Serbian.
-        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x24F | 0x386..=0x3CE | 0x401 | 0x406..=0x408 | 0x410..=0x44F | 0x451 | 0x456..=0x458
+        // Latin: English and the languages of Europe, with the comma letters of Romanian. Greek: modern. Cyrillic:
+        // Russian, Ukrainian, Belarusian, Bulgarian and the je of Serbian.
+        0x41..=0x5A | 0x61..=0x7A | 0xC0..=0x17F | 0x218..=0x21B | 0x386..=0x3CE | 0x401 | 0x406..=0x408 | 0x410..=0x44F | 0x451 | 0x456..=0x458
     )
 }
 

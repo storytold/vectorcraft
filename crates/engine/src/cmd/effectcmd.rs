@@ -4096,6 +4096,10 @@ fn expanded_effects(
             return Some(dots);
         }
         recolors |= effects::addons::halftone::recolors_without_dots(d, &n);
+        // A halftone that makes no dots draws nothing of its own, so the shaded faces expand without it.
+        if effects::has_vector_bevel(&n) || effects::has_solid(&n) || effects::has_revolve(&n) {
+            n.appearance.effects.retain(|e| e.id != effects::addons::halftone::HALFTONE);
+        }
     }
     // The object inside crop marks keeps its adjustments for the dots that are made of it.
     if effects::has_adjustment(&n) && !recolors && !(halftoned && marked) {
