@@ -1419,7 +1419,8 @@ fn a_tab_between_two_sizes_keeps_the_line_whole() {
 
 /// Words with a tab between them open as one type object, with and without tags: where the tab is narrower
 /// than the space of the font, in wide type, in narrow type, in type that tracking closes up and in a type
-/// object that is stretched, and where it is wider than three ems until the type object is condensed.
+/// object that is stretched or has almost no width, and where it is wider than three ems until tracking
+/// closes the type up or the type object is condensed.
 #[test]
 fn a_tab_keeps_a_line_of_wide_or_narrow_type_whole() {
     for (h_scale, tracking, past, stretch) in [
@@ -1428,6 +1429,8 @@ fn a_tab_keeps_a_line_of_wide_or_narrow_type_whole() {
         (50.0, 0.0, 2.0, 1.0),
         (100.0, -100.0, 1.0, 1.0),
         (100.0, 0.0, 5.0, 3.0),
+        (100.0, 0.0, 1.0, 0.004),
+        (100.0, -100.0, 21.0, 3.0),
         (100.0, 0.0, 80.0, 0.3),
     ] {
         let case = format!("{h_scale}%, tracking {tracking}, {past} points, stretched {stretch} times");

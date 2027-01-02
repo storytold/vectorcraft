@@ -1483,20 +1483,22 @@ struct SpacePlace {
     gap: f64,
     /// Whether it is to the left of the glyph it follows, as in right-to-left type.
     left: bool,
+    /// How much wider than it is high the em of the glyph it follows is drawn ([`stretch_along`]).
+    stretch: f64,
 }
 
-/// The least width of a space that is narrowed to the gap it is in, as a part of its own width. It starts
-/// over the word before it where the gap is narrower still.
+/// The least width of a space that is narrowed to the gap it is in, as a part of the height of the em. It
+/// starts over the word before it where the gap is narrower still. A space that is no wider keeps its width.
 const NARROWEST_SPACE: f64 = 0.1;
 
 /// The glyphs of `layout`, the type `t`, after which a tagged paragraph has a space, and where that is.
 /// `glyphs`, by run, are in the order of their characters. A space goes where a line or paragraph break or
 /// a tab sets two words apart and neither has a space of its own there, after the last word when such a
 /// character follows it, and after a list marker. The space is on the baseline before text less than three
-/// ems (of that text or of the first glyph of the line, whichever is larger) away, as `t` is placed: an
-/// import keeps type so far apart on one line. At the end of a line, and before text further away, it is
-/// above the line: readers that go by position take a space at the end of a line's baseline for one where
-/// the line wraps.
+/// ems (of that text or of the first glyph of the line, whichever is larger) away, as `t` is placed and
+/// without the tracking: an import keeps type so far apart on one line. At the end of a line, and before
+/// text further away, it is above the line: readers that go by position take a space at the end of a line's
+/// baseline for one where the line wraps.
 fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, t: &TextObject) -> HashMap<usize, SpacePlace> {
     let text = t.plain_text();
     let db = vectorcraft_text::FontDb::global();
@@ -1524,16 +1526,18 @@ fn word_spaces(layout: &TextLayout, glyphs: &RunGlyphs, t: &TextObject) -> HashM
         let first = first_of_line.get(&g.line).copied().filter(|_| g.len > 0).unwrap_or(g);
         // The next word is to the right of a right-to-left letter that stands alone in left-to-right type.
         let left = g.rtl && on_line.is_none_or(|next| is_left_of(next, g));
-        let near = on_line.map(|next| {
-            let between = if left { next.advance } else { g.advance };
+        let near = on_line.and_then(|next| {
+            let between = if left { next } else { g };
             let apart = next.origin - g.origin;
-            (apart.hypot() - between, size(first).max(size(next)) * 3.0 / stretch_along(t.xf, apart))
+            let limit = size(first).max(size(next)) * 3.0 / stretch_along(t.xf, apart);
+            (apart.hypot() - between.width < limit).then(|| (apart.hypot() - between.advance).max(0.0))
         });
-        let place = match near.filter(|(gap, limit)| gap < limit) {
-            Some((gap, _)) => SpacePlace { raise: 0.0, gap: gap.max(0.0), left },
-            None => SpacePlace { raise: largest.get(&g.line).copied().unwrap_or_default(), gap: f64::INFINITY, left },
+        let (raise, gap) = match near {
+            Some(gap) => (0.0, gap),
+            None => (largest.get(&g.line).copied().unwrap_or_default(), f64::INFINITY),
         };
-        spaces.insert(gi, place);
+        let stretch = stretch_along(t.xf * g.xf, craft_geom::Vec2::new(1.0, 0.0));
+        spaces.insert(gi, SpacePlace { raise, gap, left, stretch });
     };
     for (i, &(gi, g)) in shown.iter().enumerate() {
         let next = shown.get(i + 1).map(|&(_, next)| next);
@@ -1594,7 +1598,7 @@ fn word_space(font: krilla::text::Font, g: &PositionedGlyph, upem: f64, at: Spac
     // Glyph space is stretched along the line by the horizontal scale.
     let [a, b, c, d, ..] = g.xf.as_coeffs();
     let gap = at.gap * c.hypot(d) / a.hypot(b);
-    let narrowed = full.min(gap.max(full * NARROWEST_SPACE));
+    let narrowed = full.min(gap.max(group.size * NARROWEST_SPACE / at.stretch));
     // Upright glyphs of vertical type follow each other down the column.
     let (place, width) = match (g.upright, at.left) {
         (true, _) => ((at.raise, group.size), full),
@@ -1602,7 +1606,7 @@ fn word_space(font: krilla::text::Font, g: &PositionedGlyph, upem: f64, at: Spac
         _ => ((advance + gap.min(narrowed) - narrowed, -at.raise), narrowed),
     };
     group.frame *= Affine::translate(place);
-    if width < full {
+    if width > 0.0 && width < full {
         group.frame *= Affine::scale_non_uniform(width / full, 1.0);
     }
     let end = text.len().checked_sub(BREAK_HYPHENS.len())?;
