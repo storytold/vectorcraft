@@ -1,12 +1,16 @@
 //! The preferences file: `config.toml` in the settings folder, held by craft-settings' store.
 //! The UI state is the one saved section; the engine preferences ride in `UiState::engine_prefs`.
 
+use std::collections::HashSet;
+
 use craft::settings::{MergeRule, SectionError, Settings};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use vectorcraft_engine::cmd::newdoc::RECENT as RECENT_DOCUMENTS;
 use vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS;
+use vectorcraft_tools::distort::perspective::define::folded_name;
 
 use crate::panels::actions::{effect_values, prefs};
 use crate::{UiState, VectorcraftApp};
@@ -30,13 +34,113 @@ impl Settings for AppSettings {
 
     /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
     /// So are the last Export for Screens and the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
+    /// What is kept for one workspace (its layout, its bars) is one choice as well.
+    ///
+    /// A list of things the user saved merges entry by entry and a list of recent things keeps what both windows used.
+    /// A list that is one arrangement (the order of the width profiles, the groups of a toolbar) is replaced whole. So
+    /// are the toolbars made with New Toolbar: they belong to the current workspace, and its layout names them by number.
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
             ["ui", "export_as_last"] | ["ui", "engine_prefs", "lastScreenExport"] => MergeRule::Whole,
+            ["ui", "workspaces", "records" | "edited", _] | ["ui", "workspaces", "set", "edited" | "overrides", _] => MergeRule::Whole,
             [key] if CONFINED_FOLDERS.contains(key) => MergeRule::Whole,
+            ["ui", "engine_prefs", key] => PREFERENCE_LISTS.iter().find(|(list, _)| list == key).map_or(MergeRule::ByKey, |(_, rule)| *rule),
+            ["ui", ACTION_SETS] | ["ui", "shortcut_sets", "sets"] => BY_NAME,
+            ["ui", "workspaces", "set", "saved"] => MergeRule::Entries {
+                key: |v| {
+                    let workspace = v.as_inline_table()?;
+                    Some(format!("{}\n{}", workspace.get("id")?.as_str()?, folded_name(workspace.get("name")?.as_str()?)))
+                },
+            },
+            ["ui", "workspaces", "edit_order"] | ["ui", "favorite_fonts"] => MergeRule::Entries { key: |v| v.as_str().map(str::to_owned) },
+            ["ui", "library_panels"] => MergeRule::Entries { key: |v| Some(values_of(&json_of(v), &["kind", "id"])) },
+            ["ui", "recent_files"] => MergeRule::Recent { cap: crate::io::MAX_RECENT_FILES, key: |v| v.as_str().map(str::to_owned) },
+            ["ui", "recent_fonts"] => MergeRule::Recent { cap: crate::MAX_RECENT_FONTS, key: |v| v.as_str().map(str::to_ascii_lowercase) },
+            ["ui", "recent_commands"] => MergeRule::Recent { cap: RECENT_COMMANDS, key: |v| Some(recent_key(&json_of(v), "id", "params")) },
+            ["ui", "glyphs_panel", "recent"] => MergeRule::Recent { cap: RECENT_GLYPHS, key: |v| Some(recent_key(&json_of(v), "glyph", "font")) },
             _ => MergeRule::ByKey,
         }
     }
+}
+
+/// How many commands [`UiState::recent_commands`] keeps (`CommandPalette::remember`).
+const RECENT_COMMANDS: usize = 20;
+
+/// How many glyphs the Glyphs panel's Recently Used keeps.
+const RECENT_GLYPHS: usize = 25;
+
+/// Entries told apart by their names as they are typed.
+const BY_NAME: MergeRule =
+    MergeRule::Entries { key: |v| Some(v.as_inline_table().and_then(|entry| entry.get("name")?.as_str()).unwrap_or_default().trim().to_owned()) };
+
+/// Entries whose names are the same when they differ only in the case of the letters A to Z.
+const BY_NAME_ASCII_CASE: MergeRule = MergeRule::Entries {
+    key: |v| Some(v.as_inline_table().and_then(|entry| entry.get("name")?.as_str()).unwrap_or_default().trim().to_ascii_lowercase()),
+};
+
+/// Entries whose names are the same when they differ only in the case of any letter.
+const BY_NAME_ANY_CASE: MergeRule =
+    MergeRule::Entries { key: |v| Some(folded_name(v.as_inline_table().and_then(|entry| entry.get("name")?.as_str()).unwrap_or_default().trim())) };
+
+/// The lists of the engine preferences that merge entry by entry, by their saved keys. Each compares names as the
+/// commands that look its entries up do. The preferences omit such a list while it is empty and the file has it
+/// empty, so that a window that removed the last entry is seen to have removed that entry alone.
+const PREFERENCE_LISTS: &[(&str, MergeRule)] = &[
+    ("flattenerPresets", BY_NAME_ASCII_CASE),
+    ("tracePresets", BY_NAME_ASCII_CASE),
+    ("gradientPresets", BY_NAME_ASCII_CASE),
+    ("colorThemes", BY_NAME_ASCII_CASE),
+    ("newDocPresets", BY_NAME_ASCII_CASE),
+    ("pdfPresets", BY_NAME_ASCII_CASE),
+    ("webExportPresets", BY_NAME_ASCII_CASE),
+    ("printPresets", BY_NAME_ASCII_CASE),
+    ("widthProfiles", BY_NAME_ANY_CASE),
+    ("perspectivePresets", BY_NAME_ANY_CASE),
+    ("guideGridPresets", BY_NAME_ANY_CASE),
+    ("screenExportPresets", BY_NAME),
+    ("importMatches", MergeRule::Entries { key: |v| Some(values_of(&json_of(v), &["kind", "name"])) }),
+    // A size used again with another bleed is another entry here, so that the newer one is saved.
+    (RECENT_SIZES, MergeRule::Recent { cap: RECENT_DOCUMENTS, key: |v| Some(json_of(v).to_string()) }),
+];
+
+/// The saved key of the document sizes that New Document lists as Recent, in the engine preferences.
+const RECENT_SIZES: &str = "recentNewDocs";
+
+/// Keeps the first entry of each size in the saved `recent` documents, as New Document keeps one: two windows can have
+/// used a size with different settings.
+fn keep_one_of_each_size(recent: &mut Vec<Value>) {
+    let mut seen = HashSet::new();
+    recent.retain(|entry| seen.insert(values_of(entry, &["width", "height", "units", "canvas"])));
+}
+
+/// A saved value as JSON.
+fn json_of<V, E>(value: &V) -> Value
+where
+    V: Clone + IntoDeserializer<'static, E>,
+    E: serde::de::Error,
+{
+    Value::deserialize(value.clone().into_deserializer()).unwrap_or_default()
+}
+
+/// The values `entry` has under `keys`, as one text. A missing one counts as null.
+fn values_of(entry: &Value, keys: &[&str]) -> String {
+    Value::from_iter(keys.iter().map(|key| entry.get(key).cloned().unwrap_or_default())).to_string()
+}
+
+/// What a recent command or glyph is told apart by: its `name` and its `detail`. Older files hold the name alone as text.
+fn recent_key(entry: &Value, name: &str, detail: &str) -> String {
+    match entry {
+        Value::String(text) => values_of(&json!({ name: text }), &[name, detail]),
+        _ => values_of(entry, &[name, detail]),
+    }
+}
+
+/// The saved key of [`vectorcraft_engine::Prefs::defaults_version`], in the engine preferences and beside the UI state.
+const DEFAULTS_VERSION: &str = "defaultsVersion";
+
+/// The version that `saved` holds, if it is one.
+fn version_of(saved: &Value) -> Option<u32> {
+    saved.as_u64().and_then(|version| u32::try_from(version).ok())
 }
 
 /// Reads an old `ui.json` (VectorCraft's or DrawCraft's): older layouts converted, what this version
@@ -197,7 +301,9 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
 /// removed ([`keeps`]). The Scribble angles and Pucker & Bloat amounts in the steps are
 /// converted as in an action set file ([`effect_values`]). The records of who chose a folder ([`CONFINED_FOLDERS`])
 /// are kept beside the UI state: a version that doesn't know them leaves them in the file when it saves, and would
-/// remove them from the engine preferences.
+/// remove them from the engine preferences. For the same reason the version of the defaults ([`DEFAULTS_VERSION`]) is
+/// there too, and also stays in the engine preferences, where other versions read it. Every list in
+/// [`PREFERENCE_LISTS`] is written, also an empty one.
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
@@ -217,13 +323,19 @@ impl Serialize for AppSettings {
             for key in CONFINED_FOLDERS {
                 records.extend(prefs.remove(key).map(|record| (key.to_string(), record)));
             }
+            records.extend(prefs.get(DEFAULTS_VERSION).and_then(version_of).map(|version| (DEFAULTS_VERSION.to_string(), json!(version))));
+            for (list, _) in PREFERENCE_LISTS {
+                prefs.entry(*list).or_insert_with(|| json!([]));
+            }
         }
         Saved { ui, records }.serialize(s)
     }
 }
 
 /// Reads what [`AppSettings`] saves: the records of who chose a folder ([`CONFINED_FOLDERS`]) go back
-/// into the engine preferences. The action sets are read apart from the UI state, for [`AppSettings::unread_actions`].
+/// into the engine preferences, and so does the version of the defaults when theirs is missing or lower. The empty
+/// lists of [`PREFERENCE_LISTS`] are left out, as the engine preferences leave them out, and each recent document size
+/// is there once. The action sets are read apart from the UI state, for [`AppSettings::unread_actions`].
 impl<'de> Deserialize<'de> for AppSettings {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Default, Deserialize)]
@@ -234,8 +346,10 @@ impl<'de> Deserialize<'de> for AppSettings {
             fonts: Option<Value>,
             #[serde(rename = "pluginsFolderConfined")]
             plugins: Option<Value>,
+            #[serde(rename = "defaultsVersion")]
+            defaults_version: Option<Value>,
         }
-        let Saved { ui: SavedUi { mut ui, sets }, fonts, plugins } = Saved::deserialize(d)?;
+        let Saved { ui: SavedUi { mut ui, sets }, fonts, plugins, defaults_version } = Saved::deserialize(d)?;
         let mut unread_actions = false;
         if let Some(sets) = sets {
             (ui.actions, unread_actions) = prefs::read(&sets);
@@ -244,6 +358,20 @@ impl<'de> Deserialize<'de> for AppSettings {
         if let Some(prefs) = ui.engine_prefs.as_object_mut() {
             for (key, record) in CONFINED_FOLDERS.into_iter().zip([fonts, plugins]) {
                 prefs.extend(record.map(|record| (key.to_string(), record)));
+            }
+            // A version in the preferences that cannot be read stays, as the engine reads it as the current one.
+            let recorded = defaults_version.as_ref().and_then(version_of);
+            let older = |recorded: &u32| prefs.get(DEFAULTS_VERSION).is_none_or(|saved| version_of(saved).is_some_and(|saved| saved < *recorded));
+            if let Some(recorded) = recorded.filter(older) {
+                prefs.insert(DEFAULTS_VERSION.to_string(), json!(recorded));
+            }
+            if let Some(recent) = prefs.get_mut(RECENT_SIZES).and_then(Value::as_array_mut) {
+                keep_one_of_each_size(recent);
+            }
+            for (list, _) in PREFERENCE_LISTS {
+                if prefs.get(*list).and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                    prefs.remove(*list);
+                }
             }
         }
         Ok(Self { ui, unread_actions })
@@ -332,8 +460,10 @@ fn keeps(value: &mut Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use craft::settings::SettingsStore;
-    use serde_json::json;
+    use vectorcraft_engine::Prefs;
     use vectorcraft_testkit::TempDir;
 
     use super::*;
@@ -523,5 +653,307 @@ mod tests {
         second.update(|s| s.ui.engine_prefs = last("/work/a", "c-"));
         second.flush().unwrap();
         assert_eq!(SettingsStore::<AppSettings>::open_at(&*dir).0.get().ui.engine_prefs, last("/work/a", "c-"));
+    }
+
+    /// The settings saved in `dir`.
+    fn saved(dir: &std::path::Path) -> AppSettings {
+        SettingsStore::<AppSettings>::open_at(dir).0.get().clone()
+    }
+
+    /// What a window does to its UI state before it saves.
+    type Change<'a> = &'a dyn Fn(&mut UiState);
+
+    /// Settings with the UI state `ui`.
+    fn settings_of(ui: UiState) -> AppSettings {
+        AppSettings { ui: Box::new(ui), unread_actions: false }
+    }
+
+    /// The settings that `dir` has after two windows opened it with the settings `start`, and `first` and then
+    /// `second` changed and saved theirs.
+    fn saved_by_two(dir: &std::path::Path, start: &AppSettings, first: Change<'_>, second: Change<'_>) -> AppSettings {
+        let open = || SettingsStore::<AppSettings>::open_at(dir).0;
+        let mut store = open();
+        store.update(|s| *s = start.clone());
+        store.flush().unwrap();
+        let (mut one, mut two) = (open(), open());
+        one.update(|s| first(&mut s.ui));
+        one.flush().unwrap();
+        two.update(|s| second(&mut s.ui));
+        two.flush().unwrap();
+        saved(dir)
+    }
+
+    /// An entry called `name` of the preference list `key`.
+    fn entry(key: &str, name: &str) -> Value {
+        match key {
+            "importMatches" => json!({"kind": "swatches", "name": name}),
+            "recentNewDocs" => json!({"name": name, "width": name.len(), "height": 10.0, "units": "Points"}),
+            _ => json!({ "name": name }),
+        }
+    }
+
+    /// The names of the entries of the preference list `key`.
+    fn names(settings: &AppSettings, key: &str) -> BTreeSet<String> {
+        let list = settings.ui.engine_prefs[key].as_array();
+        list.into_iter().flatten().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// Each list of the preferences keeps what both windows added, and an entry that one of them removed stays removed,
+    /// also when the list of that window is then empty. The order of the two saves does not matter.
+    #[test]
+    fn two_windows_keep_each_others_presets() {
+        for (key, _) in PREFERENCE_LISTS {
+            let with = |names: &[&str]| json!({ *key: names.iter().map(|name| entry(key, name)).collect::<Vec<_>>() });
+            let start = settings_of(UiState { engine_prefs: with(&["Old"]), ..UiState::default() });
+            let adds = |ui: &mut UiState| ui.engine_prefs = with(&["Window A", "Old"]);
+            let replaces = |ui: &mut UiState| ui.engine_prefs = with(&["Other window"]);
+            // The preferences leave an empty list out.
+            let empties = |ui: &mut UiState| ui.engine_prefs = json!({});
+            let orders: [(Change<'_>, Change<'_>, &[&str]); 4] = [
+                (&adds, &replaces, &["Other window", "Window A"]),
+                (&replaces, &adds, &["Other window", "Window A"]),
+                (&adds, &empties, &["Window A"]),
+                (&empties, &adds, &["Window A"]),
+            ];
+            for (n, (first, second, expected)) in orders.into_iter().enumerate() {
+                let dir = TempDir::new("settings-two-windows-presets");
+                let kept = names(&saved_by_two(&dir, &start, first, second), key);
+                assert_eq!(kept.iter().map(String::as_str).collect::<Vec<_>>(), *expected, "{key}, order {n}");
+            }
+        }
+    }
+
+    /// A preset that two windows save under names that are the same to its commands is there once, as saved last.
+    #[test]
+    fn a_preset_two_windows_save_under_one_name_is_there_once() {
+        for (key, first, second, kept) in [
+            ("tracePresets", "Sketch", "SKETCH", 1),
+            ("widthProfiles", "Élan", "élan", 1),
+            ("screenExportPresets", "Web", "web", 2),
+            ("importMatches", "Red", "Red", 1),
+        ] {
+            let dir = TempDir::new("settings-two-windows-one-name");
+            let set = move |name: &'static str| move |ui: &mut UiState| ui.engine_prefs = json!({ key: [entry(key, name)] });
+            let start = settings_of(UiState { engine_prefs: json!({}), ..UiState::default() });
+            let settings = saved_by_two(&dir, &start, &set(first), &set(second));
+            let names = names(&settings, key);
+            assert_eq!(names.len(), kept, "{key}: {names:?}");
+            assert!(names.contains(second), "{key}: {names:?}");
+        }
+    }
+
+    /// The names of the fields a type is read by.
+    struct FieldNames<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> Deserializer<'de> for FieldNames<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("no value"))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, fields: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            self.deserialize_any(visitor)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct
+            newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    /// Every list of the preferences has its rule, except the order of the width profiles, which is one arrangement.
+    #[test]
+    fn every_list_of_the_preferences_has_a_rule() {
+        let mut fields: &[&str] = &[];
+        assert!(Prefs::deserialize(FieldNames(&mut fields)).is_err());
+        let reads = |key: &str, value: Value| serde_json::from_value::<Prefs>(json!({ key: value })).is_ok();
+        let lists: BTreeSet<&str> = fields.iter().copied().filter(|key| reads(key, json!([])) && !reads(key, json!({}))).collect();
+        let ruled: BTreeSet<&str> = PREFERENCE_LISTS.iter().map(|(key, _)| *key).chain(["widthProfileOrder"]).collect();
+        assert_eq!(lists, ruled);
+    }
+
+    /// The lists of the UI state keep what both windows did, whichever saves first.
+    #[test]
+    fn two_windows_keep_each_others_lists_of_the_interface() {
+        let texts = |list: &[&str]| list.iter().map(|text| (*text).to_owned()).collect::<Vec<_>>();
+        let moved = |dx: i32| serde_json::from_value::<craft::keymap::CommandRef>(json!({"id": "object.move", "params": {"dx": dx}})).unwrap();
+        let library = |id: &str| serde_json::from_value::<crate::panels::library_panel::LibraryPanel>(json!({"kind": "swatches", "id": id})).unwrap();
+        let start = settings_of(UiState {
+            recent_files: texts(&["/old.vc"]),
+            recent_fonts: texts(&["Old"]),
+            favorite_fonts: texts(&["Old"]),
+            recent_commands: vec![moved(1)],
+            library_panels: vec![library("old")],
+            ..UiState::default()
+        });
+        let window_a = |ui: &mut UiState| {
+            ui.recent_files = texts(&["/a.vc", "/old.vc"]);
+            ui.recent_fonts = texts(&["Font A", "Old"]);
+            ui.favorite_fonts = texts(&["Old", "Font A"]);
+            ui.recent_commands = vec![moved(2), moved(1)];
+            ui.library_panels = vec![library("old"), library("a")];
+        };
+        // This window removes the old font and library.
+        let window_b = |ui: &mut UiState| {
+            ui.recent_files = texts(&["/b.vc", "/old.vc"]);
+            ui.recent_fonts = texts(&["Font B", "Old"]);
+            ui.favorite_fonts = texts(&["Font B"]);
+            ui.recent_commands = vec![moved(3), moved(1)];
+            ui.library_panels = vec![library("b")];
+        };
+        let orders: [(Change<'_>, Change<'_>, _, _, _); 2] = [
+            (&window_a, &window_b, ["/b.vc", "/a.vc", "/old.vc"], ["Font B", "Font A", "Old"], [3, 2, 1]),
+            (&window_b, &window_a, ["/a.vc", "/b.vc", "/old.vc"], ["Font A", "Font B", "Old"], [2, 3, 1]),
+        ];
+        for (first, second, files, fonts, moves) in orders {
+            let dir = TempDir::new("settings-two-windows-lists");
+            let ui = saved_by_two(&dir, &start, first, second).ui;
+            assert_eq!(ui.recent_files, files);
+            assert_eq!(ui.recent_fonts, fonts);
+            assert_eq!(ui.recent_commands, moves.map(moved));
+            assert_eq!(ui.favorite_fonts.iter().map(String::as_str).collect::<BTreeSet<_>>(), ["Font A", "Font B"].into());
+            assert_eq!(ui.library_panels.iter().map(|panel| panel.id.as_str()).collect::<BTreeSet<_>>(), ["a", "b"].into());
+        }
+    }
+
+    /// Shortcut sets, recent glyphs and the workspaces with remembered changes of both windows are kept, and an entry
+    /// that one window removed stays removed.
+    #[test]
+    fn two_windows_keep_each_others_shortcut_sets_glyphs_and_workspace_changes() {
+        let change = |names: &'static [&'static str]| {
+            move |ui: &mut UiState| {
+                let sets: Vec<Value> = names.iter().map(|name| json!({"name": name, "overrides": []})).collect();
+                ui.shortcut_sets = serde_json::from_value(json!({ "sets": sets })).unwrap();
+                ui.glyphs_panel.recent = names.iter().map(|name| (*name).into()).collect();
+                ui.workspaces.edit_order = names.iter().map(|name| (*name).to_owned()).collect();
+            }
+        };
+        let mut old = UiState::default();
+        change(&["old"])(&mut old);
+        let start = settings_of(old);
+        let (keeps, replaces) = (change(&["a", "old"]), change(&["b"]));
+        let orders: [(Change<'_>, Change<'_>); 2] = [(&keeps, &replaces), (&replaces, &keeps)];
+        for (first, second) in orders {
+            let dir = TempDir::new("settings-two-windows-sets");
+            let ui = saved_by_two(&dir, &start, first, second).ui;
+            let both: BTreeSet<&str> = ["a", "b"].into();
+            assert_eq!(ui.shortcut_sets.sets().keys().map(String::as_str).collect::<BTreeSet<_>>(), both);
+            assert_eq!(ui.glyphs_panel.recent.iter().map(|recent| recent.glyph.as_str()).collect::<BTreeSet<_>>(), both);
+            assert_eq!(ui.workspaces.edit_order.iter().map(String::as_str).collect::<BTreeSet<_>>(), both);
+        }
+    }
+
+    /// Recent files of two windows stop at the limit, with the newest of the window that saved last first.
+    #[test]
+    fn recent_files_of_two_windows_stop_at_the_limit() {
+        let limit = crate::io::MAX_RECENT_FILES;
+        let dir = TempDir::new("settings-two-windows-recent");
+        let old: Vec<String> = (0..limit).map(|n| format!("/old {n}.vc")).collect();
+        let start = settings_of(UiState { recent_files: old.clone(), ..UiState::default() });
+        let opens = |path: &'static str| {
+            move |ui: &mut UiState| {
+                ui.recent_files.insert(0, path.to_owned());
+                ui.recent_files.truncate(crate::io::MAX_RECENT_FILES);
+            }
+        };
+        let ui = saved_by_two(&dir, &start, &opens("/a.vc"), &opens("/b.vc")).ui;
+        let expected: Vec<String> = ["/b.vc".to_owned(), "/a.vc".to_owned()].into_iter().chain(old.into_iter().take(limit - 2)).collect();
+        assert_eq!(ui.recent_files, expected);
+    }
+
+    /// The newest document size used again with another bleed is saved with that bleed, by one window and by two, and the
+    /// size is listed once.
+    #[test]
+    fn a_recent_document_size_is_saved_with_its_last_settings() {
+        let used = |bleed: f64| {
+            move |ui: &mut UiState| {
+                ui.engine_prefs = json!({"recentNewDocs": [{"name": "Size", "width": 10.0, "height": 20.0, "units": "Points", "bleed": bleed}]});
+            }
+        };
+        let mut old = UiState::default();
+        used(1.0)(&mut old);
+        let start = settings_of(old);
+        for (first, second, expected) in [(1.0, 2.0, 2.0), (2.0, 1.0, 2.0), (2.0, 3.0, 3.0)] {
+            let dir = TempDir::new("settings-two-windows-size");
+            let settings = saved_by_two(&dir, &start, &used(first), &used(second));
+            let recent = settings.ui.engine_prefs["recentNewDocs"].as_array().unwrap();
+            assert_eq!(recent.iter().map(|size| size["bleed"].as_f64()).collect::<Vec<_>>(), [Some(expected)], "{first} then {second}");
+        }
+    }
+
+    /// Recent commands and glyphs saved as a name alone are the same entries as those saved with no detail.
+    #[test]
+    fn a_recent_entry_saved_as_its_name_alone_is_the_same_entry() {
+        assert_eq!(recent_key(&json!("edit.undo"), "id", "params"), recent_key(&json!({"id": "edit.undo"}), "id", "params"));
+        assert_ne!(
+            recent_key(&json!({"id": "object.move", "params": {"dx": 1}}), "id", "params"),
+            recent_key(&json!({"id": "object.move", "params": {"dx": 2}}), "id", "params")
+        );
+        assert_ne!(recent_key(&json!({"glyph": "a", "font": "One"}), "glyph", "font"), recent_key(&json!("a"), "glyph", "font"));
+    }
+
+    /// The preferences in `settings` after the start of the app brought their defaults up to date.
+    fn started(settings: &AppSettings) -> Prefs {
+        let mut prefs = Prefs::from_saved(settings.ui.engine_prefs.as_object().unwrap()).0;
+        prefs.migrate_defaults();
+        prefs
+    }
+
+    /// An earlier version that saves the preferences without the version of their defaults leaves that version in the
+    /// file, so the choices the user made since then are kept. A file that never had one is still brought up to date.
+    #[test]
+    fn a_start_of_an_earlier_version_resets_no_setting() {
+        let chosen = json!({"smoothBitmaps": true, "blackOnScreen": "accurate", "addToolSubmenus": false});
+        let dir = TempDir::new("settings-earlier-defaults");
+        let (mut store, _) = SettingsStore::<AppSettings>::open_at(&*dir);
+        let current = Prefs::default().defaults_version;
+        store.update(|s| {
+            s.ui.engine_prefs = chosen.clone();
+            s.ui.engine_prefs[DEFAULTS_VERSION] = json!(current);
+        });
+        store.flush().unwrap();
+
+        let (mut earlier, _) = SettingsStore::<EarlierSettings>::open_at(&*dir);
+        earlier.update(|s| {
+            let prefs = s.ui["engine_prefs"].as_object_mut().unwrap();
+            prefs.remove(DEFAULTS_VERSION);
+            prefs.insert("showToolTips".into(), json!(false));
+        });
+        earlier.flush().unwrap();
+
+        let prefs = started(&saved(&dir));
+        assert!(prefs.smooth_bitmaps);
+        assert_eq!(prefs.black_on_screen, "accurate");
+        assert!(!prefs.add_tool_submenus);
+        assert_eq!(prefs.defaults_version, current);
+
+        let old: AppSettings = serde_json::from_value(json!({"ui": {"engine_prefs": chosen}})).unwrap();
+        let prefs = started(&old);
+        assert!(!prefs.smooth_bitmaps);
+        assert_eq!(prefs.black_on_screen, "rich");
+        assert!(prefs.add_tool_submenus);
+    }
+
+    /// The version of the defaults is the higher of the two saved ones, and one that is not a version is not used.
+    #[test]
+    fn the_higher_version_of_the_defaults_counts() {
+        for (beside, inside, expected) in [
+            (json!(3), json!({}), json!(3)),
+            (json!(3), json!({"defaultsVersion": 1}), json!(3)),
+            (json!(1), json!({"defaultsVersion": 2}), json!(2)),
+            (json!("3"), json!({"defaultsVersion": 2}), json!(2)),
+            (json!(-1), json!({}), Value::Null),
+            (json!(5_000_000_000_u64), json!({}), Value::Null),
+            (json!(3), json!({"defaultsVersion": "x"}), json!("x")),
+            (Value::Null, json!({}), Value::Null),
+        ] {
+            let case = format!("{beside} beside {inside}");
+            let read: AppSettings = serde_json::from_value(json!({"defaultsVersion": beside, "ui": {"engine_prefs": inside}})).unwrap();
+            assert_eq!(read.ui.engine_prefs.get(DEFAULTS_VERSION).cloned().unwrap_or_default(), expected, "{case}");
+        }
+        let none: AppSettings = serde_json::from_value(json!({"defaultsVersion": 3})).unwrap();
+        assert!(none.ui.engine_prefs.is_null());
     }
 }

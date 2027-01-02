@@ -2325,4 +2325,36 @@ action_sets = [{ name = "Mine", actions = [{ name = 7, steps = [["client.secret"
         assert_eq!(back.ui.action_set.as_deref(), Some("C"));
         assert_eq!(set_names(&back), ["B", "C"]);
     }
+
+    /// Two windows that are open together each save a workspace, an action set and a New Document preset. Whichever
+    /// closes first, the next start has those of both, and two workspaces whose names give one id are told apart.
+    #[test]
+    fn two_windows_keep_each_others_workspaces_and_presets() {
+        for first in [0, 1] {
+            let dir = temp();
+            let mut windows = [Window::open(dir.path()), Window::open(dir.path())];
+            for (window, name) in windows.iter_mut().zip(["Type A", "Type-A"]) {
+                vectorcraft_ui_egui::prefs_dialog::restore(&mut window.app);
+                vectorcraft_ui_egui::workspaces::save_as(&mut window.app.ui, name).unwrap();
+                window.set_sets(&[name]);
+                window.app.session.execute("file.newPresets.save", &serde_json::json!({ "name": name })).unwrap();
+            }
+            windows[first].save();
+            windows[1 - first].save();
+
+            let back = saved(dir.path());
+            let both = ["Type A".to_string(), "Type-A".to_string()];
+            let sorted = |mut names: Vec<String>| {
+                names.sort();
+                names
+            };
+            assert_eq!(sorted(set_names(&back)), both);
+            let presets = back.ui.engine_prefs["newDocPresets"].as_array().unwrap();
+            assert_eq!(sorted(presets.iter().map(|preset| preset["name"].as_str().unwrap().to_string()).collect()), both);
+            let workspaces = back.ui.sanitized().workspaces;
+            assert_eq!(sorted(workspaces.set.saved.iter().map(|workspace| workspace.name.clone()).collect()), both);
+            assert_ne!(workspaces.set.saved[0].id, workspaces.set.saved[1].id);
+            assert_eq!(workspaces.records.len(), 2);
+        }
+    }
 }
