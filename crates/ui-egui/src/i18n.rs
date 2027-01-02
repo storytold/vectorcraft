@@ -92,11 +92,14 @@ const STATUS_ROWS: &[&str] = &[
     "A file dialog is open: choose there first",
     "A linked color swatch can only be applied in its own document.",
     "Choose the command again after Undo, Redo or a canceled edit.",
+    "Closing Cut asked the send to stop when {sent} of {total} bytes had been confirmed.",
+    "Compare Fonts is unavailable in Presentation Mode",
     "Copied finding",
     "Couldn't get the list of Language packs: {error}",
     "Couldn't install the {language} Language pack: {error}",
     "Couldn't remove the {language} Language pack: {error}",
     "Finish the active edit first.",
+    "Graph Data belongs to the document that opened this sheet.",
     "Inserted {base} (U+{code}) instead of a presentation form: the font joins it to its neighbors by position.",
     "Invalid panel layout; restored the default dock",
     "Making the Concept to Vector styles",
@@ -104,12 +107,18 @@ const STATUS_ROWS: &[&str] = &[
     "Material added to the drawing. Use Add to Library to keep it for other drawings.",
     "No unused symbols",
     "No window to show the dialog in.",
+    "Only the person at the keyboard can choose files for a plug-in and run it with them",
     "Open a document before drawing a shape",
     "Open a drawing to convert its images",
+    "Open the document canvas to compare fonts",
     "Package can only save and collect the document where it was opened.",
     "Plug-ins loaded on retry: {loaded} of {count}",
     "Relink can only change links in the document where it was opened.",
+    "Reopen Graph Data after reverting the drawing.",
     "Return to the original drawing to edit its brush",
+    "Save for Web belongs to the document that opened the dialog.",
+    "Sending stopped with {sent} of {total} bytes confirmed.",
+    "Sent {bytes} bytes.",
     "Some affected artwork could not be selected. Unlock it or its artboard, or leave isolation mode, then try again.",
     "The 3D effect changed while the Color Picker was open. Open it again to continue.",
     "The Recolor Artwork rows changed while the Color Picker was open",
@@ -121,9 +130,11 @@ const STATUS_ROWS: &[&str] = &[
     "The drawing was reverted while its export options were open",
     "The drawing was reverted while its file dialog was open",
     "The effect layer changed while the Color Picker was open",
+    "The effects of the artwork changed while this dialog was open. Reopen this dialog to continue.",
     "The gradient changed while the Color Picker was open. Reopen this dialog to continue.",
     "The lights changed while the Color Picker was open. Open it again to continue.",
     "The material changed while the Color Picker was open. Open it again to continue.",
+    "The selected repeats changed. Reopen this dialog to continue.",
     "The selection changed. Run Export Selection again.",
     "The swatch could not be kept because another swatch has its name and color.",
     "The {language} Language pack is installed.",
@@ -136,10 +147,13 @@ const STATUS_ROWS: &[&str] = &[
     "This dialog was opened in a different document.",
     "This light can't take a color.",
     "Updating the centerline preview…",
+    "Updating the preview…",
     "no data set to edit",
     "no data set to rename",
     "no variable to rename",
     "{glyph} is a glyph of {font}, not of the font the selected text is set in ({text_font}).",
+    "{key} is already assigned to action {name}",
+    "{key} is already assigned to {name}",
 ];
 
 /// `text`, a catalog, with a `@msg` row for each text of [`STATUS_ROWS`] that has only a plain row.
@@ -726,7 +740,23 @@ pub fn message(lang: Lang, s: &str) -> String {
 }
 
 fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
-    job_failure(catalog, lang, s).unwrap_or_else(|| message_whole(catalog, lang, s))
+    cut_closed(catalog, lang, s).or_else(|| job_failure(catalog, lang, s)).unwrap_or_else(|| message_whole(catalog, lang, s))
+}
+
+/// The status line of a Cut that closed while it sent the job, when it ends with [`crate::dialogs::cut::MAY_STILL_CUT`]:
+/// that sentence and how the send ended are each translated on their own. An error that the line ends with a period also
+/// shows by its row without one. `None` for any other message.
+fn cut_closed(catalog: &I18n, lang: Lang, s: &str) -> Option<String> {
+    use crate::dialogs::cut::MAY_STILL_CUT;
+
+    let ended = s.strip_suffix(MAY_STILL_CUT)?.strip_suffix(' ')?;
+    let mut shown = message_whole(catalog, lang, ended);
+    if shown == ended
+        && let Some(error) = ended.strip_suffix('.')
+    {
+        shown = format!("{}.", message_whole(catalog, lang, error));
+    }
+    Some(format!("{shown} {}", catalog.t(lang, MAY_STILL_CUT)))
 }
 
 /// [`message_in`] without the look for a job's failure ([`job_failure`]).

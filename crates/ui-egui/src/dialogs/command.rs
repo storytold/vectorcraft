@@ -483,7 +483,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     }
     if repeat_targets_changed(app, &open) {
         app.command_dialog.open = Some(open);
-        return Err(tl!(REPEATS_CHANGED).into());
+        return Err(REPEATS_CHANGED.into());
     }
     let value = call(&open, row_values(app, &open, fields));
     let result = if open.previews {
@@ -1560,6 +1560,9 @@ mod tests {
         assert_eq!(app.ui.status, REPEATS_CHANGED, "the status bar says why, in English whatever language the interface has");
         assert_eq!(app.session.active().unwrap().doc, before);
 
+        let token = app.command_dialog.open.as_ref().unwrap().token.clone();
+        let refused = crate::i18n::in_language(crate::i18n::Lang::PSEUDO, || confirm(&mut app, &token, &DialogFields::new()));
+        assert_eq!(refused, Err(REPEATS_CHANGED.to_owned()), "OK gives the reason in English too");
         assert_repeat_targets_refused(&mut app);
         assert_eq!(app.session.active().unwrap().doc, before);
     }
