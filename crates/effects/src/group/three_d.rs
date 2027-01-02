@@ -1,7 +1,7 @@
 //! The 3D art of the members of a group or layer, drawn before the geometry effects of that group or
 //! layer reshape it ([`with_three_d_members_drawn`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::color::Paint;
@@ -619,12 +619,13 @@ pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool,
         painted.map(|o| (o.path.clone(), [switch(&o.fill), switch(&o.stroke)])).collect::<Vec<_>>()
     };
     let mut symbols = HashSet::new();
+    let mut looked_at = MasksLookedAt::new();
     // Does `n` itself draw such faces? If not, what it holds goes into `left`.
     let mut draws = |n: &Node, left: &mut Vec<Arc<Node>>| {
         if stays_shown(n) {
             return false;
         }
-        let masked = || masks && mask_draws_faces(doc, n, renders);
+        let mut masked = || masks && mask_draws_faces(doc, n, renders, &mut looked_at);
         if has_three_d(n) {
             return (renders(n) || masked()) && draws_as_member(doc, n);
         }
@@ -671,27 +672,39 @@ pub(crate) fn places_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool,
 /// such effect takes the faces in a mask ([`draw`]). A disabled mask shows nothing, and neither does a 3D
 /// effect that makes no art.
 pub(crate) fn mask_shows_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
-    mask_draws_faces(doc, n, renders) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
+    mask_draws_faces(doc, n, renders, &mut MasksLookedAt::new()) && reshaped_around(doc, n, |p| !crate::reshape::geometry_effects(p).is_empty())
 }
+
+/// What [`draws_faces`] gives for the art of each opacity mask looked at, by its address. The art of a mask
+/// that objects share is looked at once. The stored art keeps its address reserved for its entry.
+type MasksLookedAt = HashMap<*const Node, (Arc<Node>, bool)>;
 
 /// Does [`draw`] make the faces of an object that `renders` in the enabled, linked opacity mask of `n`? Not when
 /// the art of the mask is at 0% opacity, which draws nothing.
-fn mask_draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
-    let faces = |m: &vectorcraft_doc::OpacityMask| !m.disabled && m.art.opacity > 0.0 && draws_faces(doc, &m.art, renders);
-    drawn_mask_follows(n) && n.extras().mask.as_deref().is_some_and(faces)
+fn mask_draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, looked_at: &mut MasksLookedAt) -> bool {
+    let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled && m.art.opacity > 0.0 && drawn_mask_follows(n)) else {
+        return false;
+    };
+    let key = Arc::as_ptr(&mask.art);
+    if let Some((_, faces)) = looked_at.get(&key) {
+        return *faces;
+    }
+    let faces = draws_faces(doc, &mask.art, renders, looked_at);
+    looked_at.insert(key, (mask.art.clone(), faces));
+    faces
 }
 
 /// [`mask_draws_faces`] for `n` as if it were visible, an object in that mask. Members at 0% opacity do not count.
 /// An object whose 3D effect makes no art keeps its own mask as it is too.
-fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool) -> bool {
+fn draws_faces(doc: &Document, n: &Node, renders: fn(&Node) -> bool, looked_at: &mut MasksLookedAt) -> bool {
     if stays_shown(n) {
         return false;
     }
     if has_three_d(n) {
-        return (renders(n) || mask_draws_faces(doc, n, renders)) && draws_as_member(doc, n);
+        return (renders(n) || mask_draws_faces(doc, n, renders, looked_at)) && draws_as_member(doc, n);
     }
     let mut members = art_members(n).filter(|c| c.visible && c.opacity > 0.0);
-    mask_draws_faces(doc, n, renders) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders))
+    mask_draws_faces(doc, n, renders, looked_at) || reshapes_three_d_members(n) && members.any(|c| draws_faces(doc, c, renders, looked_at))
 }
 
 /// Does `reshapes` hold for a group or layer around `n` in `doc` whose effects reshape the 3D art of the

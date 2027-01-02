@@ -556,9 +556,9 @@ fn mapped_symbols(n: &Node) -> Vec<String> {
 
 /// The ids of the objects in the layers of `doc`, those in opacity masks included.
 pub(crate) fn ids_with_masks(doc: &Document) -> HashSet<NodeId> {
-    let mut ids = HashSet::new();
+    let (mut ids, mut masks) = (HashSet::new(), HashSet::new());
     for layer in &doc.layers {
-        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+        vectorcraft_doc::swatches::walk_with_masks_once(layer, &mut masks, &mut |n| {
             ids.insert(n.id);
         });
     }
@@ -567,27 +567,31 @@ pub(crate) fn ids_with_masks(doc: &Document) -> HashSet<NodeId> {
 
 /// The ids of the objects that can draw in the layers of `doc`.
 pub(crate) fn drawn_ids(doc: &Document) -> HashSet<NodeId> {
-    let mut ids = HashSet::new();
+    let (mut ids, mut masks) = (HashSet::new(), HashSet::new());
     for layer in &doc.layers {
-        walk_drawn(layer, false, false, &mut |n, _| {
+        walk_drawn(layer, (false, false), &mut masks, &mut |n, _| {
             ids.insert(n.id);
         });
     }
     ids
 }
 
-/// Visit objects that can draw, including blend members and the roots of enabled masks.
-fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node, bool)) {
+/// Visit objects that can draw, including blend members and the roots of enabled masks. `root` is whether `n` is the
+/// root of a mask or a symbol. The art of a mask that objects share is visited once: `masks` holds those visited, by
+/// address, for one walk over trees that all stay in memory.
+fn walk_drawn(n: &Node, (root, in_blend): (bool, bool), masks: &mut HashSet<*const Node>, visit: &mut impl FnMut(&Node, bool)) {
     if n.is_ruler_guide() || (!root && !in_blend && n.opacity <= 0.0) {
         return;
     }
     let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
     visit(n, in_blend || members);
-    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
-        walk_drawn(&mask.art, true, false, visit);
+    if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
+        && masks.insert(Arc::as_ptr(&mask.art))
+    {
+        walk_drawn(&mask.art, (true, false), masks, visit);
     }
     for child in n.children().into_iter().flatten() {
-        walk_drawn(child, false, members, visit);
+        walk_drawn(child, (false, members), masks, visit);
     }
 }
 
@@ -604,6 +608,8 @@ struct OverriddenArt {
     done: HashSet<(bool, String)>,
     /// How many more objects the symbols made may hold together.
     room: usize,
+    /// The art of the opacity masks looked at, with its instances of the symbols made.
+    masks: ChangedMasks,
 }
 
 impl OverriddenArt {
@@ -615,25 +621,33 @@ impl OverriddenArt {
         for symbol in &doc.symbols {
             symbols.entry(symbol.name.clone()).or_insert_with(|| (symbol.art.clone(), symbol.art.count_with_masks()));
         }
-        Self { symbols, pending: vec![], original_names: HashMap::new(), done: HashSet::new(), room: Self::MOST_NODES }
+        Self {
+            symbols,
+            pending: vec![],
+            original_names: HashMap::new(),
+            done: HashSet::new(),
+            room: Self::MOST_NODES,
+            masks: ChangedMasks::default(),
+        }
     }
 
     /// `n` with each drawn instance that changes its symbol's art as an instance of a symbol made of
-    /// the changed art. An instance past the limit stays as it is. `None` when nothing in `n` changes.
-    fn apart(&mut self, n: &Node, root: bool, in_blend: bool) -> Option<Node> {
+    /// the changed art. An instance past the limit stays as it is. Objects that share an opacity mask share
+    /// its changed art, which `masks` keeps. `None` when nothing in `n` changes.
+    fn apart(&mut self, n: &Node, (root, in_blend): (bool, bool), masks: &mut ChangedMasks) -> Option<Node> {
         if n.is_ruler_guide() || (!root && !in_blend && (!n.visible || n.opacity <= 0.0)) {
             return None;
         }
         let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
         let mut out = self.instance_apart(n);
         if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
-            && let Some(art) = self.apart(&mask.art, true, false)
+            && let Some(art) = masks.changed(&mask.art, |art, masks| self.apart(art, (true, false), masks).map(Arc::new))
             && let Some(mask) = out.get_or_insert_with(|| n.clone()).extras_mut().mask.as_mut()
         {
-            mask.art = Arc::new(art);
+            mask.art = art;
         }
         for (i, child) in n.children().into_iter().flatten().enumerate() {
-            if let Some(changed) = self.apart(child, false, members)
+            if let Some(changed) = self.apart(child, (false, members), masks)
                 && let Some(child) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|c| c.get_mut(i))
             {
                 *child = Arc::new(changed);
@@ -666,11 +680,13 @@ impl OverriddenArt {
 
     /// [`Self::apart`] of each of `art`, in place.
     fn all_apart<'a>(&mut self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, root: bool) {
+        let mut masks = std::mem::take(&mut self.masks);
         for n in art {
-            if let Some(changed) = self.apart(n, root, false) {
+            if let Some(changed) = self.apart(n, (root, false), &mut masks) {
                 *n = Arc::new(changed);
             }
         }
+        self.masks = masks;
     }
 
     /// [`Self::apart`] of the art of the symbols and patterns of `drawn` in `found`, each of them once.
@@ -772,9 +788,9 @@ fn drawn_resources(art: &Document) -> DrawnResources {
     let mut look: Vec<_> = drawn.layers.iter().cloned().map(|n| (n, false)).collect();
     // Each round looks at the art that the round before it found.
     while !look.is_empty() {
-        let mut held: Vec<Arc<Node>> = vec![];
+        let (mut held, mut masks): (Vec<Arc<Node>>, _) = (vec![], HashSet::new());
         for (part, root) in &look {
-            walk_drawn(part, *root, false, &mut |n, in_blend| {
+            walk_drawn(part, (*root, false), &mut masks, &mut |n, in_blend| {
                 held.extend(mapped_symbols(n).into_iter().map(instance));
                 if let NodeKind::PlacedDocument(p) = &n.kind
                     && files.insert(p.key.clone())
@@ -1020,7 +1036,7 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
 /// ([`without_unused_resources`]).
 /// `hidden` says which hidden objects count. An empty region list checks the whole document.
 pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect], hidden: HiddenArtwork, lost: &HashSet<NodeId>) -> bool {
-    use vectorcraft_doc::swatches::walk_with_masks;
+    use vectorcraft_doc::swatches::walk_with_masks_once;
 
     let is_source = |n: &Node| match n.kind {
         NodeKind::Blend { .. } => true,
@@ -1031,8 +1047,9 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
     let mut unknown = lost.clone();
     unknown.remove(&NodeId(0));
     let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    let mut masks = HashSet::new();
     for part in parts {
-        walk_with_masks(part, &mut |n| {
+        walk_with_masks_once(part, &mut masks, &mut |n| {
             if is_source(n) {
                 unknown.remove(&n.id);
             }
@@ -1063,7 +1080,7 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
         let mut left: Vec<_> = unseen_brush(item).into_iter().collect();
         while let Some(brush) = left.pop().filter(|_| !held) {
             for part in brush.art() {
-                walk_with_masks(part, &mut |n| {
+                walk_with_masks_once(part, &mut HashSet::new(), &mut |n| {
                     held |= is_source(n) && lost.contains(&n.id);
                     left.extend(n.appearance.items.iter().filter_map(unseen_brush));
                 });
@@ -1073,7 +1090,7 @@ pub(crate) fn shows_blend_left_out(doc: &Document, regions: &[craft_geom::Rect],
     };
     let holds_one = |art: &Node| {
         let mut held = false;
-        walk_with_masks(art, &mut |n| {
+        walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
             let type_path = if let NodeKind::Text(t) = &n.kind { t.type_path_appearance() } else { None };
             held |= match n.kind {
                 NodeKind::PlacedDocument(_) => no_id,
@@ -1387,8 +1404,8 @@ fn with_drawn_definitions(mut doc: Document, held: HeldArt) -> Document {
 pub(super) fn holds_rendered_effects(doc: &Document) -> bool {
     let in_brushes = || {
         let mut found = false;
-        for brush in vectorcraft_brush::library(doc) {
-            brush.art().into_iter().for_each(|art| vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found = found || renders(n)));
+        for art in vectorcraft_brush::library(doc).iter().flat_map(vectorcraft_brush::Brush::art) {
+            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| found = found || renders(n));
         }
         found
     };
@@ -2672,6 +2689,46 @@ fn a_changed_instance_past_the_object_limit_keeps_its_symbol() {
     assert_eq!(overridden.take_made().len(), 1);
 }
 
+/// The walks over the art that a file draws look at an opacity mask once, also when two objects share each mask and
+/// the masks are in each other. A changed instance in the innermost mask makes one symbol, and the objects go on
+/// sharing their masks.
+#[test]
+fn walks_over_drawn_art_look_at_a_shared_mask_once() {
+    use vectorcraft_doc::{OpacityMask, SymbolOverride};
+
+    let levels = 24;
+    let mut doc = Document::new(100.0, 100.0);
+    let leaf = Node::group(doc.alloc_id(), vec![]);
+    doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: true });
+    let mut art = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: Default::default() });
+    art.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+    for _ in 0..levels {
+        let mask = OpacityMask::new(art, true);
+        let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let pair = vec![masked(), masked()];
+        art = Node::group(doc.alloc_id(), pair);
+    }
+
+    let mut visited = vec![];
+    walk_drawn(&art, (false, false), &mut HashSet::new(), &mut |n, _| visited.push(n.id));
+    // Each level has a group and its two members, and the innermost mask has the instance.
+    assert_eq!(visited.len(), 3 * levels + 1);
+    assert_eq!(visited.iter().collect::<HashSet<_>>().len(), visited.len());
+
+    let mut overridden = OverriddenArt::new(&doc);
+    let mut parts = vec![Arc::new(art)];
+    overridden.all_apart(&mut parts, false);
+    assert_eq!(overridden.take_made().len(), 1);
+    let mut at = parts[0].clone();
+    for level in 0..levels {
+        let masks = at.children().unwrap().iter().map(|c| c.extras().mask.as_ref().unwrap().art.clone());
+        let [first, second] = <[Arc<Node>; 2]>::try_from(masks.collect::<Vec<_>>()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "the members at level {level} share their mask");
+        at = first;
+    }
+    assert!(matches!(&at.kind, NodeKind::SymbolInstance { symbol, .. } if symbol != "Leaf"), "{:?}", at.kind);
+}
+
 /// `doc` with the background colors of `artboards` drawn behind its art
 /// ([`Document::with_artboard_fills`]), what exports and print draw, unless `p` turns
 /// `includeArtboardFill` off (Export for Screens › Include Artboard Fill; on by default).
@@ -3091,7 +3148,7 @@ impl OutputCrops {
     /// objects measured here link to in more than one way?
     fn shows_relinked(&self, n: &Node) -> bool {
         let mut found = false;
-        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+        vectorcraft_doc::swatches::walk_with_masks_once(n, &mut HashSet::new(), &mut |c| {
             found |= matches!(&c.kind, NodeKind::PlacedDocument(p) if self.links.contains_key(&p.key));
         });
         found || vectorcraft_brush::brush_dependencies(&self.doc, &[n]).iter().any(|p| self.links.contains_key(&p.key))

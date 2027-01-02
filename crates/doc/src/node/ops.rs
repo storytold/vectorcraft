@@ -1613,16 +1613,33 @@ impl Node {
     }
 
     /// [`Self::count`], with the art of the opacity masks in the subtree (and theirs): what copying
-    /// and transforming the subtree makes, as [`Self::walk`] doesn't go into masks.
+    /// and transforming the subtree makes, as [`Self::walk`] doesn't go into masks. The art of a mask
+    /// that objects share counts for each of them, and is looked at once. At most [`usize::MAX`].
     pub fn count_with_masks(&self) -> usize {
-        let mut n = 0;
-        self.walk(&mut |c| {
-            n += usize::from(!c.is_ruler_guide());
-            if let Some(m) = &c.extras().mask {
-                n += m.art.count_with_masks();
-            }
-        });
-        n
+        self.total_with_masks(&|n| usize::from(!n.is_ruler_guide()))
+    }
+
+    /// The sum of `size` over the nodes that [`Self::count_with_masks`] counts and the ruler guides
+    /// among them. At most [`usize::MAX`].
+    pub(crate) fn total_with_masks(&self, size: &impl Fn(&Self) -> usize) -> usize {
+        /// `masks` holds the total of each mask looked at, by the address of its art.
+        fn total(n: &Node, size: &impl Fn(&Node) -> usize, masks: &mut HashMap<*const Node, usize>) -> usize {
+            let mut sum = 0usize;
+            n.walk(&mut |c| {
+                let mask = c.extras().mask.as_ref().map_or(0, |m| {
+                    let key = Arc::as_ptr(&m.art);
+                    if let Some(known) = masks.get(&key) {
+                        return *known;
+                    }
+                    let made = total(&m.art, size, masks);
+                    masks.insert(key, made);
+                    made
+                });
+                sum = sum.saturating_add(size(c)).saturating_add(mask);
+            });
+            sum
+        }
+        total(self, size, &mut HashMap::new())
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform

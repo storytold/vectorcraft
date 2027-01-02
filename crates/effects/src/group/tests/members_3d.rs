@@ -52,6 +52,27 @@ fn assert_scaled(d: &Document, member: Node, source: Rect, scale: f64, what: &st
     assert!(drawn.center().distance(source.center()) < 1e-6, "{what}: {drawn:?} from {source:?}");
 }
 
+/// The search for 3D faces that the effects around an object show looks at a mask that objects share once, also
+/// when each mask is shared by two objects in the art of the next.
+#[test]
+fn the_search_for_shown_faces_looks_at_a_shared_mask_once() {
+    thread_local! {
+        static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn counted(_: &Node) -> bool {
+        LOOKS.set(LOOKS.get() + 1);
+        false
+    }
+    let mut art = square_with(1, vec![extrude()]);
+    for level in 0..24 {
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let masked = |id| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        art = Node::group(NodeId(10 * level + 10), vec![masked(10 * level + 11), masked(10 * level + 12)]);
+    }
+    assert!(!crate::group::places_faces(&doc(), &art, counted, true));
+    assert_eq!(LOOKS.get(), 1, "the innermost object");
+}
+
 /// The group's Transform scales the 3D art of a member, its depth included, for each kind of 3D effect,
 /// on the object and on its fill or stroke.
 #[test]
