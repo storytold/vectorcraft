@@ -355,6 +355,12 @@ fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
             assert_eq!(tile_warnings(&warnings), usize::from(with_shadow), "{format}, shadow: {with_shadow}: {warnings:?}");
         }
     }
+    // The shadow shows nothing of a strip at 0% opacity.
+    Arc::make_mut(&mut tiled.patterns[0].art[0]).opacity = 0.0;
+    for format in ["wmf", "pict"] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(tile_warnings(&warnings), 0, "{format}, a strip at 0% opacity: {warnings:?}");
+    }
 
     let mut s = crate::Session::new();
     s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();

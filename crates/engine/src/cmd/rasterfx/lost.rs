@@ -166,7 +166,8 @@ impl LostImages {
         let undrawn = UndrawnInDefinitions::default();
         let draws = |staged: bool, key: &(bool, String), id: NodeId| {
             if self.omit_pattern_tiles && key.0 {
-                return written.raster_patterns.contains(&key.1);
+                // The art before the export has no tiles here, so they are looked up in the document.
+                return written.raster_patterns.contains(&key.1) && undrawn.draws(&mounted, key, id);
             }
             let used = if staged {
                 used_before.get_or_init(|| drawn_definitions(art_before()).0)
