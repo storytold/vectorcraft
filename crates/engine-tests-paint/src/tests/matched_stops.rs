@@ -703,6 +703,78 @@ fn an_action_edits_the_stops_of_freeform_art_with_recolor_freeform() {
     assert_eq!(two.steps().0, steps + 1, "one step for both");
 }
 
+/// An edit of one stop of freeform art leaves the other points as they are, in the color models that they have, and a mode
+/// converts the edited point alone. A color sampled into a stop does the same.
+#[test]
+fn an_edit_of_one_stop_of_freeform_art_keeps_the_color_models_of_its_points() {
+    use vectorcraft_color::cms::Model;
+    let mut two = Two::new(Place::Fills, [grays(), colors()]);
+    two.select(Some(1));
+    two.edit(json!({"kind": "freeform"}));
+    two.select(None);
+    let paints = |two: &Two| -> Vec<(Color, f32)> { points_of(&two.gradients(true)[0]).iter().map(|point| (point.color, point.opacity)).collect() };
+    let before = paints(&two);
+    assert!(before.len() > 2 && before.iter().all(|(color, _)| color.model() == Model::Rgb), "{before:?}");
+
+    two.edit_stop(json!({"index": 1, "colorMode": "cmyk", "recolorFreeform": true}));
+    let converted = paints(&two);
+    assert_eq!(converted[1].0.model(), Model::Cmyk, "the edited point");
+    for (i, (now, was)) in converted.iter().zip(&before).enumerate().filter(|(i, _)| *i != 1) {
+        assert_eq!(now, was, "point {i} beside the converted one");
+    }
+
+    two.select(Some(1));
+    run(&mut two.s, "paint.sampleColor", json!({"color": "#aa0000", "stop": 0, "stroke": false}));
+    let sampled = paints(&two);
+    assert_eq!(sampled[0].0.to_hex(), "#aa0000");
+    assert_eq!(sampled[1..], converted[1..], "the points behind the sampled one");
+}
+
+/// A stop or a diamond that a drag on the Gradient tool's bar leaves at its place edits neither gradient, since the same edit
+/// would move the stop or the midpoint of the other one there. The drag makes no undo step and selects the stop.
+#[test]
+fn a_drag_on_the_bar_that_moves_nothing_edits_neither_gradient() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+    let view = ViewInfo::default();
+    for real_time in [true, false] {
+        let mut two = Two::new(Place::Fills, [short(), ramp([("#ff0000", 10.0), ("#ffff00", 90.0)])]);
+        two.s.prefs.real_time_drawing = real_time;
+        let first = two.ids[0].0;
+        run(&mut two.s, "paint.editGradient", json!({"ids": [first], "stroke": false, "stop": {"index": 0, "midpoint": 0.13}}));
+        two.s.select_tool("gradient", view).unwrap();
+        let chips: Vec<Point> =
+            two.s.overlays(view).into_iter().filter_map(|o| if let Overlay::Swatch { p, .. } = o { Some(p) } else { None }).collect();
+        let [start, end] = chips[..] else { panic!("the bar shows the two stops of the first gradient: {chips:?}") };
+        // The diamonds are on the other side of the bar.
+        let diamond = Point::new(start.x + 0.13 * (end.x - start.x), start.y - 17.0);
+        let before = (two.gradients(false), two.steps());
+        for (what, at, drags, selected) in [
+            ("the first stop", start, vec![-15.0], Some(0)),
+            ("the last stop", end, vec![15.0], Some(1)),
+            ("the first stop, away and back", start, vec![30.0, -15.0], Some(0)),
+            ("the last stop, away and back", end, vec![-30.0, 15.0], Some(1)),
+            ("the diamond", diamond, vec![-8.0], None),
+            ("the diamond, away and back", diamond, vec![30.0, -8.0], None),
+        ] {
+            let case = format!("{what}, real-time drawing: {real_time}");
+            let (moves, last) = (drags.iter().map(|dx| (PointerKind::Drag, *dx)), *drags.last().unwrap());
+            for (kind, dx) in [(PointerKind::Down, 0.0)].into_iter().chain(moves).chain([(PointerKind::Up, last)]) {
+                two.s.pointer(&PointerEvent::new(kind, at.x + dx, at.y), view).unwrap();
+            }
+            assert_eq!((two.gradients(false), two.steps()), before, "{case}");
+            if selected.is_some() {
+                assert_eq!(two.s.selected_stop(), selected, "{case}");
+            }
+        }
+        // A drag that moves the stop edits both.
+        for (kind, dx) in [(PointerKind::Down, 0.0), (PointerKind::Drag, 30.0), (PointerKind::Up, 30.0)] {
+            two.s.pointer(&PointerEvent::new(kind, start.x + dx, start.y), view).unwrap();
+        }
+        let moved = ramp([("#ff0000", 30.0), ("#ffff00", 100.0)]);
+        assert_eq!(two.ramps(), [moved, ramp([("#ff0000", 30.0), ("#ffff00", 90.0)])], "real-time drawing: {real_time}");
+    }
+}
+
 /// A freeform point has a color and no swatch link. With `recolorFreeform`, a global swatch for a stop of freeform art is
 /// refused, and then the linear gradient beside it does not change either. A swatch that is not global gives its color to both.
 #[test]
@@ -733,7 +805,8 @@ fn a_global_swatch_is_refused_for_a_stop_of_freeform_art() {
 #[test]
 fn a_midpoint_for_freeform_art_keeps_its_gradient_swatch() {
     let mut two = Two::new(Place::Fills, [grays(), colors()]);
-    let stops = json!([{"color": "#ff0000", "offset": 0}, {"color": "#0000ff", "offset": 1}]);
+    // A mix of these opacities with a fraction of 1 rounds to another one than 0.1.
+    let stops = json!([{"color": "#ff0000", "offset": 0}, {"color": "#0000ff", "offset": 1, "opacity": 0.1}]);
     run(&mut two.s, "swatch.new", json!({"name": "Ramp", "gradient": {"kind": "freeform", "stops": stops}}));
     two.select(Some(1));
     run(&mut two.s, "paint.setFill", json!({"swatch": "Ramp"}));

@@ -1,5 +1,6 @@
 use super::*;
 use crate::testutil::*;
+use vectorcraft_color::gradient::MIDPOINT_RANGE;
 use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::{Document, Selection};
 
@@ -413,11 +414,12 @@ fn stops_drag_along_the_bar_off_it_to_delete_and_alt_copies() {
     assert_eq!((index, (offset * 100.0).round()), (Some(0), 40.0));
     assert_eq!(t.cursor(&cx, chip, Mods::default()), Cursor::Move);
     assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, Point::new(140.0, chip.y))), vec![Action::Commit, GradientTool::select_stop(0)]);
-    // Two stops never lose one: dragged off the bar, the stop stays.
+    // Two stops never lose one: off the bar, the stop moves as it does on it.
     t.pointer(&cx, &ev(PointerKind::Down, chip));
-    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(100.0, 260.0)))).clone();
-    assert_eq!(one_stop(&v, "offset"), (Some(0), 0.0));
-    t.pointer(&cx, &ev(PointerKind::Up, Point::new(100.0, 260.0)));
+    let v = preview(&t.pointer(&cx, &ev(PointerKind::Drag, Point::new(120.0, 260.0)))).clone();
+    let (index, offset) = one_stop(&v, "offset");
+    assert_eq!((index, (offset * 100.0).round()), (Some(0), 20.0));
+    t.pointer(&cx, &ev(PointerKind::Up, Point::new(120.0, 260.0)));
     // Alt-drag leaves the original and drags a copy.
     t.pointer(&cx, &with(ALT, ev(PointerKind::Down, chip)));
     let v = preview(&t.pointer(&cx, &with(ALT, ev(PointerKind::Drag, Point::new(150.0, chip.y))))).clone();
@@ -488,6 +490,33 @@ fn an_arrow_key_toward_the_end_of_the_bar_that_a_stop_is_at_edits_no_gradient() 
             let a = t.key(&cx, inward, mods);
             assert_eq!(one_stop(exec(&a[0]).1, "offset").0, Some(stop as u64), "the other arrow moves the stop: {mods:?}");
         }
+    }
+}
+
+/// An edit that puts a stop or a midpoint where it already is would move the matching one of another gradient there.
+#[test]
+fn a_drag_that_leaves_a_stop_or_a_diamond_at_its_place_edits_no_gradient() {
+    let mut stops = two();
+    stops[0].midpoint = *MIDPOINT_RANGE.start();
+    let (d, s) = graded(stops);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let a = Annotator::of(&cx).unwrap();
+    let (first, last, diamond) = (a.stop_point(&cx, 0).unwrap(), a.stop_point(&cx, 1).unwrap(), a.mid_point(&cx, 0).unwrap());
+    let no_edit = Action::Preview("command.batch".into(), json!({"commands": []}));
+    for (part, grabbed, outward, field, selected) in [
+        ("the first stop", first, Point::new(85.0, first.y), "offset", Some(0)),
+        ("the last stop", last, Point::new(200.0, last.y + 10.0), "offset", Some(1)),
+        ("a diamond at its limit", diamond, Point::new(105.0, diamond.y), "midpoint", None),
+    ] {
+        let mut t = GradientTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, grabbed));
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), [Action::Begin("Gradient".into()), no_edit.clone()], "{part}");
+        let inward = t.pointer(&cx, &ev(PointerKind::Drag, Point::new(150.0, grabbed.y)));
+        assert!((one_stop(preview(&inward), field).1 - 0.5).abs() < 1e-6, "{part} moves away from its place: {inward:?}");
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Drag, outward)), [no_edit.clone()], "{part}: back at its place");
+        let end: Vec<Action> = [Action::Cancel].into_iter().chain(selected.map(GradientTool::select_stop)).collect();
+        assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, outward)), end, "{part}");
     }
 }
 

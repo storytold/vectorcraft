@@ -261,6 +261,9 @@ struct Gesture {
     /// Where a dragged stop ends up (selected on release): its index, or None while it is dragged
     /// off the bar.
     stop: Option<Option<usize>>,
+    /// Is the dragged stop or diamond at the place it had? The drag then edits no gradient, since the same
+    /// edit would move the matching stops of the other gradients there.
+    in_place: bool,
 }
 
 #[derive(Default)]
@@ -656,7 +659,7 @@ impl GradientTool {
         if grab != Grab::Art {
             self.snap.clear();
         }
-        self.gesture = Some(Gesture { grab, at: p, start, began: false, vector: None, stop: None });
+        self.gesture = Some(Gesture { grab, at: p, start, began: false, vector: None, stop: None, in_place: false });
         out
     }
 
@@ -689,6 +692,7 @@ impl GradientTool {
         let snap = &mut self.snap;
         snap.clear();
         let mut place = |from: Point, to: Point| snap.drag(cx, to, Some(&Leave::segment(cx, from, mods.shift)));
+        g.in_place = false;
         let (cmd, params) = match &g.grab {
             Grab::Art => {
                 let end = place(g.start, p);
@@ -752,6 +756,7 @@ impl GradientTool {
                 } else if d.abs() > cx.tol(OFF_BAR) && remove_stop(stops, *index).is_some() {
                     (json!({ "action": "remove", "index": index }), None)
                 } else {
+                    g.in_place = stops.get(*index).is_some_and(|s| s.offset == t);
                     (json!({ "index": index, "offset": t }), Some(move_stop(stops, *index, t).1))
                 };
                 g.stop = Some(at);
@@ -760,9 +765,12 @@ impl GradientTool {
             Grab::Mid { index, from } => {
                 let stops = &from.gradient.stops;
                 let m = midpoint_from_pos(stops, *index, from.project(p).0.clamp(0.0, 1.0) as f32).unwrap_or(0.5);
+                g.in_place = stops.get(*index).is_some_and(|s| s.midpoint == m);
                 ("paint.editGradient", Self::stop_params(cx, json!({ "index": index, "midpoint": m })))
             }
         };
+        // A batch without commands shows the document as it was before the drag.
+        let (cmd, params) = if g.in_place { ("command.batch", json!({ "commands": [] })) } else { (cmd, params) };
         out.push(Action::Preview(cmd.into(), params));
         out
     }
@@ -772,7 +780,7 @@ impl GradientTool {
         self.snap.clear();
         let Some(g) = self.gesture.take() else { return vec![] };
         if g.began {
-            let mut out = vec![Action::Commit];
+            let mut out = vec![if g.in_place { Action::Cancel } else { Action::Commit }];
             match (g.grab, g.stop) {
                 (Grab::Stop { .. }, Some(Some(i))) => out.push(Self::select_stop(i)),
                 // Dragged off the bar: the stop that slid into its place is selected.
