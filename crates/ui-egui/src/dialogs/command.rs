@@ -1028,12 +1028,18 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
         }
         Value::String(s) if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
         Value::String(s) => Param::new(key, label, ParamKind::text(s.clone())),
-        // A color as its components.
-        Value::Array(_) | Value::Object(_) if matches!(key, "color" | "background" | "matte") => {
-            Param::new(key, label, ParamKind::color(Some(color_form(command).shown(value)?)))
-        }
-        _ => return None,
+        Value::Array(_) | Value::Object(_) => Param::new(key, label, ParamKind::color(Some(color_of_components(command, key, value)?))),
+        Value::Null => return None,
     })
+}
+
+/// The display color that the dialog of `command` shows for parameter `key` when `value`, a list or an object, gives a color
+/// by its components. `None` when it gives no color, or when the parameter has no color row for such a value.
+pub(crate) fn color_of_components(command: &str, key: &str, value: &Value) -> Option<[f32; 3]> {
+    if !matches!(key, "color" | "background" | "matte") {
+        return None;
+    }
+    color_form(command).shown(value)
 }
 
 /// Whether `s` is `#rrggbb`.

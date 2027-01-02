@@ -44,14 +44,14 @@ fn panel_hits(file: &File, src: &str) -> Vec<Hit> {
     let Some(rows) = rows(file.path, src, &file.m) else {
         return vec![anywhere(file, 0, NO_TABLE.to_owned())];
     };
-    let hit = |Row { span: (from, to), fields }: Row| {
+    let hit = |Row { span: (from, to), id_at, fields }: Row| {
         let why = match &fields[..] {
             [_, Some(text)] => command_params::unread(text)?,
             [_, None] => NO_TEXT.to_owned(),
             _ => "the row is not a tuple of an id and a text".to_owned(),
         };
         let id = fields.first().and_then(Option::as_deref).unwrap_or(&src[from..to]);
-        Some(unread(file, from, id, &why))
+        Some(unread(file, id_at, id, &why))
     };
     rows.into_iter().filter_map(hit).collect()
 }
@@ -185,8 +185,12 @@ mod tests {
             assert_eq!(shown(&format!("(\"ui.links.show\", {text})")), [], "{text}");
         }
         let long = found("(\n        \"ui.links.show\",\n        \"{show?, in any order}\",\n    )");
-        assert_eq!(long.len(), 1);
+        assert_eq!(long.iter().map(|h| h.line).collect::<Vec<_>>(), [5], "the line of the id");
         assert!(touches(&long[0], Some(&[6].into())) && !touches(&long[0], Some(&[20].into())), "line 6 has the text");
+        let reason = "// test-lint: allow unread-params the text is a sample";
+        let text = "\"{show?, in any order}\"";
+        assert_eq!(shown(&format!("(\n        {reason}\n        \"ui.links.show\",\n        {text},\n    )")), []);
+        assert_eq!(shown(&format!("{reason}\n    (\"ui.links.show\", {text})")), [], "a row on one line");
         let unreadable = hits_in(PANELS, "const PANEL_COMMANDS: &[(&str, &str)] = make_table();");
         assert_eq!(unreadable.iter().map(|h| h.note.as_str()).collect::<Vec<_>>(), [NO_TABLE]);
     }

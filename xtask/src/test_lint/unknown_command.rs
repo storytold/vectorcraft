@@ -40,6 +40,8 @@ pub(super) fn names_app_ids(path: &str) -> bool {
 pub(super) struct Row {
     /// Where the whole row is in the file, without the space around it.
     pub(super) span: Span,
+    /// Where the id starts, which can be on a line below the start of the tuple. The start of a row that is no tuple.
+    pub(super) id_at: usize,
     /// What each field of its tuple gives, the id first; `None` for a field that [`command_specs::text_of`] cannot
     /// read. Empty for a row that is no tuple.
     pub(super) fields: Vec<Option<String>>,
@@ -72,8 +74,9 @@ pub(super) fn rows(path: &str, src: &str, m: &[u8]) -> Option<Vec<Row>> {
         let to = from + m[from..to].trim_ascii_end().len();
         let tuple = m[from..to].starts_with(b"(") && matching(m, from) == Some(to - 1);
         let inside = if tuple { split_args(m, from + 1, to - 1) } else { vec![] };
+        let id_at = inside.first().map_or(from, |id| skip_ws(m, id.0));
         let fields = inside.into_iter().map(|field| command_specs::text_of(src, m, field, &consts, 0)).collect();
-        Row { span: (from, to), fields }
+        Row { span: (from, to), id_at, fields }
     };
     Some(split_args(m, open + 1, close).into_iter().map(row).collect())
 }

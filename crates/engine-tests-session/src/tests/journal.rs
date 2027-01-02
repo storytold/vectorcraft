@@ -1760,7 +1760,7 @@ fn a_begin_with_an_owner_joins_the_undo_group_that_is_open() {
         s.execute("edit.undoGroup.begin", &open).unwrap();
         s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
         let joined = s.execute("edit.undoGroup.begin", &json!({"label": "Batch", "owner": "b"})).unwrap();
-        assert_eq!(joined, json!({"began": false}), "{open}");
+        assert_eq!(joined["began"], false, "{open}");
         s.execute("shape.rectangle", &rect_step(30)["params"]).unwrap();
         assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "b"})).unwrap(), json!({"ended": false}), "{open}");
         s.execute("shape.rectangle", &rect_step(50)["params"]).unwrap();
@@ -1781,7 +1781,7 @@ fn a_begin_with_an_owner_joins_the_step_that_is_made_in_the_document() {
     let before = s.doc().unwrap().doc.node_count();
     let scope = s.begin_undo_scope().unwrap();
     let owner = json!({"owner": "batch"});
-    assert_eq!(s.execute("edit.undoGroup.begin", &owner).unwrap(), json!({"began": false}));
+    assert_eq!(s.execute("edit.undoGroup.begin", &owner).unwrap()["began"], false);
     assert_eq!(s.undo_group_owner(), None);
     s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
     assert_eq!(s.execute("edit.undoGroup.end", &owner).unwrap(), json!({"ended": false}));
@@ -1790,6 +1790,148 @@ fn a_begin_with_an_owner_joins_the_step_that_is_made_in_the_document() {
     assert_eq!(s.doc().unwrap().doc.node_count(), before + 2);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node_count(), before);
+}
+
+/// A panel's live preview in the active document, such as that of a number field, is a step that is being made too: a begin
+/// with an owner begins no group, and the preview stays an undo step of its own. Typing is no such step, and neither is
+/// the interaction that a batch runs its steps in.
+#[test]
+fn a_begin_with_an_owner_begins_no_group_during_a_live_preview() {
+    let begin = json!({"owner": "batch"});
+    for (label, began) in [("Opacity", false), ("Typing", true)] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+        s.begin_interaction(label).unwrap();
+        s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+        assert_eq!(s.execute("edit.undoGroup.begin", &begin).unwrap()["began"], began, "{label}");
+        assert_eq!(s.undo_group_owner(), began.then_some("batch"), "{label}");
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    s.begin_interaction("Opacity").unwrap();
+    s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+    s.execute("edit.undoGroup.begin", &begin).unwrap();
+    s.commit_interaction().unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "the preview is one undo step");
+    let batch = json!({"commands": [{"command": "edit.undoGroup.begin", "params": begin}, rect_step(30)]});
+    assert_eq!(s.execute("command.batch", &batch).unwrap()["results"][0], json!({"began": true}));
+    assert_eq!(s.undo_group_owner(), Some("batch"));
+}
+
+/// A begin with an owner that begins no group gives the number of the open group or step that its edits join. The number
+/// stays the same until that one ends, and no later group or step gets it.
+#[test]
+fn a_begin_that_joins_an_open_step_gives_the_number_of_that_step() {
+    let joined = |s: &mut Session| {
+        let reply = s.execute("edit.undoGroup.begin", &json!({"owner": "batch"})).unwrap();
+        assert_eq!(reply["began"], false, "{reply}");
+        reply["joined"].as_u64().expect("the number of the open step")
+    };
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"created": null})).unwrap();
+    s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    let mut numbers = std::collections::BTreeSet::new();
+
+    for begin in [json!({}), json!({"owner": "a"}), json!({"owner": "a"})] {
+        s.execute("edit.undoGroup.begin", &begin).unwrap();
+        let group = joined(&mut s);
+        s.execute("edit.undoGroup.begin", &json!({"label": "Joined"})).unwrap();
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+        assert_eq!(joined(&mut s), group, "{begin}: the group is open in the new document too");
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(numbers.insert(group), "{begin}: {group} was another group");
+    }
+
+    // A group that begins while the user drags a number takes no edits of the document until the drag ends.
+    for _ in 0..2 {
+        let drag = s.begin_undo_scope().unwrap();
+        let step = joined(&mut s);
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        assert_eq!(joined(&mut s), step, "the drag goes on");
+        s.end_undo_scope(drag, false);
+        assert!(numbers.insert(step), "{step} was another step");
+        let group = joined(&mut s);
+        s.execute("edit.undoGroup.end", &json!({})).unwrap();
+        assert!(numbers.insert(group), "{group} was another step");
+    }
+
+    for opacity in [50, 70] {
+        s.begin_interaction("Opacity").unwrap();
+        s.preview("transparency.set", &json!({"opacity": opacity})).unwrap();
+        let preview = joined(&mut s);
+        s.preview("transparency.set", &json!({"opacity": opacity + 1})).unwrap();
+        assert_eq!(joined(&mut s), preview, "the preview goes on");
+        s.commit_interaction().unwrap();
+        assert!(numbers.insert(preview), "{preview} was another step");
+    }
+}
+
+/// A begin with the number of a group or step says whether that one is still open, also while another document is active and
+/// has a step of its own. It begins nothing and is not in the journal.
+#[test]
+fn a_begin_with_the_number_of_a_step_says_whether_that_step_is_open() {
+    let open = |s: &mut Session, number: u64| {
+        let before = (s.journal.len(), s.undo_group_owner().map(str::to_owned));
+        let reply = s.execute("edit.undoGroup.begin", &json!({"joined": number})).unwrap();
+        assert_eq!((s.journal.len(), s.undo_group_owner().map(str::to_owned)), before, "{reply}");
+        assert_eq!(reply["began"], false, "{reply}");
+        reply["open"].as_bool().expect("whether the step is open")
+    };
+    let joined = |s: &mut Session| s.execute("edit.undoGroup.begin", &json!({"owner": "batch"})).unwrap()["joined"].as_u64().expect("a number");
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    }
+
+    for begun in [true, false] {
+        s.set_active(0);
+        let drag = if begun { None } else { s.begin_undo_scope() };
+        if begun {
+            s.execute("edit.undoGroup.begin", &json!({"owner": "a"})).unwrap();
+        }
+        let first = joined(&mut s);
+        assert!(open(&mut s, first), "begun: {begun}");
+        s.set_active(1);
+        let other = s.begin_undo_scope().unwrap();
+        let second = joined(&mut s);
+        assert_ne!(first, second, "begun: {begun}: the next edit belongs to the step of the active document");
+        assert_eq!((open(&mut s, first), open(&mut s, second)), (true, true), "begun: {begun}");
+        match drag {
+            Some(drag) => s.end_undo_scope(drag, false),
+            None => assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap(), json!({"ended": true})),
+        }
+        assert_eq!((open(&mut s, first), open(&mut s, second)), (false, true), "begun: {begun}: the first one ended");
+        s.end_undo_scope(other, false);
+        assert!(!open(&mut s, second), "begun: {begun}");
+    }
+
+    s.begin_interaction("Opacity").unwrap();
+    s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+    let preview = joined(&mut s);
+    assert!(open(&mut s, preview), "the preview goes on");
+    s.active_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    let revision = s.doc().unwrap().revision;
+    assert!(open(&mut s, preview), "the preview of a dialog goes on");
+    assert_eq!(s.doc().unwrap().revision, revision, "the question does not set the dialog's preview aside");
+    s.commit_interaction().unwrap();
+    assert!(!open(&mut s, preview), "the preview is over");
+
+    for (params, why) in [
+        (json!({"joined": -1}), "must be the number"),
+        (json!({"joined": "1"}), "must be the number"),
+        (json!({"joined": 1, "owner": "a"}), "goes without `label` and `owner`"),
+        (json!({"joined": 1, "label": "Mine"}), "goes without `label` and `owner`"),
+    ] {
+        let error = s.execute("edit.undoGroup.begin", &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{params}: {error}");
+    }
+    assert!(s.documents().iter().all(|st| st.undo_group.is_none()), "no refused begin opened a group");
 }
 
 /// The end of a group with an owner closes it in the documents that were created and reopened since the begin too: the next
@@ -2394,6 +2536,54 @@ fn paint_scope_replay_refuses_a_command_from_before_the_end_of_another_undo_grou
         assert_eq!(s.doc().unwrap().doc, doc, "joined: {joined}");
         assert_eq!(s.journal, journal, "joined: {joined}");
         s.end_undo_scope(scope, false);
+    }
+}
+
+/// The end of an undo group that changed the color mode keeps the paints of new art for Redo. A scope that changed them
+/// before such an end in another document is not taken back, so that a replay of the journal gives the same Redo. A scope
+/// that left them as they were is taken back.
+#[test]
+fn paint_scope_replay_keeps_the_paints_that_another_undo_group_has_for_redo() {
+    for (weight, joined, replay) in
+        [(None, false, false), (None, true, false), (Some(9.0), false, false), (Some(9.0), true, false), (Some(9.0), false, true)]
+    {
+        let case = format!("weight: {weight:?}, joined: {joined}, replay: {replay}");
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        }
+        s.execute("edit.undoGroup.begin", &json!({"owner": "a"})).unwrap();
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        if joined {
+            s.begin_undo_group();
+        }
+        let before = s.paint.stroke_width;
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("layer.new", &json!({"name": "Scope"})).unwrap();
+        if let Some(weight) = weight {
+            // Nothing is selected: only new art gets the weight.
+            s.execute("stroke.set", &json!({"weight": weight})).unwrap();
+        }
+        assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap(), json!({"ended": true}), "{case}");
+        let mut entries = vec![];
+        if replay {
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            entries.push(s.journal.last().unwrap().clone());
+        }
+        let journal = s.journal.clone();
+        let taken_back = s.replay_paint_scope(scope.clone(), &entries, |_, _, _| true);
+        assert_eq!(taken_back, weight.is_none(), "{case}");
+        assert_eq!(s.journal == journal, !taken_back, "{case}");
+        s.end_undo_scope(scope, false);
+        let mut again = replayed(&s);
+        let redone = [&mut s, &mut again].map(|session| {
+            for (command, params) in [("document.activate", json!({"index": 1})), ("edit.undo", json!({})), ("edit.redo", json!({}))] {
+                session.execute(command, &params).unwrap();
+            }
+            session.paint.stroke_width
+        });
+        assert_eq!(redone, [weight.unwrap_or(before); 2], "{case}");
     }
 }
 
