@@ -1138,9 +1138,10 @@ const NEEDS_A_PARAM: [&str; 91] = [
 /// press can run with none: each opens its dialog for the selection, the current
 /// item or the panel's selection, or reports in the status bar why it cannot. Rename names the
 /// selection, Color Picker… opens for the proxy in front, Brush Options… for the selected path's
-/// brush, Layer Options for the highlighted rows, and Rotate View asks for the angle that its menu
-/// items give.
-pub(crate) const KEY_ONLY_UI: [&str; 16] = [
+/// brush, Layer Options for the highlighted rows, Tool Settings… for the active tool, and Rotate View asks
+/// for the angle that its menu items give.
+pub(crate) const KEY_ONLY_UI: [&str; 17] = [
+    "tool.settings",
     "ui.rename",
     "ui.colorPicker",
     "ui.newSwatch",
@@ -3534,6 +3535,9 @@ mod tests {
         ] {
             assert!(entry(id).is_some_and(|e| listed(&none, &e)), "{id}");
         }
+        // Tool Settings… opens those of the active tool without a `tool`.
+        let settings = entry("tool.settings").expect("Tool Settings… has a row");
+        assert_eq!((settings.label.as_str(), settings.group.as_str(), listed(&none, &settings)), ("Tool Settings…", "Tool", true));
         let (mut app, _ctx) = app();
         app.run("shortcuts.set", json!({"id": "symbol.breakLink", "shortcut": "Cmd+Alt+Shift+F9", "force": true})).unwrap();
         assert_eq!(row(&mut app, "symbol.breakLink").unwrap()["shortcut"], spelled("Cmd+Alt+Shift+F9"));
