@@ -60,13 +60,22 @@ impl BatchGroup {
     }
 
     /// An error when the group or step that the edits of the batch joined is over, also when another one is open instead. The
-    /// app begins a new group only when none is open, and that one ends again without an edit.
+    /// app is asked about the number of that group or step, so the answer is the same whichever document is active by now.
+    /// An app that gave no number is asked for a new group: it begins one only when none is open, and that one ends again
+    /// without an edit.
     fn check_joined(&self, b: &mut dyn Backend) -> Result<(), String> {
-        let now = Self::begin(b, &Value::Null)
-            .map_err(|error| format!("the undo step that the batch's edits joined may have ended before the batch did: {error}"))?;
-        if now.began == Some(true) {
-            now.end(b, false)?;
-        } else if now.joined == self.joined {
+        let unknown = |error: String| format!("the undo step that the batch's edits joined may have ended before the batch did: {error}");
+        let open = if let Some(number) = self.joined {
+            let reply = b.call("engine.execute", json!({"command": BEGIN, "params": {"joined": number}})).map_err(unknown)?;
+            reply["open"] == true
+        } else {
+            let now = Self::begin(b, &Value::Null).map_err(unknown)?;
+            if now.began == Some(true) {
+                now.end(b, false)?;
+            }
+            now.began != Some(true)
+        };
+        if open {
             return Ok(());
         }
         Err("the undo step that the batch's edits joined ended before the batch did. Edits made after that are not in it".into())

@@ -132,8 +132,8 @@ pub(crate) fn svg_source_unchanged(id: &str, result: &Value) -> bool {
     id == "document.editSvgSource" && result.get("changed").and_then(Value::as_u64) == Some(0)
 }
 
-/// Whether the undo group command `id`, which named an owner, neither began nor ended a group, as its `result` says. Such a
-/// command is not journaled, also not as a step of a batch.
+/// Whether the undo group command `id`, which named an owner or asked about an open step, neither began nor ended a group, as
+/// its `result` says. Such a command is not journaled, also not as a step of a batch.
 pub(crate) fn undo_group_unchanged(id: &str, result: &Value) -> bool {
     let reply = match id {
         "edit.undoGroup.begin" => "began",

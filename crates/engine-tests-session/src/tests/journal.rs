@@ -1871,6 +1871,65 @@ fn a_begin_that_joins_an_open_step_gives_the_number_of_that_step() {
     }
 }
 
+/// A begin with the number of a group or step says whether that one is still open, also while another document is active and
+/// has a step of its own. It begins nothing and is not in the journal.
+#[test]
+fn a_begin_with_the_number_of_a_step_says_whether_that_step_is_open() {
+    let open = |s: &mut Session, number: u64| {
+        let before = (s.journal.len(), s.undo_group_owner().map(str::to_owned));
+        let reply = s.execute("edit.undoGroup.begin", &json!({"joined": number})).unwrap();
+        assert_eq!((s.journal.len(), s.undo_group_owner().map(str::to_owned)), before, "{reply}");
+        assert_eq!(reply["began"], false, "{reply}");
+        reply["open"].as_bool().expect("whether the step is open")
+    };
+    let joined = |s: &mut Session| s.execute("edit.undoGroup.begin", &json!({"owner": "batch"})).unwrap()["joined"].as_u64().expect("a number");
+    let mut s = Session::new();
+    for _ in 0..2 {
+        s.execute("file.new", &json!({"created": null})).unwrap();
+        s.execute("shape.rectangle", &rect_step(10)["params"]).unwrap();
+    }
+
+    for begun in [true, false] {
+        s.set_active(0);
+        let drag = if begun { None } else { s.begin_undo_scope() };
+        if begun {
+            s.execute("edit.undoGroup.begin", &json!({"owner": "a"})).unwrap();
+        }
+        let first = joined(&mut s);
+        assert!(open(&mut s, first), "begun: {begun}");
+        s.set_active(1);
+        let other = s.begin_undo_scope().unwrap();
+        let second = joined(&mut s);
+        assert_ne!(first, second, "begun: {begun}: the next edit belongs to the step of the active document");
+        assert_eq!((open(&mut s, first), open(&mut s, second)), (true, true), "begun: {begun}");
+        match drag {
+            Some(drag) => s.end_undo_scope(drag, false),
+            None => assert_eq!(s.execute("edit.undoGroup.end", &json!({"owner": "a"})).unwrap(), json!({"ended": true})),
+        }
+        assert_eq!((open(&mut s, first), open(&mut s, second)), (false, true), "begun: {begun}: the first one ended");
+        s.end_undo_scope(other, false);
+        assert!(!open(&mut s, second), "begun: {begun}");
+    }
+
+    s.begin_interaction("Opacity").unwrap();
+    s.preview("transparency.set", &json!({"opacity": 50})).unwrap();
+    let preview = joined(&mut s);
+    assert!(open(&mut s, preview), "the preview goes on");
+    s.commit_interaction().unwrap();
+    assert!(!open(&mut s, preview), "the preview is over");
+
+    for (params, why) in [
+        (json!({"joined": -1}), "must be the number"),
+        (json!({"joined": "1"}), "must be the number"),
+        (json!({"joined": 1, "owner": "a"}), "goes without `label` and `owner`"),
+        (json!({"joined": 1, "label": "Mine"}), "goes without `label` and `owner`"),
+    ] {
+        let error = s.execute("edit.undoGroup.begin", &params).unwrap_err().to_string();
+        assert!(error.contains(why), "{params}: {error}");
+    }
+    assert!(s.documents().iter().all(|st| st.undo_group.is_none()), "no refused begin opened a group");
+}
+
 /// The end of a group with an owner closes it in the documents that were created and reopened since the begin too: the next
 /// edit there is an undo step of its own.
 #[test]
