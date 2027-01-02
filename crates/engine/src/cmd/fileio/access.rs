@@ -108,13 +108,17 @@ pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineEr
 }
 
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
-/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`), after the `, ` of a
-/// list (`... replaced: <path>, <path>`) or after `cannot resolve `, followed by the end, a separator, a `:` or
-/// a space. A root the message names stays whole, even one inside `path`.
+/// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`), after a `, ` of the list
+/// of replaced files (`... already replaced: <path>, <path>`) or after `cannot resolve `, followed by the end, a
+/// separator, a `:` or a space. A root the message names stays whole, in a list of roots (`... outside the write
+/// roots <root>, <root>: <path>`) and inside `path` too.
 pub(crate) fn naming_in_message(msg: &str, path: &str, name: &str) -> String {
     const BEFORE: [&str; 3] = [": ", ", ", "cannot resolve "];
+    const REPLACED: &str = "already replaced: ";
     let mut out = String::with_capacity(msg.len());
     let mut rest = msg;
+    // Where the list of replaced files begins. A comma before it separates roots.
+    let list = msg.find(REPLACED).map_or(msg.len(), |at| at + REPLACED.len());
     loop {
         if let Some(after) = rest.strip_prefix(path)
             && after.chars().next().is_none_or(|c| matches!(c, '/' | '\\' | ':' | ' '))
@@ -122,7 +126,12 @@ pub(crate) fn naming_in_message(msg: &str, path: &str, name: &str) -> String {
             out.push_str(name);
             rest = after;
         }
-        let Some((i, len)) = BEFORE.iter().filter_map(|b| rest.find(b).map(|i| (i, b.len()))).min() else { break };
+        let files = list.saturating_sub(msg.len() - rest.len());
+        let next = |before: &str| {
+            let from = if before == ", " { files } else { 0 };
+            rest.get(from..)?.find(before).map(|i| (from + i, before.len()))
+        };
+        let Some((i, len)) = BEFORE.into_iter().filter_map(next).min() else { break };
         out.push_str(&rest[..i + len]);
         rest = &rest[i + len..];
     }

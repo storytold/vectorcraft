@@ -747,6 +747,65 @@ fn a_group_canceled_after_undo_of_an_older_step_leaves_none_of_its_3d_settings()
     assert_eq!(depths, [50.0; 2].map(|depth| json!(depth)));
 }
 
+/// Undo of a step that replaced a 3D effect leaves none of the settings remembered later for the one that took its
+/// place, also when the step ran before the panel remembered any. Undo of a step that replaced no effect keeps them.
+#[test]
+fn an_undone_replacement_from_before_any_remembered_settings_leaves_none() {
+    let cases = [("one by one", 50.0), ("in a group", 50.0), ("copied", 50.0), ("equal", 50.0), ("moved", 30.0), ("given again", 30.0)];
+    for (way, depth) in cases {
+        // Undone on its own, and in an undo group that is canceled afterwards.
+        for in_a_group in [false, true] {
+            let mut app = app();
+            app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+            let (selected, other) = beside_a_rotated_square(&mut app);
+            app.run("effect.setParams", json!({"ids": [other], "index": 0, "item": null, "params": {"rotationX": 15.0}})).unwrap();
+            let give = |app: &mut VectorcraftApp| {
+                app.run("appearance.transfer", json!({"source": other, "target": selected, "copy": true})).unwrap();
+            };
+            if matches!(way, "equal" | "given again") {
+                give(&mut app);
+            }
+            if way == "equal" {
+                app.run("paint.setFill", json!({"ids": [other], "color": "#ff0000"})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [selected]})).unwrap();
+            let steps = undo_len(&app);
+            match way {
+                "one by one" => replace_3d_effect(&mut app),
+                "in a group" => {
+                    begin_group_with_another_effect(&mut app);
+                    app.run("edit.undoGroup.end", json!({})).unwrap();
+                }
+                "copied" | "equal" => give(&mut app),
+                "moved" => {
+                    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+                }
+                _ => {
+                    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+                    // The object has this look already, so this makes no undo step.
+                    give(&mut app);
+                    assert_eq!(undo_len(&app), steps + 1);
+                }
+            }
+            app.run("select.set", json!({"ids": [selected]})).unwrap();
+            leave_extrude_depth(&mut app, 30.0);
+            if in_a_group {
+                app.run("edit.undoGroup.begin", json!({"label": "Turn"})).unwrap();
+            }
+            undo_to(&mut app, steps);
+            if in_a_group {
+                app.run("edit.undoGroup.end", json!({"cancel": true})).unwrap();
+            }
+            app.run("select.set", json!({"ids": [selected]})).unwrap();
+            set_type(&mut app, "extrude").unwrap();
+            let (id, params) = effect(&app);
+            assert_eq!(id, "threeD.extrude", "{way}");
+            let now = vectorcraft_effects::merged_params(&id, &params)["depth"].clone();
+            assert_eq!(now, json!(depth), "{way}, in a group: {in_a_group}");
+        }
+    }
+}
+
 /// Canceling a group that continues the newest undo step takes the whole step back, so a 3D effect that the step
 /// replaced before the group opened does not get the settings of the one that took its place.
 #[test]

@@ -2940,14 +2940,22 @@ mod tests {
     }
 
     /// A hidden export folder is named by its name where a message is about it, also more than once, and a root
-    /// that starts with the same text, or a longer path, stays whole.
+    /// that starts with the same text, in a list of roots too, or a longer path, stays whole.
     #[test]
     fn a_hidden_folder_is_named_by_its_name_in_a_message() {
         let f = "/work/out";
         let cases = [
             (
-                "/work/out/c.png: disk full. Replaced: /work/out/a.png, /work/out/b.png, /work/outer/d.png",
-                "out/c.png: disk full. Replaced: out/a.png, out/b.png, /work/outer/d.png",
+                "/work/out/c.png: disk full. These files were already replaced: /work/out/a.png, /work/out/b.png, /work/outer/d.png",
+                "out/c.png: disk full. These files were already replaced: out/a.png, out/b.png, /work/outer/d.png",
+            ),
+            (
+                "automation path rejected: outside the write roots /allowed, /work/out/in: /work/out",
+                "automation path rejected: outside the write roots /allowed, /work/out/in: out",
+            ),
+            (
+                "automation path rejected: outside the read roots /work/out/in, /work/out/on, /allowed: /work/out/a.png. These files were already replaced: /work/out/b.png, /work/out/c.png",
+                "automation path rejected: outside the read roots /work/out/in, /work/out/on, /allowed: out/a.png. These files were already replaced: out/b.png, out/c.png",
             ),
             (
                 "automation path rejected: outside the write root /work/out/in: /work/out",

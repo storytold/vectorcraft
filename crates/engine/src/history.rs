@@ -82,8 +82,8 @@ pub struct HistoryEntry {
     pub(crate) appearance_item_changed: bool,
     /// Row edits accumulated by an open group, so a scope can distinguish its own remaps.
     pub(crate) appearance_item_remaps: u64,
-    /// The places where the step put another effect, or none, in the place of a watched one, once for each time.
-    /// Undo of the step ends the watches there ([`Session::effect_watch`]).
+    /// The places where the step put another effect, or none, in the place of one, watched or not. A place can be
+    /// listed more than once. Undo of the step ends the watches there ([`Session::effect_watch`]).
     pub(crate) replaced_effects: Vec<crate::EffectSlot>,
     /// What Transform Again repeated on this step's `doc` side: put back by Undo and Redo while
     /// General › Transform Again Follows Undo History is on.
