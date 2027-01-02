@@ -262,7 +262,7 @@ fn bend(from: Point, el: PathEl) -> f64 {
 
 /// `path`, in pixels, with its curves as lines. `tolerances` has how far those of each element can be from
 /// it, and [`FINE`] applies to elements without one. A curve that can be [`COARSE`] away stays a curve, which
-/// the drawing library makes into its own lines, up to [`MAX_BEND`]. `None` when all curves stay. When they
+/// the drawing library makes into its own lines, up to [`MAX_BEND`]. `None` when all curves stay. When the others
 /// need more than [`MAX_LINES`], those that need more than [`CURVE_LINES`] get fewer: all of the lines made here
 /// are twice the limit at most. Curves that can then be [`COARSE`] away are left to the drawing library too.
 fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
@@ -275,8 +275,9 @@ fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
             (*el, from, bend, tolerance.max(bend / (MOST * MOST)))
         })
     };
+    let into_lines = |bend: f64, tolerance: f64| (bend > 0.0 && tolerance < COARSE) || bend > MAX_BEND;
     let (mut curves, mut lines) = (0_usize, 0.0_f64);
-    for (_, _, bend, tolerance) in edges().filter(|(_, _, bend, _)| *bend > 0.0) {
+    for (_, _, bend, tolerance) in edges().filter(|(_, _, bend, tolerance)| into_lines(*bend, *tolerance)) {
         curves += 1;
         lines += (bend / tolerance).sqrt().ceil().min(MOST);
     }
@@ -287,7 +288,7 @@ fn in_lines(path: &BezPath, tolerances: &[f64]) -> Option<BezPath> {
     for (el, from, bend, tolerance) in edges() {
         let few = tolerance.max(bend / f64::from(CURVE_LINES * CURVE_LINES));
         let tolerance = if wider > 1.0 { few.min(tolerance * wider) } else { tolerance };
-        if (bend > 0.0 && tolerance < COARSE) || bend > MAX_BEND || bend.is_nan() {
+        if into_lines(bend, tolerance) || bend.is_nan() {
             divided = true;
             // A curve gets the same lines in either of its two forms.
             let el = match el {
@@ -2029,6 +2030,26 @@ mod tests {
         let drawn = in_lines(&path, &[]).expect("they are made into lines");
         let each = drawn.elements().len() / 10_000;
         assert!(curves(&drawn) == 0 && each > 1 && each < 50, "{each} lines for each curve");
+    }
+
+    /// Curves that the drawing library makes into lines leave the limit for a path to the others.
+    #[test]
+    fn curves_that_stay_take_no_lines_from_a_thin_one() {
+        let drawn = |wide: usize| {
+            let mut path = BezPath::new();
+            path.move_to((0.0, 0.0));
+            for _ in 0..wide {
+                path.curve_to((0.0, 3000.0), (3000.0, 3000.0), (0.0, 0.0));
+            }
+            path.curve_to((10.0, 8.0), (30.0, 8.0), (40.0, 0.0));
+            let mut tolerances = vec![COARSE; wide + 1];
+            tolerances.push(FINE);
+            let lines = in_lines(&path, &tolerances).expect("the thin one is made into lines");
+            (curves(&lines), lines.elements().len() - 1 - curves(&lines))
+        };
+        let (stay, alone) = drawn(0);
+        assert!(stay == 0 && alone > 2 * CURVE_LINES as usize, "{alone} lines");
+        assert_eq!(drawn(2000), (2000, alone));
     }
 
     /// Two bands of different widths that share a curved edge get the same lines along it.
