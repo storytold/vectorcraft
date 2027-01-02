@@ -14,11 +14,10 @@ use vectorcraft_brush::Brush;
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::stroke_geometry::{RegionAdder, RegionsAhead};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
-use vectorcraft_render::effects::{has_geometry, try_whole_effects};
+use vectorcraft_render::effects::{self, has_geometry, try_whole_effects};
 
 use super::{Result, StaysStroked, outlinable, outline_strokes_under, stroked_objects, try_outline_strokes};
 use crate::cmd::effectcmd::Around;
-use crate::cmd::faces::KeptFaces;
 
 /// The most threads that make areas at once.
 const MAX_THREADS: usize = 8;
@@ -68,18 +67,16 @@ impl<'a> Ahead<'a> {
     }
 
     /// Prepares to make the stroke areas of `objects` in batches. A batch ends when its areas take `budget`
-    /// bytes. Objects that keep their strokes because of a 3D effect are removed. No areas are made ahead on one
+    /// bytes. Objects that may keep their strokes because of a 3D effect are removed. No areas are made ahead on one
     /// thread, which does not ask for the objects, for fewer than two objects or `min_anchors` anchors, or in a
     /// document that draws plug-in effects, which run on the thread of the edit.
     fn with(d: &Document, brushes: &'a [Brush], objects: impl FnOnce() -> Vec<Node>, limits: Limits) -> Self {
         let Limits { threads, budget, min_anchors } = limits;
         let mut objects = if threads < 2 { vec![] } else { objects() };
         let enough = |objects: &[Node]| objects.len() >= 2 && objects.iter().map(anchor_count).sum::<usize>() >= min_anchors;
-        // Finding the 3D effects can build their art, and the search for plug-in effects goes through the whole
-        // document, so both come after the counts.
+        // The search for plug-in effects goes through the whole document, so it comes after the counts.
         let threads = if enough(&objects) {
-            let mut faces = KeptFaces::default();
-            objects.retain(|n| !faces.keeps_strokes(d, n, n.id));
+            objects.retain(|n| !may_keep_strokes(d, n));
             if enough(&objects) && !vectorcraft_render::draws_plugin_effects(d) { threads } else { 0 }
         } else {
             0
@@ -188,6 +185,16 @@ fn objects_to_outline(d: &Document, roots: &[NodeId], keeps: &HashMap<NodeId, bo
             && stroked(n)
     });
     objects
+}
+
+/// Can a 3D effect around `n`, an object of [`objects_to_outline`], make it keep its strokes? This looks at the
+/// effects without building their faces. Where there is such an effect, the edit builds them and decides
+/// ([`KeptFaces::keeps_strokes`](crate::cmd::faces::KeptFaces::keeps_strokes)).
+fn may_keep_strokes(d: &Document, n: &Node) -> bool {
+    let holds = |id: &str| effects::is_revolve(id) || (effects::is_solid_effect(id) && effects::paints_twice(d, n));
+    d.ancestry(n.id).is_some_and(|up| {
+        up.iter().rev().skip(1).filter_map(|id| d.node(*id)).any(|a| a.appearance.effects.iter().any(|e| e.visible && holds(&e.id)))
+    })
 }
 
 /// Counts the anchors of a path or the member paths of a compound path.
