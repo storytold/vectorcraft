@@ -1604,10 +1604,11 @@ pub(crate) fn note_incomplete_effects(doc: &Document, areas: Option<&[craft_geom
 fn leave_out_clear_art(doc: &mut Document) {
     use vectorcraft_render::effects::{holds_or_clips_members, preview::members_map};
 
-    /// Takes these objects out of `art`, whose objects knock each other out with `knockout`, or turns their effects off
-    /// when an effect around `art` has `measured` it. Nothing is copied where there are none.
-    fn leave_out(doc: &Document, art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: bool, measured: bool) {
-        let clear = |at: usize, n: &Node| clip != Some(at) && n.opacity <= 0.0 && !(knockout && !n.knockout_shape);
+    /// Takes these objects out of `art`, or turns their effects off when an effect around `art` has `measured` it.
+    /// `knockout` tells whether an object of `art` is in a knockout group or page. Nothing is copied where there are
+    /// none.
+    fn leave_out(doc: &Document, art: &mut Vec<Arc<Node>>, clip: Option<usize>, knockout: &dyn Fn(NodeId) -> bool, measured: bool) {
+        let clear = |at: usize, n: &Node| clip != Some(at) && n.opacity <= 0.0 && (n.knockout_shape || !knockout(n.id));
         let path = clip.and_then(|at| art.get(at)).map(Arc::as_ptr);
         if measured {
             for (at, n) in art.iter_mut().enumerate() {
@@ -1636,14 +1637,14 @@ fn leave_out_clear_art(doc: &mut Document) {
             {
                 continue;
             }
-            let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout));
+            let (clip, knockout) = (n.clipping_path_index(), n.knocks_out(knockout(n.id)));
             if let Some(members) = Arc::make_mut(n).children_mut() {
-                leave_out(doc, members, clip, knockout, measured || !plain);
+                leave_out(doc, members, clip, &|_| knockout, measured || !plain);
             }
         }
     }
     let whole = doc.clone();
-    leave_out(&whole, &mut doc.layers, None, whole.page_knockout, false);
+    leave_out(&whole, &mut doc.layers, None, &whole.layers_in_knockout_page(), false);
 }
 
 /// Whether `n` or an object in it has something that [`with_effects_off`] turns off or takes away.
@@ -1660,13 +1661,14 @@ fn effects_to_turn_off(n: &Node) -> bool {
             || n.extras().mask.is_some()
             || !n.extras().symbol_overrides.is_empty()
             || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())
+            || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
             || node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. }))
     };
     n.try_walk(&mut |c| if has(c) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
-/// `n` with its effects and those of the objects in it turned off, and without their opacity masks and brushes. Black
-/// takes the place of their patterns.
+/// `n` with its effects and those of the objects in it turned off, and without their opacity masks, their brushes and
+/// the distortion of their Repeaters. Black takes the place of their patterns.
 fn with_effects_off(n: &Node) -> Node {
     use vectorcraft_color::{Color, Paint};
 
@@ -1691,6 +1693,12 @@ fn with_effects_off(n: &Node) -> Node {
         && let Some(look) = &mut t.type_path_paint
     {
         turn_off(look);
+    }
+    if let NodeKind::Repeat(r) = &mut n.kind
+        && let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut r.kind
+    {
+        // The copies are laid out as before, and no effect of the boundary distorts them.
+        grid.boundary_distortion = None;
     }
     vectorcraft_doc::swatches::node_paints_mut(&mut n).for_each(without_pattern);
     if let Some(extras) = n.extras_if_any() {
@@ -2623,6 +2631,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
         // Measured in boxes of its own, which find symbols through the same index.
         let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
+        // test-lint: allow brush-reach `live` adds the live effects in the brush art
         let reach = vectorcraft_brush::reach_within(symbols, n);
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
         // The live effects in brush art can paint past the room measured from the brushes.
@@ -2656,6 +2665,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
     }
     /// The box around all that [`reaches`] measures of `n`. `None` when its effects leave nothing to measure.
     fn painted_box(n: &Arc<Node>, symbols: &SymbolBoxes, renderer: &mut vectorcraft_render::Renderer) -> Option<craft_geom::Rect> {
+        // test-lint: allow brush-reach `live_brush_reach` adds the live effects in the brush art
         let room = vectorcraft_brush::reach_within(symbols, n) + live_brush_reach(n, symbols);
         let drawn = renderer.effect_bounds(symbols, n)?.inflate(room, room);
         let own = if reshaped(n) { None } else { n.visual_bounds_with(symbols).map(|b| b.inflate(room, room)) };
@@ -2843,8 +2853,9 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             // Offset Path also grows the clipping path, and a Transform effect can scale it and not the strokes of
             // the members, so the two are compared after such an effect.
             if let Some(clip) = group.clip.filter(|_| !cuts_first) {
-                let reach = vectorcraft_brush::reach_within(symbols, &drawn);
-                let bounds = renderer.effect_bounds(symbols, &drawn).map(|b| b.inflate(reach, reach) + to_place.translation());
+                // test-lint: allow brush-reach `live_brush_reach` adds the live effects in the brush art
+                let room = vectorcraft_brush::reach_within(symbols, &drawn) + live_brush_reach(&drawn, symbols);
+                let bounds = renderer.effect_bounds(symbols, &drawn).map(|b| b.inflate(room, room) + to_place.translation());
                 if bounds.is_some_and(|b| clipped_regions(clip, symbols, &[back.transform_rect_bbox(b)]).is_empty()) {
                     return false;
                 }
