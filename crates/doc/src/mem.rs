@@ -218,7 +218,7 @@ struct Compared {
     old: usize,
     new: usize,
     /// The part of `new` that copies what the old version has: the document itself, and the lists
-    /// and settings as far as they are no longer than the old ones.
+    /// and settings up to the size that those of the old version have.
     copied: usize,
 }
 
