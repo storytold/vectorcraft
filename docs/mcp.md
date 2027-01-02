@@ -26008,9 +26008,29 @@ the art give none, nor does art that clip groups and clipping layers without eff
 with partly transparent pixels, and at Level 2 one with fully clear pixels, is flattened with the art under it, as in
 EPS export.
 
-PostScript separations (`output.mode: "separations"`) make the plate of each ink first and flatten each plate by itself,
-so see-through spot art stays on the plate of its ink. A preset with `preserveOverprints: false` drops the overprints of
-the art, that of brushes included; `output.overprintBlack` still makes solid black overprint.
+PostScript separations (`output.mode: "separations"`) make the plates first and flatten their transparency after that, so
+see-through spot art stays on the plate of its ink. When process plates need transparency flattening and can share it,
+the plates of cyan, magenta, yellow and black are made from one CMYK page that is flattened once. Hue, Saturation, Color
+and Luminosity then blend these inks as they do in a CMYK document. When there is no transparency to flatten, each plate
+takes the outline options on its own. The plate of each spot ink is flattened by itself. When there is transparency and
+any of the following applies, the process plates are flattened one by one and these four modes blend each ink alone.
+`file.print` warns of it when printed art uses one of these modes in an object, a fill, a stroke, or a shadow or glow
+that paints:
+
+- The document holds an overprint (also one that `output.overprintBlack` adds), a gradient with a method other than
+  Classic, an image with plates of its own, a CMYK image with transparency, a brush with live effects in its art, or a
+  mesh with live effects that mixes a spot ink with another color. Symbols, patterns and brushes that no art uses count.
+- The document holds an opacity mask, and the job converts colors with another profile or intent than the document.
+- The document holds an RGB or grayscale image, and the document's RGB space is not sRGB or the CMYK space of the job is
+  Device CMYK.
+- The document holds an RGB or grayscale image that has transparency, but whose pixels are all fully clear or opaque
+  when their alpha is rounded to 8 bits.
+- The document holds a CMYK image whose ink amounts the job has to convert and can't read, or an opaque RGB or grayscale
+  image that can be read but has too many pixels to store in ink amounts.
+- The preset preserves alpha, or flattening makes an image that can't be stored in ink amounts.
+
+A preset with `preserveOverprints: false` drops the overprints of the art, that of brushes included;
+`output.overprintBlack` still makes solid black overprint.
 
 With Preserve Overprints, EPS export and composite PostScript printing apply a brush stroke's overprint to the
 paints and colorized images in its brush art. PostScript separations do too, also in the art of a placed file that the

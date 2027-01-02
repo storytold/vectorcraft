@@ -3,11 +3,11 @@
 //! or the document's raster effects resolution), and a flattener preset
 //! flattens transparency, both on the document as it prints (only the layers that print,
 //! overprints discarded or simulated in composite output) before it is laid out on paper.
-//! PostScript separations flatten each plate instead ([`flatten_plate`]).
+//! PostScript separations flatten their plates instead ([`FlatPlates`]).
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
@@ -24,8 +24,9 @@ use vectorcraft_doc::{
     SymbolBoxes, TextObject, live,
 };
 use vectorcraft_eps::Level;
+use vectorcraft_flatten::document_shows_transparency;
 use vectorcraft_flatten::gradient_inks::{MIXES_SHIFTED, SPOTS_TO_PROCESS};
-use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintSettings};
+use vectorcraft_pdf::{DocumentColors, OutputMode, PrintOverprints, PrintPlan, PrintSettings, ProcessPage};
 use vectorcraft_render::effects::MarkedFrames;
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
 use vectorcraft_text::{FontDb, decorations, laid_out};
@@ -105,14 +106,30 @@ pub(crate) struct PreparedNotes {
     /// PostScript only: transparent art was flattened into art on the printed sheets, or pattern fills
     /// were expanded for the images in their tiles.
     pub(crate) transparency_flattened: bool,
-    /// Type and strokes that the outline options leave as they are on the plates of
-    /// [`flatten_plate`], for one [`live_instance_warning`] about all of them.
+    /// PostScript separations only: each plate of a process ink was flattened by itself ([`FlatPlates`]), so
+    /// art blends with each of these inks alone.
+    pub(crate) process_plates_apart: bool,
+    /// Type and strokes that the outline options leave as they are on [`FlatPlates`], for one
+    /// [`live_instance_warning`] about all of them.
     pub(crate) live_text: bool,
     pub(crate) live_strokes: bool,
     /// The contour gradients that the flattener drew with their first stop, and at a lower resolution
     /// ([`super::rasterfx::contour_counts`]), on the printed sheets and off them. `losses` has the
     /// notes for those that print.
     pub(crate) flattened_contours: (usize, usize),
+}
+
+impl PreparedNotes {
+    /// Add what [`flatten_plate`] noted in `plate`, each loss once.
+    fn add_plate(&mut self, plate: Self) {
+        let mut noted: HashSet<String> = self.losses.iter().cloned().collect();
+        self.losses.extend(plate.losses.into_iter().filter(|loss| noted.insert(loss.clone())));
+        self.transparency_flattened |= plate.transparency_flattened;
+        self.live_text |= plate.live_text;
+        self.live_strokes |= plate.live_strokes;
+        self.flattened_contours.0 += plate.flattened_contours.0;
+        self.flattened_contours.1 += plate.flattened_contours.1;
+    }
 }
 
 /// [`prepare`], with the note on an image Print as Bitmap prints below `advanced.bitmapResolution`
@@ -253,7 +270,7 @@ fn note_flattened_contours(doc: &Document, o: &FlattenOptions, pages: Option<&[R
     output.flattened_contours.1 += drawn.1 - before.1;
 }
 
-/// The document as it prints that separations of `set` start from when they flatten each plate with
+/// The document as it prints that separations of `set` start from when their plates are flattened with
 /// `preset`: placed documents are groups of their art, so that their colors take each plate's ink
 /// where they flatten, and keep the Pathfinder effects that combine the faces of their 3D effects. The
 /// art's own overprints are gone when `preset` doesn't preserve overprints
@@ -321,31 +338,147 @@ fn clear_brush_overprints(doc: &mut Document) {
     }
 }
 
-/// `plate`, the grays of one ink, with its transparency flattened with `preset` for PostScript of
-/// `level`, or `None` when it has none to flatten. Each ink is composited by itself, so art in a
-/// spot ink stays on that ink's plate. `pages`: the parts of the document that the sheets of the
-/// plate print. `output` takes what the plate reports, once for all the plates of a job.
-pub(crate) fn flatten_plate(
-    plate: &Document,
-    preset: &FlattenOptions,
+/// The plates of a PostScript separation with their transparency flattened with a preset, made one at a time
+/// as the writer asks for them. When the process inks can share transparency flattening, their plates are made
+/// from one CMYK page ([`ProcessPage`]), so these inks are composited together. The plate of a spot ink is
+/// flattened by itself, and art in a spot ink stays on it. Each process plate is flattened by itself too
+/// when the job has no such page.
+pub(crate) struct FlatPlates<'a> {
+    plan: &'a PrintPlan<'a>,
+    set: &'a PrintSettings,
+    preset: &'a FlattenOptions,
     level: Level,
-    pages: &[Rect],
-    output: &mut PreparedNotes,
-) -> Result<Option<Document>> {
+    process: ProcessPlates,
+    /// The process plates that the writer has still to ask for.
+    left: usize,
+}
+
+/// What [`FlatPlates`] makes the process plates from.
+enum ProcessPlates {
+    /// The printed process plates have yet to be checked for transparency.
+    Unmade,
+    /// The process plates show no transparency. Keep the scanned options for outlining.
+    NoTransparency(BTreeMap<usize, FlattenOptions>),
+    /// Each process plate composites transparency by itself, using the options already scanned when available.
+    Each(BTreeMap<usize, FlattenOptions>),
+    /// This holds the page before flattening and the flattened document if it changed.
+    Page(Box<(ProcessPage, Option<Document>)>),
+}
+
+impl<'a> FlatPlates<'a> {
+    /// The plates of `plan`, a separation of `set` for PostScript of `level`, flattened with `preset`.
+    pub(crate) fn new(plan: &'a PrintPlan<'a>, set: &'a PrintSettings, preset: &'a FlattenOptions, level: Level) -> Self {
+        let process = plan.sheets.iter().filter(|sheet| sheet.ink.as_ref().is_some_and(|ink| !ink.spot)).filter_map(|sheet| sheet.plate);
+        let left = process.collect::<BTreeSet<_>>().len();
+        Self { plan, set, preset, level, process: ProcessPlates::Unmade, left }
+    }
+
+    /// The plate that sheet `sheet` of the plan prints, or `None` when it has no transparency to flatten.
+    /// `output` takes what the plates report, once for all the plates of a job.
+    pub(crate) fn of_sheet(&mut self, sheet: usize, output: &mut PreparedNotes) -> Result<Option<Document>> {
+        let plan = self.plan;
+        let Some(sheet) = plan.sheets.get(sheet) else { return Ok(None) };
+        let Some(index) = sheet.plate else { return Ok(None) };
+        let Some(plate) = plan.plates.get(index) else { return Ok(None) };
+        let pages = super::print::sheet_areas(plan.sheets.iter().filter(|other| other.plate == sheet.plate));
+        let Some(ink) = sheet.ink.as_ref().filter(|ink| !ink.spot) else {
+            return flatten_plate(plate, &plate_options(plate, self.preset, self.level)?, &pages, output);
+        };
+        if matches!(self.process, ProcessPlates::Unmade) {
+            self.process = self.process_page(index, &pages, output)?;
+            output.process_plates_apart |= matches!(self.process, ProcessPlates::Each(_));
+        }
+        self.left = self.left.saturating_sub(1);
+        if let ProcessPlates::NoTransparency(options) | ProcessPlates::Each(options) = &mut self.process {
+            let options = match options.remove(&index) {
+                Some(options) => options,
+                None => plate_options(plate, self.preset, self.level)?,
+            };
+            return flatten_plate(plate, &options, &pages, output);
+        }
+        let ProcessPlates::Page(page) = &self.process else { return Ok(None) };
+        let (page, flat) = &**page;
+        let made = flat.as_ref().map(|flat| page.plate(flat, plate, &ink.name)).transpose().map_err(|e| pdf_error(super::print::PRINT, e));
+        if self.left == 0 {
+            // The page is not kept in memory for the plates of the spot inks.
+            self.process = ProcessPlates::Unmade;
+        }
+        made
+    }
+
+    /// The page of the process inks, flattened for the parts `pages` of the document that the sheets of each
+    /// process plate print. The scan starts at plate `first` and stops at the first printed process plate
+    /// that shows transparency.
+    fn process_page(&self, first: usize, pages: &[Rect], output: &mut PreparedNotes) -> Result<ProcessPlates> {
+        let plan = self.plan;
+        let process = plan.sheets.iter().filter(|sheet| sheet.ink.as_ref().is_some_and(|ink| !ink.spot)).filter_map(|sheet| sheet.plate);
+        let mut options = BTreeMap::new();
+        let mut transparent = false;
+        for index in std::iter::once(first).chain(process) {
+            if options.contains_key(&index) {
+                continue;
+            }
+            let Some(plate) = plan.plates.get(index) else { continue };
+            let o = plate_options(plate, self.preset, self.level)?;
+            let areas = if index == first {
+                Cow::Borrowed(pages)
+            } else {
+                Cow::Owned(super::print::sheet_areas(plan.sheets.iter().filter(|sheet| sheet.plate == Some(index))))
+            };
+            transparent = document_shows_transparency(plate, &o, &areas);
+            options.insert(index, o);
+            if transparent {
+                break;
+            }
+        }
+        if !transparent {
+            return Ok(ProcessPlates::NoTransparency(options));
+        }
+        // The images of a CMYK page that are made for art with alpha are in screen colors.
+        if self.preset.preserve_alpha {
+            return Ok(ProcessPlates::Each(options));
+        }
+        let page = ProcessPage::of(&self.plan.doc, self.set).map_err(|e| pdf_error(super::print::PRINT, e))?;
+        let Some(page) = page else { return Ok(ProcessPlates::Each(options)) };
+        let mut notes = PreparedNotes::default();
+        let flatten = || flatten_plate(page.art(), &plate_options(page.art(), self.preset, self.level)?, pages, &mut notes);
+        let flat = vectorcraft_pdf::in_separation_spaces(&self.plan.doc, self.set, flatten)?;
+        if flat.as_ref().is_some_and(|flat| !page.gives_plates(flat)) {
+            // The page doesn't print, so the job reports only what the plates note. The counts are of all the
+            // contour gradients that were drawn.
+            output.add_plate(PreparedNotes { flattened_contours: notes.flattened_contours, ..Default::default() });
+            return Ok(ProcessPlates::Each(options));
+        }
+        output.add_plate(notes);
+        Ok(ProcessPlates::Page(Box::new((page, flat))))
+    }
+}
+
+/// `plate`, the grays of one ink or the CMYK page of the process inks, with its transparency flattened with
+/// `o`, or `None` when it has none to flatten. The sheets of the plate print the parts in `pages`.
+/// `output` takes what the plate reports, once for all the plates of a job.
+fn flatten_plate(plate: &Document, o: &FlattenOptions, pages: &[Rect], output: &mut PreparedNotes) -> Result<Option<Document>> {
     cancel::check()?;
-    // The overprints left on a plate put its ink down, and the art they show is composited here.
-    let mut o = FlattenOptions { preserve_overprints: true, plate: true, ..preset.clone() };
-    o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
     let contours = contour_counts();
-    let (flat, notes) = flatten_document_noting_undecoded(plate, &o, Some(pages), None)?;
+    let (flat, notes) = flatten_document_noting_undecoded(plate, o, Some(pages), None)?;
     output.transparency_flattened |= notes.flattened_on_pages;
-    note_flattened_contours(plate, &o, Some(pages), contours, output);
+    note_flattened_contours(plate, o, Some(pages), contours, output);
     output.live_text |= notes.live_text;
     output.live_strokes |= notes.live_strokes;
     if notes.undecoded && !output.losses.iter().any(|loss| loss == super::rasterfx::UNDECODED) {
         output.losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(flat)
+}
+
+/// This sets up the flattening options for a grayscale plate or a CMYK page.
+fn plate_options(plate: &Document, preset: &FlattenOptions, level: Level) -> Result<FlattenOptions> {
+    cancel::check()?;
+    // The overprints left on a plate put its ink down, and the art they show is composited here. Images made
+    // for a CMYK page hold ink amounts.
+    let mut o = FlattenOptions { preserve_overprints: true, plate: true, ink_images: true, ..preset.clone() };
+    o.over_white = Some(OverWhite::of(plate, level == Level::Three)?);
+    Ok(o)
 }
 
 fn sheets_changed(before: Option<&[Rect]>, after: Option<&[Rect]>) -> bool {
@@ -1890,6 +2023,109 @@ fn bitmap_document(cmd: &str, doc: &Document, set: &PrintSettings, rich_black: b
     }
     out.layers = vec![Arc::new(layer)];
     Ok((out, resolutions))
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_page_is_made_when_plates_show_transparency() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, ColorMode};
+    use vectorcraft_pdf::{PrintOptions, plan};
+
+    let mut set = PrintSettings::default();
+    set.output.mode = OutputMode::Separations;
+    let opts = PrintOptions { settings: set, postscript: true, ..Default::default() };
+    let preset = FlattenOptions::default();
+    for (opacity, needs_page) in [(1.0, false), (0.5, true)] {
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+        let mut node = Node::path(doc.alloc_id(), square, Appearance::basic(black, Paint::None, 0.0));
+        node.opacity = opacity;
+        doc.insert(doc.default_layer(), 0, node).unwrap();
+        let job = plan(&doc, &opts).unwrap();
+        let cyan = job.sheets.iter().position(|sheet| sheet.ink.as_ref().is_some_and(|ink| ink.name == "Cyan")).unwrap();
+        let mut plates = FlatPlates::new(&job, &opts.settings, &preset, Level::Three);
+        let mut notes = PreparedNotes::default();
+        let _ = plates.of_sheet(cyan, &mut notes).unwrap();
+        assert_eq!(matches!(plates.process, ProcessPlates::Page(_)), needs_page, "opacity {opacity}");
+        assert!(!notes.process_plates_apart);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn process_plates_flatten_apart_when_only_a_later_plate_shows_transparency() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, ColorMode};
+    use vectorcraft_pdf::{PrintOptions, plan};
+
+    let mut set = PrintSettings::default();
+    set.output.mode = OutputMode::Separations;
+    let opts = PrintOptions { settings: set, postscript: true, ..Default::default() };
+    let preset = FlattenOptions::default();
+    let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+    let mut appearance = Appearance::basic(black, Paint::None, 0.0);
+    let fill = appearance.fill_mut().unwrap();
+    fill.overprint = true;
+    fill.opacity = 0.5;
+    let node = Node::path(doc.alloc_id(), square, appearance);
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+
+    let job = plan(&doc, &opts).unwrap();
+    for (sheet, name, transparent) in [(job.order[0], "Cyan", false), (job.order[3], "Black", true)] {
+        let sheet = &job.sheets[sheet];
+        assert_eq!(sheet.ink.as_ref().unwrap().name, name);
+        let plate = &job.plates[sheet.plate.unwrap()];
+        let options = plate_options(plate, &preset, Level::Three).unwrap();
+        let pages = super::print::sheet_areas(job.sheets.iter().filter(|other| other.plate == sheet.plate));
+        assert_eq!(document_shows_transparency(plate, &options, &pages), transparent, "{name}");
+    }
+    let mut plates = FlatPlates::new(&job, &opts.settings, &preset, Level::Three);
+    let mut notes = PreparedNotes::default();
+    let _ = plates.of_sheet(job.order[0], &mut notes).unwrap();
+    assert!(notes.process_plates_apart);
+}
+
+#[cfg(test)]
+#[test]
+fn a_process_plate_reuses_the_image_checks_from_the_transparency_scan() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::decode::decodes;
+    use vectorcraft_doc::{Appearance, ColorMode};
+    use vectorcraft_pdf::{PrintOptions, plan};
+
+    let mut set = PrintSettings::default();
+    set.output.mode = OutputMode::Separations;
+    let opts = PrintOptions { settings: set, postscript: true, ..Default::default() };
+    let preset = FlattenOptions::default();
+    let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let square = craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0));
+    let node = Node::path(doc.alloc_id(), square, Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(doc.default_layer(), 0, node).unwrap();
+    let mut job = plan(&doc, &opts).unwrap();
+    let sheet = job.order[0];
+    let plate = &mut job.plates[job.sheets[sheet].plate.unwrap()];
+
+    // Two different stored images make each scan miss the cache, and neither is drawn.
+    for shade in [80_u8, 180] {
+        let pixels = image::RgbaImage::from_pixel(1, 1, image::Rgba([shade, 0, 0, 255]));
+        let mut png = Vec::new();
+        pixels.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        plate.images.insert(shade.to_string(), ImageBlob::png(png));
+    }
+    let before = decodes();
+    let _ = plate_options(plate, &preset, Level::Three).unwrap();
+    let one_scan = decodes() - before;
+    assert!(one_scan > 0);
+
+    let mut plates = FlatPlates::new(&job, &opts.settings, &preset, Level::Three);
+    let before = decodes();
+    let _ = plates.of_sheet(sheet, &mut PreparedNotes::default()).unwrap();
+    assert_eq!(decodes() - before, one_scan);
 }
 
 #[cfg(test)]
