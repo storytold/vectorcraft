@@ -34,7 +34,7 @@ use crate::unflushed::note_without_flush;
 #[cfg(windows)]
 pub use crate::windows_replace::keep_permissions;
 #[cfg(windows)]
-use crate::windows_replace::{create_like, put_checked, writable};
+use crate::windows_replace::{create_like, new_files_removable, put_checked, writable};
 
 /// Reports whether a write error identifies a read-only location.
 /// It returns false for recovery errors and for errors flushing a directory after a completed write, including PermissionDenied.
@@ -311,8 +311,11 @@ fn write_checked_in(
     // Through the open folder, which may have moved.
     let in_use = |file: &Path| rustix::fs::statat(&dir, file.file_name().unwrap_or_default(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
     let create = |tmp: &Path| Ok(File::from(rustix::fs::openat(&dir, tmp.file_name().unwrap_or_default(), new_file, mode)?));
-    let (tmp, made) = match at_free_temp_path(&target, in_use, create) {
-        Ok((tmp, file)) => (tmp, Ok(file)),
+    let create_mark =
+        |mark: &Path| Ok(File::from(rustix::fs::openat(&dir, mark.file_name().unwrap_or_default(), new_file, Mode::RUSR | Mode::WUSR)?));
+    let remove = |file: &Path| rustix::fs::unlinkat(&dir, file.file_name().unwrap_or_default(), AtFlags::empty()).map_err(io::Error::from);
+    let (tmp, made) = match at_marked_temp_path(&target, in_use, create_mark, remove, create) {
+        Ok((tmp, made)) => (tmp, Ok(made)),
         // `copy_to_new` moves an incomplete new file to this name.
         Err(e) => (temp_path(&target)?, Err(e)),
     };
@@ -400,13 +403,9 @@ fn write_checked_in(
     #[cfg(not(test))]
     let rename_refused = || false;
     match made {
-        Ok(mut f) => {
-            let marked =
-                mark_unfinished(Path::new(&tmp_name), |mark| Ok(File::from(rustix::fs::openat(&dir, mark, new_file, Mode::RUSR | Mode::WUSR)?)));
+        Ok((mut f, marked)) => {
             let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
-            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), |file| {
-                rustix::fs::unlinkat(&dir, file, AtFlags::empty()).map_err(io::Error::from)
-            });
+            let filled = unmark_filled(filled, Some(marked), Path::new(&tmp_name), remove);
             // Checked before the temporary file takes the old file's wider permissions, and again
             // right before the rename.
             if let Err(e) = filled.and_then(|()| still_allowed()) {
@@ -779,9 +778,7 @@ fn write_atomic_staged(
     }
     let target = &resolved.target;
     let check = || still_leads_to(path, resolved).and_then(|()| check());
-    let (tmp, mut f, refused) = staging_file(target, create)?;
-    // Cleanup looks only beside the target.
-    let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
+    let Staged { tmp, file: mut f, marked, refused } = staging_file(target, create)?;
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
     let filled = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file));
@@ -890,8 +887,9 @@ pub(crate) fn mark_kept(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<Fil
 /// The extension of the file that [`mark_kept`] makes.
 pub(crate) const KEPT_MARK: &str = "keep";
 
-/// Makes a file with the name of the new file `tmp` and the extension [`UNFINISHED_MARK`]. While it is
-/// there and not empty, `tmp` is not whole, so a later save may remove it once this process has ended
+/// Makes a file with the name of the temporary file `tmp`, which is made next, and the extension
+/// [`UNFINISHED_MARK`]. While it is there and not empty, `tmp` is not whole, or is a second name of the
+/// unchanged document, so a later save may remove it once this process has ended
 /// ([`crate::remove_unfinished`]). `beside` makes it in the folder of `tmp`, and never in place of another
 /// file. The save goes on without it: a `tmp` without a mark is never removed.
 pub(crate) fn mark_unfinished(tmp: &Path, beside: impl FnOnce(&Path) -> io::Result<File>) -> io::Result<File> {
@@ -1137,9 +1135,7 @@ fn write_new_staged(
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     file_path(path)?;
-    let (tmp, mut f, refused) = staging_file(path, create)?;
-    // Cleanup looks only beside `path`.
-    let marked = refused.is_none().then(|| mark_unfinished(&tmp, create_private));
+    let Staged { tmp, file: mut f, marked, refused } = staging_file(path, create)?;
     let filled = fill(&mut f).and_then(|()| sync_file(&f)).and_then(|()| not_cancelled());
     drop(f);
     let placed = unmark_filled(filled, marked, &tmp, |file| std::fs::remove_file(file)).and_then(|()| match refused {
@@ -1633,11 +1629,16 @@ pub(crate) fn temp_path(target: &Path) -> io::Result<PathBuf> {
 }
 
 /// The temporary file for `target`, which `create` makes beside it, and its path. In a folder that takes no
-/// temporary file it is in the system's folder, and the third value says why. An error when nothing can be
-/// saved at `target`: its folder is not there, or the volume is full.
-fn staging_file(target: &Path, create: impl FnMut(&Path) -> io::Result<File>) -> io::Result<(PathBuf, File, Option<io::Error>)> {
-    let refused = match at_free_temp_path(target, name_in_use, create) {
-        Ok((beside, file)) => return Ok((beside, file, None)),
+/// temporary file, or on Windows one where a new file can't be deleted again, it is in the system's folder. An
+/// error when nothing can be saved at `target`: its folder is not there, or the volume is full.
+fn staging_file(target: &Path, create: impl FnMut(&Path) -> io::Result<File>) -> io::Result<Staged> {
+    #[cfg(windows)]
+    let removable = new_files_removable(target);
+    #[cfg(not(windows))]
+    let removable: io::Result<()> = Ok(());
+    let beside = removable.and_then(|()| at_marked_temp_path(target, name_in_use, create_private, |file| std::fs::remove_file(file), create));
+    let refused = match beside {
+        Ok((tmp, (file, marked))) => return Ok(Staged { tmp, file, marked: Some(marked), refused: None }),
         Err(e) => e,
     };
     if matches!(refused.kind(), io::ErrorKind::NotFound | io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
@@ -1645,16 +1646,55 @@ fn staging_file(target: &Path, create: impl FnMut(&Path) -> io::Result<File>) ->
     }
     let Some(name) = target.file_name() else { return Err(refused) };
     match at_free_temp_path(&std::env::temp_dir().join(name), name_in_use, create_private) {
-        Ok((tmp, file)) => Ok((tmp, file, Some(refused))),
+        Ok((tmp, file)) => Ok(Staged { tmp, file, marked: None, refused: Some(refused) }),
         Err(_) => Err(refused),
     }
+}
+
+/// The temporary file of a write ([`staging_file`]).
+struct Staged {
+    tmp: PathBuf,
+    file: File,
+    /// What [`mark_unfinished`] gave. `None` in the system's folder, where no cleanup looks.
+    marked: Option<io::Result<File>>,
+    /// Why the file is not beside its target but in the system's folder.
+    refused: Option<io::Error>,
+}
+
+/// [`at_free_temp_path`] with an unfinished mark ([`mark_unfinished`]) that is there before `make` makes the
+/// file, and what came of the mark. `create_mark` makes the mark, and `remove` takes it back when `make` fails.
+/// A file that already has the name is never marked.
+pub(crate) fn at_marked_temp_path<T>(
+    target: &Path,
+    in_use: impl Fn(&Path) -> bool,
+    create_mark: impl Fn(&Path) -> io::Result<File>,
+    remove: impl Fn(&Path) -> io::Result<()>,
+    mut make: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, (T, io::Result<File>))> {
+    at_free_temp_path(target, &in_use, |tmp| {
+        if in_use(tmp) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let marked = mark_unfinished(tmp, &create_mark);
+        match make(tmp) {
+            Ok(made) => Ok((made, marked)),
+            Err(e) => {
+                if marked.is_ok() {
+                    // Best effort: a later save removes a mark that has no file.
+                    let _ = remove(&tmp.with_extension(UNFINISHED_MARK));
+                }
+                Err(e)
+            }
+        }
+    })
 }
 
 /// What `make` gives for the first free one of [`temp_path`]'s names beside `target`, with that name. A
 /// process that ended in a save can have left files at the names that a later process with the same ID comes
 /// to. The copy of the old content goes to the same name with the extension `old`, so a name that has such a
-/// file is not free either. `in_use` says whether a file has a name. Fails with the error of `make`, and with
-/// `AlreadyExists` when a hundred names are taken.
+/// file is not free either. Nor is one with an unfinished mark, which would count for the new file. `in_use`
+/// says whether a file has a name. Fails with the error of `make`, and with `AlreadyExists` when a hundred
+/// names are taken.
 pub(crate) fn at_free_temp_path<T>(
     target: &Path,
     in_use: impl Fn(&Path) -> bool,
@@ -1663,7 +1703,7 @@ pub(crate) fn at_free_temp_path<T>(
     // Ended processes leave far fewer files for one document. A volume can report every name as taken.
     for _ in 0..100 {
         let path = temp_path(target)?;
-        if in_use(&path.with_extension("old")) {
+        if ["old", UNFINISHED_MARK].iter().any(|ext| in_use(&path.with_extension(ext))) {
             continue;
         }
         match make(&path) {
@@ -2401,27 +2441,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
-    /// Where an earlier mark of the same name stays, a later save could take the whole content for an
-    /// unfinished one, so nothing is put in place and no temporary file stays.
-    #[cfg(unix)]
+    /// The unfinished mark is there before the temporary file is made, so a process that ends in between
+    /// leaves no temporary file without one. It goes again when the temporary file can't be made, and a file
+    /// that has the name already gets none.
     #[test]
-    fn a_write_whose_unfinished_mark_stays_puts_nothing_in_place() {
-        let d = dir("unfinished-mark-stays");
-        // A folder in the mark's place can't be removed as a file. Windows reports it as denied and not
-        // as a name that is taken, so the test is for Unix.
+    fn a_temporary_file_is_marked_before_it_is_made() {
+        let d = vectorcraft_testkit::TempDir::new("marked-before-made");
+        let path = d.join("doc.txt");
+        let seen = std::cell::RefCell::new(Vec::new());
         let create = |tmp: &Path| {
-            std::fs::create_dir(tmp.with_extension(UNFINISHED_MARK))?;
+            seen.borrow_mut().push((tmp.exists(), std::fs::read(tmp.with_extension(UNFINISHED_MARK))?));
             create_new(tmp)
         };
-        let path = d.join("doc.txt");
-        write_new_staged(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::hard_link(tmp, path)).unwrap_err();
-        assert!(!path.exists());
-        std::fs::write(&path, b"old").unwrap();
-        write_atomic_stepping(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::rename(tmp, path)).unwrap_err();
-        assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        let files: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
-        assert_eq!(files, [path]);
-        let _ = std::fs::remove_dir_all(d);
+        write_new_staged(&path, |f| f.write_all(b"new"), create, |tmp, path| std::fs::hard_link(tmp, path)).unwrap();
+        write_atomic_stepping(&path, |f| f.write_all(b"newer"), create, |tmp, path| std::fs::rename(tmp, path)).unwrap();
+        assert_eq!(seen.into_inner(), vec![(false, b"unfinished".to_vec()); 2]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+        let files = || std::fs::read_dir(&*d).unwrap().map(|e| e.unwrap().path()).collect::<Vec<_>>();
+        assert_eq!(files(), std::slice::from_ref(&path));
+        let remove = |file: &Path| std::fs::remove_file(file);
+        let missing = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::NotFound.into()) };
+        let failed = at_marked_temp_path(&path, name_in_use, create_private, remove, missing);
+        assert_eq!(failed.map(|(tmp, _)| tmp).map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
+        assert_eq!(files(), [path.clone()], "no mark stays");
+        let left = leave_files(&path, "tmp");
+        let marks = std::cell::Cell::new(0);
+        let create_mark = |mark: &Path| {
+            marks.set(marks.get() + 1);
+            create_private(mark)
+        };
+        let (tmp, _) = at_marked_temp_path(&path, name_in_use, create_mark, remove, create_new).unwrap();
+        assert!(!left.contains(&tmp), "{tmp:?}");
+        assert_eq!(marks.get(), 1, "the files that were left get no mark");
+    }
+
+    /// A mark that an ended process left would count for a new temporary file of that name, so every writer
+    /// passes over the name. The marks stay as they are.
+    #[test]
+    fn a_write_passes_over_unfinished_marks_left_at_its_temporary_names() {
+        let d = vectorcraft_testkit::TempDir::new("unfinished-marks-left");
+        let (path, checked) = (d.join("doc.txt"), d.join("checked.txt"));
+        let left: Vec<_> = [&path, &checked].into_iter().flat_map(|file| leave_files(file, UNFINISHED_MARK)).collect();
+        let fill = |f: &mut File| {
+            let files = std::fs::read_dir(&*d)?.map(|e| e.unwrap().path());
+            let tmp: Vec<_> = files.filter(|file| file.extension().is_some_and(|ext| ext == "tmp")).collect();
+            let marks: Vec<_> = tmp.iter().map(|file| std::fs::read_to_string(file.with_extension(UNFINISHED_MARK)).unwrap()).collect();
+            assert_eq!(marks, ["unfinished"], "the one temporary file has a mark of its own: {tmp:?}");
+            f.write_all(b"new")
+        };
+        let again = || {
+            leave_files(&path, UNFINISHED_MARK);
+            leave_files(&checked, UNFINISHED_MARK);
+        };
+        write_new_with(&path, fill).unwrap();
+        again();
+        write_atomic_with(&path, fill).unwrap();
+        again();
+        write_new_checked(&checked, fill, |_| Ok(())).unwrap();
+        again();
+        write_atomic_checked(&checked, fill, |_| Ok(())).unwrap();
+        assert_eq!([&path, &checked].map(|file| std::fs::read(file).unwrap()), [b"new".to_vec(), b"new".to_vec()]);
+        assert_eq!(left.iter().map(|mark| std::fs::read_to_string(mark).unwrap()).collect::<Vec<_>>(), vec!["left"; left.len()]);
     }
 
     /// The folder of a write is gone from its path once the file is in place. The error tells that the file was

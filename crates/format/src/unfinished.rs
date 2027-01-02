@@ -1,7 +1,9 @@
 //! A save uses the stem `.{name}.{process}-{n}w{host}` for its temporary and recovery files. The extension
 //! is `tmp` for new content, `old` for a copy of the original content, or `new` for whole new content
 //! kept for recovery. An `unfinished` file marks a `.tmp` file that is still being written: cleanup
-//! removes no other. An empty `keep` file marks a `.tmp` file whose whole content an error named.
+//! removes no other. It is made before the `.tmp` file, and goes after it. On Windows the system can leave
+//! a second name of the original file with `~RF`, a number and `.TMP` after the name of the `.tmp` file, and
+//! the mark counts for it too. An empty `keep` file marks a `.tmp` file whose whole content an error named.
 //! The host hash identifies which computer can clean up a `.tmp` file.
 //! Legacy stems omit the hash, and some omit the `w` too. Cleanup keeps both forms.
 
@@ -58,6 +60,21 @@ enum Ext {
     Tmp,
     New,
     Old,
+    /// The second name that the system gives a file while `ReplaceFileW` replaces it.
+    Replaced,
+    /// The mark of the save's other files.
+    Unfinished,
+}
+
+/// Whether `rest` follows `.tmp~RF` in the name that `ReplaceFileW` gives the file it replaces.
+fn follows_replaced(rest: &str) -> bool {
+    rest.strip_suffix(".TMP").is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The part of `name` that the files of one save share: all before the extension.
+fn save_in(name: &str) -> Option<&str> {
+    let replaced = name.rsplit_once(".tmp~RF").filter(|(_, rest)| follows_replaced(rest));
+    Some(replaced.or_else(|| name.rsplit_once('.'))?.0)
 }
 
 /// Returns the process ID, extension, and whether the name is local or unmarked.
@@ -73,6 +90,8 @@ fn parts(name: &str, stem: &str) -> Option<(u32, Ext, bool, bool)> {
         "tmp" => Ext::Tmp,
         "new" => Ext::New,
         "old" => Ext::Old,
+        UNFINISHED_MARK => Ext::Unfinished,
+        _ if ext.strip_prefix("tmp~RF").is_some_and(follows_replaced) => Ext::Replaced,
         _ => return None,
     };
     Some((process.parse().ok()?, ext, host == Some(host_hash()), host.is_none()))
@@ -80,8 +99,7 @@ fn parts(name: &str, stem: &str) -> Option<(u32, Ext, bool, bool)> {
 
 /// The stem that a save's file named `name` has, when `name` has the form of one.
 fn stem_in(name: &str) -> Option<&str> {
-    let (save, _) = name.strip_prefix('.')?.rsplit_once('.')?;
-    Some(save.rsplit_once('.')?.0)
+    Some(save_in(name)?.strip_prefix('.')?.rsplit_once('.')?.0)
 }
 
 /// Whether the file system takes the name of `file`, which has the stem `named`, with `stem` in its
@@ -111,7 +129,7 @@ fn left_in(folder: &Path, stem: &str, may_read: &dyn Fn(&Path) -> bool) -> Vec<L
             return None;
         }
         let about = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-        let save = Path::new(&name).file_stem()?.to_str()?.to_owned();
+        let save = save_in(&name)?.to_owned();
         Some(Left { path: entry.path(), save, process, ext, disposable, legacy_unmarked, modified: about.modified().ok() })
     });
     left.collect()
@@ -142,8 +160,11 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
             may_read(folder) && may_read(&mark) && std::fs::symlink_metadata(&mark).is_ok()
         })
     };
-    left.retain(|l| {
-        l.ext != Ext::Tmp || copied.contains(&l.save) || ((l.disposable || l.legacy_unmarked) && !process_runs(l.process)) || is_marked(l)
+    left.retain(|l| match l.ext {
+        Ext::New | Ext::Old => true,
+        Ext::Tmp => copied.contains(&l.save) || ((l.disposable || l.legacy_unmarked) && !process_runs(l.process)) || is_marked(l),
+        // No copy of their own: a mark, and a second name of the file that the save did not replace.
+        Ext::Unfinished | Ext::Replaced => false,
     });
     left.sort_by_key(|l| std::cmp::Reverse(l.modified));
     left.into_iter().map(|l| l.path).collect()
@@ -151,8 +172,9 @@ pub fn copies_left_by_a_save(path: &Path, may_read: impl Fn(&Path) -> bool) -> V
 
 /// Removes this computer's `.tmp` files beside `path` that an `.unfinished` file marks as not whole, if the
 /// process has ended and neither an `.old` copy nor a `.keep` file, which marks content that an error named,
-/// exists. A file without the `.unfinished` mark, or with an empty one, can be the only whole copy and
-/// stays. A candidate must be more than an hour older than the saved file.
+/// exists. The names that `ReplaceFileW` left for the same mark go too, and then the mark. A mark whose
+/// process has ended also goes when it has no file. A file without the `.unfinished` mark, or with an empty
+/// one, can be the only whole copy and stays. A candidate must be more than an hour older than the saved file.
 /// The first call for a file in this process looks at its folder. Nothing is removed unless `may_read`
 /// allows the file itself and the system's temporary folder, where the old content can be, and
 /// `may_write` is asked about each file. Best effort.
@@ -177,15 +199,19 @@ fn remove_unfinished_of(target: &Path, may_read: &dyn Fn(&Path) -> bool, may_wri
         [folder_of(target), elsewhere.as_path()].iter().any(|folder| names.iter().any(|name| is_there(folder.join(name))))
     };
     let is_unfinished = |l: &&Left| {
-        let mark = l.path.with_extension(UNFINISHED_MARK);
+        let mark = l.path.with_file_name(format!("{}.{UNFINISHED_MARK}", l.save));
         may_read(&mark) && std::fs::symlink_metadata(mark).is_ok_and(|mark| mark.is_file() && mark.len() > 0)
     };
-    let old = left.iter().filter(|l| l.disposable && l.ext == Ext::Tmp && l.modified.is_some_and(|m| m < before) && !process_runs(l.process));
+    let is_content = |l: &&Left| matches!(l.ext, Ext::Tmp | Ext::Replaced);
+    let old = left.iter().filter(|l| l.disposable && is_content(l) && l.modified.is_some_and(|m| m < before) && !process_runs(l.process));
     for l in old.filter(|l| is_unfinished(l) && !is_kept(l) && may_write(&l.path)) {
-        let mark = l.path.with_extension(UNFINISHED_MARK);
-        if std::fs::remove_file(&l.path).is_ok() && may_write(&mark) {
-            let _ = std::fs::remove_file(mark);
-        }
+        let _ = std::fs::remove_file(&l.path);
+    }
+    // A mark stays as long as a file that it marks.
+    let marked: HashSet<_> = left.iter().filter(|l| is_content(l) && is_there(l.path.clone())).map(|l| l.save.as_str()).collect();
+    let marks = left.iter().filter(|l| l.disposable && l.ext == Ext::Unfinished && !marked.contains(l.save.as_str()));
+    for l in marks.filter(|l| !is_there(l.path.with_extension("tmp")) && !process_runs(l.process) && may_write(&l.path)) {
+        let _ = std::fs::remove_file(&l.path);
     }
 }
 
@@ -240,7 +266,16 @@ mod tests {
         assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{host}.old")), Some((41, Ext::Old, true, false)));
         assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{host}.new")), Some((41, Ext::New, true, false)));
         assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{}.tmp", foreign_hash())), Some((41, Ext::Tmp, false, false)));
+        assert_eq!(of_doc(&format!(".doc.vectorcraft.41-7w{host}.unfinished")), Some((41, Ext::Unfinished, true, false)));
+        let replaced = format!(".doc.vectorcraft.41-7w{host}.tmp~RF1a2B3c.TMP");
+        assert_eq!(of_doc(&replaced), Some((41, Ext::Replaced, true, false)));
+        assert_eq!(stem_in(&replaced), Some("doc.vectorcraft"));
+        assert_eq!(stem_in(&format!(".a.tmp~RF1.TMP.41-7w{host}.tmp")), Some("a.tmp~RF1.TMP"));
         for name in [
+            ".doc.vectorcraft.41-7.tmp~RF.TMP",
+            ".doc.vectorcraft.41-7.tmp~RF1g.TMP",
+            ".doc.vectorcraft.41-7.tmp~RF12.tmp",
+            ".doc.vectorcraft.41-7.old~RF12.TMP",
             "doc.vectorcraft",
             "doc.vectorcraft.41-7.tmp",
             ".doc.vectorcraft.tmp",
@@ -304,6 +339,44 @@ mod tests {
         std::fs::remove_file(elsewhere).unwrap();
         assert!(!names().contains(&removed), "{:?}", names());
         assert_eq!(names(), kept.into_iter().collect());
+    }
+
+    /// The second names that the system leaves of a file go with the temporary file of the same mark, and the
+    /// mark goes after them. One without a mark stays, as does one whose process runs. A mark without a file
+    /// goes too, unless its process runs.
+    #[test]
+    fn marked_second_names_and_marks_without_a_file_are_removed() {
+        let dir = vectorcraft_testkit::TempDir::new("second-names-left");
+        let path = dir.join("doc.vectorcraft");
+        std::fs::write(&path, b"saved").unwrap();
+        let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (me, gone, host) = (std::process::id(), ended(), host_hash());
+        let leave = |save: &str, ext: &str| {
+            let name = format!(".doc.vectorcraft.{save}w{host}.{ext}");
+            let file = dir.join(&name);
+            std::fs::write(&file, b"left").unwrap();
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(saved - MIN_AGE * 2).unwrap();
+            name
+        };
+        let (both, second, alone) = (format!("{gone}-1"), format!("{gone}-2"), format!("{gone}-3"));
+        let (unmarked, running) = (format!("{gone}-4"), format!("{me}-5"));
+        for (save, ext) in [
+            (&both, "tmp"),
+            (&both, "tmp~RF1a2b.TMP"),
+            (&both, "unfinished"),
+            (&second, "tmp~RF7.TMP"),
+            (&second, "unfinished"),
+            (&alone, "unfinished"),
+        ] {
+            leave(save, ext);
+        }
+        let mut stay = vec!["doc.vectorcraft".to_owned(), leave(&unmarked, "tmp~RF1a2b.TMP")];
+        stay.extend(["tmp~RF1a2b.TMP", "unfinished"].map(|ext| leave(&running, ext)));
+        stay.push(leave(&format!("{me}-6"), "unfinished"));
+        assert_eq!(copies_left_by_a_save(&path, |file| file.starts_with(&*dir)), [dir.join(format!(".doc.vectorcraft.{both}w{host}.tmp"))]);
+        remove_unfinished_of(&path, &|_| true, &|_| true);
+        let names: HashSet<_> = std::fs::read_dir(&*dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names, stay.into_iter().collect());
     }
 
     /// Whole content stays when nothing says that it is unfinished: the mark that an error's file got was
