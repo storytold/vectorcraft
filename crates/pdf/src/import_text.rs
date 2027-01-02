@@ -477,9 +477,12 @@ pub(crate) struct TextLine {
     pub runs_on: bool,
     /// Whether this line holds Type 3 font glyphs.
     pub has_type3: bool,
-    /// The text object with text knockout on that its Type 3 glyphs are of ([`Self::note_type3`]). `Some(None)`:
-    /// they aren't all of one such object.
+    /// The text object with text knockout on that its Type 3 glyphs are of ([`Self::note_type3`]): the painted
+    /// ones, or the invisible ones where none is [painted](Self::type3_painted). `Some(None)`: they aren't all
+    /// of one such object.
     pub type3_object: Option<Option<usize>>,
+    /// Whether one of its Type 3 glyphs is painted: it is not invisible text.
+    pub type3_painted: bool,
     /// A glyph of the line differs from the one its font keeps for the same character ([`crate::import_fonts::FileFontGlyphs::conflicts`]).
     pub file_conflict: bool,
     /// The font programs of its glyphs with ink, including invisible glyphs and ones the kept font
@@ -938,7 +941,8 @@ pub(crate) struct LineFacts {
     pub as_drawn: Option<Box<Spacing>>,
     /// The text object (`BT` to `ET`) all its glyphs are of, by the same number as every other line
     /// of it on the page, where text knockout (`/TK`) is on: its glyphs replace each other where
-    /// they overlap. `None`: they are of more than one, or text knockout is off.
+    /// they overlap. Invisible glyphs beside painted ones don't count. `None`: they are of more than one, or
+    /// text knockout is off.
     pub knockout_object: Option<usize>,
     /// What shows its glyphs, when text knockout is off for all of them: each glyph is an element of its
     /// own.
@@ -1229,6 +1233,7 @@ impl TextLine {
             runs_on: false,
             has_type3: false,
             type3_object: None,
+            type3_painted: false,
             file_conflict: false,
             programs: HashSet::new(),
             has_painted_ink: false,
@@ -2737,10 +2742,17 @@ impl TextLine {
     }
 
     /// Note that the line holds a glyph of a Type 3 font. `object`: the text object it is of, with text
-    /// knockout on.
-    pub fn note_type3(&mut self, object: Option<usize>) {
+    /// knockout on. `painted`: it is not invisible text. An invisible glyph replaces nothing, so its text
+    /// object does not count beside that of a painted one.
+    pub fn note_type3(&mut self, object: Option<usize>, painted: bool) {
         self.has_type3 = true;
-        self.type3_object = Some(object.filter(|_| self.type3_object.is_none_or(|before| before == object)));
+        if painted && !self.type3_painted {
+            self.type3_painted = true;
+            self.type3_object = None;
+        }
+        if painted == self.type3_painted {
+            self.type3_object = Some(object.filter(|_| self.type3_object.is_none_or(|before| before == object)));
+        }
     }
 
     /// The point type object, its opacity and what else the line tells.

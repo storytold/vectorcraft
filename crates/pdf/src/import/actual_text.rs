@@ -2098,7 +2098,7 @@ impl Builder<'_> {
         let covered = over.is_some_and(|(key, on_page)| self.type3_under_strokes(key, on_page));
         self.push_span_glyph(g, (spaces, false), false, Self::flush_text);
         if let Some(line) = &mut self.text {
-            line.note_type3(g.letter.as_ref().and_then(|letter| letter.text.object));
+            line.note_type3(g.letter.as_ref().and_then(|letter| letter.text.object), g.paint().is_some());
             // The strokes of the line's earlier glyphs come in over all of it. Another line has none yet.
             if covered && line.has_strokes_over() {
                 self.warn(SPAN_STROKES_OVER_FILLS);

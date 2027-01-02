@@ -1827,6 +1827,41 @@ fn see_through_type_after_a_type3_line_of_its_text_object_is_in_a_knockout_group
     }
 }
 
+/// An invisible Type 3 glyph on a line with painted type of another text object doesn't tell whose the line is:
+/// see-through type is in a knockout group with the line when the painted type is of its text object. A line of
+/// invisible Type 3 glyphs alone is of theirs, so it goes in a group that is drawn around it.
+#[test]
+fn an_invisible_type3_glyph_leaves_its_line_to_the_text_object_of_the_painted_type() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let font = type3_font(t3, 'B', 600.0, "0 0 600 700 re f");
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 0.5 >> >>");
+    // The B is 14.4 points wide and the H 17.328.
+    let painted = "ET BT /F1 24 Tf 34.4 150 Td 0 Tr (H) Tj /G gs 1 0 0 1 34.4 150 Tm (H) Tj ET";
+    for (content, types, group) in [
+        (format!("BT /T3 24 Tf 20 150 Td 3 Tr (B) Tj {painted}"), &["BH", "H"][..], Some(2)),
+        (format!("BT /T3 24 Tf 20 150 Td 3 Tr /Span << /ActualText (B) >> BDC (B) Tj EMC {painted}"), &["BH", "H"][..], Some(2)),
+        (
+            "BT /F1 24 Tf 20 150 Td (H) Tj ET BT /T3 24 Tf 37.328 150 Td 3 Tr (B) Tj 0 Tr /G gs /F1 24 Tf 1 0 0 1 20 150 Tm (H) Tj ET".to_string(),
+            &["HB", "H"][..],
+            None,
+        ),
+        (
+            "BT /F1 24 Tf 20 150 Td (H) Tj 3 Tr /T3 24 Tf 0 -60 Td (B) Tj 0 Tr /G gs /F1 24 Tf 0 60 Td (H) Tj ET".to_string(),
+            &["H", "B", "H"][..],
+            Some(3),
+        ),
+    ] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let bytes = pdf_with(&[page], &font.each_ref().map(String::as_str), None);
+        let d = import_with_report(&bytes, &ImportOptions::default()).unwrap().document;
+        let texts: Vec<String> = drawn_types(&d).into_iter().map(|(_, runs)| runs.into_iter().map(|run| run.0).collect()).collect();
+        assert_eq!(texts, types, "{content}");
+        let want: Vec<Vec<&str>> = group.map(|size| vec!["type"; size]).into_iter().collect();
+        assert_eq!(knocked_out(&d), want, "{content}");
+    }
+}
+
 /// A ToUnicode map of these one-byte codes to the characters each stands for.
 fn to_unicode_map(codes: &[(u8, &str)]) -> String {
     let rows: String = codes

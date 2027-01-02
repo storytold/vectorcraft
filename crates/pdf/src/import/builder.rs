@@ -3319,7 +3319,8 @@ impl<'p> Builder<'p> {
         let line_file_font = line.file_font;
         let line_conflict = line.file_conflict;
         let line_type3 = line.has_type3;
-        let type3_object = line.type3_object;
+        // Invisible Type 3 glyphs tell the text object only of a line without painted ones.
+        let type3_object = line.type3_object.filter(|_| line.type3_painted || glyphs.is_empty());
         let measured = line.outlines_draw_text();
         let over_fill = line.over_fill;
         let textless = line.textless;
@@ -4753,7 +4754,7 @@ impl<'p> Builder<'p> {
             self.text = Some(line);
         }
         if let Some(line) = &mut self.text {
-            line.note_type3(shown.object);
+            line.note_type3(shown.object, drawn_in.is_some());
         }
         true
     }
