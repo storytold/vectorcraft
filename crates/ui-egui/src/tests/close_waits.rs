@@ -523,6 +523,33 @@ fn the_work_of_a_frame_shares_one_limit_for_the_recovery_folder() {
     assert_eq!([without_answer, same_frame, next_frame], [None, None, Some(0)]);
 }
 
+/// The heartbeat takes over a copy that was stored after the app stopped waiting for it, also with Data Recovery off. The
+/// document keeps it while it has unsaved changes, and without them the copy goes.
+#[test]
+fn the_heartbeat_takes_over_a_late_copy_with_data_recovery_off() {
+    use vectorcraft_engine::cmd::recovery::{HEARTBEAT_EVERY, round_jobs, store};
+    for edited in [true, false] {
+        let mut app = app(Gate::default()).0;
+        let memory = recovery(&mut app);
+        crate::recovery::set_checked(&mut app, true);
+        app.now_override = Some(0.0);
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        rect(&mut app);
+        let folder = store(&app.session).unwrap();
+        // Nobody finishes the job.
+        round_jobs(&mut app.session, &folder, &[]).unwrap().0[0].write().unwrap();
+        app.session.prefs.autosave_recovery = false;
+        if !edited {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        let active = app.session.active().unwrap();
+        assert_eq!((active.has_unsaved_work(), active.recovery.is_some(), copies(&memory)), (edited, false, 1), "edited: {edited}, before");
+        crate::recovery::frame(&mut app, HEARTBEAT_EVERY);
+        let known = app.session.active().unwrap().recovery.is_some();
+        assert_eq!((known, copies(&memory)), (edited, usize::from(edited)), "edited: {edited}");
+    }
+}
+
 /// A recovery copy that does not end holds neither the second close of a window without graphics, nor the end of the
 /// session, nor Quit Without Waiting, which asks about the document that has no copy.
 #[test]

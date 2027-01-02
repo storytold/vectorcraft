@@ -158,12 +158,19 @@ pub(crate) fn round_soon(app: &mut VectorcraftApp) {
 }
 
 /// Starts a heartbeat ([`recovery::heartbeat_work`]), on a thread of its own in an app that has one for such work, unless
-/// the one before has no answer yet → whether that thread runs. At most `rounds` heartbeats follow each other.
+/// the one before has no answer yet → whether that thread runs. At most `rounds` heartbeats follow each other. The
+/// session takes over the copies that were stored after it stopped waiting for them, also with Data Recovery off.
 fn beat(app: &mut VectorcraftApp, rounds: usize) -> bool {
     if rounds == 0 {
         return false;
     }
-    let Some(work) = in_time(app, recovery::heartbeat_work) else { return false };
+    let work = in_time(app, |s| {
+        if !s.plugin_calls_open() {
+            recovery::finish_written(s);
+        }
+        recovery::heartbeat_work(s)
+    });
+    let Some(work) = work else { return false };
     if !work.runs_apart() {
         return beaten(app, work.run(), rounds);
     }

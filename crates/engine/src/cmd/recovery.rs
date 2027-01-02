@@ -1475,8 +1475,10 @@ fn turn_from(store: &dyn RecoveryStore, left: &mut Duration) -> std::result::Res
             Err(TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
             Err(TryLockError::WouldBlock) if left.is_zero() => return Err("an earlier recovery copy is still being written".into()),
             Err(TryLockError::WouldBlock) => {
-                std::thread::sleep(TURN_POLL);
-                *left = left.saturating_sub(TURN_POLL);
+                // A sleep can take longer than asked.
+                let asked = std::time::Instant::now();
+                std::thread::sleep(TURN_POLL.min(*left));
+                *left = left.saturating_sub(asked.elapsed());
             }
         }
     }
