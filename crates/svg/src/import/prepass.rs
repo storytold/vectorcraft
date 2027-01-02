@@ -839,9 +839,9 @@ fn only_defines(n: XNode) -> bool {
 /// The elements that what may be drawn links to: those with `sheet_ids`, the ids that the style sheets name, and those
 /// that an element names which is in no definition or in one that such a link leads to. An `<a>` draws nothing of its
 /// target. As usvg reads links, a `<use>` or `<tref>` finds the first element with the `id` ([`first_ids`]), and any
-/// other link the last one that usvg keeps, also by its `xml:id` ([`depth::by_id`]). What the other links lead to
-/// inherits from the elements around it, so what those pass on ([`inherited_ids`]) counts too. What a `<use>` shows
-/// inherits from the `<use>`.
+/// other link the last one that usvg keeps, also by its `xml:id` ([`depth::by_id`]). The art in a
+/// pattern, mask, clip path or marker inherits from the elements around it, so what those pass on ([`inherited_ids`])
+/// counts too, also where the art sets its own. What a `<use>` shows inherits from the `<use>`.
 fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<roxmltree::NodeId> {
     let (kept, copied) = (depth::by_id(xml), first_ids(xml));
     let (mut linked, mut seen, mut around) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -852,8 +852,10 @@ fn linked_elements(xml: &roxmltree::Document, sheet_ids: &[String]) -> HashSet<r
         while let Some(resource) = resources.pop() {
             linked.insert(resource.id());
             todo.push(resource);
-            let outer = resource.ancestors().skip(1).take_while(|a| around.insert(a.id()));
-            resources.extend(outer.flat_map(inherited_ids).filter_map(|id| kept.get(id.as_str()).copied()));
+            if only_defines(resource) {
+                let outer = resource.ancestors().skip(1).take_while(|a| around.insert(a.id()));
+                resources.extend(outer.flat_map(inherited_ids).filter_map(|id| kept.get(id.as_str()).copied()));
+            }
         }
         let Some(n) = todo.pop() else { break };
         if !seen.insert(n.id()) {

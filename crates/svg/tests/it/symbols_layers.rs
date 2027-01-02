@@ -2716,8 +2716,9 @@ fn art_an_entity_shows_through_an_xml_id_counts_as_shown() {
 }
 
 /// A drawn pattern inherits paint and markers from the elements around it, so the art of an entity in what those name
-/// stays visible. A mask on an element around the pattern is not inherited, and what a `<use>` shows inherits from
-/// the `<use>`: there the art is drawn nowhere else, and the copy in the hidden group imports hidden.
+/// stays visible. A mask on an element around the pattern is not inherited, a gradient draws nothing with the paint
+/// around it, and what a `<use>` shows inherits from the `<use>`: there the art is drawn nowhere else, and the copy
+/// in the hidden group imports hidden.
 #[test]
 fn art_an_entity_shows_through_inherited_paint_counts_as_shown() {
     let shared = "hidden art was left out: an XML entity shows it elsewhere too";
@@ -2726,6 +2727,7 @@ fn art_an_entity_shows_through_inherited_paint_counts_as_shown() {
     let drawn = r#"<rect width="50" height="50" fill="url(#outer)"/>"#;
     let marker = r#"<marker id="tip">&u;</marker>"#;
     let mask = r#"<mask id="cut">&u;</mask>"#;
+    let gradient = r##"<linearGradient id="outer"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>"##;
     for (shown, want) in [
         (format!(r#"{inner}<defs fill="url(#inner)">{outer}</defs>{drawn}"#), true),
         (format!(r#"{inner}<defs><g style="stroke:url(#inner)"><g>{outer}</g></g></defs>{drawn}"#), true),
@@ -2743,6 +2745,7 @@ fn art_an_entity_shows_through_inherited_paint_counts_as_shown() {
         ),
         (format!(r#"{inner}<defs fill="url(#inner)">{outer}</defs>"#), false),
         (format!(r#"{mask}<defs mask="url(#cut)">{outer}</defs>{drawn}"#), false),
+        (format!(r#"{inner}<defs fill="url(#inner)">{gradient}</defs>{drawn}"#), false),
         (format!(r##"{inner}<defs fill="url(#inner)"><path id="art" d="M0 0H20V20"/></defs><use href="#art"/>"##), false),
     ] {
         let body = beside_art(&format!("<style>g g{{display:none}}</style><g>&u;</g>{shown}"));
