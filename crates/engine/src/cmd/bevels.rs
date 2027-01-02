@@ -352,9 +352,8 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
     if let Some(dir) = std::path::Path::new(&path).parent()
         && !dir.is_dir()
     {
-        let dir = dir.to_string_lossy();
-        crate::file_access::unconfined(|| super::fileio::create_dir(&dir))
-            .map_err(|e| super::fileio::naming_in_error(bad(C, e.to_string()), &dir))?;
+        crate::file_access::unconfined(|| super::fileio::create_dir(dir))
+            .map_err(|e| super::fileio::naming_in_error(bad(C, e.to_string()), &dir.to_string_lossy()))?;
     }
     // Made only when no file is there, also when another run makes one at the same moment.
     let doc = starter();

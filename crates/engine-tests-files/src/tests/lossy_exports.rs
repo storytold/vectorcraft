@@ -239,7 +239,7 @@ fn access_refusal_takes_precedence_over_the_drawing_check() {
     let before = std::fs::read(&drawing).unwrap();
     let roots = AutomationRoots::new(&[dir.as_path()], &[allowed.as_path()]).unwrap();
     confine(roots.as_ref(), || {
-        let expected = check_write(&link.to_string_lossy()).unwrap_err();
+        let expected = check_write(&link).unwrap_err();
         for id in ["document.exportPdf", "prefs.export"] {
             let e = s.execute(id, &json!({"path": link})).unwrap_err().to_string();
             assert_eq!(e, expected, "{id}");

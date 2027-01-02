@@ -232,7 +232,7 @@ fn a_file_held_by_a_script_for_writing_takes_a_name() {
         also: None,
     };
     let next = with_script_gate(gate, || {
-        assert!(check_write_unguarded(&folder.to_string_lossy()).is_ok());
+        assert_eq!(check_write_unguarded(folder), Ok(()));
         assert!(check_write_unguarded(&first).is_err());
         stamp(&mut s, p).unwrap()
     });
@@ -255,7 +255,7 @@ fn a_script_granted_only_the_first_copy_does_not_replace_it() {
     let gate = ScriptGate { read: ScriptScope::default(), write, documents: vec![], held: vec![], linked: Default::default(), also: None };
     let next = with_script_gate(gate, || {
         assert!(check_write_unguarded(&first).is_ok());
-        assert!(check_write_unguarded(&folder.to_string_lossy()).is_err());
+        assert!(check_write_unguarded(folder).is_err());
         stamp(&mut s, p)
     });
     if let Ok(next) = next {

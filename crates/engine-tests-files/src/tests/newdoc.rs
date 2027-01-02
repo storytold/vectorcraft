@@ -1853,6 +1853,49 @@ fn the_new_document_links_from_the_profile_file() {
     assert_eq!(s.doc().unwrap().links_from, None);
 }
 
+/// The text made from a profile's path names another folder where the path is not valid Unicode. The
+/// new document's links are not looked for there, and it keeps no file to look for them from.
+#[test]
+fn links_of_a_profile_whose_path_is_not_text_are_not_looked_for_beside_another_file() {
+    use vectorcraft_engine_test_support::links::{BLUE, RED, place, png};
+    #[cfg(unix)]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"Profiles-\xff".to_vec());
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let (mut s, dir, root) = with_profiles("links-not-text");
+    s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
+    let linked = dir.join("logo.png");
+    std::fs::write(&linked, png(4, 4, RED)).unwrap();
+    let id = place(&mut s, &linked.to_string_lossy());
+    s.execute("symbol.new", &json!({"name": "Logo", "ids": [id.0]})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    // The folder gets the name that is not text, and another folder has the name made from it.
+    let renamed = root.join(&name);
+    match std::fs::rename(&dir, &renamed) {
+        Ok(()) => {}
+        // APFS refuses a name that isn't valid UTF-8 with EILSEQ (92 on macOS).
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) => {
+            eprintln!("skipped: no folder with such a name can be made here: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    }
+    let other = root.join(&*name.to_string_lossy());
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("logo.png"), png(4, 4, BLUE)).unwrap();
+
+    let mut s = Session::new();
+    s.attach_new_doc_profiles(renamed);
+    let r = s.execute("file.new", &json!({"preset": "A4"})).unwrap();
+    assert_eq!(r["profile"], "Print", "{r}");
+    let state = s.doc().unwrap();
+    assert_eq!(state.links_from, None);
+    let mut paths = vec![];
+    state.doc.visit_images(|_, im| paths.push(im.link.as_ref().map(|link| std::path::PathBuf::from(&link.path))));
+    assert_eq!(paths, [Some(linked)], "the symbol's image");
+}
+
 /// A color profile the profile's file carries is installed when this machine lacks it, as opening
 /// the file installs it, so the new document keeps it and a save carries it; one that can't be used
 /// is a warning.
@@ -2009,6 +2052,22 @@ fn profile_names_are_checked_and_editing_needs_the_folder() {
     assert!(r["folder"].is_null() && r["profiles"][0].get("path").is_none(), "{r}");
     let r = s.execute("file.new", &json!({"preset": "A4"})).unwrap();
     assert!(r.get("profile").is_none() && r.get("profileError").is_none(), "{r}");
+}
+
+/// A profile is opened by its path as text. Where the folder's path is not valid Unicode, editing one writes
+/// nothing and says why.
+#[test]
+fn editing_a_profile_needs_a_folder_whose_path_is_text() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"Profiles-\xff".to_vec());
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+    let root = vectorcraft_testkit::TempDir::new("newdoc-profiles-not-text");
+    let mut s = Session::new();
+    s.attach_new_doc_profiles(root.join(name));
+    let e = s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap_err().to_string();
+    assert!(e.contains("not valid Unicode"), "{e}");
+    assert_eq!(std::fs::read_dir(&*root).unwrap().count(), 0, "no folder is made");
 }
 
 #[test]

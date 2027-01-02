@@ -572,8 +572,7 @@ impl Libraries {
             let mut files = links_to(&path);
             files.retain(|link| self.get(&stem_of(link)).is_none());
             files.push(path);
-            crate::file_access::unconfined(|| files.iter().try_for_each(|file| crate::file_access::check_write_unrecorded(file)))
-                .map_err(EngineError::Other)?;
+            crate::file_access::unconfined(|| files.iter().try_for_each(crate::file_access::check_write_unrecorded)).map_err(EngineError::Other)?;
             for file in &files {
                 remove_file(file)?;
             }

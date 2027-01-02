@@ -303,10 +303,15 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let st = app.session.active().ok_or("no document")?;
         (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     };
-    let slices = web_slices(app);
     // The dialog sizes the output against the image at 100%.
     let natural = WebSettings { width: None, height: None, percent: None, ..s.clone() };
-    let (size, original) = match render_for(app, &natural) {
+    let (slices, rendered) = {
+        // The slices lie over the image, so both are made with one read of each linked file.
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _kept = vectorcraft_doc::placed_document::KeptReads::begin();
+        (web_slices(app), render_for(app, &natural))
+    };
+    let (size, original) = match rendered {
         Ok((key, r)) => {
             let texture = original_texture(&ctx, &key, &r);
             app.web_export.original = Some(texture);
@@ -544,7 +549,8 @@ fn temp_folder() -> Result<String, String> {
 }
 
 /// What the rendering for `s` depends on: the active document, its revision, `look`, the settings that
-/// change the image's pixels and the fonts now, while the document can't be laid out in them.
+/// change the image's pixels, whether the slices are laid out with the image, and the fonts now while
+/// the document can't be laid out in them.
 fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
@@ -558,7 +564,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, look: Look) -> Option<Strin
         s.clip_to_artboard,
         s.artboard,
         s.include_artboard_fill,
-        (!s.clip_to_artboard && !s.without_slices()).then_some(s.slices),
+        (!s.without_slices()).then_some((!s.clip_to_artboard).then_some(s.slices)),
         app.session.fonts_not_laid_out_in()
     ))
 }
@@ -597,7 +603,7 @@ fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
         let render = app.session.with_layout_now(|session| {
             let st = session.active().ok_or("no document")?;
-            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black))
+            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render_with_slices(&st.doc, s, look.rich_black))
         });
         app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;

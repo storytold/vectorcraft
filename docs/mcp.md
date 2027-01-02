@@ -22952,7 +22952,8 @@ start every document with the defaults.
   `customized`, `unusable` and `path`.
 - `file.newProfiles.edit {name}` opens the profile as a document and returns `document.open`'s result. A category
   without a file gets the shipped profile written first. File › Save keeps the changes, and the next `file.new` reads
-  them. A profile whose file is a link or a folder gives an error instead.
+  them. The command gives an error and writes nothing when the profile's file is a link or a folder, or when the path
+  of the folder is not valid Unicode.
 - `file.newProfiles.reset {name}` deletes the category's file, so the shipped profile applies again, and returns
   `{name, reset}`. `reset` is false when there was no file. A link is removed and the file it leads to is kept; a
   folder is not deleted, and the command gives an error. A copy of the profile that is open stays open.

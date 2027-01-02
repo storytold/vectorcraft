@@ -67,6 +67,11 @@ pub struct SourceStamp {
     /// from a saved record.
     #[serde(skip)]
     pub(crate) id: Option<[u64; 4]>,
+    /// What tells the file apart from another one of the same size and time on Windows: the number that the
+    /// file system gives it ([`vectorcraft_doc::source::file_id`]), which a change of the file leaves as it is.
+    /// `None` elsewhere, when it isn't known and in a stamp read back from a saved record.
+    #[serde(skip)]
+    pub(crate) file: Option<vectorcraft_doc::source::FileId>,
 }
 
 impl PartialEq for SourceStamp {
@@ -82,10 +87,10 @@ impl SourceStamp {
             Ok(after) => (false, after),
             Err(e) => (true, e.duration()),
         });
-        Self { size, modified, link_time: None, id: None }
+        Self { size, modified, link_time: None, id: None, file: None }
     }
 
-    /// [`Self::new`] for the file with `metadata`, with its identity.
+    /// [`Self::new`] for the file with `metadata`, with its `id` on Unix.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn of(metadata: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
@@ -93,10 +98,17 @@ impl SourceStamp {
             use std::os::unix::fs::MetadataExt as _;
             Some([metadata.dev(), metadata.ino(), metadata.ctime().cast_unsigned(), metadata.ctime_nsec().cast_unsigned()])
         };
-        // Windows can give a file that replaces another one the creation time of that one.
+        // Elsewhere the metadata does not tell one file from another. On Windows, `fileio` sets `file`.
         #[cfg(not(unix))]
         let id = None;
         Self { id, ..Self::new(metadata.len(), metadata.modified().ok()) }
+    }
+
+    /// Whether the file is still the one that had the stamp `earlier`, without a change. This also tells
+    /// another file of the same size and time, where the file system numbers its files, and on Unix a change
+    /// that keeps both.
+    pub(crate) fn unchanged_since(&self, earlier: &Self) -> bool {
+        self == earlier && self.id == earlier.id && self.file == earlier.file
     }
 }
 
