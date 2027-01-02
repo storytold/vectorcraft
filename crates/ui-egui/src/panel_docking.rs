@@ -2189,6 +2189,7 @@ impl PanelSpecs<String> for Specs {
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         // A flyout holds the shown panel's minimum width only when that panel asks for a flyout width.
         let spec = if self.strip_flyout.contains(panel) { spec.flyout_width(width) } else { spec };
+        let spec = if panel == crate::shortcut_halo::PANEL_ID { spec.host_body() } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
             Some((_, [width, height])) => spec.float_size(egui::vec2(*width, *height)),
             None => spec,

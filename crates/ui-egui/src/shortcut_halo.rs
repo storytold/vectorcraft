@@ -1,0 +1,1797 @@
+//! Shortcut Halo: a configurable, low-obstruction radial shortcut overlay with real VectorCraft
+//! tool/menu icons, natural color-wheel highlight borders, eased dashed connector snapping, outer
+//! sub-folder fans with dashed leader lines, and a floating **Shortcut Halo Settings** panel with
+//! an interactive mini Halo editor.
+
+use std::f32::consts::TAU;
+
+use craft::behavior::IconId;
+use craft::keymap::CommandRef;
+use craft::ui::contract::{Bind, Show};
+use craft::ui::display::Icon;
+use craft::ui::primitives::{IconSpec, has_icon};
+use craft::ui::style::DataColor;
+use egui::{Color32, Pos2, Rect, Sense, Stroke, Vec2, pos2, vec2};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::VectorcraftApp;
+use crate::custom_toolbars::{icons as cmd_icons, items as cmd_items};
+use crate::icons::ToolIcons;
+
+/// Command id that toggles or opens Shortcut Halo at the cursor (default: `Alt+Q`).
+pub const CMD_OPEN: &str = "ui.shortcutHalo";
+/// Command id that toggles the **Shortcut Halo Settings** panel.
+pub const CMD_SETTINGS: &str = "ui.shortcutHalo.settings";
+/// Dockable panel id (`window.panel {panel: "shortcutHaloSettings"}`).
+pub const PANEL_ID: &str = "shortcutHaloSettings";
+
+/// Fixed natural color-wheel hues (users cannot edit colors directly).
+const WHEEL_COLORS: [Color32; 10] = [
+    Color32::from_rgb(0xf2, 0x9e, 0x5e), // Nectarine
+    Color32::from_rgb(0xd4, 0xa6, 0x44), // Saffron
+    Color32::from_rgb(0x6b, 0xb8, 0x5c), // Willow
+    Color32::from_rgb(0x2f, 0xa5, 0x7f), // Emerald
+    Color32::from_rgb(0x31, 0xa5, 0xa8), // Lagoon
+    Color32::from_rgb(0x2d, 0x8f, 0xc4), // Bluebird
+    Color32::from_rgb(0x87, 0x63, 0x8f), // Pansy
+    Color32::from_rgb(0xa6, 0x7b, 0x91), // Thistle
+    Color32::from_rgb(0xe4, 0x7b, 0x78), // Smoothie
+    Color32::from_rgb(0xd4, 0x90, 0x42), // Goldrush
+];
+
+/// Center cancel `×` hover accent (Smoothie).
+const HUB_HOVER_COLOR: Color32 = Color32::from_rgb(0xe4, 0x7b, 0x78);
+
+/// Maximum items inside a single sub-folder fan.
+const MAX_FOLDER_ITEMS: usize = 7;
+/// Maximum profiles saved in preferences.
+const MAX_PROFILES: usize = 24;
+
+/// Curated quick-pick VectorCraft actions for the Settings panel dropdown.
+const QUICK_COMMANDS: &[(&str, &str)] = &[
+    ("tool:pen", "Pen Tool"),
+    ("tool:selection", "Selection"),
+    ("tool:directSelection", "Direct Selection"),
+    ("tool:rectangle", "Rectangle"),
+    ("tool:type", "Type Tool"),
+    ("tool:shapeBuilder", "Shape Builder"),
+    ("object.align {\"horizontal\":\"center\"}", "Align Center"),
+    ("object.group", "Group"),
+    ("object.ungroup", "Ungroup"),
+    ("object.pathfinder.unite", "Pathfinder Unite"),
+    ("object.path.outlineStroke", "Outline Stroke"),
+    ("paint.swap", "Swap Fill/Stroke"),
+    ("art.replace", "Find & Replace Art"),
+    ("panel:layers", "Layers Panel"),
+    ("view.smartGuides", "Smart Guides"),
+    ("view.fitAll", "Fit Artboard"),
+    ("file.exportForScreens", "Export for Screens"),
+    ("file.export.svg", "Export SVG"),
+    ("edit.undo", "Undo"),
+    ("edit.redo", "Redo"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HaloSize {
+    Micro,
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl HaloSize {
+    fn metrics(self) -> Metrics {
+        match self {
+            HaloSize::Micro => Metrics { orbit: 52.0, node_r: 14.0, hub_r: 10.0, icon_side: 14.0 },
+            HaloSize::Compact => Metrics { orbit: 65.0, node_r: 17.0, hub_r: 12.0, icon_side: 17.0 },
+            HaloSize::Standard => Metrics { orbit: 78.0, node_r: 19.0, hub_r: 13.0, icon_side: 19.0 },
+            HaloSize::Large => Metrics { orbit: 91.5, node_r: 21.0, hub_r: 14.0, icon_side: 21.0 },
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            HaloSize::Micro => "Micro",
+            HaloSize::Compact => "Compact",
+            HaloSize::Standard => "Standard",
+            HaloSize::Large => "Large",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Metrics {
+    orbit: f32,
+    node_r: f32,
+    hub_r: f32,
+    icon_side: f32,
+}
+
+/// 100 built-in VectorCraft icons available in the folder **Change Icon** picker.
+const FOLDER_ICON_CHOICES: [(&str, &str); 100] = [
+    ("dc-folder", "Folder"),
+    ("dc-actions", "Actions"),
+    ("dc-align", "Align"),
+    ("dc-anchor", "Anchor"),
+    ("dc-appearance", "Appearance"),
+    ("dc-arc", "Arc"),
+    ("dc-artboard", "Artboard"),
+    ("dc-artboards", "Artboards"),
+    ("dc-blend", "Blend"),
+    ("dc-blob-brush", "Blob Brush"),
+    ("dc-clipping-mask", "Clipping Mask"),
+    ("dc-color-guide", "Color Guide"),
+    ("dc-contour", "Contour"),
+    ("dc-corner-tool", "Corner Tool"),
+    ("dc-cube", "3D Cube"),
+    ("dc-curvature", "Curvature"),
+    ("dc-dimension", "Dimension"),
+    ("dc-ellipse", "Ellipse"),
+    ("dc-eraser", "Eraser"),
+    ("dc-export-for-screens", "Export Screens"),
+    ("dc-export-selection", "Export Selection"),
+    ("dc-filter", "Filter"),
+    ("dc-find-replace-art", "Find & Replace"),
+    ("dc-fit-artboard", "Fit Artboard"),
+    ("dc-flare", "Flare"),
+    ("dc-fonts-panel", "Fonts"),
+    ("dc-free-transform", "Free Transform"),
+    ("dc-fx", "Effects"),
+    ("dc-gamut", "Gamut"),
+    ("dc-glyphs-panel", "Glyphs"),
+    ("dc-gradient", "Gradient"),
+    ("dc-grad-linear", "Linear Gradient"),
+    ("dc-grad-radial", "Radial Gradient"),
+    ("dc-grad-freeform", "Freeform Gradient"),
+    ("dc-graph-area", "Area Graph"),
+    ("dc-graph-bar", "Bar Graph"),
+    ("dc-graph-column", "Column Graph"),
+    ("dc-graph-line", "Line Graph"),
+    ("dc-graph-pie", "Pie Graph"),
+    ("dc-graph-radar", "Radar Graph"),
+    ("dc-graph-scatter", "Scatter Graph"),
+    ("dc-graph-stacked-bar", "Stacked Bar"),
+    ("dc-graphic-styles", "Graphic Styles"),
+    ("dc-grid-view", "Grid View"),
+    ("dc-group", "Group"),
+    ("dc-group-select", "Group Select"),
+    ("dc-hand", "Hand"),
+    ("dc-help", "Help"),
+    ("dc-image-trace-expand", "Image Trace"),
+    ("dc-isolate", "Isolate"),
+    ("dc-join", "Join"),
+    ("dc-knife", "Knife"),
+    ("dc-lasso", "Lasso"),
+    ("dc-lasso-enclosing", "Enclosing Lasso"),
+    ("dc-lasso-polygonal", "Polygonal Lasso"),
+    ("dc-line", "Line"),
+    ("dc-line-cut", "Line Cut"),
+    ("dc-list-view", "List View"),
+    ("dc-live-bucket", "Live Bucket"),
+    ("dc-live-select", "Live Select"),
+    ("dc-magic-wand", "Magic Wand"),
+    ("dc-measure", "Measure"),
+    ("dc-merge-colors", "Merge Colors"),
+    ("dc-mesh", "Mesh"),
+    ("dc-mirror-cut", "Mirror Cut"),
+    ("dc-navigator", "Navigator"),
+    ("dc-new-fill", "New Fill"),
+    ("dc-new-stroke", "New Stroke"),
+    ("dc-new-sublayer", "New Sublayer"),
+    ("dc-offset-path", "Offset Path"),
+    ("dc-options", "Options"),
+    ("dc-paintbrush", "Paintbrush"),
+    ("dc-paint-bucket", "Paint Bucket"),
+    ("dc-para-bullets", "Bullets"),
+    ("dc-para-center", "Align Center"),
+    ("dc-para-left", "Align Left"),
+    ("dc-para-numbers", "Numbered List"),
+    ("dc-para-right", "Align Right"),
+    ("dc-path-eraser", "Path Eraser"),
+    ("dc-pathfinder", "Pathfinder"),
+    ("dc-pattern-panel", "Patterns"),
+    ("dc-pen", "Pen"),
+    ("dc-pencil", "Pencil"),
+    ("dc-perspective", "Perspective"),
+    ("dc-pf-crop", "Crop"),
+    ("dc-pf-divide", "Divide"),
+    ("dc-pf-exclude", "Exclude"),
+    ("dc-pf-intersect", "Intersect"),
+    ("dc-pf-merge", "Merge"),
+    ("dc-pf-minus-front", "Minus Front"),
+    ("dc-pf-outline", "Outline"),
+    ("dc-pf-trim", "Trim"),
+    ("dc-pf-unite", "Unite"),
+    ("dc-polar-grid", "Polar Grid"),
+    ("dc-polygon", "Polygon"),
+    ("dc-pucker", "Pucker"),
+    ("dc-puppet", "Puppet Warp"),
+    ("dc-rect", "Rectangle"),
+    ("dc-rect-grid", "Rectangular Grid"),
+    ("dc-reflect", "Reflect"),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HaloFolder {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub items: Vec<HaloSlot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HaloSlot {
+    pub label: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub color_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<HaloFolder>,
+}
+
+impl HaloSlot {
+    fn action(command: &str, label: &str, color_index: usize) -> Self {
+        Self { label: label.to_owned(), command: command.to_owned(), color_index, folder: None }
+    }
+
+    fn folder(name: &str, color_index: usize, items: Vec<HaloSlot>) -> Self {
+        Self { label: name.to_owned(), command: String::new(), color_index, folder: Some(HaloFolder { name: name.to_owned(), icon: None, items }) }
+    }
+
+    fn empty(color_index: usize) -> Self {
+        Self { label: "Empty".to_owned(), command: String::new(), color_index, folder: None }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.folder.is_none() && self.command.trim().is_empty()
+    }
+
+    fn color(&self) -> Color32 {
+        WHEEL_COLORS[self.color_index % WHEEL_COLORS.len()]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HaloProfile {
+    pub name: String,
+    #[serde(default)]
+    pub size: HaloSize,
+    #[serde(default = "default_opacity")]
+    pub icon_opacity: u8,
+    #[serde(default = "default_true")]
+    pub flick_to_fire: bool,
+    #[serde(default)]
+    pub always_show_labels: bool,
+    #[serde(default)]
+    pub slots: Vec<HaloSlot>,
+}
+
+fn default_opacity() -> u8 {
+    78
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl HaloProfile {
+    fn default_vector_craft() -> Self {
+        Self {
+            name: "Vector Craft".to_owned(),
+            size: HaloSize::Standard,
+            icon_opacity: default_opacity(),
+            flick_to_fire: true,
+            always_show_labels: false,
+            slots: vec![
+                HaloSlot::action("tool:pen", "Pen", 0),                                   // Nectarine
+                HaloSlot::action("object.align {\"horizontal\":\"center\"}", "Align C", 2), // Willow
+                HaloSlot::folder(
+                    "Modify",
+                    4, // Lagoon
+                    vec![
+                        HaloSlot::action("object.pathfinder.unite", "Unite", 4),
+                        HaloSlot::action("object.group", "Group", 5),
+                        HaloSlot::action("object.path.outlineStroke", "Outline", 0),
+                        HaloSlot::action("object.align {\"horizontal\":\"center\"}", "Align C", 2),
+                        HaloSlot::action("paint.swap", "Swap", 8),
+                    ],
+                ),
+                HaloSlot::action("object.group", "Group", 5),            // Bluebird
+                HaloSlot::action("art.replace", "Find Art", 6),          // Pansy
+                HaloSlot::action("view.smartGuides", "Guides", 7),       // Thistle
+                HaloSlot::action("file.exportForScreens", "Export", 8),  // Smoothie
+                HaloSlot::action("panel:layers", "Layers", 9),           // Goldrush
+            ],
+        }
+    }
+
+    fn set_slot_count(&mut self, count: usize) {
+        let count = match count {
+            6 => 6,
+            12 => 12,
+            _ => 8,
+        };
+        while self.slots.len() < count {
+            let idx = self.slots.len();
+            self.slots.push(HaloSlot::empty(idx % WHEEL_COLORS.len()));
+        }
+        self.slots.truncate(count);
+    }
+}
+
+/// Persisted configuration stored on [`crate::state::UiState::shortcut_halo`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutHaloConfig {
+    #[serde(default)]
+    pub active_profile: usize,
+    #[serde(default)]
+    pub profiles: Vec<HaloProfile>,
+}
+
+impl Default for ShortcutHaloConfig {
+    fn default() -> Self {
+        Self { active_profile: 0, profiles: vec![HaloProfile::default_vector_craft()] }
+    }
+}
+
+impl ShortcutHaloConfig {
+    pub fn sanitize(&mut self) {
+        if self.profiles.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        self.profiles.truncate(MAX_PROFILES);
+        for p in &mut self.profiles {
+            p.icon_opacity = p.icon_opacity.clamp(45, 100);
+            if p.name.trim().is_empty() {
+                p.name = "Halo Profile".to_owned();
+            }
+            let count = match p.slots.len() {
+                0..=6 => 6,
+                7..=10 => 8,
+                _ => 12,
+            };
+            p.set_slot_count(count);
+            for slot in &mut p.slots {
+                slot.color_index %= WHEEL_COLORS.len();
+                if let Some(f) = slot.folder.as_mut() {
+                    f.items.truncate(MAX_FOLDER_ITEMS);
+                    for item in &mut f.items {
+                        item.color_index %= WHEEL_COLORS.len();
+                    }
+                }
+            }
+        }
+        if self.active_profile >= self.profiles.len() {
+            self.active_profile = 0;
+        }
+    }
+
+    fn active(&self) -> &HaloProfile {
+        &self.profiles[self.active_profile.min(self.profiles.len().saturating_sub(1))]
+    }
+
+    fn active_mut(&mut self) -> &mut HaloProfile {
+        let idx = self.active_profile.min(self.profiles.len().saturating_sub(1));
+        &mut self.profiles[idx]
+    }
+}
+
+/// Target slot currently waiting for the user to click a tool or menu item in the UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickTarget {
+    /// Replace a root slot with the picked tool/menu item.
+    Root(usize),
+    /// Replace an existing sub-folder item.
+    SubItem(usize, usize),
+}
+
+/// Session-only transient runtime state on [`VectorcraftApp`].
+#[derive(Default)]
+pub(crate) struct Runtime {
+    pub open: bool,
+    pub center: Pos2,
+    pub anim: f32,
+    pub anim_target: f32,
+    pub conn_angle_deg: Option<f32>,
+    pub hovered_slot: Option<usize>,
+    pub hub_hovered: bool,
+    pub gear_hovered: bool,
+    pub open_folder: Option<usize>,
+    pub folder_anim: f32,
+    pub closing_folder: bool,
+    pub hovered_sub: Option<usize>,
+    pub hold_active: bool,
+    pub settings_folder_idx: Option<usize>,
+    pub settings_sel_idx: usize,
+    /// Active drag-to-reorder inside the settings mini Halo: `(folder_idx, src_idx, target_idx)`.
+    pub settings_drag: Option<(Option<usize>, usize, usize)>,
+    pub folder_icon_picker_open: bool,
+    pub pick_target: Option<PickTarget>,
+}
+
+impl Runtime {
+    pub(crate) fn is_visible(&self) -> bool {
+        self.open || self.anim > 0.001
+    }
+
+    fn start_open(&mut self, center: Pos2) {
+        self.open = true;
+        self.center = center;
+        self.anim = 0.0;
+        self.anim_target = 1.0;
+        self.hovered_slot = None;
+        self.hovered_sub = None;
+        self.hub_hovered = false;
+        self.gear_hovered = false;
+        self.open_folder = None;
+        self.folder_anim = 0.0;
+        self.closing_folder = false;
+        self.conn_angle_deg = None;
+    }
+
+    fn start_close(&mut self) {
+        self.open = false;
+        self.anim_target = 0.0;
+        self.hovered_slot = None;
+        self.hovered_sub = None;
+        self.hub_hovered = false;
+        self.gear_hovered = false;
+        self.open_folder = None;
+        self.folder_anim = 0.0;
+        self.closing_folder = false;
+        self.hold_active = false;
+    }
+
+    fn start_folder_open(&mut self, idx: usize) {
+        if self.open_folder == Some(idx) && !self.closing_folder {
+            return;
+        }
+        self.open_folder = Some(idx);
+        self.closing_folder = false;
+        self.hovered_sub = None;
+        self.folder_anim = 0.0;
+    }
+
+    fn start_folder_close(&mut self) {
+        if self.open_folder.is_none() {
+            return;
+        }
+        self.closing_folder = true;
+        self.hovered_sub = None;
+    }
+}
+
+/// Dispatch `ui.shortcutHalo` and `ui.shortcutHalo.settings`.
+pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    match id {
+        CMD_OPEN => {
+            let want = p.get("open").and_then(Value::as_bool);
+            let next = want.unwrap_or(!app.shortcut_halo.open);
+            if next {
+                let center = cursor_or_center(app);
+                app.shortcut_halo.start_open(center);
+                app.shortcut_halo.hold_active = app.ui.shortcut_halo.active().flick_to_fire;
+            } else {
+                app.shortcut_halo.start_close();
+            }
+            if let Some(ctx) = app.ui_ctx.as_ref() {
+                ctx.request_repaint();
+            }
+            Some(Ok(json!({ "open": app.shortcut_halo.open })))
+        }
+        CMD_SETTINGS => {
+            let want = p.get("open").and_then(Value::as_bool).unwrap_or(true);
+            Some(app.run("window.panel", json!({ "panel": PANEL_ID, "open": want })))
+        }
+        _ => None,
+    }
+}
+
+/// Starts pick mode so the next tool or menu item click assigns to `target`.
+pub(crate) fn start_pick(app: &mut VectorcraftApp, target: PickTarget) {
+    app.shortcut_halo.pick_target = Some(target);
+    let where_label = pick_target_label(app, target);
+    app.status(format!("Shortcut Halo: click any tool or menu item to assign to {where_label} (Esc to cancel)"));
+    if let Some(ctx) = app.ui_ctx.as_ref() {
+        ctx.request_repaint();
+    }
+}
+
+fn pick_target_label(app: &VectorcraftApp, target: PickTarget) -> String {
+    let p = app.ui.shortcut_halo.active();
+    match target {
+        PickTarget::Root(i) => format!("Slot {}", i + 1),
+        PickTarget::SubItem(fi, si) => {
+            let name = p.slots.get(fi).map_or("Folder", |s| s.label.as_str());
+            format!("{name} › Item {}", si + 1)
+        }
+    }
+}
+
+fn friendly_command_label(command: &str) -> String {
+    if let Some(tool) = command.strip_prefix("tool:") {
+        return vectorcraft_tools::tool_info(tool).map_or_else(|| tool.to_owned(), |info| info.label.to_owned());
+    }
+    if let Some(panel) = command.strip_prefix("panel:") {
+        return crate::state::rail_panel(panel).map_or_else(|| panel.to_owned(), |(_, label, _)| label.to_owned());
+    }
+    if let Some(found) = QUICK_COMMANDS.iter().find(|(id, _)| *id == command) {
+        return found.1.to_owned();
+    }
+    let base_id = CommandRef::parse_key(command).map_or_else(|| command.to_owned(), |c| c.id);
+    if let Some(spec) = vectorcraft_engine::find_command(&base_id) {
+        return spec.label.trim_end_matches('…').to_owned();
+    }
+    if let Some(ui_cmd) = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == base_id) {
+        return ui_cmd.1.trim_end_matches('…').to_owned();
+    }
+    base_id
+}
+
+/// Intercepts a menu click or command while in pick mode; returns `true` when consumed.
+pub(crate) fn intercept_pick_command(app: &mut VectorcraftApp, id: &str, params: &Value) -> bool {
+    let Some(target) = app.shortcut_halo.pick_target else {
+        return false;
+    };
+    if matches!(id, CMD_OPEN | CMD_SETTINGS) || (id == "window.panel" && params.get("panel").and_then(Value::as_str) == Some(PANEL_ID)) {
+        return false;
+    }
+    let key = if id == "tool.select"
+        && let Some(tool) = params.get("tool").and_then(Value::as_str)
+    {
+        format!("tool:{tool}")
+    } else if id == "window.panel"
+        && let Some(panel) = params.get("panel").and_then(Value::as_str)
+    {
+        format!("panel:{panel}")
+    } else {
+        CommandRef::with_params(id, params.clone()).key()
+    };
+    let label = friendly_command_label(&key);
+    assign_picked(app, target, &key, &label);
+    true
+}
+
+/// Intercepts a toolbar tool click while in pick mode; returns `true` when consumed.
+pub(crate) fn intercept_pick_tool(app: &mut VectorcraftApp, tool: &str) -> bool {
+    let Some(target) = app.shortcut_halo.pick_target else {
+        return false;
+    };
+    let key = format!("tool:{tool}");
+    let label = friendly_command_label(&key);
+    assign_picked(app, target, &key, &label);
+    true
+}
+
+fn assign_picked(app: &mut VectorcraftApp, target: PickTarget, command: &str, label: &str) {
+    app.shortcut_halo.pick_target = None;
+    let p = app.ui.shortcut_halo.active_mut();
+    match target {
+        PickTarget::Root(i) => {
+            if let Some(slot) = p.slots.get_mut(i) {
+                slot.command = command.to_owned();
+                slot.label = label.to_owned();
+                slot.folder = None;
+            }
+        }
+        PickTarget::SubItem(fi, si) => {
+            if let Some(item) = p.slots.get_mut(fi).and_then(|s| s.folder.as_mut()).and_then(|f| f.items.get_mut(si)) {
+                item.command = command.to_owned();
+                item.label = label.to_owned();
+            }
+        }
+    }
+    app.ui.shortcut_halo.sanitize();
+    app.status(format!("Shortcut Halo: assigned {label}"));
+    if let Some(ctx) = app.ui_ctx.as_ref() {
+        ctx.request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+/// Escape chain hook: cancels pick mode -> open sub-folder fan -> Halo overlay.
+pub(crate) fn escape(app: &mut VectorcraftApp) -> bool {
+    if app.shortcut_halo.pick_target.is_some() {
+        app.shortcut_halo.pick_target = None;
+        app.status("Shortcut Halo selection canceled");
+        return true;
+    }
+    if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
+        app.shortcut_halo.start_folder_close();
+        return true;
+    }
+    if app.shortcut_halo.open {
+        app.shortcut_halo.start_close();
+        return true;
+    }
+    false
+}
+
+fn cursor_or_center(app: &VectorcraftApp) -> Pos2 {
+    let Some(ctx) = app.ui_ctx.as_ref() else {
+        return pos2(520.0, 360.0);
+    };
+    let screen = ctx.content_rect();
+    let raw = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()).or(i.pointer.latest_pos())).unwrap_or_else(|| screen.center());
+    let m = app.ui.shortcut_halo.active().size.metrics();
+    let pad = m.orbit + m.node_r + 8.0;
+    pos2(raw.x.clamp(screen.left() + pad, (screen.right() - pad).max(screen.left() + pad)), raw.y.clamp(screen.top() + pad, (screen.bottom() - pad).max(screen.top() + pad)))
+}
+
+fn register_profile_icons(profile: &HaloProfile) {
+    let mut ids: Vec<&str> = Vec::new();
+    for s in &profile.slots {
+        if !s.command.is_empty() {
+            ids.push(s.command.as_str());
+        }
+        if let Some(f) = s.folder.as_ref() {
+            for item in &f.items {
+                if !item.command.is_empty() {
+                    ids.push(item.command.as_str());
+                }
+            }
+        }
+    }
+    for (id, _) in QUICK_COMMANDS {
+        ids.push(id);
+    }
+    cmd_icons::register_for(ids);
+}
+
+fn resolve_icon(command: &str, tools: ToolIcons) -> Option<&'static str> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    cmd_items::icon(command, tools).or_else(|| {
+        let cmd = command.strip_prefix("tool:").map_or(command, |t| t);
+        let mapped = tools.tool_icon(cmd);
+        has_icon(&IconId::new(mapped)).then_some(mapped)
+    })
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let c1 = 1.45_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+fn ease_in_cubic(t: f32) -> f32 {
+    t * t * t
+}
+
+fn angle_rad(deg: f32) -> f32 {
+    (deg - 90.0).to_radians()
+}
+
+fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke, dash: f32, gap: f32) {
+    let delta = b - a;
+    let len = delta.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = delta / len;
+    let mut dist = 0.0;
+    while dist < len {
+        let end = (dist + dash).min(len);
+        painter.line_segment([a + dir * dist, a + dir * end], stroke);
+        dist += dash + gap;
+    }
+}
+
+fn run_slot_command(app: &mut VectorcraftApp, command: &str, label: &str) {
+    if command.trim().is_empty() {
+        return;
+    }
+    let result = if let Some(tool) = command.strip_prefix("tool:") {
+        app.select_tool(tool);
+        Ok(Value::Null)
+    } else if let Some(panel) = command.strip_prefix("panel:") {
+        app.run("window.panel", json!({ "panel": panel }))
+    } else if let Some(cmd_ref) = CommandRef::parse_key(command) {
+        app.run(&cmd_ref.id, cmd_ref.params)
+    } else {
+        app.run(command, json!({}))
+    };
+    if let Err(err) = result {
+        app.status(format!("Shortcut Halo ({label}): {err}"));
+    }
+}
+
+/// Renders the radial Shortcut Halo overlay and the floating **Shortcut Halo Settings** panel.
+pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let profile = app.ui.shortcut_halo.active().clone();
+    register_profile_icons(&profile);
+
+    // Advance open/close and sub-folder animations smoothly.
+    let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+    let mut animating = false;
+    if app.shortcut_halo.anim != app.shortcut_halo.anim_target {
+        let speed = if app.shortcut_halo.anim_target > app.shortcut_halo.anim { 1.0 / 0.24 } else { 1.0 / 0.17 };
+        if app.shortcut_halo.anim_target > app.shortcut_halo.anim {
+            app.shortcut_halo.anim = (app.shortcut_halo.anim + dt * speed).min(app.shortcut_halo.anim_target);
+        } else {
+            app.shortcut_halo.anim = (app.shortcut_halo.anim - dt * speed).max(app.shortcut_halo.anim_target);
+        }
+        animating = true;
+    }
+    if app.shortcut_halo.open_folder.is_some() {
+        let target = if app.shortcut_halo.closing_folder { 0.0 } else { 1.0 };
+        if (app.shortcut_halo.folder_anim - target).abs() > 0.001 {
+            let speed = if target > app.shortcut_halo.folder_anim { 1.0 / 0.22 } else { 1.0 / 0.16 };
+            if target > app.shortcut_halo.folder_anim {
+                app.shortcut_halo.folder_anim = (app.shortcut_halo.folder_anim + dt * speed).min(target);
+            } else {
+                app.shortcut_halo.folder_anim = (app.shortcut_halo.folder_anim - dt * speed).max(target);
+            }
+            animating = true;
+        } else if app.shortcut_halo.closing_folder {
+            app.shortcut_halo.open_folder = None;
+            app.shortcut_halo.closing_folder = false;
+            app.shortcut_halo.hovered_sub = None;
+        }
+    }
+
+    // Flick-to-Fire: releasing Alt or Q while held executes the highlighted command.
+    if app.shortcut_halo.open && app.shortcut_halo.hold_active && profile.flick_to_fire {
+        let released = ctx.input(|i| !i.modifiers.alt && !i.key_down(egui::Key::Q));
+        let can_fire = app.shortcut_halo.anim >= 0.35;
+        if released && can_fire {
+            let mut fired: Option<(String, String)> = None;
+            if let (Some(fi), Some(si)) = (app.shortcut_halo.open_folder, app.shortcut_halo.hovered_sub)
+                && let Some(item) = profile.slots.get(fi).and_then(|s| s.folder.as_ref()).and_then(|f| f.items.iter().filter(|it| !it.is_empty()).nth(si))
+            {
+                fired = Some((item.command.clone(), item.label.clone()));
+            } else if let Some(hi) = app.shortcut_halo.hovered_slot
+                && let Some(slot) = profile.slots.get(hi)
+                && slot.folder.is_none()
+                && !slot.is_empty()
+            {
+                fired = Some((slot.command.clone(), slot.label.clone()));
+            }
+            app.shortcut_halo.hold_active = false;
+            if let Some((cmd, lbl)) = fired {
+                app.shortcut_halo.start_close();
+                run_slot_command(app, &cmd, &lbl);
+            }
+        }
+    }
+
+    if app.shortcut_halo.is_visible() {
+        let visuals = ui.visuals().clone();
+        draw_halo_overlay(app, &ctx, &visuals, &profile, dt, &mut animating);
+    }
+
+    if let Some(target) = app.shortcut_halo.pick_target {
+        draw_pick_banner(app, &ctx, ui.visuals(), target);
+    }
+
+    if animating {
+        ctx.request_repaint();
+    }
+}
+
+fn draw_pick_banner(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &egui::Visuals, target: PickTarget) {
+    let where_label = pick_target_label(app, target);
+    let screen = ctx.content_rect();
+    let mut cancel = false;
+    egui::Area::new(egui::Id::unique("shortcut_halo_pick_banner"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, (screen.top() + 14.0).max(14.0)))
+        .show(ctx, |ui| {
+            egui::Frame::popup(&ctx.global_style())
+                .fill(visuals.panel_fill)
+                .stroke(Stroke::new(1.5, WHEEL_COLORS[5]))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(12, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(format!("Pick mode: click any tool or menu item to assign to {where_label}")).strong());
+                        if ui.small_button("Cancel (Esc)").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        });
+    if cancel {
+        app.shortcut_halo.pick_target = None;
+        app.status("Shortcut Halo selection canceled");
+    }
+}
+
+/// Computes `(fan_radius, spread_deg, step_deg)` so sub-folder fans scale smoothly with item count.
+fn subfolder_fan(m: Metrics, count: usize) -> (f32, f32, f32) {
+    if count <= 1 {
+        return ((m.node_r * 2.0 + 22.0).max(m.orbit * 0.68), 0.0, 0.0);
+    }
+    let spread = ((count - 1) as f32 * 34.0).clamp(52.0, 170.0);
+    let step = spread / (count - 1) as f32;
+    let base_r = ((m.node_r * 2.0 + 20.0) + (count as f32 - 1.0) * (m.node_r * 0.42)).max(m.orbit * 0.72);
+    // Guarantee comfortable spacing between adjacent sub-items at every count and Halo size.
+    let min_chord = m.node_r * 2.0 + 10.0;
+    let half_step_sin = (step * 0.5).to_radians().sin().max(0.15);
+    let chord_r = min_chord / (2.0 * half_step_sin);
+    (base_r.max(chord_r), spread, step)
+}
+
+fn draw_halo_overlay(app: &mut VectorcraftApp, ctx: &egui::Context, visuals: &egui::Visuals, profile: &HaloProfile, dt: f32, animating: &mut bool) {
+    let m = profile.size.metrics();
+    let n = profile.slots.len().max(1);
+    let step = 360.0 / n as f32;
+    let center = app.shortcut_halo.center;
+    let tools = ToolIcons::of(&app.session.prefs);
+    let opening = app.shortcut_halo.anim_target > 0.5;
+    let raw_t = app.shortcut_halo.anim;
+
+    // Theme tokens so the Halo blends naturally in both light and dark UI modes.
+    let card_bg = visuals.panel_fill;
+    let border_col = visuals.widgets.noninteractive.bg_stroke.color;
+    let fg_col = visuals.text_color();
+    let muted_col = visuals.weak_text_color();
+    let bg_alpha = (profile.icon_opacity.clamp(45, 100) as f32 / 100.0 * 255.0).round() as u8;
+
+    let gear_offset = vec2(-(m.hub_r + 7.5), -(m.hub_r + 7.5));
+    let gear_pos = center + gear_offset;
+    let gear_r = 10.0;
+
+    // Update hover state from live pointer when not collapsing.
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+
+    let mut pending_run: Option<(String, String)> = None;
+    let mut pending_pick: Option<PickTarget> = None;
+    let mut want_close = false;
+    let mut want_open_settings = false;
+
+    if app.shortcut_halo.open && raw_t >= 0.85 {
+        if let Some(p) = pointer {
+            let gear_hit = p.distance(gear_pos) <= gear_r + 2.0;
+            let hub_hit = !gear_hit && p.distance(center) <= m.hub_r + 4.0;
+            app.shortcut_halo.gear_hovered = gear_hit;
+            app.shortcut_halo.hub_hovered = hub_hit;
+
+            // Check fanned sub-items first when a sub-folder is expanded (empty items are hidden).
+            let mut sub_hit = None;
+            if let Some(fi) = app.shortcut_halo.open_folder
+                && !app.shortcut_halo.closing_folder
+                && app.shortcut_halo.folder_anim >= 0.5
+                && let Some(folder) = profile.slots.get(fi).and_then(|s| s.folder.as_ref())
+            {
+                let f_deg = fi as f32 * step;
+                let f_rad = angle_rad(f_deg);
+                let f_center = center + vec2(f_rad.cos(), f_rad.sin()) * m.orbit;
+                let items_len = folder.items.iter().filter(|it| !it.is_empty()).count();
+                let (fan_r, spread, s_step) = subfolder_fan(m, items_len);
+                let s_start = f_deg - spread * 0.5;
+                if app.shortcut_halo.hovered_sub.is_some_and(|si| si >= items_len) {
+                    app.shortcut_halo.hovered_sub = None;
+                }
+                for j in 0..items_len {
+                    let a = angle_rad(s_start + j as f32 * s_step);
+                    let sc = f_center + vec2(a.cos(), a.sin()) * fan_r;
+                    if p.distance(sc) <= m.node_r + 3.0 {
+                        sub_hit = Some(j);
+                        break;
+                    }
+                }
+            }
+            app.shortcut_halo.hovered_sub = sub_hit;
+
+            // Check direct hover on any visible root icon node (used for auto-open & auto-close folder fan).
+            let mut direct_root_hit = None;
+            for i in 0..n {
+                if profile.slots[i].is_empty() {
+                    continue;
+                }
+                let rad = angle_rad(i as f32 * step);
+                let pos = center + vec2(rad.cos(), rad.sin()) * m.orbit;
+                if p.distance(pos) <= m.node_r + 4.0 {
+                    direct_root_hit = Some(i);
+                    break;
+                }
+            }
+
+            if let Some(ri) = direct_root_hit {
+                if let Some(slot) = profile.slots.get(ri) {
+                    if slot.folder.is_some() {
+                        app.shortcut_halo.start_folder_open(ri);
+                        app.shortcut_halo.hovered_slot = Some(ri);
+                    } else if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
+                        app.shortcut_halo.start_folder_close();
+                        app.shortcut_halo.hovered_slot = Some(ri);
+                    }
+                }
+            }
+
+            if hub_hit || gear_hit {
+                app.shortcut_halo.hovered_slot = None;
+            } else if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
+                app.shortcut_halo.hovered_slot = app.shortcut_halo.open_folder;
+            } else if p.distance(center) > m.hub_r + 3.0 {
+                let delta = p - center;
+                let mut deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
+                if deg < 0.0 {
+                    deg += 360.0;
+                }
+                let sector = (((deg + step * 0.5) % 360.0) / step).floor() as usize % n;
+                app.shortcut_halo.hovered_slot = if profile.slots[sector].is_empty() { None } else { Some(sector) };
+            } else {
+                app.shortcut_halo.hovered_slot = None;
+            }
+        }
+    }
+
+    let highlight_idx = if app.shortcut_halo.hub_hovered || app.shortcut_halo.gear_hovered {
+        None
+    } else if app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder {
+        app.shortcut_halo.open_folder
+    } else {
+        app.shortcut_halo.hovered_slot
+    }
+    .filter(|&i| profile.slots.get(i).is_some_and(|s| !s.is_empty()));
+
+    // Ease the dashed connecting line angle smoothly along the shortest circular arc.
+    if let Some(idx) = highlight_idx {
+        let target_deg = idx as f32 * step;
+        match app.shortcut_halo.conn_angle_deg {
+            None => app.shortcut_halo.conn_angle_deg = Some(target_deg),
+            Some(cur) => {
+                let diff = ((target_deg - cur + 540.0) % 360.0) - 180.0;
+                if diff.abs() < 0.3 {
+                    app.shortcut_halo.conn_angle_deg = Some(target_deg);
+                } else {
+                    let k = (1.0 - (-16.0 * dt).exp()).clamp(0.08, 0.5);
+                    app.shortcut_halo.conn_angle_deg = Some((cur + diff * k + 360.0) % 360.0);
+                    *animating = true;
+                }
+            }
+        }
+    } else {
+        app.shortcut_halo.conn_angle_deg = None;
+    }
+
+    let area_extent = m.orbit + 170.0;
+    let area_rect = Rect::from_center_size(center, Vec2::splat(area_extent * 2.0));
+
+    egui::Area::new(egui::Id::unique("shortcut_halo_overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(area_rect.min)
+        .interactable(app.shortcut_halo.open)
+        .show(ctx, |ui| {
+            ui.set_min_size(area_rect.size());
+            let painter = ui.painter().clone();
+
+            // 1. Eased dashed connecting line from center X to the highlighted root icon.
+            if let (Some(idx), Some(angle)) = (highlight_idx, app.shortcut_halo.conn_angle_deg) {
+                let slot = &profile.slots[idx];
+                let rad = angle_rad(angle);
+                let dir = vec2(rad.cos(), rad.sin());
+                let start_r = m.hub_r + 3.0;
+                let max_r = (m.orbit - m.node_r - 3.0).max(start_r);
+                let lp = if opening { ((raw_t - 0.18) / 0.82).clamp(0.0, 1.0) } else { (1.0 - raw_t / 0.5).clamp(0.0, 1.0) };
+                let end_r = start_r + (max_r - start_r) * lp;
+                let col = slot.color().linear_multiply(lp);
+                draw_dashed_line(&painter, center + dir * start_r, center + dir * end_r, Stroke::new(2.2, col), 5.0, 5.0);
+            }
+
+            // 2. Dashed leader lines for any open sub-folder fan (skip empty items).
+            let mut fan_data: Option<(usize, Pos2, Vec<HaloSlot>, f32, f32, f32, Color32)> = None;
+            if let Some(fi) = app.shortcut_halo.open_folder
+                && let Some(folder_slot) = profile.slots.get(fi)
+                && let Some(folder) = folder_slot.folder.as_ref()
+            {
+                let visible_items: Vec<HaloSlot> = folder.items.iter().filter(|it| !it.is_empty()).cloned().collect();
+                let items_len = visible_items.len();
+                if items_len > 0 {
+                    let f_deg = fi as f32 * step;
+                    let f_rad = angle_rad(f_deg);
+                    let f_center = center + vec2(f_rad.cos(), f_rad.sin()) * m.orbit;
+                    let (fan_r, spread, s_step) = subfolder_fan(m, items_len);
+                    let s_start = f_deg - spread * 0.5;
+                    let f_accent = folder_slot.color();
+
+                    for (j, item) in visible_items.iter().enumerate() {
+                        let a = angle_rad(s_start + j as f32 * s_step);
+                        let dir = vec2(a.cos(), a.sin());
+                        let delay = if !app.shortcut_halo.closing_folder {
+                            (j as f32 / items_len.max(1) as f32) * 0.25
+                        } else {
+                            ((items_len - 1 - j) as f32 / items_len.max(1) as f32) * 0.18
+                        };
+                        let nt = ((app.shortcut_halo.folder_anim - delay) / (1.0 - delay).max(0.01)).clamp(0.0, 1.0);
+                        let p = if !app.shortcut_halo.closing_folder { nt } else { 1.0 - ease_in_cubic(1.0 - nt) };
+                        let is_sub_hi = !app.shortcut_halo.hub_hovered && !app.shortcut_halo.gear_hovered && app.shortcut_halo.hovered_sub == Some(j);
+                        let base_alpha = if is_sub_hi { 1.0 } else { 0.52 };
+                        let stroke_col = if is_sub_hi { item.color() } else { f_accent }.linear_multiply(base_alpha * (p * 1.4).min(1.0));
+                        let a_pt = f_center + dir * (m.node_r + 5.0);
+                        let b_pt = f_center + dir * (fan_r - m.node_r - 2.0).max(m.node_r + 6.0);
+                        draw_dashed_line(&painter, a_pt, a_pt.lerp(b_pt, p), Stroke::new(if is_sub_hi { 2.2 } else { 1.5 }, stroke_col), 4.0, 4.0);
+                    }
+                    fan_data = Some((fi, f_center, visible_items, s_start, s_step, fan_r, f_accent));
+                }
+            }
+
+            // 3. Root floating round icon nodes (empty slots are hidden in the live Halo).
+            let folder_active = app.shortcut_halo.open_folder.is_some() && !app.shortcut_halo.closing_folder;
+            for (i, slot) in profile.slots.iter().enumerate() {
+                if slot.is_empty() {
+                    continue;
+                }
+                let rad = angle_rad(i as f32 * step);
+                let target_pos = center + vec2(rad.cos(), rad.sin()) * m.orbit;
+                let delay = if opening { (i as f32 / n as f32) * 0.25 } else { ((n - 1 - i) as f32 / n as f32) * 0.16 };
+                let nt = ((raw_t - delay) / (1.0 - delay).max(0.01)).clamp(0.0, 1.0);
+                let (d_fac, scale, node_op) = if opening {
+                    let e = ease_out_back(nt);
+                    (e, 0.35 + 0.65 * e, (nt * 1.6).min(1.0))
+                } else {
+                    let inv = ease_in_cubic(nt);
+                    (inv, 0.35 + 0.65 * inv, inv)
+                };
+                let pos = center.lerp(target_pos, d_fac);
+                let is_active = highlight_idx == Some(i);
+                let is_this_open = app.shortcut_halo.open_folder == Some(i);
+                let dim = if folder_active && !is_this_open { 0.52 } else { 1.0 };
+                let r = (if is_active { m.node_r + 3.0 } else { m.node_r }) * scale;
+                let accent = slot.color();
+
+                let dark_icon = Color32::from_rgb(0x26, 0x26, 0x28);
+                let fill_alpha = if is_active { bg_alpha.max(235) } else { bg_alpha };
+                let fill = Color32::from_rgba_unmultiplied(255, 255, 255, (fill_alpha as f32 * node_op * dim) as u8);
+                let stroke = Stroke::new(if is_active { 2.5 } else { 1.6 }, accent.linear_multiply(node_op * dim));
+
+                painter.circle(pos, r, fill, stroke);
+                if is_active {
+                    painter.circle_stroke(pos, r + 4.0, Stroke::new(1.0, accent.linear_multiply(0.55 * node_op)));
+                }
+
+                // Icon inside circle (real VectorCraft icon).
+                let icon_rect = Rect::from_center_size(pos, Vec2::splat(m.icon_side * scale));
+                let icon_tint = if is_active { accent } else { dark_icon }.linear_multiply(node_op * dim);
+                paint_slot_icon(ui, icon_rect, slot, tools, icon_tint);
+
+                // Label pill when Always Show Labels is on, or when highlighted.
+                if (profile.always_show_labels || is_active) && raw_t > 0.7 {
+                    draw_label_pill(&painter, pos + vec2(0.0, r + 13.0), &slot.label, card_bg, if is_active { muted_col } else { border_col }, fg_col, node_op * dim);
+                }
+
+                // Click interaction (empty slot launches click-to-pick mode immediately).
+                let resp = ui.interact(Rect::from_center_size(pos, Vec2::splat(r * 2.0)), ui.scope_id().with(("halo_slot", i)), Sense::click());
+                if resp.clicked() {
+                    if slot.folder.is_some() {
+                        app.shortcut_halo.start_folder_open(i);
+                    } else if slot.is_empty() {
+                        pending_pick = Some(PickTarget::Root(i));
+                        want_close = true;
+                    } else {
+                        pending_run = Some((slot.command.clone(), slot.label.clone()));
+                        want_close = true;
+                    }
+                }
+            }
+
+            // 4. Fanned sub-item round icons.
+            if let Some((fi, f_center, items, s_start, s_step, fan_r, _)) = fan_data {
+                let items_len = items.len();
+                for (j, item) in items.iter().enumerate() {
+                    let a = angle_rad(s_start + j as f32 * s_step);
+                    let dir = vec2(a.cos(), a.sin());
+                    let delay = if !app.shortcut_halo.closing_folder {
+                        (j as f32 / items_len.max(1) as f32) * 0.25
+                    } else {
+                        ((items_len - 1 - j) as f32 / items_len.max(1) as f32) * 0.18
+                    };
+                    let nt = ((app.shortcut_halo.folder_anim - delay) / (1.0 - delay).max(0.01)).clamp(0.0, 1.0);
+                    let (d_fac, scale, op) = if !app.shortcut_halo.closing_folder {
+                        let e = ease_out_back(nt);
+                        (e, 0.35 + 0.65 * e, (nt * 1.7).min(1.0))
+                    } else {
+                        let inv = ease_in_cubic(nt);
+                        (inv, 0.35 + 0.65 * inv, inv)
+                    };
+                    let pos = f_center + dir * (fan_r * d_fac);
+                    let is_sub_active = !app.shortcut_halo.hub_hovered && !app.shortcut_halo.gear_hovered && app.shortcut_halo.hovered_sub == Some(j);
+                    let r = (if is_sub_active { m.node_r + 2.5 } else { m.node_r }) * scale;
+                    let accent = item.color();
+                    let dark_icon = Color32::from_rgb(0x26, 0x26, 0x28);
+                    let fill_alpha = if is_sub_active { bg_alpha.max(235) } else { bg_alpha };
+                    let fill = Color32::from_rgba_unmultiplied(255, 255, 255, (fill_alpha as f32 * op) as u8);
+                    let stroke = Stroke::new(if is_sub_active { 2.4 } else { 1.6 }, accent.linear_multiply(op));
+                    painter.circle(pos, r, fill, stroke);
+                    let icon_rect = Rect::from_center_size(pos, Vec2::splat(m.icon_side * scale));
+                    paint_slot_icon(ui, icon_rect, item, tools, if is_sub_active { accent } else { dark_icon }.linear_multiply(op));
+
+                    if (profile.always_show_labels || is_sub_active) && app.shortcut_halo.folder_anim > 0.7 {
+                        draw_label_pill(&painter, pos + vec2(0.0, r + 12.0), &item.label, card_bg, if is_sub_active { muted_col } else { border_col }, fg_col, op);
+                    }
+
+                    let resp = ui.interact(Rect::from_center_size(pos, Vec2::splat(r * 2.0)), ui.scope_id().with(("halo_sub", fi, j)), Sense::click());
+                    if resp.clicked() && !item.is_empty() {
+                        pending_run = Some((item.command.clone(), item.label.clone()));
+                        want_close = true;
+                    }
+                }
+            }
+
+            // 5. Center cancel X button.
+            let hp = if opening { (raw_t / 0.55).clamp(0.0, 1.0) } else { (1.0 - ((1.0 - raw_t) - 0.3).max(0.0) / 0.7).clamp(0.0, 1.0) };
+            let hs = if opening { 0.45 + 0.55 * ease_out_back(hp) } else { 0.45 + 0.55 * (1.0 - ease_in_cubic(1.0 - hp)) };
+            let hub_hi = app.shortcut_halo.hub_hovered;
+            let hub_r = m.hub_r * hs * if hub_hi { 1.12 } else { 1.0 };
+            let hub_fill = Color32::from_rgba_unmultiplied(255, 255, 255, (if hub_hi { 242.0 } else { bg_alpha.max(210) as f32 } * hp) as u8);
+            let hub_stroke = Stroke::new(if hub_hi { 2.0 } else { 1.3 }, if hub_hi { HUB_HOVER_COLOR } else { Color32::from_rgb(0x9a, 0x9a, 0xa0) }.linear_multiply(hp));
+            painter.circle(center, hub_r, hub_fill, hub_stroke);
+            let x_sz = 5.5 * hs;
+            let x_stroke = Stroke::new(if hub_hi { 2.1 } else { 1.9 }, if hub_hi { HUB_HOVER_COLOR } else { Color32::from_rgb(0x3a, 0x3a, 0x3e) }.linear_multiply(hp));
+            painter.line_segment([center + vec2(-x_sz, -x_sz), center + vec2(x_sz, x_sz)], x_stroke);
+            painter.line_segment([center + vec2(x_sz, -x_sz), center + vec2(-x_sz, x_sz)], x_stroke);
+            if ui.interact(Rect::from_center_size(center, Vec2::splat(hub_r * 2.0)), ui.scope_id().with("halo_hub"), Sense::click()).clicked() {
+                want_close = true;
+            }
+
+            // 6. Small settings gear tucked to the top-left of center X.
+            let gp = if opening { ((raw_t - 0.08) / 0.55).clamp(0.0, 1.0) } else { (1.0 - ((1.0 - raw_t) - 0.25).max(0.0) / 0.7).clamp(0.0, 1.0) };
+            let g_cur = center + gear_offset * if opening { (gp * 1.15).min(1.0) } else { gp };
+            let g_hi = app.shortcut_halo.gear_hovered;
+            let g_r = gear_r * (if opening { 0.4 + 0.6 * ease_out_back(gp) } else { gp }) * if g_hi { 1.14 } else { 1.0 };
+            let g_fill = Color32::from_rgba_unmultiplied(255, 255, 255, (if g_hi { 245.0 } else { bg_alpha.max(210) as f32 } * gp) as u8);
+            let g_stroke = Stroke::new(if g_hi { 1.6 } else { 1.2 }, if g_hi { Color32::from_rgb(0x26, 0x26, 0x28) } else { Color32::from_rgb(0x9a, 0x9a, 0xa0) }.linear_multiply(gp));
+            painter.circle(g_cur, g_r, g_fill, g_stroke);
+            let gear_rect = Rect::from_center_size(g_cur, Vec2::splat(13.0));
+            if has_icon(&IconId::new("settings")) {
+                Icon::new(IconSpec::svg(IconId::new("settings")).data_color(DataColor::new(if g_hi { Color32::from_rgb(0x18, 0x18, 0x1a) } else { Color32::from_rgb(0x4a, 0x4a, 0x4f) }))).show_at(ui, gear_rect);
+            }
+            let gear_resp = ui.interact(Rect::from_center_size(g_cur, Vec2::splat(g_r * 2.0 + 4.0)), ui.scope_id().with("halo_gear"), Sense::click());
+            if gear_resp.clicked() {
+                want_open_settings = true;
+            }
+        });
+
+    if want_open_settings {
+        // Hide the Halo immediately when opening the Shortcut Halo Settings panel.
+        app.shortcut_halo.start_close();
+        let _ = app.run("window.panel", json!({ "panel": PANEL_ID, "open": true }));
+    }
+    if want_close {
+        app.shortcut_halo.start_close();
+    }
+    if let Some(target) = pending_pick {
+        start_pick(app, target);
+    }
+    if let Some((cmd, lbl)) = pending_run {
+        run_slot_command(app, &cmd, &lbl);
+    }
+}
+
+fn draw_label_pill(painter: &egui::Painter, center: Pos2, label: &str, bg: Color32, border: Color32, fg: Color32, alpha: f32) {
+    let font = egui::FontId::proportional(11.5);
+    let galley = painter.layout_no_wrap(label.to_owned(), font, fg.linear_multiply(alpha));
+    let rect = Rect::from_center_size(center, galley.size() + vec2(12.0, 6.0));
+    painter.rect(rect, 9.0, Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), (235.0 * alpha) as u8), Stroke::new(1.0, border.linear_multiply(alpha)), egui::StrokeKind::Inside);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, fg.linear_multiply(alpha));
+}
+
+fn paint_slot_icon(ui: &mut egui::Ui, rect: Rect, slot: &HaloSlot, tools: ToolIcons, tint: Color32) {
+    if let Some(folder) = slot.folder.as_ref() {
+        let icon = folder
+            .icon
+            .as_deref()
+            .and_then(|name| FOLDER_ICON_CHOICES.iter().find_map(|(id, _)| (*id == name).then_some(*id)))
+            .filter(|id| has_icon(&IconId::new(id)))
+            .or_else(|| has_icon(&IconId::new("dc-folder")).then_some("dc-folder"))
+            .or_else(|| has_icon(&IconId::new("folder")).then_some("folder"))
+            .unwrap_or("folder-open");
+        if has_icon(&IconId::new(icon)) {
+            Icon::new(IconSpec::svg(IconId::new(icon)).data_color(DataColor::new(tint))).show_at(ui, rect);
+            return;
+        }
+    }
+    if let Some(icon_name) = resolve_icon(&slot.command, tools)
+        && has_icon(&IconId::new(icon_name))
+    {
+        Icon::new(IconSpec::svg(IconId::new(icon_name)).data_color(DataColor::new(tint))).show_at(ui, rect);
+        return;
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    let s = rect.width() * 0.25;
+    let stroke = Stroke::new(1.6, tint);
+    painter.line_segment([c + vec2(-s, 0.0), c + vec2(s, 0.0)], stroke);
+    painter.line_segment([c + vec2(0.0, -s), c + vec2(0.0, s)], stroke);
+}
+
+/// Native dockable **Shortcut Halo Settings** panel body (`window.panel {panel: "shortcutHaloSettings"}`).
+pub fn show_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    let tools = ToolIcons::of(&app.session.prefs);
+    let mut changed = false;
+    let ctx = ui.ctx().clone();
+
+    // Push a panel-unique ID scope and own a uniquely salted ScrollArea (panel is marked `host_body` in panel_docking.rs).
+    ui.push_id(PANEL_ID, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("shortcut_halo_settings_scroll", ctx.viewport_id()))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
+        // 1. Profile controls at the TOP of the panel.
+        ui.label(egui::RichText::new("Profile").strong().size(11.5));
+        let active_idx = app.ui.shortcut_halo.active_profile;
+        let active_name = app.ui.shortcut_halo.active().name.clone();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt(ui.scope_id().with("halo_profile_combo"))
+                .selected_text(active_name)
+                .show_ui(ui, |ui| {
+                    for (i, prof) in app.ui.shortcut_halo.profiles.iter().enumerate() {
+                        if ui.selectable_label(i == active_idx, &prof.name).clicked() {
+                            app.ui.shortcut_halo.active_profile = i;
+                            app.shortcut_halo.settings_folder_idx = None;
+                            app.shortcut_halo.settings_sel_idx = 0;
+                            app.shortcut_halo.open_folder = None;
+                            changed = true;
+                        }
+                    }
+                });
+            if ui.small_button("+ New").clicked() && app.ui.shortcut_halo.profiles.len() < MAX_PROFILES {
+                let n = app.ui.shortcut_halo.profiles.len() + 1;
+                let mut created = HaloProfile::default_vector_craft();
+                created.name = format!("Halo Profile {n}");
+                app.ui.shortcut_halo.profiles.push(created);
+                app.ui.shortcut_halo.active_profile = app.ui.shortcut_halo.profiles.len() - 1;
+                changed = true;
+            }
+            if ui.small_button("Reset").clicked() {
+                let name = app.ui.shortcut_halo.active().name.clone();
+                let mut reset = HaloProfile::default_vector_craft();
+                reset.name = name;
+                *app.ui.shortcut_halo.active_mut() = reset;
+                app.shortcut_halo.settings_folder_idx = None;
+                app.shortcut_halo.open_folder = None;
+                changed = true;
+            }
+        });
+        ui.separator();
+
+        // 2. Centered interactive mini Halo preview & slot/folder editor (no background fill).
+        draw_mini_halo_editor(app, ui, tools, &mut changed);
+        ui.separator();
+
+        // 3. Behavior checkboxes (section header removed per UX feedback).
+        let p = app.ui.shortcut_halo.active_mut();
+        changed |= ui.checkbox(&mut p.flick_to_fire, "Flick-to-Fire on release").changed();
+        changed |= ui.checkbox(&mut p.always_show_labels, "Always show labels").changed();
+        ui.separator();
+
+        // 4. Shortcut, size, icon count, and opacity controls (label before slider; section header removed).
+        ui.horizontal(|ui| {
+            ui.label("Shortcut:");
+            ui.label(egui::RichText::new("Alt+Q").monospace());
+            if ui.small_button("Customize…").clicked() {
+                let _ = app.run("edit.keyboardShortcuts", json!({}));
+            }
+        });
+        let p = app.ui.shortcut_halo.active_mut();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Halo Size:");
+            for sz in [HaloSize::Micro, HaloSize::Compact, HaloSize::Standard, HaloSize::Large] {
+                if ui.selectable_label(p.size == sz, sz.label()).clicked() {
+                    p.size = sz;
+                    changed = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Root Icons:");
+            let cur = p.slots.len();
+            for count in [6_usize, 8, 12] {
+                if ui.selectable_label(cur == count, count.to_string()).clicked() {
+                    p.set_slot_count(count);
+                    app.shortcut_halo.settings_folder_idx = None;
+                    app.shortcut_halo.open_folder = None;
+                    changed = true;
+                }
+            }
+        });
+        let mut opacity = p.icon_opacity as u32;
+        ui.horizontal(|ui| {
+            ui.label("Icon Opacity:");
+            if ui.add(egui::Slider::new(&mut opacity, 45..=100).suffix("%")).changed() {
+                p.icon_opacity = opacity as u8;
+                changed = true;
+            }
+        });
+                });
+            });
+    });
+
+    if changed {
+        app.ui.shortcut_halo.sanitize();
+        ctx.request_repaint();
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+
+fn draw_mini_halo_editor(app: &mut VectorcraftApp, ui: &mut egui::Ui, tools: ToolIcons, changed: &mut bool) {
+    let profile = app.ui.shortcut_halo.active().clone();
+    let folder_idx = app.shortcut_halo.settings_folder_idx.filter(|&i| profile.slots.get(i).is_some_and(|s| s.folder.is_some()));
+    app.shortcut_halo.settings_folder_idx = folder_idx;
+
+    let mut items: Vec<HaloSlot> = match folder_idx {
+        Some(fi) => profile.slots[fi].folder.as_ref().map_or_else(Vec::new, |f| f.items.clone()),
+        None => profile.slots.clone(),
+    };
+    let n = items.len();
+    if n == 0 {
+        return;
+    }
+    if app.shortcut_halo.settings_sel_idx >= n {
+        app.shortcut_halo.settings_sel_idx = 0;
+    }
+
+    // Centered interactive mini Halo canvas with transparent background (no box fill/border).
+    let avail_w = ui.available_width().max(214.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 206.0), Sense::hover());
+    let visuals = ui.visuals().clone();
+    let painter = ui.painter().clone();
+    let c = rect.center();
+    let orbit = 74.0;
+    let node_r = if n >= 10 { 16.0 } else { 19.0 };
+    let hub_r = 12.0;
+    let step = TAU / n as f32;
+
+    // Cancel any stale drag if the active folder changed.
+    if app.shortcut_halo.settings_drag.is_some_and(|(df, s, _)| df != folder_idx || s >= n) {
+        app.shortcut_halo.settings_drag = None;
+    }
+
+    // Live drag-to-reorder: move the item into the hovered slot immediately as the pointer crosses sectors.
+    let pointer_pos = ui.ctx().input(|inp| inp.pointer.interact_pos().or(inp.pointer.hover_pos()));
+    let mut active_drag = app.shortcut_halo.settings_drag;
+    if let Some((df, src, _)) = active_drag {
+        let mut target = src;
+        if let Some(p) = pointer_pos {
+            let delta = p - c;
+            if delta.length() > hub_r + 2.0 {
+                let mut deg = delta.y.atan2(delta.x).to_degrees() + 90.0;
+                if deg < 0.0 {
+                    deg += 360.0;
+                }
+                let step_deg = 360.0 / n as f32;
+                target = (((deg + step_deg * 0.5) % 360.0) / step_deg).floor() as usize % n;
+            }
+        }
+        if target != src && src < n && target < n {
+            match folder_idx {
+                Some(fi) => {
+                    if let Some(f) = app.ui.shortcut_halo.active_mut().slots.get_mut(fi).and_then(|s| s.folder.as_mut()) {
+                        let moved = f.items.remove(src);
+                        f.items.insert(target, moved);
+                        items = f.items.clone();
+                        app.shortcut_halo.hovered_sub = None;
+                        *changed = true;
+                    }
+                }
+                None => {
+                    let p_mut = app.ui.shortcut_halo.active_mut();
+                    let moved = p_mut.slots.remove(src);
+                    p_mut.slots.insert(target, moved);
+                    items = p_mut.slots.clone();
+                    if let Some(of) = app.shortcut_halo.open_folder {
+                        app.shortcut_halo.open_folder = Some(if of == src {
+                            target
+                        } else if src < target && of > src && of <= target {
+                            of - 1
+                        } else if target < src && of >= target && of < src {
+                            of + 1
+                        } else {
+                            of
+                        });
+                    }
+                    app.shortcut_halo.hovered_sub = None;
+                    app.shortcut_halo.conn_angle_deg = None;
+                    *changed = true;
+                }
+            }
+            app.shortcut_halo.settings_sel_idx = target;
+            active_drag = Some((df, target, target));
+        } else {
+            active_drag = Some((df, src, src));
+        }
+        app.shortcut_halo.settings_drag = active_drag;
+    }
+
+    let sel_idx = app.shortcut_halo.settings_sel_idx.min(n - 1);
+    let sel_slot = items[sel_idx].clone();
+
+    // Dashed connector to selected (or live-dragged) slot.
+    let conn_idx = active_drag.map_or(sel_idx, |(_, src, _)| src);
+    let conn_slot = &items[conn_idx];
+    let sel_a = conn_idx as f32 * step - std::f32::consts::FRAC_PI_2;
+    let sel_dir = vec2(sel_a.cos(), sel_a.sin());
+    draw_dashed_line(&painter, c + sel_dir * (hub_r + 2.0), c + sel_dir * (orbit - node_r - 2.0), Stroke::new(2.0, conn_slot.color()), 4.0, 4.0);
+
+    let mut auto_pick: Option<PickTarget> = None;
+    let mut drag_started_i: Option<usize> = None;
+    let mut any_drag_stopped = false;
+    for (i, slot) in items.iter().enumerate() {
+        let a = i as f32 * step - std::f32::consts::FRAC_PI_2;
+        let pos = c + vec2(a.cos(), a.sin()) * orbit;
+        let is_drag_src = active_drag.is_some_and(|(_, src, _)| src == i);
+        let is_sel = i == sel_idx && active_drag.is_none();
+        let r = if is_sel { node_r + 2.0 } else { node_r };
+        let accent = slot.color();
+
+        if is_drag_src {
+            // Live placeholder ring at the dragged item's current slot position.
+            painter.circle(pos, node_r, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20), Stroke::new(1.5, accent.linear_multiply(0.75)));
+            paint_slot_icon(ui, Rect::from_center_size(pos, Vec2::splat(if n >= 10 { 15.0 } else { 18.0 })), slot, tools, accent.linear_multiply(0.32));
+        } else {
+            let fill = if is_sel {
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42)
+            } else {
+                visuals.panel_fill
+            };
+            let stroke = Stroke::new(if is_sel { 2.0 } else { 1.2 }, if is_sel { accent } else { visuals.widgets.noninteractive.bg_stroke.color });
+            painter.circle(pos, r, fill, stroke);
+            paint_slot_icon(ui, Rect::from_center_size(pos, Vec2::splat(if n >= 10 { 15.0 } else { 18.0 })), slot, tools, if is_sel { accent } else { visuals.text_color() });
+            if let Some(f) = slot.folder.as_ref() {
+                let bpos = pos + vec2(r * 0.72, -r * 0.72);
+                painter.circle(bpos, 7.0, accent, Stroke::new(1.2, visuals.panel_fill));
+                painter.text(bpos, egui::Align2::CENTER_CENTER, f.items.len().to_string(), egui::FontId::proportional(9.5), Color32::WHITE);
+            }
+        }
+
+        let resp = ui.interact(Rect::from_center_size(pos, Vec2::splat(r * 2.0)), ui.scope_id().with(("sp_mini", i, folder_idx)), Sense::click_and_drag());
+        if resp.hovered() && active_drag.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if resp.drag_started() {
+            drag_started_i = Some(i);
+        }
+        if resp.drag_stopped() {
+            any_drag_stopped = true;
+        }
+        if resp.double_clicked() && active_drag.is_none() {
+            if slot.folder.is_some() && folder_idx.is_none() {
+                app.shortcut_halo.settings_folder_idx = Some(i);
+                app.shortcut_halo.settings_sel_idx = 0;
+                app.shortcut_halo.settings_drag = None;
+            } else if slot.folder.is_none() {
+                app.shortcut_halo.settings_sel_idx = i;
+                auto_pick = Some(match folder_idx {
+                    Some(fi) => PickTarget::SubItem(fi, i),
+                    None => PickTarget::Root(i),
+                });
+            }
+        } else if resp.clicked() && active_drag.is_none() {
+            app.shortcut_halo.settings_sel_idx = i;
+            // Clicking an empty Halo item in the panel immediately triggers "Select a tool or menu item".
+            if slot.is_empty() {
+                auto_pick = Some(match folder_idx {
+                    Some(fi) => PickTarget::SubItem(fi, i),
+                    None => PickTarget::Root(i),
+                });
+            }
+        }
+    }
+
+    if let Some(i) = drag_started_i {
+        app.shortcut_halo.settings_drag = Some((folder_idx, i, i));
+        app.shortcut_halo.settings_sel_idx = i;
+        active_drag = Some((folder_idx, i, i));
+    }
+
+    // Center mini X / Back button.
+    painter.circle(c, hub_r, visuals.panel_fill, Stroke::new(1.2, visuals.widgets.noninteractive.bg_stroke.color));
+    let txt = if folder_idx.is_some() { "←" } else { "×" };
+    painter.text(c, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(13.0), visuals.weak_text_color());
+    if ui.interact(Rect::from_center_size(c, Vec2::splat(hub_r * 2.0)), ui.scope_id().with("sp_mini_hub"), Sense::click()).clicked() {
+        if let Some(fi) = folder_idx {
+            app.shortcut_halo.settings_sel_idx = fi;
+            app.shortcut_halo.settings_folder_idx = None;
+            app.shortcut_halo.settings_drag = None;
+        } else {
+            let _ = app.run("window.panel.close", json!({ "panel": PANEL_ID }));
+        }
+    }
+
+    // Slot breadcrumb placed at the bottom-left corner of the mini Halo canvas.
+    let crumb = match folder_idx {
+        Some(fi) => format!("{} › {} ({n})", profile.name, profile.slots[fi].label),
+        None => format!("Slot {}", sel_idx + 1),
+    };
+    painter.text(pos2(rect.left() + 8.0, rect.bottom() - 8.0), egui::Align2::LEFT_BOTTOM, crumb, egui::FontId::proportional(11.5), visuals.weak_text_color());
+
+    // Paint the dragged node floating on top of the mini Halo and center hub.
+    if let Some((_, src, _)) = active_drag {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+        if let (Some(drag_slot), Some(p)) = (items.get(src), pointer_pos) {
+            let accent = drag_slot.color();
+            let r = node_r + 3.0;
+            painter.circle(p, r, Color32::from_rgba_unmultiplied(visuals.panel_fill.r(), visuals.panel_fill.g(), visuals.panel_fill.b(), 235), Stroke::new(2.2, accent));
+            paint_slot_icon(ui, Rect::from_center_size(p, Vec2::splat(if n >= 10 { 16.0 } else { 19.0 })), drag_slot, tools, accent);
+            if let Some(f) = drag_slot.folder.as_ref() {
+                let bpos = p + vec2(r * 0.72, -r * 0.72);
+                painter.circle(bpos, 7.0, accent, Stroke::new(1.2, visuals.panel_fill));
+                painter.text(bpos, egui::Align2::CENTER_CENTER, f.items.len().to_string(), egui::FontId::proportional(9.5), Color32::WHITE);
+            }
+        }
+    }
+
+    // End the drag when the pointer releases (items are already in their live moved positions).
+    let pointer_released = ui.ctx().input(|inp| inp.pointer.any_released() || !inp.pointer.any_down());
+    if app.shortcut_halo.settings_drag.is_some_and(|(df, _, _)| df == folder_idx) && (any_drag_stopped || pointer_released) {
+        app.shortcut_halo.settings_drag = None;
+    }
+
+    if let Some(target) = auto_pick {
+        start_pick(app, target);
+    }
+
+    // "+ Folder" and "Clear" (or "← Root", "+ Add", and "Remove" inside a folder) centered directly UNDER the mini Halo.
+    ui.add_space(2.0);
+    ui.vertical_centered(|ui| {
+        ui.horizontal(|ui| {
+            let row_w = if folder_idx.is_some() { 182.0 } else { 122.0 };
+            let gap = ((ui.available_width() - row_w) * 0.5).max(0.0);
+            ui.add_space(gap);
+            if let Some(fi) = folder_idx {
+                if ui.small_button("← Root").clicked() {
+                    app.shortcut_halo.settings_sel_idx = fi;
+                    app.shortcut_halo.settings_folder_idx = None;
+                    app.shortcut_halo.settings_drag = None;
+                }
+                if ui.add_enabled(n < MAX_FOLDER_ITEMS, egui::Button::new("+ Add").small()).clicked() {
+                    let new_idx = app.ui.shortcut_halo.active_mut().slots.get_mut(fi).and_then(|s| s.folder.as_mut()).and_then(|f| {
+                        if f.items.len() < MAX_FOLDER_ITEMS {
+                            let color = f.items.len() % WHEEL_COLORS.len();
+                            f.items.push(HaloSlot::empty(color));
+                            Some(f.items.len() - 1)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ni) = new_idx {
+                        app.shortcut_halo.settings_sel_idx = ni;
+                        app.shortcut_halo.settings_drag = None;
+                        app.shortcut_halo.hovered_sub = None;
+                        *changed = true;
+                        start_pick(app, PickTarget::SubItem(fi, ni));
+                    }
+                }
+                if ui.add_enabled(n > 1, egui::Button::new("Remove").small()).clicked()
+                    && let Some(f) = app.ui.shortcut_halo.active_mut().slots.get_mut(fi).and_then(|s| s.folder.as_mut())
+                {
+                    f.items.remove(sel_idx);
+                    if app.shortcut_halo.settings_sel_idx >= f.items.len() {
+                        app.shortcut_halo.settings_sel_idx = 0;
+                    }
+                    app.shortcut_halo.hovered_sub = None;
+                    app.shortcut_halo.conn_angle_deg = None;
+                    *changed = true;
+                }
+            } else {
+                let btn_label = if let Some(f) = sel_slot.folder.as_ref() {
+                    format!("Open ({})", f.items.len())
+                } else {
+                    "+ Folder".to_owned()
+                };
+                if ui.small_button(btn_label).clicked() {
+                    let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
+                    if s.folder.is_none() {
+                        let name = if s.label == "Empty" { "Folder".to_owned() } else { s.label.clone() };
+                        *s = HaloSlot::folder(
+                            &name,
+                            s.color_index,
+                            vec![
+                                HaloSlot::action("object.group", "Group", 5),
+                                HaloSlot::action("object.align {\"horizontal\":\"center\"}", "Align C", 2),
+                                HaloSlot::action("edit.undo", "Undo", 0),
+                            ],
+                        );
+                        *changed = true;
+                    }
+                    app.shortcut_halo.settings_folder_idx = Some(sel_idx);
+                    app.shortcut_halo.settings_sel_idx = 0;
+                    app.shortcut_halo.settings_drag = None;
+                }
+                if ui.small_button("Clear").clicked() {
+                    let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
+                    *s = HaloSlot::empty(s.color_index);
+                    *changed = true;
+                }
+            }
+        });
+    });
+    ui.add_space(4.0);
+
+    // Inline slot / sub-folder settings (no color picker).
+    let editing_folder_root = folder_idx.is_none() && sel_slot.folder.is_some();
+    let mut label_buf = sel_slot.label.clone();
+    ui.horizontal(|ui| {
+        ui.label(if editing_folder_root { "Folder Name:" } else { "Label:" });
+        if ui.add(egui::TextEdit::singleline(&mut label_buf).desired_width(180.0)).changed() {
+            let trimmed = label_buf.trim().to_owned();
+            let final_label = if trimmed.is_empty() { "Empty".to_owned() } else { trimmed };
+            match folder_idx {
+                Some(fi) => {
+                    if let Some(it) = app.ui.shortcut_halo.active_mut().slots.get_mut(fi).and_then(|s| s.folder.as_mut()).and_then(|f| f.items.get_mut(sel_idx)) {
+                        it.label = final_label;
+                        *changed = true;
+                    }
+                }
+                None => {
+                    let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
+                    s.label = final_label.clone();
+                    if let Some(f) = s.folder.as_mut() {
+                        f.name = final_label;
+                    }
+                    *changed = true;
+                }
+            }
+        }
+    });
+
+    if editing_folder_root {
+        // Keep folder controls compact — no sub-folder item list (double-click folder in mini Halo to edit items).
+        let cur_icon = sel_slot.folder.as_ref().and_then(|f| f.icon.as_deref()).unwrap_or("dc-folder").to_owned();
+        ui.horizontal_wrapped(|ui| {
+            let picker_open = app.shortcut_halo.folder_icon_picker_open;
+            let btn_accent = WHEEL_COLORS[5];
+            let change_btn = egui::Button::new(egui::RichText::new("Change Icon").strong().color(Color32::WHITE))
+                .fill(btn_accent)
+                .stroke(Stroke::new(1.5, btn_accent));
+            if ui.add(change_btn).clicked() {
+                app.shortcut_halo.folder_icon_picker_open = !picker_open;
+            }
+            if ui.small_button("Open Sub-Halo").clicked() {
+                app.shortcut_halo.settings_folder_idx = Some(sel_idx);
+                app.shortcut_halo.settings_sel_idx = 0;
+                app.shortcut_halo.settings_drag = None;
+                app.shortcut_halo.folder_icon_picker_open = false;
+            }
+            if ui.small_button("Delete Sub-Folder").clicked() {
+                let s = &mut app.ui.shortcut_halo.active_mut().slots[sel_idx];
+                *s = HaloSlot::empty(s.color_index);
+                if app.shortcut_halo.open_folder == Some(sel_idx) {
+                    app.shortcut_halo.open_folder = None;
+                }
+                app.shortcut_halo.folder_icon_picker_open = false;
+                *changed = true;
+            }
+        });
+        if app.shortcut_halo.folder_icon_picker_open {
+            ui.add_space(4.0);
+            let mut chosen_icon: Option<&'static str> = None;
+            let accent = sel_slot.color();
+            let dark_icon = Color32::from_rgb(0x26, 0x26, 0x28);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (icon_id, label) in FOLDER_ICON_CHOICES {
+                    let is_cur = cur_icon == icon_id;
+                    let (tile_rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    let fill = if is_cur {
+                        Color32::from_rgb(0xf4, 0xfa, 0xfd)
+                    } else if resp.hovered() {
+                        Color32::from_rgb(0xec, 0xef, 0xf4)
+                    } else {
+                        Color32::WHITE
+                    };
+                    let stroke = Stroke::new(
+                        if is_cur { 2.0 } else if resp.hovered() { 1.4 } else { 0.9 },
+                        if is_cur { accent } else if resp.hovered() { accent.linear_multiply(0.85) } else { Color32::from_rgb(0xc8, 0xcb, 0xd0) },
+                    );
+                    ui.painter().rect(tile_rect, 5.0, fill, stroke, egui::StrokeKind::Inside);
+                    if has_icon(&IconId::new(icon_id)) {
+                        let tint = if is_cur { accent } else { dark_icon };
+                        Icon::new(IconSpec::svg(IconId::new(icon_id)).data_color(DataColor::new(tint))).show_at(ui, tile_rect.shrink(4.0));
+                    }
+                    if resp.on_hover_text(label).clicked() {
+                        chosen_icon = Some(icon_id);
+                    }
+                }
+            });
+            if let Some(icon_id) = chosen_icon
+                && let Some(f) = app.ui.shortcut_halo.active_mut().slots[sel_idx].folder.as_mut()
+            {
+                f.icon = Some(icon_id.to_owned());
+                app.shortcut_halo.folder_icon_picker_open = false;
+                *changed = true;
+            }
+        }
+    } else {
+        app.shortcut_halo.folder_icon_picker_open = false;
+        // Click-to-pick mode replaces the dropdown + Assign button.
+        let target = match folder_idx {
+            Some(fi) => PickTarget::SubItem(fi, sel_idx),
+            None => PickTarget::Root(sel_idx),
+        };
+        let picking_this = app.shortcut_halo.pick_target == Some(target);
+        let highlight = sel_slot.is_empty() || picking_this;
+        let btn_text = if picking_this { "Click any tool or menu item… (Esc)" } else { "Select a tool or menu item" };
+        let btn = if highlight {
+            let accent = WHEEL_COLORS[5];
+            egui::Button::new(egui::RichText::new(btn_text).strong().color(Color32::WHITE))
+                .fill(accent)
+                .stroke(Stroke::new(1.5, accent))
+        } else {
+            egui::Button::new(btn_text)
+        };
+        if ui.add(btn).clicked() {
+            if picking_this {
+                app.shortcut_halo.pick_target = None;
+            } else {
+                start_pick(app, target);
+            }
+        }
+    }
+}
+
+/// Bind helper unused placeholder check avoided — kept clean.
+#[allow(dead_code)]
+fn _unused_bind_check(_: Bind<'_, bool>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_has_modify_folder_with_five_items() {
+        let cfg = ShortcutHaloConfig::default();
+        assert_eq!(cfg.profiles.len(), 1);
+        let p = cfg.active();
+        assert_eq!(p.slots.len(), 8);
+        assert!(p.flick_to_fire);
+        assert!(!p.always_show_labels);
+        let modify = p.slots.iter().find_map(|s| s.folder.as_ref()).expect("Modify sub-folder");
+        assert_eq!(modify.name, "Modify");
+        assert_eq!(modify.items.len(), 5);
+    }
+
+    #[test]
+    fn sanitize_clamps_opacity_and_slot_counts() {
+        let mut cfg = ShortcutHaloConfig {
+            active_profile: 99,
+            profiles: vec![HaloProfile {
+                name: " ".into(),
+                size: HaloSize::Compact,
+                icon_opacity: 10,
+                flick_to_fire: false,
+                always_show_labels: true,
+                slots: vec![HaloSlot::empty(99)],
+            }],
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.active_profile, 0);
+        assert_eq!(cfg.profiles[0].icon_opacity, 45);
+        assert_eq!(cfg.profiles[0].slots.len(), 6);
+        assert_eq!(cfg.profiles[0].slots[0].color_index, 9);
+        assert_eq!(cfg.profiles[0].name, "Halo Profile");
+    }
+
+    #[test]
+    fn default_shortcuts_are_not_conflicting() {
+        let snap = crate::shortcut_editor::snapshot();
+        assert!(snap.entries.iter().any(|e| e.key == CMD_OPEN), "ui.shortcutHalo must be registered");
+        assert!(snap.entries.iter().any(|e| e.key == CMD_SETTINGS), "ui.shortcutHalo.settings must be registered");
+    }
+
+    #[test]
+    fn folder_icon_picker_has_100_unique_builtin_icons() {
+        crate::icons::register();
+        assert_eq!(FOLDER_ICON_CHOICES.len(), 100);
+        let unique: std::collections::HashSet<&str> = FOLDER_ICON_CHOICES.iter().map(|(id, _)| *id).collect();
+        assert_eq!(unique.len(), 100, "folder icon IDs must be unique");
+        let missing: Vec<&str> = FOLDER_ICON_CHOICES.iter().map(|(id, _)| *id).filter(|id| !has_icon(&IconId::new(*id))).collect();
+        assert!(missing.is_empty(), "missing registered icons: {missing:?}");
+    }
+}

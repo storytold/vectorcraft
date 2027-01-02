@@ -361,6 +361,7 @@ impl VectorcraftApp {
             menus: Default::default(),
             shortcuts_dialog: None,
             shortcut_overrides: Default::default(),
+            shortcut_halo: Default::default(),
             shortcuts_pinned: None,
             told: Default::default(),
             missing_font_edit_token: None,
@@ -1276,6 +1277,7 @@ impl VectorcraftApp {
         crate::shortcut_editor::show(self, ui);
         credits::open_taken_link(self);
         palette::show(self, ui);
+        crate::shortcut_halo::show(self, ui);
         // A shape drawn on the canvas, in a dialog or by a command in this pass shows the Transform
         // panel (Show on Shape Creation).
         panels::transform::show_on_shape_creation(self, &ctx);

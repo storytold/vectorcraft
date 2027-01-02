@@ -101,6 +101,9 @@ pub(crate) fn graph_dialog(app: &mut VectorcraftApp, id: &str) -> Result<Value, 
 /// Runs a UI action, opening its dialog when it needs input. Menu, shortcut, and palette callers check availability
 /// before dispatch. A panel can edit a covered document and bring it back into view.
 pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
+    if crate::shortcut_halo::intercept_pick_command(app, id, &p) {
+        return;
+    }
     let id = if id == "file.recentFiles" { "app.home" } else { id };
     if waits_for_ime(app, id) {
         return;

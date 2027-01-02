@@ -242,6 +242,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("edit.keyboardShortcuts", "Keyboard Shortcuts…", "Cmd+Alt+Shift+K", "{}"),
     (
+        "ui.shortcutHalo",
+        "Shortcut Halo",
+        "Alt+Q",
+        "{open?: bool} open (true), close (false), or toggle (omitted) the configurable radial Shortcut Halo overlay at the cursor",
+    ),
+    (
+        "ui.shortcutHalo.settings",
+        "Shortcut Halo Settings",
+        "",
+        "{open?: bool} open (true), close (false), or toggle (omitted) the floating Shortcut Halo Settings panel",
+    ),
+    (
         "view.refreshMonitorProfile",
         "Refresh Monitor Profile",
         "",

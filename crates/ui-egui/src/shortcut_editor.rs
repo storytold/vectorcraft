@@ -840,6 +840,8 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.retype", "Window › Properties"),
     ("ui.sampleScreenColor", "Color"),
     ("ui.savePdfDialog", "File"),
+    ("ui.shortcutHalo", "Window › Shortcut Halo"),
+    ("ui.shortcutHalo.settings", "Window › Shortcut Halo"),
     ("ui.shortcutImportDialog", "Shortcuts"),
     ("ui.simplifyAuto", "Object › Path › Simplify"),
     ("ui.simplifyMoreOptions", "Object › Path › Simplify"),
@@ -1139,7 +1141,7 @@ const NEEDS_A_PARAM: [&str; 91] = [
 /// selection, Color Picker… opens for the proxy in front, Brush Options… for the selected path's
 /// brush, Layer Options for the highlighted rows, and Rotate View asks for the angle that its menu
 /// items give.
-pub(crate) const KEY_ONLY_UI: [&str; 16] = [
+pub(crate) const KEY_ONLY_UI: [&str; 17] = [
     "ui.rename",
     "ui.colorPicker",
     "ui.newSwatch",
@@ -1155,6 +1157,7 @@ pub(crate) const KEY_ONLY_UI: [&str; 16] = [
     "ui.bulletsAndNumbering",
     "ui.missingFontsDialog",
     "ui.findFontsInFolder",
+    "ui.shortcutHalo.settings",
     "view.rotate",
 ];
 

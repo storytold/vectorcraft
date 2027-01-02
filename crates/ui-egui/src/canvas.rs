@@ -679,7 +679,7 @@ fn show_body(
             if let Some(at) = context_widget::show(app, ui, space) {
                 (out.context_at, out.context_key) = (Some(at), false);
             }
-            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !scanning && !dragging && !context_widget;
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !scanning && !dragging && !context_widget && !app.shortcut_halo.is_visible();
             let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);

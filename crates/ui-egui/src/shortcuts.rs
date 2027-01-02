@@ -443,6 +443,10 @@ fn window_escape(app: &mut VectorcraftApp, ctx: &egui::Context, first_escape: Op
         }
         return;
     }
+    // Shortcut Halo settings panel, open sub-folder fan, or overlay closes before the tool gets Escape.
+    if crate::shortcut_halo::escape(app) {
+        return;
+    }
     // Compare Fonts, whose copies hold the focus, ends before the tool gets the key.
     if crate::canvas::font_comparison::cancel(app) {
         return;
