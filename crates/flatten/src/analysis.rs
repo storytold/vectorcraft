@@ -1326,7 +1326,11 @@ impl Scratch {
             NodeKind::Text(_) => self.outlined_type(n, faces),
             NodeKind::SymbolInstance { symbol, .. } => self.instance_art(n, symbol, output, faces),
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
+            // Its members are converted next, so a live object that reads them as they are is
+            // evaluated first.
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)
+                if !self.preparing || (!self.inspecting && reads_source_kinds(n)) =>
+            {
                 let Some((expanded, failures)) = self.live_art(n, output) else {
                     if self.clipping {
                         self.clip_refused = true;
@@ -2399,6 +2403,28 @@ fn clip_around_art(children: &mut [Arc<Node>], at: usize) {
     (path.visible, path.name) = (clip.visible, clip.name.clone());
     path.set_clipping_path(clip.is_clipping_path());
     *clip = Arc::new(path);
+}
+
+/// Whether live object `n` makes other art of its sources once the type, symbol instances and placed
+/// documents in them are replaced by their art. The steps of a blend depend on what kind of object each
+/// key is: a shape and type have other steps than the shape and the outlines of the type. A Repeat
+/// other than a Mirror places its copies by the box of its source, which for type is the box of its lines.
+pub(super) fn reads_source_kinds(n: &Node) -> bool {
+    use vectorcraft_doc::pattern::RepeatKind;
+
+    let reads = match &n.kind {
+        NodeKind::Blend { .. } => true,
+        NodeKind::Repeat(spec) => !matches!(spec.kind, RepeatKind::Mirror { .. }),
+        _ => false,
+    };
+    let mut pending: Vec<&Node> = n.children().filter(|_| reads).into_iter().flatten().map(Arc::as_ref).collect();
+    while let Some(n) = pending.pop() {
+        if matches!(n.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_)) {
+            return true;
+        }
+        pending.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+    }
+    false
 }
 
 /// What [`Scratch::plain_start`] makes of an object before its members are converted.

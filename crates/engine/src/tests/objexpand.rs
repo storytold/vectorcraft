@@ -187,6 +187,44 @@ fn a_linked_path_keeps_one_link_and_one_id_when_it_becomes_parts() {
     }
 }
 
+/// Each command that turns a brushed stroke into its art keeps the stroke's overprint on that art. The art
+/// of a stroke that knocks out gets none.
+#[test]
+fn the_art_of_an_overprinting_brushed_stroke_overprints_after_each_expand_command() {
+    let commands = [
+        ("object.path.outlineStroke", json!({})),
+        ("object.expand", json!({"object": false})),
+        ("effect.expandAppearance", json!({})),
+        ("object.expandBrush", json!({})),
+        ("brush.delete", json!({"name": "Bar", "expandStrokes": true})),
+    ];
+    for (command, params) in commands {
+        for overprint in [false, true] {
+            let mut s = session();
+            let bar = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 4}))["id"].clone();
+            run(&mut s, "paint.setFill", json!({"color": "#00ff00"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "brush.new", json!({"type": "art", "name": "Bar", "ids": [bar]}));
+            run(&mut s, "edit.clear", json!({"ids": [bar]}));
+            let id = run(&mut s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60}))["id"].clone();
+            run(&mut s, "paint.setFill", json!({"none": true}));
+            run(&mut s, "brush.apply", json!({"name": "Bar", "ids": [id]}));
+            run(&mut s, "object.setOverprint", json!({"ids": [id], "stroke": overprint}));
+            run(&mut s, "select.set", json!({"ids": [id]}));
+
+            run(&mut s, command, params.clone());
+
+            let mut marks = vec![];
+            s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+                let drawn = n.appearance.items.iter().filter(|i| !i.paint().is_none());
+                marks.extend(drawn.map(|i| (matches!(i, vectorcraft_doc::AppearanceItem::Fill(_)), i.overprint())));
+            });
+            assert!(!marks.is_empty(), "{command}, overprint {overprint}");
+            assert_eq!(marks, vec![(true, overprint); marks.len()], "{command}, overprint {overprint}");
+        }
+    }
+}
+
 /// Outlining the strokes of a linked path set to Subtract in a compound shape gives one linked object set
 /// to Subtract. The parts in it have neither, also those of the copies that a Transform effect with Scale
 /// Strokes & Effects makes.

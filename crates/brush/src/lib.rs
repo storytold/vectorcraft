@@ -3269,7 +3269,8 @@ pub fn drawn_tile(doc: &Document, art: &Node) -> Option<Node> {
 
 /// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
 /// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
-/// preserving each piece's own transparency. `None` if nothing is brushed.
+/// preserving each piece's own transparency. The pieces of an overprinting stroke overprint
+/// ([`keep_overprint`]). `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     node_pieces_made(&BrushLookup::default(), doc, n, None)
 }
@@ -3297,13 +3298,23 @@ fn node_pieces_made(brushes: &BrushLookup, doc: &Document, n: &Node, mut left: O
             continue;
         }
         any = true;
-        let pieces = match left.as_deref_mut() {
+        let mut pieces = match left.as_deref_mut() {
             Some(left) if b.has_art() => stroke_pieces_within(doc, &b, &bp, &st, left),
             _ => stroke_pieces(doc, &b, &bp, &st),
         };
+        keep_overprint(doc, &mut pieces, &st);
         out.extend(composited(pieces, &st));
     }
     any.then_some(out)
+}
+
+/// Makes `pieces`, the art that the brush of `st` draws in `doc`, overprint when `st` overprints in
+/// Normal mode ([`mark_brush_overprints`]). The pieces for a print plate, and those of a darkened
+/// stroke, show the overprint already and stay as they are.
+pub fn keep_overprint(doc: &Document, pieces: &mut [Node], st: &StrokeLayer) {
+    if st.overprint && st.blend == BlendMode::Normal && !st.darkened && doc.brush_plate.is_none() {
+        pieces.iter_mut().for_each(mark_brush_overprints);
+    }
 }
 
 /// `pieces`, what the brush of `st` draws, in one isolated group when the opacity of `st` is below 1

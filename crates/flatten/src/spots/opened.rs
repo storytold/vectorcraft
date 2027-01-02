@@ -523,6 +523,33 @@ mod tests {
         assert!(squares >= 3);
     }
 
+    /// The art of a placed document draws the steps that its blend of a shape and type has.
+    #[test]
+    fn a_placed_blend_of_a_shape_and_type_keeps_its_steps() {
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, TextObject};
+
+        let text = TextObject::point((26.0, 16.0).into(), "A", Default::default());
+        let keys = vec![square(1, Rect::new(2.0, 4.0, 14.0, 16.0)), Arc::new(Node::new(NodeId(2), NodeKind::Text(Box::new(text))))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: spec.into() });
+        let mut d = Document::new(200.0, 200.0);
+        let p = placed_file(&mut d, "opened-blend-with-type", Document::new(40.0, 20.0), blend);
+        let art = Node::new(NodeId(100), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(d.layers[0].id), 0, art.clone()).unwrap();
+        let d = d.with_placed_art().into_owned();
+
+        let (resources, opened) = with_placed_art(&d, &art).unwrap();
+        assert_eq!(left_in(&opened), 0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut draw = |d: &Document, n: Node| renderer.render_region(&crate::isolated_doc(d, vec![n]), Rect::new(0.0, 0.0, 40.0, 20.0), 4.0, false);
+        let (live, opened) = (draw(&d, art), draw(&resources, opened));
+        let alphas = |p: &[u8]| -> Vec<u8> { p.iter().skip(3).step_by(4).copied().collect() };
+        let (live, opened) = (alphas(&live.pixels), alphas(&opened.pixels));
+        assert!(live.iter().filter(|a| **a == 255).count() > 1000, "the blend draws");
+        let changed = live.iter().zip(&opened).filter(|(a, b)| a.abs_diff(**b) > 32).count();
+        assert_eq!((opened.len(), changed), (live.len(), 0), "pixels that the opened art draws in another way");
+    }
+
     /// Art past the drawing depth limit prevents opening the whole group.
     #[test]
     fn opening_placed_art_respects_the_drawing_depth_limit() {

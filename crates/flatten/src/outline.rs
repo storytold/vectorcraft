@@ -352,7 +352,7 @@ fn outline_darkened_type(d: &Document, n: &mut Node, left: &mut usize) {
 }
 
 /// The art stroke `st` of a path (`path`, `rule`) paints, as fills: its brush art (with the
-/// stroke's opacity, blend mode and raster effects), or the outline of the stroke (as on the canvas)
+/// stroke's opacity, blend mode and raster effects, each paint overprinting when the stroke does), or the outline of the stroke (as on the canvas)
 /// filled with the stroke's paint, opacity, blend mode and effects (a gradient along or across the stroke: gradient meshes in a clip group shaped
 /// like the outline, with each spot ink in a part of its own unless [`crate::gradient_inks::in_one_set`]). Returns `Ok(None)` when it paints nothing, or an error if outlining fails.
 pub fn outlined_stroke(
@@ -377,6 +377,7 @@ pub fn outlined_stroke(
             let mut left = MAX_TILE_WORK;
             pieces.iter_mut().for_each(|piece| outline_darkened_type(d, piece, &mut left));
         }
+        vectorcraft_brush::keep_overprint(d, &mut pieces, &st);
         let art = match pieces.len() {
             0 => return Ok(None),
             1 => pieces.remove(0),
@@ -1064,6 +1065,37 @@ mod tests {
         let mut blends = vec![];
         art.walk(&mut |n| blends.extend(n.appearance.fill().map(|f| f.blend)));
         assert_eq!((art.opacity, art.blend, blends), (0.5, BlendMode::Normal, vec![BlendMode::Darken, BlendMode::Normal]));
+    }
+
+    /// The outlined art of an overprinting stroke overprints paint by paint. The art of a stroke that knocks out, that
+    /// has a blend mode, or whose overprint is simulated or on a print plate already, gets no overprint.
+    #[test]
+    fn the_outlined_marks_of_an_overprinting_stroke_overprint() {
+        let square = |k: f32, side: f64| {
+            let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, k)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), look))
+        };
+        let art = Node::group(NodeId(0), vec![square(1.0, 8.0), square(0.5, 4.0)]);
+        let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+        let brushes = [Brush { name: "Marks".into(), kind }];
+        let path = PathData::single(SubPath::polyline(&[Point::new(10.0, 50.0), Point::new(90.0, 50.0)], false));
+        for (case, overprint, blend, darkened, plate, kept) in [
+            ("overprints", true, BlendMode::Normal, false, false, true),
+            ("knocks out", false, BlendMode::Normal, false, false, false),
+            ("multiplies", true, BlendMode::Multiply, false, false, false),
+            ("is darkened", true, BlendMode::Darken, true, false, false),
+            ("is on a plate", true, BlendMode::Normal, false, true, false),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            d.brush_plate = plate.then(|| BrushPlate::new(|_| {}, None));
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            stroke.brush = Some("Marks".into());
+            (stroke.overprint, stroke.blend, stroke.darkened) = (overprint, blend, darkened);
+            let art = outlined_stroke(&mut d, &brushes, &path, FillRule::NonZero, &stroke).unwrap().unwrap();
+            let mut marks = vec![];
+            art.walk(&mut |n| marks.extend(n.appearance.fill().map(|f| f.overprint)));
+            assert_eq!(marks, [kept; 2], "a stroke that {case}");
+        }
     }
 
     /// Type with an ink and a white in the art of a stroke whose overprint is simulated becomes outlines. Each paint of

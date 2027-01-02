@@ -111,11 +111,15 @@ impl Depths<'_> {
         Some(Paint::Pattern { pattern: self.solid(pattern, found), xf: *xf })
     }
 
-    /// The one paint drawn for `p` inside [`MAX_TILE_DEPTH`] tiles when it is a pattern that draws.
+    /// The one paint drawn for `p` inside [`MAX_TILE_DEPTH`] tiles when it is a pattern that draws. It
+    /// does not overprint when the art it comes from isolates its blending: that overprint stays
+    /// inside the art ([`StandIn::isolated`]).
     fn stand_in(&self, p: &Paint) -> Option<StandIn> {
         let Paint::Pattern { pattern, xf } = p else { return None };
         let def = self.d.pattern(pattern).filter(|def| def.nests_too_deep(*xf, MAX_TILE_DEPTH))?;
-        Some(self.stand_ins.of(self.d, def))
+        let mut found = self.stand_ins.of(self.d, def);
+        found.overprint &= !found.isolated;
+        Some(found)
     }
 
     /// The name of a pattern whose tile is all in `found`, the paint drawn for pattern `name`.
@@ -283,6 +287,47 @@ mod tests {
         let fill = &path.appearance.items[0];
         assert_eq!((fill.paint(), fill.opacity(), fill.overprint()), (&green, 0.5, true));
         assert_eq!(d.patterns.len(), 1, "a fill needs no pattern for it");
+    }
+
+    /// Tile art that isolates its blending keeps its overprint inside, so a fill, a stroke and
+    /// characters drawn in its one paint do not overprint the art below them.
+    #[test]
+    fn the_overprint_of_isolated_tile_art_stays_in_the_tile() {
+        for isolate in [false, true] {
+            let (mut d, green) = half_green();
+            Arc::make_mut(&mut d.patterns[0].art[0]).isolate = isolate;
+            let area = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+            let mut path = Node::path(d.alloc_id(), area, Appearance::basic(pattern_paint("Half"), pattern_paint("Half"), 2.0));
+            let style = CharStyle { fill: pattern_paint("Half"), stroke: pattern_paint("Half"), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(2.0, 15.0), "A", style);
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+
+            deepest(&mut d, &mut path);
+            deepest(&mut d, &mut text);
+
+            let looks: Vec<_> = path.appearance.items.iter().map(|i| (i.paint().clone(), i.opacity(), i.overprint())).collect();
+            assert_eq!(looks, [(green.clone(), 0.5, !isolate), (green.clone(), 0.5, !isolate)], "isolated {isolate}");
+            let NodeKind::Text(t) = &text.kind else { panic!("type") };
+            let style = &t.runs[0].style;
+            assert_eq!((style.overprint_fill, style.overprint_stroke), (!isolate, !isolate), "characters, isolated {isolate}");
+        }
+    }
+
+    /// An opaque paint of isolated tile art changes nothing of the fill it is drawn in, so the fill needs
+    /// no look of its own.
+    #[test]
+    fn an_opaque_isolated_overprint_is_no_look_to_take() {
+        for (isolate, takes) in [(false, true), (true, false)] {
+            let (mut d, _) = half_green();
+            let art = Arc::make_mut(&mut d.patterns[0].art[0]);
+            art.isolate = isolate;
+            let AppearanceItem::Fill(fill) = &mut art.appearance.items[0] else { panic!("a fill") };
+            fill.opacity = 1.0;
+            let area = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+            let path = Node::path(d.alloc_id(), area, Appearance::basic(pattern_paint("Half"), Paint::None, 0.0));
+            let depths = Depths { d: &mut d, stand_ins: StandIns::default(), copies: HashMap::new(), solids: HashMap::new() };
+            assert_eq!(depths.holds_stand_ins(&path), takes, "isolated {isolate}");
+        }
     }
 
     #[test]

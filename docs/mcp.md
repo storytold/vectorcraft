@@ -13455,7 +13455,9 @@ too, and a paper white in it knocks out while `discardWhiteOverprint` is on. The
 itself paper white too, in both previews, in PDF files and in composite print with Overprints set to Simulate. Art that
 paints only solid paper white there, such as tints of the stroke's paint, knocks out with such a stroke, and so does a
 calligraphic or bristle brush, which draws in the paint of the stroke. The steps of a blend in the art count as they are
-drawn. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
+drawn. Outline Stroke, Expand, Expand Appearance, Expand Brush Strokes and a flattened page keep this: the fills,
+strokes, type and colorized images in the art that they make of an overprinting Normal stroke overprint. Symbol
+instances, meshes and placed files in that art have no overprint of their own, so they knock out. Simulate darkens the art of a stroke with a visible effect of its own as one picture, and so do both previews
 where the effect makes pixels of it, such as Gaussian Blur: a white in that art can leave the ink below it.
 Where many blending groups are nested around a see-through stroke, its art covers the ink below it as a whole when it
 has a paper white that knocks out. An object in the art with a blend mode of its own keeps it, and the art of a stroke with
