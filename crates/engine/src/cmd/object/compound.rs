@@ -841,8 +841,9 @@ mod tests {
         assert!(check_mask_copies(d, std::iter::repeat_n(layer, 300)).is_ok(), "a layer gives no mask");
     }
 
-    /// Commands that move or copy rows out of a compound path are refused over the limit before they end
-    /// typing in progress: the typing goes on, and it is one undo step in the end.
+    /// Commands that move or copy rows out of a compound path, and those that copy objects that share an opacity
+    /// mask, are refused over the limit before they end typing in progress: the typing goes on, and it is one undo
+    /// step in the end.
     #[test]
     fn a_move_refused_for_its_opacity_masks_leaves_the_typing_in_progress() {
         let refusal = check_mask_objects(usize::MAX).unwrap_err().to_string();
@@ -852,7 +853,25 @@ mod tests {
         // One path takes one copy, so the mask alone is over the limit.
         let (one, layer, _, paths) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
         let of_one = vec![("node.move", json!({"id": paths[0].0, "parent": layer.0}))];
-        for (mut s, commands, count) in [(rows, of_rows, 4), (one, of_one, 1)] {
+        // A path beside the compound path that shares its mask, which copies of both would copy twice.
+        let (mut shared, layer, compound, _) = masked_compound(1, MAX_COPIED_MASK_OBJECTS + 1);
+        let beside = shared
+            .edit("Share", |d, _| {
+                let mask = d.node(compound).and_then(|n| n.extras().mask.clone());
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 0.0, 90.0, 40.0));
+                let n = Node::path(d.alloc_id(), square, Appearance::default()).with_mask(mask);
+                let id = n.id;
+                d.insert(Some(layer), 0, n)?;
+                Ok(id)
+            })
+            .unwrap();
+        let both = json!([compound.0, beside.0]);
+        let of_shared = vec![
+            ("layer.duplicate", json!({ "ids": both })),
+            ("object.move", json!({"ids": both, "dx": 5, "dy": 0, "copy": true})),
+            ("artboard.duplicate", json!({"index": 0})),
+        ];
+        for (mut s, commands, count) in [(rows, of_rows, 4), (one, of_one, 1), (shared, of_shared, 3)] {
             assert_eq!(commands.len(), count);
             let id = s.execute("text.create", &json!({"x": 10, "y": 80, "text": "a"})).unwrap()["id"].as_u64().unwrap();
             let view = crate::ViewInfo::default();

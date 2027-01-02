@@ -713,6 +713,7 @@ fn duplicate_rows(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad("layer.duplicate", "no such rows"));
     }
+    super::edit::check_copies(&s.doc()?.doc, &ids)?;
     let copies = s.edit("Duplicate Selection", |d, _| {
         // A copied layer's ruler guides are copied with it.
         super::edit::copy_above(d, &ids, |_, n, c| {

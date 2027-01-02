@@ -1007,6 +1007,25 @@ fn expand_leaves_live_objects_in_a_group_that_3d_faces_read() {
     }
 }
 
+/// An envelope with a shadow in a group with a 3D effect stays with the blend it holds, so the Object option of
+/// Expand is off for it, and Expand changes nothing.
+#[test]
+fn expand_info_leaves_out_the_blend_in_an_envelope_that_3d_faces_read() {
+    let mut s = in_3d_group(blend(100, vec![square(101, 20.0, 60.0), square(102, 90.0, 60.0)]), "threeD.rotate");
+    let made = run(&mut s, "object.envelope.makeWithWarp", json!({"style": "arc", "bend": 20}));
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().appearance.effects.push(effect("stylize.dropShadow", json!({})));
+    s.select(|_, sel| sel.set([id])).unwrap();
+    assert_eq!(live_objects(&s), (0, 1), "the envelope holds the blend");
+
+    let info = run(&mut s, "object.expand.info", json!({}));
+    assert_eq!(info["object"], json!(false), "{info}");
+    let (layers, steps) = (s.doc().unwrap().doc.layers.clone(), undo_steps(&s));
+    assert!(s.execute("object.expand", &json!({})).is_err());
+    assert!(s.doc().unwrap().doc.layers == layers && undo_steps(&s) == steps, "nothing changed");
+}
+
 /// The strokes in the art of a symbol instance count for the Stroke option unless Expand keeps them for the
 /// faces of a 3D effect around the instance. An instance shows its art also when the root of the art is hidden.
 #[test]

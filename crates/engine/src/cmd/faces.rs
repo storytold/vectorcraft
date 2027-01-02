@@ -143,7 +143,7 @@ impl Unexpanded {
         if roots.iter().any(|id| faces.any_around(d, *id)) && baked() {
             for n in held_by_faces(d, roots).iter().filter_map(|id| d.node(*id)) {
                 n.walk(&mut |c| _ = stays.whole.insert(c.id));
-                if matches!(n.kind, NodeKind::Group { .. }) {
+                if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. }) {
                     n.walk(&mut |c| _ = stays.live.insert(c.id));
                 }
             }

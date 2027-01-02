@@ -2908,8 +2908,17 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
     let dx = number_or(p, "dx", 0.0, "edit.duplicate")?;
     let dy = number_or(p, "dy", 0.0, "edit.duplicate")?;
+    check_copies(&s.doc()?.doc, &roots)?;
     let ids = s.edit("Duplicate", |d, sel| duplicate_in(d, sel, &roots, Affine::translate((dx, dy))))?;
     Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+}
+
+/// An error when copies of `roots` would copy the opacity masks they share into too many objects
+/// ([`super::object::check_shared_masks`]). [`copy_beside`] checks this too, but a command checks it before its
+/// edit, which ends typing in progress even when it then fails.
+pub(crate) fn check_copies(d: &Document, roots: &[NodeId]) -> Result<()> {
+    let paths = d.index_paths(roots.iter().copied());
+    super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))
 }
 
 /// Duplicate `roots` directly above each original, transform the copies, select them
@@ -2953,8 +2962,8 @@ pub(crate) fn copy_beside(
     below: bool,
     mut change: impl FnMut(&mut Document, &Node, &mut Node),
 ) -> Result<Vec<NodeId>> {
+    check_copies(d, roots)?;
     let paths = d.index_paths(roots.iter().copied());
-    super::object::check_shared_masks(roots.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)))?;
     let mut found: Vec<_> = roots.iter().filter_map(|id| paths.get(id)).collect();
     found.sort_unstable();
     let twice = found.windows(2).any(|w| w[1] == w[0]);

@@ -376,8 +376,10 @@ fn settle(edited: &[Change], followers: &[Spot], between_edited: bool, turns: bo
             for out in [true, false].into_iter().filter(|out| extended(before, *out) && change.places(*out) == placed) {
                 let (from, to) = (end(before, out), end(after, out));
                 let moved = (to - from - by).hypot() > craft_geom::EPS;
-                // The other handles of the first anchor stay, and hold those that end with them.
-                if placed || i == 0 || moved && handles.known(i, out).is_none() {
+                // The other handles of the first anchor stay, and hold those that end with them. The mirror of a
+                // placed handle leaves an end that one of those gave, also when only the mirror moved.
+                let known = handles.known(i, out).is_some();
+                if placed || i == 0 && !(change.mirrored && known) || moved && !known {
                     handles.give((i, out), End { from, to, moved });
                 }
             }
@@ -520,6 +522,23 @@ mod tests {
         let [first, second] = [[0.0, 20.0], [0.0, 30.0]].map(|h_out| anchor(O, O, h_out, AnchorKind::Corner));
         let settled = settle(&[change(a, a, true), change(a, first, true), change(a, second, true)], &[a], true, true);
         assert_eq!(settled, [a, first, second, first]);
+    }
+
+    /// Both handles of the edited anchor end at one point, and two followers have the curves of one each, so that all
+    /// these handles are one. The followers' take the end of the placed handle, also when that one stays and only its
+    /// mirror moves.
+    #[test]
+    fn the_mirror_of_a_placed_handle_does_not_take_its_place() {
+        let curve = |y| CubicBez::new(Point::ORIGIN, Point::new(20.0, 0.0), Point::new(70.0, y), Point::new(100.0, y));
+        let (of_mirror, of_placed) = (Some(curve(20.0)), Some(curve(80.0)));
+        let a = anchor(O, RIGHT, RIGHT, AnchorKind::Corner);
+        let followers = [of_mirror, of_placed].map(|edge| Spot { edges: [edge, None], ..Spot::alone(anchor(O, RIGHT, UP, AnchorKind::Corner)) });
+        for (h_in, h_out) in [([-20.0, 0.0], RIGHT), ([-20.0, -10.0], [20.0, 10.0])] {
+            let after = anchor(O, h_in, h_out, AnchorKind::Corner);
+            let edit = Change { mirrored: true, edges: [of_mirror, of_placed], ..change(a, after, true) };
+            let settled = super::settle(&[edit], &followers, false, false);
+            assert_eq!(settled, [after, anchor(O, h_out, UP, AnchorKind::Corner), anchor(O, h_out, UP, AnchorKind::Corner)]);
+        }
     }
 
     #[test]

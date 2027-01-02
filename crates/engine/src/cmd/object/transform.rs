@@ -1023,6 +1023,9 @@ fn apply_transform_moving_guides(
         let corners = doc.corner_placements(ids.iter().copied().filter(|_| objects && !is_translation));
         let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
         let originals: Vec<NodeId> = ids.iter().copied().filter(|id| paths.contains_key(id)).collect();
+        if copy && kept.is_none() {
+            crate::cmd::edit::check_copies(doc, &ids)?;
+        }
         let transform_mesh = |doc: &Document, id| {
             let ancestors = doc.ancestry(id)?;
             let moved = ids.iter().find(|id| ancestors.contains(id)).filter(|_| objects && !copy)?;
