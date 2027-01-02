@@ -33,7 +33,8 @@ impl Settings for AppSettings {
     const SCHEMA_VERSION: u32 = 1;
 
     /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
-    /// So are the last Export for Screens and the record of who chose a folder ([`CONFINED_FOLDERS`]): it always names the folder it is about.
+    /// So are the last Export for Screens, the paper of the last print and the record of who chose a folder ([`CONFINED_FOLDERS`]):
+    /// it always names the folder it is about.
     /// What is kept for one workspace (its layout, its bars) is one choice as well, and so are a Repeater geometry preset,
     /// a value that a script stored, a preset of a plug-in and the place where a panel last floated.
     ///
@@ -42,7 +43,7 @@ impl Settings for AppSettings {
     /// are the toolbars made with New Toolbar: they belong to the current workspace, and its layout names them by number.
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
-            ["ui", "export_as_last"] | ["ui", "engine_prefs", "lastScreenExport"] => MergeRule::Whole,
+            ["ui", "export_as_last"] | ["ui", "engine_prefs", "lastScreenExport" | "lastPrintPaper"] => MergeRule::Whole,
             ["ui", "workspaces", "records" | "edited", _] | ["ui", "workspaces", "set", "edited" | "overrides", _] => MergeRule::Whole,
             [key] if CONFINED_FOLDERS.contains(key) => MergeRule::Whole,
             ["ui", "engine_prefs", key, _] if PREFERENCE_MAPS.contains(key) => MergeRule::Whole,
@@ -713,6 +714,18 @@ mod tests {
         two.update(|s| second(&mut s.ui));
         two.flush().unwrap();
         saved(dir)
+    }
+
+    /// Two windows that each print leave the paper of one of them, not the width of one with the height of the other.
+    #[test]
+    fn the_paper_of_the_last_print_is_saved_whole() {
+        let paper = |width: u32, height: u32| json!({"lastPrintPaper": {"width": width, "height": height}});
+        let dir = TempDir::new("settings-last-paper");
+        let start = settings_of(UiState { engine_prefs: paper(612, 792), ..UiState::default() });
+        let first = |ui: &mut UiState| ui.engine_prefs = paper(595, 842);
+        let second = |ui: &mut UiState| ui.engine_prefs = paper(612, 1008);
+        let saved = saved_by_two(&dir, &start, &first, &second);
+        assert_eq!(saved.ui.engine_prefs["lastPrintPaper"], json!({"width": 612, "height": 1008}));
     }
 
     /// An entry called `name` of the preference list `key`.

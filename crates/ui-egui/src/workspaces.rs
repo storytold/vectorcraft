@@ -157,7 +157,6 @@ impl Workspaces {
     /// workspace becomes Essentials.
     pub fn sanitize(&mut self) {
         self.set.builtin = builtin_set();
-        self.separate_ids();
         if self.set.find(&self.set.current).is_none() {
             self.set.current = ESSENTIALS_ID.into();
         }
@@ -168,6 +167,8 @@ impl Workspaces {
         let order = &self.edit_order;
         self.edited.retain(|id, _| order.contains(id));
         self.set.edited.retain(|id, _| order.contains(id));
+        // An id given out here has no records or changes of a deleted workspace any more.
+        self.separate_ids();
         self.trim();
     }
 
@@ -1264,6 +1265,11 @@ mod tests {
         let workspaces = &mut editor.ui.workspaces;
         assert!(workspaces.edited["my-plan"].control_bar);
         assert_eq!(workspaces.edit_order, ["my-plan", ESSENTIALS_ID]);
+        // A deleted workspace left changes under the id that My Plan gets.
+        let (record, layout) = (workspaces.edited["my-plan"].clone(), workspaces.set.edited[ESSENTIALS_ID].clone());
+        workspaces.edited.insert("my-plan-2".into(), record);
+        workspaces.set.edited.insert("my-plan-2".into(), layout);
+        workspaces.edit_order.push("my-plan-2".into());
         let mut other = workspaces.set.saved[0].clone();
         other.name = "My-Plan".into();
         workspaces.set.saved.push(other);
