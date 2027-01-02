@@ -383,6 +383,22 @@ fn panel_dividers_take_gray_tint_and_glow() {
     assert_eq!(s.prefs.panel_dividers, "glow");
 }
 
+/// Underline Labels That Open a Panel is on in new preferences and in preferences saved without it. Saved preferences
+/// keep it off once it is off, and it takes only true and false.
+#[test]
+fn underlined_panel_labels_default_on_and_are_saved() {
+    let key = "underlinePanelLabels";
+    let old: Prefs = serde_json::from_value(json!({"uiContrast": "high"})).unwrap();
+    assert!(old.underline_panel_labels);
+    let mut s = Session::new();
+    assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
+    set_pref(&mut s, key, json!(false));
+    let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+    assert!(!saved.underline_panel_labels);
+    assert!(s.execute("prefs.set", &json!({"key": key, "value": "hover"})).is_err());
+    assert!(!s.prefs.underline_panel_labels);
+}
+
 #[test]
 fn batch_set_is_atomic() {
     let mut s = Session::new();

@@ -8,7 +8,9 @@ use craft::theme::{MotionChoice, variant::Tone};
 use craft::ui::buttons::PushButtonLook;
 use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
-use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
+use craft::ui::contract::{
+    Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelLook, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm,
+};
 use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
 use craft::ui::list::{CommandHighlight, ThumbRows};
 use craft::ui::menu::{MenuTitleLook, MenuTitlePad};
@@ -1415,11 +1417,13 @@ pub(crate) fn root_env_for(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, p
     // A glyph that stands for a word caption ("X", "W") takes a form's colon as production drew it ("X:"); "#" and
     // the colour channel letters stay bare.
     root.values.set(GlyphColon::Form);
-    // A field's label that opens its options ("Opacity:", "Stroke") reads in the normal ink, underlined, as production
-    // drew it.
+    // A field's label that opens its options ("Opacity:", "Stroke") reads in the normal ink, as production drew it.
     root.values.set(LinkLabelInk::Neutral);
     // Its underline stands inside the label's rect, under the text, as production drew it.
     root.values.set(LinkLabelUnderline::Inside);
+    // The labels that open a panel, these and the `option_link`s ("Style:", "Transform"), are underlined. With
+    // Underline Labels That Open a Panel off, they are underlined only under the pointer and with the keyboard focus.
+    root.values.set(if prefs.underline_panel_labels { LinkLabelLook::Underlined } else { LinkLabelLook::Hovered });
     // Other field labels ("X:", "Angle:", "Opacity") read in the normal ink of the values beside them, as production
     // drew them.
     root.values.set(CaptionInk::Normal);

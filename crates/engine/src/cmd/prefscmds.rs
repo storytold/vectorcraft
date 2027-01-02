@@ -628,6 +628,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("uiColorScheme", "User Interface", "", "Color Scheme", choice(&[("modern", "Modern"), ("classic", "Classic")])),
     p!("uiContrast", "User Interface", "", "Contrast", choice(&[("standard", "Standard"), ("high", "High"), ("system", "System")])),
     p!("panelDividers", "User Interface", "", "Panel Dividers", choice(&[("gray", "Gray"), ("tint", "Accent Tint"), ("glow", "Accent Glow")])),
+    p!("underlinePanelLabels", "User Interface", "", "Underline Labels That Open a Panel", bool),
     p!(
         "uiAccent",
         "User Interface",

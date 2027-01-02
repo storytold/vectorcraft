@@ -21610,7 +21610,10 @@ off, an empty window, and the Home button or `app.home` still shows the screen; 
 default: on, a click away from a panel popped out of the icon column puts it away), `panelDividers` (`gray`, the
 default, `tint` or `glow`: the look of the lines between the sections of panels and between the groups of the toolbars,
 the Control bar, the Document Bar and the status bar, where `glow` is the plain line of `tint`; `tint` and `glow` use the
-accent color, and with high contrast the setting has no effect), `hideStatusBarSnapping` (off by
+accent color, and with high contrast the setting has no effect), `underlinePanelLabels` (on by default: the labels in the
+Control bar and the panels that open a panel or more settings, such as Stroke, Opacity and Style, are underlined; off, a
+label is underlined only while the pointer is over it or it has the keyboard focus, and with high contrast always; the
+letters X, Y, W and H have no underline in any case), `hideStatusBarSnapping` (off by
 default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Smart Guides
 and Snapping menus), `showStatusBarTimings` (off by default: on, the status bar shows how long the last canvas render
 and the last interface frame took, and the frame rate, when it has room for them; `ui.inspect` gives these values in `perf` either way),

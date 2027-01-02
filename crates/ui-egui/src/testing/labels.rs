@@ -77,6 +77,38 @@ pub fn flat_painted_shapes(clipped: &[egui::epaint::ClippedShape]) -> Vec<Shape>
         .collect()
 }
 
+/// Whether each run of the text `label` in `shapes` shows an underline, in paint order: one laid out with its letters, or
+/// a line that the label draws under them. Each shape comes with the clip it paints under, and a line that the clip cuts
+/// away does not count.
+pub fn underlined(shapes: &[(egui::Rect, Shape)], label: &str) -> Vec<bool> {
+    let mut runs = Vec::new();
+    for (clip, shape) in shapes {
+        let Shape::Text(text) = shape else { continue };
+        if text.galley.text() != label {
+            continue;
+        }
+        // A line that the label draws is as wide as its text and lies in the lower half of the text's own box.
+        let name = text.galley.rect.translate(text.pos.to_vec2());
+        let drawn_under = |(at, shape): &(egui::Rect, Shape)| {
+            let line = shape.visual_bounding_rect();
+            at == clip
+                && !matches!(shape, Shape::Text(_))
+                && line.height() <= 2.0
+                && (line.left() - name.left()).abs() <= 2.0
+                && (line.right() - name.right()).abs() <= 2.0
+                && (name.center().y..=name.bottom() + 1.0).contains(&line.center().y)
+                && clip.contains(line.center())
+        };
+        // egui strokes the line of the letters on the bottom edge of the text's box.
+        let with_letters = text.galley.job.sections.iter().any(|section| section.format.underline.width > 0.0)
+            && clip.x_range().contains(name.center().x)
+            && clip.top() < name.bottom()
+            && name.bottom() < clip.bottom();
+        runs.push(with_letters || shapes.iter().any(drawn_under));
+    }
+    runs
+}
+
 /// Every string a frame painted, one per line.
 pub fn shapes_text(out: &egui::FullOutput) -> String {
     let mut text = String::new();
