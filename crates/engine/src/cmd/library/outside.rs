@@ -94,15 +94,45 @@ fn take_turn(path: &str) -> Result<Option<LockedFile>> {
             "the library's folder is missing, so this window can't take its turn to change the library and nothing was changed: make the folder again, then try again".into(),
         ));
     }
-    match crate::script::files::lock_store(&path.with_file_name("libraries")) {
-        Ok(turn) => Ok(Some(turn)),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-            Err(EngineError::Other("another window is saving a library in the same folder: try again".into()))
-        }
-        Err(e) => Err(EngineError::Other(format!(
-            "the library's folder can't be locked ({e}), so this window can't take its turn to change the library and nothing was changed: make the folder and its libraries.lock file writable, or close the program that holds them, and try again"
-        ))),
+    crate::script::files::lock_store(&path.with_file_name("libraries")).map(Some).map_err(|e| EngineError::Other(no_turn(&e)))
+}
+
+/// Why [`take_turn`] got no turn and what to do about it, from the error `e` of the lock.
+#[cfg(not(target_arch = "wasm32"))]
+fn no_turn(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        return "another window is saving a library in the same folder: try again".into();
     }
+    // The system has run out of locks, or a network volume has no lock service.
+    #[cfg(unix)]
+    if rustix::io::Errno::from_io_error(e) == Some(rustix::io::Errno::NOLCK) {
+        return format!(
+            "no file lock is available for the library's folder ({e}), so this window can't take its turn to change the library and nothing was changed: try again, and if the error stays, move the libraries to a volume with file locks"
+        );
+    }
+    if has_no_locks(e) {
+        return format!(
+            "the volume of the library's folder has no file locks ({e}), so this window can't take its turn to change the library and nothing was changed: move the libraries to a volume with file locks, then try again"
+        );
+    }
+    format!(
+        "the library's folder can't be locked ({e}), so this window can't take its turn to change the library and nothing was changed: make the folder and its libraries.lock file writable, or close the program that holds them, and try again"
+    )
+}
+
+/// Whether `e`, the error of a lock, says that the volume has no file locks. The system's own code is looked at too,
+/// since [`std::io::ErrorKind`] has no kind for all of them.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_no_locks(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    let code = {
+        use rustix::io::Errno;
+        Errno::from_io_error(e).is_some_and(|code| [Errno::NOTSUP, Errno::OPNOTSUPP].contains(&code))
+    };
+    // ERROR_INVALID_FUNCTION and ERROR_NOT_SUPPORTED.
+    #[cfg(not(unix))]
+    let code = matches!(e.raw_os_error(), Some(1 | 50));
+    code || e.kind() == std::io::ErrorKind::Unsupported
 }
 
 /// The web app has no library files, so there is no folder to lock.
@@ -286,5 +316,31 @@ mod tests {
             let hash: FileHash = Sha256::digest(text).into();
             assert_eq!(damaged_hash(&path), damaged.then_some(hash), "{text}");
         }
+    }
+
+    /// The error of a volume without file locks asks to move the libraries, and the error of a lock file that can't be
+    /// opened asks to make it writable. Without a free lock, the error asks to try again first. A lock that another
+    /// window holds is none of these.
+    #[test]
+    fn a_volume_without_file_locks_has_a_message_of_its_own() {
+        use std::io::{Error, ErrorKind};
+        #[cfg(unix)]
+        let codes = [rustix::io::Errno::NOTSUP, rustix::io::Errno::OPNOTSUPP].map(Error::from);
+        #[cfg(not(unix))]
+        let codes = [1, 50].map(Error::from_raw_os_error);
+        let (to_move, to_open) = ("move the libraries to a volume with file locks", "libraries.lock file writable");
+        for e in codes.into_iter().chain([ErrorKind::Unsupported.into()]) {
+            let why = no_turn(&e);
+            assert!(why.contains(to_move) && !why.contains(to_open), "{e:?}: {why}");
+        }
+        #[cfg(unix)]
+        {
+            let none_left = no_turn(&rustix::io::Errno::NOLCK.into());
+            assert!(none_left.contains("try again, and if the error stays") && !none_left.contains(to_open), "{none_left}");
+        }
+        let denied = no_turn(&ErrorKind::PermissionDenied.into());
+        assert!(denied.contains(to_open) && !denied.contains(to_move), "{denied}");
+        let held = no_turn(&ErrorKind::TimedOut.into());
+        assert!(held.contains("another window is saving") && !held.contains(to_open) && !held.contains(to_move), "{held}");
     }
 }

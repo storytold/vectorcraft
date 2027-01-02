@@ -14947,13 +14947,17 @@ has:
 After such an error the library shows what its file has, and the next try works on that. A `document.save` whose own
 item was changed or deleted there is different: the document no longer saves to the library, so save it to a file of
 its own to keep the edit. A library file that is there
-but can't be read is not written over: a command that changes the library is an error that names the file, and only
-`library.delete` deletes it. When a save was cut short while it overwrote the file, the next change writes the file
+but can't be read is not written over: a command that changes the library is an error that names the file.
+`library.delete` is an error then too, and the file and the library stay. A file that can be read but holds no library
+is deleted. When a save was cut short while it overwrote the file, the next change writes the file
 again. A file that another window or program replaces while this one prepares its save also stays, with an error that
 asks to try again. Windows take turns to replace and delete library files, and to write the linked files of their
 graphics. Each locks `libraries.lock` in the folder that contains the library file. If a symbolic link points to
-another folder, the lock is in that folder. If the lock file can't be opened or the volume does not support locks, a
-window saves without a turn. After a second of waiting, the window gives an error that asks to try again. When only
+another folder, the lock is in that folder. Without the lock nothing is saved or deleted: it is an error when the
+lock file can't be opened or made, when the system has no lock to give, and when the volume has no file locks. A save
+makes a missing libraries folder again before it takes the lock. A deletion is an error when the folder is missing,
+and so is a save when the folder goes away before the lock is taken. The error says what to do: make the folder again,
+make the folder and the lock file writable, try again, or move the libraries to a volume with file locks. After a second of waiting, the window gives an error that asks to try again. When only
 the linked files of a saved graphic are left to write, `document.save` has a warning instead, and the next save writes
 them. Another program does not wait, so what it writes between the last comparison and the replacement is lost.
 
@@ -26134,7 +26138,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   placed documents that link to files is given for an artboard's file too when the master file could not look through
   all of its placed documents. A warning that an artboard's file holds
   only the previews of placed documents or linked images is given for each such file, also when the master file gives
-  it (`the file of artboard 1 “A”: …`).
+  it (`the file of artboard 1 “A”: …`). The warning of a file saved without its PDF (`pdfCompatible` below) names the
+  artboards whose files have none, also when the master file gives it.
   The save checks every destination before writing. If any destination is a directory, an existing read-only file, or
   one the file-access policy refuses, it leaves every file unwritten. The same check applies to EPS saves that write
   multiple files. A write that the operating system refuses later can still leave some of the files written.
@@ -26193,7 +26198,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves
   larger and adds PDF rendering work. Set it to false to leave the PDF out; Save remembers that choice. `.ai` files
   (default true) with false write blank pages around the native document (smaller; other apps show empty pages).
-  Native files without artboards and Data Recovery copies omit the PDF.
+  Native files without artboards and Data Recovery copies omit the PDF. A document that draws more than 32 levels deep,
+  through symbols for example, needs a thread with more stack room for its PDF. When the system can't start one, the
+  native file is saved without the PDF and `warnings` says so. The next save tries again.
   Reopening a native file keeps its saved PDF preference, falling back to whether it declared a PDF in older files.
   Existing files saved without a PDF remain compact.
 - `.ai` only: `compress` (default true) is the PDF option `compression.compressText`.
