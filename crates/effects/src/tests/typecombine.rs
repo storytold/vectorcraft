@@ -456,6 +456,32 @@ fn moving_gradient_filled_type_keeps_its_trap_strips() {
     }
 }
 
+/// The inline graphics of type whose letters pass the limits of its Pathfinder effect are as complete as those of
+/// the type without the effect, with and without another effect of the type.
+#[test]
+fn letters_past_the_limits_of_an_operation_keep_the_inline_graphics_of_their_type() {
+    use vectorcraft_doc::{InlineArt, Symbol};
+
+    let mut doc = Document::new(400.0, 400.0);
+    let dot = Node::path(doc.alloc_id(), geom::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(dot), dynamic: false });
+    let mut n = wedges(Affine::IDENTITY, 0.0);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs.truncate(1);
+    t.runs[0].text = "V".repeat(200);
+    t.runs[0].style.tracking = -700.0;
+    t.runs.push(TextRun::inline(InlineArt::new("Dot"), CharStyle::default()));
+    let bounds = |effects: &[Effect]| {
+        let graphics = crate::drawn_inline_graphics_art(&doc, &with_effects(n.clone(), effects)).expect("complete graphics");
+        graphics.iter().map(|g| g.geometric_bounds().expect("art")).collect::<Vec<_>>()
+    };
+    let (add, moved) = (fx("pathfinder.add", json!({})), fx("distort.transform", json!({"moveH": 25})));
+    assert!(combined_type_outline(Some(&doc), &with_effects(n.clone(), std::slice::from_ref(&add))).is_none());
+    assert_eq!(bounds(&[]).len(), 1);
+    assert_eq!(bounds(std::slice::from_ref(&add)), bounds(&[]));
+    assert_eq!(bounds(&[add, moved.clone()]), bounds(&[moved]));
+}
+
 /// Type that is a clipping path clips by all its letters.
 #[test]
 fn a_clipping_path_of_type_keeps_all_its_letters() {

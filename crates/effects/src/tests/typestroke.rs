@@ -743,6 +743,30 @@ fn the_stroke_of_a_group_follows_the_outside_of_overlapping_contours() {
     }
 }
 
+/// The own stroke of a moved group goes around its members with their own effects when the limit on visited
+/// members leaves just enough room to draw these effects once.
+#[test]
+fn the_own_stroke_of_a_moved_group_takes_no_member_visits() {
+    use std::sync::Arc;
+
+    let moved = |x: f64| Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": x}), visible: true };
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let mut group = grouped(unstroked_letter(), vec![stroke], vec![moved(20.0)]);
+    let mut beside = Node::path(NodeId(9), shapes::rectangle(BOX), Appearance::basic(Paint::solid(red()), Paint::None, 0.0));
+    beside.appearance.effects.push(moved(300.0));
+    group.children_mut().unwrap().push(Arc::new(beside));
+    // The members and the own stroke as they are drawn with room for `visits` members.
+    let drawn = |visits: u64| -> (Vec<Arc<Node>>, Vec<Arc<Node>>) {
+        let art = crate::group::with_members_left(visits, || evaluate_container(None, &group)).unwrap();
+        art.children().unwrap().iter().cloned().partition(|c| c.id != group.id)
+    };
+    let (members, own) = drawn(100);
+    assert!(!members.is_empty() && !own.is_empty());
+    let least = (0..100).find(|&visits| drawn(visits).0 == members).unwrap();
+    assert!(least > 0, "the square beside the type is visited");
+    assert_eq!(drawn(least).1, own);
+}
+
 /// The shapes for the own stroke of a group with an own fill take nothing more from what distorted
 /// Repeaters may generate: a Repeater in the group fits in the room that it takes for the fill alone.
 #[test]

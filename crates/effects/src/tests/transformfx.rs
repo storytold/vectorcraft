@@ -808,6 +808,25 @@ fn copies_of_a_closed_path_that_an_effect_opens_each_have_the_arrowhead() {
     assert!(!has_transform_art(&n));
     assert!(crate::makes_separate_copies(&[split(), copying()], &n));
     assert!(!crate::makes_separate_copies(&[copying(), split()], &n));
+    // The path has corners only, so a cut at its smooth anchors leaves it closed until an effect rounds it.
+    let split_at = |anchors: &str| Effect { params: json!({"anchors": anchors}), ..split() };
+    let smooth = Effect { id: crate::addons::path::SMOOTH.into(), params: json!({}), visible: true };
+    for (before, opens) in [(vec![split_at("corner")], true), (vec![split_at("smooth")], false), (vec![smooth, split_at("smooth")], true)] {
+        let effects = [before, vec![copying()]].concat();
+        assert_eq!(has_transform_art(&arrow_with_own_effects(true, effects.clone())), opens, "{effects:?} on the stroke");
+        assert_eq!(crate::makes_separate_copies(&effects, &n), opens, "{effects:?} on the object");
+    }
+}
+
+/// An effect makes no copies of a path without anchors, also where it changes the paint of each copy.
+#[test]
+fn a_path_without_anchors_has_no_separate_copies() {
+    let scaled = [transform(json!({"moveH": 25, "copies": 2, "strokes": true}))];
+    let square = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)], true));
+    for (path, separate) in [(square, true), (PathData::default(), false)] {
+        let n = Node::path(NodeId(9), path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        assert_eq!(crate::makes_separate_copies(&scaled, &n), separate, "{:?}", n.path_data());
+    }
 }
 
 /// The raster effects of a stroke whose copies are objects only for their arrowheads paint once around all
