@@ -151,13 +151,220 @@ fn a_usb_send_with_no_cutter_chosen_asks_for_it_when_several_match() {
     assert_eq!(default_usb_cutter(Some("no-such-machine"), two).unwrap_err().kind(), io::ErrorKind::InvalidInput);
 }
 
+/// Writes all of `bytes`, offering again what the port did not take.
+fn write_whole(port: &mut impl Port, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let taken = port.write(bytes).unwrap();
+        bytes = &bytes[taken..];
+    }
+}
+
+/// Ends the job on `port` and waits for what it reports.
+fn finished(port: &mut impl Port) -> Receipt {
+    loop {
+        if let Some(receipt) = port.finish().unwrap() {
+            return receipt;
+        }
+    }
+}
+
 #[test]
-fn a_serial_port_has_time_to_send_a_whole_piece_at_its_speed() {
-    // 1,000 bytes at 300 bits per second, 8N1, take 33.3 s on the line.
-    let slow = drain_limit(crate::send::CHUNK_BYTES, 300);
-    assert!(slow >= WRITE_TIMEOUT + Duration::from_millis(33_334), "{slow:?}");
-    assert_eq!(drain_limit(0, 300), WRITE_TIMEOUT);
-    assert!(drain_limit(crate::send::CHUNK_BYTES, 115_200) < WRITE_TIMEOUT + Duration::from_millis(200));
+fn a_piece_for_a_serial_port_is_on_the_line_for_a_second_at_most() {
+    for (baud, bytes) in [(300, 25), (9600, 800), (921_600, CHUNK_BYTES), (1, 1)] {
+        assert_eq!(serial_piece(baud), bytes, "{baud}");
+    }
+}
+
+#[test]
+fn a_serial_write_goes_on_after_writes_that_take_nothing_until_it_is_stopped() {
+    /// Answers each write with the next of `answers`, and takes everything once they run out.
+    struct Line {
+        answers: std::collections::VecDeque<io::Result<usize>>,
+        got: Vec<u8>,
+        flushed: bool,
+        /// How often the system still holds bytes when it is asked.
+        held: std::cell::Cell<u32>,
+        /// Told to stop when the system is asked, which then holds bytes for good.
+        stop_held: Option<Arc<AtomicBool>>,
+        discarded: std::cell::Cell<bool>,
+    }
+    impl SerialLine for Line {
+        fn queued(&self) -> u32 {
+            if let Some(stop) = &self.stop_held {
+                stop.store(true, Ordering::SeqCst);
+                return 1;
+            }
+            self.held.replace(self.held.get().saturating_sub(1))
+        }
+        fn discard(&self) {
+            self.discarded.set(true);
+        }
+    }
+    impl io::Write for Line {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let taken = self.answers.pop_front().unwrap_or(Ok(bytes.len()))?;
+            self.got.extend_from_slice(&bytes[..taken]);
+            Ok(taken)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            assert_eq!(self.held.get(), 0, "a flush that waits cannot be stopped");
+            self.flushed = true;
+            Ok(())
+        }
+    }
+    let line = |answers: Vec<io::Result<usize>>| Line {
+        answers: answers.into(),
+        got: Vec::new(),
+        flushed: false,
+        held: 2.into(),
+        stop_held: None,
+        discarded: false.into(),
+    };
+    let waits = [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock, io::ErrorKind::Interrupted];
+
+    let mut slow = line(waits.iter().map(|kind| Err((*kind).into())).chain([Ok(2), Ok(0), Err(waits[0].into())]).collect());
+    write_serial(&mut slow, b"IN;PU0,0;", &AtomicBool::new(false)).unwrap();
+    assert_eq!(slow.got, b"IN;PU0,0;");
+    assert!(slow.flushed, "the write waits until the line has sent its bytes");
+    assert!(!slow.discarded.get());
+
+    let mut stopped = line(Vec::new());
+    assert!(write_serial(&mut stopped, b"IN;", &AtomicBool::new(true)).is_err());
+    assert_eq!(stopped.got, b"");
+    assert!(stopped.discarded.get(), "an earlier part of the piece is not sent");
+    // Stopped while the system holds bytes that the line does not send.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut stalled = Line { stop_held: Some(Arc::clone(&stop)), ..line(Vec::new()) };
+    assert!(write_serial(&mut stalled, b"IN;", &stop).is_err());
+    assert!(stalled.discarded.get() && !stalled.flushed);
+    let mut unplugged = line(vec![Ok(1), Err(io::ErrorKind::BrokenPipe.into())]);
+    let broken = write_serial(&mut unplugged, b"IN;", &AtomicBool::new(false));
+    assert_eq!(broken.map_err(|e| e.kind()), Err(io::ErrorKind::BrokenPipe));
+}
+
+#[test]
+fn a_serial_port_returns_while_its_write_runs_and_closing_it_stops_the_write() {
+    let (tell, done) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = Arc::new(InUse::claim(Path::new("no-such-folder/serial-port-of-a-running-write")).unwrap());
+    let mut port = SerialPort { port: None, writing: Some((done, 3)), stop: Arc::clone(&stop), baud: 9600, busy };
+    assert_eq!(port.write(b"IN;").unwrap(), 0, "the write still runs");
+    assert_eq!(port.write(b"IN;").unwrap(), 0, "the write still runs");
+    port.close();
+    assert!(stop.load(Ordering::SeqCst), "the write is told to stop");
+    assert!(tell.send(Err(closed())).is_err(), "nothing waits for the write");
+}
+
+#[test]
+fn a_write_to_a_file_fails_only_past_its_limit() {
+    // Any open file: the writes here are stand-ins, and nothing is written to it.
+    let file = File::open(std::env::current_exe().unwrap()).unwrap();
+    let port = |limit: Duration| {
+        let (tell, done) = mpsc::channel();
+        let writing = Some(FileWrite { done, len: 3, deadline: Instant::now() + limit });
+        (FilePort { file: Some(file.try_clone().unwrap()), write_over: false, writing, limit, busy: None }, tell)
+    };
+    let (mut late, _tell) = port(Duration::ZERO);
+    let failed = late.write(b"IN;").map_err(|e| e.to_string());
+    assert_eq!(failed, Err(FILE_TIMED_OUT.to_string()));
+    assert_eq!(late.write(b"IN;").map_err(|e| e.kind()), Err(io::ErrorKind::NotConnected), "the file is closed");
+
+    let (mut slow, tell) = port(Duration::from_secs(3600));
+    assert_eq!(slow.write(b"IN;").unwrap(), 0, "the write still runs");
+    tell.send(Ok(())).unwrap();
+    assert_eq!(slow.write(b"IN;").unwrap(), 3);
+}
+
+#[test]
+fn a_network_address_is_read_the_same_way_on_every_system() {
+    let address = |text: &str| Typed::Address(one(text));
+    let name = |host: &str, port: u16| Typed::Name(host.to_string(), port);
+    for (typed, read) in [
+        ("192.168.1.20", address("192.168.1.20:9100")),
+        ("192.168.001.020", address("192.168.1.20:9100")),
+        (" 192.168.1.20 : 4000 ", address("192.168.1.20:4000")),
+        ("tcp://192.168.1.20:4000", address("192.168.1.20:4000")),
+        ("TCP://192.168.1.20/", address("192.168.1.20:9100")),
+        ("plotter.local", name("plotter.local", 9100)),
+        ("plotter2:4000", name("plotter2", 4000)),
+        // A name can start with numbers, and four numbers with one more part are a name.
+        ("10.0.0.1.example", name("10.0.0.1.example", 9100)),
+        ("fe80::1%en0", name("fe80::1%en0", 9100)),
+        ("[::1]:4000", name("::1", 4000)),
+    ] {
+        assert_eq!(typed_address(typed).unwrap(), read, "{typed:?}");
+    }
+    for typed in [
+        "",
+        "tcp://",
+        "192.168.1",
+        "3232235796",
+        "0xC0A80114",
+        "192.168.1.256",
+        "192.168.1.0020",
+        "0x1.2.3.4",
+        "192.168.1.20.",
+        "1.2.3.4.5",
+        ":9100",
+        "plotter:",
+        "plotter:70000",
+        "a:b:c",
+        "[::1",
+        "[::1]4000",
+    ] {
+        assert_eq!(typed_address(typed).map_err(|e| e.kind()), Err(io::ErrorKind::InvalidInput), "{typed:?}");
+    }
+}
+
+#[test]
+fn a_network_cutter_that_is_not_reached_says_what_to_check() {
+    let unknown = looked_up(Err(io::Error::other("the system's reason"))).unwrap_err();
+    assert_eq!(unknown.to_string(), "no device with this name was found on the network: the system's reason");
+    assert_eq!(looked_up(Ok(Vec::new())).unwrap_err().kind(), io::ErrorKind::NotFound);
+    for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::TimedOut, io::ErrorKind::NotFound] {
+        for macos in [false, true] {
+            let shown = not_reached(io::Error::new(kind, "no answer"), macos);
+            assert_eq!(shown.kind(), kind);
+            let text = shown.to_string();
+            assert!(text.starts_with("no answer. Check the address, and that the plotter is on"), "{text}");
+            assert_eq!(text.contains("Local Network"), macos, "{text}");
+        }
+    }
+    for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::ResourceBusy] {
+        assert_eq!(not_reached(io::Error::new(kind, "no answer"), true).to_string(), "no answer");
+    }
+}
+
+#[test]
+fn a_port_tells_when_it_holds_bytes_that_it_has_not_counted() {
+    let (tell, done) = mpsc::channel();
+    let busy = Arc::new(InUse::claim(Path::new("no-such-folder/serial-port-that-holds-bytes")).unwrap());
+    let serial = SerialPort { port: None, writing: Some((done, 3)), stop: Arc::default(), baud: 9600, busy };
+    // The senders of a send hold the port in a box.
+    let mut port: Box<dyn Port + Send> = Box::new(serial);
+    assert_eq!(port.write(b"IN;").unwrap(), 0);
+    assert!(port.holds());
+    drop(tell);
+    assert!(port.write(b"IN;").is_err());
+    assert!(!port.holds());
+}
+
+#[test]
+fn a_flatpak_says_that_it_reaches_no_serial_port_or_usb_cutter() {
+    let error = |kind: io::ErrorKind| io::Error::new(kind, "no such port");
+    for (kind, flatpak, told) in [
+        (io::ErrorKind::NotFound, true, true),
+        (io::ErrorKind::PermissionDenied, true, true),
+        (io::ErrorKind::NotFound, false, false),
+        // A bad speed and a port that an earlier send holds have another cause.
+        (io::ErrorKind::InvalidInput, true, false),
+        (io::ErrorKind::ResourceBusy, true, false),
+    ] {
+        let shown = explained(error(kind), flatpak);
+        assert_eq!(shown.kind(), kind);
+        let suffix = if told { ". The Flatpak app cannot use serial ports or USB cutters. Use the Network connection instead" } else { "" };
+        assert_eq!(shown.to_string(), format!("no such port{suffix}"), "{kind:?} {flatpak}");
+    }
 }
 
 #[test]
@@ -189,12 +396,13 @@ fn a_file_port_writes_over_the_file_and_answers_nothing() {
     // Opened and closed without a write, as when a job is refused: the file stays as it was.
     let mut port = Connection::File { path: path.clone() }.open().unwrap();
     assert!(!port.answers());
-    port.close().unwrap();
+    port.close();
     assert_eq!(std::fs::read(&path).unwrap(), b"an older and longer job");
     let mut port = Connection::File { path: path.clone() }.open().unwrap();
-    port.write_all(b"IN;").unwrap();
-    port.write_all(b"PU;").unwrap();
-    port.close().unwrap();
+    write_whole(&mut port, b"IN;");
+    write_whole(&mut port, b"PU;");
+    assert_eq!(finished(&mut port), Receipt::Written);
+    port.close();
     assert_eq!(std::fs::read(&path).unwrap(), b"IN;PU;");
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -301,39 +509,167 @@ fn opening_a_network_cutter_does_not_dial_after_the_deadline() {
 fn a_network_port_discards_a_late_reply_and_reads_the_next_one() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    // A reply that never comes fails the read. A busy machine can need longer than READ_TIMEOUT for one that does.
-    stream.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
     let (mut peer, _) = listener.accept().unwrap();
     peer.write_all(b"late\x03").unwrap();
     // The handshake: the late reply has arrived before it is discarded.
     let mut first = [0u8; 1];
     stream.peek(&mut first).unwrap();
-    let mut port = NetworkPort { stream: Some(stream), _busy: Connected::claim(&[]).unwrap() };
+    let mut port = NetworkPort::new(stream, Connected::claim(&[]).unwrap()).unwrap();
     port.discard_input().unwrap();
     peer.write_all(b"now\x03").unwrap();
     let (mut buf, mut got) = ([0u8; 16], Vec::new());
-    while !got.contains(&0x03) {
+    // A busy machine can need several reads, each of which waits for a second. A reply that never comes ends them.
+    for _ in 0..60 {
         let n = port.read(&mut buf).unwrap();
-        assert!(n > 0, "the reply came within the read timeout");
         got.extend_from_slice(&buf[..n]);
+        if got.contains(&0x03) {
+            break;
+        }
     }
     assert_eq!(got, b"now\x03");
 }
 
-#[test]
-fn a_network_port_sends_the_bytes_and_closes() {
+/// A network port, and the cutter's side of its connection.
+fn connected() -> (NetworkPort, TcpStream) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let mut port = Connection::Network { address }.open().unwrap();
-    let (mut peer, _) = listener.accept().unwrap();
-    port.write_all(b"IN;PU0,0;").unwrap();
-    port.close().unwrap();
-    // A port left open fails the read instead of holding the test.
-    peer.set_read_timeout(Some(WRITE_TIMEOUT)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let port = open_network(CONNECT_TIMEOUT, move || Ok(vec![address])).unwrap();
+    assert_eq!(port.peer(), Some(address.ip()));
+    (port, listener.accept().unwrap().0)
+}
+
+/// A job longer than the buffers of a connection, whose bytes tell a lost or repeated piece.
+fn long_job() -> Vec<u8> {
+    (0..40_000u32).flat_map(|i| format!("PD{i};").into_bytes()).collect()
+}
+
+#[test]
+fn a_network_cutter_that_sends_before_it_reads_gets_the_whole_job_and_confirms_it() {
+    let (mut port, mut cutter) = connected();
+    // Small buffers, which the job and the cutter's bytes both outgrow.
+    socket2::SockRef::from(port.stream.as_ref().unwrap()).set_recv_buffer_size(SEND_BUFFER).unwrap();
+    socket2::SockRef::from(&cutter).set_recv_buffer_size(SEND_BUFFER).unwrap();
+    socket2::SockRef::from(&cutter).set_send_buffer_size(SEND_BUFFER).unwrap();
+    // The cutter sends until the connection takes no more, so its next write waits for the port to read.
+    cutter.set_nonblocking(true).unwrap();
+    let full = loop {
+        if let Err(e) = cutter.write(&[b'?'; 4096]) {
+            break e.kind();
+        }
+    };
+    assert_eq!(full, io::ErrorKind::WouldBlock);
+    cutter.set_nonblocking(false).unwrap();
+    // A port that does not read fails the cutter's write, and with it the test, instead of holding it.
+    cutter.set_write_timeout(Some(WRITE_TIMEOUT)).unwrap();
+    let job = long_job();
+    let reader = std::thread::spawn(move || {
+        cutter.write_all(&[b'?'; 200_000]).unwrap();
+        let mut got = Vec::new();
+        cutter.read_to_end(&mut got).unwrap();
+        // The cutter closes its side here, once it has read the end of the job.
+        got
+    });
+    write_whole(&mut port, &job);
+    assert_eq!(finished(&mut port), Receipt::Confirmed);
+    port.close();
+    assert!(reader.join().unwrap() == job, "the cutter got the whole job");
+}
+
+#[test]
+fn a_network_cutter_that_leaves_its_side_open_does_not_confirm_the_job() {
+    let (mut port, mut cutter) = connected();
+    write_whole(&mut port, b"IN;PU0,0;");
+    // However often it is asked, the port does not give up by itself.
+    for _ in 0..3 {
+        assert_eq!(port.finish().unwrap(), None);
+    }
+    let control = crate::send::Control::default();
+    control.stop_waiting();
+    assert_eq!(crate::send::finish(&mut port, &control, None).unwrap(), Receipt::Unconfirmed);
     let mut got = Vec::new();
-    // The read ends only once the port has closed.
-    peer.read_to_end(&mut got).unwrap();
+    // The read ends because the port has ended the job.
+    cutter.read_to_end(&mut got).unwrap();
     assert_eq!(got, b"IN;PU0,0;");
+
+    // A cutter that never stops sending does not hold the send.
+    let (mut port, mut cutter) = connected();
+    let flood = std::thread::spawn(move || while cutter.write_all(&[b'?'; 4096]).is_ok() {});
+    write_whole(&mut port, b"IN;");
+    assert_eq!(finished(&mut port), Receipt::Unconfirmed);
+    assert_eq!(port.dropped, CLOSING_BYTES);
+    drop(port);
+    flood.join().unwrap();
+}
+
+#[test]
+fn a_network_cutter_that_closed_its_side_before_the_job_does_not_confirm_it() {
+    for sent_first in [&b""[..], b"ready"] {
+        let (mut port, mut cutter) = connected();
+        cutter.write_all(sent_first).unwrap();
+        cutter.shutdown(Shutdown::Write).unwrap();
+        // The handshake: the end of the cutter's side has arrived.
+        let stream = port.stream.as_mut().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        let mut first = vec![0u8; sent_first.len()];
+        stream.read_exact(&mut first).unwrap();
+        assert_eq!(stream.peek(&mut [0u8; 1]).unwrap(), 0);
+        stream.set_nonblocking(true).unwrap();
+        write_whole(&mut port, b"IN;");
+        assert_eq!(finished(&mut port), Receipt::Unconfirmed);
+        port.close();
+        let mut got = Vec::new();
+        cutter.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"IN;", "the cutter still gets the job");
+    }
+}
+
+#[test]
+fn a_paused_network_cutter_holds_the_job_and_gets_the_rest_once_it_goes_on() {
+    let (mut port, mut cutter) = connected();
+    let stream = port.stream.as_ref().unwrap();
+    let buffer = socket2::SockRef::from(stream).send_buffer_size().unwrap();
+    // Linux reports twice the size asked for.
+    assert!(buffer <= 2 * SEND_BUFFER, "the system holds {buffer} bytes of the job");
+
+    // Paused: the job goes out until the buffers of both sides are full, and then a write takes
+    // nothing and is no error.
+    let job: Vec<u8> = long_job().repeat(64);
+    let mut sent = 0;
+    loop {
+        let taken = port.write(&job[sent..][..CHUNK_BYTES]).unwrap();
+        if taken == 0 {
+            break;
+        }
+        sent += taken;
+    }
+    let end = sent + 50_000;
+    let reader = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        cutter.read_to_end(&mut got).unwrap();
+        got
+    });
+    write_whole(&mut port, &job[sent..end]);
+    assert_eq!(finished(&mut port), Receipt::Confirmed);
+    assert!(reader.join().unwrap() == job[..end], "no byte is lost or sent twice");
+}
+
+#[test]
+fn a_broken_network_connection_ends_the_send_with_the_reason() {
+    let (mut port, cutter) = connected();
+    write_whole(&mut port, b"IN;");
+    // The handshake: the bytes have arrived. Closing with them unread breaks the connection off.
+    cutter.peek(&mut [0u8; 1]).unwrap();
+    drop(cutter);
+    let failed = (0..1000).find_map(|_| port.write(&[b' '; CHUNK_BYTES]).err()).expect("the writes fail");
+    let kinds = [io::ErrorKind::ConnectionReset, io::ErrorKind::BrokenPipe, io::ErrorKind::ConnectionAborted];
+    assert!(kinds.contains(&failed.kind()), "{failed:?}");
+
+    // Broken off after the last byte, the job is not confirmed.
+    let (mut port, cutter) = connected();
+    write_whole(&mut port, b"IN;");
+    cutter.peek(&mut [0u8; 1]).unwrap();
+    drop(cutter);
+    assert_eq!(finished(&mut port), Receipt::Unconfirmed);
 }
 
 #[test]
@@ -446,13 +782,13 @@ fn a_serial_port_stays_exclusive_and_taken_while_a_job_runs() {
     let (_cutter, terminal) = serialport::TTYPort::pair().unwrap();
     let path = terminal.name().unwrap();
     let mut port = Connection::Serial { path: path.clone(), baud: 9600 }.open().unwrap();
-    port.write_all(b"IN;").unwrap();
+    write_whole(&mut port, b"IN;");
     // After a chunk has gone out, another program still cannot open the port, and a send to it
     // as a file waits for this one.
     let other = OpenOptions::new().read(true).write(true).open(&path).map(drop).map_err(|e| e.raw_os_error());
     assert_eq!(other, Err(Some(16)), "EBUSY");
     assert_eq!(InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind()), Err(io::ErrorKind::ResourceBusy));
-    port.close().unwrap();
+    port.close();
     drop(port);
     let as_file = InUse::claim(Path::new(&path)).map(drop).map_err(|e| e.kind());
     assert_eq!(as_file, Ok(()));

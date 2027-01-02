@@ -20,6 +20,8 @@ thiserror = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Serial ports; MPL-2.0. Without libudev, so a Linux build needs no system library.
 serialport = { version = "4", default-features = false, optional = true }
+# The size of a network connection's send buffer, which std does not set; MIT OR Apache-2.0.
+socket2 = { workspace = true, optional = true }
 
 # USB bulk transfers; MIT OR Apache-2.0, pure Rust. nusb lists devices on these systems only.
 [target.'cfg(any(target_os = "linux",target_os = "macos", target_os = "windows"))'.dependencies]
@@ -38,7 +40,7 @@ winapi-util = { version = "0.1.11", optional = true }
 [features]
 # Sends cut jobs to USB, serial, network and file ports (desktop only). USB works on Linux,
 # macOS, Windows and FreeBSD; on other systems a USB connection fails with an error.
-device = ["dep:serialport", "dep:nusb", "dep:rusb", "dep:winapi-util"]
+device = ["dep:serialport", "dep:socket2", "dep:nusb", "dep:rusb", "dep:winapi-util"]
 
 [dev-dependencies]
 # An effect's parameters, in the tests that give a path an effect.

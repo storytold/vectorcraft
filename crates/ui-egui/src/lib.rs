@@ -453,6 +453,12 @@ pub struct VectorcraftApp {
     pub(crate) cut_dialog: Option<dialogs::cut::Open>,
     /// A canceled Cut worker may still be releasing its connection after its dialog closes.
     canceled_cut_worker: Option<std::thread::JoinHandle<()>>,
+    /// The send that [`Self::canceled_cut_worker`] runs, until its result has been shown.
+    left_cut_send: Option<dialogs::cut::Sending>,
+    /// The earlier panel write, until its result has been shown.
+    left_cut_panel: Option<dialogs::cut::EarlierPanel>,
+    /// When Cut was closed on [`Self::canceled_cut_worker`] ([`export_progress::now`]).
+    left_cut_since: f64,
     /// The drawing and loaded contents the open Package dialog saves and collects.
     pub(crate) package_document: Option<(u64, u64)>,
     /// Save for Web's renders and colour table.
@@ -584,10 +590,21 @@ impl VectorcraftApp {
     /// no other dialog, no popup above or below them, and no window the dialog host does not hold (Preferences, Keyboard
     /// Shortcuts, What's New, the command palette). A script's palettes and an icon column's flyout are not counted.
     pub(crate) fn only_update_notice_open(&self) -> bool {
+        updates_ui::alone_on_host(self) && !self.open_beside_host()
+    }
+
+    /// Whether Cut is open and nothing else is that takes the keys, as [`Self::only_update_notice_open`] counts it. Quit
+    /// closes documents under it, and closes Cut itself once no question is left.
+    pub(crate) fn only_cut_open(&self) -> bool {
+        dialogs::cut::alone_on_host(self) && !self.open_beside_host()
+    }
+
+    /// Whether a popup, or a window the dialog host does not hold, is open. An icon column's flyout is not counted.
+    fn open_beside_host(&self) -> bool {
         let flyouts = panel_docking::panel_layers(self);
         let popup = |ctx| overlay::open_popups(ctx).iter().any(|(id, _, _)| !flyouts.contains(id));
         let other_window = self.shortcuts_dialog.is_some() || prefs_dialog::is_open(self) || whats_new::is_open(self) || self.ui.palette_open;
-        !other_window && updates_ui::alone_on_host(self) && !self.ui_ctx.as_ref().is_some_and(popup)
+        other_window || self.ui_ctx.as_ref().is_some_and(popup)
     }
 
     /// [`Self::asking_dialog_open`] for a command that automation sends. The dialogs about the app's own update ask nothing
