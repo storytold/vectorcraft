@@ -9157,6 +9157,7 @@ dependencies = [
  "rusb",
  "serde_json",
  "serialport",
+ "socket2",
  "thiserror 2.0.21",
  "vectorcraft-cut",
  "vectorcraft-doc",
