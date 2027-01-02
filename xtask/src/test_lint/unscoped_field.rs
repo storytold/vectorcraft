@@ -427,6 +427,17 @@ impl Code<'_> {
         }
         let (at, name) =
             ENDS.into_iter().flat_map(|name| words(m, name.as_bytes(), from, to).into_iter().map(move |at| (at, name))).min_by_key(|x| x.0)?;
+        // A fallback that can supply a live value makes this test inconclusive.
+        if calls_at(m, from, to).into_iter().any(|(at, name, method)| {
+            method
+                && match name.as_str() {
+                    "or" | "or_else" | "xor" | "is_none_or" => true,
+                    "unwrap_or" | "map_or" => !arguments(m, at).first().is_some_and(|&(a, b)| m[a..b].trim_ascii() == b"false"),
+                    _ => false,
+                }
+        }) {
+            return None;
+        }
         let (start, _) = receiver(m, at);
         let after = skip_ws(m, at + name.len());
         let after = if m.get(after) == Some(&b'(') { matching(m, after).map_or(after, |close| close + 1) } else { after };
@@ -596,6 +607,7 @@ mod tests {
             "let edit = field.show(ui).edit; if edit.events.committed().is_some() && edit.value().is_none() {} else { RUN; }",
             "let edit = field.show(ui).edit; if edit.ended() { return; } if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if edit.events.committed().is_some() || live { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if let Some(v) = edit.events.committed().or(edit.events.landed()) { RUN; }",
             "let edit = field.show(ui).edit; if (edit.ended() || live) && let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if !edit.ended() && other { return; } if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit; if !edit.ended() && other {} else { if let Some(v) = edit.value() { RUN; } }",
@@ -635,6 +647,7 @@ mod tests {
              if let Some(v) = link.show(ui).value() { RUN; }",
             // The command runs at the end of the edit.
             "let edit = field.show(ui).edit;\n    if edit.events.committed().is_some() && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if let Some(v) = edit.value().filter(|_| edit.events.committed().map_or(false, |_| true)) { RUN; }",
             "let edit = field.show(ui).edit;\n    if edit.events.ended().is_some() {\n        if let Some(v) = edit.value() { RUN; }\n    }",
             "let edit = field.show(ui).edit;\n    let Some(v) = edit.value() else { return };\n    if edit.events.committed().is_some() { RUN; }",
             "let edit = field.show(ui).edit; if !edit.ended() {} else { if let Some(v) = edit.value() { RUN; } }",
