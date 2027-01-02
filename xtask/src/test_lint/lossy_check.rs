@@ -290,7 +290,7 @@ mod tests {
             ("    std::fs::read(dir)", 0),
             ("    fs::write(dir, dir.display().to_string())", 0),
             ("    Path::new(text).is_dir()", 0),
-            // Text that is changed is no longer the text of the path.
+            // Changed text is other text than that of the path.
             ("    PathBuf::from(dir.to_string_lossy().to_lowercase())", 0),
             // Functions of the same names that open no file.
             ("    dialog.open(dir.display().to_string())", 0),
