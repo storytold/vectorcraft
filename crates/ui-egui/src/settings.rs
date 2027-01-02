@@ -111,8 +111,9 @@ const PREFERENCE_LISTS: &[(&str, MergeRule)] = &[
     ("guideGridPresets", BY_NAME_ANY_CASE),
     ("screenExportPresets", BY_NAME),
     ("importMatches", MergeRule::Entries { key: |v| Some(values_of(&json_of(v), &["kind", "name"])) }),
-    // A size used again with another bleed is another entry here, so that the newer one is saved.
-    (RECENT_SIZES, MergeRule::Recent { cap: RECENT_DOCUMENTS, key: |v| Some(json_of(v).to_string()) }),
+    // A size used again with another bleed is another entry here, so that the newer one is saved. Each of two windows can
+    // have used every size with settings of its own, so the file keeps twice as many entries as New Document lists.
+    (RECENT_SIZES, MergeRule::Recent { cap: 2 * RECENT_DOCUMENTS, key: |v| Some(json_of(v).to_string()) }),
 ];
 
 /// The maps of the engine preferences whose entries are saved whole, by their saved keys: the Repeater geometry presets
@@ -126,11 +127,12 @@ const INTERFACE_MAPS: [&str; 2] = ["quick_actions", "float_rects"];
 /// The saved key of the document sizes that New Document lists as Recent, in the engine preferences.
 const RECENT_SIZES: &str = "recentNewDocs";
 
-/// Keeps the first entry of each size in the saved `recent` documents, as New Document keeps one: two windows can have
-/// used a size with different settings.
+/// Keeps the first entry of each size in the saved `recent` documents, as New Document keeps one, and as many of them as
+/// it lists: two windows can have used a size with different settings.
 fn keep_one_of_each_size(recent: &mut Vec<Value>) {
     let mut seen = HashSet::new();
     recent.retain(|entry| seen.insert(values_of(entry, &["width", "height", "units", "canvas"])));
+    recent.truncate(RECENT_DOCUMENTS);
 }
 
 /// A saved value as JSON.
@@ -997,13 +999,15 @@ mod tests {
         assert_eq!(ui.recent_files, expected);
     }
 
-    /// The newest document size used again with another bleed is saved with that bleed, by one window and by two, and the
-    /// size is listed once.
+    /// The newest document size used again with another bleed is saved with that bleed, by one window and by two. The size
+    /// is listed once, and the other sizes of the full list stay.
     #[test]
     fn a_recent_document_size_is_saved_with_its_last_settings() {
         let used = |bleed: f64| {
             move |ui: &mut UiState| {
-                ui.engine_prefs = json!({"recentNewDocs": [{"name": "Size", "width": 10.0, "height": 20.0, "units": "Points", "bleed": bleed}]});
+                let bleeds = std::iter::once(bleed).chain(std::iter::repeat(0.5)).take(RECENT_DOCUMENTS);
+                let size = |(at, bleed): (usize, f64)| json!({"name": "Size", "width": 10 + at, "height": 20.0, "units": "Points", "bleed": bleed});
+                ui.engine_prefs = json!({"recentNewDocs": bleeds.enumerate().map(size).collect::<Vec<_>>()});
             }
         };
         let mut old = UiState::default();
@@ -1012,8 +1016,9 @@ mod tests {
         for (first, second, expected) in [(1.0, 2.0, 2.0), (2.0, 1.0, 2.0), (2.0, 3.0, 3.0)] {
             let dir = TempDir::new("settings-two-windows-size");
             let settings = saved_by_two(&dir, &start, &used(first), &used(second));
-            let recent = settings.ui.engine_prefs["recentNewDocs"].as_array().unwrap();
-            assert_eq!(recent.iter().map(|size| size["bleed"].as_f64()).collect::<Vec<_>>(), [Some(expected)], "{first} then {second}");
+            let mut listed = UiState::default();
+            used(expected)(&mut listed);
+            assert_eq!(settings.ui.engine_prefs["recentNewDocs"], listed.engine_prefs["recentNewDocs"], "{first} then {second}");
         }
     }
 
