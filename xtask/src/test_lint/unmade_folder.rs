@@ -20,7 +20,7 @@
 
 use std::cell::OnceCell;
 
-use super::flow::{Callable, Source, Span, arguments, binding, callables, path_start, plain_let, receiver, unborrowed};
+use super::flow::{Callable, Source, Span, arguments, binding, callables, path_start, plain_let, receiver, unborrowed, writes};
 use super::loops::constant;
 use super::{
     File, Hit, Rule, TestFn, block_close, calls_at, contains, is_assignment, is_ident, literals_in, norm, skip_ws, statement_end, unescape, words,
@@ -130,8 +130,8 @@ fn fresh_folders(file: &File, all: &OnceCell<Vec<Callable>>, t: &TestFn) -> Vec<
 }
 
 /// What tells the tag `m[from..to]` from one with another value: the text of a literal, also one that a local holds, the
-/// name of a constant, or a local with the last place that gives it a value. Another expression stands for itself as it
-/// is written. `None` for a local that something else changes.
+/// name of a constant, or a local with the last place that gives it a value or changes it. Another expression stands for
+/// itself as it is written. `None` for a name that nothing in the test binds.
 fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Option<String> {
     let m = &file.exec;
     let of_text = |(from, to): Span| literal(file, from, to).map(|text| format!("{text:?}"));
@@ -144,17 +144,18 @@ fn tag_of(file: &File, all: &OnceCell<Vec<Callable>>, (from, to): Span) -> Optio
         // With the spaces in a text.
         return Some(String::from_utf8_lossy(file.src[start..end].trim_ascii()).into_owned());
     }
-    let (at, source) = binding(m, all.get_or_init(|| callables(m)), &name, start)?;
-    match source {
-        Some(Source::Let(value)) => of_text(value).or_else(|| Some(format!("{name}@{at}"))),
-        None if plain_let(m, at).is_some() => {
-            let (_, value) = plain_let(m, at)?;
-            let given = words(m, name.as_bytes(), value.1, start).into_iter().rfind(|&at| is_assignment(m, skip_ws(m, at + name.len())))?;
-            let equals = skip_ws(m, given + name.len());
-            of_text((equals + 1, statement_end(m, equals))).or_else(|| Some(format!("{name}@{given}")))
+    let all = all.get_or_init(|| callables(m));
+    let (bound, source) = binding(m, all, &name, start)?;
+    let (at, value) = match (writes(m, all, &name, (bound, start)).last(), source) {
+        // `tag += "b"` and `(tag, n) = …` give a text that the code does not show.
+        (Some((at, equals)), _) => {
+            let is_plain = equals == skip_ws(m, at + name.len()) && is_assignment(m, equals);
+            (at, is_plain.then(|| (equals + 1, statement_end(m, equals))))
         }
-        _ => Some(format!("{name}@{at}")),
-    }
+        (None, Some(Source::Let(value))) => (bound, Some(value)),
+        _ => (bound, None),
+    };
+    value.and_then(of_text).or_else(|| Some(format!("{name}@{at}")))
 }
 
 /// The path that the call of `name` at `at` writes a file to.
@@ -346,6 +347,11 @@ mod tests {
             ("let mut tag = \"a\"; tag = \"b\";", "tag", "", "tag", 0),
             ("let mut tag = name(); tag = other();", "tag", "", "tag", 0),
             ("let mut tag = \"a\";", "tag", "tag = \"a\";", "tag", 0),
+            // Another local of the name gets a value between the two.
+            ("let mut tag = \"a\"; tag = \"b\";", "tag", "{ let mut tag = \"x\"; tag = \"y\"; }", "tag", 0),
+            ("let mut tag = String::from(\"a\"); tag += \"b\";", "&tag", "", "&tag", 0),
+            ("let mut tag = String::from(\"a\"); tag += \"b\";", "&tag", "tag += \"c\";", "&tag", 1),
+            ("let mut tag = \"a\"; (tag, _) = next();", "tag", "(tag, _) = next();", "tag", 1),
             ("let mut tag = \"a\"; tag = \"b\";", "tag", "tag = \"c\";", "tag", 1),
             ("let tag = \"a\";", "tag", "let tag = \"b\";", "tag", 1),
             ("let tag = name();", "tag", "let tag = name();", "tag", 1),

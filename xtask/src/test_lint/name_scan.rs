@@ -22,7 +22,7 @@
 
 use super::flow::{Span, arguments, receiver};
 use super::loops::{constant, goes_on, loops, shipped};
-use super::{File, Hit, Rule, calls_at, contains, find_all, is_ident, matching, norm, norm_words, statement_end, words};
+use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, matching, norm, norm_words, statement_end, words};
 
 pub(super) const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
 
@@ -107,8 +107,11 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
         let Some(close) = matching(steps.as_bytes(), open) else { break };
         let count = &steps[open + 1..close];
         // `.take(1).flat_map(|_| list.iter())` goes through the whole list again.
-        // `list.len()` takes one step.
-        let reads = |at: usize| ![".len()", ".is_empty()"].iter().any(|ask| steps[at + list.len()..].starts_with(ask));
+        // `list.len()` takes one step, but a range or a `take` up to it takes one for each entry.
+        let reads = |at: usize| {
+            let asked = &steps[at + list.len()..];
+            !asked.starts_with(".is_empty()") && (!asked.starts_with(".len()") || counts_turns(steps.as_bytes(), at))
+        };
         let again = || words(steps.as_bytes(), list.as_bytes(), close + 1, steps.len()).into_iter().any(reads);
         let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(") && !again();
         match step {
@@ -118,6 +121,28 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
         }
     }
     Some(list.to_owned())
+}
+
+/// Whether the value at `at`, in a closure of the chain `m`, tells how often something is done: it is in the end of a
+/// range (`0..list.len()`), or in the argument of `take` or `repeat_n`. A `take` of the chain itself only leaves out
+/// entries.
+fn counts_turns(m: &[u8], mut at: usize) -> bool {
+    while let Some(open) = enclosing_open(m, at).filter(|&open| m[open] == b'(') {
+        let own = |&i: &usize| enclosing_open(m, i) == Some(open);
+        let ends = |i: &usize| matches!(m[*i], b',' | b';' | b'|') || m[..=*i].ends_with(b"=>");
+        let from = (open + 1..at).rev().find(|i| ends(i) && own(i)).unwrap_or(open);
+        let in_closure = m[from] == b'|' || enclosing_open(m, open).is_some();
+        let head = &m[..open];
+        let word = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+        if in_closure && (matches!(&head[word..], b"take" | b"repeat_n") || (from..at).any(|i| m[i..at].starts_with(b"..") && own(&i))) {
+            return true;
+        }
+        if m[from] == b'|' {
+            return false;
+        }
+        at = open;
+    }
+    false
 }
 
 /// Whether the code in `span` compares the length of `list` with a limit: `list.len() < 64`,
@@ -177,6 +202,9 @@ mod tests {
             // The few entries lead back to the whole list.
             "for i in items {\n    if !sheet.rows.iter().take(1).filter(|_| sheet.rows.len() > 1).flat_map(|_| sheet.rows.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
             "for i in items {\n    if !sheet.rows.iter().take(1).flat_map(|_| sheet.rows.iter()).any(|r| r.name == i.name) {\n        sheet.rows.push(i.row());\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| 0..out.len()).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| (0..n.min(out.len() - 1)).rev()).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| kept.iter().take(out.len())).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // A name compared without its case, and a loop that empties another list.
             "let mut paper: Vec<(i64, Def)> = vec![];\nfor i in items.iter().filter(|i| i.shown) {\n    let Some(name) = i.label() else { continue };\n    if !paper.iter().any(|(_, l)| l.name.eq_ignore_ascii_case(name)) {\n        paper.push((i.at, Def { name: name.to_string() }));\n    }\n}",
             "for (name, size) in std::mem::take(&mut self.waiting) {\n    if !sheet.rows.iter().any(|r| r.name == name) {\n        sheet.rows.push(Row { name, size });\n    }\n}",
@@ -208,6 +236,8 @@ mod tests {
             "for i in items {\n    let rows = &mut i.rows;\n    if !rows.iter().any(|r| r.name == name) {\n        rows.push(row());\n    }\n}",
             "for i in items {\n    if !out.iter().rev().take(8).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).map(|o| (o, out.len())).any(|(o, _)| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).take(out.len()).zip(0..out.len()).any(|(o, _)| o.name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(8).filter(|o| (0..9).contains(&o.at) && o.at < out.len()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|_| !out.is_empty()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).flat_map(|o| layout.iter()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The list has a limit.

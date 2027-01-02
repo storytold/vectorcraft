@@ -63,14 +63,18 @@ fn skips_repeats(m: &[u8], at: usize, name: &str, scan: &Scan) -> bool {
 /// Whether the condition around the search from `from`, whose name ends at `end`, asks for the opposite of the search:
 /// `!list.contains(&item)`, `!(list.contains(&item) || full)` or `list.contains(&item) == false`. `None` when it compares
 /// the search with something else than `true` or `false`. The second value tells whether the condition can also hold
-/// whatever the search finds, as `!(list.contains(&item) && full)` does.
-fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
+/// whatever the search finds, as `!(list.contains(&item) && full)` does. An `&&` that is negated twice still needs both.
+pub(super) fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
     let mut last = matching(m, skip_turbofish(m, skip_ws(m, end)))?;
-    let (mut negated, mut loose) = (false, false);
+    let mut negated = false;
+    // Whether the search is negated as an operand of each `&&` around it.
+    let mut ands = vec![];
     // The part of the group from `from` that has the search.
     let mut inner = from;
     loop {
-        let before = negated;
+        if inner > from && is_in_and(m, (from, last), inner) {
+            ands.push(negated);
+        }
         let mut head = m[..from].trim_ascii_end();
         while let Some(before) = head.strip_suffix(b"!") {
             negated = !negated;
@@ -90,8 +94,9 @@ fn is_negated(m: &[u8], mut from: usize, end: usize) -> Option<(bool, bool)> {
             let word = value.len() - value.iter().rev().take_while(|&&c| is_ident(c)).count();
             negated ^= differs(head.ends_with(b"=="), &value[word..])?;
         }
-        loose |= negated != before && inner > from && is_in_and(m, (from, last), inner);
-        let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else { return Some((negated, loose)) };
+        let Some(group) = enclosing_open(m, from).filter(|&open| is_group(m, open)) else {
+            return Some((negated, ands.into_iter().any(|inside| inside != negated)));
+        };
         (inner, from, last) = (from, group, matching(m, group)?);
     }
 }
@@ -223,6 +228,15 @@ mod tests {
         }
     }
 
+    /// The closure after a `take` of a few entries goes through the whole list again.
+    #[test]
+    fn a_range_up_to_the_length_of_the_list_is_a_search_of_all_of_it() {
+        for (turns, count) in [("0..ids.len()", 1), ("0..ids.len().min(8)", 1), ("0..8", 0)] {
+            let condition = format!("!ids.iter().take(1).flat_map(|_| {turns}).any(|j| kept[j] == i.id)");
+            assert_eq!(lines_of(&PLAIN.replace("!ids.contains(&i.id)", &condition)).len(), count, "{turns}");
+        }
+    }
+
     #[test]
     fn a_comparison_with_true_or_false_keeps_or_turns_the_answer() {
         for (condition, count) in [
@@ -244,6 +258,9 @@ mod tests {
             ("!(ids.contains(&i.id) || i.hidden(a && b))", 1),
             ("!(force && full || ids.contains(&i.id))", 1),
             ("!(ids.contains(&i.id) || force && full)", 1),
+            // The `&&` is negated twice, and then once more.
+            ("!(!(!ids.contains(&i.id) && i.shown))", 1),
+            ("!(!(!(ids.contains(&i.id) && i.shown)))", 0),
             // The answer depends on another value.
             ("!(ids.contains(&i.id) == keep)", 0),
             ("keep != ids.contains(&i.id)", 0),

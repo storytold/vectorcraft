@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::Path;
 
-use super::flow::{path_before, type_path};
+use super::flow::{path_before, trait_end, type_path};
 use super::loops::is_word;
 use super::missing_param::{import_scope, imports_at, module_start};
 use super::shared_process::type_head;
@@ -237,6 +237,7 @@ fn import_of<'i>(imports: &'i [(usize, String)], name: &str) -> Option<&'i str> 
 /// `is_import` whether `path` is one of them.
 fn is_foreign(m: &[u8], imports: &[(usize, String)], path: &str, is_import: bool) -> bool {
     let first = path.trim_start_matches("::").split("::").next().unwrap_or_default();
+    let first = first.strip_prefix("r#").unwrap_or(first);
     let is_named = |(from, to): (usize, usize)| &m[from..to] == first.as_bytes();
     let is_module = || words(m, b"mod", 0, m.len()).into_iter().any(|at| is_named(plain_name(m, skip_ws(m, at + "mod".len()))));
     if matches!(first, "crate" | "self" | "super" | "Self") || first.starts_with("vectorcraft") || is_module() {
@@ -265,7 +266,7 @@ impl Names<'_> {
     fn has(&self, path: &str, at: usize) -> bool {
         let is_own = || {
             if path == self.name {
-                !is_given_away(self.m, self.imports, &self.given_away, at)
+                !is_given_away(self.m, self.imports, (self.name, &self.given_away), at)
             } else {
                 !is_foreign(self.m, self.imports, path, false)
             }
@@ -274,14 +275,32 @@ impl Names<'_> {
     }
 }
 
-/// Whether one of the `scopes` gives its name to the code at `at`. A module gets the names of the one around it only
-/// with a `*`, as in `use super::*;`.
-fn is_given_away(m: &[u8], imports: &[(usize, String)], scopes: &[Range<usize>], at: usize) -> bool {
-    let reaches = |scope: &Range<usize>| {
-        let start = module_start(m, at);
-        scope.start >= start || imports.iter().any(|(place, import)| import.ends_with("::*") && module_start(m, *place) == start)
-    };
-    scopes.iter().any(|scope| scope.contains(&at) && reaches(scope))
+/// Whether one of the `scopes`, which give `name` to another type, does so for the code at `at`.
+fn is_given_away(m: &[u8], imports: &[(usize, String)], (name, scopes): (&str, &[Range<usize>]), at: usize) -> bool {
+    scopes.iter().any(|scope| scope.contains(&at) && reaches(m, imports, (name, scope), at))
+}
+
+/// Whether the code at `at` gets `name` from the block or the module `scope` around it. A module gets the names of the
+/// one around it only with `use super::*;`. An import of the name itself in a block or a module between the two comes
+/// first.
+fn reaches(m: &[u8], imports: &[(usize, String)], (name, scope): (&str, &Range<usize>), at: usize) -> bool {
+    let start = module_start(m, at);
+    let in_sight = |place: usize| module_start(m, place) == start && import_scope(m, place).is_some_and(|block| block.contains(&at));
+    let is_nearer = |place: usize| import_scope(m, place).is_some_and(|block| block.start > scope.start);
+    let brings = |import: &str| import.strip_suffix(name).is_some_and(|path| path.ends_with("::"));
+    if imports.iter().any(|(place, import)| brings(import) && in_sight(*place) && is_nearer(*place)) {
+        return false;
+    }
+    if scope.start >= start {
+        return true;
+    }
+    imports.iter().any(|(place, import)| {
+        // How many modules out the names of `super::super::*` are.
+        let path = import.strip_prefix("self::").unwrap_or(import);
+        let Some(supers) = path.strip_suffix("::*").filter(|path| path.split("::").all(|part| part == "super")) else { return false };
+        let out = supers.split("::").try_fold(at, |inside, _| module_start(m, inside).checked_sub(1));
+        in_sight(*place) && out.is_some_and(|outside| reaches(m, imports, (name, scope), outside))
+    })
 }
 
 /// The names that `m` declares with `type`, each with its place and the path of its type without arguments. The
@@ -297,7 +316,7 @@ fn type_aliases(m: &[u8]) -> Vec<(usize, String, String)> {
             return None;
         }
         let ty = norm(&m[equals + 1..statement_end(m, equals)]);
-        let path = ty.split('<').next().unwrap_or_default().to_owned();
+        let path = ty.split('<').next().unwrap_or_default().replace("r#", "");
         Some((at, String::from_utf8_lossy(&m[from..to]).into_owned(), path))
     };
     words(m, b"type", 0, m.len()).into_iter().filter_map(alias).collect()
@@ -315,14 +334,15 @@ fn aliases(m: &[u8], imports: &[(usize, String)], name: &str, given_away: &[Rang
         let Some(alias) = renamed.filter(|alias| !matches!(*alias, "" | "_")) else { continue };
         // `use Shape as S;` names the type that the file already has.
         let path = import.rsplit_once("::").map(|(path, _)| path);
-        if path.map_or_else(|| !is_given_away(m, imports, given_away, *at), |path| !is_foreign(m, imports, &format!("{path}::{name}"), true)) {
+        if path.map_or_else(|| !is_given_away(m, imports, (name, given_away), *at), |path| !is_foreign(m, imports, &format!("{path}::{name}"), true))
+        {
             found.push((alias.to_owned(), *at));
         }
     }
     for (at, alias, path) in type_aliases(m) {
         declared.push(alias.clone());
         let is_here = || last_name(&path) == name && !is_foreign(m, imports, &path, false);
-        if if path == name { !is_given_away(m, imports, given_away, at) } else { is_here() } {
+        if if path == name { !is_given_away(m, imports, (name, given_away), at) } else { is_here() } {
             found.push((alias, at));
         }
     }
@@ -395,13 +415,14 @@ fn initializers(m: &[u8], name: &str) -> Vec<(usize, BTreeSet<String>)> {
     found
 }
 
-/// Whether the head that gives meaning to `Self` at `at` names the type. A path in the head of an `impl` leads to
-/// a type of the workspace.
+/// Whether the head that gives meaning to `Self` at `at` names the type. A path in the head of an `impl` without a trait
+/// leads to a type of the crate. A trait can also be for a type of another crate.
 fn self_type(m: &[u8], mut at: usize, names: &Names) -> bool {
     loop {
         if let Some((from, open)) = type_head(m, at) {
             let path = type_path(m, (from, open));
-            return names.has(&path, open) || path != names.name && last_name(&path) == names.name;
+            let is_own = || path != names.name && last_name(&path) == names.name && trait_end(m, (from, open)).is_none();
+            return names.has(&path, open) || is_own();
         }
         let Some(open) = enclosing_open(m, at) else { return false };
         at = open;
@@ -550,6 +571,16 @@ mod tests {
             "mod a { use other::Shape; }\nfn f() { Shape { w, h } }",
             "mod a { use other::Size as Shape; }\nfn f() { Shape { w, h } }",
             "type Shape = Other; mod a { use crate::shape::Shape; fn f() { Shape { w, h } } }",
+            // A module has the names of the one around it only with `super::*`, and its own import comes first.
+            "type Shape = Other; mod a { use std::fmt::*; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use crate::shape::Shape; use std::fmt::*; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use super::*; use crate::shape::Shape; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use super::*; fn f() { use crate::shape::Shape; Shape { w, h } } }",
+            "type Shape = Other; mod a { mod b { use super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; mod a { use crate::shape::Shape; mod b { use super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; fn f() { use crate::shape::Shape; Shape { w, h } }",
+            "impl CopyShape for crate::shape::Shape { fn copy(&self) -> Self { Self { w, h } } }",
+            "mod r#other; use r#other::Shape; let a = Shape { w, h };",
         ] {
             assert_eq!(fields(src, "Shape"), ["h w"], "{src}");
         }
@@ -572,6 +603,9 @@ mod tests {
             "mod other_helpers; let a = other::Shape { w, h };",
             "type Shape = Other; let a = Shape { w, h };",
             "type Shape = Other; mod a { use super::*; fn f() { Shape { w, h } } }",
+            "type Shape = Other; mod a { use super::*; mod b { use super::*; fn f() { Shape { w, h } } } }",
+            "type Shape = Other; mod a { mod b { use super::super::*; fn f() { Shape { w, h } } } }",
+            "use foreign::Shape; impl CopyShape for foreign::Shape { fn copy(&self) -> Self { Self { w, h } } }",
             "type Shape<T> = other::Shape<T>; let a = Shape { w, h };",
             "use other::Shape; impl Shape { fn f() -> Self { Self { w, h } } }",
         ] {
@@ -597,6 +631,8 @@ mod tests {
             "use crate::shape::Shape; use Shape as S; let a = S { w, h };",
             "use Shape as S; let a = S { w, h };",
             "type S = Shape; let a = S { w, h };",
+            "mod r#other; use r#other::Shape as S; let a = S { w, h };",
+            "mod r#other; type S = r#other::Shape; let a = S { w, h };",
             "type S<T> = crate::shape::Shape<T>; let a = S { w, h };",
         ] {
             assert_eq!(fields(src, "Shape"), ["h w"], "{src}");

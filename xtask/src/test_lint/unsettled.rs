@@ -22,7 +22,7 @@
 //! around it, and a call in it counts only when the closure runs: a closure with a name runs where its name is
 //! used, and the call that gets a closure without one runs it.
 
-use super::flow::{Callable, Span, callables, closure_around, is_declared, receiver, runs_before};
+use super::flow::{Callable, Span, callables, closure_around, is_declared, receiver, runs, runs_before};
 use super::loops::shipped;
 use super::{File, Hit, Rule, arm_end, calls_at, contains, is_assignment, let_pattern_end, matching, norm, skip_turbofish, skip_ws, words};
 
@@ -52,7 +52,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let Some(m) = shipped(file, module_cfgs) else { return vec![] };
     let m = m.as_slice();
     let calls = calls_at(m, 0, m.len()).into_iter().filter(|&(at, ..)| !is_declared(m, at)).collect();
-    let code = Code { m, all: callables(m), calls };
+    let code = Code { file, m, all: callables(m), calls };
     if looks {
         let note = "the new object takes other random shares than the one that had this appearance";
         code.looks().into_iter().map(|at| file.hit(at, Rule::UnsettledLook, "", note.to_owned())).collect()
@@ -64,6 +64,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 
 /// The code of a file, with its functions and calls.
 struct Code<'a> {
+    file: &'a File<'a>,
     m: &'a [u8],
     /// The functions, and the closures with a name.
     all: Vec<Callable>,
@@ -77,19 +78,27 @@ impl Code<'_> {
         self.all.iter().filter(|c| c.scope.is_none()).map(|c| c.body).filter(|&(from, to)| from < at && at < to).max()
     }
 
-    /// Whether `function` calls one of `names` before the given offset.
+    /// Whether `function` calls one of `names` before the code at the given offset runs.
     fn calls_one_of(&self, names: &[&str], function: Span, before: usize) -> bool {
-        let is_call = |at: usize, name: &str| at < before && names.contains(&name) && self.owner(at) == Some(function);
-        self.calls.iter().any(|(at, name, _)| is_call(*at, name) && runs_before(self.m, &self.all, *at, self.run_of(before, *at)))
+        let is_before = |at: usize| {
+            let run = self.run_of(before, at, &mut vec![]);
+            at < run && runs_before(self.m, &self.all, at, run)
+        };
+        self.calls.iter().any(|(at, name, _)| names.contains(&name.as_str()) && self.owner(*at) == Some(function) && is_before(*at))
     }
 
-    /// Where the code at `at` runs first after the code at `other`: the first use of the closure with a name around `at`
-    /// that does not hold `other`, or `at` itself.
-    fn run_of(&self, at: usize, other: usize) -> usize {
-        let Some((span, Some(own))) = closure_around(self.m, &self.all, at).filter(|(span, _)| other < span.0) else { return at };
-        let closure = &self.all[own];
-        let end = closure.scope.map_or(span.1, |scope| scope.1).max(span.1);
-        words(self.m, closure.name.as_bytes(), span.1, end).first().copied().unwrap_or(at)
+    /// Where the code at `at` runs first: where the closure around it that does not hold `other` runs, also through more
+    /// closures. It is `at` itself when no closure is around it or nothing runs the closure. `seen` has the closures
+    /// around the code that runs it.
+    fn run_of(&self, at: usize, other: usize, seen: &mut Vec<usize>) -> usize {
+        let around = closure_around(self.m, &self.all, at).filter(|(span, _)| !(span.0 <= other && other < span.1) && !seen.contains(&span.0));
+        let Some((span, own)) = around else { return at };
+        seen.push(span.0);
+        // The call that gets a closure without a name runs it.
+        let places = own.map_or_else(|| vec![span.0], |own| runs(self.file, &self.all, own));
+        let first = places.into_iter().map(|place| self.run_of(place, other, seen)).min();
+        seen.pop();
+        first.unwrap_or(at)
     }
 
     /// Where a new object gets the appearance of another one as it is.
@@ -240,7 +249,18 @@ mod tests {
         assert_ne!(inside, LOOK);
         assert_eq!(lines("unsettled-look", FLATTEN, &inside), [0; 0], "both are in one closure");
         // Each is in a closure of its own, and the order of the calls counts.
-        for (calls, found) in [("settle();\n    copy();", vec![]), ("copy();\n    settle();", vec![4]), ("copy();", vec![4])] {
+        for (calls, found) in [
+            ("settle();\n    copy();", vec![]),
+            ("copy();\n    settle();", vec![4]),
+            ("copy();", vec![4]),
+            // The call of a closure that calls the other one counts.
+            ("let outer = || copy();\n    settle();\n    outer();", vec![]),
+            ("let outer = || copy();\n    outer();\n    settle();", vec![4]),
+            ("let outer = || n.iter().for_each(|_| copy());\n    settle();\n    outer();", vec![]),
+            // A borrow that is dropped runs nothing.
+            ("let _ = &copy;\n    settle();\n    copy();", vec![]),
+            ("settle_own(n);\n    copy();", vec![]),
+        ] {
             let src = LOOK.replace(
                 "    g.appearance = n.appearance.clone();",
                 &format!("    let settle = || settle_own(n);\n    let copy = || g.appearance = n.appearance.clone();\n    {calls}"),

@@ -668,6 +668,8 @@ mod tests {
         for after in [
             "let field = whole(units, a, value).show(ui);",
             "whole(unit(\"px\"), a, value).show(ui);",
+            "whole((\"px\", scale), a, value).show(ui);",
+            "whole((\"px\",), a, value).show(ui);",
             "rows::whole::<u8>(&a, value)?.enabled(on).show(&mut *ui);",
             "Self::whole(units, a, value).show(ui);",
             "let field = Self::whole(units, a, value);\nfield.show(ui);",

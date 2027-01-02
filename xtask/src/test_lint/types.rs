@@ -236,6 +236,7 @@ fn item_end(m: &[u8], from: usize) -> usize {
     let mut at = after_visibility(m, after_attributes(m, from, m.len()));
     let first = &m[at..at + name_len(m, at)];
     let is_item = ITEMS.contains(&first);
+    let in_types = || is_item || is_typed(m, from);
     // Whether a value comes before `at`: after a `=`, except the one of a `type`, and in the guard of an arm.
     let mut is_value = false;
     while let Some(&c) = m.get(at) {
@@ -245,7 +246,7 @@ fn item_end(m: &[u8], from: usize) -> usize {
             b'{' => return matching(m, at).unwrap_or(m.len()),
             b'(' | b'[' => at = matching(m, at).unwrap_or(m.len()),
             b'=' => is_value |= first != b"type",
-            b'<' if opens_arguments(&m[from..at], is_value || !is_item && !words(m, b"if", from, at).is_empty()) => {
+            b'<' if opens_arguments(&m[from..at], is_value || !is_item && !words(m, b"if", from, at).is_empty(), &in_types) => {
                 at = angle_end(m, at);
                 continue;
             }
@@ -258,10 +259,25 @@ fn item_end(m: &[u8], from: usize) -> usize {
 
 /// Whether a `<` after `before` opens generic arguments (`Row<{ 4 }>`, `: <T as Kit>::Row`) and is no comparison
 /// (`a < b`) and no part of a shift. In a value, arguments come only after `::` or start a path, as `a<b` compares.
-fn opens_arguments(before: &[u8], is_value: bool) -> bool {
+/// `in_types` tells whether the code before its value can only be a type, where a space can come before the `<`.
+fn opens_arguments(before: &[u8], is_value: bool, in_types: &dyn Fn() -> bool) -> bool {
     let code = before.trim_ascii_end();
     let after_operand = code.last().is_some_and(|&c| name_byte(c) || matches!(c, b')' | b']' | b'?' | b'"' | b'\''));
-    !code.ends_with(b"<") && (!after_operand || !is_value && code.len() == before.len())
+    !code.ends_with(b"<") && (!after_operand || !is_value && (code.len() == before.len() || in_types()))
+}
+
+/// Whether the list around `at` has the fields of a struct or of a variant, or the parameters of a function.
+fn is_typed(m: &[u8], at: usize) -> bool {
+    let Some(open) = enclosing_open(m, at) else { return false };
+    let is_function = || {
+        let from = enclosing_open(m, open).unwrap_or(0);
+        words(m, b"fn", from, open).pop().is_some_and(|own| {
+            let (_, end) = plain_name(m, skip_ws(m, own + "fn".len()));
+            let next = skip_ws(m, end);
+            open == if m.get(next) == Some(&b'<') { skip_ws(m, angle_end(m, next)) } else { next }
+        })
+    };
+    is_function() || declared(m).iter().any(|&(_, fields)| fields == open)
 }
 
 /// Reads one type from left to right.
@@ -743,6 +759,13 @@ mod tests {
             ("fn kept() {\n    #[allow(dead_code)]\n    let a: Row<{ 4 }, u8> = made::<Row<{ 4 }>>(b, HERE);\n}\n", true),
             ("fn kept() {\n    match a {\n        #[allow(dead_code)]\n        Some(b) if b<c => 1,\n        HERE => 2,\n    }\n}\n", false),
             ("#[allow(dead_code)]\ntype Kept = Row<{ 4 }, HERE>;\n", true),
+            // A space or a comment before the arguments of a type.
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: Row <u8, HERE>,\n}\n", true),
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: Row/* four */<u8, HERE>,\n}\n", true),
+            ("struct Kept {\n    #[allow(dead_code)]\n    a: Row <u8, u8>,\n    HERE: u8,\n}\n", false),
+            ("enum Kept {\n    A {\n        #[allow(dead_code)]\n        b: Row <u8, HERE>,\n    },\n}\n", true),
+            ("fn kept<T>(#[allow(dead_code)] a: Row <u8, HERE>, b: u8) {}\n", true),
+            ("fn kept() -> Kept {\n    Kept {\n        #[allow(dead_code)]\n        a: b < c,\n        HERE: d > e,\n    }\n}\n", false),
         ] {
             let at = src.find("HERE").unwrap();
             assert_eq!(turned_off(&mask(src), DEAD_CODE, at), is_off, "{src}");

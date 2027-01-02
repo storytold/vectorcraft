@@ -12,11 +12,12 @@
 //! `if !cfg!(windows) { return … }`.
 
 use super::command_params::literal;
-use super::flow::{Source, Span, arguments, callables, receiver, source, unborrowed};
+use super::flow::{Source, Span, arguments, bare, callables, receiver, source, unborrowed};
 use super::loops::{checked_open, shipped};
+use super::types::{after_attributes, plain_name};
 use super::{
-    File, Hit, Rule, arm_end, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_at, name_byte, skip_turbofish,
-    skip_ws, split_args, statement_start, unescape, words,
+    File, Hit, Rule, arm_end, calls_at, cfg_expr_value, cfgs_at, contains, enclosing_open, find, matching, name_byte, skip_turbofish, skip_ws,
+    split_args, statement_start, unescape, words,
 };
 
 /// The methods that give the text of a path.
@@ -72,18 +73,18 @@ fn to_slashes(file: &File, args: &[Span]) -> bool {
 }
 
 /// The part of the value of a local that `rest`, the code after the name of the local, reads: the element of a
-/// tuple for `.1`, or what a struct gives its field for `.text`. It is the whole value for a method call, for
-/// an element of a value that is not written as a tuple, and for a field of a value without braces, as
-/// `Link::new(text)`. `None` is a field that the value does not show.
+/// tuple for `.1`, or what a struct gives its field for `.text`, also when the tuple or the struct is the value of a
+/// block. It is the whole value for a method call, for an element of a value that is not written as a tuple, and for a
+/// field of a value without braces, as `Link::new(text)`. `None` is a field that the value does not show.
 fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
     loop {
         let dot = skip_ws(m, rest.0);
         if dot >= rest.1 || m[dot] != b'.' {
             return Some(value);
         }
-        let (start, end) = name_at(m, dot + 1);
+        let (start, end) = plain_name(m, skip_ws(m, dot + 1));
         let name = &m[start..end];
-        let (from, to) = unborrowed(m, value);
+        let (from, to) = block_value(m, value);
         if let Some(index) = std::str::from_utf8(name).ok().and_then(|name| name.parse::<usize>().ok()) {
             if m.get(from) != Some(&b'(') || matching(m, from) != Some(to - 1) {
                 return Some(value);
@@ -93,7 +94,7 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
             return Some(value);
         } else {
             let Some(open) = m[from..to].iter().position(|&c| c == b'{').map(|open| from + open) else { return Some(value) };
-            if matching(m, open)? + 1 != to {
+            if matching(m, open)? + 1 != to || !is_struct_path(&m[from..open]) {
                 // The struct is in a branch, as in `if a { Link { text: … } } else { … }`.
                 let given = |at: usize| {
                     let colon = skip_ws(m, at + name.len());
@@ -102,13 +103,33 @@ fn part_of(m: &[u8], mut value: Span, mut rest: Span) -> Option<Span> {
                 return words(m, name, from, to).into_iter().filter_map(given).find(|&field| of_path(m, field));
             }
             value = split_args(m, open + 1, to - 1).into_iter().find_map(|(from, to)| {
-                let (start, end) = name_at(m, from);
+                let (start, end) = plain_name(m, after_attributes(m, from, to));
                 let colon = skip_ws(m, end);
                 (&m[start..end] == name && colon < to && m[colon] == b':').then_some((colon + 1, to))
             })?;
         }
         rest.0 = end;
     }
+}
+
+/// The expression that gives `value` its value: without the parentheses around it, and the last one of a plain block.
+fn block_value(m: &[u8], mut value: Span) -> Span {
+    loop {
+        let (from, to) = bare(m, value);
+        if from >= to || m[from] != b'{' || matching(m, from) != Some(to - 1) {
+            return (from, to);
+        }
+        let last = (from + 1..to - 1).rev().find(|&at| m[at] == b';' && enclosing_open(m, at) == Some(from));
+        value = (last.unwrap_or(from) + 1, to - 1);
+    }
+}
+
+/// Whether `head`, the code of an expression before its first `{`, names a struct: `kit::Link` or `Link::<u8>`, and not
+/// `unsafe`, `match kind` or nothing.
+fn is_struct_path(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
+    let in_path = |c: &u8| name_byte(*c) || matches!(c, b':' | b'#' | b'<' | b'>' | b',');
+    !matches!(head, b"" | b"async" | b"const" | b"loop" | b"unsafe") && head.iter().all(in_path)
 }
 
 /// Whether the expression asks for the text of a path, other than in the condition of an `if`.
@@ -234,6 +255,14 @@ mod tests {
             r#"    let pair = ("a", (dir.to_string_lossy(), 1)); pair.1.0.replace('\\', "/")"#,
             r#"    let link = Link { id: 1, text: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
             r#"    let link = if own { Link { text: name() } } else { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
+            r##"    let link = Link { r#type: dir.to_string_lossy() }; link.r#type.replace('\\', "/")"##,
+            r##"    let link = if own { Link { r#type: dir.to_string_lossy() } } else { none() }; link.r#type.replace('\\', "/")"##,
+            r#"    let link = kit::Link { id: 1, #[cfg(unix)] text: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
+            // The tuple or the struct is the value of a block.
+            r#"    let link = { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
+            r#"    let link = { let id = next(); (Link { id, text: dir.to_string_lossy() }) }; link.text.replace('\\', "/")"#,
+            r#"    let link = unsafe { Link { text: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
+            r#"    let pair = { ("a", dir.to_string_lossy()) }; pair.1.replace('\\', "/")"#,
             r#"    let link = Link::new(dir.to_string_lossy()); link.text.replace('\\', "/")"#,
             r#"    let parts = split(dir.to_string_lossy()); parts.1.replace('\\', "/")"#,
             r#"    let text = if let Some(text) = dir.to_str() { text } else { "" }; text.trim().replace('\\', "/")"#,
@@ -267,6 +296,8 @@ mod tests {
             r#"    dir.to_string_lossy().replace(r"\\", "/")"#,
             r#"    let pair = (dir.to_string_lossy(), r"a\b"); pair.1.replace('\\', "/")"#,
             r#"    let link = Link { text: r"a\b", dir: dir.to_string_lossy() }; link.text.replace('\\', "/")"#,
+            r#"    let link = { Link { text: r"a\b", dir: dir.to_string_lossy() } }; link.text.replace('\\', "/")"#,
+            r#"    let pair = { (dir.to_string_lossy(), r"a\b") }; pair.1.replace('\\', "/")"#,
             r#"    let link = if own { Link { text: a, dir: dir.to_string_lossy() } } else { none() }; link.text.replace('\\', "/")"#,
             r#"    let text = if dir.to_str().is_some() { r"a\b" } else { r"c\d" }; text.replace('\\', "/")"#,
             r#"    let text = match dir { d if d.to_str().is_some() => r"a\b", _ => r"c\d" }; text.replace('\\', "/")"#,

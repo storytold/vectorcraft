@@ -18,6 +18,7 @@
 
 use super::flow::{Callable, Source, Span, arguments, arm_arrow, binding, callables, holder, locals, plain_let, receiver, source, unnamed};
 use super::loops::{is_word, shipped};
+use super::types::after_attributes;
 use super::unknown_command::statement;
 use super::{File, Hit, Rule, calls_at, contains, enclosing_open, find, is_assignment, is_ident, matching, name_at, norm, skip_ws};
 
@@ -133,7 +134,7 @@ fn object_name(file: &File, m: &[u8], all: &[Callable], open: usize) -> Option<(
         before = m[..from].trim_ascii_end();
     }
     let place = before.strip_suffix(b"=")?.trim_ascii_end().len();
-    let start = statement(m, call);
+    let start = after_attributes(m, statement(m, call), m.len());
     if is_word(m, start, b"let") {
         return plain_let(m, start).map(|(name, _)| (name, Some(start)));
     }
@@ -321,6 +322,7 @@ mod tests {
             "let out = json!({\"warning\": warnings.join(\"; \"), \"warningDetails\": warnings});",
             "let mut r = json!({\"warning\": warnings.join(\"; \")});\nr[\"warningDetails\"] = json!(warnings);",
             "let mut out = json!({\"warningDetails\": warnings});\nout[\"warning\"] = json!(warnings.join(\"; \"));",
+            "#[allow(unused_mut)]\n#[cfg(unix)]\nlet mut out = json!({\"warningDetails\": warnings});\nout[\"warning\"] = json!(warnings.join(\"; \"));",
             concat!(
                 "let mut reply = serde_json::json!({\"warningDetails\": warnings});\n",
                 "reply[\"warning\"] = json!(warnings.join(\"; \"));\n",

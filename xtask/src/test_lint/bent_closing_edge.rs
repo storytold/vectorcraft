@@ -203,15 +203,28 @@ fn copies_closed(m: &[u8], all: &[Callable], at: usize) -> bool {
     closed && copies && named(b"anchors").is_none() && !base.is_some_and(|&(from, _)| straightens(m, all, at, from + "..".len()))
 }
 
+/// The first name of the expression from `from`: `s` of `(s.anchors[0])`, `(*s).anchors` and `(&mut s).anchors`.
+fn first_name(m: &[u8], from: usize) -> Span {
+    let mut at = from;
+    loop {
+        at += m[at..].iter().take_while(|&&c| c.is_ascii_whitespace() || b"(&*".contains(&c)).count();
+        let (start, end) = name_at(m, at);
+        if &m[start..end] != b"mut" {
+            return (start, end);
+        }
+        at = end;
+    }
+}
+
 /// Whether the block around the `SubPath` at `at` sets the handles of the subpath that it copies, which starts at
 /// `base`, or those of the copy.
 fn straightens(m: &[u8], all: &[Callable], at: usize, base: usize) -> bool {
     let Some((open, _)) = enclosing_block(m, at) else { return false };
     let block = (open + 1, matching(m, open).unwrap_or(m.len()));
     let copy = words(m, b"let", block.0, at).pop().and_then(|bound| plain_let(m, bound)).filter(|(_, value)| value.0 <= at && at < value.1);
-    let base = skip_ws(m, base);
-    let copied = String::from_utf8_lossy(&m[base..name_at(m, base).1]).into_owned();
-    let root = |at: usize| name_at(m, receiver(m, at).0);
+    let (from, to) = first_name(m, base);
+    let copied = String::from_utf8_lossy(&m[from..to]).into_owned();
+    let root = |at: usize| first_name(m, receiver(m, at).0);
     let is_either = |at: usize| {
         let (from, to) = root(at);
         m[from..to] == *copied.as_bytes() || copy.as_ref().is_some_and(|(copy, _)| m[from..to] == *copy.as_bytes())
@@ -296,12 +309,16 @@ mod tests {
         assert_eq!(lines(&both.replace("..s }", "..other.clone() }")), [2], "the handles of another subpath");
         for (last, found) in [
             ("s.anchors[n].h_out = s.anchors[n].p;", 0),
+            ("(s.anchors[n]).h_out = s.anchors[n].p;", 0),
+            ("(*s).anchors[n].h_out = s.anchors[n].p;", 0),
+            ("(&mut s).anchors[n].h_out = s.anchors[n].p;", 0),
             ("let last = &mut s.anchors[n]; last.h_out = last.p;", 0),
             ("for a in &mut s.anchors { a.h_out = a.p; }", 0),
             ("s.anchors.iter_mut().for_each(|a| a.h_out = a.p);", 0),
             ("s.anchors.pop();", 0),
             // The last handle of `s` still bends the edge.
             ("other.anchors[n].h_out = other.anchors[n].p;", 1),
+            ("(other.anchors[n]).h_out = other.anchors[n].p;", 1),
             ("if let Some(a) = other.anchors.last_mut() { a.h_out = a.p; }", 1),
             ("for a in &mut other.anchors { a.h_out = a.p; }", 1),
             ("other.anchors.pop();", 1),

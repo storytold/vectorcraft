@@ -21,7 +21,8 @@ use super::loops::shipped;
 use super::name_scopes::{self, Arm};
 use super::thread_spawn::ends_with_word;
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, literals_in, matching, name_at, skip_ws, split_args, words,
+    File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, literals_in, matching, name_at, qualified_path_end, skip_turbofish,
+    skip_ws, split_args, words,
 };
 
 /// The macros that put values into a text, with the place of that text among the arguments.
@@ -223,7 +224,8 @@ fn if_before(m: &[u8], at: usize) -> Option<(usize, Span)> {
 
 /// Finds the plural choice in the arms of the `match` at `at`. `arms` are those of all of `m`.
 fn match_choice(src: &[u8], m: &[u8], arms: &[Arm], at: usize) -> Option<Choice> {
-    let mut open = at + "match".len();
+    let from = at + "match".len();
+    let mut open = from;
     let close = loop {
         open = match m.get(open)? {
             b'{' => {
@@ -240,7 +242,8 @@ fn match_choice(src: &[u8], m: &[u8], arms: &[Arm], at: usize) -> Option<Choice>
             }
             b'(' | b'[' => matching(m, open)? + 1,
             b';' | b',' | b')' | b']' | b'}' => return None,
-            _ => open + 1,
+            // The commas of `value::<u8, usize>(n)` and `<N as Of<u8, u8>>::count(n)` end nothing.
+            _ => skip_turbofish(m, open).max(qualified_path_end(m, from, open)).max(open + 1),
         };
     };
     let mut arms = arms.iter().filter(|arm| arm.owner.is_some_and(|(owner, _)| owner == open)).peekable();
@@ -352,6 +355,9 @@ mod tests {
             r#"let s = |n: usize| (if n == 1 { "" } else { "s" }); format!("{n} page{} left out", s(n))"#,
             r#"format!("{n} {} left out", match { n } { 1 => "page", _ => "pages" })"#,
             r#"format!("{n} {} left out", match { n }.min(2) { 1 => "page", _ => "pages" })"#,
+            r#"format!("{n} {}", match value::<u8, usize>(n) { 1 => "page", _ => "pages" })"#,
+            r#"format!("{n} {}", match <N as Of<u8, u8>>::count(n) { 1 => "page", _ => "pages" })"#,
+            r#"format!("{n} {}", match n << 1 { 2 => "page", _ => "pages" })"#,
             r#"format!("{n} {}", match n as isize { 1 => { "page" } -1 => { "pages" } _ => { "other" } })"#,
             r#"let detail = if n == 1 { "The page was skipped" } else { "The pages were skipped" }; format!("{{Import}} {detail}")"#,
             r#"let pages = if n == 1 { "page" } else { "pages" }; format!("{n} {pages} left out")"#,

@@ -11,10 +11,12 @@
 //!   newer or later version, as in `(json!({"format": "presets", "version": 2}), "newer")`.
 //!
 //! It does not report a `TooNew` that the test makes to look at its message or to convert it, one that the test rules
-//! out with `assert_ne!` or `assert!(!matches!(…))`, version 1, or a number that the test calculates, such as
+//! out with `assert_ne!`, `assert!(!matches!(…))` or `assert!(matches!(…) == false)`, version 1, or a number that the test calculates, such as
 //! `VERSION + 1`.
 
-use super::flow::Span;
+use super::flow::{Span, path_start};
+use super::os_paths::is_group;
+use super::repeat_scan::is_negated;
 use super::{File, Hit, Rule, contains, enclosing_open, in_regions, is_assert_macro, is_ident, mask_parts, matching, skip_ws, split_args, words};
 
 /// The first number that no format is about to reach.
@@ -77,9 +79,7 @@ fn is_expected(m: &[u8], at: usize) -> bool {
         if is_macro {
             let name = String::from_utf8_lossy(name);
             // `assert!(!matches!(…))` and `assert_ne!` check that the reader does not refuse the version.
-            let asserted = before.trim_ascii_end().strip_suffix(b"!").and_then(|head| head.trim_ascii_end().strip_suffix(b"("));
-            let asserted = asserted.and_then(|head| head.trim_ascii_end().strip_suffix(b"!"));
-            if name.ends_with("_ne") || asserted.is_some_and(|head| head.ends_with(b"assert")) {
+            if name.ends_with("_ne") || is_ruled_out(m, path_start(m, before.len()), open) {
                 return false;
             }
             // The first operand of a `matches!` is the value, which the test can make itself.
@@ -96,6 +96,17 @@ fn is_expected(m: &[u8], at: usize) -> bool {
         inner = open;
     }
     false
+}
+
+/// Whether the macro from `from`, with its arguments at `open`, is in the condition of an `assert!` that holds when the
+/// macro gives `false`: `assert!(!matches!(…))` or `assert!(matches!(…) == false)`.
+fn is_ruled_out(m: &[u8], from: usize, open: usize) -> bool {
+    let mut around = enclosing_open(m, from);
+    while let Some(group) = around.filter(|&group| is_group(m, group)) {
+        around = enclosing_open(m, group);
+    }
+    let asserts = |open: usize| m[..open].trim_ascii_end().strip_suffix(b"!").is_some_and(|head| head.trim_ascii_end().ends_with(b"assert"));
+    around.is_some_and(asserts) && is_negated(m, from, open).is_some_and(|(negated, _)| negated)
 }
 
 /// The versions in the rows and calls whose text says that they are of a later version.
@@ -185,6 +196,9 @@ mod tests {
             "assert!(matches!(open(&bytes), Err(QuickLookError::Format(FormatError::TooNew(8)))), \"{bytes:?}\");",
             "assert_eq!(read(&bytes), Err(Error::TooNew(3)));",
             "if !matches!(read(&bytes), Err(Error::TooNew(3))) { panic!(\"version 3 opened\"); }",
+            // Two negations expect the error again.
+            "assert!(!matches!(read(&bytes), Err(Error::TooNew(3))) == false);",
+            "assert!(!(!matches!(read(&bytes), Err(Error::TooNew(3)))), \"version 3 opened\");",
             "let bad = [(json!({\"version\": 2 /* previously \"version\": 99 */}), \"newer\")];",
             "let bad = [(json!({\"version\": 2 /* the next one */, \"presets\": []}), \"newer\")];",
             "assert_eq!(read(r#\"{\"version\": 3}\"#).unwrap_err(), \"the action set file needs a later version of VectorCraft\");",
@@ -204,6 +218,8 @@ mod tests {
             "assert_ne!(read(&array(3)), Err(FormatError::TooNew(3)));",
             "assert!(!matches!(load(&array(3)), Err(FormatError::TooNew(3))));",
             "debug_assert!( ! matches!(load(&array(3)), Err(FormatError::TooNew(3))), \"an old file\");",
+            "assert!(matches!(load(&array(3)), Err(FormatError::TooNew(3))) == false);",
+            "assert!(!(matches!(load(&array(3)), Err(FormatError::TooNew(3)))));",
             // The test makes the error.
             "assert!(matches!(FormatError::from(craft::Error::TooNew(9)), FormatError::TooNew(9)));",
             "assert_eq!(FormatError::TooNew(9).to_string(), \"needs a newer app\");",

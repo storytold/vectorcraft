@@ -52,7 +52,17 @@ pub(super) fn needed(files: &[(String, String)], codes: &[Code], specs: &[Spec])
         if locals.iter().any(|(scope, name)| name == run && can_use(scope)) {
             return None;
         }
-        let visible: Vec<&str> = imports.iter().filter(|(scope, _)| can_use(scope)).map(|(_, path)| path.as_str()).collect();
+        let name = name_of(run)?;
+        let named = || imports.iter().filter(|(scope, path)| can_use(scope) && gives_name(path, name));
+        // An import in the block of a function hides the ones around it, and a function of the module.
+        let nearest = named().map(|(scope, _)| scope.start).max();
+        let visible: Vec<&str> = named().filter(|(scope, _)| Some(scope.start) == nearest).map(|(_, path)| path.as_str()).collect();
+        let run = match visible[..] {
+            _ if nearest <= Some(start) || name != run => run,
+            [path] => path,
+            // The name comes from two imports, as under a `cfg`.
+            _ => return None,
+        };
         let names: Vec<String> = modules.into_iter().map(|(_, name)| name).collect();
         let keys = of_run(&functions, &in_modules(&code.path, &names), run, &visible)?;
         (!keys.is_empty()).then(|| (spec.id.clone(), keys.clone()))
@@ -111,6 +121,12 @@ fn name_of(run: &str) -> Option<&str> {
     run.bytes().all(|c| is_ident(c) || c == b':').then(|| run.rsplit("::").next()).flatten()
 }
 
+/// Whether the import `path`, as [`imports_at`] gives it, brings in `name`, also in place of another name: `use a::b as
+/// name;`, which has no spaces there.
+fn gives_name(path: &str, name: &str) -> bool {
+    path.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with("::") || rest.ends_with("as"))
+}
+
 /// The paths that the `use`s of a file name, each with its [`import_scope`].
 fn scoped_imports(m: &[u8]) -> Vec<(Range<usize>, String)> {
     imports_at(m).filter_map(|(at, path)| Some((import_scope(m, at)?, path))).collect()
@@ -121,9 +137,9 @@ pub(super) fn import_scope(m: &[u8], at: usize) -> Option<Range<usize>> {
     enclosing_brace(m, at).map_or(Some(0..m.len()), |open| matching(m, open).map(|close| open + 1..close))
 }
 
-/// The offset and path of each leaf in the file's imports.
+/// The offset and path of each leaf in the file's imports, with raw names without their `r#`.
 pub(super) fn imports_at(m: &[u8]) -> impl Iterator<Item = (usize, String)> + '_ {
-    let tree = move |at: usize| norm(&m[at + "use".len()..statement_end(m, at)]);
+    let tree = move |at: usize| norm(&m[at + "use".len()..statement_end(m, at)]).replace("r#", "");
     words(m, b"use", 0, m.len()).into_iter().flat_map(move |at| use_leaves(&tree(at)).into_iter().map(move |path| (at, path)))
 }
 
@@ -452,6 +468,33 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         let (codes, specs) = specs(&files);
         let found = needed(&files, &codes, &specs);
         assert_eq!(found, HashMap::from([("b.make".to_owned(), BTreeSet::from(["y".to_owned()]))]));
+    }
+
+    /// An import in the function of a command hides the imports and the function of the file.
+    #[test]
+    fn the_import_of_the_innermost_block_counts() {
+        let handler = |key: &str| format!("pub fn create(s: &mut Session, p: &Value) -> Result<Value> {{\n    s.make(f64_req(p, {key:?}, C)?)\n}}\n");
+        for (outer, inner, key) in [
+            ("use super::a::create;\n", "use super::b::create;", Some("y")),
+            (handler("z").as_str(), "use super::b::create;", Some("y")),
+            ("use super::a::create;\n", "", Some("x")),
+            ("", "use super::b::create;", Some("y")),
+            // Nothing is known of a function under another name, or of two imports in one block.
+            ("use super::a::create;\n", "use super::b::make as create;", None),
+            ("", "#[cfg(unix)] use super::a::create; #[cfg(windows)] use super::b::create;", None),
+            (handler("z").as_str(), "#[cfg(unix)] use super::a::create; #[cfg(windows)] use super::b::create;", None),
+        ] {
+            let src = format!(
+                "{outer}pub fn specs() -> Vec<CommandSpec> {{\n    {inner}\n    vec![cmd!(\"b.make\", \"Make\", [], None, \"{{x?, y?, z?}}\", ok, create)]\n}}\n"
+            );
+            let files = [("chart", src.clone()), ("a", handler("x")), ("b", handler("y"))];
+            let files = files.map(|(name, src)| (format!("crates/engine/src/cmd/{name}.rs"), src));
+            let (codes, specs) = specs(&files);
+            assert_eq!(specs.len(), 1, "{src}");
+            let wanted: HashMap<String, BTreeSet<String>> =
+                key.into_iter().map(|key| ("b.make".to_owned(), BTreeSet::from([key.to_owned()]))).collect();
+            assert_eq!(needed(&files, &codes, &specs), wanted, "{src}");
+        }
     }
 
     /// A command in a module with a block uses the function of that module, and not the one of the file around it.

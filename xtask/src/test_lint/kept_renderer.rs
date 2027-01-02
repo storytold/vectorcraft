@@ -23,7 +23,7 @@ use super::flow::Span;
 use super::loops::shipped;
 use super::random_source::{in_scope, visible_import};
 use super::thread_spawn::{Import, builds, imports};
-use super::types::{declared, fields, name_len, type_at};
+use super::types::{declared, fields, name_len, plain_name, type_at};
 use super::{
     CfgSpan, File, Hit, Rule, angle_end, blank, cfg_spans_of, contains, enclosing_block, enclosing_open, generic_place, generic_span, matching,
     skip_ws, stringify_args, words,
@@ -103,8 +103,7 @@ fn own_types(m: &[u8]) -> BTreeMap<OwnName, Vec<Held>> {
     let mut lists: BTreeMap<OwnName, Span> = BTreeMap::new();
     for keyword in [&b"struct"[..], b"enum"] {
         for at in words(m, keyword, 0, m.len()) {
-            let from = skip_ws(m, at + keyword.len());
-            let end = from + name_len(m, from);
+            let (from, end) = plain_name(m, skip_ws(m, at + keyword.len()));
             if let Some(list) = generic_span(m, end, m.len()) {
                 lists.insert((String::from_utf8_lossy(&m[from..end]).into_owned(), around(at)), list);
             }
@@ -123,8 +122,7 @@ fn own_types(m: &[u8]) -> BTreeMap<OwnName, Vec<Held>> {
         own.entry(name).or_default().extend(held.iter().map(|field| Held { ty: (field.ty.at, field.ty.end), generics }));
     }
     for at in words(m, b"type", 0, m.len()) {
-        let from = skip_ws(m, at + "type".len());
-        let end = from + name_len(m, from);
+        let (from, end) = plain_name(m, skip_ws(m, at + "type".len()));
         let mut next = skip_ws(m, end);
         if m.get(next) == Some(&b'<') {
             next = skip_ws(m, angle_end(m, next));
@@ -345,6 +343,10 @@ mod tests {
             "struct Cache<'a, const N: usize, Renderer: Draw>(&'a [Renderer; N]);",
             "enum Cache<Renderer> { None, Some(Box<Renderer>) }",
             "type Cache<Renderer> = RefCell<Option<Renderer>>;",
+            // A raw name.
+            "struct r#Cache<Renderer>(Renderer);",
+            "enum r#Cache<Renderer> { None, Some(Box<Renderer>) }",
+            "type r#Cache<Renderer> = RefCell<Option<Renderer>>;",
         ] {
             for (argument, found) in [("u8", vec![]), ("Renderer", vec![3])] {
                 let src = format!("use vectorcraft_render::Renderer;\n{declared}\nstatic A: Cache<{argument}> = make();\n");

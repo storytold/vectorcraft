@@ -109,10 +109,11 @@ pub(super) fn unborrowed(m: &[u8], (from, to): Span) -> Span {
     (from, from + m[from..to].trim_ascii_end().len())
 }
 
-/// The expression without the `&` in front of it and the parentheses around it.
+/// The expression without the `&` in front of it and the parentheses around it. A tuple keeps its parentheses.
 pub(super) fn bare(m: &[u8], span: Span) -> Span {
     let (mut from, mut to) = unborrowed(m, span);
-    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) {
+    let groups = |(from, to): Span| split_args(m, from, to).len() == 1 && !m[from..to].trim_ascii_end().ends_with(b",");
+    while from < to && m[from] == b'(' && matching(m, from) == Some(to - 1) && groups((from + 1, to - 1)) {
         (from, to) = unborrowed(m, (from + 1, to - 1));
     }
     (from, to)
@@ -735,22 +736,26 @@ pub(super) fn source(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opti
 /// nothing in the function binds it.
 pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Option<(usize, Option<Source>)> {
     let (from, first) = binder(m, all, name, pos)?;
-    let again = || {
-        words(m, name.as_bytes(), from, pos).into_iter().any(|at| {
-            let equals = skip_ws(m, at + name.len());
-            let head = m[..at].trim_ascii_end();
-            // `last *= 2` too.
-            let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
-            // At the start of a statement, or as the whole body of a `match` arm or a closure.
-            let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}' | b'|'));
-            let plain = (gets && starts).then_some(equals);
-            let value = plain.or_else(|| destructured(m, (at, at + name.len()))).filter(|&equals| equals < pos);
-            // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`, and in
-            // `let id = { id = "b"; "c" };` it goes to an older `id`.
-            value.is_some() && binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos)
-        })
-    };
-    Some((from, first.filter(|_| !again())))
+    Some((from, first.filter(|_| writes(m, all, name, (from, pos)).next().is_none())))
+}
+
+/// The assignments before `pos` that change the local `name` which is bound at `from`, as [`binding`] gives it: where
+/// each names the local, and its operator. In a pattern (`(id, other) = …`) the operator comes after the pattern.
+pub(super) fn writes<'a>(m: &'a [u8], all: &'a [Callable], name: &'a str, (from, pos): Span) -> impl Iterator<Item = Span> + 'a {
+    words(m, name.as_bytes(), from, pos).into_iter().filter_map(move |at| {
+        let equals = skip_ws(m, at + name.len());
+        let head = m[..at].trim_ascii_end();
+        // `last *= 2` too.
+        let gets = is_assignment(m, equals) || COMPOUND.iter().any(|op| m[equals..].starts_with(op.as_bytes()));
+        // At the start of a statement, or as the whole body of a `match` arm or a closure.
+        let starts = head.ends_with(b"=>") || head.last().is_some_and(|c| matches!(c, b';' | b'{' | b'}' | b'|'));
+        let plain = (gets && starts).then_some(equals);
+        let equals = plain.or_else(|| destructured(m, (at, at + name.len()))).filter(|&equals| equals < pos)?;
+        // `Some(mut id) => id = "b"` gives a value to the `id` of the arm, not to the one around the `match`, and in
+        // `let id = { id = "b"; "c" };` it goes to an older `id`.
+        let is_own = binder(m, all, name, at).is_some_and(|(own, _)| own == from) && changes(m, all, at, pos);
+        is_own.then_some((at, equals))
+    })
 }
 
 /// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.

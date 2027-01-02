@@ -43,6 +43,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::flow::path_start;
 use super::thread_spawn::ends_with_word;
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
@@ -1268,10 +1269,14 @@ fn written_depth(m: &[u8], at: usize, depth: usize) -> Option<Option<usize>> {
 
 /// Whether a local name hides the helper at this call.
 fn declares(m: &[u8], caller: &TestFn, name: &str, call: usize) -> bool {
+    parameter_binding(m, caller, name.as_bytes()) || declares_in(m, (caller.open, caller.close), name, call)
+}
+
+/// Whether the code in `m[from..to]` gives `name` to a local or to a function of a block that the call at `call` sees.
+pub(super) fn declares_in(m: &[u8], (from, to): Span, name: &str, call: usize) -> bool {
     let name = name.as_bytes();
-    parameter_binding(m, caller, name)
-        || bound_at(&m[caller.open..caller.close], name, call - caller.open)
-        || words(m, b"fn", caller.open, caller.close).into_iter().any(|at| {
+    bound_at(&m[from..to], name, call - from)
+        || words(m, b"fn", from, to).into_iter().any(|at| {
             item_at(m, at).is_some_and(|(found, _, _, _)| found == name)
                 && enclosing_brace(m, at).is_some_and(|open| open < call && matching(m, open).is_some_and(|close| call < close))
         })
@@ -1313,45 +1318,55 @@ pub(super) fn starts_itself(file: &File, t: &TestFn, span: Span) -> Option<bool>
 /// on when it names `t` too, or when the crate's helper takes each started process for its own.
 fn all_start(file: &File, t: &TestFn, mut guards: Vec<usize>) -> bool {
     guards.sort_unstable();
-    if guards.len() > 1 && any_process_goes_on(file) {
-        guards.truncate(1);
-    }
+    // Each later guard keeps a process back by what its own helper does.
+    let first = guards.first().copied();
+    guards.retain(|&guard| Some(guard) == first || !any_process_goes_on(file, guard, GUARDS.len()));
     guards.into_iter().all(|guard| guarded_test(file, guard).is_none_or(|path| names_test(file, &path, t)))
 }
 
-/// Whether the `in_own_process` of the file lets each started process go on, whatever test it was started for. One that
-/// the file declares does so when it only reads whether the variable of a started process is there, and compares it with
-/// nothing. The one that the engine crates share is like that, and those of the other crates compare the variable with the
-/// name of the test.
-fn any_process_goes_on(file: &File) -> bool {
+/// Whether the helper that the call of one of [`GUARDS`] at `guard` runs lets each started process go on, whatever test
+/// it was started for. One that the file declares does so when it only reads whether the variable of a started process is
+/// there, and compares it with nothing. It can also leave that to another helper of the file, through at most `steps`
+/// calls. The helper that the engine crates share is like that, and those of the other crates compare the variable with
+/// the name of the test.
+fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
     let m = &file.m;
-    let mut compared = vec![];
-    for name in GUARDS {
-        for at in words(m, name, 0, m.len()).into_iter().filter(|&at| ends_with_word(m[..at].trim_ascii_end(), "fn")) {
-            let Some(params) = matching(m, skip_ws(m, at + name.len())) else { continue };
-            let Some(open) = m[params..].iter().position(|&c| c == b'{').map(|brace| params + brace) else { continue };
-            let Some(close) = matching(m, open) else { continue };
-            // The condition or the `let` around a place.
-            let ends = |c: &u8| matches!(c, b'{' | b'}' | b';');
-            let around = |at: usize| {
-                let from = m[..at].iter().rposition(ends).map_or(0, |end| end + 1);
-                (from, m[at..].iter().position(ends).map_or(close, |end| at + end))
-            };
-            let compares = |(from, to): Span| contains(&m[from..to], b"==");
-            compared.extend([&b"var"[..], b"var_os"].into_iter().flat_map(|read| words(m, read, open + 1, close)).map(|read| {
-                let statement = around(read);
-                // The names that a `let` gives the value, which a later condition can compare.
-                let binding = words(m, b"let", statement.0, read).first().map(|&at| {
-                    let equals = m[at..read].iter().position(|&c| c == b'=').map_or(read, |equals| at + equals);
-                    String::from_utf8_lossy(&m[at + 3..equals])
-                });
-                let kept: Vec<String> = binding.map(|pattern| pattern_names(&pattern).collect()).unwrap_or_default();
-                let mut later = kept.iter().flat_map(|name| words(m, name.as_bytes(), statement.1, close));
-                compares(statement) || later.any(|at| compares(around(at)))
-            }));
+    let end = guard + m[guard..].iter().take_while(|&&c| is_ident(c)).count();
+    let name = String::from_utf8_lossy(&m[guard..end]);
+    // The modules and imports of the file lead to the helper. One of the same name in another module is not read.
+    let scope = Scope::of_functions(file, &name);
+    let led = scope.leads_to(file, &norm(&m[path_start(m, guard)..end]), guard);
+    let named = words(m, name.as_bytes(), 0, m.len()).into_iter().filter(|&at| ends_with_word(m[..at].trim_ascii_end(), "fn"));
+    let helpers = named.filter(|&at| type_head(m, at).is_none() && led.as_ref() == Some(&scope.declared(file, &name, at)));
+    let mut goes_on = vec![];
+    for at in helpers {
+        let Some(params) = matching(m, skip_ws(m, at + name.len())) else { continue };
+        let Some(open) = m[params..].iter().position(|&c| c == b'{').map(|brace| params + brace) else { continue };
+        let Some(close) = matching(m, open) else { continue };
+        // The condition or the `let` around a place.
+        let ends = |c: &u8| matches!(c, b'{' | b'}' | b';');
+        let around = |at: usize| {
+            let from = m[..at].iter().rposition(ends).map_or(0, |end| end + 1);
+            (from, m[at..].iter().position(ends).map_or(close, |end| at + end))
+        };
+        let compares = |(from, to): Span| contains(&m[from..to], b"==");
+        goes_on.extend([&b"var"[..], b"var_os"].into_iter().flat_map(|read| words(m, read, open + 1, close)).map(|read| {
+            let statement = around(read);
+            // The names that a `let` gives the value, which a later condition can compare.
+            let binding = words(m, b"let", statement.0, read).first().map(|&at| {
+                let equals = m[at..read].iter().position(|&c| c == b'=').map_or(read, |equals| at + equals);
+                String::from_utf8_lossy(&m[at + 3..equals])
+            });
+            let kept: Vec<String> = binding.map(|pattern| pattern_names(&pattern).collect()).unwrap_or_default();
+            let mut later = kept.iter().flat_map(|name| words(m, name.as_bytes(), statement.1, close));
+            !compares(statement) && !later.any(|at| compares(around(at)))
+        }));
+        if let Some(steps) = steps.checked_sub(1) {
+            let calls = GUARDS.iter().flat_map(|name| words(m, name, open + 1, close));
+            goes_on.extend(calls.map(|call| any_process_goes_on(file, call, steps)));
         }
     }
-    if compared.is_empty() { file.path.starts_with("crates/engine") } else { !compared.contains(&true) }
+    if goes_on.is_empty() { file.path.starts_with("crates/engine") } else { !goes_on.contains(&false) }
 }
 
 /// What a guard for another test does.
@@ -2085,6 +2100,34 @@ mod tests {
             let helper =
                 format!("fn in_own_process(name: &str) -> bool {{\n    {read}\n    assert!(start(name).code() == Some(0));\n    false\n}}\n");
             let src = format!("{helper}#[test]\nfn one() {{\n{one}{two}    cms::set_active(profile());\n}}\n");
+            for path in ["crates/engine/src/tests.rs", "crates/ui-egui/src/tests.rs"] {
+                assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {read}");
+            }
+        }
+    }
+
+    /// A helper of the same name in another module does not decide for a guard.
+    #[test]
+    fn a_guard_counts_by_the_helper_that_it_calls() {
+        let helper = |name: &str, body: &str| format!("fn {name}(name: &str) -> bool {{\n    {body}\n}}\n");
+        let any = "std::env::var_os(CHILD).is_some()";
+        let same = "std::env::var_os(CHILD).is_some_and(|v| v == name)";
+        let guard = |path: &str, name: &str| format!("    if !{path}(\"tests::{name}\") {{ return; }}\n");
+        let one = guard("in_own_process", "one");
+        for (own, other, second, count) in [
+            (any, same, "in_own_process", 0),
+            (same, any, "in_own_process", 1),
+            (any, same, "other::in_own_process", 1),
+            (same, any, "other::in_own_process", 0),
+        ] {
+            let helpers = format!("{}mod other {{\npub {}}}\n", helper("in_own_process", own), helper("in_own_process", other));
+            let src = format!("{helpers}#[test]\nfn one() {{\n{one}{}    cms::set_active(profile());\n}}\n", guard(second, "two"));
+            assert_eq!(found("crates/engine/src/tests.rs", &src, "shared-color").len(), count, "{second}: {src}");
+        }
+        // A helper that calls the other one does what that one does.
+        for (read, count) in [(any, 0), (same, 1)] {
+            let helpers = helper("in_own_process", "in_own_process_without_env(name)") + &helper("in_own_process_without_env", read);
+            let src = format!("{helpers}#[test]\nfn one() {{\n{one}{}    cms::set_active(profile());\n}}\n", guard("in_own_process", "two"));
             for path in ["crates/engine/src/tests.rs", "crates/ui-egui/src/tests.rs"] {
                 assert_eq!(found(path, &src, "shared-color").len(), count, "{path}: {read}");
             }

@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use super::document_date::{Code, Source, Span};
 use super::flow::{arguments, receiver};
 use super::reach::param_spans;
+use super::shared_process::declares_in;
 use super::thread_spawn::ends_with_word;
 use super::{
     File, Hit, Rule, calls_at, contains, enclosing_open, is_assignment, is_ident, let_binding, macro_calls, matching, norm, norm_words, skip_ws,
@@ -258,7 +259,9 @@ impl Runs<'_, '_> {
             let name = parameter(m, code, method, index)?;
             // `setup::run()` is another function than the parameter `run`.
             let is_bare = |at: usize| !m[..at].trim_ascii_end().ends_with(b"::");
-            calls.iter().position(|((at, called, method), _)| !method && *called == name && is_bare(*at))
+            // A local or a function of a block can have the name too.
+            let is_parameter = |at: usize| is_bare(at) && !declares_in(m, code.body, &name, at);
+            calls.iter().position(|((at, called, method), _)| !method && *called == name && is_parameter(*at))
         };
         match part {
             Part::Before(index) => self.of(&calls[..calls_back(index).unwrap_or(calls.len())]),
@@ -494,6 +497,12 @@ mod tests {
         let body = "    with_app(|app| assert_eq!(tick(app), Duration::MAX));";
         let other = format!("\nfn with_app(run: impl Fn(&mut App)) {{\n    setup::run();\n{wait}    run(&mut app());\n}}\n");
         assert_eq!(hits(&(with_tick(body) + &other)), [], "a function of the same name in a module");
+        for shadow in ["let run = || {};", "fn run() {}"] {
+            let shadowed = format!(
+                "\nfn with_app(run: impl Fn(&mut App)) {{\n    {{\n        {shadow}\n        run();\n    }}\n{wait}    run(&mut app());\n}}\n"
+            );
+            assert_eq!(hits(&(with_tick(body) + &shadowed)), [], "{shadow}");
+        }
         // A wait after the closure, in a function or a method, comes too late for the frame in it.
         let late = format!("\nfn with_app(mut run: impl FnMut(&mut App)) {{\n    run(&mut app());\n{wait}}}\n");
         assert_eq!(hits(&(with_tick(body) + &late)).len(), 1);
