@@ -43,6 +43,7 @@
 //! - `wait: true` on `app.save` and `app.export`: the file is written before the reply, even with
 //!   Background Save or Background Export on. A `wait` other than true, false or null is refused
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use vectorcraft_ui_dialogs::control::leave_out_unreadable_step;
 use vectorcraft_ui_dialogs::control::{
@@ -494,8 +495,9 @@ impl Hiding {
 
     /// Adds the hidden ids of `pairs` that this one does not hold, each with the id shown.
     fn add_hidden(&mut self, pairs: Vec<(String, String)>) {
+        let mut held: HashSet<String> = self.hidden.iter().map(|(id, _)| id.clone()).collect();
         for pair in pairs {
-            if !self.hidden.iter().any(|(id, _)| *id == pair.0) {
+            if held.insert(pair.0.clone()) {
                 self.hidden.push(pair);
             }
         }
@@ -517,8 +519,9 @@ impl Hiding {
                 shown.clone_from(&pairs[at].1);
             }
         }
+        let mut held: HashSet<String> = self.sent.iter().map(|(id, _)| id.clone()).collect();
         for pair in pairs {
-            if !self.sent.iter().any(|(id, _)| *id == pair.0) {
+            if held.insert(pair.0.clone()) {
                 self.sent.push(pair);
             }
         }
@@ -527,12 +530,13 @@ impl Hiding {
     /// Adds the linked files of `pairs`, each a relative path as a hidden id with the id shown. A hidden id this one
     /// holds for the same relative path, compared as [`path_key`] reads it, is shown as the linked file is.
     fn set_hidden_links(&mut self, pairs: Vec<(String, String)>, fold: bool) {
+        let mut held: HashSet<(String, String)> = self.links.iter().cloned().collect();
         for pair in pairs {
             let link = path_key(&pair.0, fold);
             for (_, shown) in self.hidden.iter_mut().filter(|(id, _)| path_key(id, fold) == link) {
                 shown.clone_from(&pair.1);
             }
-            if !self.links.contains(&pair) {
+            if held.insert(pair.clone()) {
                 self.links.push(pair);
             }
         }
@@ -570,8 +574,9 @@ struct SentPaths {
 fn sent_paths(v: &Value, out: &mut Vec<(String, String)>) {
     let mut found = SentPaths::default();
     collect_sent_paths(v, ParamsPlace::top(None), Names::Text, SentLinks::default(), &mut found);
+    let mut listed: HashSet<(String, String)> = out.iter().cloned().collect();
     for pair in found.paths.into_iter().chain(found.links) {
-        if !out.contains(&pair) {
+        if listed.insert(pair.clone()) {
             out.push(pair);
         }
     }
@@ -803,6 +808,7 @@ fn text_pairs(ids: &[(String, String)], links: &[(String, String)]) -> Vec<(Stri
         q[1..q.len() - 1].to_string()
     };
     let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut listed: HashSet<String> = HashSet::new();
     let from_working_folder = ids.iter().map(|id| (id, true));
     for ((id, shown), in_working_folder) in from_working_folder.chain(links.iter().map(|link| (link, false))) {
         let path = &id["loaded/".len()..];
@@ -819,7 +825,7 @@ fn text_pairs(ids: &[(String, String)], links: &[(String, String)]) -> Vec<(Stri
             let plain = spellings.into_iter().map(|p| (p, name.to_string()));
             for (path, name) in plain.chain(debug) {
                 for (from, to) in [(format!("loaded/{path}"), format!("loaded/{name}")), (path, name)] {
-                    if !pairs.iter().any(|(f, _)| *f == from) {
+                    if listed.insert(from.clone()) {
                         pairs.push((from, to));
                     }
                 }
