@@ -162,7 +162,7 @@ pub(crate) fn joins(script: Script) -> bool {
 /// Is `script` one a Standard composer leaves unshaped: Indic (conjuncts, half forms, marks placed
 /// by the font's layout tables), the joining scripts ([`joins`]: Arabic, Syriac, N'Ko, Mongolian…)
 /// and Hebrew?
-fn is_complex_script(script: Script) -> bool {
+pub(crate) fn is_complex_script(script: Script) -> bool {
     joins(script)
         || matches!(
             script,

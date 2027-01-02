@@ -618,7 +618,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - color fonts: CPAL palette variables, some bitmap glyph types, and color glyphs in ruby;
 
-- Middle Eastern type: the split caret is not shown at warichu boundaries, `.ai` and EPS files keep the Single-line and Every-line Composers but not the Standard ones (#15812), PDF files carry no composer choice, and none of these files carry diacritic positions
+- Middle Eastern type: the split caret is not shown at warichu boundaries, PDF files carry no composer choice, and `.ai`, EPS and PDF files carry no diacritic positions
 
 <a id="parity-area-type-core-basis"></a>
 
@@ -632,7 +632,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Optical Margin Alignment is done for point and area type and type on a path, right-to-left paragraphs included;
 
-- the Middle Eastern & South Asian and Standard composers are done per paragraph (#4935), and `.ai` and EPS files keep the Single-line or Every-line choice (#15812);
+- the Middle Eastern & South Asian and Standard composers are done per paragraph (#4935), and `.ai` and EPS files keep the Single-line and Every-line ones of both forms (#15812);
 
 - the split caret where left-to-right and right-to-left text meet is done (#13321), on type on a path too (#15946);
 

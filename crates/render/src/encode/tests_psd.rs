@@ -665,8 +665,8 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     b.add(tabbed);
     let leading = type_node(&mut b, (40.0, 10.0), "Auto", |t| t.para.justification.auto_leading = 150.0);
     b.add(leading);
-    let standard = type_node(&mut b, (40.0, 20.0), "Std", |t| t.para.composer = vectorcraft_doc::Composer::StandardEveryLine);
-    b.add(standard);
+    let balanced = type_node(&mut b, (40.0, 20.0), "Std", |t| t.para.composer = vectorcraft_doc::Composer::StandardBalanced);
+    b.add(balanced);
     // Hebrew: right to left from its first strong character, so Auto alignment is right. In an
     // installed font that covers it when there is one; otherwise its font lacks it.
     let hebrew_face = vectorcraft_text::FontDb::global().face_covering('ש');
@@ -749,6 +749,35 @@ fn a_letter_with_a_mark_is_a_type_layer_when_its_font_has_the_composed_letter() 
     }
 }
 
+/// Type in a Standard composer is a type layer when that composer sets all its characters as the Middle
+/// Eastern & South Asian ones do. With a character of a script it leaves unshaped, the type stays pixels.
+#[test]
+fn standard_composer_type_is_a_type_layer_without_complex_scripts() {
+    use vectorcraft_doc::Composer;
+    use vectorcraft_text::test_fonts::{MATRA_FAMILY, matra_font};
+
+    // It has the Devanagari letter Ka.
+    vectorcraft_text::FontDb::global().add_font(matra_font().expect("the test font builds"));
+    for (text, composer, editable) in [
+        ("Ab", Composer::StandardSingleLine, true),
+        ("Ab", Composer::StandardEveryLine, true),
+        ("Ab", Composer::StandardBalanced, false),
+        ("क", Composer::EveryLine, true),
+        ("क", Composer::StandardEveryLine, false),
+    ] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), text, |t| {
+            if text == "क" {
+                (t.runs[0].style.font_family, t.runs[0].style.font_style) = (MATRA_FAMILY.into(), "Regular".into());
+            }
+            t.para.composer = composer;
+        });
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{text:?} in {composer:?}");
+    }
+}
+
 /// A run without text draws nothing, so its font need not be available.
 #[test]
 fn an_empty_run_in_a_missing_font_does_not_keep_type_from_a_type_layer() {
@@ -789,6 +818,24 @@ fn vertical_type_and_maximum_editability() {
     assert_eq!(item(&t.text, "Ornt"), &Item::Enum("Ornt".into(), "Vrtc".into()));
     let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
     assert!(engine.windows(19).any(|w| w == b"/WritingDirection 2"), "vertical writing");
+}
+
+/// Type whose file draws its letters apart where the font could join them has ligatures off in its type
+/// layer, in the text's style run and in the normal style. Other type leaves them as they are by default.
+#[test]
+fn type_drawn_without_ligatures_has_them_off_in_its_type_layer() {
+    for (separate, count) in [(true, 2), (false, 0)] {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (10.0, 30.0), "office", |t| t.keep_source_spacing(None, separate));
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        let p = parse(&file);
+        let record = p.records.iter().find(|r| r.type_tool.is_some()).expect("a type layer");
+        let t = type_tool(record.type_tool.as_deref().unwrap());
+        let Item::Raw(engine) = item(&t.text, "EngineData") else { panic!("EngineData") };
+        let needle = b"/Ligatures false";
+        assert_eq!(engine.windows(needle.len()).filter(|w| *w == needle).count(), count, "separate letters: {separate}");
+    }
 }
 
 #[test]
