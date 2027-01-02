@@ -2665,7 +2665,7 @@ impl Session {
                     st.clone(),
                     self.paint.clone(),
                     self.fill_active,
-                    self.pending_paint.clone(),
+                    self.waiting_paint(),
                     self.active_appearance_item.clone(),
                     self.batch_paint_docs.clone(),
                     self.journal.len(),
@@ -2687,7 +2687,7 @@ impl Session {
             self.execute(PLACE, params)
         })();
         self.place_hand_off = None;
-        if let Some((active, before, paint, fill_active, pending, appearance, paint_docs, journal, held)) = rollback {
+        if let Some((active, before, paint, fill_active, waiting, appearance, paint_docs, journal, held)) = rollback {
             if result.is_err() {
                 if let Some(st) = self.docs.iter_mut().find(|st| st.uid == before.uid) {
                     let revision = st.revision.max(before.revision);
@@ -2697,7 +2697,7 @@ impl Session {
                 self.active = active;
                 self.paint = paint;
                 self.fill_active = fill_active;
-                self.pending_paint = pending;
+                self.put_back_waiting_paint(waiting);
                 self.active_appearance_item = appearance;
                 self.batch_paint_docs = paint_docs;
                 self.journal.truncate(journal);

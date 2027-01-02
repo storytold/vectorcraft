@@ -605,7 +605,7 @@ pub(crate) fn event_call(s: &mut Session, run: &Calls, event: &str, id: &str, ar
 /// A document `f` changed is given a newer revision, so it redraws.
 fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool) {
     let saved = Saved::of(s);
-    let pending_paint = s.pending_paint.clone();
+    let waiting = s.waiting_paint();
     let start = s.docs.clone();
     let active = s.active;
     // A panic in `f` still puts everything back before it carries on.
@@ -629,7 +629,7 @@ fn read_only<R>(s: &mut Session, f: impl FnOnce(&mut Session) -> R) -> (R, bool)
     }
     s.active = active;
     saved.restore(s);
-    s.pending_paint = pending_paint;
+    s.put_back_waiting_paint(waiting);
     if changed {
         s.sync_front_profiles();
     }
@@ -770,6 +770,7 @@ pub(crate) struct Saved {
     last_solid: vectorcraft_color::Color,
     last_gradient: vectorcraft_color::GradientPaint,
     recent_colors: Vec<vectorcraft_color::Color>,
+    paints_outside_groups: Option<super::paint::GroupPaints>,
     recent_urls: Vec<String>,
     global_edit_options: super::globaledit::Options,
     select_similar: &'static str,
@@ -801,6 +802,7 @@ impl Saved {
             last_solid: s.last_solid,
             last_gradient: s.last_gradient.clone(),
             recent_colors: s.recent_colors.clone(),
+            paints_outside_groups: s.paints_outside_groups.clone(),
             recent_urls: s.recent_urls.clone(),
             global_edit_options: s.global_edit_options.clone(),
             select_similar: s.select_similar,
@@ -837,7 +839,7 @@ impl Saved {
         s.select_similar = self.select_similar;
         s.envelope_defaults = self.envelope_defaults;
         s.repeater_last = self.repeater_last;
-        s.pending_paint = None;
+        s.put_back_waiting_paint((None, self.paints_outside_groups));
     }
 }
 

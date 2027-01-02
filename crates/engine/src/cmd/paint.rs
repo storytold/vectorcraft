@@ -206,10 +206,119 @@ impl Session {
     /// colour, a gradient the last gradient. During a live preview this waits for the commit.
     pub(crate) fn remember_paint(&mut self, p: &Paint) {
         if self.in_interaction() {
-            self.pending_paint = Some(p.clone());
+            self.set_pending_paint(Some(p.clone()));
         } else {
+            self.note_paint_change(PaintChange::Applies(p.clone()));
             self.remember_paint_now(p);
         }
+    }
+
+    /// Sets the paint that waits for the recent colors.
+    pub(crate) fn set_pending_paint(&mut self, paint: Option<Paint>) {
+        self.note_paint_change(PaintChange::Waits(paint.clone()));
+        self.pending_paint = paint;
+    }
+
+    /// Before an undo group opens: starts to keep what a cancel needs ([`GroupPaints`]), or goes on with what is kept for a
+    /// group that is still open. The paint that waits is part of it in a batch, whose steps before the group applied it.
+    pub(crate) fn keep_paints_outside_groups(&mut self) {
+        if self.previewing {
+            return;
+        }
+        let open: Vec<u64> = self.docs.iter().filter(|st| groups_paints(st)).map(|st| st.uid).collect();
+        if let Some(kept) = self.paints_outside_groups.as_mut().filter(|_| !open.is_empty()) {
+            // A document can lose its group without an end of the group. The group that opens now does not take its paints.
+            kept.leave_groups(|uid| !open.contains(&uid));
+            return;
+        }
+        let before = PaintMemory {
+            last_solid: self.last_solid,
+            last_gradient: self.last_gradient.clone(),
+            recent_colors: self.recent_colors.clone(),
+            pending: if self.batch_stash.is_some() { self.pending_paint.clone() } else { None },
+        };
+        self.paints_outside_groups = Some(GroupPaints { before, changes: vec![] });
+    }
+
+    /// While an undo group is open: keeps `change` with the group that the current command or batch step is in.
+    fn note_paint_change(&mut self, change: PaintChange) {
+        if self.paints_outside_groups.is_none() {
+            return;
+        }
+        let active = self.active().filter(|st| groups_paints(st)).map(|st| st.uid);
+        let group = active.or_else(|| self.batch_stash.as_ref().and_then(|stash| stash.step_group));
+        if let Some(kept) = &mut self.paints_outside_groups {
+            kept.add(group, change);
+        }
+    }
+
+    /// After the undo groups of the documents `closed` closed: a cancel that took back edits in the documents `canceled`
+    /// also takes back the paints applied in their groups. The paints of the other groups stay, closed or open. Nothing is
+    /// kept once no group is open.
+    pub(crate) fn end_paints_outside_groups(&mut self, closed: &[u64], canceled: &[u64]) {
+        if let Some(kept) = &mut self.paints_outside_groups {
+            if !canceled.is_empty() {
+                let left = kept.without_groups(canceled);
+                self.last_solid = left.last_solid;
+                self.last_gradient = left.last_gradient;
+                self.recent_colors = left.recent_colors;
+                if self.batch_stash.is_some() {
+                    self.pending_paint = left.pending;
+                }
+            }
+            kept.leave_groups(|uid| closed.contains(&uid));
+        }
+        if let Some(stash) = &mut self.batch_stash {
+            stash.step_group = stash.step_group.filter(|uid| !closed.contains(uid));
+        }
+        if !self.docs.iter().any(groups_paints) {
+            self.paints_outside_groups = None;
+        }
+    }
+
+    /// Before a batch starts inside no other one: no paint of its steps waits yet, whichever open undo groups are canceled.
+    pub(crate) fn start_batch_paints(&mut self) {
+        if self.batch_stash.is_none()
+            && !self.previewing
+            && let Some(kept) = &mut self.paints_outside_groups
+        {
+            kept.add(None, PaintChange::Waits(self.pending_paint.clone()));
+        }
+    }
+
+    /// After a batch: remembers the last paint of its steps or, when it repeats a `discarded` preview, drops it. When the
+    /// batch ran inside no other one, the same holds for the last paint that is left after a later cancel, whichever
+    /// document is active.
+    pub(crate) fn end_batch_paints(&mut self, discarded: bool) {
+        if self.batch_stash.is_none()
+            && let Some(kept) = &mut self.paints_outside_groups
+        {
+            kept.add(None, if discarded { PaintChange::Waits(None) } else { PaintChange::Remembers });
+        }
+        if discarded {
+            self.set_pending_paint(None);
+        } else {
+            self.remember_pending_paint();
+        }
+    }
+
+    /// Remember the paint a live preview applied (as its interaction is kept).
+    pub(crate) fn remember_pending_paint(&mut self) {
+        self.note_paint_change(PaintChange::Remembers);
+        if let Some(p) = self.pending_paint.take() {
+            self.remember_paint_now(&p);
+        }
+    }
+
+    /// The paint that waits for the recent colors, and what a cancel of the open undo groups needs, for
+    /// [`Session::put_back_waiting_paint`].
+    pub(crate) fn waiting_paint(&self) -> (Option<Paint>, Option<GroupPaints>) {
+        (self.pending_paint.clone(), self.paints_outside_groups.clone())
+    }
+
+    /// Puts back what [`Session::waiting_paint`] gave, after commands whose paints are not remembered.
+    pub(crate) fn put_back_waiting_paint(&mut self, waiting: (Option<Paint>, Option<GroupPaints>)) {
+        (self.pending_paint, self.paints_outside_groups) = waiting;
     }
 
     /// The fill and stroke the Fill/Stroke proxies show: the Appearance panel's active item (in the
@@ -465,17 +574,166 @@ impl Session {
     }
 
     pub(crate) fn remember_paint_now(&mut self, p: &Paint) {
-        match p {
-            Paint::Solid { color, .. } => {
-                self.last_solid = *color;
-                self.recent_colors.retain(|c| c != color);
-                self.recent_colors.insert(0, *color);
-                self.recent_colors.truncate(Self::RECENT_MAX);
+        remember(p, &mut self.last_solid, &mut self.last_gradient, &mut self.recent_colors);
+    }
+}
+
+/// The last color, the last gradient, the recent colors and the paint that waits for them.
+#[derive(Clone, Debug)]
+struct PaintMemory {
+    last_solid: Color,
+    last_gradient: GradientPaint,
+    recent_colors: Vec<Color>,
+    pending: Option<Paint>,
+}
+
+impl PaintMemory {
+    fn remember(&mut self, p: &Paint) {
+        remember(p, &mut self.last_solid, &mut self.last_gradient, &mut self.recent_colors);
+    }
+
+    fn change(&mut self, change: &PaintChange) {
+        match change {
+            PaintChange::Applies(p) => self.remember(p),
+            PaintChange::Waits(paint) => self.pending.clone_from(paint),
+            PaintChange::Remembers => {
+                if let Some(p) = self.pending.take() {
+                    self.remember(&p);
+                }
             }
-            Paint::Gradient(g) => self.last_gradient = (**g).clone(),
-            Paint::None | Paint::Pattern { .. } => {}
         }
     }
+}
+
+/// A change of a [`PaintMemory`].
+#[derive(Clone, Debug)]
+enum PaintChange {
+    /// The paint is remembered.
+    Applies(Paint),
+    /// The paint waits in place of the one that waited.
+    Waits(Option<Paint>),
+    /// The paint that waits is remembered and waits no longer.
+    Remembers,
+}
+
+/// What a cancel of undo groups needs to take back the paints applied in them and no others, kept while a group is open
+/// ([`Session::paints_outside_groups`]).
+#[derive(Clone, Debug)]
+pub(crate) struct GroupPaints {
+    /// The values from before the first of the groups.
+    before: PaintMemory,
+    /// The changes since then, each with the document ([`DocState::uid`]) whose undo group it was made in. `None` is
+    /// outside every open group. Changes without an effect on any result are left out, so many edits in a group keep no
+    /// more solid colors than Recent Colors does.
+    changes: Vec<(Option<u64>, PaintChange)>,
+}
+
+impl GroupPaints {
+    /// Adds a change made in `group`.
+    fn add(&mut self, group: Option<u64>, change: PaintChange) {
+        match change {
+            PaintChange::Applies(p) => self.add_applied(group, p),
+            PaintChange::Waits(paint) => {
+                self.changes.pop_if(|(of, last)| group.is_none_or(|uid| *of == Some(uid)) && matches!(last, PaintChange::Waits(_)));
+                if paint.is_some() || !self.nothing_waits() {
+                    self.changes.push((group, PaintChange::Waits(paint)));
+                }
+            }
+            PaintChange::Remembers => {
+                if self.nothing_waits() {
+                    return;
+                }
+                let waits = self.changes.pop_if(|(of, last)| group.is_none_or(|uid| *of == Some(uid)) && matches!(last, PaintChange::Waits(Some(_))));
+                match waits {
+                    Some((of, PaintChange::Waits(Some(p)))) if self.nothing_waits() => self.add_applied(of, p),
+                    waits => {
+                        self.changes.extend(waits);
+                        self.changes.push((group, PaintChange::Remembers));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds a remembered paint, in place of an equal color, or of a gradient for a gradient, that `group` applied since a
+    /// paint last waited. Of the group's colors since then, only as many as Recent Colors shows are kept.
+    fn add_applied(&mut self, group: Option<u64>, p: Paint) {
+        let start = self.changes.iter().rposition(|(_, change)| !matches!(change, PaintChange::Applies(_))).map_or(0, |at| at + 1);
+        let mut colors = vec![];
+        for at in (start..self.changes.len()).rev() {
+            let (of, PaintChange::Applies(earlier)) = &self.changes[at] else { continue };
+            if *of != group {
+                continue;
+            }
+            let replaced = match (earlier, &p) {
+                (Paint::Solid { color: earlier, .. }, Paint::Solid { color, .. }) => {
+                    colors.push(at);
+                    earlier == color
+                }
+                (Paint::Gradient(_), Paint::Gradient(_)) => true,
+                _ => false,
+            };
+            if replaced {
+                self.changes.remove(at);
+                colors.clear();
+                break;
+            }
+        }
+        if colors.len() >= Session::RECENT_MAX
+            && let Some(oldest) = colors.pop()
+        {
+            self.changes.remove(oldest);
+        }
+        if matches!(p, Paint::Solid { .. } | Paint::Gradient(_)) {
+            self.changes.push((group, PaintChange::Applies(p)));
+        }
+    }
+
+    /// Whether no paint waits after the changes, whichever groups are canceled.
+    fn nothing_waits(&self) -> bool {
+        match self.changes.iter().rev().find(|(_, change)| !matches!(change, PaintChange::Applies(_))) {
+            Some((group, change)) => group.is_none() && matches!(change, PaintChange::Waits(None) | PaintChange::Remembers),
+            None => self.before.pending.is_none(),
+        }
+    }
+
+    /// Makes the paints of the groups that `closed` accepts stay after a cancel of other groups. They are added again, so a
+    /// color that was also applied outside the groups is kept once.
+    fn leave_groups(&mut self, closed: impl Fn(u64) -> bool) {
+        for (group, change) in std::mem::take(&mut self.changes) {
+            self.add(group.filter(|uid| !closed(*uid)), change);
+        }
+    }
+
+    /// Takes out the paints of the groups of the documents `canceled`, and gives the values without them.
+    fn without_groups(&mut self, canceled: &[u64]) -> PaintMemory {
+        self.changes.retain(|(group, _)| group.is_none_or(|uid| !canceled.contains(&uid)));
+        let mut left = self.before.clone();
+        for (_, change) in &self.changes {
+            left.change(change);
+        }
+        left
+    }
+}
+
+/// Makes a solid color the last color and the newest recent color, and a gradient the last gradient.
+fn remember(p: &Paint, last_solid: &mut Color, last_gradient: &mut GradientPaint, recent_colors: &mut Vec<Color>) {
+    match p {
+        Paint::Solid { color, .. } => {
+            *last_solid = *color;
+            recent_colors.retain(|c| c != color);
+            recent_colors.insert(0, *color);
+            recent_colors.truncate(Session::RECENT_MAX);
+        }
+        Paint::Gradient(g) => *last_gradient = (**g).clone(),
+        Paint::None | Paint::Pattern { .. } => {}
+    }
+}
+
+/// Whether `st` has an undo group open whose cancel takes back the paints applied in it. The group that a scope or a
+/// command opened for its own edits ([`crate::UndoGroup::own_step`]) is not one.
+pub(crate) fn groups_paints(st: &DocState) -> bool {
+    st.undo_group.as_ref().is_some_and(|g| !g.own_step)
 }
 
 /// The character styles in a byte range, with both ends rounded down as in a paint edit.
@@ -1409,13 +1667,15 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
     if (!names(p, "ids") && !names(p, "id")) || asks_defaults_only(p) {
         return Err(bad(cmd, "objectOnly needs ids or id and cannot be combined with defaultsOnly"));
     }
-    let kept = (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.pending_paint.clone());
+    let kept = (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
+    let waiting = s.waiting_paint();
     let steps = s.weight_steps_mut().map(|steps| *steps);
     let result = run(s);
     if let (Some(steps), Some(now)) = (steps, s.weight_steps_mut()) {
         *now = steps;
     }
-    (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors, s.pending_paint) = kept;
+    (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors) = kept;
+    s.put_back_waiting_paint(waiting);
     if result.is_ok() {
         s.note_defaults_only();
     }

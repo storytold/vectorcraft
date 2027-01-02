@@ -190,6 +190,7 @@ impl Session {
             last_gradient: GradientPaint::new(Default::default()),
             recent_colors: vec![],
             pending_paint: None,
+            paints_outside_groups: None,
             swatch_libraries: Default::default(),
             material_library_dir: None,
             #[cfg(not(target_arch = "wasm32"))]

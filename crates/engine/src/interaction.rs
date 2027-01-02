@@ -66,6 +66,10 @@ pub struct Interaction {
     /// The state right after symbol editing was entered in this interaction. The step of a batch or
     /// a plug-in run that entered is compared with it in [`crate::DocState::keep_interaction`].
     pub(crate) symbol_entered: Option<Arc<Document>>,
+    /// What edits in a batch changed of the state that other commands change without an undo step
+    /// ([`crate::cmd::Unrecorded`]). Such an edit records a step for it on its own (`perspective.grid.set` of `visible`),
+    /// so the batch does too.
+    pub(crate) edited_unrecorded: crate::cmd::UnrecordedParts,
     /// How far [`crate::DocState::rollbacks`] advanced while the preview on show was away and came back as it was, set
     /// aside for a command ([`crate::Session::put_back_interaction`]) or put back after one failed
     /// ([`crate::DocState::note_preview_put_back`]): what the preview made kept its IDs.
@@ -586,6 +590,9 @@ pub(crate) struct PreviewCopies {
 pub struct UndoGroup {
     /// What tells the group from a later one in the same document.
     pub(crate) id: Arc<()>,
+    /// A scope ([`Session::begin_undo_scope`]) or a command opened it for its own edits. A cancel of it leaves the last
+    /// color and the recent colors as they are.
+    pub(crate) own_step: bool,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.
@@ -620,6 +627,9 @@ pub struct UndoGroup {
     pub(crate) moved_states: Vec<MovedState>,
     /// The undo step's name; else the first edit's.
     pub(crate) label: Option<String>,
+    /// The first edit that a batch step made in the group: it names the group's undo step when the group has no `label`
+    /// and began in that batch.
+    pub(crate) first_edit: Option<FirstEdit>,
     /// The isolated object when the group began: a canceled group isolates it again when the
     /// group's edits removed it or ended isolation ([`crate::DocState::restore_isolation`]).
     pub(crate) isolation: Option<NodeId>,
@@ -630,6 +640,16 @@ pub struct UndoGroup {
     pub(crate) transform_again: crate::history::RepeatBaseline,
     /// The character settings for new type when the group began, which a cancel puts back.
     pub(crate) new_type: NewTypeStart,
+}
+
+/// What names an undo step after an edit ([`UndoGroup::first_edit`]).
+#[derive(Clone, Debug)]
+pub(crate) struct FirstEdit {
+    pub(crate) label: String,
+    /// The template and the name in `label` ([`crate::HistoryEntry::named`]).
+    pub(crate) named: Option<crate::NamedStep>,
+    /// The effect that the edit applied or changed ([`crate::HistoryEntry::effect`]).
+    pub(crate) effect: Option<&'static str>,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
@@ -692,6 +712,9 @@ pub(crate) struct BatchStash {
     /// The documents of `open` that library items were opened in and that had no file of their own when it started
     /// ([`crate::cmd::library::Libraries::opened`]).
     pub(crate) item_docs: Vec<u64>,
+    /// The documents, by [`crate::DocState::uid`], whose undo histories it holds ([`crate::History::hold`]) until it
+    /// joins the undo steps it made into one.
+    pub(crate) held: Vec<u64>,
     /// The new art on locked artboards that was selected in the documents of `open` when it started
     /// ([`Selection::new_art`]), by [`crate::DocState::uid`] and [`crate::DocState::reverts`]: a step that puts the
     /// selection back can keep it editable, until a Revert replaces the document.
@@ -699,9 +722,15 @@ pub(crate) struct BatchStash {
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,
+    /// The undo groups that its steps canceled and whose journal entries went ([`UndoGroup::id`]), each with whether the
+    /// cancel put back the selection from before the group.
+    pub(crate) canceled_groups: Vec<(Arc<()>, bool)>,
     /// Each of its `standalonePaints` steps updates the last color, the last gradient and the recent colors as it ends.
     /// Otherwise only the last paint of the batch does, as it ends.
     pub(crate) remembers_each_paint: bool,
+    /// The document ([`crate::DocState::uid`]) with an open undo group that the current step started in. A cancel of that
+    /// group takes back the paints that the step applies ([`crate::cmd::paint::groups_paints`]).
+    pub(crate) step_group: Option<u64>,
 }
 
 impl BatchStash {
@@ -734,6 +763,13 @@ impl BatchStash {
         if self.journal.is_none() {
             self.journal = step.journal;
         }
+        self.canceled_groups.extend(step.canceled_groups);
+    }
+
+    /// Whether canceling the undo group `id` put back the selection from before it. `None` when no step canceled the
+    /// group, or when the journal kept its entries.
+    pub(crate) fn canceled_group(&self, id: &Arc<()>) -> Option<bool> {
+        self.canceled_groups.iter().find(|(group, _)| Arc::ptr_eq(group, id)).map(|&(_, restored)| restored)
     }
 }
 
@@ -745,6 +781,11 @@ pub struct UndoScope {
     /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
     /// group the scope opened from a later one ([`UndoGroup::id`]).
     pub(crate) id: Arc<()>,
+    /// The document's content when the scope began.
+    pub(crate) start: Arc<Document>,
+    /// The document from before the interaction that was open when the scope began. The undo step of that interaction
+    /// leads there.
+    pub(crate) before_interaction: Option<Arc<Document>>,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
     /// The character settings for new type when the scope began, which canceling it puts back.

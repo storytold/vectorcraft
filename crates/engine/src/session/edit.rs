@@ -1165,6 +1165,7 @@ impl Session {
         let menu = self.menu.clone();
         let gradient_marks = self.gradient_marks();
         let previewing = self.previewing;
+        let in_batch = self.batch_stash.is_some() && !previewing;
         let suppress_step_subject = self.suppress_step_subject;
         let appearance_item = self.active_appearance_item.clone();
         let st = self.doc_mut()?;
@@ -1278,6 +1279,9 @@ impl Session {
                     || selection_filtered
                     || (before_sel.objects.len() <= crate::history::SUBJECT_CHECK_LIMIT
                         && spread.edited.iter().any(|id| !before_sel.objects.contains(id)));
+                if in_batch {
+                    st.note_batch_edit(label, &before);
+                }
                 if let Some(it) = &mut st.interaction {
                     // Affine gestures record their matrix edit as Transform, including drag copies.
                     let affine_preview =
@@ -1325,7 +1329,8 @@ impl Session {
     /// (a style's name). The undo step it records keeps the template and the name
     /// ([`HistoryEntry::named`]), and a frontend shows the template's translation with the name in
     /// it. An edit that records no step of its own (inside an interaction, or a later edit of an
-    /// undo group) keeps neither, and neither does a step an undo group names.
+    /// undo group) keeps neither, and neither does a step an undo group names. In a batch, the first
+    /// edit of an undo group that has no name keeps both for the group's step.
     pub fn edit_named<T>(
         &mut self,
         template: &'static str,
@@ -1338,8 +1343,11 @@ impl Session {
         // The step this edit records keeps the document as it is now.
         let now = Arc::as_ptr(&self.doc()?.doc);
         let v = self.edit(&step, f)?;
-        if let Ok(st) = self.doc_mut()
-            && let Some(e) = st.history.undo.last_mut()
+        let Ok(st) = self.doc_mut() else { return Ok(v) };
+        if let Some(first) = st.undo_group.as_mut().and_then(|group| group.first_edit.as_mut()).filter(|first| first.label == step) {
+            first.named = Some(named.clone());
+        }
+        if let Some(e) = st.history.undo.last_mut()
             && Arc::as_ptr(&e.doc) == now
             && e.label == step
         {
@@ -2391,6 +2399,7 @@ impl Session {
             appearance_item_baseline,
             appearance_rows_changed: false,
             symbol_entered: None,
+            edited_unrecorded: Default::default(),
             resumed_rollbacks: 0,
             kept_rollbacks: Arc::new(Interaction::NOT_KEPT.into()),
             revision: st.revision,
@@ -2611,7 +2620,7 @@ impl Session {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
         let base = self.start_preview_paint(restore_paint.then_some(&paint).or(inherited.as_ref()), last_preview_paint, reorders_stops);
-        self.pending_paint = None;
+        self.set_pending_paint(None);
         // The previous preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);
@@ -2875,6 +2884,7 @@ impl Session {
         self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
         let plugin_tool = vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some();
+        let in_batch = self.batch_stash.is_some() && !self.previewing;
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         if let Some(err) = it.rejected.take() {
@@ -2882,6 +2892,11 @@ impl Session {
         }
         let mut direct = std::mem::take(&mut it.preview_commands);
         let Some(preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else {
+            // The steps that a running batch has made are kept as an undo step, which an Undo step can take back.
+            if in_batch && !Arc::ptr_eq(&it.doc, &st.doc) {
+                st.keep_batch_steps(it, &paint);
+                return Ok(());
+            }
             it.note_not_kept();
             st.history.follow_current(&st.doc);
             st.note_edit_after_entry(&it.doc);
@@ -3010,13 +3025,6 @@ impl Session {
             self.after_command(None);
         }
         Ok(())
-    }
-
-    /// Remember the paint a live preview applied (as its interaction is kept).
-    pub(crate) fn remember_pending_paint(&mut self) {
-        if let Some(p) = self.pending_paint.take() {
-            self.remember_paint_now(&p);
-        }
     }
 
     fn restore_preview_appearance_item(&mut self) {
@@ -3164,7 +3172,7 @@ impl Session {
         self.restore_preview_removed_point();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
-        self.pending_paint = None;
+        self.set_pending_paint(None);
         // A color previewed while the active tool painted with the chosen fill or stroke is the
         // tool's color, which the cancel puts back as well, also after another tool was chosen, as
         // it does a color previewed with an explicit request to change only defaults.

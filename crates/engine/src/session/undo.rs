@@ -57,18 +57,20 @@ impl Session {
 
     /// [`Session::begin_undo_group`] with the undo step named `label` (else after its first edit).
     pub fn begin_named_undo_group(&mut self, label: Option<String>) {
+        self.keep_paints_outside_groups();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         let new_type = self.active().map(|st| NewTypeStart::of(st, self.held_interaction.as_deref()));
-        if let Some(new_type) = new_type
-            && let Some(st) = self.active_mut()
-            && st.undo_group.is_none()
-        {
+        let (Some(new_type), Some(st)) = (new_type, self.active_mut()) else { return };
+        if let Some(g) = &mut st.undo_group {
+            g.own_step = false;
+        } else {
             let isolation = st.isolation;
             let isolation_changes = st.isolation_changes;
             let transform_again = RepeatBaseline::capture(st);
             st.undo_group = Some(UndoGroup {
                 id: Arc::new(()),
+                own_step: false,
                 first: None,
                 redo: vec![],
                 earlier_redo: vec![],
@@ -81,6 +83,7 @@ impl Session {
                 joined_scopes: vec![],
                 moved_states: vec![],
                 label,
+                first_edit: None,
                 paint,
                 gradient_marks,
                 isolation,
@@ -97,7 +100,8 @@ impl Session {
     /// command's own edits there stay its undo step, and a canceled group keeps them, as the journal
     /// entry that made the document stays. Paints and gradient marks are captured when each group opens.
     pub(super) fn open_undo_groups_in_new_documents(&mut self, open: &[u64]) {
-        let Some(label) = &self.explicit_undo_group else { return };
+        let Some(label) = self.explicit_undo_group.clone() else { return };
+        self.keep_paints_outside_groups();
         let paint = self.paint.clone();
         let gradient_marks = self.gradient_marks();
         for st in &mut self.docs {
@@ -108,6 +112,7 @@ impl Session {
                 let new_type = NewTypeStart::of(st, self.held_interaction.as_deref());
                 st.undo_group = Some(UndoGroup {
                     id: Arc::new(()),
+                    own_step: false,
                     first: None,
                     redo: vec![],
                     earlier_redo: vec![],
@@ -120,6 +125,7 @@ impl Session {
                     joined_scopes: vec![],
                     moved_states: vec![],
                     label: label.clone(),
+                    first_edit: None,
                     paint: paint.clone(),
                     gradient_marks,
                     isolation,
@@ -215,6 +221,7 @@ impl Session {
         let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
         st.undo_group = Some(UndoGroup {
             id: Arc::new(()),
+            own_step: true,
             first: Some(newest.doc.clone()),
             redo: vec![],
             earlier_redo: vec![],
@@ -227,6 +234,7 @@ impl Session {
             joined_scopes: vec![],
             moved_states: vec![],
             label: Some(newest.label.clone()),
+            first_edit: None,
             paint,
             gradient_marks: newest.gradient_marks.unwrap_or(gradient_marks),
             isolation: st.isolation,
@@ -281,11 +289,16 @@ impl Session {
         let mut restored_item = None;
         let held = self.held_interaction.as_ref().map(|h| h.uid);
         let mut held_first = None;
+        // The documents whose canceled groups had edits, which take their paints back with them.
+        let mut paints_dropped = vec![];
+        let mut preview_discarded = false;
+        let mut closed = vec![];
         for st in &mut self.docs {
             if only.is_some_and(|uid| uid != st.uid) {
                 continue;
             }
             let Some(mut g) = st.undo_group.take() else { continue };
+            closed.push(st.uid);
             let group_step = g.has_undo_step(&st.history);
             // The journal drops the canceled group's entries.
             let dropped = cancel && (group_step || st.history.redo.iter().chain(&g.redo).any(|e| e.group_redo));
@@ -296,6 +309,12 @@ impl Session {
                     }
                     journal.extend(g.journal);
                     steps.extend(g.steps);
+                    if !g.own_step {
+                        paints_dropped.push(st.uid);
+                    }
+                    if let Some(stash) = &mut self.batch_stash {
+                        stash.canceled_groups.push((g.id.clone(), group_step));
+                    }
                 }
                 st.history.redo.retain(|e| !e.group_redo);
                 g.earlier_redo.extend(g.redo.into_iter().filter(|e| !e.group_redo));
@@ -357,7 +376,7 @@ impl Session {
                 }
                 if let Some(it) = st.discard_interaction() {
                     self.caps_lock = it.caps_lock.unwrap_or(self.caps_lock);
-                    self.pending_paint = None;
+                    preview_discarded = true;
                     st.new_type_attrs.clone_from(&g.new_type.chosen);
                 }
                 st.selection = Arc::unwrap_or_clone(e.selection);
@@ -383,6 +402,10 @@ impl Session {
             // What only the group could give back is out of reach now.
             st.prune_bookmarks();
         }
+        if preview_discarded {
+            self.set_pending_paint(None);
+        }
+        self.end_paints_outside_groups(&closed, &paints_dropped);
         for (uid, edits) in swatches_restored {
             self.deliver_swatch_changes(uid, &edits, Delivery::Undo);
         }
@@ -563,6 +586,8 @@ impl Session {
         let new_type = NewTypeStart::of(self.active()?, self.held_interaction.as_deref());
         let st = self.active_mut()?;
         let uid = st.uid;
+        let start = st.doc.clone();
+        let before_interaction = st.interaction.as_ref().map(|it| it.doc.clone());
         let color_mode_paints = st
             .undo_group
             .as_ref()
@@ -606,7 +631,8 @@ impl Session {
         });
         if joined.is_none() {
             self.begin_named_undo_group(label);
-            if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_ref()) {
+            if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
+                g.own_step = true;
                 id = g.id.clone();
             }
         }
@@ -620,6 +646,8 @@ impl Session {
         Some(UndoScope {
             uid,
             id,
+            start,
+            before_interaction,
             outer_scopes,
             new_type,
             appearance_item,
@@ -682,6 +710,56 @@ impl Session {
         self.active_appearance_item = item;
         self.put_gradient_marks(marks);
         true
+    }
+
+    /// Puts the document of `scope` back as it was when the scope began, for an edit that goes on from there, such as a
+    /// number field cleared while it is typed in. While the scope gave out no node ID, the IDs still name the objects they
+    /// named, so [`crate::DocState::history_restores`] stays the same, and so does [`crate::DocState::selections`] when
+    /// the selection does. Returns false when the scope cannot be taken back ([`Session::replay_paint_scope`]), or when no
+    /// undo step leads back to where it began, such as after an edit in an interaction that was open before the scope. It
+    /// then stays open with its edits.
+    pub fn take_back_undo_scope(&mut self, scope: UndoScope) -> bool {
+        if !self.leads_back_to_scope_start(&scope) {
+            return false;
+        }
+        let uid = scope.uid;
+        let before = self.document_mut(uid).map(|st| (st.history_restores, st.selections, st.selection.clone(), st.doc.peek_next_id()));
+        if !self.replay_paint_scope(scope, &[], |_, _, _| true) {
+            return false;
+        }
+        if let (Some(st), Some((restores, selections, selection, next_id))) = (self.document_mut(uid), before)
+            && st.doc.peek_next_id() == next_id
+        {
+            st.history_restores = restores;
+            if st.selection == selection {
+                st.selections = selections;
+            }
+        }
+        true
+    }
+
+    /// Whether canceling `scope` leaves its document as it was when the scope began, without the loss of an undo step
+    /// from before it. A scope that joined a group puts the document of its start back. One that opened its own group
+    /// goes to where the group's step leads.
+    fn leads_back_to_scope_start(&self, scope: &UndoScope) -> bool {
+        let Some(st) = self.docs.iter().find(|st| st.uid == scope.uid) else { return true };
+        let at_start = |doc: &Arc<Document>| Arc::ptr_eq(doc, &scope.start) || doc.is_back_at(&scope.start);
+        // A scope whose own group has closed takes no step back.
+        let group = st.undo_group.as_ref().filter(|group| scope.joined.is_some() || Arc::ptr_eq(&group.id, &scope.id));
+        let Some(step) = group.filter(|group| group.has_undo_step(&st.history)).and_then(|group| group.first.as_ref()) else {
+            return at_start(&st.doc);
+        };
+        match &scope.joined {
+            // The step that the group had when the scope joined it stays.
+            Some((_, _, Some(joined))) => Arc::ptr_eq(step, joined) || at_start(&st.doc),
+            // The step goes with the cancel. One that leads to before the interaction which was open when the scope began
+            // also holds the edit of that interaction. The document of the scope's start has that edit, so the step stays.
+            Some((_, _, None)) => {
+                let holds_interaction = scope.before_interaction.as_ref().is_some_and(|before| Arc::ptr_eq(step, before));
+                at_start(step) || (!holds_interaction && at_start(&st.doc))
+            }
+            None => at_start(step),
+        }
     }
 
     /// Whether the undo group `scope` opened has a step to drop and nothing it could change differs from its start.
@@ -755,7 +833,7 @@ impl Session {
         let journal = self.journal.clone();
         let paint = self.paint.clone();
         let remembered = (self.fill_active, self.last_solid, self.last_gradient.clone(), self.recent_colors.clone());
-        let pending_paint = self.pending_paint.clone();
+        let waiting = self.waiting_paint();
         let item = self.active_appearance_item.clone();
         let marks = self.gradient_marks();
         let repeater_last = self.repeater_last.clone();
@@ -783,7 +861,7 @@ impl Session {
             self.sync_front_profiles();
         }
         self.paint = paint;
-        self.pending_paint = pending_paint;
+        self.put_back_waiting_paint(waiting);
         (self.fill_active, self.last_solid, self.last_gradient, self.recent_colors) = remembered;
         success
     }
@@ -1014,7 +1092,7 @@ impl Session {
         }
         st.revision += 1;
         if discarded_preview {
-            self.pending_paint = None;
+            self.set_pending_paint(None);
             self.caps_lock = caps_lock.unwrap_or(self.caps_lock);
         }
         if active == Some(scope.uid) {

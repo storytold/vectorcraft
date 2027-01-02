@@ -11,6 +11,7 @@ use super::super::actionstudio::{StepOrigins, record_step, take_origin};
 use super::super::prefscmds::SavedPrefs;
 use super::super::relative_point::RelativePoint;
 use super::super::{Result, Session, bad};
+use crate::history::{BatchBegan, Holds};
 use crate::interaction::BatchStash;
 use crate::{BatchStepGroups, DocState, EngineError};
 
@@ -57,6 +58,165 @@ fn note_continued_action(entry: &mut Value, continues: bool) {
         entry[CONTINUES_ACTION] = json!(true);
     } else if let Some(o) = entry.as_object_mut() {
         o.remove(CONTINUES_ACTION);
+    }
+}
+
+/// The index of the last step in `cmds` that goes through the undo history ([`moves_history`]). `None` in a preview,
+/// which records no undo step.
+fn last_history_move(s: &Session, cmds: &[Value]) -> Option<usize> {
+    if s.previewing {
+        return None;
+    }
+    cmds.iter().rposition(moves_history)
+}
+
+/// Whether the batch step `step` is an Undo or Redo, or an `action.batch` that has one among its own steps.
+fn moves_history(step: &Value) -> bool {
+    match step["command"].as_str() {
+        Some("edit.undo" | "edit.redo") => true,
+        Some("action.batch") => step["params"]["commands"].as_array().is_some_and(|steps| steps.iter().any(moves_history)),
+        _ => false,
+    }
+}
+
+/// An undo group that is open while a batch runs.
+struct OpenGroup {
+    /// Its document ([`DocState::uid`]).
+    uid: u64,
+    /// [`crate::UndoGroup::id`].
+    id: Arc<()>,
+    /// Whether it was open before the batch.
+    earlier: bool,
+    /// No step that the batch resolved before this one belongs to the group.
+    from: usize,
+}
+
+/// The undo groups that are open while a batch runs, each with its first step in the batch's journal entry.
+struct OpenGroups(Vec<OpenGroup>);
+
+impl OpenGroups {
+    /// The groups open as the batch starts.
+    fn at_start(s: &Session) -> Self {
+        let mut groups = Self(Vec::new());
+        groups.add_begun(s, true, 0);
+        groups
+    }
+
+    fn add_begun(&mut self, s: &Session, earlier: bool, from: usize) {
+        for st in &s.docs {
+            if let Some(group) = &st.undo_group
+                && !self.0.iter().any(|open| Arc::ptr_eq(&open.id, &group.id))
+            {
+                self.0.push(OpenGroup { uid: st.uid, id: group.id.clone(), earlier, from });
+            }
+        }
+    }
+
+    /// Whether what the steps before `step` changed is an undo step of its own because `step` begins or ends a group.
+    /// A group that begins and ends in the batch without a cancel stays in the batch's undo step, so its end is not such
+    /// a step.
+    fn ends_undo_step(&self, step: &Value) -> bool {
+        match step["command"].as_str() {
+            Some("edit.undoGroup.begin") => true,
+            Some("edit.undoGroup.end") => step["params"]["cancel"] == true || self.0.iter().any(|open| open.earlier),
+            _ => false,
+        }
+    }
+
+    /// After a step ran: the steps in `resolved` of a group that the step closed belong to no group anymore. A group that
+    /// was open before the batch loses its begin and its other entries in the journal when it is canceled, so its steps
+    /// go too. A group begun in the batch keeps them, with the steps that begin and end it.
+    fn follow(&mut self, s: &Session, resolved: &mut Vec<ResolvedStep>) {
+        let is_open = |group: &OpenGroup| {
+            s.docs.iter().any(|st| st.uid == group.uid && st.undo_group.as_ref().is_some_and(|open| Arc::ptr_eq(&open.id, &group.id)))
+        };
+        let (open, closed): (Vec<_>, Vec<_>) = std::mem::take(&mut self.0).into_iter().partition(is_open);
+        self.0 = open;
+        for group in closed {
+            let canceled = s.batch_stash.as_ref().filter(|_| group.earlier).and_then(|stash| stash.canceled_group(&group.id));
+            let Some(restored) = canceled else {
+                for (_, groups, _) in resolved.iter_mut().skip(group.from) {
+                    leave_group(groups, group.uid);
+                }
+                continue;
+            };
+            let steps = resolved.len();
+            resolved.retain_mut(|step| keep_without_group(step, group.uid, restored));
+            for open in &mut self.0 {
+                open.from = open.from.saturating_sub(steps - resolved.len());
+            }
+        }
+        self.add_begun(s, false, resolved.len());
+    }
+}
+
+/// Takes a batch step out of the undo group of document `uid`.
+fn leave_group(groups: &mut BatchStepGroups, uid: u64) {
+    match groups {
+        BatchStepGroups::Command { documents, history_move, .. } => {
+            documents.retain(|document| *document != uid);
+            *history_move = history_move.filter(|document| *document != uid);
+        }
+        BatchStepGroups::Selection(group) => *group = group.filter(|document| *document != uid),
+    }
+}
+
+/// Whether a batch's journal entry keeps `step` once the undo group of document `uid` is canceled. A step of the group
+/// that changed the active document becomes that change. A selection goes when the cancel `restored` the one from before
+/// the group.
+fn keep_without_group(step: &mut ResolvedStep, uid: u64, restored: bool) -> bool {
+    let (command, groups, origin) = step;
+    match groups {
+        BatchStepGroups::Command { documents, switched, .. } if documents.contains(&uid) => {
+            let Some(index) = *switched else { return false };
+            *command = json!({ "command": "document.activate", "params": { "index": index } });
+            documents.clear();
+            *origin = None;
+            true
+        }
+        BatchStepGroups::Selection(Some(group)) if *group == uid => {
+            leave_group(groups, uid);
+            !restored
+        }
+        _ => {
+            leave_group(groups, uid);
+            true
+        }
+    }
+}
+
+/// Keeps what the steps of a batch changed so far as an undo step of its own, before a step that uses the undo history or
+/// begins or ends an undo group.
+fn keep_steps_apart(s: &mut Session) {
+    let paint = s.paint.clone();
+    for st in &mut s.docs {
+        if let Some(it) = st.interaction.take() {
+            st.keep_batch_steps(it, &paint);
+        }
+    }
+}
+
+/// Before a step of a batch: holds the undo histories of the open documents, also of one that the step before it opened.
+/// No undo step is let go until the batch joins its steps at its end ([`join_steps`]). A preview records no undo step.
+fn hold_histories(s: &mut Session) {
+    if s.previewing {
+        return;
+    }
+    let Some(stash) = &mut s.batch_stash else { return };
+    stash.held.extend(s.docs.iter_mut().filter_map(|st| st.history.hold().then_some(st.uid)));
+}
+
+/// Joins the undo steps that the batch named `label` made in each document, those numbered after `since`, into one
+/// ([`DocState::join_batch_steps`]), and applies the limits again to the histories it `held`. The document `restored`
+/// gets its history from before the batch back.
+fn join_steps(s: &mut Session, label: &str, since: u64, held: &[u64], began: &BatchBegan<'_>, restored: Option<u64>) {
+    for st in &mut s.docs {
+        if restored != Some(st.uid) {
+            st.join_batch_steps(since, label, began, &mut s.batch_paint_docs);
+        }
+        if held.contains(&st.uid) {
+            st.history.let_go(Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
+        }
     }
 }
 
@@ -291,7 +451,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
-    let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone());
+    let remembered = (s.last_solid, s.last_gradient.clone(), s.recent_colors.clone(), s.paints_outside_groups.clone());
     let prefs = SavedPrefs::of(s);
     let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
@@ -302,6 +462,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
+    // The undo steps that the batch makes have higher numbers.
+    let since = crate::history::next_serial();
     let graphic_saves = s.libraries.saves();
     let active = s.active;
     let continues = continues_action(s, p);
@@ -321,6 +483,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let remembers_each_paint = !s.previewing && (!s.replaying || p[REMEMBERS_EACH_PAINT] == true);
     // An `action.batch` step runs its own batch inside another one, whose stash comes back after it.
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
+    s.start_batch_paints();
     let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
     // Recording can be on again when a preview is committed.
@@ -331,7 +494,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let (r, panic) = run_unwinding(s, |s| {
         crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_steps.as_mut(), hook))
     });
-    let stash = s.batch_stash.take().unwrap_or_default();
+    let mut stash = s.batch_stash.take().unwrap_or_default();
+    let held = std::mem::take(&mut stash.held);
     if r.is_ok() {
         s.prune_concept_jobs();
     }
@@ -382,7 +546,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
-            (s.last_solid, s.last_gradient, s.recent_colors) = remembered;
+            (s.last_solid, s.last_gradient, s.recent_colors, s.paints_outside_groups) = remembered;
             s.put_back_tool_settings(&replaced_prefs);
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
@@ -406,11 +570,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     if !s.previewing {
         let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
         // The live interaction dropped the preview's paint without adding it to Recent Colors.
-        if discarded {
-            s.pending_paint = None;
-        } else {
-            s.remember_pending_paint();
-        }
+        s.end_batch_paints(discarded);
         // The document whose history a discarded preview puts back: its undo tip keeps the paints it recorded.
         let restored = if discarded { active.and_then(|i| start.get(i)).map(|st| st.uid) } else { None };
         for st in &mut s.docs {
@@ -426,7 +586,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 s.batch_paint_docs.extend((edited && it.color_mode_paints.is_some() && restored != Some(st.uid)).then_some(st.uid));
                 let perspective_again = it.perspective_again.take();
                 let artboards = it.artboards_again.take().filter(|_| committed_artboards);
-                st.keep_interaction(it);
+                st.keep_batch_edits(it);
                 let artboards = artboards.map(|again| crate::LastTransform::Artboards(Box::new(again)));
                 if Some(st.uid) == committed_doc
                     && batch_replaced_doc
@@ -436,6 +596,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                 }
             }
         }
+        let began = BatchBegan { docs: &start, gradient_marks, appearance_item: &appearance_item };
+        join_steps(s, &label, since, &held, &began, restored);
         // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
         if !discarded && cmds.iter().any(|step| step["command"] == "select.none") {
             s.notify_deselection();
@@ -694,7 +856,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;
             s.restore_concept_jobs(concept_jobs);
-            s.pending_paint = None;
+            s.set_pending_paint(None);
             // A step that ended the preview journaled it as kept.
             if s.journal.len() > journaled {
                 s.journal.truncate(journaled);
@@ -898,6 +1060,9 @@ fn run_steps(
     let links_steps = !s.previewing && live.is_some() && crate::action_art::links_own_steps(cmds);
     let mut results = Vec::with_capacity(cmds.len());
     let mut resolved: Vec<ResolvedStep> = Vec::with_capacity(cmds.len());
+    // Undo takes back one step at a time, so each step up to the last Undo or Redo is kept apart.
+    let until = last_history_move(s, cmds);
+    let mut groups_open = OpenGroups::at_start(s);
     for mut c in std::mem::take(cmds) {
         let id = c.get("command").and_then(Value::as_str).unwrap_or("").to_string();
         if id == "command.batch" {
@@ -906,7 +1071,11 @@ fn run_steps(
         if id == "prefs.import" {
             return Err(bad("command.batch", "`prefs.import` runs on its own, not as a batch step"));
         }
+        hold_histories(s);
         if s.active().is_some() {
+            if until.is_some_and(|until| results.len() <= until) || (!s.previewing && groups_open.ends_undo_step(&c)) {
+                keep_steps_apart(s);
+            }
             s.begin_interaction(label)?;
         }
         hook(Step::Prepare(s, &mut c));
@@ -918,11 +1087,6 @@ fn run_steps(
         let restores = restores_selection(&id);
         let selection_group = s.active().filter(|st| st.undo_group.is_some()).map(|st| st.uid);
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
-        let ending_groups: Vec<_> = if id == "edit.undoGroup.end" {
-            s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.history_restores)).collect()
-        } else {
-            Vec::new()
-        };
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
         let step_art = art.prepare(s, &id, &mut params).map_err(|reason| step_error(&reason))?;
         let requested = step_note_request(s, c.get("params"), &params, &step_art);
@@ -940,8 +1104,10 @@ fn run_steps(
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
         // Keep the preceding edit's marker in this step's stack frame. A shape trail can
         // run its own steps using the same stash.
+        let step_group = s.active().filter(|st| super::super::paint::groups_paints(st)).map(|st| st.uid);
         let kept = s.batch_stash.as_mut().is_some_and(|stash| {
             stash.noted = false;
+            stash.step_group = step_group;
             std::mem::take(&mut stash.characters_edited)
         });
         // Record restoration before a tab switch when the step can run after the departing
@@ -1019,16 +1185,7 @@ fn run_steps(
         if s.previewing && s.active().map(|d| d.uid) != start {
             return Err(bad("command.batch", "a batch preview cannot switch documents"));
         }
-        if !ending_groups.is_empty() {
-            // Closing a group can undo its selection before the batch has journaled it. A
-            // selection that survived the close must also lose its old undo-group ownership.
-            resolved.retain_mut(|(_, step, _)| {
-                let BatchStepGroups::Selection(group @ Some(_)) = step else { return true };
-                let Some(&(uid, restores)) = ending_groups.iter().find(|&&(uid, _)| Some(uid) == *group) else { return true };
-                *group = None;
-                s.docs.iter().any(|st| st.uid == uid && st.history_restores == restores)
-            });
-        }
+        groups_open.follow(s, &mut resolved);
         for (group, (command, params)) in prefix {
             let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });

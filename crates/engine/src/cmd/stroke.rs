@@ -56,7 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %] (1..1000, outside: an error), swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, saved steps counting a null ids or id as none; without item, a group's, layer's or blend's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
+            "{arrowScale?: [start %|null, end %|null] (1..1000, outside: an error; null: each stroke keeps its own scale at that end; null for both ends and no other change: an error), swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, saved steps counting a null ids or id as none; without item, a group's, layer's or blend's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -953,6 +953,7 @@ fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
         miter_limit: differs(|a, b| a.miter_limit == b.miter_limit),
         align: differs(|a, b| a.align == b.align),
         dash: differs(|a, b| a.dash == b.dash),
+        arrow_scale: (differs(|a, b| a.arrow_scale.0 == b.arrow_scale.0), differs(|a, b| a.arrow_scale.1 == b.arrow_scale.1)),
         can_align,
     }
 }
@@ -1004,8 +1005,12 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
         Some(v) => {
             let a = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(C, "arrowScale must be [start, end]"))?;
-            let f = |i: usize| in_range(a[i].as_f64().ok_or_else(|| bad(C, "bad arrowScale"))?, "arrowScale", ARROW_SCALES, C);
-            Some((f(0)?, f(1)?))
+            let f = |i: usize| match &a[i] {
+                Value::Null => Ok(None),
+                v => in_range(v.as_f64().ok_or_else(|| bad(C, "bad arrowScale"))?, "arrowScale", ARROW_SCALES, C).map(Some),
+            };
+            let ends = (f(0)?, f(1)?);
+            (ends != (None, None)).then_some(ends)
         }
     };
     let flip = match text_param(p, "flipProfile", C)? {
@@ -1035,8 +1040,8 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, C)?.of_kind(s, false);
     let arrows_and_profile = |st: &mut StrokeLayer| {
-        if let Some(sc) = scale {
-            st.arrow_scale = sc;
+        if let Some((start, end)) = scale {
+            st.arrow_scale = (start.unwrap_or(st.arrow_scale.0), end.unwrap_or(st.arrow_scale.1));
         }
         if swap {
             std::mem::swap(&mut st.start_arrow, &mut st.end_arrow);

@@ -321,6 +321,7 @@ struct World {
     last_gradient: crate::GradientPaint,
     recent_colors: Vec<crate::Color>,
     pending_paint: Option<crate::Paint>,
+    paints_outside_groups: Option<cmd::paint::GroupPaints>,
     choices: Choices,
     journal: Journal,
     /// The Concept to Vector jobs, and the number of the first job made after the run started.
@@ -453,10 +454,7 @@ impl World {
     fn working(s: &Session) -> Self {
         let mut docs = s.docs.clone();
         for st in &mut docs {
-            st.history.undo.clear();
-            st.history.redo.clear();
-            st.history.bookmarks.clear();
-            st.history.start_swatch_prefix();
+            st.history.start_run();
         }
         Self {
             swatch_renames: s.swatch_renames.working(),
@@ -476,6 +474,7 @@ impl World {
             last_gradient: s.last_gradient.clone(),
             recent_colors: s.recent_colors.clone(),
             pending_paint: s.pending_paint.clone(),
+            paints_outside_groups: s.paints_outside_groups.clone(),
             choices: Choices::of(s),
             journal: s.journal.of_run(),
             concept_jobs: s.concept_jobs_snapshot(),
@@ -505,6 +504,7 @@ impl World {
         swap(&mut self.last_gradient, &mut s.last_gradient);
         swap(&mut self.recent_colors, &mut s.recent_colors);
         swap(&mut self.pending_paint, &mut s.pending_paint);
+        swap(&mut self.paints_outside_groups, &mut s.paints_outside_groups);
         self.choices.swap(s);
         swap(&mut self.journal, &mut s.journal);
         s.swap_concept_jobs(&mut self.concept_jobs);
@@ -558,6 +558,7 @@ pub(crate) struct Savepoint {
     last_gradient: crate::GradientPaint,
     recent_colors: Vec<crate::Color>,
     pending_paint: Option<crate::Paint>,
+    paints_outside_groups: Option<cmd::paint::GroupPaints>,
     choices: Choices,
     journal: usize,
     concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,
@@ -598,6 +599,7 @@ impl Savepoint {
             last_gradient: s.last_gradient.clone(),
             recent_colors: s.recent_colors.clone(),
             pending_paint: s.pending_paint.clone(),
+            paints_outside_groups: s.paints_outside_groups.clone(),
             choices: Choices::of(s),
             journal: s.journal.len(),
             concept_jobs: s.concept_jobs_snapshot(),
@@ -657,7 +659,7 @@ impl Savepoint {
         s.last_solid = self.last_solid;
         s.last_gradient = self.last_gradient;
         s.recent_colors = self.recent_colors;
-        s.pending_paint = self.pending_paint;
+        s.put_back_waiting_paint((self.pending_paint, self.paints_outside_groups));
         self.choices.put(s);
         s.journal.truncate(self.journal);
         s.restore_concept_jobs(self.concept_jobs);
@@ -2641,6 +2643,34 @@ mod history_tests {
         assert!(world.docs[0].history.bookmarks().is_empty());
         assert_eq!(world.docs[0].history.bytes(), 0);
         assert_eq!(s.doc().unwrap().history.bookmarks().len(), 1);
+    }
+
+    /// A script that runs as a step of a batch keeps its own steps within the History States limit, although the batch
+    /// keeps all of its steps until it ends. A step that the script takes back leaves the script's steps to redo.
+    #[test]
+    fn a_script_in_a_batch_keeps_its_steps_within_the_limit_and_its_steps_to_redo() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let history = &mut s.doc_mut().unwrap().history;
+        history.limit = crate::History::MIN_STEPS;
+        assert!(history.hold());
+        let mut original = World::working(&s);
+        original.swap(&mut s);
+        let draw = |s: &mut Session| {
+            let save = Savepoint::take(s, "shape.rectangle");
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1, "height": 1})).unwrap();
+            save
+        };
+        for _ in 0..2 * crate::History::MIN_STEPS {
+            draw(&mut s).keep(&mut s);
+            let history = &s.doc().unwrap().history;
+            assert!(history.undo.len() <= history.limit);
+        }
+        for _ in 0..2 {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert!(draw(&mut s).restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.redo.len(), 2);
     }
 
     /// A failed branch must put the set-aside redo back without changing trimmed edits.

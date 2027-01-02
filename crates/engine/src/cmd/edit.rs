@@ -186,7 +186,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Begin Undo Group",
             [],
             None,
-            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); a preview, or a step of a command.batch that runs as a preview, cannot begin one",
+            "{label?: string} until edit.undoGroup.end, the edits made in the document active at the begin, and in each document opened or created before then (also when no document is open; the edits of a command that opens a document and edits it stay that command's undo step), are one undo step in that document, named `label` (else after its first edit); in a document that was open before the begin and is switched to (document.activate), each edit stays its own undo step: for automation, such as MCP command_batch with `atomic` (#1163); in a command.batch, a group that ends in the batch is part of the batch's undo step (which can have the batch's name in place of `label`, unless the group has an edit from before the batch), and one still open after the batch is an undo step of its own, apart from the batch's edits before it; a preview, or a step of a command.batch that runs as a preview, cannot begin one",
             always,
             undo_group_begin
         ),
@@ -195,7 +195,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "End Undo Group",
             [],
             None,
-            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return; a preview, or a step of a command.batch that runs as a preview, cannot close one",
+            "{cancel?: bool} close the undo group: its edits stay one undo step or, with `cancel`, are undone and the prior Redo steps return, and when it had edits the last color, the last gradient and the recent colors are then those applied outside the group; a cancel in or after a command.batch keeps the batch's edits from before the group began; a preview, or a step of a command.batch that runs as a preview, cannot close one",
             always,
             undo_group_end
         ),
@@ -814,6 +814,23 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     Ok(())
 }
 
+/// Parts of [`Unrecorded`], a bit for each: the grid preferences, the export settings, and the perspective grid's five
+/// view options and its active plane. Choosing a brush or a symbol is no edit, so these two have none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UnrecordedParts(u8);
+
+impl UnrecordedParts {
+    /// These parts and those of `more`.
+    pub(crate) fn and(self, more: Self) -> Self {
+        UnrecordedParts(self.0 | more.0)
+    }
+
+    /// Whether these parts and `others` have one in common.
+    pub(crate) fn meet(self, others: Self) -> bool {
+        self.0 & others.0 != 0
+    }
+}
+
 /// The document state that commands also change without an undo step: the perspective grid's view
 /// options (whether it shows, Lock Grid, Lock Station Point, Snap to Grid and Show Rulers), its
 /// active plane, the grid preferences, the export settings, and the current brush and symbol. Each
@@ -841,6 +858,30 @@ impl Unrecorded {
             symbol: d.unknown.get(super::brushsym::CURRENT_SYMBOL).cloned(),
             perspective,
         }
+    }
+
+    /// Whether this state differs between `a` and `b`.
+    pub(crate) fn differ(a: &Document, b: &Document) -> bool {
+        let stored = [vectorcraft_brush::CURRENT_KEY, super::brushsym::CURRENT_SYMBOL, vectorcraft_tools::distort::perspective::DOC_KEY];
+        let same = a.grid == b.grid && a.export_settings == b.export_settings && stored.iter().all(|key| a.unknown.get(*key) == b.unknown.get(*key));
+        !same && Self::of(a) != Self::of(b)
+    }
+
+    /// The parts of this state that differ between `a` and `b`, apart from the current brush and symbol.
+    pub(crate) fn changed(a: &Document, b: &Document) -> UnrecordedParts {
+        if !Self::differ(a, b) {
+            return UnrecordedParts::default();
+        }
+        let (a, b) = (Self::of(a), Self::of(b));
+        let bit = |changed: bool, at: usize| u8::from(changed) << at;
+        let perspective = match (a.perspective, b.perspective) {
+            (Some((a_options, a_plane)), Some((b_options, b_plane))) => {
+                (0..5).fold(bit(a_plane != b_plane, 7), |bits, i| bits | bit(a_options[i] != b_options[i], 2 + i))
+            }
+            (None, None) => 0,
+            _ => u8::MAX << 2,
+        };
+        UnrecordedParts(bit(a.grid != b.grid, 0) | bit(a.export_settings != b.export_settings, 1) | perspective)
     }
 
     /// This state after a step from `step` to `back`: a part the step did not change stays as it is,
@@ -1026,6 +1067,8 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.effect = e.effect;
     turned.subject = e.subject;
     turned.edited_after_entry = e.edited_after_entry;
+    turned.edited_unrecorded = e.edited_unrecorded;
+    turned.cleared_redo = e.cleared_redo;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;
@@ -1113,6 +1156,8 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.effect = e.effect;
     turned.subject = e.subject;
     turned.edited_after_entry = e.edited_after_entry;
+    turned.edited_unrecorded = e.edited_unrecorded;
+    turned.cleared_redo = e.cleared_redo;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
     turned.appearance_item_changed = e.appearance_item_changed;
     turned.appearance_item_remaps = e.appearance_item_remaps;

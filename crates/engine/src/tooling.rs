@@ -4104,7 +4104,7 @@ impl Session {
 
     fn measure_deferred_preview(&mut self, cmd: &str, p: &Value, trim: u64) -> Option<DeferredFeedback> {
         let text_place = self.tool_text_offsets();
-        let (snapshot, selection, isolation, revision, paint, interaction_fields) = {
+        let (snapshot, selection, isolation, revision, waiting, interaction_fields) = {
             let st = self.active()?;
             let it = st.interaction.as_ref()?;
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
@@ -4128,7 +4128,7 @@ impl Session {
                 it.artboards_again.clone(),
                 it.origins.clone(),
             );
-            (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
+            (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.waiting_paint(), interaction_fields)
         };
         let preview_count = self.preview_count;
         // The Selection tool keeps its handles on the key object also while a drag transforms pattern tiles alone.
@@ -4182,7 +4182,7 @@ impl Session {
         if let Some(place) = text_place {
             self.put_tool_text_place(place);
         }
-        self.pending_paint = paint;
+        self.put_back_waiting_paint(waiting);
         // A measurement for canvas feedback leaves the preview count as it was.
         self.preview_count = preview_count;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), trim, overlays, transform_box })

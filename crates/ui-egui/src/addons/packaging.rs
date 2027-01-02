@@ -33,7 +33,7 @@ use vectorcraft_engine::doc::Document;
 
 use super::cleanup::Positional;
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::apply_scoped_number;
 use crate::field_grid::controls_line;
 use crate::menus::{Sep, c, cp};
 use crate::panels::color::indicator_paint;
@@ -368,11 +368,7 @@ fn show_angle(app: &mut VectorcraftApp, ui: &mut Ui, kept: &Rows) {
     };
     // One undo step per edit of the field; a cancel reverts it.
     if let Some(edit) = edit {
-        apply_edits(app, &edit, EditPath::Scope, |app, a: &Option<f64>, _| {
-            if let Some(a) = a {
-                run(app, json!({ "angle": a }));
-            }
-        });
+        apply_scoped_number(app, &edit.events, |app, a: &f64| run(app, json!({ "angle": a })));
     }
     if reset {
         run(app, json!({ "reset": true }));
