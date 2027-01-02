@@ -153,7 +153,8 @@ fn named(bytes: &[u8]) -> Named {
 /// The encoding name in the XML declaration, which is in the first 200 bytes, as the file writes it.
 fn declared(bytes: &[u8]) -> Option<String> {
     let start = bytes.get(..200).unwrap_or(bytes);
-    if !start.starts_with(b"<?xml") {
+    // Other instructions, such as `<?xml-stylesheet`, name no encoding of the file.
+    if !start.strip_prefix(b"<?xml").and_then(<[u8]>::first).is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
     let declaration = String::from_utf8_lossy(start.split(|b| *b == b'>').next()?);
@@ -451,6 +452,8 @@ mod tests {
             assert_eq!(read_everywhere(declared, compress_bytes(&bytes)), Ok((whole.clone(), None)), "{declared}, compressed");
             assert_eq!(read_everywhere(declared, bytes), Ok((whole, None)), "{declared}");
         }
+        let instruction = "<?xml-editor encoding=\"windows-1252\"?><svg>\u{e9}</svg>";
+        assert_eq!(read_everywhere("no declaration", instruction.into()), Ok((instruction.to_owned(), None)));
     }
 
     #[test]

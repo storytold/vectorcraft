@@ -17959,8 +17959,9 @@ what they hold, and `desc` and `title`: no scripts, no event attributes, and ima
 holds at most 64. `svgFilter.define {xml, replace?}` adds
 a filter after the others, or with `replace` replaces the filter of that name, which keeps its name; a name another
 filter has is refused, and the same filter again records no undo step. `svgFilter.delete {name}` removes one, and `svgFilter.import
-{path?|svg?}` adds the `<filter>` elements of an SVG file (at most 16 MB, not SVGZ, the first 256 filters) or of SVG text, leaving out the names the
-document already has and the filters `svgFilter.define` would refuse (`{added, skipped}`). Each change is one undo
+{path?|svg?|dataBase64?}` adds the `<filter>` elements of an SVG file (at most 16 MB, not SVGZ, the first 256 filters) or of SVG text, leaving out the names the
+document already has and the filters `svgFilter.define` would refuse (`{added, skipped, filters, warnings}`). A file is read in the
+encoding that it names, as `document.open` reads it, with the same warning about bytes that are no character of it. Each change is one undo
 step. `svgFilter.apply {name, ids?|id?, item?, index?, aligned?}` applies one as the live effect `svg.filter`, as `effect.apply` does,
 in one undo step; with `index` it puts the filter in the place of the applied `svg.filter` effect at that index of
 `item`, as `effect.setParams` does, and an index that is not an applied SVG filter is an error. With `aligned: true`,

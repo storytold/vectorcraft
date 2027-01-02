@@ -1405,7 +1405,9 @@ fn import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fonts = super::fonts::generation();
     let (mut src, mut warnings) = super::fileio::import_svg(&svg, None).map_err(|e| bad(C, e.to_string()))?;
-    warnings.extend(unread.filter(|warning| !warnings.contains(warning)));
+    if let Some(unread) = unread.filter(|warning| !warnings.contains(warning)) {
+        warnings.push(unread);
+    }
     warnings.extend(src.bring_within_a_canvas());
     super::place::group_styled_layers(&mut src, false, &mut warnings);
     for note in Clipboard::measure_read(&mut src, fonts) {
