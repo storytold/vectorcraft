@@ -401,8 +401,8 @@ impl<'a> Collector<'a> {
         self.warnings.push(message);
     }
 
-    /// Warns about `notes`, what reading the linked document at `path` changed in it: the copy, which
-    /// is written again with its links relinked, has the changes too.
+    /// Warns about `notes`, what reading the linked document at `path` changed in it and what earlier
+    /// apps change in the copy, which is written again with its links relinked.
     fn warn_changed(&mut self, lines: &mut Vec<String>, path: &str, notes: Vec<String>) {
         for note in notes {
             self.warn(lines, format!("{path}: {note}"));
@@ -603,10 +603,12 @@ impl<'a> Collector<'a> {
                                     options.compress = compressed;
                                     options.include_linked = include_linked;
                                     let nested = super::fileio::with_readable_settings_folder(&nested);
-                                    match vectorcraft_format::save_with(&nested, &options) {
-                                        Ok(rewritten) => {
+                                    match super::fileio::save_attachment(&nested, &options) {
+                                        Ok((rewritten, limited)) => {
                                             bytes = share_file(rewritten);
-                                            self.warn_changed(&mut lines, &shown, saved.depth_notes);
+                                            let mut notes = saved.depth_notes;
+                                            notes.extend(limited.into_iter().map(str::to_owned));
+                                            self.warn_changed(&mut lines, &shown, notes);
                                         }
                                         Err(e) => self.warn(
                                             &mut lines,
@@ -918,9 +920,9 @@ fn collect_and_write(
     }
     let mut entries = std::mem::take(&mut collector.entries);
     let doc = super::links::with_previews_apart(&doc);
-    let (bytes, warning) =
+    let (bytes, limited) =
         super::fileio::save_attachment(&doc, &vectorcraft_format::SaveOptions::for_doc(&doc)).map_err(|e| bad(C, e.to_string()))?;
-    collector.warnings.extend(warning.map(str::to_owned));
+    collector.warnings.extend(limited.into_iter().map(str::to_owned));
     entries.insert(0, (doc_name.clone(), share_file(bytes)));
     let mut taken = std::mem::take(&mut collector.taken);
     let lines = collector.sections.concat();

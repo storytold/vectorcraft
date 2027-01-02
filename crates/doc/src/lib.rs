@@ -71,6 +71,8 @@ pub use symbol_variants::{
     name_template_sources_in_with, name_template_sources_with,
 };
 pub mod action_studio;
+mod late_type;
+pub use late_type::LateType;
 pub mod links;
 pub mod live;
 pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, MadeArt, RecordedEntry};

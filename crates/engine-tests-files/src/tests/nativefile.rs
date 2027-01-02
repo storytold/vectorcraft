@@ -543,6 +543,111 @@ fn a_save_for_an_older_version_warns_of_a_mojikumi_set_it_cannot_hold() {
     }
 }
 
+/// An app that reads only versions below 6 draws see-through type opaque and drops its opacity: a file
+/// for it, and the editing data in another format, keeps the opacity and says so once.
+#[test]
+fn a_save_warns_of_type_opacity_that_earlier_apps_drop() {
+    use vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE;
+    let opened = |opacity: &str| {
+        let text = format!(r#"<text x="20" y="50" font-size="24" fill-opacity="{opacity}">Glass</text>"#);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">{text}</svg>"#);
+        let mut s = Session::new();
+        open(&mut s, "type.svg", svg.as_bytes());
+        s
+    };
+    let dir = vectorcraft_testkit::TempDir::new("type-opacity");
+    for (opacity, late) in [("0.3", true), ("1", false)] {
+        for version in 1..=vectorcraft_format::VERSION {
+            let params = json!({"format": "vectorcraft", "version": version, "preview": false, "pdfCompatible": false});
+            let r = opened(opacity).execute("document.serialize", &params).unwrap();
+            assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), usize::from(late && version < 6), "{opacity}, version {version}: {}", r["warnings"]);
+        }
+        // Without a version asked for, and as the editing data of the other formats.
+        let native = dir.join("type.vectorcraft");
+        for (command, params) in [
+            ("document.save", json!({"path": native})),
+            ("document.save", json!({"path": dir.join("type.ai"), "pdfCompatible": false, "editingData": false})),
+            ("document.exportPdf", json!({"preserveEditing": true})),
+            ("document.export", json!({"format": "svg", "preserveEditing": true})),
+            ("document.export", json!({"format": "eps", "previewFormat": "none", "thumbnails": false})),
+        ] {
+            let r = opened(opacity).execute(command, &params).unwrap();
+            assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), usize::from(late), "{opacity}, {command} {params}: {}", r["warnings"]);
+        }
+        // A file without the editing data opens the same in every version.
+        for (command, params) in
+            [("document.exportPdf", json!({"preserveEditing": false})), ("document.export", json!({"format": "svg", "preserveEditing": false}))]
+        {
+            let r = opened(opacity).execute(command, &params).unwrap();
+            assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), 0, "{opacity}, {command} {params}: {}", r["warnings"]);
+        }
+        let bytes = std::fs::read(&native).unwrap();
+        assert_eq!(json_of(&bytes)["version"], 5, "{opacity}");
+        let mut s = Session::new();
+        open(&mut s, "type.vectorcraft", &bytes);
+        assert_eq!(s.doc().unwrap().doc.late_type().see_through, late, "{opacity}: the file keeps the opacity");
+        let mut s = opened(opacity);
+        s.execute("document.save", &json!({"path": native})).unwrap();
+        let r = s.execute("file.package", &json!({"copyFonts": false, "report": false})).unwrap();
+        assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), usize::from(late), "{opacity}, package: {}", r["warnings"]);
+    }
+}
+
+/// An app that reads only versions below 6 ignores the Line Breaking Options of Warichu and drops them:
+/// a file for it says so once when the type has one that is not the default.
+#[test]
+fn a_save_warns_of_warichu_options_that_earlier_apps_drop() {
+    use vectorcraft_engine::cmd::fileio::WARICHU_BREAKS;
+    for (before, late) in [(2, true), (1, false)] {
+        for (version, old) in [(5, true), (6, false)] {
+            let mut s = session();
+            let id = s.execute("text.create", &json!({"text": "割注の文字", "x": 20, "y": 20})).unwrap()["id"].clone();
+            s.execute("text.setFormat", &json!({"id": id, "warichu": true, "warichuCharsBefore": before})).unwrap();
+            let r = s.execute("file.saveCopy", &json!({"version": version, "preview": false, "pdfCompatible": false})).unwrap();
+            assert_eq!(warnings_of(&r, WARICHU_BREAKS), usize::from(late && old), "{before}, version {version}: {}", r["warnings"]);
+        }
+    }
+    // Editing data with both kinds of type reports each of them once.
+    let mut s = Session::new();
+    open(&mut s, "type.svg", SEE_THROUGH_SVG.as_bytes());
+    let id = s.execute("text.create", &json!({"text": "割注の文字", "x": 20, "y": 20})).unwrap()["id"].clone();
+    s.execute("text.setFormat", &json!({"id": id, "warichu": true, "warichuCharsBefore": 2})).unwrap();
+    let r = s.execute("document.export", &json!({"format": "svg", "preserveEditing": true})).unwrap();
+    for warning in [vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE, WARICHU_BREAKS] {
+        assert_eq!(warnings_of(&r, warning), 1, "{warning}: {}", r["warnings"]);
+    }
+}
+
+/// An SVG file with one line of type at 30% fill opacity.
+const SEE_THROUGH_SVG: &str =
+    r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100"><text x="20" y="50" font-size="24" fill-opacity="0.3">Glass</text></svg>"#;
+
+/// See-through type that is left only in the art of a stored brush is reported too.
+#[test]
+fn a_save_warns_of_see_through_type_in_a_stored_brush() {
+    use vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE;
+    let mut s = Session::new();
+    open(&mut s, "type.svg", SEE_THROUGH_SVG.as_bytes());
+    let mut ids = vec![];
+    s.doc().unwrap().doc.layers[0].walk(&mut |n| {
+        if matches!(n.kind, vectorcraft_doc::NodeKind::Text(_)) {
+            ids.push(n.id.0);
+        }
+    });
+    assert_eq!(ids.len(), 1, "the type of the file");
+    for (kept, warned) in [(true, 1), (false, 0)] {
+        if kept {
+            s.execute("brush.new", &json!({"type": "scatter", "name": "Glass", "ids": ids})).unwrap();
+            s.execute("edit.clear", &json!({"ids": ids})).unwrap();
+            assert!(vectorcraft_brush::find(&s.doc().unwrap().doc, "Glass").is_some(), "the brush is stored");
+        } else {
+            s.execute("brush.delete", &json!({"name": "Glass"})).unwrap();
+        }
+        let r = s.execute("file.saveCopy", &json!({"version": 5, "preview": false, "pdfCompatible": false})).unwrap();
+        assert_eq!(warnings_of(&r, SEE_THROUGH_TYPE), warned, "with the brush: {kept}: {}", r["warnings"]);
+    }
+}
+
 /// An app that reads only versions below 4 takes Color Halftone radii of 4 to 127 pt: 8 px at 300 ppi
 /// is under that and is reported, 20 px is within it.
 #[test]

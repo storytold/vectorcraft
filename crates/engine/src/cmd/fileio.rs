@@ -168,7 +168,7 @@ pub use naming::{NameParts as FileNameParts, parse_date as parse_file_date, rend
 pub(crate) use native::preview_png;
 pub(super) use native::save_attachment;
 pub(crate) use native::small_preview_png;
-pub use native::{BEYOND_CANVAS, with_compression_pref};
+pub use native::{BEYOND_CANVAS, SEE_THROUGH_TYPE, WARICHU_BREAKS, with_compression_pref};
 #[cfg(not(target_arch = "wasm32"))]
 pub use own_file::write_atomic;
 pub use own_file::{OwnFile, OwnFileCell, comparing_own_file, one_file};

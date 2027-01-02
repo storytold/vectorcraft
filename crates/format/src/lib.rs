@@ -378,7 +378,7 @@ struct Body {
     limited: Limited,
 }
 
-/// What opens changed from the file [`save_to`] wrote.
+/// What opens changed from the file [`save_to`] wrote, here or in the apps that read its version.
 ///
 /// For the settings of effects (a hidden effect's too) and paragraphs that the file's version can't
 /// hold, the file has the nearest value the apps of that version take, so its art looks different
@@ -397,6 +397,10 @@ pub struct Limited {
     /// A Mojikumi set that apps before version [`EFFECT_VALUES_SINCE`] don't know
     /// ([`Document::store_known_mojikumi`]).
     pub mojikumi: bool,
+    /// Character settings that the file keeps and that apps before version [`EFFECT_VALUES_SINCE`]
+    /// don't know: they draw the type without them, and leave them out when they save the file again
+    /// ([`Document::late_type`]).
+    pub late_type: vectorcraft_doc::LateType,
 }
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
@@ -453,6 +457,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         limited.pucker_bloat = d.store_legacy_pucker_bloat();
         // Those apps refuse a file that names a Mojikumi set they don't know.
         limited.mojikumi = d.store_known_mojikumi();
+        limited.late_type = d.late_type();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
@@ -628,8 +633,9 @@ const JSON_CHUNK: usize = 64 << 10;
 /// [`save_with`], written to `w` as it is made: the JSON is serialized straight into it (through
 /// the compressor when compressing) and the images are copied in from the document, so the file
 /// is never held in memory as a whole. Give it a buffered writer. On an error `w` has part of a
-/// file: write to a temporary file ([`write_atomic_with`]). Returns the effect settings the version
-/// can't hold and whether reopening removes or resets anything beyond the canvas.
+/// file: write to a temporary file ([`write_atomic_with`]). Returns what the version can't hold or
+/// reopening changes, and the settings that the file keeps but that earlier apps don't know
+/// ([`Limited`]).
 pub fn save_to(doc: &Document, o: &SaveOptions, w: impl Write) -> Result<Limited, FormatError> {
     save_to_within(doc, o, Limits::default(), save_budget(), w)
 }
@@ -2515,6 +2521,35 @@ mod tests {
             assert_eq!(version_for(&back), 5, "the values it was given fit");
             let NodeKind::Text(type_object) = &back.layers[0].children().unwrap()[0].kind else { panic!("the type") };
             assert_eq!(type_object.para.mojikumi, set, "a set earlier apps know");
+        }
+    }
+
+    /// Character opacity and Warichu's Line Breaking Options don't ask for version 6: a file of each
+    /// version keeps them, and a save for apps that don't know them reports them.
+    #[test]
+    fn late_character_settings_stay_in_version_5_and_are_reported() {
+        use vectorcraft_doc::{CharStyle, LateType, NodeKind, TextObject};
+        let opacity = LateType { see_through: true, ..LateType::default() };
+        let breaks = LateType { warichu_breaks: true, ..LateType::default() };
+        for (style, late) in [
+            (CharStyle::default(), LateType::default()),
+            (CharStyle { fill_opacity: 0.25, ..CharStyle::default() }, opacity),
+            (CharStyle { warichu: true, warichu_chars_before: 3, ..CharStyle::default() }, breaks),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            let (l, id) = (d.layers[0].id, d.alloc_id());
+            let type_object = TextObject::point(craft_geom::Point::new(10.0, 10.0), "Aa", style.clone());
+            d.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(type_object)))).unwrap();
+            assert_eq!(version_for(&d), 5, "{late:?}");
+            for version in MIN_VERSION..=VERSION {
+                let mut bytes = Vec::new();
+                let limited = save_to(&d, &SaveOptions { version, ..SaveOptions::default() }, &mut bytes).unwrap();
+                let want = if version < 6 { late } else { LateType::default() };
+                assert_eq!(limited, Limited { late_type: want, ..Limited::default() }, "version {version}");
+                let back = load(&bytes).unwrap();
+                let NodeKind::Text(type_object) = &back.node(id).unwrap().kind else { panic!("the type") };
+                assert_eq!(type_object.runs[0].style, style, "version {version}");
+            }
         }
     }
 
