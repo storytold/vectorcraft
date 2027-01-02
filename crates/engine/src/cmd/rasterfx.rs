@@ -66,7 +66,7 @@ pub(super) use moved::MovedImages;
 pub(super) use report::MembersLeft;
 #[cfg(test)]
 pub(crate) use report::UNSIZED_SYMBOLS;
-use report::{FlattenReport, LiveRasterBudget};
+use report::{FlattenReport, LiveRasterBudget, Mixing};
 use shadow_cache::ShadowCache;
 #[cfg(test)]
 pub(crate) use sized::ROOM as SIZED_ROOM;
@@ -994,7 +994,7 @@ fn make_raster_image(
     let scale = image_scale(d, n);
     if !below {
         let mixes = InkMixes::of_job(report.as_deref());
-        let job = report.as_deref().map_or_else(SpotJob::default, |r| SpotJob { plates: Some(&r.spot_plates), mixes: Some(&mixes) });
+        let job = report.as_deref().map_or_else(SpotJob::default, |r| SpotJob { plates: r.spot_plates.as_ref(), mixes: Some(&mixes) });
         let holds = if placements_refused { Holds::PlacedCopies } else { Holds::Everything };
         let image = effect_image_with_cache(d, &whole, holds, scale, stored, None, job)?;
         if let Some(report) = report {
@@ -1047,13 +1047,13 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 /// `members`: one, two when it holds ink amounts and can need an opacity mask, or the images that
 /// keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
-    raster_images_for(d, n, (below, members), &BTreeSet::new(), true)
+    raster_images_for(d, n, (below, members), None, true)
 }
 
 /// [`raster_images`] for a job that prints the spot inks of `plates` on plates of their own
 /// ([`spots::Spots::for_plates`]), and for a file whose images can hold ink amounts (`inks`) or not.
-fn raster_images_for(d: &Document, n: &Node, (below, members): (bool, bool), plates: &BTreeSet<String>, inks: bool) -> u32 {
-    if !below && let Some(spots) = spots::Spots::for_plates(d, &effect_art(d, n, below, members), Some(plates)) {
+fn raster_images_for(d: &Document, n: &Node, (below, members): (bool, bool), plates: Option<&BTreeSet<String>>, inks: bool) -> u32 {
+    if !below && let Some(spots) = spots::Spots::for_plates(d, &effect_art(d, n, below, members), plates) {
         return spots.images(|| raster_pixels(d, n, below, members));
     }
     let masked = inks
@@ -1175,8 +1175,9 @@ fn rasterize_effect_image(
     });
     let placement_cost = |image: &Node| added.saturating_mul(image.count_with_masks());
     let mixes = InkMixes::of_job(report.as_deref());
+    let noted = report.is_some().then_some(&mixes);
     let mut make = |d: &mut Document, plates: Option<&BTreeSet<String>>| {
-        let image = match rasterize_in_spots(d, &whole, &p, ink_amounts, SpotJob { plates, mixes: plates.map(|_| &mixes) }) {
+        let image = match rasterize_in_spots(d, &whole, &p, ink_amounts, SpotJob { plates, mixes: noted }) {
             Some(image) => image,
             None => {
                 let image =
@@ -1207,7 +1208,7 @@ fn rasterize_effect_image(
         }
         let image = match (report.as_deref_mut(), key) {
             (Some(report), Some(key)) => shared_raster(d, report, key, make),
-            (report, _) => make(d, report.map(|r| &r.spot_plates)),
+            (report, _) => make(d, report.and_then(|r| r.spot_plates.as_ref())),
         };
         // Only the first use of a shared raster looks for mixes, so they are noted before that use can be refused.
         if let (Some(report), Some(image)) = (report.as_deref_mut(), &image) {
@@ -1272,7 +1273,7 @@ fn shared_raster(
     }
     let warnings = || (vectorcraft_render::decode_failures(), vectorcraft_render::rasterize_band_fallbacks(), uncut_strokes());
     let before = warnings();
-    let (image, lobes) = effects::stroke::with_lobe_fallback(|| make(d, Some(&report.spot_plates)));
+    let (image, lobes) = effects::stroke::with_lobe_fallback(|| make(d, report.spot_plates.as_ref()));
     let image = image?;
     if !lobes && before == warnings() {
         report.placed_rasters.keep(key, image.clone());
@@ -1701,6 +1702,56 @@ fn blends_below(fx: &RasterFx) -> bool {
     fx.is_below() && effects::paints_with_mode(fx) && fx.mode() != Some(BlendMode::Normal)
 }
 
+/// The most of red, green and blue in the color of a shadow that looks the same multiplied as painted over the art.
+/// Black ink alone is below it.
+const NEAR_BLACK: f32 = 0.15;
+
+/// Does shadow or outer glow `fx` have another color over art than it would without its blend mode? A black one
+/// that multiplies or darkens does not, nor does a white one that screens or lightens.
+fn tints_below(fx: &RasterFx) -> bool {
+    let plain = match fx {
+        RasterFx::DropShadow { mode, color, darkness: None, .. } | RasterFx::OuterGlow { mode, color, .. } => match mode {
+            BlendMode::Multiply | BlendMode::Darken => color.to_rgb().iter().all(|c| *c < NEAR_BLACK),
+            BlendMode::Screen | BlendMode::Lighten => color.to_rgb().iter().all(|c| *c > 1.0 - NEAR_BLACK),
+            _ => false,
+        },
+        _ => false,
+    };
+    blends_below(fx) && !plain
+}
+
+/// Does a fill or stroke of `n` mix with the art of the object under it ([`over_art`]) in a way that a file which
+/// keeps `mixing` loses when each of them is an object of its own? One image of the object then has its colors.
+fn rows_mix(n: &Node, mixing: Mixing) -> bool {
+    if mixing == Mixing::Kept {
+        return false;
+    }
+    let opaque = mixing == Mixing::Opaque;
+    n.appearance.items.iter().enumerate().skip(over_art(n)).filter(|(_, i)| effects::draws(i)).any(|(at, i)| {
+        let fx = effects::raster_effects(i.effects());
+        // Only an effect can paint anything for a fill or stroke at 0% opacity.
+        if i.opacity() <= 0.0 && fx.is_empty() {
+            return false;
+        }
+        let below = fx.iter().all(RasterFx::is_below);
+        // Paint that no effect makes into pixels stays a vector object.
+        let fades = if opaque { translucent(i) } else { i.opacity() < 1.0 && !matches!(i.paint(), Paint::Gradient(_)) };
+        i.blend() != BlendMode::Normal
+            || (fades && below)
+            || ((fx.iter().any(tints_below) || opaque && !fx.is_empty()) && !(below && covers_own_art(n, at)))
+    })
+}
+
+/// Does fill `at` of `n` hide all that the object paints under it, so that its shadow shows on none of that? The
+/// fills of a path have one area, which an effect that is not a raster effect may change.
+fn covers_own_art(n: &Node, at: usize) -> bool {
+    let shown = |i: &AppearanceItem| i.effects().iter().filter(|e| e.visible).count();
+    let (under, rest) = n.appearance.items.split_at(at);
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && under.iter().filter(|i| effects::draws(i)).all(|i| i.is_fill() && shown(i) == 0)
+        && rest.first().is_some_and(|i| i.is_fill() && !translucent(i) && shown(i) == effects::raster_effects(i.effects()).len())
+}
+
 fn loses_row_or_shadow_blend(n: &Node) -> bool {
     // The image of a fill or stroke whose shadow or glow has a mode of its own.
     if effects::pixels_blend(n) != BlendMode::Normal {
@@ -1797,6 +1848,14 @@ pub(crate) fn image_needs_frame(n: &Node) -> bool {
 /// many outlines for them? One image then holds them, with the frame or path they blend with.
 pub(crate) fn rows_over_budget(doc: &Document, n: &Node) -> bool {
     effects::has_type_row_raster(n) && splits_for_blends(n) && !effects::type_row_split_fits(doc, n)
+}
+
+/// Does staging make type `n` and its painted frame one image? Its fills and strokes then blend with the frame in it
+/// ([`image_needs_frame`]), would copy too many outlines ([`rows_over_budget`]), or mix in a way that a file which
+/// keeps `mixing` loses ([`rows_mix`]).
+fn staged_with_frame(doc: &Document, n: &Node, mixing: Mixing) -> bool {
+    let mixes = || effects::has_type_row_raster(n) && rows_mix(n, mixing);
+    image_needs_frame(n) || (effects::has_painted_type_frame(n) && (rows_over_budget(doc, n) || mixes()))
 }
 
 /// Do the raster effects on `n` itself all paint below its art?
@@ -2290,9 +2349,10 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(prepared);
     }
+    let mixed = rows_mix(n, report.mixing);
     let framed_rows = effects::has_type_row_raster(n) && effects::has_painted_type_frame(n) && imaged(n, which);
     if n.type_path_shape().is_some_and(|shape| framed_rows || needs(&shape, which))
-        && !(framed_rows && (image_needs_frame(n) || rows_over_budget(out, n)))
+        && !(framed_rows && (mixed || image_needs_frame(n) || rows_over_budget(out, n)))
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = walk(out, &group, report).unwrap_or(group);
@@ -2316,6 +2376,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     let whole = matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)));
     if !below
         && !whole
+        && !mixed
         && let Some(g) = split_items(out, n)
     {
         note_split_losses(n, &g, report);
@@ -2450,7 +2511,7 @@ fn live_object_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -
         return None;
     }
     let mut budget = report.live_raster;
-    reserve_images(out, &unmasked, which, &report.spot_plates, &mut budget)?;
+    reserve_images(out, &unmasked, which, report.spot_plates.as_ref(), &mut budget)?;
     report.live_raster = budget;
     Some(in_place_of(out, n, report, group))
 }
@@ -2532,7 +2593,7 @@ fn nest_knockout_members(d: &mut Document, m: &mut Node, enclosing: bool) {
 fn reserve_member_images(out: &mut Document, members: &[Arc<Node>], report: &mut FlattenReport) -> Option<()> {
     let mut budget = report.live_raster;
     for member in members {
-        reserve_images(out, member, report.which, &report.spot_plates, &mut budget)?;
+        reserve_images(out, member, report.which, report.spot_plates.as_ref(), &mut budget)?;
     }
     report.live_raster = budget;
     Some(())
@@ -2542,7 +2603,7 @@ fn reserve_member_images(out: &mut Document, members: &[Arc<Node>], report: &mut
 /// opacity mask in `n` has raster effects and effects that make copies of its art. `plates`: the
 /// spot inks that print on plates of their own ([`FlattenReport::spot_plates`]). The live objects in `n`
 /// take their own images ([`live_object_group`]).
-fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: &BTreeSet<String>, budget: &mut LiveRasterBudget) -> Option<()> {
+fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: Option<&BTreeSet<String>>, budget: &mut LiveRasterBudget) -> Option<()> {
     if !needs(n, which) {
         return Some(());
     }
@@ -2554,7 +2615,7 @@ fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: &BTreeSet<St
             return None;
         }
         // No plate separates a mask ([`FlattenReport::in_mask`]).
-        reserve_images(d, &art, which, &BTreeSet::new(), budget)?;
+        reserve_images(d, &art, which, Some(&BTreeSet::new()), budget)?;
     }
     if let Some(frame) = n.type_path_shape() {
         reserve_images(d, &frame, which, plates, budget)?;
@@ -2566,6 +2627,7 @@ fn reserve_images(d: &mut Document, n: &Node, which: Which, plates: &BTreeSet<St
         let below = below_only(n);
         if !below
             && !matches!(raster_fx_below(n, 0).last(), Some(RasterFx::Rasterize(_)))
+            && !rows_mix(n, budget.mixing)
             && let Some(group) = split_items(d, n)
         {
             return reserve_images(d, &group.with_mask(None), which, plates, budget);
@@ -2725,7 +2787,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
         }
         return Some(prepared);
     }
-    if n.visible && imaged(n, report.which) && (image_needs_frame(n) || (effects::has_painted_type_frame(n) && rows_over_budget(out, n))) {
+    if n.visible && imaged(n, report.which) && staged_with_frame(out, n, report.mixing) {
         let mut v = n.clone();
         strip_raster(&mut v, false);
         return staged_image(out, n, v, report);
@@ -2976,14 +3038,14 @@ fn reserve_added_images(d: &Document, n: &Node, drawn: &Node, report: &mut Flatt
     let before = report.live_raster;
     let all = LiveRasterBudget { images: usize::MAX, pixels: u64::MAX, placements: usize::MAX, ..before };
     let mut left = all;
-    reserve_stage_images(d, n, 1, Some(&report.spot_plates), &mut left)?;
+    reserve_stage_images(d, n, 1, report.spot_plates.as_ref(), &mut left)?;
     let mut budget = LiveRasterBudget {
         images: before.images.saturating_add(all.images - left.images),
         pixels: before.pixels.saturating_add(all.pixels - left.pixels),
         placements: before.placements.saturating_add(all.placements - left.placements),
         ..before
     };
-    reserve_stage_images(d, drawn, 1, Some(&report.spot_plates), &mut budget)?;
+    reserve_stage_images(d, drawn, 1, report.spot_plates.as_ref(), &mut budget)?;
     report.live_raster = LiveRasterBudget {
         images: budget.images.min(before.images),
         pixels: budget.pixels.min(before.pixels),
@@ -3017,7 +3079,7 @@ fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> 
     }
     let mut art = placed_instance_art(out, &source, n, report)?;
     let mut budget = report.live_raster;
-    let reserved = reserve_stage_images(out, &art, 1, Some(&report.spot_plates), &mut budget).is_some();
+    let reserved = reserve_stage_images(out, &art, 1, report.spot_plates.as_ref(), &mut budget).is_some();
     if adjusted {
         art = effects::adjust_in_document(out, &art, None)?;
     }
@@ -3200,13 +3262,13 @@ fn reserve_live_images_group(out: &Document, n: &Node, report: &mut FlattenRepor
         let copies = r.instances(Some(out));
         let mut budget = report.live_raster;
         for source in r.repeated() {
-            reserve_stage_images(out, source, copies, Some(&report.spot_plates), &mut budget)?;
+            reserve_stage_images(out, source, copies, report.spot_plates.as_ref(), &mut budget)?;
         }
     }
     // Baking paints the fills and strokes of the groups in it.
     let group = drawn_live_group(out, n, report, false)?;
     let mut budget = report.live_raster;
-    reserve_stage_images(out, &group, 1, Some(&report.spot_plates), &mut budget)?;
+    reserve_stage_images(out, &group, 1, report.spot_plates.as_ref(), &mut budget)?;
     report.live_raster = budget;
     Some(group)
 }
@@ -3237,13 +3299,13 @@ fn reserve_stage_images(
         reserve_stage_images(out, &frame, copies, spot_plates, budget)?;
     }
     if let Some(mask) = n.extras().mask.as_ref().filter(|m| budget.masks && !m.disabled) {
-        reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
+        reserve_stage_images(out, &mask.drawn_art(), copies, Some(&BTreeSet::new()), budget)?;
     }
     let placed = stage_own.then(|| effects::placed_image_group(n)).flatten();
     if let Some(group) = placed.as_ref().filter(|g| below_only(g)) {
         return reserve_stage_members(out, group, copies, spot_plates, budget);
     }
-    if placed.is_some() || image_needs_frame(n) || (stage_own && effects::rasterize_stage(n).is_some()) {
+    if placed.is_some() || staged_with_frame(out, n, budget.mixing) || (stage_own && effects::rasterize_stage(n).is_some()) {
         // Each painted stage makes at least one placement and one image.
         if copies > budget.images.min(budget.placements) {
             return None;
@@ -3273,7 +3335,7 @@ fn reserve_stage_members(
     // Only the opacity mask of a clipping path is staged ([`staged_members`]).
     let clip = n.clipping_path().filter(|c| budget.masks && hidden::written(c));
     if let Some(mask) = clip.and_then(|c| c.extras().mask.as_ref()).filter(|m| !m.disabled) {
-        reserve_stage_images(out, &mask.drawn_art(), copies, None, budget)?;
+        reserve_stage_images(out, &mask.drawn_art(), copies, Some(&BTreeSet::new()), budget)?;
     }
     n.children_over_clipping_path()
         .skip(usize::from(n.clipping_path().is_some()))
@@ -3490,11 +3552,11 @@ fn lists_stage(n: &Node) -> bool {
         || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && holds_stage(&m.art))
 }
 
-/// Make the images of `which` in `out` ones its file can hold: SVG has no spot inks to keep.
-fn inks_for(out: &mut Document, which: Which) {
-    if which != Which::All {
-        out.raster_effects.preserve_spot_colors = false;
-    }
+/// Make the images of raster effects in `out` ones that a file with images `stored` so can hold. One
+/// of RGB images, such as an SVG file or a metafile, has no spot inks to keep, and a metafile has no
+/// blending mode that prints the image of a spot ink over that of the process colors.
+fn inks_for(out: &mut Document, stored: Stored) {
+    out.raster_effects.preserve_spot_colors &= stored.inks;
 }
 
 /// A copy of `doc` with [`staged`] applied in its layers, symbol definitions and pattern tiles,
@@ -3514,7 +3576,7 @@ fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Documen
     let mut out = Document::clone(&mounted);
     out.keep_inline_sizes_of(&mounted);
     report.reserve_piece_ids(&mut out);
-    inks_for(&mut out, report.which);
+    inks_for(&mut out, report.stored);
     let mut changed = false;
     report.overridden_symbols = overridden_symbols(&out);
     report.symbols = StagedSymbols::of(&out, &report.overridden_symbols);
@@ -3762,6 +3824,7 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     let mut changed = !live.is_empty() || symbols.iter().any(Option::is_some);
     put(&mut out.symbols, &symbols);
     symbols::add_live_art(out, live);
+    keep_stand_ins(out, &tiles);
     for (slot, prepared) in out.patterns.iter_mut().flat_map(|p| p.art.iter_mut()).zip(tiles) {
         if let Some(art) = prepared {
             *slot = Arc::new(art);
@@ -3769,6 +3832,26 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         }
     }
     changed
+}
+
+/// Keep the paint that stands in for the tiles of each pattern of `out` that gets new art from `tiles`,
+/// which holds one entry for each root of their art ([`vectorcraft_doc::PatternDef::stand_in_art`]): the
+/// images in the new art have no color to look up.
+fn keep_stand_ins(out: &mut Document, tiles: &[Option<Node>]) {
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut tiles = tiles.iter();
+    let kept: Vec<Option<Arc<Node>>> = out
+        .patterns
+        .iter()
+        .map(|p| {
+            // The count takes the entries of all its roots, so the next pattern starts at its own.
+            let changed = tiles.by_ref().take(p.art.len()).flatten().count() > 0;
+            if changed { p.art_to_stand_in(&|st| brushes.stroke(out, st).is_some()) } else { None }
+        })
+        .collect();
+    for (pattern, art) in out.patterns.iter_mut().zip(kept).filter(|(_, art)| art.is_some()) {
+        pattern.stand_in_art = art;
+    }
 }
 
 /// `nodes` with [`staged`] applied, `None` when none changes.
@@ -3809,31 +3892,43 @@ pub fn flatten_raster_effects_for_print(doc: &Document, set: &vectorcraft_pdf::P
 pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
+    on_deep_stack(doc, || flatten_raster_effects_here(doc, print))
+}
+
+/// [`flatten_raster_effects_noting`] on this thread ([`on_deep_stack`]).
+fn flatten_raster_effects_here(doc: &Document, print: Option<&vectorcraft_pdf::PrintSettings>) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
     if let Some(set) = print.filter(|set| set.output.mode.separates()) {
-        report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
+        let mut plates: BTreeSet<String> = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
         let spots = doc.spot_ink_names();
         // In a CMYK document without spot inks, the process colors of Registration are its tint already.
         if !spots.is_empty() || doc.color_mode == ColorMode::Rgb {
             // The plates separate the display color of a swatch that the job converts to process.
             let converted = vectorcraft_pdf::spots_printed_as_process(doc, set, None);
             let process = spots.into_iter().filter(|name| vectorcraft_doc::inks::spot_color(doc, name).is_none() && !converted.contains(name));
-            report.spot_plates.extend(process.chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]));
+            plates.extend(process.chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]));
             report.converted = Arc::new(converted);
         }
+        report.spot_plates = Some(plates);
     }
-    let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
-    let run = || match masked {
-        Some(masked) => {
-            report.mask_definitions = masked.names;
-            report.mask_sources = masked.sources;
-            flatten_noting(&masked.doc, &mut report)
-        }
-        None => flatten_noting(doc, &mut report),
-    };
+    let mut run = || flatten_with_mask_definitions(doc, &mut report);
     match print {
         Some(set) => vectorcraft_pdf::keeping_mesh_inks(doc, set, run),
         None => run(),
+    }
+}
+
+/// [`flatten_noting`], with copies of the symbols, patterns and placed files that opacity masks show where
+/// the images in them differ from those on the page ([`masks::own_definitions`]).
+fn flatten_with_mask_definitions(doc: &Document, report: &mut FlattenReport) -> (Option<Document>, LostImages) {
+    // The copies and the flattening both mount the placed files.
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+    if let Some(masked) = masks::own_definitions(doc, report.kept_plates()) {
+        report.mask_definitions = masked.names;
+        report.mask_sources = masked.sources;
+        flatten_noting(&masked.doc, report)
+    } else {
+        flatten_noting(doc, report)
     }
 }
 
@@ -3849,10 +3944,97 @@ pub(super) fn flatten_raster_effects_in_rgb_unclipped(doc: &Document) -> (Option
 }
 
 fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages) {
-    let mut report = FlattenReport::new(Which::All, doc);
-    (report.stored.inks, report.live_raster.inks) = (false, false);
-    (report.clips, report.live_raster.clips) = (clips, clips);
-    flatten_noting(doc, &mut report)
+    on_deep_stack(doc, || {
+        let mut report = FlattenReport::new(Which::All, doc);
+        (report.stored.inks, report.live_raster.inks) = (false, false);
+        (report.clips, report.live_raster.clips) = (clips, clips);
+        let mixing = if clips { Mixing::Translucent } else { Mixing::Opaque };
+        (report.mixing, report.live_raster.mixing) = (mixing, mixing);
+        flatten_noting(doc, &mut report)
+    })
+}
+
+/// What the engine and the crates below it count on a thread for the warnings and output of an export,
+/// carried to the thread that [`on_deep_stack`] runs the export on, and read back when it ends.
+#[derive(Clone)]
+struct Carried {
+    effects: vectorcraft_render::effects::carry::Carried,
+    render: vectorcraft_render::carry::Carried,
+    brush: vectorcraft_brush::Carried,
+    held: super::fileio::HiddenArtwork,
+    output_files: Option<super::links::OutputFiles>,
+    read_limit: Option<usize>,
+}
+
+impl Carried {
+    /// The counts of this thread.
+    fn here() -> Self {
+        Self {
+            effects: vectorcraft_render::effects::carry::carried(),
+            render: vectorcraft_render::carry::carried(),
+            brush: vectorcraft_brush::carried(),
+            held: hidden::held_artwork(),
+            output_files: super::links::captured_output_files(),
+            read_limit: super::fileio::read_limit(),
+        }
+    }
+
+    /// Puts these counts on this thread.
+    fn set(&self) {
+        self.effects.set();
+        self.render.set();
+        self.brush.set();
+        hidden::set_held_artwork(self.held);
+        super::links::set_captured_output_files(self.output_files.clone());
+        super::fileio::set_read_limit(self.read_limit);
+    }
+}
+
+thread_local! {
+    /// Whether this thread is doing the work of an export on a deep stack ([`on_deep_stack_if`]), where an
+    /// export that the work starts runs where it is.
+    static ON_DEEP_STACK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as doing the work of an export on a deep stack, while it lives.
+struct OnDeepStack(bool);
+
+impl OnDeepStack {
+    fn enter() -> Self {
+        Self(ON_DEEP_STACK.replace(true))
+    }
+}
+
+impl Drop for OnDeepStack {
+    fn drop(&mut self) {
+        ON_DEEP_STACK.set(self.0);
+    }
+}
+
+/// Runs the work of an export of `doc` on a deep stack when `doc` draws deeper than a small stack is
+/// sized for ([`vectorcraft_doc::depth::draws_past_max_depth`]): the recursion of such a document needs the
+/// room of a thread of its own. Any other document runs where it is asked for, as it always has.
+fn on_deep_stack<T: Send>(doc: &Document, work: impl Fn() -> T + Sync) -> T {
+    let deep = !ON_DEEP_STACK.get() && vectorcraft_doc::depth::draws_past_max_depth(doc);
+    on_deep_stack_if(deep, work)
+}
+
+/// [`on_deep_stack`] for work that is deep when `deep` is set, and that does not run on a deep stack already.
+/// The counts and scopes of this thread that the work reads or notes (the engine's, those of the crates below
+/// it, the document's own and the text crate's) are put on that thread, and what the work leaves on it is put
+/// back here when it ends, so the warnings the export gives are the same.
+fn on_deep_stack_if<T: Send>(deep: bool, work: impl Fn() -> T + Sync) -> T {
+    if !deep || ON_DEEP_STACK.get() {
+        return work();
+    }
+    let inherited = Carried::here();
+    let (done, ended) = vectorcraft_text::with_deep_stack(|| {
+        inherited.set();
+        let _deep = OnDeepStack::enter();
+        (work(), Carried::here())
+    });
+    ended.set();
+    done
 }
 
 /// [`flatten`], with the images that failed to decode in the effects it drew and those that lose a
@@ -3884,9 +4066,11 @@ pub(in crate::cmd) type BlendLosses = std::collections::BTreeMap<String, Arc<Vec
 /// them an SVG filter (Effect › SVG Filters) also makes its object an image. Reports the images that
 /// failed to decode in the effects, and those that lose a blend mode.
 pub(in crate::cmd) fn flatten_pixel_effects_for(doc: &Document, filters: bool) -> (Option<Document>, LostImages, BlendLosses) {
-    let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
-    let (flat, lost) = flatten_noting(doc, &mut report);
-    (flat, lost, report.blends_lost)
+    on_deep_stack(doc, || {
+        let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
+        let (flat, lost) = flatten_noting(doc, &mut report);
+        (flat, lost, report.blends_lost)
+    })
 }
 
 /// What [`flatten_svg_link_effects`] makes of a document: what [`flatten_pixel_effects_for`] does, with
@@ -3896,10 +4080,12 @@ pub(super) type FlattenedLinks = (Option<Document>, Option<report::SvgPreviews>,
 /// [`flatten_pixel_effects_for`] for SVG Images: Link, which still uses saved pixels when effects
 /// turn artwork into generated images: with those previews.
 pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> FlattenedLinks {
-    let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
-    report.track_svg_previews(doc);
-    let (flat, lost) = flatten_noting(doc, &mut report);
-    (flat, report.svg_previews, lost, report.blends_lost)
+    on_deep_stack(doc, || {
+        let mut report = FlattenReport::new(Which::Pixel { cmyk: doc.color_mode == ColorMode::Cmyk, filters }, doc);
+        report.track_svg_previews(doc);
+        let (flat, lost) = flatten_noting(doc, &mut report);
+        (flat, report.svg_previews, lost, report.blends_lost)
+    })
 }
 
 /// Whether the symbols or pattern tiles of `doc` hold raster effects that `which` turns into images
@@ -3968,7 +4154,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // inline keeps its layout. The art of placed files is mounted by now, and only sizing and staging,
     // which keep the sizes themselves, have changed the art of symbols.
     out.keep_inline_sizes_of(src);
-    inks_for(&mut out, which);
+    inks_for(&mut out, report.stored);
     report.knocked_out = doc.page_knockout;
     if let Some(layers) = walk_all(&mut out, &src.layers, report) {
         out.layers = layers;
@@ -4049,10 +4235,12 @@ pub fn export_pdf_with_report(
 ) -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
     use super::fileio::HiddenArtwork;
 
-    let (mut r, lost) = export_pdf_noting(doc, opts)?;
-    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
-    lost.note_unturned(doc, Some(&vectorcraft_pdf::page_art_areas(doc, opts)?), hidden, false, &mut r.warnings);
-    Ok(r)
+    on_deep_stack(doc, || -> std::result::Result<vectorcraft_pdf::ExportReport, vectorcraft_pdf::PdfError> {
+        let (mut r, lost) = export_pdf_noting_here(doc, opts)?;
+        let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, opts)? { HiddenArtwork::PdfLayers } else { HiddenArtwork::Omitted };
+        lost.note_unturned(doc, Some(&vectorcraft_pdf::page_art_areas(doc, opts)?), hidden, false, &mut r.warnings);
+        Ok(r)
+    })
 }
 
 /// The hidden objects that a PDF of `doc` with `opts` holds.
@@ -4070,8 +4258,9 @@ pub(super) fn pdf_hidden_artwork(
 /// use. `written` is `doc` with its raster effects as images. An image that staging made for a symbol
 /// or pattern can be drawn into another image, so it counts when the pages of `doc` use that symbol or
 /// pattern. An image made for a symbol instance that has raster effects of its own counts when the pages
-/// show the instance, and one made for an object in a placed file when the pages show the file. An
-/// object that is not in the trees of `doc` or of a placed file counts wherever it is.
+/// show the instance. An image made for an object in a placed file counts when its source key is drawn
+/// in `doc` or `written`. An object that is not in the trees of `doc` or of a placed file counts wherever
+/// it is.
 fn keep_written_reductions(
     report: &mut FlattenReport,
     doc: &Document,
@@ -4144,6 +4333,14 @@ pub(super) fn export_pdf_noting(
     doc: &Document,
     opts: &vectorcraft_pdf::PdfOptions,
 ) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
+    on_deep_stack(doc, || export_pdf_noting_here(doc, opts))
+}
+
+/// [`export_pdf_noting`] on this thread ([`on_deep_stack`]).
+fn export_pdf_noting_here(
+    doc: &Document,
+    opts: &vectorcraft_pdf::PdfOptions,
+) -> std::result::Result<(vectorcraft_pdf::ExportReport, LostImages), vectorcraft_pdf::PdfError> {
     let _layouts = vectorcraft_text::OutputLayouts::begin();
     // Flattening and the writer both mount the placed files.
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
@@ -4161,8 +4358,8 @@ pub(super) fn export_pdf_noting(
     // The effects of all of the art are prepared. A brush stroke cut in them counts only when it is on the
     // pages, which write the objects within 1 pt of their area. The writer counts what it cuts itself.
     let shown: Vec<_> = vectorcraft_pdf::page_art_areas(doc, opts)?.into_iter().map(|area| area.inflate(1.0, 1.0)).collect();
-    let again = |art: &Document| flatten_noting(art, &mut new_report(art));
-    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_noting(doc, &mut report), again);
+    let again = |art: &Document| flatten_with_mask_definitions(art, &mut new_report(art));
+    let prepare = || super::fileio::counting_cuts_over(doc, &shown, hidden, || flatten_with_mask_definitions(doc, &mut report), again);
     let ((flat, lost), fallback) = effects::stroke::with_lobe_fallback(prepare);
     // Flattening stops early when cancelled, leaving a half-flattened copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| vectorcraft_pdf::PdfError::Cancelled)?;
@@ -4182,6 +4379,70 @@ pub(super) fn export_pdf_noting(
 
 #[cfg(test)]
 mod tests {
+    /// The brush counts an export makes on the thread it runs on are counted on the thread that started it,
+    /// and the work starts with the counts that thread had.
+    #[test]
+    fn an_export_on_a_deep_stack_counts_its_cuts_on_the_thread_that_started_it() {
+        use vectorcraft_brush::{restore_strokes_cut, strokes_cut};
+
+        restore_strokes_cut(3);
+        super::on_deep_stack_if(true, || {
+            assert_eq!(strokes_cut(), 3, "the work starts with the count of the thread that asked for it");
+            restore_strokes_cut(4);
+        });
+        assert_eq!(strokes_cut(), 4);
+    }
+
+    /// A document nested `levels` groups deep in its first layer, built without the checks of an edit.
+    fn nested_document(levels: usize) -> vectorcraft_doc::Document {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let mut inner = Node::path(doc.alloc_id(), Default::default(), Appearance::default());
+        for _ in 0..levels {
+            inner = Node::group(doc.alloc_id(), vec![Arc::new(inner)]);
+        }
+        if let Some(children) = Arc::make_mut(&mut doc.layers[0]).children_mut() {
+            children.push(Arc::new(inner));
+        }
+        doc
+    }
+
+    /// A document that draws no deeper than a small stack is sized for stays on the thread that exports it.
+    #[test]
+    fn a_shallow_export_stays_on_its_thread() {
+        let shallow = vectorcraft_doc::Document::new(100.0, 100.0);
+        let here = std::thread::current().id();
+        assert_eq!(super::on_deep_stack(&shallow, || std::thread::current().id()), here);
+    }
+
+    /// A document that draws past the depth cap is exported on a thread of its own.
+    #[test]
+    fn a_deep_export_runs_on_a_thread_of_its_own() {
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let here = std::thread::current().id();
+        assert_ne!(super::on_deep_stack(&deep, || std::thread::current().id()), here);
+    }
+
+    /// Blends between spot colors stay live in a separation that is made on a deep stack, as they do on the
+    /// thread that asks for it.
+    #[test]
+    fn keeping_spot_blends_survives_the_deep_stack() {
+        let kept = vectorcraft_render::effects::keeping_spot_blends(|| {
+            super::on_deep_stack_if(true, vectorcraft_render::effects::keeps_spot_blends_in_scope)
+        });
+        assert!(kept);
+    }
+
+    /// The placed reads that an output prepares are used by the export of a deep document on its deep stack.
+    #[test]
+    fn prepared_placed_reads_are_used_by_a_deep_export() {
+        let deep = nested_document(vectorcraft_doc::depth::MAX_DEPTH);
+        let _reads = deep.use_prepared_placed_reads();
+        assert!(super::on_deep_stack(&deep, vectorcraft_doc::placed_document::prepared_placed_reads_in_scope));
+    }
+
     #[test]
     fn finishing_clipping_parts_keeps_nested_masks_shared() {
         use std::sync::Arc;
@@ -4493,9 +4754,11 @@ mod tests {
             });
             (turned, upright, live)
         };
-        assert_eq!(made(&super::flatten_raster_effects(&d).unwrap()), (1, 2, 0), "PDF and print");
+        let pdf_flat = super::flatten_raster_effects(&d).unwrap();
+        assert_eq!(made(&pdf_flat), (1, 2, 0), "PDF and print");
         // The filters of SVG draw the shadow.
-        assert_eq!(made(&super::flatten_pixel_effects(&d).unwrap()), (1, 1, 1), "SVG");
+        let svg_flat = super::flatten_pixel_effects(&d).unwrap();
+        assert_eq!(made(&svg_flat), (1, 1, 1), "SVG");
 
         let pdf = super::export_pdf_with_report(&d, &Default::default()).unwrap();
         assert_eq!(pdf.warnings, Vec::<String>::new());
@@ -4513,13 +4776,16 @@ mod tests {
         shadowed.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
         let key = "engine-masked-file";
         let (mut d, placed) = placing(key, 52, Document::new(100.0, 100.0), vec![shadowed]);
-        assert!(super::masks::own_definitions(&d).is_none(), "no opacity mask");
+        assert!(super::masks::own_definitions(&d, super::report::KeptPlates::OfJob).is_none(), "no opacity mask");
 
         let mut masked = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 90.0)), Appearance::default_art());
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
         let masked_id = masked.id;
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
-        let super::masks::OwnMaskArt { doc: out, names, sources } = super::masks::own_definitions(&d).expect("a copy for the mask");
+        assert!(super::masks::own_definitions(&d, super::report::KeptPlates::Composite).is_none(), "composite colors");
+        assert!(super::masks::own_definitions(&d, super::report::KeptPlates::All).is_none(), "no image with spot plates");
+        let super::masks::OwnMaskArt { doc: out, names, sources } =
+            super::masks::own_definitions(&d, super::report::KeptPlates::OfJob).expect("a copy for the mask");
         let NodeKind::PlacedDocument(p) = &out.node(masked_id).unwrap().extras().mask.as_ref().unwrap().art.kind else { panic!("the placed file") };
         assert_ne!(p.key, key);
         assert_eq!(sources.get(&SharedArt::File(p.key.clone())), Some(&SharedArt::File(key.into())));
@@ -4547,7 +4813,8 @@ mod tests {
         file.images.insert("inner".into(), read.images[inner].clone());
         let (d, _) = placing(outer, 54, file, vec![visible, masked]);
 
-        let super::masks::OwnMaskArt { doc: out, names, sources } = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let super::masks::OwnMaskArt { doc: out, names, sources } =
+            super::masks::own_definitions(&d, super::report::KeptPlates::OfJob).expect("a copy for the mask");
         let (mut shown, mut in_masks) = (vec![], vec![]);
         out.placed_art_of(outer).unwrap().walk(&mut |n| {
             let mask = n.extras().mask.as_ref().map(|m| &m.art.kind);
@@ -4610,7 +4877,7 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
 
-        let sources = super::masks::own_definitions(&d).expect("a copy for the mask").sources;
+        let sources = super::masks::own_definitions(&d, super::report::KeptPlates::OfJob).expect("a copy for the mask").sources;
         let mut found: Vec<String> = sources.values().map(|source| format!("{source:?}")).collect();
         found.sort();
         let expected = [SharedArt::File(outer.into()), SharedArt::File(inner.into()), SharedArt::Symbol("placed:engine-masked-outer/Badge".into())];
@@ -7118,11 +7385,66 @@ mod tests {
         let drawn: u64 =
             made.iter().map(|image| if let NodeKind::Image(im) = &image.kind { u64::from(im.width) * u64::from(im.height) } else { 0 }).sum();
         let pixels = 2 * super::raster_pixels(&d, &n, true, false) - 1;
-        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, clips: true, inks: true, masks: true };
+        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+        let mut budget = super::LiveRasterBudget { images: 2, pixels, placements: 0, ..full };
         let before = budget.pixels;
-        super::reserve_images(&mut d, &n, super::Which::All, &Default::default(), &mut budget).unwrap();
+        super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
         assert!(drawn > 0);
         assert_eq!((budget.images, before - budget.pixels), (0, drawn));
+    }
+
+    /// Two feathered fills, of which the upper one multiplies, take an image each where the file has blend modes,
+    /// and one image together in a metafile.
+    #[test]
+    fn a_member_whose_fills_mix_reserves_one_image_for_a_metafile() {
+        use super::Mixing;
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node};
+
+        let mut d = Document::new(400.0, 400.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb8(108, 81, 36)), Paint::None, 0.0));
+        let lower = n.appearance.fill_mut().unwrap();
+        lower.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
+        let mut upper = lower.clone();
+        upper.blend = BlendMode::Multiply;
+        n.appearance.items.push(AppearanceItem::Fill(upper));
+        let full = super::FlattenReport::new(super::Which::All, &d).live_raster;
+        let taken = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
+            let mut budget = super::LiveRasterBudget { mixing, ..full };
+            super::reserve_images(&mut d, &n, super::Which::All, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [2, 1, 1]);
+    }
+
+    /// In a metafile, staging makes one image of type and its painted frame when a fill of the type multiplies over
+    /// them. The limit on images counts it.
+    #[test]
+    fn framed_type_whose_fills_mix_reserves_the_image_that_staging_makes() {
+        use super::Mixing;
+        use vectorcraft_color::{BlendMode, Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let area = json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        let doc = (*s.doc().unwrap().doc).clone();
+        let mut text = doc.node(id).unwrap().clone();
+        let mut upper = FillLayer::new(Paint::solid(Color::rgb8(32, 96, 208)));
+        upper.blend = BlendMode::Multiply;
+        upper.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 5.0}), visible: true });
+        text.appearance.items.push(AppearanceItem::Fill(upper));
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0)));
+        let full = super::FlattenReport::new(super::Which::All, &doc).live_raster;
+        let taken = [Mixing::Kept, Mixing::Translucent, Mixing::Opaque].map(|mixing| {
+            let mut budget = super::LiveRasterBudget { mixing, ..full };
+            super::reserve_stage_images(&doc, &text, 1, None, &mut budget).unwrap();
+            full.images - budget.images
+        });
+        assert_eq!(taken, [0, 1, 1]);
     }
 
     /// A see-through Rasterize image of ink amounts takes a second image for its opacity mask, and one in a
@@ -7138,7 +7460,7 @@ mod tests {
         let full = super::FlattenReport::new(super::Which::All, &doc).live_raster;
         let taken = [true, false].map(|inks| {
             let mut budget = super::LiveRasterBudget { inks, ..full };
-            super::reserve_images(&mut doc, &square, super::Which::All, &Default::default(), &mut budget).unwrap();
+            super::reserve_images(&mut doc, &square, super::Which::All, None, &mut budget).unwrap();
             full.images - budget.images
         });
         assert_eq!(taken, [2, 1]);

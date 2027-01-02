@@ -14,6 +14,7 @@ use crate::*;
 mod cgm;
 mod document_inks;
 mod import;
+mod invert;
 mod pict;
 mod pict_export;
 

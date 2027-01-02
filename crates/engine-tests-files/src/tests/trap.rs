@@ -42,6 +42,11 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.02
 }
 
+/// The box of the letters of `text` as they are laid out, which a gradient without a place fits.
+fn laid_out(text: &TextObject) -> Rect {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), text).bounds
+}
+
 /// The traps of the trap group the command made.
 fn traps(s: &Session, v: &Value) -> Vec<Node> {
     let g = node(s, ids(v)[0]);
@@ -96,6 +101,53 @@ fn reverse_traps_spread_the_darker_colour_into_the_lighter() {
     let bb = t[0].geometric_bounds().unwrap();
     assert!(near(bb.x0, 48.0) && near(bb.x1, 50.0), "2 pt into the yellow: {bb:?}");
     assert_eq!(t[0].appearance.fill_paint().color(), Some(BLUE));
+}
+
+/// The fill of a trap has the opacity of the object it spreads from, times that of the object's fill, and not
+/// that of the object it lies on.
+#[test]
+fn a_trap_has_the_opacity_of_the_object_it_spreads() {
+    for (reverse, want) in [(false, 0.25), (true, 0.75)] {
+        let (mut s, a, b) = abutting();
+        s.edit("opacity", |d, _| {
+            d.node_mut(b).unwrap().opacity = 0.75;
+            let yellow = d.node_mut(a).unwrap();
+            yellow.opacity = 0.5;
+            for item in &mut yellow.appearance.items {
+                if let AppearanceItem::Fill(f) = item {
+                    f.opacity = 0.5;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let r = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "reverseTraps": reverse})).unwrap();
+        let t = traps(&s, &r);
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].appearance.fill().unwrap().opacity, t[0].opacity), (want, 1.0), "reversed: {reverse}");
+    }
+}
+
+/// When the strip along an edge can't be made, the command says why, and the document stays as it is.
+#[test]
+fn a_trap_that_cannot_be_made_is_an_error() {
+    let (mut s, a, b) = abutting();
+    // 2,000 thin bars next to each other. A trap as wide as all of them would have outlines that cross too often.
+    let bar = |i: u32| craft_geom::shapes::rectangle(Rect::new(f64::from(i) * 0.5, 0.0, f64::from(i) * 0.5 + 0.25, 550.0)).subpaths;
+    let bars = craft_geom::PathData::new((0..2000).flat_map(bar).collect());
+    let beside = craft_geom::shapes::rectangle(Rect::new(-10.0, 0.0, 0.0, 550.0));
+    s.edit("shapes", |d, _| {
+        for (id, shape) in [(a, bars), (b, beside)] {
+            d.node_mut(id).unwrap().kind =
+                NodeKind::Path { path: shape, rule: craft_geom::FillRule::NonZero, live: None, clipping: false, guide: false };
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (before, undo) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let e = s.execute("object.pathfinder.trap", &json!({"thickness": 1000})).unwrap_err().to_string();
+    assert!(e.contains("too often to combine"), "{e}");
+    assert_eq!((&s.doc().unwrap().doc, s.doc().unwrap().history.undo.len()), (&before, undo));
 }
 
 /// No trap where it would take ink away or add none: at white, and between yellow and a red with as much
@@ -371,7 +423,7 @@ fn a_gradient_on_type_goes_on_where_the_type_shows_it() {
     assert_eq!(t.len(), 1);
     let NodeKind::Text(text) = node(&s, id).kind else { panic!("type stays type") };
     let mut want = ramp;
-    want.pin(text.local_bounds());
+    want.pin(laid_out(&text));
     want.transform(text.xf);
     assert_eq!(t[0].appearance.fill_paint(), Paint::Gradient(Box::new(want)), "placed in the document, not in the type's own space");
 }
@@ -386,7 +438,7 @@ fn a_gradient_on_type_in_a_moved_group_goes_on_where_the_effect_shows_it() {
     let mut text = TextObject::point(Point::new(65.0, 25.0), "H", style);
     text.xf = Affine::rotate_about(0.4, Point::new(70.0, 20.0)) * text.xf;
     let mut want = ramp;
-    want.pin(text.local_bounds());
+    want.pin(laid_out(&text));
     want.transform(Affine::translate((5.0, 0.0)) * text.xf);
     let g = s
         .edit("type", |d, _| {

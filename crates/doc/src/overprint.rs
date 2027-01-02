@@ -217,6 +217,12 @@ fn darkens(overprint: bool, blend: BlendMode, paint: &Paint, discard_white: &Dis
     overprint && blend == BlendMode::Normal && !discard_white.discards(paint)
 }
 
+/// [`darkens`] for stroke `l` of `n`. One in such a white darkens too when the marks of its brush decide (`by_marks`):
+/// they are not in the color of the stroke, and each of their paints overprints or knocks out by itself.
+fn stroke_darkens(n: &Node, l: &crate::StrokeLayer, discard_white: &DiscardWhite, by_marks: &impl Fn(&Node, &crate::StrokeLayer) -> bool) -> bool {
+    l.overprint && l.blend == BlendMode::Normal && (!discard_white.discards(&l.paint) || (l.brush.is_some() && by_marks(n, l)))
+}
+
 /// Whether a file that keeps overprints marks an overprinting fill or stroke of blend mode `mode`, or the
 /// overprinting color of an image in it. The canvas draws one in another mode than Normal in that mode
 /// only. Spot inks take some modes as Normal ([`BlendMode::on_spot_ink`]), and there the paint
@@ -308,21 +314,29 @@ pub fn image_rows_overprint(n: &Node, discard_white: &DiscardWhite) -> bool {
 /// printed plate this approximates their inks printing over the inks below. Darken keeps the
 /// stronger ink of each plate (and each additive channel), so a colour overprinting itself stays
 /// that colour, where Multiply would darken it. White fills and strokes that `discard_white`
-/// (Document Setup → Discard White Overprint) knocks out do so instead. A colorized image
+/// (Document Setup → Discard White Overprint) knocks out do so instead. `by_marks` tells for an
+/// object and such a stroke of it with a brush whether the marks of the brush decide: the stroke
+/// then darkens too, and the whites in those marks knock out as they are drawn. A colorized image
 /// darkens as a whole ([`image_overprints_whole`], with the document's `images`). The fills and
 /// strokes it changes are marked ([`crate::FillLayer::darkened`]).
-pub fn darken_overprints(a: &mut Arc<Node>, discard_white: &DiscardWhite, images: &BTreeMap<String, ImageBlob>) {
-    darken_overprints_except(a, discard_white, images, &|_| false);
+pub fn darken_overprints(
+    a: &mut Arc<Node>,
+    discard_white: &DiscardWhite,
+    images: &BTreeMap<String, ImageBlob>,
+    by_marks: &impl Fn(&Node, &crate::StrokeLayer) -> bool,
+) {
+    darken_where(a, discard_white, images, &|_| true, (&|_| false, by_marks));
 }
 
-/// Apply [`darken_overprints`] while leaving deferred strokes' blends for the drawing stage.
+/// Apply [`darken_overprints`] while leaving deferred strokes' blends for the drawing stage. The
+/// strokes with a known brush are among them, so the paint of each other stroke decides.
 pub fn darken_overprints_except(
     a: &mut Arc<Node>,
     discard_white: &DiscardWhite,
     images: &BTreeMap<String, ImageBlob>,
     defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool,
 ) {
-    darken_where(a, discard_white, images, &|_| true, defer_stroke);
+    darken_where(a, discard_white, images, &|_| true, (defer_stroke, &|_, _| false));
 }
 
 /// On the plate of one ink, prepared for PostScript, draw the overprinting art that can leave the
@@ -333,7 +347,7 @@ pub fn darken_overprints_except(
 /// so do the strokes for which `defer_stroke` is true. Characters darken as they are drawn when
 /// they overprint, so only those painted with a pattern keep overprinting.
 pub fn darken_uneven_overprints(a: &mut Arc<Node>, images: &BTreeMap<String, ImageBlob>, defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool) {
-    darken_where(a, &DiscardWhite::new(false), images, &|p| matches!(p, Paint::Pattern { .. }), defer_stroke);
+    darken_where(a, &DiscardWhite::new(false), images, &|p| matches!(p, Paint::Pattern { .. }), (defer_stroke, &|_, _| false));
     clear_paper_overprints(a, defer_stroke);
 }
 
@@ -442,42 +456,51 @@ fn clear_paper(p: &mut Paint) {
 }
 
 /// Darken the overprinting images of `a`'s subtree, and its overprinting fills and strokes whose
-/// paint `darkened` accepts, but for the strokes `defer_stroke` accepts.
+/// paint `darkened` accepts, but for the strokes `defer_stroke` accepts. `by_marks` is as in
+/// [`darken_overprints`].
 fn darken_where(
     a: &mut Arc<Node>,
     discard_white: &DiscardWhite,
     images: &BTreeMap<String, ImageBlob>,
     darkened: &impl Fn(&Paint) -> bool,
-    defer_stroke: &impl Fn(&crate::StrokeLayer) -> bool,
+    (defer_stroke, by_marks): (&impl Fn(&crate::StrokeLayer) -> bool, &impl Fn(&Node, &crate::StrokeLayer) -> bool),
 ) {
     if !a.has_overprint() {
         return;
     }
+    let whole = image_overprints_whole(a, discard_white, images);
+    let frame = match &a.kind {
+        NodeKind::Text(text) => text.type_path_paint.as_deref(),
+        _ => None,
+    };
+    let rows = a.appearance.items.iter().chain(frame.into_iter().flat_map(|appearance| &appearance.items));
+    // Check brush marks against the object before changing its appearance.
+    let darken: Vec<_> = rows
+        .map(|it| {
+            darkened(it.paint())
+                && match it {
+                    crate::AppearanceItem::Fill(l) => darkens(l.overprint, l.blend, &l.paint, discard_white),
+                    crate::AppearanceItem::Stroke(l) => stroke_darkens(a, l, discard_white, by_marks) && !defer_stroke(l),
+                }
+        })
+        .collect();
     let n = Arc::make_mut(a);
-    let whole = image_overprints_whole(n, discard_white, images);
     let frame = match &mut n.kind {
         NodeKind::Text(text) => text.type_path_paint.as_deref_mut(),
         _ => None,
     };
-    for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
-        if !darkened(it.paint()) {
-            continue;
-        }
+    let rows = n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items));
+    for (it, _) in rows.zip(darken).filter(|(_, darken)| *darken) {
         match it {
-            crate::AppearanceItem::Fill(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) => {
-                (l.blend, l.darkened) = (BlendMode::Darken, true);
-            }
-            crate::AppearanceItem::Stroke(l) if darkens(l.overprint, l.blend, &l.paint, discard_white) && !defer_stroke(l) => {
-                (l.blend, l.darkened) = (BlendMode::Darken, true);
-            }
-            _ => {}
+            crate::AppearanceItem::Fill(l) => (l.blend, l.darkened) = (BlendMode::Darken, true),
+            crate::AppearanceItem::Stroke(l) => (l.blend, l.darkened) = (BlendMode::Darken, true),
         }
     }
     if whole {
         n.blend = BlendMode::Darken;
     }
     for c in n.children_mut().into_iter().flatten() {
-        darken_where(c, discard_white, images, darkened, defer_stroke);
+        darken_where(c, discard_white, images, darkened, (defer_stroke, by_marks));
     }
 }
 
@@ -1198,7 +1221,7 @@ mod tests {
                 f.overprint = true;
             }
             let mut a = Arc::new(n);
-            darken_overprints(&mut a, &discard, &BTreeMap::new());
+            darken_overprints(&mut a, &discard, &BTreeMap::new(), &|_, _| false);
             a.appearance.fill().map(|f| f.blend)
         };
         assert_eq!(blend(spot), Some(BlendMode::Darken));
@@ -1219,10 +1242,36 @@ mod tests {
                 }
             }
             let mut a = Arc::new(n);
-            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new());
+            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new(), &|_, _| false);
             let blends: Vec<_> = a.appearance.items.iter().map(|i| (i.blend(), i.knockout_blend())).collect();
             assert_eq!(blends, [(drawn, own); 2]);
         }
+    }
+
+    /// Discard White Overprint leaves a white stroke knocking out, but for one where the marks of its brush
+    /// decide. That one keeps knocking out where it does not overprint and keeps a blend mode of its own, and
+    /// a white fill knocks out next to it.
+    #[test]
+    fn a_white_stroke_darkens_with_discard_white_on_where_the_marks_of_its_brush_decide() {
+        let white = cmyk(0.0, 0.0, 0.0, 0.0);
+        let drawn = |brush: Option<&str>, overprint: bool, own: BlendMode| {
+            let mut n = Node::path(NodeId(1), Default::default(), Appearance::basic(white.clone(), white.clone(), 2.0));
+            for item in &mut n.appearance.items {
+                match item {
+                    crate::AppearanceItem::Fill(f) => f.overprint = true,
+                    crate::AppearanceItem::Stroke(s) => (s.brush, s.overprint, s.blend) = (brush.map(Into::into), overprint, own),
+                }
+            }
+            let mut a = Arc::new(n);
+            darken_overprints(&mut a, &DiscardWhite::new(true), &BTreeMap::new(), &|_, s| s.brush.as_deref() == Some("Marks"));
+            assert_eq!(a.appearance.fill().map(|f| (f.blend, f.darkened)), Some((BlendMode::Normal, false)));
+            a.appearance.stroke().map(|s| (s.blend, s.darkened))
+        };
+        assert_eq!(drawn(Some("Marks"), true, BlendMode::Normal), Some((BlendMode::Darken, true)));
+        assert_eq!(drawn(Some("Pen"), true, BlendMode::Normal), Some((BlendMode::Normal, false)));
+        assert_eq!(drawn(None, true, BlendMode::Normal), Some((BlendMode::Normal, false)));
+        assert_eq!(drawn(Some("Marks"), false, BlendMode::Normal), Some((BlendMode::Normal, false)));
+        assert_eq!(drawn(Some("Marks"), true, BlendMode::Screen), Some((BlendMode::Screen, false)));
     }
 
     #[test]
@@ -1264,7 +1313,7 @@ mod tests {
     fn a_white_colorized_image_knocks_out_under_discard_white() {
         let image = |color: Paint, discard_white: bool| {
             let mut a = Arc::new(colorized(color, Paint::None));
-            darken_overprints(&mut a, &DiscardWhite::new(discard_white), &BTreeMap::new());
+            darken_overprints(&mut a, &DiscardWhite::new(discard_white), &BTreeMap::new(), &|_, _| false);
             a.blend
         };
         let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
@@ -1292,7 +1341,7 @@ mod tests {
                 f.overprint = true;
             }
             let mut a = Arc::new(n);
-            darken_overprints(&mut a, &discard, &BTreeMap::new());
+            darken_overprints(&mut a, &discard, &BTreeMap::new(), &|_, _| false);
             (a.blend, a.appearance.fill().map(|f| f.blend))
         };
         let spot = linked("White Ink", 0.5);
@@ -1309,7 +1358,7 @@ mod tests {
     fn a_colorized_image_showing_pixels_that_refuse_its_color_keeps_knocking_out() {
         let blend = |images: &BTreeMap<String, ImageBlob>| {
             let mut a = Arc::new(colorized(cmyk(0.0, 0.0, 0.0, 1.0), Paint::None));
-            darken_overprints(&mut a, &DiscardWhite::new(false), images);
+            darken_overprints(&mut a, &DiscardWhite::new(false), images, &|_, _| false);
             a.blend
         };
         let bytes = crate::links::missing_placeholder().unwrap();
@@ -1332,7 +1381,7 @@ mod tests {
                 }
             }
             let mut a = Arc::new(n);
-            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new());
+            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new(), &|_, _| false);
             a.blend
         };
         let shape = "convertToShape.rectangle";
@@ -1362,7 +1411,7 @@ mod tests {
                 f.effects.push(effect);
             }
             let mut a = Arc::new(n);
-            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new());
+            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new(), &|_, _| false);
             a.blend
         };
         assert_eq!(blend(false, 0.0), BlendMode::Darken, "a fill with no opacity paints nothing");
@@ -1377,7 +1426,7 @@ mod tests {
             let mut n = colorized(cmyk(0.0, 0.0, 0.0, 1.0), Paint::None);
             n.appearance.effects.push(crate::Effect { id: id.into(), params: serde_json::json!({}), visible });
             let mut a = Arc::new(n);
-            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new());
+            darken_overprints(&mut a, &DiscardWhite::new(false), &BTreeMap::new(), &|_, _| false);
             a.blend
         };
         assert_eq!(blend("stylize.dropShadow", true), BlendMode::Normal, "a drop shadow is not darkened with the image");

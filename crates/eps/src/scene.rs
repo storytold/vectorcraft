@@ -60,7 +60,7 @@ const IMAGE_ALPHA_L2: &str = "transparent image pixels are written white at Post
 const IMAGE_PARTLY: &str = "partly transparent image pixels are written over white";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
-const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 const LARGE_IMAGE: &str = "an image that is too large for EPS was left out";
 pub(crate) const SPOT_GRADIENTS_RGB: &str = "gradients mixing a spot color with RGB or Lab colors, or with a spot color named for a process ink, are written without the spot ink along or across strokes and in composite print jobs";
 const SPOT_GRADIENTS_CMYK: &str = "RGB and Lab colors in gradients with a spot color are written in CMYK, so the spot ink keeps its plate";
@@ -81,9 +81,10 @@ const SPREAD_CAPPED: &str =
 pub(crate) const SPREAD_STRAIGHTENED: &str =
     "gradients that repeat or reflect with more than 256 Smooth midpoints in all are written with those between a swatch and another color Straight";
 pub(crate) const SPREAD_SIMPLIFIED: &str = "gradients that repeat or reflect are written with fewer stops along the curves of their Smooth midpoints when all their runs would need more than 16384";
-const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
-/// [`DCS_SPOTS`] for a page that no output device separates.
-const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
+/// Warns that the spot plates of placed DCS files print in process colors on a page the output device separates.
+pub(crate) const DCS_SPOTS: &str = "the spot plates of placed DCS files print in process colors when the output device separates the page";
+/// Warns that image spot plates print in process colors on a page that no output device separates.
+pub(crate) const IMAGE_SPOTS: &str = "spot plates of images print in process colors: Level 3 PostScript in CMYK keeps those with a spot swatch of their ink's name, at most 28 in an image";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGE_COUNT: usize = 360;
 /// The most colorants a DeviceN color space may have (PostScript's limit).
@@ -3709,13 +3710,9 @@ impl<'a> Scene<'a> {
                 };
                 let spot_code = plates.as_ref().and_then(|p| self.encode_spot_plates(p));
                 let lost_spots = match &plates {
-                    // An image that is too large is left out, with a warning of its own.
-                    Some(plates) => spot_code.is_none() && !too_large(plates) && plates.spots().any(|p| self.prints_spot(p)),
+                    Some(plates) => spot_code.is_none() && plates.spots().any(|p| self.prints_spot(p)),
                     None => spotted,
                 };
-                if lost_spots {
-                    self.warn(if self.in_rip { DCS_SPOTS } else { IMAGE_SPOTS });
-                }
                 let plates = plates.filter(|_| self.in_rip && spot_code.is_none());
                 let own_inks = blob.filter(|_| plates.is_none() && spot_code.is_none());
                 let inks = match own_inks.map_or(Ok(None), |b| self.cmyk_samples(b)) {
@@ -3744,6 +3741,10 @@ impl<'a> Scene<'a> {
                     return;
                 }
                 let e = code.map(|c| self.add_code(c));
+                // An image that is left out has a warning of its own.
+                if lost_spots && e.is_some() {
+                    self.warn(if self.in_rip { DCS_SPOTS } else { IMAGE_SPOTS });
+                }
                 self.images.insert(cache, e);
                 e
             }
@@ -4199,7 +4200,7 @@ impl<'a> Scene<'a> {
             self.warn(LARGE_IMAGE);
             return None;
         }
-        Some(img.to_rgba8())
+        Some(img.into_rgba8())
     }
 
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when

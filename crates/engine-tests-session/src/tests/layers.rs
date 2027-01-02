@@ -1423,6 +1423,173 @@ fn collect_in_new_layer_refuses_a_clipping_path_and_opacity_mask_art() {
     refused(&mut s, &[row]);
 }
 
+/// While an opacity mask is edited, no command puts a layer or the masked object into the mask, whose art is
+/// a plain group. Release to Layers and Flatten Artwork are off, and a merge or a move that would do it is
+/// refused. The document and its history stay as they are. Other art still goes into the mask.
+#[test]
+fn an_opacity_mask_being_edited_takes_no_layer_and_not_the_object_it_masks() {
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    let (art, mask, free) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 60.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    let other = id(&run(&mut s, "layer.new", json!({})));
+    rect(&mut s, 100.0);
+    run(&mut s, "layer.newSublayer", json!({"parent": other.0}));
+    run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    rect(&mut s, 20.0);
+    assert_eq!(children(&s, editing).len(), 2);
+
+    for (command, params) in [
+        ("layer.releaseToLayers", json!({})),
+        ("layer.releaseToLayers", json!({"id": other.0})),
+        ("layer.releaseToLayersBuild", json!({"id": editing.0})),
+        ("layer.flatten", json!({})),
+        // A merge moves the sublayer of `other`, and the masked object in `layer`.
+        ("layer.merge", json!({"ids": [other.0, editing.0]})),
+        ("layer.merge", json!({"ids": [layer.0, editing.0]})),
+        ("layer.move", json!({"ids": [other.0], "target": editing.0})),
+        ("layer.move", json!({"ids": [other.0], "target": editing.0, "copy": true})),
+        ("layer.move", json!({"ids": [art.0], "target": editing.0})),
+        ("node.move", json!({"id": other.0, "parent": editing.0, "index": 0})),
+        ("node.move", json!({"id": art.0, "parent": editing.0, "index": 0})),
+    ] {
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::cmd::STOP_EDITING_OPACITY_MASK), "{command} {params}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, undos(&s)), (&before, steps), "{command} {params}");
+    }
+    let offered = |s: &Session, row: NodeId| {
+        let d = &s.doc().unwrap().doc;
+        (crate::cmd::can_release_to_layers(d, row), crate::cmd::can_build_layers(d, row))
+    };
+    assert_eq!([offered(&s, editing), offered(&s, other)], [(false, false); 2]);
+    run(&mut s, "layer.move", json!({"ids": [free.0], "target": editing.0}));
+    assert_eq!(parent(&s, free), Some(editing));
+
+    run(&mut s, "transparency.stopEditingOpacityMask", json!({}));
+    assert_eq!(offered(&s, other), (true, true));
+    assert_eq!(ids(&run(&mut s, "layer.releaseToLayers", json!({"id": other.0}))).len(), 1);
+}
+
+/// Removing a masked layer or path cannot leave new or changed art on the editing layer.
+/// Deleting the masked row closes the editor and is undoable.
+#[test]
+fn an_edit_that_would_lose_art_from_the_opacity_mask_editor_is_refused() {
+    for mask_on_layer in [true, false] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id;
+        let (masked, editing, command, params) = if mask_on_layer {
+            rect(&mut s, 20.0);
+            run(&mut s, "layer.new", json!({}));
+            run(&mut s, "layer.target", json!({"id": layer.0}));
+            assert_eq!(run(&mut s, "transparency.makeOpacityMask", json!({}))["id"], json!(layer.0));
+            let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+            rect(&mut s, 30.0);
+            (layer, editing, "layer.merge", json!({"ids": [layer.0, editing.0]}))
+        } else {
+            let line = |s: &mut Session, x: f64| id(&run(s, "shape.line", json!({"x1": x, "y1": 10, "x2": x + 10.0, "y2": 20})));
+            let art = line(&mut s, 0.0);
+            let mask = line(&mut s, 20.0);
+            run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+            run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+            let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+            let path = children(&s, editing)[0];
+            (art, editing, "path.join", json!({"ids": [path.0, art.0]}))
+        };
+        let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::cmd::STOP_EDITING_OPACITY_MASK), "{command}: {e}");
+        assert_eq!((&s.doc().unwrap().doc, undos(&s)), (&before, steps), "{command}");
+
+        run(&mut s, "layer.delete", json!({"id": masked.0}));
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.mask_edit, None, "{command}");
+        assert!(d.node(editing).is_none() && d.node(masked).is_none(), "{command}");
+        assert_eq!(undos(&s), steps + 1, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+}
+
+/// Removing only the mask closes the editor unless the same edit adds or changes art there.
+#[test]
+fn removing_only_the_mask_refuses_changes_to_its_editing_layer() {
+    let mut s = session();
+    let (art, mask) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    let path = children(&s, editing)[0];
+    let redos = |s: &Session| s.doc().unwrap().history.redo.len();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), undos(&s));
+    let redo_steps = redos(&s);
+
+    for insert in [true, false] {
+        let e = s
+            .edit("Remove Mask and Edit Its Art", |d, _| {
+                d.node_mut(art).unwrap().extras_mut().mask = None;
+                let outline = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 40.0, 40.0));
+                if insert {
+                    let n = Node::path(d.alloc_id(), outline, vectorcraft_doc::Appearance::default_art());
+                    d.insert(Some(editing), 0, n)?;
+                } else {
+                    *d.node_mut(path).unwrap().path_data_mut().unwrap() = outline;
+                }
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, crate::cmd::STOP_EDITING_OPACITY_MASK, "insert: {insert}");
+        assert_eq!((&s.doc().unwrap().doc, undos(&s), redos(&s)), (&before, steps, redo_steps), "insert: {insert}");
+    }
+
+    s.edit("Remove Mask", |d, _| {
+        d.node_mut(art).unwrap().extras_mut().mask = None;
+        Ok(())
+    })
+    .unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.mask_edit, None);
+    assert!(d.node(editing).is_none() && d.node(art).unwrap().extras().mask.is_none());
+    assert_eq!(undos(&s), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// A mask stored with a layer in its art keeps that layer while the mask is edited. No other layer goes into it, and
+/// it can be moved out of the mask.
+#[test]
+fn a_layer_stored_in_an_opacity_mask_takes_no_other_layer_and_can_be_moved_out() {
+    let mut s = session();
+    let (art, mask) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [art.0, mask.0]}));
+    let other = id(&run(&mut s, "layer.new", json!({})));
+    s.edit("Store a Layer", |d, _| {
+        let mut stored = Node::layer(d.alloc_id(), "Stored", LayerColor::Preset(0));
+        let mut extras = d.node_mut(art).unwrap().extras_mut();
+        let held = extras.mask.as_mut().unwrap();
+        stored.children_mut().unwrap().push(held.art.clone());
+        held.art = std::sync::Arc::new(stored);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "transparency.editOpacityMask", json!({"id": art.0}));
+    let editing = s.doc().unwrap().doc.mask_edit.unwrap().layer;
+    let stored = children(&s, editing)[0];
+    assert!(node(&s, stored).is_layer(), "setup: the mask holds a layer");
+    let before = s.doc().unwrap().doc.clone();
+    for (command, params) in
+        [("node.move", json!({"id": other.0, "parent": stored.0, "index": 0})), ("layer.move", json!({"ids": [other.0], "target": stored.0}))]
+    {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(crate::cmd::STOP_EDITING_OPACITY_MASK), "{command}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+    run(&mut s, "node.move", json!({"id": stored.0, "parent": null, "index": 0}));
+    assert_eq!((parent(&s, stored), children(&s, editing)), (None, vec![]));
+}
+
 /// Merge Selected into a hidden or locked layer deselects the selected art it moves there, the key
 /// object included, and undo selects it again.
 #[test]

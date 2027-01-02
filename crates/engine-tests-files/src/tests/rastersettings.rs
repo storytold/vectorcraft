@@ -2879,35 +2879,74 @@ fn separations_print_registration_in_nested_effect_images_on_every_plate() {
     }
 }
 
+/// [`inked`] in `mode` with a blurred image from (170, 50) to (270, 150): its magenta plate has 40%, and
+/// its plate of the spot ink "Gold" the amount `gold`.
+fn blurred_plates(mode: &str, gold: u8) -> (Session, NodeId) {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let (mut s, _) = inked(mode, 100);
+    let mut picture = NodeId(0);
+    s.edit("Place an Image", |d, _| {
+        let plate = |name: &str, cmyk: [f32; 4], amount: u8| InkPlate { name: name.into(), cmyk, data: vec![amount] };
+        let plates = vec![plate("Magenta", [0.0; 4], 102), plate("Gold", [0.2, 0.3, 0.8, 0.0], gold)];
+        let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+        d.images.insert("plates".into(), blob);
+        let image = vectorcraft_doc::ImageObject {
+            key: "plates".into(),
+            width: 1,
+            height: 1,
+            xf: craft_geom::Affine::translate((170.0, 50.0)) * craft_geom::Affine::scale(100.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+        picture = node.id;
+        d.insert(d.default_layer(), 0, node).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [picture.0]})).unwrap();
+    (s, picture)
+}
+
+/// Exports, composite prints and Expand Appearance keep the spot plate of an image under a raster
+/// effect in an image of its ink, over one of the image's process plates alone.
+#[test]
+fn an_image_under_a_raster_effect_keeps_its_spot_plate_without_separations() {
+    use vectorcraft_doc::color::BlendMode;
+    let center = craft_geom::Point::new(220.0, 100.0);
+    for mode in ["cmyk", "rgb"] {
+        for job in ["export", "composite print", "Expand Appearance"] {
+            let images = |gold: u8| {
+                let (mut s, picture) = blurred_plates(mode, gold);
+                let flat = match job {
+                    "export" => crate::flatten_raster_effects(&s.doc().unwrap().doc).unwrap(),
+                    "composite print" => flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "composite"})),
+                    _ => {
+                        s.execute("effect.expandAppearance", &json!({"ids": [picture.0]})).unwrap();
+                        (*s.doc().unwrap().doc).clone()
+                    }
+                };
+                images_at(&flat, flat.node(picture).unwrap(), center)
+            };
+            let [(None, BlendMode::Normal, process)] = images(0)[..] else { panic!("{mode}, {job}: one image without ink in Gold") };
+            let images = images(204);
+            let [(None, BlendMode::Normal, under), (Some(ink), BlendMode::Multiply, [_, _, _, amount])] = &images[..] else {
+                panic!("{mode}, {job}: {images:?}")
+            };
+            let farthest = under.iter().zip(process).map(|(a, b)| a.abs_diff(b)).max();
+            assert!(farthest.is_some_and(|difference| difference <= 3), "{mode}, {job}: {under:?} for {process:?}");
+            assert!(ink == "Gold" && amount.abs_diff(204) <= 5, "{mode}, {job}: {amount} of {ink}");
+        }
+    }
+}
+
 /// An image with a spot plate of its own keeps the amounts of its plates in the image of a raster
 /// effect.
 #[test]
 fn separations_keep_the_spot_plate_of_an_image_under_a_raster_effect() {
-    use vectorcraft_doc::separated::{InkPlate, Separated};
     for mode in ["cmyk", "rgb"] {
-        let (mut s, _) = inked(mode, 100);
-        let mut picture = NodeId(0);
-        s.edit("Place an Image", |d, _| {
-            let plate = |name: &str, cmyk: [f32; 4], amount: u8| InkPlate { name: name.into(), cmyk, data: vec![amount] };
-            let plates = vec![plate("Magenta", [0.0; 4], 102), plate("Gold", [0.2, 0.3, 0.8, 0.0], 204)];
-            let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
-            d.images.insert("plates".into(), blob);
-            let image = vectorcraft_doc::ImageObject {
-                key: "plates".into(),
-                width: 1,
-                height: 1,
-                xf: craft_geom::Affine::translate((170.0, 50.0)) * craft_geom::Affine::scale(100.0),
-                link: None,
-                placement: Default::default(),
-                pixels: None,
-            };
-            let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
-            picture = node.id;
-            d.insert(d.default_layer(), 0, node).unwrap();
-            Ok(())
-        })
-        .unwrap();
-        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [picture.0]})).unwrap();
+        let (s, _) = blurred_plates(mode, 204);
         let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
         for (name, amount) in [("Cyan", 0u8), ("Magenta", 102), ("Yellow", 0), ("Black", 0), ("Ink", 0), ("Gold", 204)] {
             let [center, paper] = plate_grays(&flat, name, [(220, 100), (250, 250)]);
