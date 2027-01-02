@@ -1499,10 +1499,8 @@ pub(crate) fn pasted_with_notes(n: usize, first: &str) -> String {
 /// other message stays.
 pub(crate) fn show_copy_notes(app: &mut VectorcraftApp, cut: bool, notes: Vec<String>) {
     let left = app.clipboard_publishing.notes_status.take();
-    let Some(first) = notes.first() else {
-        crate::io::clear_notes_left(app, left);
-        return;
-    };
+    crate::io::clear_notes_left(app, left);
+    let Some(first) = notes.first() else { return };
     let status = copied_with_notes(cut, notes.len(), first);
     crate::io::show_with_notes(app, status, notes);
     app.clipboard_publishing.notes_status = Some((app.ui.status.clone(), app.ui.status_sets));
@@ -1769,10 +1767,8 @@ impl VectorcraftApp {
         let before_write = self.clipboard_mark();
         // Nothing copied elsewhere since the Copy or Cut.
         let current = *before == before_write;
-        let cb = &mut self.clipboard;
-        // With a counter, whether there is text is asked of the list of formats, which copies no text over.
-        let had_text = if before_write.changes.is_some() { cb.has(&[TEXT]) } else { before_write.text.is_some() };
-        let e = match cb.copy(ClipCopy::new(parts).local(snapshot)) {
+        let had_text = self.has_text(&before_write);
+        let e = match self.clipboard.copy(ClipCopy::new(parts).local(snapshot)) {
             Ok(written) => {
                 if imported && written == Written::Written {
                     let system = self.system_state().unwrap_or(SystemState::Unread);
@@ -1782,7 +1778,31 @@ impl VectorcraftApp {
             }
             Err(e) => e,
         };
-        let changes = self.services.clipboard_changes.as_ref().and_then(|count| count());
+        let left_by_write = self.note_unwritten(print, current, &before_write, had_text);
+        // A clipboard that can't be read may be another app's copy under way: what it held before stays to compare with.
+        if imported
+            && left_by_write
+            && let Ok(system) = self.system_state()
+            && system != SystemState::Unread
+        {
+            self.keep_import_over(system);
+        }
+        Err(e.to_string())
+    }
+
+    /// Whether the system clipboard, which `now` tells of, holds text. With a counter the list of formats is asked, which
+    /// copies no text over.
+    fn has_text(&mut self, now: &ClipboardMark) -> bool {
+        if now.changes.is_some() { self.clipboard.has(&[TEXT]) } else { now.text.is_some() }
+    }
+
+    /// After a write of the formats that `print` tells of failed: notes the copy as unwritten, which Paste then takes
+    /// ([`Self::holds_unwritten_copy`]), when the system clipboard holds nothing newer. `before_write` and `had_text`
+    /// ([`Self::has_text`]) tell what it held just before the write, and `current` that nothing was copied elsewhere since
+    /// the Copy or Cut → whether the clipboard holds what it held then or what the failed write left.
+    fn note_unwritten(&mut self, print: CopyPrint, current: bool, before_write: &ClipboardMark, had_text: bool) -> bool {
+        let changes = self.clipboard_change_count();
+        let cb = &mut self.clipboard;
         let held = held_text(cb);
         let CopyPrint { text, flavours } = print;
         // A change during the write is the failed write emptying the clipboard and writing some of
@@ -1801,15 +1821,7 @@ impl VectorcraftApp {
         // from one that couldn't be read: unless it held text the write emptied, and it reads.
         let trackable = held.is_some() || (had_text && cb.read(&[TEXT]).is_ok());
         self.clipboard_publishing.unwritten = (current && left_by_write && trackable).then_some(Unwritten { held, text, changes });
-        // A clipboard that can't be read may be another app's copy under way: what it held before stays to compare with.
-        if imported
-            && left_by_write
-            && let Ok(system) = self.system_state()
-            && system != SystemState::Unread
-        {
-            self.keep_import_over(system);
-        }
-        Err(e.to_string())
+        left_by_write
     }
 
     /// What the system clipboard holds, `system`, is older than the last import.
@@ -1827,16 +1839,19 @@ impl VectorcraftApp {
     }
 
     /// A Copy with nothing for other apps (ruler guides alone): the formats of an earlier Copy or
-    /// Cut not written yet are dropped and the system clipboard is emptied. Where the host reads its
-    /// clipboard only inside a paste event, empty text goes out when Copy As SVG is on, in place of
-    /// the SVG objects would put there.
+    /// Cut not written yet are dropped and the system clipboard is emptied. When that fails, Paste takes this copy until
+    /// something else is copied ([`Self::note_unwritten`]). Where the host reads its clipboard only inside a paste event,
+    /// empty text goes out when Copy As SVG is on, in place of the SVG objects would put there.
     fn clear_system_clipboard(&mut self) {
         let publishing = &mut self.clipboard_publishing;
         publishing.latest.fetch_add(1, Ordering::SeqCst);
         publishing.pending = false;
         publishing.unwritten = None;
         if self.clipboard.readable_any_time() {
+            let before = self.clipboard_mark();
+            let had_text = self.has_text(&before);
             if let Err(e) = self.clipboard.write(&[]) {
+                self.note_unwritten(CopyPrint { text: None, flavours: vec![] }, true, &before, had_text);
                 self.status(format!("Couldn't copy to the system clipboard: {e}"));
             }
         } else if self.session.prefs.copy_as_svg {

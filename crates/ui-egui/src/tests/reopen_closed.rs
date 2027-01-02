@@ -266,6 +266,35 @@ fn a_save_flow_keeps_the_closed_documents_records() {
     assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
 }
 
+/// Canceling the options of a Save As whose file was picked ends the save: once the document is closed, its save records
+/// go.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn canceled_save_options_keep_no_records_of_a_closed_document() {
+    let mut app = app();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let picker = crate::tests::picks::scripted(&mut app);
+    new_doc(&mut app, "A");
+    rect(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.sync_views();
+    app.saves.written_beside.insert(uid, vec!["beside.png".into()]);
+    run(&mut app, "file.saveAs", json!({}));
+    picker.answer_saved("/art/a.svg", None);
+    crate::tests::picks::poll(&mut app, &ctx);
+    crate::dialogs::host::pump(&mut app, &ctx);
+    let options = crate::tests::picks::open_dialogs(&app).pop().expect("the SVG options are open");
+    assert_eq!(options.key.as_deref(), Some("svgOptions"));
+    crate::tests::picks::cancel_dialog(&mut app, options.id);
+    assert!(picker.written().is_empty(), "nothing is saved");
+
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    app.session.clear_closed(&[]);
+    app.sync_views();
+    crate::closed_memory::release(&mut app, &ctx);
+    assert!(!app.saves.has_records(uid) && !app.closed_memory.keeps_records());
+}
+
 /// A background write keeps the closed document's save records until its result is applied.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

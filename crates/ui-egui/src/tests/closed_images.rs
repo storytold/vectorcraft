@@ -146,6 +146,29 @@ fn images_that_paste_or_redo_can_bring_back_stay() {
     assert!(!decoded(&file));
 }
 
+/// An image copied from a closed document goes at the next look after the clipboard takes something else, also when
+/// earlier looks left it decoded for Paste.
+#[test]
+fn a_copied_image_goes_once_the_clipboard_lets_go_of_it() {
+    let file = png(5);
+    let (mut app, ctx) = window();
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    open_with(&mut app, &ctx, &[&file]);
+    execute(&mut app, "edit.copy", json!({}));
+    close_all_but_first(&mut app, &ctx);
+    for _ in 0..2 * FRAMES_BETWEEN_SWEEPS {
+        app.tick(&ctx);
+    }
+    assert!(decoded(&file), "Paste can show it");
+
+    execute(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+    execute(&mut app, "edit.copy", json!({}));
+    for _ in 0..FRAMES_BETWEEN_SWEEPS {
+        app.tick(&ctx);
+    }
+    assert!(!decoded(&file));
+}
+
 /// An image that a render thread decodes after the close goes at the next look for dropped art.
 #[test]
 fn an_image_decoded_after_the_close_goes_later() {

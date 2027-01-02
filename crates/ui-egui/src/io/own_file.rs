@@ -300,10 +300,14 @@ pub(crate) fn note_approved(app: &mut VectorcraftApp, files: &[String]) {
 }
 
 /// Whether an export to `path` can write `file`: the one at `path` or, when it writes `several` files, one beside
-/// it whose name starts as `path` does.
+/// it whose name starts as `path` does. A hard or symbolic link to `file` with such a name counts too.
 fn export_writes(path: &str, several: bool, file: &str) -> bool {
+    if file == path || fileio::same_file(file, path) {
+        return true;
+    }
     let stem = std::path::Path::new(path).with_extension("");
-    file == path || fileio::same_file(file, path) || several && file.starts_with(&*stem.to_string_lossy())
+    let named = |file: &str| file.starts_with(&*stem.to_string_lossy());
+    several && (named(file) || OwnFile::now(file).is_some_and(|own| own.links_beside([path]).iter().any(|link| named(link))))
 }
 
 /// Whether an export of document `uid` to `path`, or to `several` files named after it, can write the document's own
@@ -434,6 +438,25 @@ mod tests {
             let refused = |path: &str| matches!(target.for_file(path).check(path), Err(vectorcraft_engine::EngineError::ChangedOnDisk));
             assert_eq!((refused(&link), refused(&other)), (automated, false), "automated: {automated}");
         }
+    }
+
+    /// An export of several files can write the document's file through a hard link that has the name of one of them.
+    /// A link with another name and an export of one file leave it alone.
+    #[test]
+    fn an_export_of_several_files_can_write_the_document_through_a_link_beside_it() {
+        let folder = vectorcraft_testkit::TempDir::new("own-target-companion");
+        let at = |name: &str| folder.join(name).to_string_lossy().into_owned();
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), crate::Services::default()));
+        app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
+        app.run("document.save", json!({"path": at("own.svg")})).unwrap();
+        let uid = app.session.active().unwrap().uid;
+        let replaces = |app: &VectorcraftApp, several| export_may_replace(app, uid, &at("sheet.png"), several);
+        assert!(!replaces(&app, true), "no link");
+        std::fs::hard_link(at("own.svg"), at("other.png")).unwrap();
+        assert!(!replaces(&app, true), "a link that no file of the export is named as");
+        std::fs::hard_link(at("own.svg"), at("sheet-2.png")).unwrap();
+        assert!(replaces(&app, true), "a link named as a file of the export");
+        assert!(!replaces(&app, false), "an export of one file");
     }
 
     /// The wait for a document's writes starts the queued save of another document, which asks something and
