@@ -3,15 +3,13 @@
 
 use std::cell::OnceCell;
 
-use serde::Deserialize;
-use serde_json::{Map, Value};
-
-use crate::halftone_radii::BRUSHES;
+use crate::halftone_radii::any_object;
 use crate::symbol_overrides::painted_type;
+use crate::text::TextRun;
 use crate::{CharStyle, Document, Node, NodeKind};
 
 /// The saved names of the settings that [`LateType`] reports.
-const LATE: [&str; 4] = ["fill_opacity", "stroke_opacity", "warichuCharsBefore", "warichuCharsAfter"];
+pub(crate) const LATE: [&str; 4] = ["fill_opacity", "stroke_opacity", "warichuCharsBefore", "warichuCharsAfter"];
 
 /// The kinds of character settings in a document that VectorCraft 0.27 draws differently and drops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,26 +33,17 @@ impl CharStyle {
 }
 
 /// Does a run of `n`'s type, or a style its graph's labels keep, pass `test`? An inline graphic
-/// does not draw with the paint of its run.
+/// does not draw with the paint of its run, and a run without characters draws nothing.
 fn has_style(n: &Node, test: &dyn Fn(&CharStyle) -> bool) -> bool {
     let labels = n.extras().graph.as_deref().map(|g| &g.label_styles);
     let mut labels = labels.into_iter().flat_map(|l| [&l.values, &l.categories, &l.legend]).flatten();
-    labels.any(test) || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_none() && test(&r.style)))
+    let drawn = |r: &TextRun| r.inline.is_none() && !r.text.is_empty();
+    labels.any(test) || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| drawn(r) && test(&r.style)))
 }
 
-/// Does any object in JSON `v` (brush definitions) pass `test`, which gets its keys and the object?
-fn any_json_object(v: &Value, test: &dyn Fn(&Map<String, Value>, &Value) -> bool) -> bool {
-    match v {
-        Value::Object(m) => test(m, v) || m.values().any(|v| any_json_object(v, test)),
-        Value::Array(a) => a.iter().any(|v| any_json_object(v, test)),
-        _ => false,
-    }
-}
-
-/// Does a character style with one of the [`LATE`] settings in JSON `v` (brush definitions) pass
-/// `test`?
-fn json_has_style(v: &Value, test: &dyn Fn(&CharStyle) -> bool) -> bool {
-    any_json_object(v, &|m, v| LATE.iter().any(|k| m.contains_key(*k)) && CharStyle::deserialize(v).is_ok_and(|st| test(&st)))
+/// Does `n`'s type have a run with an opacity below 100%, with or without a paint?
+fn has_opacity(n: &Node) -> bool {
+    has_style(n, &|st| st.fill_opacity < 1.0 || st.stroke_opacity < 1.0)
 }
 
 impl Document {
@@ -74,128 +63,29 @@ impl Document {
             }
             let index = names.get_or_init(|| self.symbol_names()).get(symbol);
             let symbol = index.and_then(|i| self.symbols.get(*i));
-            symbol.is_some_and(|s| painted_type(&s.art, overrides).any(|n| has_style(&n, &CharStyle::is_see_through)))
+            symbol.is_some_and(|s| painted_type(&s.art, overrides, has_opacity).any(|n| has_style(&n, &CharStyle::is_see_through)))
         };
-        let brushes = self.unknown.get(BRUSHES);
-        let any =
-            |test: &dyn Fn(&CharStyle) -> bool| self.any_saved_object(&|n| has_style(n, test)) || brushes.is_some_and(|b| json_has_style(b, test));
-        let any_painted = || {
-            let in_brush = |m: &Map<String, Value>, v: &Value| m.contains_key("symbol_overrides") && Node::deserialize(v).is_ok_and(|n| painted(&n));
-            self.any_saved_object(&painted) || brushes.is_some_and(|b| any_json_object(b, &in_brush))
-        };
-        LateType { see_through: any(&CharStyle::is_see_through) || any_painted(), warichu_breaks: any(&CharStyle::has_warichu_breaks) }
+        let [fill, stroke, before, after] = LATE;
+        let brushes = self.brush_art_with(&[fill, stroke, before, after, "symbol_overrides"]);
+        let any = |test: &dyn Fn(&Node) -> bool| self.any_saved_object(test) || brushes.iter().any(|n| any_object(n, test));
+        LateType {
+            see_through: any(&|n| has_style(n, &CharStyle::is_see_through)) || any(&painted),
+            warichu_breaks: any(&|n| has_style(n, &CharStyle::has_warichu_breaks)),
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::Cell;
+pub(crate) mod tests {
     use std::sync::Arc;
 
-    use serde::de::{Error, Visitor};
-    use serde::{Deserializer, forward_to_deserialize_any};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use vectorcraft_color::{Color, Paint};
 
     use super::*;
+    use crate::halftone_radii::BRUSHES;
+    use crate::text::InlineArt;
     use crate::{OpacityMask, Symbol, TextObject};
-
-    /// The names of the character settings in files of VectorCraft 0.27.
-    const IN_0_27: &[&str] = &[
-        "font_family",
-        "font_style",
-        "font_version",
-        "fontAxes",
-        "size",
-        "leading",
-        "tracking",
-        "kerning",
-        "kerningBefore",
-        "akiLeft",
-        "akiRight",
-        "tsume",
-        "opticalKerning",
-        "baseline_shift",
-        "h_scale",
-        "v_scale",
-        "rotation",
-        "fill",
-        "stroke",
-        "stroke_width",
-        "underline",
-        "strikethrough",
-        "all_caps",
-        "features",
-        "style_name",
-        "overprint_fill",
-        "overprint_stroke",
-        "stroke_cap",
-        "stroke_join",
-        "stroke_miter_limit",
-        "stroke_dash",
-        "stroke_align",
-        "position",
-        "small_caps",
-        "charAlign",
-        "charDirection",
-        "kashidas",
-        "proportionalMetrics",
-        "tateChuYoko",
-        "tcyUpDown",
-        "tcyLeftRight",
-        "standardVerticalRoman",
-        "warichu",
-        "warichuLines",
-        "warichuGap",
-        "warichuScale",
-        "warichuAlign",
-        "digits",
-        "diacriticHorizontal",
-        "diacriticVertical",
-        "fontHeightReference",
-        "noBreak",
-        "language",
-        "glyphAlternate",
-        "glyphForm",
-    ];
-
-    /// Newer settings that a save for VectorCraft 0.27 does not report, each with the reason.
-    const UNREPORTED: [(&str, &str); 2] =
-        [("font_postscript", "the type is set in the same font without it"), ("newType", "it is no part of the look of the type")];
-
-    /// Takes the saved names of a struct's fields from its `Deserialize`.
-    struct FieldNames<'a>(&'a Cell<&'static [&'static str]>);
-
-    impl<'de> Deserializer<'de> for FieldNames<'_> {
-        type Error = serde::de::value::Error;
-
-        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
-            Err(Error::custom("not a struct"))
-        }
-
-        fn deserialize_struct<V: Visitor<'de>>(self, _: &'static str, fields: &'static [&'static str], _: V) -> Result<V::Value, Self::Error> {
-            self.0.set(fields);
-            Err(Error::custom("only the names are read"))
-        }
-
-        forward_to_deserialize_any! {
-            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct
-            newtype_struct seq tuple tuple_struct map enum identifier ignored_any
-        }
-    }
-
-    /// A character setting that VectorCraft 0.27 does not know needs a save warning ([`LateType`]),
-    /// a newer file version, or a reason in `UNREPORTED`.
-    #[test]
-    fn every_character_setting_newer_than_0_27_is_reported_or_has_a_reason() {
-        let names: Cell<&'static [&'static str]> = Cell::new(&[]);
-        CharStyle::deserialize(FieldNames(&names)).unwrap_err();
-        let mut saved = names.get().to_vec();
-        let mut listed: Vec<&str> = IN_0_27.iter().copied().chain(LATE).chain(UNREPORTED.map(|(name, _)| name)).collect();
-        saved.sort_unstable();
-        listed.sort_unstable();
-        assert_eq!(saved, listed, "a new character setting: give it a save warning, a file version or a reason");
-    }
 
     fn see_through() -> CharStyle {
         CharStyle { fill_opacity: 0.3, ..CharStyle::default() }
@@ -205,11 +95,12 @@ mod tests {
         Node::new(crate::NodeId(50), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 10.0), "Aa", style))))
     }
 
-    fn blank() -> Document {
+    pub(crate) fn blank() -> Document {
         Document::new(100.0, 100.0)
     }
 
-    fn with(node: Node) -> Document {
+    /// [`blank`] with `node` in its layer.
+    pub(crate) fn with(node: Node) -> Document {
         let mut d = blank();
         let layer = d.layers[0].id;
         d.insert(Some(layer), 0, node).unwrap();
@@ -287,7 +178,17 @@ mod tests {
             d.unknown.insert(BRUSHES.into(), json!([{"name": "B", "art": art}]));
             d
         };
+        // An inline graphic does not draw with the paint of its run.
+        let mut inline = TextObject::point(craft_geom::Point::new(10.0, 10.0), "", CharStyle::default());
+        inline.runs = vec![TextRun::inline(InlineArt::new("S"), see_through())];
+        let inline = Node::new(crate::NodeId(50), NodeKind::Text(Box::new(inline)));
+        // Empty type keeps the style that new characters get.
+        let mut empty = TextObject::point(craft_geom::Point::new(10.0, 10.0), "", CharStyle::default());
+        empty.runs = vec![TextRun::new("", see_through())];
         for (place, d, want) in [
+            ("empty type", with(Node::new(crate::NodeId(50), NodeKind::Text(Box::new(empty)))), LateType::default()),
+            ("an inline graphic in a brush", brush(json!(inline)), LateType::default()),
+            ("an inline graphic", with(inline), LateType::default()),
             ("a mask", with(masked), want),
             ("graph labels", with(labeled), want),
             ("a symbol", symbol, want),

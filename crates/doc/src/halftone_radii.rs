@@ -96,19 +96,23 @@ impl Document {
     /// Does any object in the art, symbols, patterns (and the one being edited as it was), graph
     /// designs and their opacity masks pass `test`?
     pub(crate) fn any_saved_object(&self, test: &dyn Fn(&Node) -> bool) -> bool {
+        self.saved_roots().any(|n| any_object(n, test))
+    }
+
+    /// The layers and the art of the symbols, patterns (and the one being edited as it was) and graph
+    /// designs.
+    pub(crate) fn saved_roots(&self) -> impl Iterator<Item = &Arc<Node>> {
         let patterns = self.patterns.iter().chain(self.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
-        let mut roots = self
-            .layers
+        self.layers
             .iter()
             .chain(self.symbols.iter().map(|s| &s.art))
             .chain(patterns.flat_map(|p| p.art.iter()))
-            .chain(self.graph_designs.iter().map(|g| &g.art));
-        roots.any(|n| any_object(n, test))
+            .chain(self.graph_designs.iter().map(|g| &g.art))
     }
 }
 
 /// Does any object of `n`'s subtree, its opacity masks included, pass `test`?
-fn any_object(n: &Node, test: &dyn Fn(&Node) -> bool) -> bool {
+pub(crate) fn any_object(n: &Node, test: &dyn Fn(&Node) -> bool) -> bool {
     test(n)
         || n.extras().mask.as_ref().is_some_and(|m| any_object(&m.art, test))
         || n.children().is_some_and(|ch| ch.iter().any(|c| any_object(c, test)))

@@ -420,15 +420,15 @@ pub fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl
     })
 }
 
-/// A copy of each object of type in symbol art `art` that `overrides` give a fill or stroke, with all
-/// the paints they give it.
-pub(crate) fn painted_type<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
+/// A copy of each object of type in symbol art `art` that passes `wanted` and that `overrides` give a
+/// fill or stroke, with all the paints they give it.
+pub(crate) fn painted_type<'a>(art: &'a Node, overrides: &'a [SymbolOverride], wanted: fn(&Node) -> bool) -> impl Iterator<Item = Node> + 'a {
     let mut objects: BTreeMap<&[u32], Vec<&SymbolOverride>> = BTreeMap::new();
     for o in overrides.iter().filter(|o| o.paints()) {
         objects.entry(&o.path).or_default().push(o);
     }
-    objects.into_iter().filter_map(|(path, own)| {
-        let mut n = part(art, path).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+    objects.into_iter().filter_map(move |(path, own)| {
+        let mut n = part(art, path).filter(|n| matches!(n.kind, NodeKind::Text(_)) && wanted(n))?.clone();
         own.into_iter().for_each(|o| o.apply(&mut n, None, None));
         Some(n)
     })

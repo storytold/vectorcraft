@@ -506,6 +506,26 @@ fn other_documents_symbols_load_and_unreadable_files_are_errors() {
     assert_eq!(vectorcraft_format::load(&bytes).unwrap().symbols.len(), 1);
 }
 
+/// A saved library warns of what earlier apps drop from the symbols it holds, and not of what only other
+/// symbols of the document have.
+#[test]
+fn a_saved_library_warns_of_settings_that_earlier_apps_drop() {
+    use vectorcraft_engine::cmd::fileio::SEE_THROUGH_TYPE;
+    let mut s = kit();
+    s.edit("Glass", |d, _| {
+        let style = vectorcraft_doc::CharStyle { fill_opacity: 0.3, ..Default::default() };
+        let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 10.0), "Aa", style);
+        let art = vectorcraft_doc::Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::Text(Box::new(text)));
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Glass".into(), art: std::sync::Arc::new(art), dynamic: false });
+        Ok(())
+    })
+    .unwrap();
+    let r = run(&mut s, "symbol.saveLibrary", json!({"names": ["Glass"]}));
+    assert_eq!(strs(&r["warnings"]), [SEE_THROUGH_TYPE]);
+    let r = run(&mut s, "symbol.saveLibrary", json!({"names": ["Star"]}));
+    assert_eq!(r.get("warnings"), None, "{r}");
+}
+
 /// A User Defined library whose file has a part that can't be used warns when one of its symbols is
 /// added, also after the folder is listed again. A symbol the document has already adds nothing.
 #[test]

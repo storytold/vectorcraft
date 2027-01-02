@@ -401,6 +401,10 @@ pub struct Limited {
     /// don't know: they draw the type without them, and leave them out when they save the file again
     /// ([`Document::late_type`]).
     pub late_type: vectorcraft_doc::LateType,
+    /// Settings of objects, gradients and paragraph styles that the file keeps and that apps before
+    /// version [`EFFECT_VALUES_SINCE`] don't know, as those of characters
+    /// ([`Document::late_values`]).
+    pub late_values: vectorcraft_doc::LateValues,
 }
 
 /// `doc` as [`save_to`] writes it with `o`: without editing-mode working copies, with placed
@@ -458,6 +462,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
         // Those apps refuse a file that names a Mojikumi set they don't know.
         limited.mojikumi = d.store_known_mojikumi();
         limited.late_type = d.late_type();
+        limited.late_values = d.late_values();
     }
     // Apps before version 4 take Color Halftone's Max Radius in points (#3260), and predate
     // 0.21.0, turning Twist the other way. The radii first: their conversion runs only on a
@@ -2550,6 +2555,35 @@ mod tests {
                 let NodeKind::Text(type_object) = &back.node(id).unwrap().kind else { panic!("the type") };
                 assert_eq!(type_object.runs[0].style, style, "version {version}");
             }
+        }
+    }
+
+    /// A paragraph style's character attributes and a smooth midpoint don't ask for version 6: a file of
+    /// each version keeps them, and a save for apps that don't know them reports them.
+    #[test]
+    fn late_values_stay_in_version_5_and_are_reported() {
+        use vectorcraft_doc::LateValues;
+        use vectorcraft_doc::color::{Gradient, GradientPaint, MidpointCurve, Paint, Swatch};
+        use vectorcraft_doc::text::TextStyleDef;
+        let mut g = Gradient { midpoints: MidpointCurve::Smooth, ..Gradient::default() };
+        g.stops[0].midpoint = 0.25;
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+        let swatch = Swatch { name: "Smooth".into(), paint, global: false, spot: false };
+        let mut style = TextStyleDef::new("Body", Default::default());
+        style.char_attrs.insert("size".into(), 20.0.into());
+        let mut d = Document::new(100.0, 100.0);
+        d.swatches.push(swatch.clone());
+        d.para_styles.push(style.clone());
+        assert_eq!(version_for(&d), 5);
+        let late = LateValues { smooth_midpoints: true, paragraph_characters: true, ..LateValues::default() };
+        for version in MIN_VERSION..=VERSION {
+            let mut bytes = Vec::new();
+            let limited = save_to(&d, &SaveOptions { version, ..SaveOptions::default() }, &mut bytes).unwrap();
+            let want = if version < 6 { late } else { LateValues::default() };
+            assert_eq!(limited, Limited { late_values: want, ..Limited::default() }, "version {version}");
+            let back = load(&bytes).unwrap();
+            assert_eq!(back.swatch("Smooth"), Some(&swatch), "version {version}");
+            assert_eq!(back.para_styles.iter().find(|s| s.name == "Body"), Some(&style), "version {version}");
         }
     }
 

@@ -228,11 +228,44 @@ pub const SEE_THROUGH_TYPE: &str = "VectorCraft 0.27 and earlier show type with 
 pub const WARICHU_BREAKS: &str =
     "VectorCraft 0.27 and earlier ignore the Line Breaking Options of Warichu when they open this file, and can drop them when they save it";
 
+/// The warning of a file with a smooth gradient midpoint, which VectorCraft 0.27 does not know.
+pub const SMOOTH_MIDPOINTS: &str = "VectorCraft 0.27 and earlier mix gradients with Smooth midpoints in straight lines when they open this file, and can drop the setting when they save it";
+/// The warning of a file with a brush that follows the width profile of its stroke, which VectorCraft
+/// 0.27 does not know.
+pub const BRUSH_PROFILE: &str = "VectorCraft 0.27 and earlier draw brushes that follow the stroke's width profile at the brush's own size when they open this file, and can drop the setting when they save it";
+/// The warning of a file with an envelope that keeps the weight of its strokes, which VectorCraft 0.27
+/// does not know.
+pub const ENVELOPE_STROKES: &str = "VectorCraft 0.27 and earlier bend the strokes in envelopes that keep their stroke weight when they open this file, and can drop the setting when they save it";
+/// The warning of a file with a blend whose options for strokes VectorCraft 0.27 does not know.
+pub const BLEND_STROKES: &str = "VectorCraft 0.27 and earlier ignore Fill to Stroke as Rings and Blend Stroke Edges when they open this file, and can drop them from its blends when they save it";
+/// The warning of a file with a Repeater whose hex grid VectorCraft 0.27 does not know.
+pub const HEX_GRID: &str = "VectorCraft 0.27 and earlier can draw Repeaters with a hex grid differently when they open this file, and can drop the grid from them and from Repeater styles when they save it";
+/// The warning of a file with a mockup, which VectorCraft 0.27 does not know.
+pub const MOCKUP: &str =
+    "VectorCraft 0.27 and earlier open the mockups in this file as plain groups, and can drop the mockup settings when they save it";
+/// The warning of a file with a paragraph style whose character attributes VectorCraft 0.27 does not
+/// know.
+pub const PARAGRAPH_CHARACTERS: &str =
+    "VectorCraft 0.27 and earlier ignore the character attributes of paragraph styles when they open this file, and can drop them when they save it";
+
+/// The warning of a file with a character style that sets an attribute VectorCraft 0.27 does not know.
+pub const CHARACTER_STYLES: &str = "VectorCraft 0.27 and earlier can't apply the character styles in this file that set a fill or stroke opacity, the Line Breaking Options of Warichu or a PostScript font name";
+
 /// A warning for each kind of effect or paragraph setting that the version of a file can't hold, one
-/// for each kind of character setting that earlier apps drop, and one for what lies beyond the canvas.
+/// for each kind of setting that earlier apps drop, and one for what lies beyond the canvas.
 fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
-    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi, late_type } = limited;
+    let vectorcraft_format::Limited { beyond_canvas, pucker_bloat, halftone_radius, mojikumi, late_type, late_values } = limited;
     let vectorcraft_doc::LateType { see_through, warichu_breaks } = late_type;
+    let vectorcraft_doc::LateValues {
+        smooth_midpoints,
+        brush_profile,
+        envelope_strokes,
+        blend_strokes,
+        hex_grid,
+        mockup,
+        paragraph_characters,
+        character_styles,
+    } = late_values;
     let kinds = [
         (beyond_canvas, BEYOND_CANVAS),
         (pucker_bloat, PUCKER_BLOAT_LIMITED),
@@ -240,6 +273,14 @@ fn limited_warnings(limited: vectorcraft_format::Limited) -> Vec<&'static str> {
         (mojikumi, MOJIKUMI_LIMITED),
         (see_through, SEE_THROUGH_TYPE),
         (warichu_breaks, WARICHU_BREAKS),
+        (smooth_midpoints, SMOOTH_MIDPOINTS),
+        (brush_profile, BRUSH_PROFILE),
+        (envelope_strokes, ENVELOPE_STROKES),
+        (blend_strokes, BLEND_STROKES),
+        (hex_grid, HEX_GRID),
+        (mockup, MOCKUP),
+        (paragraph_characters, PARAGRAPH_CHARACTERS),
+        (character_styles, CHARACTER_STYLES),
     ];
     kinds.into_iter().filter(|(on, _)| *on).map(|(_, text)| text).collect()
 }
