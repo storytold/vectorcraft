@@ -904,7 +904,8 @@ mod tests {
     use vectorcraft_color::cms;
 
     use super::*;
-    use crate::{CharStyle, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
+    use crate::placed_document::prime;
+    use crate::{CharStyle, ImageBlob, InlineArt, NodeId, OpacityMask, TextObject, TextRun};
 
     /// A thread with a deep stack converts colors as the thread that asked for it does.
     #[test]
@@ -1019,6 +1020,28 @@ mod tests {
             let host = with_file(doc(shows("depth-outer")), "depth-outer", (outer, art));
             assert_eq!(draws_deep_with_files(&host, 9), past, "3 symbols in a file, {in_inner} in the file it places");
         }
+        // The files that an export mounted, under their keys, or under a name with a number where a symbol of the
+        // document has the plain one.
+        let frame = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+        for (own, number) in [(0, ""), (1, "~2")] {
+            for (in_inner, past) in [(4 - own, false), (5 - own, true)] {
+                let (outer_key, inner_key) = (format!("depth-mounted-{own}-{in_inner}"), "depth-mounted-inner");
+                let [outer_blob, inner_blob] = ["outer", "inner"].map(|file| ImageBlob::new("application/json", file.into()));
+                let start = format!("placed:{outer_key}{number}/");
+                let (inner, art) = chained(in_inner, nested(0));
+                prime(&placed(&format!("{start}{inner_key}")), inner_blob.bytes.clone(), (inner, Node::clone(&art), frame));
+                let (mut outer, art) = chained(3, shows(inner_key));
+                outer.images.insert(inner_key.into(), inner_blob);
+                prime(&placed(&outer_key), outer_blob.bytes.clone(), (outer, Node::clone(&art), frame));
+                let mut host = doc(shows(&outer_key));
+                host.images.insert(outer_key.clone(), outer_blob);
+                host.symbols.extend((0..own).map(|_| Symbol { dynamic: false, name: format!("placed:{outer_key}/s0"), art: nested(0) }));
+                let _reads = host.nest_placed_reads();
+                let mounted = host.with_placed_art().symbols.iter().filter(|s| s.name.starts_with(&start)).count();
+                assert_eq!(mounted, 3, "the symbols of the file are mounted as {start}");
+                assert_eq!(draws_deep_with_files(&host, 9), past, "{in_inner} symbols in the file that {start} places");
+            }
+        }
         for (levels, past) in [(MAX_DEPTH - 6, false), (MAX_DEPTH, true)] {
             let host = with_file(doc(shows("depth-groups")), "depth-groups", chained(0, nested(levels)));
             assert!(!draws_past_max_depth(&host), "{levels} groups in the file");
@@ -1027,7 +1050,7 @@ mod tests {
         // Only the file read for drawing is found again in its own art.
         let own = placed("depth-itself");
         let read = (Document::new(100.0, 100.0), Node::clone(&shows("depth-itself")), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
-        crate::placed_document::prime(&own, Arc::new(vec![1]), read);
+        prime(&own, Arc::new(vec![1]), read);
         assert!(draws_deep_with_files(&doc(shows("depth-itself")), 9), "a file that places itself");
     }
 

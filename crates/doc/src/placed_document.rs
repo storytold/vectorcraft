@@ -3429,9 +3429,11 @@ fn kept_read_for(key: &str, p: Option<&PlacedDocument>) -> Option<KeptRead> {
 /// The reads of the files placed in `doc`, by key, without reading a file: those prepared with `doc`
 /// ([`Document::keep_placed_read`]), else the kept ones. When `doc` has the resources of a placed file,
 /// `file` is the key and the art of that file, and the files placed in it have the keys of nested files
-/// ([`name_within`]).
+/// ([`name_within`]), which start with the names that the output document being drawn gave the resources of
+/// that file.
 pub(crate) fn reads_at_hand(doc: &Document, file: Option<(&str, &Arc<Node>)>) -> BTreeMap<String, Arc<ReadDocument>> {
-    let full_key = |key: &str| file.map_or_else(|| key.to_owned(), |(outer, _)| name_within(&prefix(outer), key));
+    let namespace = file.map(|(outer, _)| collected_prefix(outer).unwrap_or_else(|| prefix(outer)));
+    let full_key = |key: &str| namespace.as_ref().map_or_else(|| key.to_owned(), |namespace| name_within(namespace, key));
     let mut reads: BTreeMap<String, Arc<ReadDocument>> = doc.prepared_placed.iter().map(|(key, read)| (full_key(key), read.clone())).collect();
     for root in roots(doc).chain(file.map(|(_, art)| art)) {
         walk_all(root, &mut |n| {

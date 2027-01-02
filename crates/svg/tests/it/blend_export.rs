@@ -9,6 +9,7 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeId, NodeKind, OpacityMask, TextObject};
 use vectorcraft_svg::{ExportOptions, export};
 use vectorcraft_testkit::raster::{Image, render_artboard};
+use vectorcraft_text::test_fonts::{COLOUR_CHAR, colour_bitmap_family, colour_bitmap_font};
 
 fn rect(d: &mut Document, r: Rect, rgb: [u8; 3]) -> Node {
     Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0))
@@ -1301,13 +1302,18 @@ fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
             object.appearance.items[0].effects_mut().push(blur);
         }
         "isolated type over its characters" => object = type_painted_as(d, r, &object, false),
-        "isolated type without character paint" | "isolated type over its frame alone" => {
+        "isolated type without character paint" | "isolated emoji without character paint" | "isolated type over its frame alone" => {
             let framed = case == "isolated type over its frame alone";
             let mut t = type_painted_as(d, r, &yellow, framed);
             t.appearance = object.appearance.clone();
             object = t;
             let NodeKind::Text(t) = &mut object.kind else { panic!("type") };
             t.runs.iter_mut().for_each(|run| run.style.fill = Paint::None);
+            if case == "isolated emoji without character paint" {
+                vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+                t.runs[0].text = COLOUR_CHAR.to_string();
+                t.runs[0].style.font_family = colour_bitmap_family(false).into();
+            }
         }
         "empty type" | "empty type in a painted frame" => {
             let mut t = type_painted_as(d, r, &yellow, case != "empty type");
@@ -1338,7 +1344,8 @@ fn shadowed_object(d: &mut Document, case: &str, effect: Effect) -> Node {
 /// with a shadow or outer glow. SVG isolates the two together, so the export warns, also where the fill has
 /// nothing else below it. It doesn't warn about a fill that doesn't show, nor about one with nothing below it
 /// and a clear shadow or an inner glow, which is above the paint. The fill of isolated type can be over its
-/// frame or its characters. A blurred fill that also has a transparent Bitmap Rasterize is reported too.
+/// frame or its characters, and over an emoji whose characters have no paint. A blurred fill that also has a
+/// transparent Bitmap Rasterize is reported too.
 #[test]
 fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
     let warning = "blend modes of some fills and strokes with effects of their own do not blend with the art below them";
@@ -1360,8 +1367,10 @@ fn a_blending_fill_with_a_shadow_of_its_own_is_reported() {
         ("fill", effect("stylize.innerGlow"), true),
         ("blurred fill", drop_shadow(), true),
         ("isolated type over its characters", drop_shadow(), true),
+        ("isolated type over its characters", clear_shadow(), true),
         ("isolated type without character paint", drop_shadow(), true),
         ("isolated type without character paint", clear_shadow(), false),
+        ("isolated emoji without character paint", clear_shadow(), true),
         ("type frame", drop_shadow(), true),
         ("isolated fill", drop_shadow(), true),
         ("isolated fill", effect("stylize.outerGlow"), true),
@@ -2344,6 +2353,92 @@ fn transparent_paint_does_not_blend_with_its_groups_shadow() {
             let (warnings, svg) = all_lost_blends(&d, &opts);
             let shadow_warnings = warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count();
             assert_eq!(shadow_warnings, expected, "nested {nested}, opacity {opacity}: {warnings:?}\n{svg}");
+        }
+    }
+}
+
+/// A Multiply member, or a Multiply fill of one, blends with the shadow of the group only when its paint shows on
+/// the canvas. A gradient that is clear at every stop shows nothing, as the fill of a path, of characters or of a type
+/// frame, and neither does a brushed stroke at 0% opacity. A brush draws its own art on a stroke with a clear gradient,
+/// an emoji has colors of its own, and a filter with a flood paints over clear art.
+#[test]
+fn a_member_with_clear_paint_does_not_blend_with_its_groups_shadow() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+    let gradient = |opacity: f32| {
+        let stops = [0.0, 1.0].map(|at| GradientStop { opacity, ..GradientStop::new(at, Color::rgb8(0, 255, 255)) });
+        Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops.to_vec()))))
+    };
+    let filled = |paint: Paint| Appearance::basic(paint, Paint::None, 0.0);
+    let with_multiply_fill = |paint: Paint| {
+        let mut look = filled(Paint::solid(Color::rgb8(0, 255, 255)));
+        look.items.push(AppearanceItem::Fill(FillLayer { blend: BlendMode::Multiply, ..FillLayer::new(paint) }));
+        look
+    };
+    let brushed = |paint: Paint, opacity: f32| {
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.brush, stroke.opacity) = (Some("Dots".into()), opacity);
+        look
+    };
+    let typed = |fill: Paint| {
+        let style = CharStyle { size: 20.0, fill, ..CharStyle::default() };
+        NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 25.0), "HH", style)))
+    };
+    vectorcraft_text::FontDb::global().add_font(colour_bitmap_font(false).unwrap());
+    let emoji = || {
+        let style = CharStyle { font_family: colour_bitmap_family(false).into(), size: 20.0, fill: gradient(0.0), ..CharStyle::default() };
+        NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 25.0), &COLOUR_CHAR.to_string(), style)))
+    };
+    // Area type whose frame has a clear gradient, with `effects` on the frame's fill.
+    let framed = |text: &str, effects: Vec<Effect>| {
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { size: 8.0, fill: gradient(0.0), ..CharStyle::default() });
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 25.0)) };
+        let mut frame = filled(gradient(0.0));
+        *frame.items[0].effects_mut() = effects;
+        t.type_path_paint = Some(Box::new(frame));
+        NodeKind::Text(Box::new(t))
+    };
+    let flood = || {
+        let xml = r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##;
+        vec![Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true }]
+    };
+    let (black, plain) = (Paint::solid(Color::BLACK), Appearance::default());
+    // The member's kind when it is no path, its fills and strokes, its own blend mode, and whether it blends with the shadow.
+    let cases = [
+        ("a gradient", None, filled(gradient(1.0)), BlendMode::Multiply, true),
+        ("a clear gradient", None, filled(gradient(0.0)), BlendMode::Multiply, false),
+        ("a fill with a gradient", None, with_multiply_fill(gradient(1.0)), BlendMode::Normal, true),
+        ("a fill with a clear gradient", None, with_multiply_fill(gradient(0.0)), BlendMode::Normal, false),
+        ("type with a gradient", Some(typed(gradient(1.0))), plain.clone(), BlendMode::Multiply, true),
+        ("type with a clear gradient", Some(typed(gradient(0.0))), plain.clone(), BlendMode::Multiply, false),
+        ("an emoji with a clear gradient", Some(emoji()), plain.clone(), BlendMode::Multiply, true),
+        ("a type frame with a clear gradient", Some(framed("HH", vec![])), plain.clone(), BlendMode::Multiply, false),
+        ("a type frame that a filter paints", Some(framed("HH", flood())), plain.clone(), BlendMode::Multiply, true),
+        ("an empty type frame with a clear gradient", Some(framed("", vec![])), plain.clone(), BlendMode::Multiply, false),
+        ("an empty type frame that a filter paints", Some(framed("", flood())), plain, BlendMode::Multiply, true),
+        ("a brushed stroke", None, brushed(black.clone(), 1.0), BlendMode::Multiply, true),
+        ("a brushed stroke at 0%", None, brushed(black, 0.0), BlendMode::Multiply, false),
+        ("a brushed stroke with a clear gradient", None, brushed(gradient(0.0), 1.0), BlendMode::Multiply, true),
+    ];
+    for (case, kind, look, blend, on_shadow) in cases {
+        let mut d = group_with_effects("isolated", "Normal", &[drop_shadow()]);
+        let art = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0), [0, 255, 255]);
+        store(&mut d, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        let cyan = d.layers[0].children().unwrap().last().unwrap().children().unwrap().last().unwrap().id;
+        let cyan = d.node_mut(cyan).unwrap();
+        if let Some(kind) = kind {
+            cyan.kind = kind;
+        }
+        cyan.appearance = look.into();
+        cyan.blend = blend;
+        let (warnings, svg) = all_lost_blends(&d, &ExportOptions::default());
+        assert_eq!(warnings.iter().filter(|w| *w == LOST_ON_SHADOW).count(), usize::from(on_shadow), "{case}: {warnings:?}\n{svg}");
+        if !on_shadow {
+            let (canvas, file) = (render_artboard(&d).over_white(22, 22), resvg_render(&svg, 40, 40).over_white(22, 22));
+            assert!(within(canvas, file, 60), "{case}: canvas {canvas:?}, file {file:?}\n{svg}");
         }
     }
 }

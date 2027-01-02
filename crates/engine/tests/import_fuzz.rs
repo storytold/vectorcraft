@@ -10089,8 +10089,8 @@ fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
 }
 
 /// Symbols nested 49 deep, as many as SVG export writes, are exported from a thread with a 640 KB stack,
-/// down to the art of the innermost one, and the file opens again. So are 30 that draw no deeper than such a
-/// stack is sized for.
+/// down to the art of the innermost one, which the file shows when it is opened again. So are 30 that draw no
+/// deeper than such a stack is sized for.
 #[test]
 fn symbols_nested_up_to_the_svg_limit_export_on_a_small_stack() {
     use vectorcraft_color::{Color, Paint};
@@ -10116,8 +10116,14 @@ fn symbols_nested_up_to_the_svg_limit_export_on_a_small_stack() {
         let svg = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
         let text = String::from_utf8_lossy(&svg);
         assert!(text.contains("#00ff00"), "the art of the innermost of {levels} symbols is written: {text}");
-        let mut opened = vectorcraft_engine::cmd::fileio::load("symbols.svg", &svg).unwrap().doc;
+        let loaded = vectorcraft_engine::cmd::fileio::load("symbols.svg", &svg).unwrap();
+        let cut = [vectorcraft_doc::depth::merged_note(), vectorcraft_doc::depth::symbols_note()];
+        assert!(!loaded.warnings.iter().any(|w| cut.contains(w)), "{levels} levels open whole: {:?}", loaded.warnings);
+        let mut opened = loaded.doc;
         assert!(!opened.limit_depth(), "{levels} levels open within the caps");
+        // Beside the red art of the document.
+        let shown = vectorcraft_doc::depth::with_deep_stack(|| vectorcraft_testkit::raster::render_artboard(&opened).over_white(15, 15));
+        assert_eq!(shown, [0, 255, 0], "the opened file shows the art of the innermost of {levels} symbols");
     }
 }
 
