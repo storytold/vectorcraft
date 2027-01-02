@@ -770,14 +770,14 @@ pub(crate) fn can_read(_: &str, _: u64) -> bool {
 
 /// Whether the open `file` and the one at `path` are still the file whose metadata was `before`.
 #[cfg(not(target_arch = "wasm32"))]
-fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &str) -> bool {
+fn still_the_file(before: &std::fs::Metadata, file: &std::fs::File, path: &(impl AsRef<std::path::Path> + ?Sized)) -> bool {
     [file.metadata().ok(), file_metadata(path)].iter().flatten().filter(|now| same_hash_source(before, now)).count() == 2
 }
 
 /// The SHA-256 of the file at `path`, which is not held whole. `None` when it isn't a regular file, is
 /// larger than the command's read limit, changes while it is read or can't be read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
+pub(crate) fn file_sha256(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<[u8; 32]> {
     use sha2::Digest as _;
     use std::io::Read as _;
 
@@ -809,7 +809,7 @@ pub(crate) fn file_sha256(path: &str) -> Option<[u8; 32]> {
 
 /// No file: the browser has none on disk.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn file_sha256(_: &str) -> Option<[u8; 32]> {
+pub(crate) fn file_sha256(_: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<[u8; 32]> {
     None
 }
 
@@ -1529,8 +1529,8 @@ pub(crate) fn file_stamp(path: &str) -> Option<(u64, Option<u64>)> {
 /// [`file_stamp`] with the modification time as the file system gives it, for a file a document was
 /// converted from ([`crate::SourceFile::stamp_of`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn source_stamp(path: &str) -> Option<crate::SourceStamp> {
-    source_stamp_from(&file_metadata(path)?, || vectorcraft_doc::source::file_id(std::path::Path::new(path)))
+pub(crate) fn source_stamp(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<crate::SourceStamp> {
+    source_stamp_from(&file_metadata(path)?, || vectorcraft_doc::source::file_id(path.as_ref()))
 }
 
 /// [`source_stamp`] of an open file.
@@ -1554,7 +1554,7 @@ fn source_stamp_from(metadata: &std::fs::Metadata, id: impl FnOnce() -> Option<v
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn source_stamp(_: &str) -> Option<crate::SourceStamp> {
+pub(crate) fn source_stamp(_: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<crate::SourceStamp> {
     None
 }
 
@@ -1568,7 +1568,7 @@ pub(crate) fn file_created(path: &str) -> Option<u64> {
 
 /// The file system's metadata of `path`, following links (when automation may read it).
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn file_metadata(path: &str) -> Option<std::fs::Metadata> {
+pub(crate) fn file_metadata(path: &(impl AsRef<std::path::Path> + ?Sized)) -> Option<std::fs::Metadata> {
     may_read(path).ok()?;
     std::fs::metadata(path).ok()
 }

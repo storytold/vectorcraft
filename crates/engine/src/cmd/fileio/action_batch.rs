@@ -3399,6 +3399,20 @@ mod tests {
         assert_eq!(files.len(), 1, "{files:?}");
     }
 
+    /// A file has the name of an export's path with an extension added, also when that extension is not Unicode.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_beside_a_path_is_found_by_an_extension_that_is_not_unicode() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let root = vectorcraft_testkit::TempDir::new("extension-not-unicode");
+        let beside = |name: &str| {
+            let file = root.join(std::ffi::OsStr::from_bytes(b"art.\xff"));
+            std::fs::write(&file, b"x").unwrap();
+            ExistingFile::at(&file).unwrap().is_beside_path(&json!({"path": root.join(name).to_string_lossy()}))
+        };
+        assert_eq!(["art", "other"].map(beside), [true, false]);
+    }
+
     /// Each missing file has one line, also when its name ends another missing file's name.
     #[test]
     fn open_warnings_name_each_missing_file_once() {
