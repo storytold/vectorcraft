@@ -1355,11 +1355,12 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   `vectorcraft-testkit`. A test of theirs that needs a session goes in a `vectorcraft-engine-tests`
   crate.
 - `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists
-  the groups and fails when `.github/workflows/ci.yml` does not match them. A new crate needs no change
-  there: it is in `rest` until a group names it. A group that does not test the desktop app also
-  selects the package `vectorcraft`, for its features, and builds none of the app's targets. So no
-  other crate's binary or integration test may have the name of one of the app's (`vectorcraft`,
-  `app_it`).
+  the groups and fails when `.github/workflows/ci.yml` does not match them. It also fails when a package
+  builds with other features in a group, or for the desktop app alone, than in the whole workspace, and
+  the `lint` job runs it. A new crate needs no change there: it is in `rest` until a group names it. A
+  group that does not test the desktop app also selects the package `vectorcraft`, for its features,
+  and builds none of the app's targets. So no other crate's binary or integration test may have the
+  name of one of the app's (`vectorcraft`, `app_it`).
 - The test build leaves out the examples (`--lib --bins --tests`); clippy (`--all-targets`) still
   checks them.
 - PDF open consumers compose the embedded-font preference before Text As without cloning the

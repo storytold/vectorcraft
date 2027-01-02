@@ -76,7 +76,7 @@ commands:
   wasm            cargo clippy --target wasm32-unknown-unknown for the wasm-safe crates, the web app and its plug-in worker;
                   a lint warning in a workspace crate fails it
   test            the workspace tests (cargo nextest when installed, else cargo test), then the doctests
-  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, wasm (stops at first failure)
+  ci              fmt --check, clippy -D warnings, test, doctests, no-bundled-fonts, no-bundled-fonts-tests, font-folder-tests, pdf-deps, assets, brands, grant-sites, cursors (warnings only), test-lint, command-params, catalog-rows, icons, script-tests, ui-commands --check, layers, shards, wasm (stops at first failure)
   ci group <group> [build | tests | clean]
                   build and run the tests and the doctests of one group of xtask/src/gate_groups.rs,
                   as ci.yml's job for it does, with the features `cargo test --workspace` gives them;
@@ -107,7 +107,8 @@ commands:
                   no-bundled-fonts-tests and font-folder-tests
   shards          list the crates each shard and each group tests; fails when a member is in no
                   shard or group or in two, or builds with other features there than in the whole
-                  workspace, and when ci.yml does not run every group
+                  workspace, when a package does for the desktop app alone, and when ci.yml does not
+                  run every group (ci runs it too)
   corpus [--download | --affinity | --scripts]
                   show where test corpora live; --download fetches PngSuite into corpus/pngsuite,
                   --affinity the pinned public Affinity documents into corpus/affinity, --scripts
@@ -202,7 +203,7 @@ fn main() -> ExitCode {
         Some("wasm") => cmd_wasm(),
         Some("test") => cmd_test().and_then(|()| cmd_doctests()),
         Some("ci") => ci_subcommand(&rest),
-        Some("shards") => shards::run(Some(shards::WINDOWS_TARGET)).and_then(|_| gate_groups::run()),
+        Some("shards") => cmd_shards(),
         Some("corpus") => cmd_corpus_args(&rest),
         Some("reader-growth") => reader_growth::run(&rest),
         Some("scripts") => script_corpus::scripts(&rest),
@@ -390,6 +391,12 @@ pub fn metadata() -> Result<serde_json::Value, String> {
         return Err(format!("cargo metadata failed:\n{}", String::from_utf8_lossy(&out.stderr)));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: bad JSON: {e}"))
+}
+
+/// `cargo xtask shards`: lists the shards and the groups of the tests after their checks. Each job that
+/// builds tests runs the same checks before it builds.
+fn cmd_shards() -> Result<(), String> {
+    shards::run(Some(shards::WINDOWS_TARGET)).and_then(|_| gate_groups::run())
 }
 
 fn cmd_layers() -> Result<(), String> {
@@ -1210,6 +1217,7 @@ fn ci_steps() -> Vec<Step> {
         ("i18n-report", Box::new(cmd_ci_i18n_report)),
         ("ui-commands", Box::new(|| ui_commands::run(&root(), true))),
         ("layers", Box::new(cmd_layers)),
+        ("shards", Box::new(cmd_shards)),
         ("wasm", Box::new(cmd_wasm)),
     ]
 }
