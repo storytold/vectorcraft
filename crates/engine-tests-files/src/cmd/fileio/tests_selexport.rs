@@ -643,8 +643,119 @@ fn export_for_screens_and_assets_by_selection_keep_the_clip() {
     assert!(differing(&b64(&r["files"][0]), &want) < 200, "Asset Export: {}", r["files"][0]["name"]);
 }
 
+/// A document in which an opacity mask (`mask`) or a symbol is being edited, with a blue and a red dot on
+/// the editing layer and the red one selected → that layer.
+fn editing_dots(s: &mut Session, mask: bool) -> u64 {
+    let below = dot(s, (20.0, 20.0));
+    let first = dot(s, (20.0, 20.0));
+    run(s, "paint.setFill", json!({"color": "#0000ff"}));
+    if mask {
+        run(s, "select.set", json!({"ids": [below, first]}));
+        run(s, "transparency.makeOpacityMask", json!({}));
+        run(s, "transparency.editOpacityMask", json!({}));
+    } else {
+        let instance = id(&run(s, "symbol.new", json!({"name": "Dot", "ids": [first]})));
+        run(s, "symbol.edit", json!({"id": instance}));
+    }
+    let second = dot(s, (60.0, 20.0));
+    let d = &s.doc().unwrap().doc;
+    assert_eq!((d.mask_edit.is_some(), d.symbol_edit.is_some()), (mask, !mask), "one mode is on");
+    let layer = d.mask_edit.map(|e| e.layer).or(d.symbol_edit.as_ref().map(|e| e.layer)).unwrap();
+    assert_eq!(d.layer_of(vectorcraft_doc::NodeId(second)), Some(layer), "the new dot is on the editing layer");
+    assert_eq!(d.node(layer).and_then(|l| l.children()).map(Vec::len), Some(2), "the editing layer holds both dots");
+    layer.0
+}
+
+#[test]
+fn a_knockout_png_asset_keeps_the_mask_editing_layers_order() {
+    let mut s = session();
+    let artwork = dot(&mut s, (60.0, 20.0));
+    run(&mut s, "paint.setFill", json!({"color": "#0000ff"}));
+    let mask_layer = editing_dots(&mut s, true);
+    let mask_art = s.doc().unwrap().selection.objects[0].0;
+    run(&mut s, "transparency.togglePageKnockoutGroup", json!({"value": true}));
+    let asset = run(&mut s, "assets.add", json!({"ids": [artwork, mask_art], "multiple": false}))["assets"][0].as_u64().unwrap();
+    let png = |s: &mut Session| {
+        let r = run(s, "assets.export", json!({"assets": [asset], "formats": [{"format": "png", "scale": 1}]}));
+        b64(&r["files"][0])
+    };
+    assert!(red(&png(&mut s)) > 0, "the red mask art covers the blue artwork when the mask layer is above it");
+    run(&mut s, "node.move", json!({"id": mask_layer, "parent": null, "index": 0}));
+    let below = png(&mut s);
+    assert_eq!(red(&below), 0, "the blue artwork covers the red mask art after the move");
+    assert!(dark(&below) > 0, "the asset still draws the artwork");
+}
+
+/// While an opacity mask or a symbol is edited, every export of chosen objects draws those on the editing
+/// layer, and only the chosen ones. The export leaves the mode on.
+#[test]
+fn exports_of_objects_draw_the_art_of_an_edited_mask_or_symbol() {
+    for mask in [true, false] {
+        let mut s = session();
+        let layer = editing_dots(&mut s, mask);
+        let png = json!({"format": "png", "scale": 1});
+        let screens = |choice: Value| {
+            let mut p = choice;
+            p["formats"] = json!([png]);
+            p
+        };
+        for (command, p, dots) in [
+            ("document.exportSelection", png.clone(), 1),
+            ("document.export", json!({"format": "png", "scale": 1, "selectedOnly": true}), 1),
+            ("document.exportForScreens", screens(json!({"selection": "one"})), 1),
+            ("document.exportForScreens", screens(json!({"selection": "each"})), 1),
+            ("document.exportForScreens", screens(json!({"layers": [layer]})), 2),
+        ] {
+            let r = run(&mut s, command, p.clone());
+            let png = b64(r.get("files").map_or(&r, |files| &files[0]));
+            assert_eq!((red(&png), dark(&png)), (100, dots * 100), "mask {mask}, {command} {p}");
+        }
+        let svg = String::from_utf8(b64(&run(&mut s, "document.exportSelection", json!({"format": "svg"})))).unwrap();
+        assert_eq!(vectorcraft_testkit::svg_shapes(&svg), 1, "mask {mask}: {svg}");
+        // CSS has no star, so its rule refers to a picture of it.
+        let star = id(&run(&mut s, "shape.star", json!({"cx": 100, "cy": 100, "radius1": 20, "radius2": 10, "points": 5})));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        let css = run(&mut s, "css.export", json!({"ids": [star], "rasterize": true, "unnamed": true}));
+        let pictures = css["images"].as_array().unwrap();
+        assert_eq!(pictures.len(), 1, "mask {mask}: {css}");
+        // The star has an area of 588 square points.
+        assert!(red(&b64(&pictures[0])) > 400, "mask {mask}: the picture draws the star");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!((d.mask_edit.is_some(), d.symbol_edit.is_some()), (mask, !mask), "the mode stays on");
+    }
+}
+
+/// While an opacity mask or a symbol is edited, a plot of each selected object is written, under the name
+/// that Export for Screens lists and shows for it.
+#[test]
+fn a_plot_of_an_object_of_an_edited_mask_or_symbol_has_the_listed_name() {
+    for mask in [true, false] {
+        let mut s = session();
+        editing_dots(&mut s, mask);
+        let p = json!({"selection": "each", "formats": [{"format": "hpgl"}]});
+        // A plot draws strokes.
+        run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+        let listed = super::screen_file_names(&s, &p).unwrap();
+        assert_eq!(listed.len(), 1, "mask {mask}: {listed:?}");
+        assert_eq!(super::screen_first_file(&s, &p).unwrap(), listed[0], "mask {mask}");
+        let r = run(&mut s, "document.exportForScreens", p);
+        let files = r["files"].as_array().unwrap();
+        let written: Vec<&str> = files.iter().filter_map(|f| f["name"].as_str()).collect();
+        assert_eq!(written, listed, "mask {mask}");
+    }
+}
+
 /// The red pixels of `png`.
 fn red(png: &[u8]) -> usize {
+    pixels_that(png, |p| p[0] > 200 && p[1] < 80 && p[3] > 200)
+}
+
+/// The opaque pixels of `png` of a strong color: white and gray are none.
+fn dark(png: &[u8]) -> usize {
+    pixels_that(png, |p| p[..3].iter().any(|c| *c < 80) && p[3] > 200)
+}
+
+fn pixels_that(png: &[u8], counts: impl Fn(&[u8; 4]) -> bool) -> usize {
     craft_image_codecs::decode(png)
         .map(|__cimg| {
             let (__w, __h) = __cimg.dimensions();
@@ -664,7 +775,7 @@ fn red(png: &[u8]) -> usize {
         .unwrap()
         .to_rgba8()
         .pixels()
-        .filter(|p| p[0] > 200 && p[1] < 80 && p[3] > 200)
+        .filter(|p| counts(&p.0))
         .count()
 }
 

@@ -2,6 +2,8 @@
 //! which writes each property as SVG export writes it), for the selection or the whole document,
 //! and the `.css` file with the pictures of the art it rasterizes.
 
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
@@ -24,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             selection
         ),
-        cmd!(query "css.generate", "Generate CSS", [], None, "{…options as css.selection} css.selection of every object in the document; ids and id are not used, and a malformed one is an error", has_doc, generate),
+        cmd!(query "css.generate", "Generate CSS", [], None, "{…options as css.selection} css.selection of every object in the document, without the layer of an opacity mask or a symbol that is being edited; ids and id are not used, and a malformed one is an error", has_doc, generate),
         cmd!(
             "css.export",
             "Export CSS",
@@ -45,13 +47,12 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
     CssOptions::deserialize(p).map_err(|e| bad(cmd, format!("CSS options: {e}")))
 }
 
-/// The CSS of objects `ids` (back to front) with the options of `p`, and with `rasterize` what
-/// measured its pictures, which cuts them out.
-fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
+/// The CSS of objects `ids` of `doc`, the active document or what its output holds, (back to front) with
+/// the options of `p`, and with `rasterize` what measured its pictures, which cuts them out.
+fn sheet(s: &Session, doc: &Document, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let opts = options(p, cmd)?;
     let st = s.doc()?;
-    let doc = &st.doc;
     vectorcraft_color::cms::with_active(super::colormgmt::doc_cms(doc), || {
         let ids = doc.paint_order(ids);
         // Only pictures are measured, and only the files they show are opened.
@@ -89,9 +90,12 @@ fn with_crops<T>(doc: &Document, measure: impl FnOnce(&ObjectCrops) -> T) -> T {
     measure(&ObjectCrops::new(&apart, &drawn))
 }
 
-/// Every object of the active document: its layers.
-fn everything(s: &Session) -> Result<Vec<NodeId>> {
-    Ok(s.doc()?.doc.layers.iter().map(|l| l.id).collect())
+/// The active document without the layer of an opacity mask or a symbol that is being edited
+/// ([`Document::without_edit_modes`]), and every object of it: its layers.
+fn everything(s: &Session) -> Result<(Cow<'_, Document>, Vec<NodeId>)> {
+    let doc = s.doc()?.doc.without_edit_modes();
+    let ids = doc.layers.iter().map(|l| l.id).collect();
+    Ok((doc, ids))
 }
 
 fn result(sheet: &CssSheet) -> Value {
@@ -114,7 +118,7 @@ fn result(sheet: &CssSheet) -> Value {
 
 fn selection(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = targets(s, p)?;
-    Ok(result(&sheet(s, p, ids, "css.selection")?.0))
+    Ok(result(&sheet(s, &s.doc()?.doc, p, ids, "css.selection")?.0))
 }
 
 /// Checks the form of the `ids` or `id` that `p` gives a command that exports every object and does
@@ -125,8 +129,8 @@ fn unused_ids(p: &Value) -> Result<()> {
 
 fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     unused_ids(p)?;
-    let ids = everything(s)?;
-    Ok(result(&sheet(s, p, ids, "css.generate")?.0))
+    let (doc, ids) = everything(s)?;
+    Ok(result(&sheet(s, &doc, p, ids, "css.generate")?.0))
 }
 
 /// The string `p` gives for `key`, or `None` when `p` leaves it out. Any value given that is not a
@@ -141,15 +145,18 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = given_text(p, "scope", C)?;
     let path = given_text(p, "path", C)?;
     switch_or(p, "acknowledgeLoss", false, C)?;
-    let ids = match scope.unwrap_or("selection") {
-        "selection" => targets(s, p)?,
+    let (doc, ids) = match scope.unwrap_or("selection") {
+        "selection" => {
+            let doc: &Document = &s.doc()?.doc;
+            (Cow::Borrowed(doc), targets(s, p)?)
+        }
         "all" => {
             unused_ids(p)?;
             everything(s)?
         }
         other => return Err(bad(C, format!("scope must be selection or all (got {other})"))),
     };
-    let (mut sheet, output) = sheet(s, p, ids, C)?;
+    let (mut sheet, output) = sheet(s, &doc, p, ids, C)?;
     let base = super::links::LinkBase::of(s.doc()?);
     // The picture of each rule that refers to one. An object that holds no art gets no rule, and is an
     // error when no other object has one. A path that paints nothing has a box, so it keeps its rule, and
