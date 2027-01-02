@@ -308,22 +308,99 @@ fn reflow_relaxes_the_whole_subpath_and_keeps_corners_and_authored_handles() {
     }
 }
 
-/// Even a tiny nudge re-solves the whole closed run with the periodic spline at once, not only as
-/// the move grows large; segments far from the nudge change.
+/// A very small drag of one smooth point blends the handles smoothly from the current curve: every
+/// segment moves only a small amount instead of jumping to the spline.
 #[test]
-fn reflow_fully_relaxes_curvature_points_on_a_small_nudge() {
+fn reflow_blends_a_small_nudge_continuously() {
     let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0)];
     let original = curvature_spline(&points.map(|(x, y)| (pt(x, y), false)), true);
     let mut edited = original.clone();
-    assert!(curvature_move_reflow(&mut edited, 3, pt(217.001, 120.001)));
-    let want = spline_periodic_handles(&edited).unwrap();
-    for (j, (h_in, h_out)) in want.into_iter().enumerate() {
-        assert!(handles_match(edited.anchors[j], h_in, h_out), "point {j}: {:?}", edited.anchors[j]);
-        assert!(is_spline_smooth(&edited, j), "point {j} is recognized on the next drag");
+    let from = pt(217.0, 120.0);
+    let to = pt(217.001, 120.001);
+    assert!(curvature_move_reflow(&mut edited, 3, to));
+    for seg in 0..original.segment_count() {
+        let (a, b) = (original.segment(seg), edited.segment(seg));
+        for (u, v) in [a.p0, a.p1, a.p2, a.p3].into_iter().zip([b.p0, b.p1, b.p2, b.p3]) {
+            let moved = u.distance(v);
+            assert!(moved <= 0.02, "segment {seg} moved by {moved} from a {:.6} pt drag", from.distance(to));
+        }
     }
-    for seg in [0, 1, 5, 6] {
-        assert_ne!(edited.segment(seg), original.segment(seg), "far segment {seg} changes");
-    }
+    assert_eq!(edited.anchors[3].p, to);
+}
+
+/// Authored handles end a spline run: the authored point stays a fixed boundary, so dragging the
+/// far end twice keeps relaxing the run before it and changing segment 3.
+#[test]
+fn authored_handles_end_a_spline_run_across_drags() {
+    let points = [(0.0, 100.0), (80.0, 30.0), (160.0, 10.0), (240.0, 30.0), (320.0, 10.0), (400.0, 30.0), (480.0, 100.0)];
+    let mut sp = curvature_spline(&points.map(|(x, y)| (pt(x, y), false)), false);
+    let p = sp.anchors[3].p;
+    let tangent = Vec2::new(1.0, 0.0);
+    let authored = Anchor { p, h_in: p - tangent * 40.0, h_out: p + tangent * 40.0, kind: AnchorKind::Smooth };
+    sp.anchors[3] = authored;
+    assert!(is_spline_smooth(&sp, 3), "the authored handles look like a spline point");
+    assert!(!is_curvature_smooth(&sp, 3));
+    let flags_before = curvature_style_flags(&sp);
+    assert!(!flags_before[3], "authored handles are not a free run point");
+    let first = pt(480.0, 200.0);
+    assert!(curvature_move_reflow(&mut sp, 6, first));
+    assert_eq!(sp.anchors[3], authored, "the authored handles stay");
+    let after_first = sp.segment(3);
+    let flags_after = curvature_style_flags(&sp);
+    assert_eq!(
+        flags_after,
+        flags_before,
+        "the run flags stop changing: spline {:?}, anchors {:?}",
+        (0..7).map(|i| is_spline_smooth(&sp, i)).collect::<Vec<_>>(),
+        sp.anchors
+    );
+    let second = pt(480.0, 260.0);
+    assert!(curvature_move_reflow(&mut sp, 6, second));
+    assert_eq!(sp.anchors[3], authored);
+    assert_eq!(curvature_style_flags(&sp), flags_before);
+    assert_ne!(sp.segment(3), after_first, "the second drag still affects segment 3");
+}
+
+/// A corner boundary uses its real tangent (zero without handles), and the spline stays curvature
+/// continuous at the first smooth point after it.
+#[test]
+fn spline_curvature_matches_after_a_corner_boundary() {
+    let points = [(0.0, 100.0), (70.0, 30.0), (160.0, 10.0), (250.0, 50.0), (340.0, 120.0)];
+    let points: Vec<_> = points.iter().enumerate().map(|(i, &(x, y))| (pt(x, y), i == 0 || i == 4)).collect();
+    let mut sp = curvature_spline(&points, false);
+    assert!(curvature_move_reflow(&mut sp, 2, pt(170.0, 90.0)));
+    let (s0, s1) = (sp.segment(0), sp.segment(1));
+    let (d0, dd0) = (s0.p3 - s0.p2, (s0.p3 - s0.p2) + (s0.p1 - s0.p2));
+    let (d1, dd1) = (s1.p1 - s1.p0, (s1.p2 - s1.p1) + (s1.p0 - s1.p1));
+    let before = d0.cross(dd0) / d0.hypot().powi(3);
+    let after = d1.cross(dd1) / d1.hypot().powi(3);
+    assert!((before - after).abs() < 1e-6, "curvature {before} on the left, {after} on the right");
+}
+
+/// A zero-length chord does not reject the run: dragging a point onto its neighbor, away again and
+/// then dragging another point still relaxes the far segments.
+#[test]
+fn zero_length_chords_keep_the_run_solvable() {
+    let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0), (520.0, 60.0)];
+    let mut sp = curvature_spline(&points.map(|(x, y)| (pt(x, y), false)), false);
+    let neighbor = sp.anchors[2].p;
+    let flags_start = curvature_style_flags(&sp);
+    assert!(curvature_move_reflow(&mut sp, 3, neighbor), "onto the neighbor");
+    let flags_on = curvature_style_flags(&sp);
+    let anchors_on = sp.anchors.clone();
+    assert!(curvature_move_reflow(&mut sp, 3, pt(190.0, 170.0)), "away again");
+    let flags_third = curvature_style_flags(&sp);
+    let anchors_away = sp.anchors.clone();
+    let before = sp.clone();
+    assert!(curvature_move_reflow(&mut sp, 5, pt(390.0, 180.0)));
+    assert_ne!(
+        sp.segment(0),
+        before.segment(0),
+        "the far starting segment changes: start {flags_start:?}, on {flags_on:?} {anchors_on:?}, third {flags_third:?} {anchors_away:?}, spline {:?}",
+        (0..8).map(|i| is_spline_smooth(&sp, i)).collect::<Vec<_>>()
+    );
+    assert_ne!(sp.segment(6), before.segment(6), "the far ending segment changes");
+    assert!(sp.anchors.iter().all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| q.x.is_finite() && q.y.is_finite())));
 }
 
 /// A second drag keeps recognizing the spline points and re-solves the whole run again, not
@@ -681,6 +758,23 @@ fn inserting_and_dragging_a_point_reflows_the_curvature_run() {
     assert_ne!(edited.anchors[5], original.anchors[4], "an existing point far after the insertion changes");
     assert_ne!(edited.segment(0), original.segment(0), "far segment before the insertion changes");
     assert_ne!(edited.segment(5), original.segment(4), "far segment after the insertion changes");
+
+    // Insertion starts from the current curve shape: no drag, or a tiny one, does not jump.
+    let mut inserted = original.clone();
+    let ai = curvature_insert(&mut inserted, 2, 0.5).unwrap();
+    let at = inserted.anchors[ai].p;
+    assert!(lies_on(&inserted, &original) && lies_on(&original, &inserted));
+    let mut held = original.clone();
+    assert_eq!(curvature_insert_move(&mut held, 2, 0.5, at), Some(ai));
+    assert_eq!(held, inserted, "a zero-distance insertion keeps the current shape");
+    let mut tiny = original.clone();
+    assert_eq!(curvature_insert_move(&mut tiny, 2, 0.5, at + Vec2::new(0.001, 0.001)), Some(ai));
+    for seg in 0..tiny.segment_count() {
+        let (a, b) = (inserted.segment(seg), tiny.segment(seg));
+        for (u, v) in [a.p0, a.p1, a.p2, a.p3].into_iter().zip([b.p0, b.p1, b.p2, b.p3]) {
+            assert!(u.distance(v) < 0.01, "segment {seg} jumps by {}", u.distance(v));
+        }
+    }
 }
 
 /// On a segment away from curvature-style points, inserting and dragging adds a smooth point
@@ -808,7 +902,8 @@ fn double_click_on_a_curved_end_makes_it_a_corner() {
     assert!(a.iter().any(|a| matches!(a, Action::Exec(c, v) if c == "path.convertAnchor" && v["anchor"] == 0 && v["to"] == "corner")), "{a:?}");
 }
 
-/// Double-clicking an unselected path selects it whole for editing, without toggling a point.
+/// Double-clicking an unselected path selects it whole for editing, without toggling a point, and
+/// the full Down, Up, Down, Up, DoubleClick gesture starts no path and makes no edit.
 #[test]
 fn double_click_on_an_unselected_path_selects_it() {
     let sp = wave();
@@ -816,8 +911,14 @@ fn double_click_on_an_unselected_path_selects_it() {
     let (s, p) = (Selection::default(), paint());
     let cx = quiet(&d, &s, &p);
     let at = sp.segment(1).eval(0.5);
-    let a = CurvatureTool::default().pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y));
-    assert_eq!(a, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))], "{a:?}");
+    let mut t = CurvatureTool::default();
+    let mut actions = vec![];
+    for kind in [PointerKind::Down, PointerKind::Up, PointerKind::Down, PointerKind::Up, PointerKind::DoubleClick] {
+        actions.extend(t.pointer(&cx, &PointerEvent::new(kind, at.x, at.y)));
+    }
+    assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))], "{actions:?}");
+    assert!(actions.iter().all(|a| !matches!(a, Action::Exec(c, _) if c == "path.curvature")), "no path or undo step");
+    assert!(!t.busy(), "no transient press state is left");
 }
 
 /// A double-click on a path inside a group selects the path itself, entering the group context.
@@ -1055,6 +1156,11 @@ fn alt_click_or_double_click_toggles_and_delete_removes() {
     assert_eq!(t.key(&cx, ToolKey::Delete, Mods::default()), vec![delete_point((id, 0, 2))]);
     // Esc lets go of the point.
     assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    // A Pen endpoint pick on the current anchor does not continue the path as a current end.
+    let mut pen = s.clone();
+    pen.pen_endpoint = vectorcraft_doc::selection::PenEndpoint(Some((id, (0, 0))));
+    let pen_cx = quiet(&d, &pen, &p);
+    assert!(current_end(&pen_cx).is_none(), "the automatic Pen endpoint pick is not a current end");
 }
 
 #[test]
@@ -1068,10 +1174,10 @@ fn a_press_on_a_segment_adds_a_point_and_a_drag_moves_it_in_one_step() {
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, on.x, on.y));
     assert_eq!(a[0], Action::Begin("Curvature".into()));
     assert!(
-        matches!(edit_op(&a[1]), Some(("insert", v)) if v["segment"] == 1 && (v["t"].as_f64().unwrap() - 0.5).abs() < 1e-3 && v.get("x").is_none())
+        matches!(edit_op(&a[1]), Some(("insert", v)) if v["segment"] == 1 && (v["t"].as_f64().unwrap() - 0.5).abs() < 1e-3 && v.get("x").is_none() && v["reflow"] == true)
     );
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, on.x + 1.0, on.y + 40.0));
-    assert!(matches!(edit_op(&a[0]), Some(("insert", v)) if v["segment"] == 1 && v["y"] == on.y + 40.0), "{a:?}");
+    assert!(matches!(edit_op(&a[0]), Some(("insert", v)) if v["segment"] == 1 && v["y"] == on.y + 40.0 && v["reflow"] == true), "{a:?}");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, on.x, on.y + 40.0)), vec![Action::Commit]);
 }
 

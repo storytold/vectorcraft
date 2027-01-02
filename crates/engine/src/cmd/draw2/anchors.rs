@@ -101,10 +101,22 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 curvature_move_reflow(sp, ai, q).then_some(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?
             }
             CurvatureOp::Move(ai, q) => curvature_move(sp, ai, q).then_some(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?,
-            CurvatureOp::Insert(seg, t, q) => match q {
-                Some(q) => curvature_insert_move(sp, seg, t, q).ok_or_else(|| EngineError::Other("no such segment".into()))?,
-                None => curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?,
-            },
+            CurvatureOp::Insert(seg, t, q) => {
+                if reflow && !live_shape {
+                    match q {
+                        Some(q) => curvature_insert_move(sp, seg, t, q).ok_or_else(|| EngineError::Other("no such segment".into()))?,
+                        None => curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?,
+                    }
+                } else {
+                    let ai = curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?;
+                    if let Some(q) = q
+                        && !curvature_move(sp, ai, q)
+                    {
+                        return Err(EngineError::Other("no such anchor".into()));
+                    }
+                    ai
+                }
+            }
             CurvatureOp::Extend(q) => {
                 curvature_extend(sp, start, q, how, corner);
                 if start { 0 } else { sp.anchors.len() - 1 }

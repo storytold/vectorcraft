@@ -163,6 +163,31 @@ fn a_drawn_ellipses_pie_widgets_follow_the_preference() {
     }
 }
 
+/// Inserting and dragging a point on a live ellipse edits locally: the far anchors keep their
+/// original handles instead of being reflowed.
+#[test]
+fn inserting_a_point_on_a_live_ellipse_keeps_the_far_anchors_handles() {
+    let mut s = session(true);
+    let id = draw(&mut s, &six(6));
+    let before = path(&s, id);
+    let sp = &before.subpaths[0];
+    let at = kurbo::ParamCurve::eval(&sp.segment(0), 0.5);
+    let moved = Point::new(at.x + 20.0, at.y + 30.0);
+    s.execute(
+        "path.curvatureEdit",
+        &json!({"id": id.0, "subpath": 0, "op": "insert", "segment": 0, "t": 0.5, "x": moved.x, "y": moved.y, "reflow": true}),
+    )
+    .unwrap();
+    let after = path(&s, id);
+    let anchors = &after.subpaths[0].anchors;
+    assert_eq!(anchors.len(), sp.anchors.len() + 1);
+    assert!(anchors[1].p.distance(moved) < 1e-9);
+    // The inserted point is between original anchors 0 and 1, so originals 2.. keep their handles.
+    for (old, new) in (2..sp.anchors.len()).zip(3..anchors.len()) {
+        assert_eq!((anchors[new].h_in, anchors[new].h_out), (sp.anchors[old].h_in, sp.anchors[old].h_out), "anchor {new}");
+    }
+}
+
 /// A saved document keeps a live ellipse's count: opened again, the pie is still live and a wider
 /// cut still has 6 anchors on its arc.
 #[cfg(not(target_arch = "wasm32"))]
