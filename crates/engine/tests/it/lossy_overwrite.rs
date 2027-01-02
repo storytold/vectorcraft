@@ -142,21 +142,28 @@ fn pdf(with_image: bool) -> String {
 /// A PDF whose 100 × 100 pt page has the content stream `content`, in which `/Im` is an image whose data is
 /// in another file.
 pub fn pdf_drawing(content: &str) -> String {
-    let objects = [
+    pdf_pages(content, 1, 100)
+}
+
+/// A PDF of `pages` square pages with sides of `side` pt, each with the content stream of [`pdf_drawing`].
+pub fn pdf_pages(content: &str, pages: usize, side: u32) -> String {
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {side} {side}] /Resources << /XObject << /Im 4 0 R >> >> /Contents 3 0 R >>");
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", i + 5)).collect();
+    let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
         format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
         "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /F (art.raw) /Length 0 >>\nstream\n\nendstream"
             .to_string(),
     ];
+    objects.extend(vec![page; pages]);
     let (mut out, mut table) = ("%PDF-1.7\n".to_string(), String::new());
     for (i, object) in objects.iter().enumerate() {
         table.push_str(&format!("{:010} 00000 n \n", out.len()));
         out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
     }
-    let at = out.len();
-    out.push_str(&format!("xref\n0 6\n0000000000 65535 f \n{table}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"));
+    let (at, size) = (out.len(), objects.len() + 1);
+    out.push_str(&format!("xref\n0 {size}\n0000000000 65535 f \n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"));
     out
 }
 

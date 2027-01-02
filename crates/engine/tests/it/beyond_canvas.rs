@@ -156,6 +156,21 @@ fn placed_and_pasted_files_tell_what_they_lose_beyond_the_canvas() {
     }
 }
 
+/// The second of two linked pages lies beyond the standard canvas, where the row of pages puts it.
+#[test]
+fn linked_pages_open_on_the_canvas_that_holds_their_row() {
+    let dir = vectorcraft_testkit::TempDir::new("linked-far");
+    for (side, canvas) in [(1000, CanvasKind::Standard), (3_000_000, CanvasKind::Infinite)] {
+        let path = dir.join(format!("{side}.pdf"));
+        std::fs::write(&path, crate::lossy_overwrite::pdf_pages("10 10 20 20 re f", 2, side)).unwrap();
+        let mut s = Session::new();
+        let reply = s.execute("document.open", &json!({"path": path, "linkPages": true})).unwrap();
+        assert_eq!((objects(&s), canvas_notes(&reply)), (2, vec![]), "{side}");
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!((doc.artboards.len(), doc.canvas), (2, canvas), "{side}");
+    }
+}
+
 /// The file still has the object, so saving over it asks first.
 #[test]
 fn saving_over_a_file_with_an_object_beyond_the_canvas_asks_first() {

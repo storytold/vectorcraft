@@ -340,7 +340,12 @@ impl Document {
         let first = self.artboards.first().cloned();
         let gone = self.drop_beyond_canvas();
         if let Some(first) = first.filter(|_| self.artboards.is_empty()) {
-            let art = self.art_bounds().filter(|r| self.canvas.contains_rect(*r) && r.width() >= 1.0 && r.height() >= 1.0);
+            // An artboard is at least 1 pt wide and tall, also around a thinner line.
+            let last = self.coord_limit() - 1.0;
+            let art = self.art_bounds().filter(|r| self.canvas.contains_rect(*r)).map(|r| {
+                let (x, y) = (r.x0.min(last), r.y0.min(last));
+                Rect::new(x, y, r.x1.max(x + 1.0), r.y1.max(y + 1.0))
+            });
             let rect = art.unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
             self.artboards.push(crate::Artboard { id: self.next_artboard_id(), rect, ..first });
             self.recenter_canvas();
@@ -454,6 +459,15 @@ mod tests {
         let [board] = d.artboards.as_slice() else { panic!("one artboard") };
         assert!(board.rect.contains(Point::new(5.0, 55.0)) && board.rect.height() < 100.0, "around the art: {:?}", board.rect);
         assert_eq!((board.name.as_str(), board.id == removed, d.canvas), ("Plan", false, CanvasKind::Standard));
+
+        // Around art thinner than an artboard can be.
+        let mut look = Appearance::default_art();
+        look.items.retain(|item| matches!(item, crate::AppearanceItem::Fill(_)));
+        let thin = Node::path(NodeId(10), shapes::rectangle(Rect::new(20.0, 50.0, 60.0, 50.25)), look);
+        let mut d = doc(vec![Arc::new(thin)]);
+        d.artboards[0].rect = far;
+        assert_eq!(d.bring_within_a_canvas().len(), 1);
+        assert_eq!(d.artboards.iter().map(|a| a.rect).collect::<Vec<_>>(), [Rect::new(20.0, 50.0, 60.0, 51.0)]);
 
         // An artboard that an infinite canvas holds stays, and so does the one of an empty document.
         let mut d = doc(vec![]);

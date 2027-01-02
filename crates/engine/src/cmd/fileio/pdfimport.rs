@@ -558,6 +558,7 @@ pub(super) fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>,
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     }
+    warnings.extend(doc.bring_within_a_canvas());
     Ok((doc, warnings))
 }
 

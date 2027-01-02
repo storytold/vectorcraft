@@ -118,7 +118,7 @@ pub(crate) fn decoded(bytes: &[u8]) -> Result<SvgText<'_>, SvgError> {
 enum Named {
     /// One that [`svgz::decode`] reads, or none.
     Shared,
-    /// ISO 8859-1, by a name that [`svgz::decode`] doesn't read.
+    /// ISO 8859-1, by any of its names.
     Latin1,
     /// An encoding of the Encoding Standard, <https://encoding.spec.whatwg.org/#names-and-labels>.
     Other(&'static Encoding),
@@ -126,17 +126,30 @@ enum Named {
     Unknown(String),
 }
 
-/// The names of ISO 8859-1 and ASCII that [`svgz::decode`] reads. ASCII is read as UTF-8. The Encoding Standard
-/// gives windows-1252 for most of them, which has other characters at 0x80 to 0x9F.
-const SHARED_NAMES: [&str; 9] = ["iso-8859-1", "iso8859-1", "iso_8859-1", "latin1", "latin-1", "l1", "ascii", "us-ascii", "ansi_x3.4-1968"];
+/// The names of ASCII, which is read as UTF-8. The Encoding Standard gives windows-1252 for them.
+const ASCII_NAMES: [&str; 3] = ["ascii", "us-ascii", "ansi_x3.4-1968"];
 
-/// The other names of ISO 8859-1.
-const LATIN1_NAMES: [&str; 6] = ["cp819", "csisolatin1", "ibm819", "iso-ir-100", "iso88591", "iso_8859-1:1987"];
+/// The names of ISO 8859-1. The Encoding Standard gives windows-1252 for most of them, which has other characters
+/// at 0x80 to 0x9F.
+const LATIN1_NAMES: [&str; 12] = [
+    "iso-8859-1",
+    "iso8859-1",
+    "iso_8859-1",
+    "latin1",
+    "latin-1",
+    "l1",
+    "cp819",
+    "csisolatin1",
+    "ibm819",
+    "iso-ir-100",
+    "iso88591",
+    "iso_8859-1:1987",
+];
 
 fn named(bytes: &[u8]) -> Named {
     let Some(name) = declared(bytes) else { return Named::Shared };
     let is_one_of = |names: &[&str]| names.iter().any(|known| name.eq_ignore_ascii_case(known));
-    if is_one_of(&SHARED_NAMES) {
+    if is_one_of(&ASCII_NAMES) {
         return Named::Shared;
     }
     if is_one_of(&LATIN1_NAMES) {
@@ -150,9 +163,12 @@ fn named(bytes: &[u8]) -> Named {
     }
 }
 
-/// The encoding name in the XML declaration, which is in the first 200 bytes, as the file writes it.
+/// The longest XML declaration that is read for the name of an encoding.
+const MAX_DECLARATION: usize = 1 << 16;
+
+/// The encoding name in the XML declaration, as the file writes it.
 fn declared(bytes: &[u8]) -> Option<String> {
-    let start = bytes.get(..200).unwrap_or(bytes);
+    let start = bytes.get(..MAX_DECLARATION).unwrap_or(bytes);
     // Other instructions, such as `<?xml-stylesheet`, name no encoding of the file.
     if !start.strip_prefix(b"<?xml").and_then(<[u8]>::first).is_some_and(u8::is_ascii_whitespace) {
         return None;
@@ -428,7 +444,11 @@ mod tests {
 
     #[test]
     fn a_file_is_read_in_the_encoding_it_names() {
+        // The names are more than 200 bytes from the start of the file.
+        let [late, late_latin] = ["windows-1252", "ISO-8859-1"].map(|name| format!("{}encoding='{name}'", " ".repeat(300)));
         let files: [(&str, &[u8], &str); _] = [
+            (late.as_str(), b"\x80", "\u{20ac}"),
+            (late_latin.as_str(), b"\x80\xe9", "\u{80}\u{e9}"),
             ("encoding=\"windows-1250\"", b"\x9c\xe9", "\u{15b}\u{e9}"),
             ("encoding='windows-1251'", b"\xcf\xf0", "\u{41f}\u{440}"),
             ("encoding=\"WINDOWS-1252\"", b"\x80\x93", "\u{20ac}\u{201c}"),

@@ -532,12 +532,16 @@ fn an_image_takes_no_room_for_anchors() {
 
 /// The objects and anchors counted for what a program draws are at least those of the document made of it.
 #[test]
-fn clips_and_pattern_cells_count_toward_what_a_file_may_draw() {
+fn clips_pattern_cells_and_masks_count_toward_what_a_file_may_draw() {
     let pattern = "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 \
         /PaintProc {pop 0 0 4 4 rectfill 1 0 0 setrgbcolor 5 5 4 4 rectfill} >> matrix makepattern setpattern 0 0 60 60 rectfill";
     let clip = "gsave 0 0 50 50 rectclip 0 0 10 10 rectfill 20 20 10 10 rectfill grestore";
-    // The pattern's two squares and the square it fills, and a group, its clipping path and two squares.
-    for (body, objects) in [(pattern, 3), (clip, 4), (&format!("{clip} {pattern}"), 7)] {
+    let masked = "/DeviceCMYK setcolorspace 30 20 scale << /ImageType 4 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 1 0 1 0 1 0 1] \
+        /ImageMatrix [2 0 0 -1 0 1] /DataSource <0a141e28 00667f08> /MaskColor [10 20 30 40] >> image";
+    // The pattern's two squares and the square it fills, a group, its clipping path and two squares, and an image
+    // and its opacity mask.
+    let both = format!("{clip} {pattern}");
+    for (body, objects) in [(pattern, 3), (clip, 4), (both.as_str(), 7), (masked, 2)] {
         let saved = super::tests::run_looking(body, |it| it.out.saved);
         let document = super::tests::read(body).document;
         let (held, anchors) = document.native_read_size();

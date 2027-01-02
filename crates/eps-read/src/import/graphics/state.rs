@@ -372,6 +372,18 @@ impl SavedSize {
         })
     }
 
+    /// The art of the opacity mask of `node`.
+    fn of_mask(node: &Node) -> Self {
+        let mut size = Self::default();
+        if let Some(mask) = node.extras().mask.as_deref() {
+            vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |n| {
+                let anchors = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum());
+                size = size.plus(Self { objects: 1, anchors });
+            });
+        }
+        size
+    }
+
     fn plus(self, more: Self) -> Self {
         Self { objects: self.objects.saturating_add(more.objects), anchors: self.anchors.saturating_add(more.anchors) }
     }
@@ -879,7 +891,7 @@ impl Out {
         let anchors = node.path_data().map(|p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>());
         self.elements = self.elements.saturating_add(anchors.unwrap_or(1) + chain.len());
         let before = self.drawn.last().map(|(chain, _)| chain.as_slice()).unwrap_or_default();
-        self.saved = self.saved.plus(SavedSize::of(anchors.unwrap_or(0), &chain, before));
+        self.saved = self.saved.plus(SavedSize::of(anchors.unwrap_or(0), &chain, before)).plus(SavedSize::of_mask(&node));
         if let Some(note) = self.past_room() {
             self.full = true;
             self.warn(note);
