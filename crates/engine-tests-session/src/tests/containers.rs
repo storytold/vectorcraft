@@ -248,13 +248,16 @@ fn an_effect_on_the_types_own_stroke_exports_as_the_offset_outline() {
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 4}, "item": 0}));
     let doc = s.doc().unwrap().doc.clone();
     let svg = vectorcraft_svg::export(&doc, &Default::default());
-    assert!(!svg.contains("<text") && svg.contains("<path"), "{svg}");
-    // The baked type is its outlines, and the stroke's outline lies 4 pt outside the glyphs on every side.
+    // The stroke is one path below the characters, which stay type.
+    assert_eq!((svg.matches("<path").count(), svg.matches("<text").count()), (1, 1), "{svg}");
+    assert!(svg.find("<path") < svg.find("<text"), "{svg}");
+    // The stroke's outline lies 4 pt outside the glyphs on every side.
     let glyphs = vectorcraft_render::effects::outline_text(&node(&s, t)).unwrap().geometric_bounds().unwrap();
     let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
     let n = baked.node(t).unwrap();
-    assert!(!matches!(n.kind, NodeKind::Text(_)), "{n:?}");
-    let b = n.geometric_bounds().unwrap();
+    let [stroke, letters] = n.children().unwrap().as_slice() else { panic!("the stroke and the characters: {n:?}") };
+    assert!(matches!(letters.kind, NodeKind::Text(_)), "{letters:?}");
+    let b = stroke.geometric_bounds().unwrap();
     let off = [glyphs.x0 - b.x0, glyphs.y0 - b.y0, b.x1 - glyphs.x1, b.y1 - glyphs.y1];
     assert!(off.iter().all(|o| (o - 4.0).abs() < 0.5), "{off:?}");
 }

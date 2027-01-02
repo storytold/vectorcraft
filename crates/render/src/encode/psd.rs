@@ -1245,8 +1245,7 @@ fn paints_closed_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
 }
 
 /// Does `holds` hold for an object of the art that `i`, one of the fills and strokes of layer or group `n`,
-/// paints? The others are hidden, as an effect can take the width of a stroke of `n` that is not `i`. `None`
-/// when a generation limit refuses that art.
+/// paints? The others are hidden, so they paint none of that art. `None` when a generation limit refuses it.
 fn painted_art_has(doc: &Document, n: &Node, i: &AppearanceItem, holds: &dyn Fn(&Node) -> bool) -> Option<bool> {
     let mut own = n.clone();
     for (item, from) in own.appearance.items.iter_mut().zip(&n.appearance.items) {

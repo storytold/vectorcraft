@@ -2307,26 +2307,28 @@ fn carried_shadows_reject_live_type_without_measuring_copies() {
     let mut n = Node::new(NodeId(50), NodeKind::Text(Box::new(text)));
     let shadow = fx("stylize.dropShadow", json!({}));
     let copies = fx("distort.transform", json!({"moveV": 200, "copies": 2}));
+    // What `keeps` tells when paths and their copies may have `room` subpaths. `None`: copies past it were measured.
+    let within = |mut room: usize, keeps: &dyn Fn() -> bool| {
+        vectorcraft_doc::live::with_placement_work_limiting_copies(&mut room, || (keeps(), 0)).map(|(kept, _)| kept)
+    };
     n.appearance.effects = vec![copies.clone()];
-    let mut room = 1000;
-    let kept = vectorcraft_doc::live::with_placement_work(&mut room, || (only_moves_type(&doc_with(n.clone()), &n), 0));
-    assert_eq!(kept, Some((true, 0)));
-    assert!(room < 1000, "measuring the copied outlines uses work");
+    let d = doc_with(n.clone());
+    assert_eq!(within(1000, &|| only_moves_type(&d, &n)), Some(true));
+    assert_eq!(within(1, &|| only_moves_type(&d, &n)), None, "measuring the copied outlines takes more room");
 
     n.appearance.effects = vec![shadow.clone(), copies.clone()];
     let d = doc_with(n.clone());
-    let mut room = 1000;
-    let kept = vectorcraft_doc::live::with_placement_work(&mut room, || (only_moves_type(&d, &n), 0));
-    assert_eq!(kept, Some((false, 0)));
-    assert_eq!(room, 1000, "the text is rejected before measuring the copied outlines");
+    assert_eq!(within(1, &|| only_moves_type(&d, &n)), Some(false), "the text is rejected before measuring the copied outlines");
 
     n.appearance.effects.clear();
     let mut group = Node::group(NodeId(51), vec![Arc::new(n)]);
+    group.appearance.effects = vec![copies.clone()];
+    let d = doc_with(group.clone());
+    assert_eq!(within(1, &|| container_keeping_type(&d, &group).is_some()), None, "measuring the members' copies takes more room");
     group.appearance.effects = vec![shadow, copies];
     let d = doc_with(group.clone());
-    let kept = vectorcraft_doc::live::with_placement_work(&mut room, || (container_keeping_type(&d, &group).is_some(), 0));
-    assert_eq!(kept, Some((false, 0)));
-    assert_eq!(room, 1000, "the container is rejected before measuring its members' copies");
+    let kept = within(1, &|| container_keeping_type(&d, &group).is_some());
+    assert_eq!(kept, Some(false), "the container is rejected before measuring its members' copies");
 }
 
 /// Type whose copies carry Crop Marks alone stays type in each place, with the marks where the canvas

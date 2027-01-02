@@ -1065,10 +1065,35 @@ pub(super) fn spread(symbols: &SymbolBoxes, fx: &[effects::RasterFx], b: Rect) -
     fx.iter().fold(b, |r, e| e.at_document_ppi(ppi).spread(r, 72.0 / ppi))
 }
 
+/// The art of path or compound path `n` before any raster effects, when a Transform effect changes its
+/// fills and strokes as well as its geometry ([`effects::has_transform_options`]); `None` for any other
+/// object.
+fn transformed_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    if !effects::has_transform_options(n) {
+        return None;
+    }
+    let mut plain = n.clone();
+    plain.appearance.effects.retain(|e| !effects::is_raster(&e.id));
+    plain.appearance.items.iter_mut().for_each(|i| i.effects_mut().retain(|e| !effects::is_raster(&e.id)));
+    effects::reshape(Some(symbols.document()), &plain, None)
+}
+
+/// The bounds of the paths in `art` ([`transformed_art`]), each with the geometry effects that its fills and
+/// strokes still have and with the art that its brushed strokes draw along it.
+fn transformed_art_bounds(symbols: &SymbolBoxes, art: &Node) -> Option<Rect> {
+    if let NodeKind::Group { children, .. } = &art.kind {
+        return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, transformed_art_bounds(symbols, c)));
+    }
+    let brushed = if vectorcraft_brush::has_brush(art) { path_brush_bounds(symbols, art) } else { None };
+    craft_geom::union_opt(shape_bounds(symbols, art, None), brushed)
+}
+
 /// [`drawn_bounds`] before the raster effects of `n`'s fills and strokes: its art, and the art of
 /// its brushed strokes along the path its geometry effects make (a symbol's brushed art as far as
 /// [`crate::brush_fx::edge_pad`] reaches). A path whose live-effect plug-ins paint their pieces is
-/// measured by those pieces, each with the art its brushed strokes draw along it. A live object on
+/// measured by those pieces, each with the art its brushed strokes draw along it, and a path whose
+/// Transform effect changes its strokes by the strokes as the effect leaves them
+/// ([`transformed_art`]). A live object on
 /// screen also takes in the art that the layers in it draw past a clip ([`live_art_past_clips`]).
 /// `piece` is as in [`drawn_bounds_ran`].
 fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
@@ -1078,6 +1103,9 @@ fn art_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option
             b = craft_geom::union_opt(b, crate::brush_fx::art_bounds(symbols, p));
         });
         return b;
+    }
+    if let Some(art) = transformed_art(symbols, n) {
+        return transformed_art_bounds(symbols, &art);
     }
     let type_art = piece.unwrap_or(TypeArt::Live).within(n);
     let shown = |c: &Node| {
