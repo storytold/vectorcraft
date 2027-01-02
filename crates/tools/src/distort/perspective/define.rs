@@ -313,10 +313,15 @@ impl PerspectiveGrid {
 
     /// After merging `patch` over `old`: a new viewing angle, viewing distance or type moves the
     /// vanishing points around the old station point (unless the patch places them), and
-    /// `distance` reads the station's.
+    /// `distance` reads the station's. A patch that keeps all of these keeps their numbers, which
+    /// could differ in the last digit when calculated again.
     pub(super) fn reconcile(&mut self, old: &Self, patch: &Value) {
+        let viewer = |g: &Self| (g.kind, g.angle, g.distance, g.vp_left, g.vp_right);
+        if viewer(self) == viewer(old) {
+            return;
+        }
         let has = |k: &str| patch.get(k).is_some();
-        let camera = has("angle") || has("distance") && self.kind != 1;
+        let camera = self.angle != old.angle || self.distance != old.distance && self.kind != 1;
         if !(has("vpLeft") || has("vpRight")) && (camera || self.kind != old.kind) {
             let st = old.station();
             let st = Station { distance: if has("distance") { self.distance } else { st.distance }, ..st };
@@ -442,6 +447,20 @@ mod tests {
         // The station point sees the vanishing points at a right angle.
         let (a, b) = (Point::new(g.vp_left - st.x, st.distance), Point::new(g.vp_right - st.x, st.distance));
         assert!((a.x * b.x + a.y * b.y).abs() < 1e-6 * st.distance * st.distance);
+    }
+
+    /// A change that keeps the viewer keeps the viewing distance and the vanishing points to the last digit, whatever
+    /// the sines and tangents of the platform round to.
+    #[test]
+    fn a_change_that_keeps_the_viewer_keeps_its_numbers() {
+        for (kind, i) in [1u8, 2, 3].into_iter().flat_map(|kind| (0..200).map(move |i| (kind, i))) {
+            let g = PerspectiveGrid::normal(kind, Rect::new(0.0, 0.0, 100.0 + 7.3 * f64::from(i), 600.0));
+            let locked = g.merged(&json!({"locked": true})).unwrap();
+            assert_eq!(locked, PerspectiveGrid { locked: true, ..g.clone() });
+            let viewer = json!({"kind": kind, "angle": g.angle, "distance": g.distance, "vpLeft": g.vp_left});
+            assert_eq!(g.merged(&viewer).unwrap(), g);
+            assert_eq!(g.merged(&json!({"angle": g.angle, "distance": g.distance})).unwrap(), g);
+        }
     }
 
     #[test]
