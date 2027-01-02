@@ -3,9 +3,10 @@
 //! check those. Opening it now removes them (or resets the ruler origin) and says so.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::source::Source;
 use vectorcraft_doc::{BeyondCanvas, CanvasKind};
 use vectorcraft_engine::Session;
-use vectorcraft_engine::cmd::fileio::{BEYOND_CANVAS, EDITING_LEFT_OUT};
+use vectorcraft_engine::cmd::fileio::{BEYOND_CANVAS, EDITING_LEFT_OUT, dxfimport};
 
 /// A saved two-rectangle document as JSON, with its first rectangle 1e17 pt down when `far_object`.
 fn document(far_object: bool) -> Value {
@@ -168,6 +169,28 @@ fn linked_pages_open_on_the_canvas_that_holds_their_row() {
         assert_eq!((objects(&s), canvas_notes(&reply)), (2, vec![]), "{side}");
         let doc = &s.doc().unwrap().doc;
         assert_eq!((doc.artboards.len(), doc.canvas), (2, canvas), "{side}");
+    }
+}
+
+/// A line of 100,000 in is 7,200,000 pt long. The error gives the reason that the preview of the drawing shows.
+#[test]
+fn a_dxf_drawing_too_large_for_the_standard_canvas_opens_only_when_fitted() {
+    for (inches, fit, opens) in [(100, false, true), (100_000, false, false), (100_000, true, true)] {
+        let dxf = format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n{inches}\n21\n0\n0\nENDSEC\n0\nEOF\n");
+        let data = vectorcraft_format::base64_encode(dxf.as_bytes());
+        let params = json!({"unit": "in", "fit": fit});
+        let options = dxfimport::options("document.open", Some(&params)).unwrap();
+        let (_, _, refused) = dxfimport::import_drawing_held(Source::Borrowed(dxf.as_bytes()), &options, None).unwrap();
+        assert_eq!(refused.is_none(), opens, "{inches} in, fit: {fit}, {refused:?}");
+        let mut s = Session::new();
+        let reply = s.execute("document.open", &json!({"name": "line.dxf", "dataBase64": data, "dxf": params}));
+        if let Some(why) = refused {
+            let error = reply.unwrap_err().to_string();
+            assert!(error.contains(&why), "{error}");
+        } else {
+            reply.unwrap();
+            assert_eq!((objects(&s), s.doc().unwrap().doc.canvas), (1, CanvasKind::Standard), "{inches} in, fit: {fit}");
+        }
     }
 }
 

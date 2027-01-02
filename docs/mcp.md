@@ -2277,8 +2277,9 @@ art up to 1,000,000,000 pt from the origin, where a standard one holds it up to 
 10,000,000%. A standard canvas zooms from 3.13% to 64,000%. The minimum is 0.313% if the document is marked
 as a Large Canvas, as when its artboards together span more than 16,383 pt at creation, or if any artboard
 is wider or taller than 16,383 pt. An infinite canvas keeps its artboards, whose sizes have the same limits
-on both canvases. A file of another format, such as SVG, PDF or DXF, opens on an infinite canvas when something in it
-lies past 4,000,000 pt. Objects, artboards and guides past 1,000,000,000 pt are removed from an opened, placed or pasted file,
+on both canvases. A file of another format, such as SVG or PDF, opens on an infinite canvas when something in it
+lies past 4,000,000 pt. A DXF or DWG drawing that is too large for a standard canvas at its scale is refused with an
+error; `dxf: {"fit": true}` opens it scaled to the artboard. Objects, artboards and guides past 1,000,000,000 pt are removed from an opened, placed or pasted file,
 with a warning that gives their number. `document.setup` `canvas` changes it in one undo step, and the same canvas again records nothing. A
 change to `standard` is refused, and changes nothing, while objects, artboards, guides, slices, the ruler origin
 or an artboard's own ruler origin lie past 4,000,000 pt; the error says which, with counts. New superscript, subscript or small caps sizes
