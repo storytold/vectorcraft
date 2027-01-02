@@ -2490,13 +2490,28 @@ fn same_curve_shifted(a: &SubPath, b: &SubPath) -> bool {
     })
 }
 
+/// A handle this short counts as ending at its anchor when testing whether two handles are in line,
+/// matching the path edits' coincidence tolerance.
+const IN_LINE_TOL: f64 = 0.002;
+
+/// Whether an anchor's two handles point opposite ways along one line, or one has no length.
+/// Imported and scripted paths can carry a `Smooth` anchor whose handles are not in line; the plain
+/// blend leaves such an anchor's given handles alone rather than bending them towards each other.
+fn handles_in_line(an: &Anchor) -> bool {
+    let (u, v) = (an.h_in - an.p, an.h_out - an.p);
+    let (lu, lv) = (u.hypot(), v.hypot());
+    lu.min(lv) <= IN_LINE_TOL || (u.cross(v).abs() <= 2.0 * IN_LINE_TOL * lu.max(lv) && u.dot(v) < 0.0)
+}
+
 /// The plain affine blend of two subpaths' control points. It is exact at the keys, and exact when
 /// the keys are the same curve, and at a corner the corner key's zero handles let the other key's
 /// handles through, so the corner rounds. Used when either key has a true corner, where the
 /// arc-length Hermite would keep the corner's two one-sided tangents and kink the step at a smooth
-/// anchor, or when the keys are the same curve shifted by a constant.
-fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
-    let anchors = a
+/// anchor, or when the keys are the same curve shifted by a constant. With `align_smooth`, a
+/// fallback from refinement whose error stayed above [`REFINE_POOR`], the two handles of an anchor
+/// that is smooth in both keys stay in line instead of turning apart as they are interpolated.
+fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64, align_smooth: bool) -> SubPath {
+    let anchors: Vec<Anchor> = a
         .anchors
         .iter()
         .zip(&b.anchors)
@@ -2507,7 +2522,37 @@ fn lerp_anchors(a: &SubPath, b: &SubPath, t: f64) -> SubPath {
             kind: if t < 0.5 { x.kind } else { y.kind },
         })
         .collect();
-    SubPath::new(anchors, if t < 0.5 { a.closed } else { b.closed })
+    let closed = if t < 0.5 { a.closed } else { b.closed };
+    let mut sp = SubPath::new(anchors, closed);
+    if align_smooth && !sp.closed {
+        let n = sp.anchors.len();
+        for i in 1..n.saturating_sub(1) {
+            if a.anchors[i].kind != AnchorKind::Smooth
+                || b.anchors[i].kind != AnchorKind::Smooth
+                || !handles_in_line(&a.anchors[i])
+                || !handles_in_line(&b.anchors[i])
+            {
+                continue;
+            }
+            let an = &mut sp.anchors[i];
+            let (u, v) = (an.h_in - an.p, an.h_out - an.p);
+            let (li, lo) = (u.hypot(), v.hypot());
+            if li <= 1e-9 || lo <= 1e-9 {
+                continue;
+            }
+            // Both keys' handles point along their tangent; their blended forward directions are
+            // `-u` and `v`. Keep each handle's length and give both the blended direction.
+            let d = v - u;
+            let ld = d.hypot();
+            let dir = match ld > 1e-9 * (li + lo) {
+                true => d / ld,
+                false => v / lo,
+            };
+            an.h_in = an.p - dir * li;
+            an.h_out = an.p + dir * lo;
+        }
+    }
+    sp
 }
 
 /// The canonical blend in normalized arc length: `F_t(u) = (1 - t)·A(u) + t·B(u)`, each cubic the
@@ -2601,6 +2646,9 @@ struct StepFacts<'a> {
     point: bool,
     /// The two keys are the same curve shifted by a constant.
     same_curve: bool,
+    /// Refinement stopped with error above [`REFINE_POOR`], so the plain blend keeps smooth
+    /// anchors' handles in line ([`lerp_anchors`]).
+    poor_refinement: bool,
     /// Both contours' arc-length measurements, present only when [`lerp_hermite`] runs for them;
     /// every other pair was never measured ([`hermite_facts`]).
     hermite: Option<&'a (HermiteFacts, HermiteFacts)>,
@@ -2625,13 +2673,13 @@ struct StepFacts<'a> {
 fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, facts: &StepFacts<'_>) -> SubPath {
     let corner = facts.turns_a.iter().any(|&x| x) || facts.turns_b.iter().any(|&x| x);
     if facts.linear || !facts.aligned || corner || facts.point || facts.same_curve {
-        return lerp_anchors(a, b, t);
+        return lerp_anchors(a, b, t, facts.poor_refinement);
     }
     // The measurements are prepared exactly when this branch runs, so a missing one means the pair
     // was prepared otherwise; keep the exact plain blend rather than assume.
     match facts.hermite {
         Some((fa, fb)) => lerp_hermite(a, b, t, fa, fb),
-        None => lerp_anchors(a, b, t),
+        None => lerp_anchors(a, b, t, false),
     }
 }
 
@@ -3159,25 +3207,32 @@ struct OpenAnchors {
     stations: Option<Vec<f64>>,
     /// How many pieces each contour's segments became.
     parts: (Vec<u32>, Vec<u32>),
+    /// Refinement gave up with error above [`REFINE_POOR`], so the plain blend follows.
+    poor_refinement: bool,
 }
 
 /// The stations that the steps between two open contours take, from the union `stations` of their own:
 /// refined where the steps follow the arc-length blend. A pair with a true corner and two keys that are
 /// one curve take the plain blend, where more anchors would only show after Expand. The Hermite steps
 /// reach a key as `t -> 0` and `t -> 1` only where its handles agree with the canonical ones, which is
-/// what refining provides. `None` and `refined` as in [`refine_stations`].
-fn step_stations(a: &SubPath, b: &SubPath, stations: Vec<f64>, refined: &mut usize) -> Option<Vec<f64>> {
+/// what refining provides. `None` and `refined` as in [`refine_stations`]. The bool says refinement
+/// stopped with error above [`REFINE_POOR`].
+fn step_stations(a: &SubPath, b: &SubPath, stations: Vec<f64>, refined: &mut usize) -> (Option<Vec<f64>>, bool) {
     if !refines_aligned(a, b) {
-        return Some(stations);
+        return (Some(stations), false);
     }
     // Two keys can only be compared once both have the same stations.
     let (mut ta, mut tb) = (a.clone(), b.clone());
     align_anchors(&mut ta, &stations);
     align_anchors(&mut tb, &stations);
     if same_curve_shifted(&ta, &tb) {
-        return Some(stations);
+        return (Some(stations), false);
     }
-    refine_stations(a, b, stations, refined)
+    let stations = refine_stations(a, b, stations, refined);
+    // A poor error returns `None` without spending the shared limit, while a pair past the limit
+    // marks it as spent before returning `None`.
+    let poor = stations.is_none() && *refined < MAX_REFINED;
+    (stations, poor)
 }
 
 /// Pair two open contours' anchors along their length. Where both are open, they can align (neither
@@ -3203,18 +3258,20 @@ fn pair_open_anchors(
         && sb.anchors.len() > 1
         && sa.anchors.len() != sb.anchors.len()
         && sa.anchors.len() + sb.anchors.len() <= contours::MAX_ANCHORS;
-    let stations = alignable.then(|| common_stations(sa, sb)).flatten().and_then(|stations| step_stations(sa, sb, stations, refined));
+    let (stations, poor_refinement) =
+        alignable.then(|| common_stations(sa, sb)).flatten().map_or((None, false), |stations| step_stations(sa, sb, stations, refined));
     // A pair with no shared station list keeps its own parameterizations: it grew to an anchor count
     // (or already paired index by index), so its steps take the plain control-point blend, which is
     // exact at the keys, instead of following a length the two keys do not share.
     match stations {
         Some(stations) => {
             let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
-            OpenAnchors { stations: Some(stations), parts }
+            OpenAnchors { stations: Some(stations), parts, poor_refinement: false }
         }
         None => OpenAnchors {
             parts: (grow_by(sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(sb, m, given.filter(|_| drawn[1] < drawn[0]))),
             stations: None,
+            poor_refinement,
         },
     }
 }
@@ -4183,6 +4240,9 @@ pub struct PathPair {
     turns_b: Vec<Vec<bool>>,
     /// Per contour, whether the prepared subpaths are the same curve shifted by a constant.
     same_curve_shifted: Vec<bool>,
+    /// Per contour, whether refinement stopped above [`REFINE_POOR`] so the plain blend keeps
+    /// smooth anchors' handles in line ([`lerp_anchors`]).
+    poor_refinement: Vec<bool>,
 }
 
 /// The ends of an open key's contour that runs out and back, or closes with a straight segment.
@@ -4495,6 +4555,7 @@ impl PathPair {
         let mut turns_as = Vec::with_capacity(n);
         let mut turns_bs = Vec::with_capacity(n);
         let mut same_curves = Vec::with_capacity(n);
+        let mut poor_refinements = Vec::with_capacity(n);
         for i in 0..n {
             let (a_contour, b_contour) = (a.subpaths.get(i), b.subpaths.get(i));
             let drawn = [a_contour, b_contour].map(|p| p.map_or(0, |p| p.anchors.len()));
@@ -4597,6 +4658,7 @@ impl PathPair {
             let by_station = can_align && by_position.is_none() && !matcher.open_by_index;
             let paired = pair_open_anchors(&mut sa, &mut sb, m, drawn, by_station, given, &mut matcher.refined);
             let parts = paired.parts;
+            let poor_refinement = paired.poor_refinement;
             let splits = by_position.as_ref().map(|m| &m.splits);
             own_after_growth(&mut own, splits, [&parts.0, &parts.1]);
             ends = ends.map(|e| e.grown(splits, &parts));
@@ -4688,6 +4750,7 @@ impl PathPair {
             turns_as.push(turns_a);
             turns_bs.push(turns_b);
             same_curves.push(same_curve);
+            poor_refinements.push(poor_refinement);
             va.push(sa);
             vb.push(sb);
         }
@@ -4711,6 +4774,7 @@ impl PathPair {
             turns_a: turns_as,
             turns_b: turns_bs,
             same_curve_shifted: same_curves,
+            poor_refinement: poor_refinements,
         }
     }
 
@@ -5058,6 +5122,7 @@ impl PathPair {
                     linear: self.linear.get(i).copied().unwrap_or(false),
                     point: self.point.get(i).copied().unwrap_or(false),
                     same_curve: self.same_curve_shifted.get(i).copied().unwrap_or(false),
+                    poor_refinement: self.poor_refinement.get(i).copied().unwrap_or(false),
                     hermite: self.hermite.get(i).and_then(|h| h.as_ref()),
                     turns_a: self.turns_a.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
                     turns_b: self.turns_b.get(i).map(|v| v.as_slice()).unwrap_or(&[]),
@@ -13331,6 +13396,78 @@ mod tests {
         assert_eq!(split_station_intervals(&stations, &poor, &good, 5), Some(vec![0.0, 0.25, 0.5, 0.75, 1.0]));
         assert_eq!(split_station_intervals(&stations, &good, &poor, 4), None);
         assert_eq!(split_station_intervals(&stations, &good, &good, 5), None, "there is nothing to split");
+    }
+
+    /// Refinement that leaves an error above `REFINE_POOR` falls back to the plain blend, which
+    /// keeps the two handles of a smooth anchor in line: the steps of this pair turned by 13, 19
+    /// and 14 degrees at its smooth middle anchor on main (#12166).
+    #[test]
+    fn poor_refinement_fallback_keeps_smooth_handles_in_line() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let cubic =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (-1.0, 0.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false));
+        let curve = PathData::single(SubPath::new(
+            vec![
+                anc((0.0, 250.0), (0.0, 250.0), (0.0, 234.0)),
+                anc((20.0, 210.0), (8.0, 219.0), (53.0, 185.25)),
+                anc((100.0, 250.0), (100.0, 209.0), (100.0, 250.0)),
+            ],
+            false,
+        ));
+        let pair = PathPair::new(&cubic, &curve, (None, None));
+        assert!(pair.poor_refinement[0], "the pair is the plain blend because refinement was too poor");
+        assert!(!pair.aligned[0], "the pair has no shared station list");
+        let near = pair.at(1e-6);
+        let drift = sample_distance(&near.subpaths[0], &cubic.subpaths[0]);
+        assert!(drift <= 0.01, "the step next to the first key is {drift} pt away");
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            let turn = worst_handle_turn_deg(sp);
+            assert!(turn <= 1.0, "the step at {t} turns by {turn} deg at its smooth anchors");
+            let plain = lerp_anchors(&pair.a[0], &pair.b[0], t, false);
+            let (an, raw) = (&sp.anchors[1], &plain.anchors[1]);
+            let (u, v) = (an.h_in - an.p, an.h_out - an.p);
+            assert!((u.hypot() - (raw.h_in - raw.p).hypot()).abs() <= 1e-9, "the in handle at {t} keeps its length");
+            assert!((v.hypot() - (raw.h_out - raw.p).hypot()).abs() <= 1e-9, "the out handle at {t} keeps its length");
+            let forward = (raw.h_out - raw.p) - (raw.h_in - raw.p);
+            let dir = forward / forward.hypot();
+            assert!((v / v.hypot() - dir).hypot() <= 1e-9, "the out handle at {t} follows the blended tangent");
+            assert!((-u / u.hypot() - dir).hypot() <= 1e-9, "the in handle at {t} follows it backward");
+        }
+    }
+
+    /// A path can carry a `Smooth` anchor whose handles are not in line; the poor-refinement
+    /// fallback must leave its given handles alone instead of bending them near a key.
+    #[test]
+    fn poor_refinement_fallback_leaves_a_non_collinear_smooth_anchor_alone() {
+        let (start, end) = (Point::ZERO, Point::new(1000.0, 0.0));
+        let curve = PathData::single(SubPath::new(
+            vec![
+                Anchor { p: start, h_in: start, h_out: Point::new(0.0, 0.001), kind: AnchorKind::Smooth },
+                Anchor { p: end, h_in: Point::new(1000.0, 0.001), h_out: end, kind: AnchorKind::Smooth },
+            ],
+            false,
+        ));
+        let other = PathData::single(SubPath::new(
+            vec![
+                Anchor { p: Point::new(0.0, 100.0), h_in: Point::new(0.0, 100.0), h_out: Point::new(200.0, 100.0), kind: AnchorKind::Smooth },
+                Anchor { p: Point::new(500.0, 100.0), h_in: Point::new(490.0, 90.0), h_out: Point::new(510.0, 100.0), kind: AnchorKind::Smooth },
+                Anchor { p: Point::new(1000.0, 100.0), h_in: Point::new(800.0, 100.0), h_out: Point::new(1000.0, 100.0), kind: AnchorKind::Smooth },
+            ],
+            false,
+        ));
+        assert!(!handles_in_line(&other.subpaths[0].anchors[1]), "the middle anchor's handles are not in line");
+        let pair = PathPair::new(&curve, &other, (None, None));
+        assert!(pair.poor_refinement[0], "the pair is the plain blend because refinement was too poor");
+        for t in [0.25, 0.5, 0.999] {
+            let sp = &pair.at(t).subpaths[0];
+            let plain = lerp_anchors(&pair.a[0], &pair.b[0], t, false);
+            assert!(
+                sp.anchors.iter().zip(&plain.anchors).all(|(a, b)| a.h_in.distance(b.h_in) <= 1e-9 && a.h_out.distance(b.h_out) <= 1e-9),
+                "the step at {t} changed the non-collinear smooth anchor's handles"
+            );
+        }
     }
 
     /// A curve whose start handle is far shorter than any piece of it cannot be followed closely, so
