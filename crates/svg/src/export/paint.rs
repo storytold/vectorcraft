@@ -721,7 +721,8 @@ impl<'a> Writer<'a> {
     /// one `<image>`.
     pub(super) fn note_image(&mut self, im: &vectorcraft_doc::ImageObject) {
         if let Some(link) = self.external_image_link(im) {
-            if self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
+            // SVG Source always links its images, so it can't follow the warning's advice to embed them.
+            if !self.opts.editor_markers && self.doc.image_blob(im).is_some_and(ImageBlob::is_cmyk) {
                 self.warn(CMYK_LINKS);
             }
             if let Some(observe) = self.observe_image {
@@ -1766,6 +1767,7 @@ impl<'a> Writer<'a> {
         let isolates = opened.iter().any(|group| group.isolates);
         if isolates {
             self.warn_lost_blends(n, isolated);
+            self.warn_lost_shadow_blends(n);
         }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
@@ -2523,6 +2525,13 @@ fn written_effect(effects: &[vectorcraft_doc::Effect], whole: bool, found: impl 
 pub(super) fn has_halo(f: &vectorcraft_effects::RasterFx) -> bool {
     use vectorcraft_effects::RasterFx;
     matches!(f, RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } if *opacity > 0.0)
+}
+
+/// Whether the canvas draws art with the raster effects `fx` straight over a shadow or glow of theirs
+/// ([`has_halo`]). An effect listed before it that changes pixels makes a picture of the art first, in
+/// which the blend modes of the art have nothing below them.
+pub(super) fn halo_below_art(fx: &[vectorcraft_effects::RasterFx]) -> bool {
+    fx.iter().take_while(|f| !vectorcraft_effects::changes_pixels(f)).any(has_halo)
 }
 
 /// The primitives of a Feather with the wide fade: a rise from the outline, from a blur that is half

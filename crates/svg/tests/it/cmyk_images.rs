@@ -193,7 +193,8 @@ fn a_cmyk_tiff_read_in_parts_is_reported() {
 }
 
 /// Linked CMYK files that stay links are named in a warning. With linked images, an embedded CMYK
-/// image is written beside the SVG in sRGB.
+/// image is written beside the SVG in sRGB. SVG Source always links its images, so it gives no advice to embed
+/// them.
 #[test]
 fn links_to_cmyk_images_are_reported() {
     let link = ExportOptions { images: ImageMode::Link, ..Default::default() };
@@ -209,6 +210,9 @@ fn links_to_cmyk_images_are_reported() {
     let linked = export_full(&d, &link, None);
     assert!(linked.svg.contains("href=\"photo.jpg\"") && linked.linked.is_empty(), "{}", linked.svg);
     assert!(linked.warnings.iter().any(|w| w.contains("links to CMYK")), "{:?}", linked.warnings);
+    let shown = vectorcraft_svg::source::project(&d);
+    assert!(shown.source.contains("href=\"photo.jpg\""), "{}", shown.source);
+    assert!(!shown.warnings.iter().any(|w| w.contains("links to CMYK")), "{:?}", shown.warnings);
 }
 
 /// RGB and gray files are written byte for byte, a profile in them included.

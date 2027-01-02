@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-use craft::ui::display::Text;
+use craft::ui::contract::{Bind, Props as _, Scroll, Show as _, ShowContainer as _, Sizing};
+use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Stack;
+use craft::ui::style::TypeRole;
 use craft::ui::text::TextField;
 use serde_json::json;
 
@@ -26,6 +28,8 @@ struct Draft {
     draft: String,
     try_at: Option<f64>,
     error: Option<String>,
+    /// What `source` does not keep of the drawing, in English.
+    warnings: Vec<String>,
 }
 
 impl Draft {
@@ -82,11 +86,13 @@ fn load(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) {
             editor.identity = result["identity"].as_str().unwrap_or_default().to_owned();
             editor.source = result["source"].as_str().unwrap_or_default().to_owned();
             editor.draft.clone_from(&editor.source);
+            editor.warnings = crate::io::notes_of(&result);
             editor.error = None;
         }
         Err(error) => {
             editor.source.clear();
             editor.draft.clear();
+            editor.warnings.clear();
             editor.error = Some(error);
         }
     }
@@ -175,7 +181,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         load(app, &mut editor, key);
     }
     let now = ui.input(|i| i.time);
-    let lines = ((ui.available_height() - 38.0) / 18.0).clamp(4.0, 40.0) as usize;
+    // An error takes the place of the notes. The field keeps at least four lines beside either.
+    let noted = editor.error.is_none() && !editor.warnings.is_empty();
+    let room = ui.available_height();
+    let notes_room = (room / 3.0).clamp(36.0, 72.0);
+    let lines = ((room - 38.0 - if noted { notes_room } else { 0.0 }) / 18.0).clamp(4.0, 40.0) as usize;
     let field = TextField::new(tl!("SVG Source"), Bind::given(editor.draft.clone()))
         .id_salt(key.0)
         .lines(lines)
@@ -201,6 +211,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     if let Some(error) = &editor.error {
         Text::new(error.clone()).show(ui);
+    } else if !editor.warnings.is_empty() {
+        Stack::new().label(tl!("Notes")).fill_width().scroll(Scroll::vertical()).room_height(notes_room).show(ui, |ui, _| {
+            for warning in &editor.warnings {
+                Text::new(crate::i18n::msg(warning)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+            }
+        });
     }
     app.ui.svg_source_editor.current = editor;
 }
@@ -242,6 +258,74 @@ mod tests {
 
         let painted = panel.texts().into_iter().find(|(text, _)| text.contains(FIRST_PATH)).expect("the source is painted");
         assert!(painted.1.intersects(clip), "the painted SVG overlaps the visible editor");
+    }
+
+    /// The notes under the source belong to the source shown: they go with the art they are about, while
+    /// another document is in front, and while an error takes their place. The field keeps four lines of room.
+    #[test]
+    fn the_notes_under_the_source_follow_the_document() {
+        const SOURCE: &str = "SVG Source";
+        const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
+        const NOTE: &str = "symbols nested too deep in one another are left out";
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let made = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let mut nested = vectorcraft_doc::Document::clone(&app.session.active().unwrap().doc);
+        let square = vectorcraft_doc::NodeId(made["id"].as_u64().unwrap());
+        let mut art = nested.node(square).unwrap().clone();
+        // The file holds 49 symbols in one another.
+        for level in 0..52 {
+            let symbol = format!("Level {level}");
+            art.id = nested.alloc_id();
+            nested.symbols.push(vectorcraft_doc::Symbol { name: symbol.clone(), art: std::sync::Arc::new(art), dynamic: false });
+            let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY };
+            art = vectorcraft_doc::Node::new(nested.alloc_id(), kind);
+        }
+        let instance = art.id;
+        let layer = nested.layers[0].id;
+        nested.insert(Some(layer), usize::MAX, art).unwrap();
+        app.session.add_document(nested, None);
+
+        let noted = |panel: &Panel| !panel.painted(NOTE).is_empty();
+        let mut panel = Panel::new(app, show);
+        for height in [150.0, 360.0] {
+            panel.room(egui::vec2(300.0, height)).frame();
+            panel.frame();
+            assert!(noted(&panel), "the loss is named at a height of {height}");
+            assert!(panel.rect_role(SOURCE, INPUT).height() >= 72.0, "the field keeps its lines at a height of {height}");
+        }
+
+        let source = panel.value_role(SOURCE, INPUT).unwrap();
+        panel.click_role(SOURCE, INPUT);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&format!("{source}<unfinished"));
+        panel.advance(0.4);
+        panel.frame();
+        panel.frame();
+        assert!(panel.app().ui.svg_source_editor.current.error.is_some());
+        assert!(!noted(&panel), "the error takes the place of the notes");
+        panel.click("Refresh");
+        panel.frame();
+        assert!(noted(&panel), "the refreshed source names the loss");
+
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        panel.frame();
+        assert!(!noted(&panel), "the other document has nothing to report");
+        assert!(panel.app().session.set_active(1));
+        panel.frame();
+        panel.frame();
+        assert!(noted(&panel), "the note is back with its document");
+
+        panel.app().run("select.set", json!({"ids": [instance.0]})).unwrap();
+        panel.app().run("edit.clear", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(!noted(&panel), "the note goes with the symbol");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(noted(&panel), "the note is back with the symbol");
     }
 
     #[test]
@@ -407,7 +491,7 @@ mod tests {
             let key = app.session.active().map(|st| (st.uid, st.revision));
             let draft = if valid { source.replace(before, expected) } else { format!("{source}<unfinished") };
             let identity = original["identity"].as_str().unwrap().to_owned();
-            app.ui.svg_source_editor.current = Draft { key, identity, source, draft, try_at: Some(0.3), error: None };
+            app.ui.svg_source_editor.current = Draft { key, identity, source, draft, try_at: Some(0.3), ..Default::default() };
             if name == "first.vectorcraft" {
                 app.run("select.none", json!({})).unwrap();
                 assert_ne!(app.session.active().map(|st| (st.uid, st.revision)), key);

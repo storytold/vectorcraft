@@ -85,19 +85,31 @@ pub fn source_path_data(path: &PathData) -> String {
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, images: ImageCallbacks<'_>) -> Output {
     let _profiles = vectorcraft_render::keep_cmyk_profiles();
-    let (mut out, fallback) =
-        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, images, None).0));
+    export_reporting_lobes(doc, opts, native, images, None).0
+}
+
+/// [`export_scoped`] with the document's own inks. An outline that kept its inner lobes adds
+/// [`stroke::STROKE_OUTLINE_LOBES`] to the warnings.
+fn export_reporting_lobes(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    images: ImageCallbacks<'_>,
+    limit: Option<usize>,
+) -> (Output, HashMap<NodeId, String>, bool) {
+    let ((mut out, ids, stopped), fallback) =
+        stroke::with_lobe_fallback(|| vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native, images, limit)));
     if fallback {
         out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
     }
-    out
+    (out, ids, stopped)
 }
 
 /// `doc` as SVG Source with `opts`, and whether objects were left out because it passed `limit` bytes.
 pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions, limit: Option<usize>) -> (crate::source::Projection, bool) {
     let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    let (output, assigned_ids, stopped) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None, (None, None), limit));
-    (crate::source::Projection { source: output.svg, assigned_ids }, stopped)
+    let (output, assigned_ids, stopped) = export_reporting_lobes(doc, opts, None, (None, None), limit);
+    (crate::source::Projection { source: output.svg, assigned_ids, warnings: output.warnings }, stopped)
 }
 
 /// The file, the ids its objects got, and whether it stopped at `limit` bytes ([`write`]).
@@ -145,7 +157,10 @@ fn export_scoped(
     if attempt.end.deep_symbols && !attempt.end.stopped && crate::import::refused(&attempt.out.svg) {
         let shallow = written(SHALLOW_SYMBOL_NEST);
         if crate::import::refused(&shallow.out.svg) {
-            attempt.out.warnings.push(UNREADABLE_SYMBOLS.into());
+            // SVG Source edits the open document and is not opened as a file.
+            if !opts.editor_markers {
+                attempt.out.warnings.push(UNREADABLE_SYMBOLS.into());
+            }
         } else {
             attempt = shallow;
         }

@@ -35527,8 +35527,10 @@ A save inside `command.batch` or `action.batch` omits a pending draft and gives 
 it with `document.editSvgSource` and then refresh the panel, or save outside the batch first. A selection change
 leaves the draft valid when the projected SVG stays the same. Undo, Redo, Revert, and other snapshot restores invalidate it even
 when the SVG looks identical. Refresh reloads the canvas version.
+Under the source, the panel lists what the SVG does not keep of the drawing, such as symbols nested too deep in one another.
 
-`document.svgSource` returns `{uid, revision, identity, source}`. `document.editSvgSource` accepts the same keys with edited
+`document.svgSource` returns `{uid, revision, identity, source, warnings}`. `warnings` lists the same losses in English, and is
+empty when there is nothing to report. `document.editSvgSource` accepts `uid`, `revision` and `identity` with edited
 source and applies supported changes in one undo step. Both commands return an error when the system gives no random numbers.
 Use the `data-vc-source-node` markers as supplied so the
 editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an

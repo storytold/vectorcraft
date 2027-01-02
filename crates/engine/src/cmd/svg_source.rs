@@ -50,7 +50,7 @@ type PeerOpacities = BTreeMap<NodeId, Option<f32>>;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "document.svgSource", "SVG Source", [], None, "{} returns editable SVG for the current document → {uid, revision, identity, source}. The command returns an error when the system gives no random numbers.", has_doc, query),
+        cmd!(query "document.svgSource", "SVG Source", [], None, "{} returns editable SVG for the current document → {uid, revision, identity, source, warnings}. warnings lists in English what the SVG does not keep of the drawing, and is empty when there is nothing to report. The command returns an error when the system gives no random numbers.", has_doc, query),
         cmd!(
             "document.editSvgSource",
             "Edit SVG Source",
@@ -79,8 +79,8 @@ fn checked_projection(doc: &Document, cmd: &str) -> Result<Projection> {
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let identity = require_scope(QUERY, st.svg_source_draft_identity())?;
-    let source = encode(st, QUERY)?.source;
-    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":identity,"source":source}))
+    let Projection { source, warnings, .. } = encode(st, QUERY)?;
+    Ok(json!({"uid":st.uid,"revision":st.revision,"identity":identity,"source":source,"warnings":warnings}))
 }
 
 impl crate::DocState {
@@ -2323,6 +2323,33 @@ mod tests {
         assert!(reopened.doc().unwrap().doc.svg_source_id(retained, "C").is_none(), "retained IDs for removed nodes are omitted when saving");
         let projected = reopened.execute(QUERY, &json!({})).unwrap();
         assert!(marked_element(projected["source"].as_str().unwrap(), new_path).contains("id=\"C-2\""));
+    }
+
+    /// The source of a document with more symbols in one another than the writer puts in a file comes with a
+    /// warning. The one of a plain rectangle comes with an empty list.
+    #[test]
+    fn the_source_comes_with_what_it_leaves_out() {
+        use vectorcraft_doc::Symbol;
+        for (levels, want) in [(0, json!([])), (52, json!(["symbols nested too deep in one another are left out"]))] {
+            let mut session = editing_session();
+            let made = session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+            let square = NodeId(made["id"].as_u64().unwrap());
+            session
+                .edit("Nest symbols", |doc, _| {
+                    for level in 0..levels {
+                        let mut art = doc.node(square).unwrap().clone();
+                        art.id = doc.alloc_id();
+                        let symbol = format!("Level {level}");
+                        doc.symbols.push(Symbol { dynamic: false, name: symbol.clone(), art: Arc::new(art) });
+                        let kind = NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY };
+                        *doc.node_mut(square).unwrap() = Node::new(square, kind);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let projected = session.execute(QUERY, &json!({})).unwrap();
+            assert_eq!(projected["warnings"], want, "{levels} symbols in one another");
+        }
     }
 
     /// Symbols nested 49 deep, as many as the SVG writer puts in one another, are in the SVG Source that a

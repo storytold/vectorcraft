@@ -132,6 +132,8 @@ impl SourcePatch {
 pub struct Projection {
     pub source: String,
     pub assigned_ids: HashMap<NodeId, String>,
+    /// What the SVG does not keep of the drawing, in English and each text once.
+    pub warnings: Vec<String>,
 }
 
 /// The SVG Source of `doc`, whatever its size.
