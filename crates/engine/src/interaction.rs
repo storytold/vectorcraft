@@ -581,10 +581,18 @@ pub(crate) struct PreviewCopies {
     pub(crate) ids: Vec<NodeId>,
 }
 
+/// A number for an interaction, an undo group or a scope in one. No other one of this process has it.
+pub(crate) fn new_step_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What `edit.undoGroup.begin` began ([`Session::explicit_undo_group`]), which opens an [`UndoGroup`] in each document it
 /// holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ExplicitUndoGroup {
+    /// What tells the group from a later one ([`new_step_id`]).
+    pub(crate) id: u64,
     /// The name of the undo step (`None`: after its first edit).
     pub(crate) label: Option<String>,
     /// Who began it. An `edit.undoGroup.end` that names an owner ends only the group of that owner. `None`: the begin named
@@ -595,8 +603,8 @@ pub(crate) struct ExplicitUndoGroup {
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
-    /// What tells the group from a later one in the same document.
-    pub(crate) id: Arc<()>,
+    /// What tells the group from a later one in the same document ([`new_step_id`]).
+    pub(crate) id: u64,
     /// Whether it was opened for the group that `edit.undoGroup.begin` began ([`ExplicitUndoGroup`]).
     pub(crate) explicit: bool,
     /// The new-art paints from before the group's first command.
@@ -670,7 +678,7 @@ pub(crate) struct MovedState {
 #[derive(Clone, Debug)]
 pub(crate) struct JoinedScope {
     /// [`UndoScope::id`].
-    pub(crate) id: Arc<()>,
+    pub(crate) id: u64,
     /// The number of the scope's first journal entry, moved down when a canceled group or scope of
     /// another document takes out entries before it.
     pub(crate) journal: usize,
@@ -759,7 +767,7 @@ pub struct UndoScope {
     pub(crate) uid: u64,
     /// What tells the scope from the others that joined its undo group ([`JoinedScope::id`]), or the
     /// group the scope opened from a later one ([`UndoGroup::id`]).
-    pub(crate) id: Arc<()>,
+    pub(crate) id: u64,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
     /// The character settings for new type when the scope began, which canceling it puts back.

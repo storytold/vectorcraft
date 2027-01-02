@@ -2788,7 +2788,7 @@ fn an_undo_group_with_an_owner_ends_a_minute_after_the_last_request() {
 
 /// A control request that begins an undo group for another owner ends the group that an earlier owner left open once no
 /// request ran for ten seconds. Until then the earlier owner's batch may still run, and its group stays open. A begin that
-/// is refused, and one for the owner of the open group, leave it open too.
+/// is refused, one that only asks about a step, and one for the owner of the open group leave it open too.
 #[test]
 fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
     let (mut app, tx) = controlled();
@@ -2798,7 +2798,8 @@ fn a_begin_for_another_owner_ends_the_undo_group_that_was_left_open() {
         (9.0, json!({"owner": "b"}), json!(false), "a"),
         (19.0, json!({"owner": "b", "label": ""}), Value::Null, "a"),
         (29.0, json!({"owner": "a"}), json!(false), "a"),
-        (39.0, json!({"owner": "b"}), json!(true), "b"),
+        (39.0, json!({"joined": 1}), json!(false), "a"),
+        (49.0, json!({"owner": "b"}), json!(true), "b"),
     ] {
         app.now_override = Some(now);
         let r = execute(&mut app, &tx, "edit.undoGroup.begin", begin);
@@ -2841,6 +2842,30 @@ fn an_undo_group_stays_open_while_a_value_is_dragged_in_it() {
         app.now_override = Some(120.0);
         app.run_control(&ctx);
         assert_eq!(app.session.undo_group_owner(), None, "late: {late}");
+    }
+}
+
+/// Keys and pointer moves that a control request queued and that no pass has taken yet keep the undo group of a control client
+/// open, because the edits that they make belong to it. The group ends a minute after the last one.
+#[test]
+fn an_undo_group_stays_open_while_queued_input_waits() {
+    let (mut app, _tx) = controlled();
+    let ctx = app.ui_ctx().clone().expect("the app's window");
+    app.now_override = Some(0.0);
+    app.run("edit.undoGroup.begin", json!({"owner": "client"})).unwrap();
+    app.run_control(&ctx);
+    let host = craft::ui::runtime::windows::WindowHost::of(&ctx);
+    host.inject_move(egui::ViewportId::ROOT, egui::pos2(20.0, 20.0), Default::default(), 0.0);
+    for now in [60.0, 150.0] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), Some("client"), "{now}: the move waits");
+    }
+    host.end_injection();
+    for (now, owner) in [(209.0, Some("client")), (210.0, None)] {
+        app.now_override = Some(now);
+        app.run_control(&ctx);
+        assert_eq!(app.session.undo_group_owner(), owner, "{now}: no input waits");
     }
 }
 
