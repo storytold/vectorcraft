@@ -497,20 +497,25 @@ pub(crate) fn write_out<P: Port>(
     let mut rest = bytes;
     let mut idle = 0u32;
     while !rest.is_empty() {
+        // Whether a cancel stops the writes here.
+        let stops = match cancel {
+            Cancel::InProgram => true,
+            Cancel::BeforeFirst => rest.len() == bytes.len(),
+            Cancel::Ignored => false,
+        };
         let goes_on = !control.gives_up()
             && (port.holds()
                 || match cancel {
                     Cancel::InProgram => control.begin_program_write(),
-                    Cancel::BeforeFirst => rest.len() < bytes.len() || !control.canceled(),
-                    Cancel::Ignored => true,
+                    Cancel::BeforeFirst | Cancel::Ignored => !stops || !control.canceled(),
                 });
         if !goes_on {
             return Err(Stopped::Canceled);
         }
         let piece = rest.get(..CHUNK_BYTES).unwrap_or(rest);
-        // After a cancel, what became of the piece that the port holds is settled before any bytes are
-        // offered: the port may have taken nothing of it, and the cancel can then stop the writes.
-        let taken_now = if control.canceled() && port.holds() { port.settle().map(Option::unwrap_or_default) } else { port.write(piece) };
+        // Where a cancel stops the writes, what became of the piece that the port holds is settled before
+        // any bytes are offered: the port may have taken nothing of it.
+        let taken_now = if stops && control.canceled() && port.holds() { port.settle().map(Option::unwrap_or_default) } else { port.write(piece) };
         let n = taken_now.map_err(Stopped::WriteFailed)?.min(piece.len());
         idle = if n == 0 { idle.saturating_add(1) } else { 0 };
         control.waited(idle);

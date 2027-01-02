@@ -173,10 +173,11 @@ fn panel_settings_that_were_begun_are_finished_after_a_cancel() {
 
 #[test]
 fn a_cancel_while_the_port_holds_the_panel_settings_waits_to_learn_what_was_taken() {
-    /// Holds the first bytes it is offered and cancels the request. Tells what it took of them from
-    /// `settles`, and takes all that is offered after that.
+    /// Holds the bytes of its first `holds` offers and cancels the request. Tells what it took of them
+    /// from `settles`, and takes all that is offered after those.
     struct Held<'a> {
         control: &'a Control,
+        holds: usize,
         settles: VecDeque<Option<usize>>,
         piece: Option<Vec<u8>>,
         offers: usize,
@@ -185,11 +186,12 @@ fn a_cancel_while_the_port_holds_the_panel_settings_waits_to_learn_what_was_take
     impl Port for &mut Held<'_> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             self.offers += 1;
-            if self.offers == 1 {
+            if self.offers <= self.holds {
                 self.piece = Some(bytes.to_vec());
                 self.control.cancel();
                 return Ok(0);
             }
+            self.piece = None;
             self.wrote.extend_from_slice(bytes);
             Ok(bytes.len())
         }
@@ -214,11 +216,14 @@ fn a_cancel_while_the_port_holds_the_panel_settings_waits_to_learn_what_was_take
     }
     let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
     let bytes = gcc::panel_settings(Series::JaguarV, &settings).unwrap();
-    // What the port tells, and how often it is offered bytes.
-    for (settles, offers) in [(vec![Some(0)], 1), (vec![None, Some(0)], 1), (vec![Some(1)], 2), (vec![None, Some(bytes.len())], 1)] {
+    // How many offers the port holds, what it tells, and how often it is offered bytes. Once a part was
+    // taken, the rest is offered as without a cancel: nothing is settled, also when the port holds it.
+    for (holds, settles, offers) in
+        [(1, vec![Some(0)], 1), (1, vec![None, Some(0)], 1), (1, vec![Some(1)], 2), (2, vec![Some(1)], 3), (1, vec![None, Some(bytes.len())], 1)]
+    {
         let control = Control::default();
         let begun = settles.last().is_some_and(|told| *told != Some(0));
-        let mut held = Held { control: &control, settles: settles.clone().into(), piece: None, offers: 0, wrote: Vec::new() };
+        let mut held = Held { control: &control, holds, settles: settles.clone().into(), piece: None, offers: 0, wrote: Vec::new() };
         let written = write(|| Ok(&mut held), Series::JaguarV, &settings, &control);
         if begun {
             assert_eq!(written.unwrap(), Receipt::Written, "{settles:?}");
