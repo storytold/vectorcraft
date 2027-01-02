@@ -36,6 +36,8 @@ struct Stuck {
     let_go: Sender<()>,
     /// The documents written, in order.
     written: Mutex<Vec<String>>,
+    /// The title of a document for whose copy the store has no free name.
+    full: Mutex<Option<String>>,
 }
 
 /// A hold that tells when it is let go.
@@ -56,8 +58,8 @@ impl Stuck {
     /// The store, what tells that a call waits, and what tells that a late hold is let go.
     fn new() -> (Arc<Self>, Receiver<()>, Receiver<()>) {
         let ((began, begins), (let_go, goes)) = (channel(), channel());
-        let (memory, waits, goes_on, written) = Default::default();
-        (Arc::new(Self { memory, waits, goes_on, began, let_go, written }), begins, goes)
+        let (memory, waits, goes_on, written, full) = Default::default();
+        (Arc::new(Self { memory, waits, goes_on, began, let_go, written, full }), begins, goes)
     }
 
     /// From now on `call` waits, or nothing does.
@@ -106,6 +108,9 @@ impl RecoveryStore for Stuck {
             self.wait(Call::Remove);
         }
         self.memory.remove(name)
+    }
+    fn available(&self, stem: &str) -> bool {
+        !self.full.lock().unwrap().as_ref().is_some_and(|title| stem.contains(title.as_str()))
     }
     fn location(&self) -> String {
         format!("memory:{self:p}")
@@ -206,6 +211,24 @@ fn the_front_document_is_copied_first_and_the_largest_last() {
     save_within(&mut s, &mut { LONG }).unwrap();
     let file = |i: usize| s.docs[i].recovery.as_ref().unwrap().file.clone();
     assert_eq!(store.written(), [3, 1, 2, 0].map(file));
+}
+
+/// The document in front gets its copy also when another document can't get one, and so do the others when the one in front
+/// can't.
+#[test]
+fn a_document_without_a_copy_leaves_the_front_one_and_the_others_theirs() {
+    // (the document that gets no copy, the one that does; the last one is in front)
+    for (full, copied) in [(0, 1), (1, 0)] {
+        let (store, ..) = Stuck::new();
+        let mut s = app(&store);
+        document(&mut s, 1);
+        document(&mut s, 1);
+        *store.full.lock().unwrap() = Some(s.docs[full].title());
+        let result = save_within(&mut s, &mut { LONG });
+        assert!(result.is_err(), "document {full} has a copy");
+        let copy = s.docs[copied].recovery.as_ref().unwrap_or_else(|| panic!("document {copied}: no copy: {result:?}")).file.clone();
+        assert_eq!((store.copies(), s.docs[full].recovery.is_none()), (vec![copy], true), "document {full}");
+    }
 }
 
 /// A lock that comes after the app stopped waiting for it is let go, so that the area does not look held.

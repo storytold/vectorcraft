@@ -1335,7 +1335,7 @@ fn main() -> std::process::ExitCode {
                 // Data Recovery copies live next to the preferences too (none for runs without
                 // preferences, such as agents' test runs, unless the recoveryFolder preference is set).
                 if std::env::var_os("VECTORCRAFT_NO_PREFS").is_none() {
-                    app.session.recovery.set_default_folder(folder("Data Recovery"));
+                    app.session.recovery.set_default_folder(folder(prefs_dir::profile::RECOVERY_DIR));
                 }
                 // The frames hand the removal of copies to other threads. When the app closes it waits for a folder
                 // that does not answer for two seconds.

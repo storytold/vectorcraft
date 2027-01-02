@@ -2104,13 +2104,33 @@ pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<
     let store = store(s).ok_or("no recovery store")?;
     // Nothing is asked of a store that does not answer the other writer.
     drop(turn_from(store.as_ref(), left)?);
-    let (mut jobs, _) = limited(left, || {
-        finish_written(s);
-        jobs(s, &store)
-    })
-    .map_err(|e| e.to_string())?;
+    limited(left, || finish_written(s));
     let front = s.doc().map(|st| st.uid);
-    jobs.sort_by_cached_key(|job| (Some(job.uid) != front, size_of_copy(job.save.doc())));
+    let mut result = Ok(());
+    // The document in front has its copy before the store is asked about the others.
+    for in_front in [true, false] {
+        let skip = |s: &Session, st: &DocState| {
+            skip_reason(s, st).or_else(|| ((Some(st.uid) == front) != in_front).then_some("another turn writes its copy"))
+        };
+        result = result.and(write_turn(s, &store, left, &skip));
+        if left.is_zero() && result.is_err() {
+            return result;
+        }
+    }
+    limited(left, || forget_clean(s));
+    apart::run_within(s, left);
+    result
+}
+
+/// Writes the copies of the documents that `skip` gives no reason to leave out, the largest last, for [`save_within`].
+fn write_turn(
+    s: &mut Session,
+    store: &Arc<dyn RecoveryStore>,
+    left: &mut Duration,
+    skip: &dyn Fn(&Session, &DocState) -> Option<&'static str>,
+) -> std::result::Result<(), String> {
+    let (mut jobs, _) = limited(left, || jobs_skipping(s, store, skip)).map_err(|e| e.to_string())?;
+    jobs.sort_by_cached_key(|job| size_of_copy(job.save.doc()));
     let mut result = Ok(());
     for job in jobs {
         match job.write_within(left) {
@@ -2123,8 +2143,6 @@ pub fn save_within(s: &mut Session, left: &mut Duration) -> std::result::Result<
             }
         }
     }
-    limited(left, || forget_clean(s));
-    apart::run_within(s, left);
     result
 }
 

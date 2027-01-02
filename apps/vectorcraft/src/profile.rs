@@ -263,6 +263,8 @@ pub(crate) const INSTANCE_FILE: &str = "instance.json";
 /// The file in the settings folder that a launch holds locked while it looks for a running app and
 /// becomes the one that later launches find (`single_instance`).
 pub(crate) const INSTANCE_LOCK: &str = "instance.lock";
+/// The folder in the settings folder for the Data Recovery copies, unless the `recoveryFolder` preference names another one.
+pub(crate) const RECOVERY_DIR: &str = "Data Recovery";
 /// The file that a running app holds locked in the folder of its Data Recovery copies.
 const AREA_LOCK: &str = ".lock";
 /// The file that marks such a folder (`vectorcraft_engine::cmd::recovery`).
@@ -281,12 +283,15 @@ fn of_running_app(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Whether a running app holds the [`AREA_LOCK`] of `folder`: the Data Recovery copies in it are of
-/// documents that are open there. Such a folder has the [`AREA_MARK`] or an area's name ([`FolderStore::area_name`]):
-/// versions before the mark made areas with the lock file alone. Any other folder is not held, and neither is one whose
-/// lock file is missing or can't be tried.
+/// documents that are open there. Such a folder has the [`AREA_MARK`], or it is in the [`RECOVERY_DIR`] and has an area's
+/// name ([`FolderStore::area_name`]): versions before the mark made areas with the lock file alone. Any other folder is
+/// not held, and neither is one whose lock file is missing or can't be tried.
 fn held_by_running_app(folder: &Path) -> bool {
     let is_file = |name: &str| matches!(look_up(&folder.join(name)), Ok(Some(found)) if found.is_file());
-    let named = || folder.file_name().and_then(|name| name.to_str()).is_some_and(FolderStore::area_name);
+    let named = || {
+        folder.parent().and_then(Path::file_name).is_some_and(|parent| parent == RECOVERY_DIR)
+            && folder.file_name().and_then(|name| name.to_str()).is_some_and(FolderStore::area_name)
+    };
     if !(is_file(AREA_MARK) || named()) || !is_file(AREA_LOCK) {
         return false;
     }
@@ -1146,23 +1151,24 @@ mod tests {
     }
 
     /// An area of a version that made no mark is held by its lock alone. Another folder with a locked file of that name is
-    /// not, so it is copied.
+    /// not, also when it is named like an area, so it is copied.
     #[test]
     fn a_running_app_holds_its_recovery_area_with_and_without_the_mark() {
         let root = temp("held-areas");
         // (the folder, with the mark, with the lock file, the file is locked, the folder is held)
         for (name, mark, lock, locked, held) in [
-            ("20-1", true, true, true, true),
-            ("21-1", false, true, true, true),
-            ("marked", true, true, true, true),
+            ("Data Recovery/20-1", true, true, true, true),
+            ("Data Recovery/21-1", false, true, true, true),
+            ("Other Copies/20-1", true, true, true, true),
             ("Scripts", false, true, true, false),
-            ("2026-Art", false, true, true, false),
-            ("22-1", false, true, false, false),
-            ("23-1", true, true, false, false),
-            ("24-1", false, false, false, false),
+            ("Scripts/2026-12", false, true, true, false),
+            ("Data Recovery/2026-Art", false, true, true, false),
+            ("Data Recovery/22-1", false, true, false, false),
+            ("Data Recovery/23-1", true, true, false, false),
+            ("Data Recovery/24-1", false, false, false, false),
         ] {
             let folder = root.join(name);
-            std::fs::create_dir(&folder).unwrap();
+            std::fs::create_dir_all(&folder).unwrap();
             for (file, there) in [(AREA_MARK, mark), (AREA_LOCK, lock)] {
                 if there {
                     std::fs::write(folder.join(file), b"").unwrap();
