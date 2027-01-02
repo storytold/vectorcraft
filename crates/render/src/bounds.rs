@@ -74,11 +74,15 @@ fn bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize, measure: impl FnO
 
 /// [`painted_bounds_within_limit`] with room for `work` objects and subpaths.
 fn painted_bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize) -> Option<Rect> {
-    measured_within(symbols, n, work, painted_bounds_with).unwrap_or_else(|| {
-        let _brushes = BrushOwners::name();
-        let room = brush_room(symbols, n);
-        n.visual_bounds_with(symbols).map(|b| b.inflate(room, room))
-    })
+    measured_within(symbols, n, work, painted_bounds_with).unwrap_or_else(|| painted_bounds_past_limit(symbols, n))
+}
+
+/// What [`painted_bounds_within_limit`] gives of `n` past its limit, for a caller whose own measure within
+/// that limit ([`measured_within_limit`]) gave `None`. It evaluates no effects.
+pub fn painted_bounds_past_limit(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
+    let room = brush_room(symbols, n);
+    n.visual_bounds_with(symbols).map(|b| b.inflate(room, room))
 }
 
 /// The farthest that a brushed stroke of `n` or of an object in it can reach past its box

@@ -604,19 +604,19 @@ impl<'a> Theme<'a> {
     /// group or layer whose effects move its members counts with them, each measured on its own
     /// ([`Self::member_paints_in`]), or all as one when its effects make too many copies to measure.
     fn note_refused(&self, n: &Node, area: Option<Rect>) {
-        use vectorcraft_render::{effects, measured_within_limit, painted_bounds_within_limit};
+        use vectorcraft_render::{effects, measured_within_limit, painted_bounds_past_limit, painted_bounds_within_limit};
 
         let Some(refused) = self.refused.filter(|_| !self.clip_work_limited.get()) else { return };
         let Some(region) = area.map_or(Some(refused), |r| r.overlaps(refused).then(|| r.intersect(refused))) else { return };
-        let whole = || painted_bounds_within_limit(&self.boxes, n).is_some_and(|b| b.overlaps(region));
+        let meets = |b: Rect| b.overlaps(region);
         let left_out = if moves_members(n) {
             measured_within_limit(&self.boxes, n, |boxes, n| {
                 let art = effects::measuring_three_d_members(|| effects::drawn_container(Some(boxes.document()), n));
                 self.member_paints_in(boxes, art.as_ref().unwrap_or(n), region)
             })
-            .unwrap_or_else(|| holds_paint(n) && whole())
+            .unwrap_or_else(|| holds_paint(n) && painted_bounds_past_limit(&self.boxes, n).is_some_and(meets))
         } else {
-            paints_itself(n) && whole()
+            paints_itself(n) && painted_bounds_within_limit(&self.boxes, n).is_some_and(meets)
         };
         if left_out {
             self.clip_work_limited.set(true);
@@ -625,7 +625,8 @@ impl<'a> Theme<'a> {
 
     /// Does `n`, or a visible object in it, paint in `region`? The members of a group or layer are measured
     /// one by one, those of a clip group inside its clipping path. A group or layer with paints, or with
-    /// effects that move its members, is measured as one object.
+    /// effects that move its members, is measured as one object. The shadows and glows of other groups and
+    /// layers do not count: the theme reads no colors from them.
     fn member_paints_in(&self, boxes: &vectorcraft_doc::SymbolBoxes, n: &Node, region: Rect) -> bool {
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if !container || paints_itself(n) || moves_members(n) {
@@ -2504,6 +2505,16 @@ mod tests {
                 t.clip_work_limited.set(false);
                 t.note_refused(&moved_in[2], Some(Rect::new(x, 0.0, x + 5.0, 5.0)));
                 assert_eq!(t.clip_work_limited.get(), limited && taken, "marquee at {x}");
+            }
+            // A group whose effects make more copies than there is room for counts where its members lie.
+            for (group, meets) in [(&mixed_group, true), (&outside_group, false)] {
+                t.clip_work_limited.set(false);
+                let copied = transformed(group, json!({"moveH": 1.0, "copies": 9}));
+                let measured = vectorcraft_doc::live::with_inner_placement_work(&mut 5, || {
+                    t.note_refused(&copied, None);
+                    ((), 0)
+                });
+                assert_eq!((measured.is_none(), t.clip_work_limited.get()), (limited, limited && meets), "{:?}", group.id);
             }
         }
     }
