@@ -1356,7 +1356,12 @@ fn any_process_goes_on(file: &File, guard: usize, steps: usize) -> bool {
         let asked = from_parameters(file, (list + 1, params), (open, close));
         let compares = |(from, to): Span| {
             let mut equals = find_all(&m[from..to], b"==").map(|at| from + at);
-            equals.any(|at| reads_one(file, &asked, (operand_boundary(m, at, true), operand_boundary(m, at + "==".len(), false))))
+            equals.any(|at| {
+                // A block right after the `==` is an operand, and one after an operand is the body of an `if`.
+                let right = skip_ws(m, at + "==".len());
+                let block = matching(m, right).filter(|_| m[right] == b'{');
+                reads_one(file, &asked, (operand_boundary(m, at, true), block.unwrap_or_else(|| operand_boundary(m, right, false))))
+            })
         };
         goes_on.extend([&b"var"[..], b"var_os"].into_iter().flat_map(|read| words(m, read, open + 1, close)).map(|read| {
             let statement = around(read);
@@ -1385,8 +1390,9 @@ fn from_parameters(file: &File, list: Span, (open, close): Span) -> BTreeSet<Str
     let statement = |at: usize| (statement_start(m, open, at), statement_end(m, at));
     let list = String::from_utf8_lossy(&m[list.0..list.1]);
     let mut asked: BTreeSet<String> = closure_param_patterns(&list).into_iter().flat_map(pattern_names).collect();
-    for at in words(m, b"let", open, close) {
-        let (names, value) = plain_let(m, at).map_or_else(
+    // The names that each `let` binds, and the code that gives them a value.
+    let bound = words(m, b"let", open, close).into_iter().map(|at| {
+        let (names, value): (Vec<String>, Span) = plain_let(m, at).map_or_else(
             || {
                 let start = at + "let".len();
                 let equals = let_pattern_end(m, start);
@@ -1397,12 +1403,22 @@ fn from_parameters(file: &File, list: Span, (open, close): Span) -> BTreeSet<Str
             |(name, value)| (vec![name], value),
         );
         // `wanted = name` and `wanted.push_str(name)`.
-        let changed = names.iter().any(|name| {
-            let mut places = writes(m, &all, name, (at, close)).map(|(place, _)| place).chain(lent(m, &all, name, (at, close)));
-            places.any(|place| reads_one(file, &asked, statement(place)))
-        });
-        if changed || reads_one(file, &asked, value) {
-            asked.extend(names);
+        let mut given = vec![value];
+        for name in &names {
+            given.extend(writes(m, &all, name, (at, close)).map(|(place, _)| statement(place)));
+            given.extend(lent(m, &all, name, (at, close)).map(statement));
+        }
+        (names, given)
+    });
+    let bound: Vec<(Vec<String>, Vec<Span>)> = bound.collect();
+    // A later `let` can hold the value that an earlier local gets after it.
+    let mut known = 0;
+    while asked.len() > known {
+        known = asked.len();
+        for (names, given) in &bound {
+            if given.iter().any(|&code| reads_one(file, &asked, code)) {
+                asked.extend(names.iter().cloned());
+            }
         }
     }
     asked
@@ -2147,7 +2163,13 @@ mod tests {
                 1,
             ),
             ("let mut wanted = \"\";\n    wanted = name;\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }", 1),
+            (
+                "let mut wanted = \"\";\n    let own = name.trim();\n    wanted = own;\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
+                1,
+            ),
+            ("if std::env::var_os(CHILD).is_some_and(|v| v == { name.trim() }) { return true; }", 1),
             // A text that is the same for each test tells none apart.
+            ("if std::env::var_os(CHILD).is_some_and(|v| v == { \"1\" }) { return true; }", 0),
             (
                 "let mut wanted = String::new();\n    wanted.push_str(\"1\");\n    if std::env::var_os(CHILD).is_some_and(|v| v == *wanted) { return true; }",
                 0,
