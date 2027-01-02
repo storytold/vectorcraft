@@ -484,7 +484,7 @@ const SMALLEST_PLACE: f64 = 1e-3;
 /// Is gradient `g`, placed on `bounds`, long enough, and one written as a radial gradient also wide
 /// enough across its vector, for the reader to place it as it is written?
 pub(super) fn keeps_its_place(g: &GradientPaint, bounds: Rect) -> bool {
-    let geom = g.resolve(bounds);
+    let geom = g.placed_on(bounds);
     let length = geom.length();
     length >= SMALLEST_PLACE && (!written_radial(g.gradient.kind) || length * geom.aspect >= SMALLEST_PLACE)
 }
@@ -655,7 +655,8 @@ impl Writer<'_> {
 
     /// `p` as the paint of a fill or stroke whose gradient is placed on `bounds`: a gradient is
     /// placed there (it then no longer depends on the shape it paints, which may be cut); one the
-    /// data can't hold is its average color, with a warning.
+    /// data can't hold is its average color, with a warning. A radial gradient keeps its own aspect
+    /// ratio, also one past the ratios it is drawn with ([`GradientPaint::placed_on`]).
     pub(super) fn placed(&mut self, p: &Paint, bounds: Rect) -> Paint {
         self.placed_over(p, bounds, bounds)
     }
@@ -665,7 +666,7 @@ impl Writer<'_> {
     pub(super) fn placed_over(&mut self, p: &Paint, bounds: Rect, area: Rect) -> Paint {
         let Paint::Gradient(g) = p else { return p.clone() };
         let in_mask = self.mask_level.is_some();
-        let mut geom = g.resolve(bounds);
+        let mut geom = g.placed_on(bounds);
         // The data has no spread: a gradient that repeats or reflects is written with its stops
         // repeated over `area` (a conic one, written linear, around its turn).
         let mut g: GradientPaint = (**g).clone();

@@ -1074,8 +1074,9 @@ fn gradient_session() -> Session {
 
 /// Gradients and patterns come back from the editing copy for other apps alone (the native
 /// document left out), with every save option that writes the copy; where the file has PDF pages,
-/// the reader takes the copy only when it draws as its page does. The version 7 `.ai` keeps each
-/// gradient.
+/// the reader takes the copy only when it draws as its page does. The only warning about a gradient
+/// or pattern is the one that earlier versions of the app mix Smooth midpoints in straight lines. The
+/// version 7 `.ai` keeps each gradient.
 #[test]
 fn gradients_and_patterns_come_back_from_the_editing_copy() {
     let scratch = vectorcraft_testkit::TempDir::new("pdfedit");
@@ -1094,7 +1095,9 @@ fn gradients_and_patterns_come_back_from_the_editing_copy() {
         json!({"format": "ai", "pdfCompatible": false}),
     ] {
         let r = s.execute("document.export", &opts).unwrap();
-        assert!(!r["warnings"].to_string().contains("gradient") && !r["warnings"].to_string().contains("pattern"), "{r}");
+        let warned: Vec<&str> = r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+        let of_paints: Vec<&str> = warned.iter().copied().filter(|w| w.contains("gradient") || w.contains("pattern")).collect();
+        assert_eq!(of_paints, [SMOOTH_MIDPOINTS], "{opts}: {warned:?}");
         let copy = editing_copy(&b64(&r));
         assert_eq!(paint_outline(&copy), want, "{opts}");
     }

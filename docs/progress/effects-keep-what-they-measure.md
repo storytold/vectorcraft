@@ -40,7 +40,10 @@
   ratio held to 0.001 to 10,000 in every way to draw it, and its focal point keeps its place in the ellipse. The
   color tables of a font have that ellipse too. A focal point is set in the ellipse that is drawn, for scaled type
   in the type's own space. The ratio that it has on the art or in a swatch stays. The map that places a radial gradient has finite numbers at
-  any ratio. Tests: `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` and
+  any ratio. The editing data for other apps in an `.ai` file holds the ratio of the art, and a gradient too flat
+  for its written numbers is its average color there, with a warning. Tests:
+  `a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look` and
+  `gradients_that_cant_be_placed_are_reported_as_such` in `crates/eps/src/ai_editing/tests.rs`, `an_aspect_past_the_limits_of_an_edit_round_trips_through_params` and
   `the_params_of_a_radial_have_the_aspect_and_focal_point_it_is_drawn_with` in
   `crates/engine-tests-paint/src/tests/focal.rs`, `a_swatch_keeps_a_radial_aspect_past_the_edit_range` and
   `a_focal_point_is_set_in_the_ellipse_that_is_drawn` in `crates/engine/src/cmd/gradient.rs`,

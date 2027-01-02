@@ -5193,7 +5193,8 @@ fn stacked_gradient_fills_keep_their_own_positions() {
 /// A stack with a gradient too short, or a radial one too flat, for the written decimals to hold its
 /// place is its drawn look, with the warning that its drop shadow is left out; one large enough keeps
 /// its style and the gradient's length, also one so short that `Bg`, which writes it as a part of the
-/// path's size, has 0 for it. A linear gradient's aspect ratio doesn't count.
+/// path's size, has 0 for it. A radial one keeps its width too, also one narrower than it is drawn. A
+/// linear gradient's aspect ratio doesn't count.
 #[test]
 fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
     use vectorcraft_color::gradient::GradientGeom;
@@ -5204,6 +5205,7 @@ fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
         (GradientKind::Linear, 10.0, 0.000004, true),
         (GradientKind::Radial, 0.0011, 1.0, true),
         (GradientKind::Radial, 10.0, 0.000004, false),
+        (GradientKind::Radial, 10.0, 0.0005, true),
         (GradientKind::Radial, 10.0, 0.5, true),
     ];
     for (kind, length, aspect, held) in cases {
@@ -5222,14 +5224,13 @@ fn a_stack_with_a_gradient_too_small_to_place_is_its_drawn_look() {
         let first = &back.layers[0].children().unwrap()[0];
         assert_eq!(first.appearance.effects.len(), usize::from(held), "{what}");
         if held {
-            let lengths: Vec<f64> = first
-                .appearance
-                .items
-                .iter()
-                .filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom.as_ref().map(GradientGeom::length) } else { None })
-                .collect();
-            assert_eq!(lengths.len(), 2, "{what}: {first:#?}");
-            assert!((lengths[1] - length).abs() < 2e-4, "{what}: {lengths:?}");
+            let places: Vec<GradientGeom> =
+                first.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None }).collect();
+            assert_eq!(places.len(), 2, "{what}: {first:#?}");
+            assert!((places[1].length() - length).abs() < 2e-4, "{what}: {places:?}");
+            if kind == GradientKind::Radial {
+                assert!((places[1].length() * places[1].aspect - length * aspect).abs() < 2e-4, "{what}: {places:?}");
+            }
         }
     }
 }
