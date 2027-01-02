@@ -389,9 +389,10 @@ class RustcWrapperTests(unittest.TestCase):
         server = wrapper.JobServer.from_environ({"CARGO_MAKEFLAGS": flags}, os.getppid())
         server.returned = True
         # The token arrives after the first read found none.
-        with patch.object(wrapper.time, "sleep", side_effect=lambda _: os.write(write_fd, b"||")) as sleep:
+        with patch.object(wrapper, "time") as time:
+            time.sleep.side_effect = lambda _: os.write(write_fd, b"||")
             server.take_again()
-        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(time.sleep.call_count, 1)
         self.assertEqual(os.read(read_fd, 3), b"|")
 
     def test_a_compile_whose_cargo_has_ended_stops_waiting_for_a_token(self):
