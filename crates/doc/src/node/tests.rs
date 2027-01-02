@@ -3090,7 +3090,8 @@ fn crop_marks_split_nested_clipping_pieces_without_marks_of_their_own() {
 fn a_nested_group_with_transparency_keeps_its_marks_with_its_strokes() {
     let square = |id: u64, x: f64, look| Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
     let crop_marks = || crate::Effect { id: crate::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
-    let cases: [(&str, fn(&mut Node), usize); 6] = [
+    type Case = (&'static str, fn(&mut Node), usize);
+    let cases: [Case; 6] = [
         ("plain", |_| {}, 2),
         ("opacity", |n| n.opacity = 0.5, 1),
         ("blend mode", |n| n.blend = BlendMode::Multiply, 1),
