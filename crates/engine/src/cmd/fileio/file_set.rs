@@ -224,7 +224,9 @@ fn takes_new_file(_: &str) -> Result<()> {
 /// The error of a new file in the folder of the file at `path`, when that folder takes none. The folder stays as it is.
 pub(super) fn takes_file_beside(path: &str) -> Result<()> {
     let beside = |n: u32| Path::new(path).with_file_name(format!("new-{n}.png")).to_str().map(str::to_string);
-    let free = (0..).filter_map(beside).find(|name| stamp(name).is_none());
+    // A folder or a link that leads nowhere takes a name too. The write refuses a name that the command may not write.
+    let is_free = |name: &String| crate::file_access::check_write_unguarded(name).is_err() || Path::new(name).symlink_metadata().is_err();
+    let free = (0..).filter_map(beside).find(is_free);
     free.map_or(Ok(()), |name| takes_new_file(&name))
 }
 

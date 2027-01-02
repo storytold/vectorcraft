@@ -1293,18 +1293,40 @@ fn action_studio_links_a_batch_by_the_anchors_it_selects() {
     }
 }
 
-/// After `select.all`, also one that a saved selection brings back, and after a step that selects the shape it makes, an
-/// addition of no anchors takes the stroke out of a selection that has other objects, so a move of those does not run
-/// on the stroke.
+/// After `select.all`, also one that a saved selection brings back, and after a step that selects the art it draws,
+/// pastes or copies, an addition of no anchors takes the stroke out of a selection that has other objects, so a move of
+/// those does not run on the stroke. After a step that selects nothing new, the stroke is added alone and keeps all its
+/// anchors, so the move runs on it.
 #[test]
-fn action_studio_does_not_link_a_batch_that_leaves_only_other_objects_selected() {
-    let all = json!({"command": "select.all", "params": {}});
-    let save = json!({"command": "select.save", "params": {"name": "Everything"}});
-    let recall = json!({"command": "select.recall", "params": {"name": "Everything"}});
-    let none = json!({"command": "select.none", "params": {}});
-    let shape = json!({"command": "shape.rectangle", "params": {"x": 300, "y": 300, "width": 40, "height": 30}});
-    for mut steps in [vec![all.clone()], vec![all, save, recall], vec![none, shape]] {
-        let (mut s, _) = seeded(true);
+fn action_studio_links_a_batch_that_adds_no_anchors_by_what_else_is_selected() {
+    let (_, seed) = seeded(true);
+    let step = |command: &str, params: Value| json!({"command": command, "params": params});
+    let all = step("select.all", json!({}));
+    let save = step("select.save", json!({"name": "Everything"}));
+    let recall = step("select.recall", json!({"name": "Everything"}));
+    let none = step("select.none", json!({}));
+    let set = step("select.set", json!({"ids": [seed.0]}));
+    let remove = step("select.remove", json!({"ids": [seed.0]}));
+    let shape = step("shape.rectangle", json!({"x": 300, "y": 300, "width": 40, "height": 30}));
+    let unselected_shape = step("shape.rectangle", json!({"x": 300, "y": 300, "width": 40, "height": 30, "select": false}));
+    let duplicate = step("edit.duplicate", json!({"ids": [seed.0]}));
+    let transform = |copy: bool| step("object.transform", json!({"ids": [seed.0], "matrix": [1, 0, 0, 1, 10, 0], "copy": copy}));
+    let paste = step("edit.paste", json!({}));
+    for (mut steps, linked) in [
+        (vec![all.clone()], false),
+        (vec![all, save, recall], false),
+        (vec![none.clone(), shape.clone()], false),
+        (vec![set.clone(), shape, remove.clone()], false),
+        (vec![none.clone(), duplicate], false),
+        (vec![none.clone(), transform(true)], false),
+        (vec![set.clone(), paste, remove.clone()], false),
+        (vec![set, unselected_shape, remove], true),
+        (vec![none, transform(false)], true),
+    ] {
+        let (mut s, same_seed) = seeded(true);
+        assert_eq!(same_seed, seed);
+        s.execute("select.set", &json!({"ids": [seed.0]})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
         s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
         stroke_with(&mut s, "blobBrush", false, 100.0);
         let stroke = newest(&s);
@@ -1315,10 +1337,33 @@ fn action_studio_does_not_link_a_batch_that_leaves_only_other_objects_selected()
         ]);
         s.execute("command.batch", &json!({"commands": steps})).unwrap();
         let selection = &s.doc().unwrap().selection;
-        assert_eq!((selection.contains(stroke), selection.objects.is_empty()), (false, false), "{steps:?}");
+        assert_eq!((selection.contains(stroke), selection.objects.is_empty()), (linked, false), "{steps:?}");
         let live = &s.doc().unwrap().action_studio;
         assert_eq!(live.nodes.len(), 2, "{steps:?}");
-        assert_eq!(live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke, None, "{steps:?}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "{steps:?}");
+    }
+}
+
+/// A copy of another object is selected in place of the stroke, so a move after it does not run on the stroke.
+#[test]
+fn action_studio_does_not_link_a_move_of_a_copy_that_replaces_the_picked_stroke() {
+    for copy in [true, false] {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        let steps = json!([
+            {"command": "select.set", "params": {"ids": [stroke.0]}},
+            {"command": "object.transform", "params": {"ids": [seed.0], "matrix": [1, 0, 0, 1, 10, 0], "copy": copy}},
+            {"command": "object.move", "params": {"dx": 40, "dy": 60}},
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        assert_eq!(s.doc().unwrap().selection.contains(stroke), !copy, "copy: {copy}");
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "copy: {copy}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, (!copy).then(|| live.nodes[0].id()), "copy: {copy}");
     }
 }
 

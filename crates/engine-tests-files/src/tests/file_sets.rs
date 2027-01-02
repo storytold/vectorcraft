@@ -88,8 +88,9 @@ fn a_locked_folder_keeps_its_drawings_when_an_image_of_theirs_is_missing() {
         if !there {
             images.iter().for_each(|image| std::fs::remove_file(image).unwrap());
         }
-        // A name that the export may try the folder with.
+        // Names that the export may try the folder with, taken by a file and by a folder.
         std::fs::write(out.join("new-0.png"), "another file").unwrap();
+        std::fs::create_dir(out.join("new-1.png")).unwrap();
         let _locked = Locked::under(&out);
         if std::fs::write(out.join("probe"), b"").is_ok() {
             return; // An account that may write anyway (root) can write every file.

@@ -368,8 +368,8 @@ struct StrokeSelection {
     segments: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
     /// Whether it may have objects that `objects` leaves out.
     unlisted: bool,
-    /// Whether an object that a step adds is not its only one: after a `select.all`, and after a step that named no
-    /// object ran while none was selected here, as a command that selects what it makes.
+    /// Whether an object that a step adds is not its only one: after a `select.all`, after a step that selects what it
+    /// makes ([`selects_new_art`]), and after another step that named no object ran while none was selected here.
     others: bool,
 }
 
@@ -657,8 +657,12 @@ impl StrokeSelectionSnapshot {
             let merges_with_others = !pick.carried && pick.selection.has_others(self.art) && merges_only_with_selection(command, params);
             let runs_on_stroke = !merges_with_others && self.runs_on(params, self.is_held(&pick.selection));
             if !command.starts_with("select.") {
-                // It may have selected what it made, such as a copy.
                 pick.edited = true;
+                if selects_new_art(command, params) {
+                    pick.replace(StrokeSelection::default());
+                    pick.selection.others = true;
+                }
+                // Another command may have selected what it made too.
                 pick.selection.unlisted = true;
                 pick.selection.others |= pick.selection.objects.is_empty() && named_ids(params).is_none();
             }
@@ -774,6 +778,23 @@ fn replaces_selection(command: &str, params: &Value) -> bool {
     match command {
         "select.all" => params["editing"] != true,
         _ => matches!(command, "select.none" | "select.set" | "select.recall"),
+    }
+}
+
+/// Does the step `command` with `params` select the art that it draws, pastes or copies in place of the objects
+/// selected before it?
+fn selects_new_art(command: &str, params: &Value) -> bool {
+    match command {
+        "edit.duplicate"
+        | "edit.paste"
+        | "edit.pasteInBack"
+        | "edit.pasteInFront"
+        | "edit.pasteInPlace"
+        | "edit.pasteOnAllArtboards"
+        | "edit.pasteWithoutFormatting" => true,
+        "perspective.draw" => params["command"].as_str().is_some_and(|draw| selects_new_art(draw, &params["params"])),
+        _ if crate::tooling::draws_selectable_art(command) => params["select"] != false && !is_unselected_stroke(command, params),
+        _ => params["copy"] == true && (command.starts_with("object.") || command.starts_with("perspective.")),
     }
 }
 
