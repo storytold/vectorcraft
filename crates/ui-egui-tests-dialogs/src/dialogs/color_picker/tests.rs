@@ -842,20 +842,14 @@ fn unchanged_picker_ok_follows_swatch_rename_history() {
                 app.run("edit.redo", json!({})).unwrap();
             }
         }
-        let current = paint_of(&app, false);
-        // Here Undo cancels the batch's pending rename and removes the earlier paint assignment.
-        // OK must reapply the whole opening paint to the now-differing target.
-        let expected = if route == "batch" {
-            assert_ne!(current, opened);
-            opened
-        } else {
-            current.clone()
-        };
+        let expected = paint_of(&app, false);
+        // Undo takes back the last rename alone, also in a batch: the paint assigned before it stays.
+        assert_eq!(expected == opened, !matches!(route, "redo" | "chain"), "{route}");
         let before = undo_len(&app);
         ok(&mut app, &ctx);
         assert_eq!(paint_of(&app, false), expected, "{route}");
         assert_eq!(app.ui.color_guide_base, expected.color());
-        assert_eq!(undo_len(&app), before + usize::from(current != expected));
+        assert_eq!(undo_len(&app), before, "{route}");
     }
 }
 
@@ -1800,35 +1794,27 @@ fn unchanged_picker_ok_tracks_undo_of_linked_swatch_creation() {
     }
 }
 
-/// A batch history restore includes the pending interaction, even when it made no step of its own.
+/// The picker follows the swatch's name through a rename that a batch makes, its Undo and Redo steps, and the Undo and
+/// Redo after the batch.
 #[test]
 fn unchanged_picker_ok_tracks_both_batch_history_edges() {
-    for direction in ["edit.undo", "edit.redo"] {
+    for (steps, after) in [(vec!["edit.undo"], vec!["edit.redo"]), (vec!["edit.undo", "edit.redo"], vec!["edit.undo", "edit.redo"])] {
         let (mut app, ctx) = app_with_ink(true);
         app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
-        if direction == "edit.redo" {
-            app.run("swatch.edit", json!({"name": "Ink", "newName": "Future"})).unwrap();
-            app.run("edit.undo", json!({})).unwrap();
-        }
+        let opened = paint_of(&app, false);
         app.run("ui.colorPicker", json!({})).unwrap();
         frame(&mut app, &ctx);
-        app.session
-            .execute(
-                "command.batch",
-                &json!({"commands": [
-                    {"command": "swatch.edit", "params": {"name": "Ink", "newName": "Pending"}},
-                    {"command": direction, "params": {}}
-                ]}),
-            )
-            .unwrap();
-        if direction == "edit.redo" {
-            app.session.execute("edit.undo", &json!({})).unwrap();
+        let mut commands = vec![json!({"command": "swatch.edit", "params": {"name": "Ink", "newName": "Renamed"}})];
+        commands.extend(steps.iter().map(|command| json!({"command": command, "params": {}})));
+        app.session.execute("command.batch", &json!({"commands": commands})).unwrap();
+        for command in after {
+            app.session.execute(command, &json!({})).unwrap();
         }
-        app.session.execute("edit.redo", &json!({})).unwrap();
         let expected = paint_of(&app, false);
+        assert_ne!(expected, opened, "{steps:?}: renamed");
         let before = undo_len(&app);
         ok(&mut app, &ctx);
-        assert_eq!(paint_of(&app, false), expected, "{direction}");
+        assert_eq!(paint_of(&app, false), expected, "{steps:?}");
         assert_eq!(app.ui.color_guide_base, expected.color());
         assert!(app.ui.color_guide_spot.is_some());
         assert_eq!(undo_len(&app), before);

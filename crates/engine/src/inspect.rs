@@ -591,5 +591,7 @@ pub struct StrokeMixed {
     pub miter_limit: bool,
     pub align: bool,
     pub dash: bool,
+    /// The arrowhead scale at the start and at the end.
+    pub arrow_scale: (bool, bool),
     pub can_align: bool,
 }

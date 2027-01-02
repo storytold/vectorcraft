@@ -614,6 +614,15 @@ impl ClickedArt {
     }
 }
 
+/// The document `before`, with the state that commands change without an undo step as `now` has it, for comparing batch
+/// steps. It is `before` itself when both have the same state.
+fn with_unrecorded_of(now: &Document, before: &Arc<Document>) -> Arc<Document> {
+    let mut was = before.clone();
+    cmd::distortcmds::copy_grid_view(now, &mut was);
+    cmd::put_unrecorded(cmd::Unrecorded::of(now), &mut was);
+    was
+}
+
 /// The generations of what measuring art reads outside the document: the plug-ins, the layout
 /// inputs ([`vectorcraft_text::layout_inputs`]) and the placed files' reads, with the access to them
 /// ([`vectorcraft_doc::placed_document::reads_state`]).
@@ -1401,7 +1410,12 @@ impl DocState {
 
     /// Whether the document and its saved selection IDs match the earlier state.
     pub(crate) fn unchanged_for_history(&self, before: &Arc<Document>) -> bool {
-        !self.recalled_selection.ids_differ(&before.saved_selections, &self.doc.saved_selections) && self.doc.unchanged_since(before)
+        self.same_history_state(before, &self.doc)
+    }
+
+    /// Whether `next` and its saved selection IDs match `before`.
+    fn same_history_state(&self, before: &Document, next: &Document) -> bool {
+        !self.recalled_selection.ids_differ(&before.saved_selections, &next.saved_selections) && next.unchanged_since(before)
     }
 
     /// Restore an equivalent history baseline and keep saves of the document it replaces.
@@ -1410,6 +1424,144 @@ impl DocState {
         self.restore_document(before);
         self.unsaved_changes.replaced(dropped, &self.doc);
         self.revision += 1;
+    }
+
+    /// Whether interaction `it` (taken from this document) changed only what commands change without an undo step
+    /// ([`cmd::Unrecorded`]).
+    fn changed_only_unrecorded(&self, it: &Interaction) -> bool {
+        if !it.swatch_edits.is_empty() || it.color_mode_paints.is_some() || it.new_art_weight.is_some() {
+            return false;
+        }
+        let was = with_unrecorded_of(&self.doc, &it.doc);
+        !Arc::ptr_eq(&was, &it.doc) && self.unchanged_for_history(&was)
+    }
+
+    /// Keep what the steps of a batch changed in interaction `it` (taken from this document and settled,
+    /// [`DocState::settle_unchanged_interaction`]), as an undo step. What commands change without an undo step records
+    /// none in a batch either, unless an edit changed it ([`Interaction::edited_unrecorded`]), and the bookmarks of the
+    /// current state stay on it.
+    pub(crate) fn keep_batch_edits(&mut self, it: Interaction) {
+        let edited = it.edited_unrecorded.meet(cmd::Unrecorded::changed(&it.doc, &self.doc));
+        if Arc::ptr_eq(&it.doc, &self.doc) || (!edited && self.changed_only_unrecorded(&it)) {
+            it.note_not_kept();
+            self.history.follow_current(&self.doc);
+        } else {
+            self.keep_interaction(it);
+        }
+    }
+
+    /// Keep what the steps of a running batch changed so far, in interaction `it` (taken from this document), as an undo
+    /// step: another step is about to use the undo history. `paint` holds the paints of new art now. The batch joins its
+    /// steps when it ends ([`DocState::join_batch_steps`]).
+    pub(crate) fn keep_batch_steps(&mut self, mut it: Interaction, paint: &vectorcraft_tools::PaintDefaults) {
+        if let Some((_, after)) = &mut it.color_mode_paints {
+            after.clone_from(paint);
+        }
+        self.settle_unchanged_interaction(&it);
+        self.keep_batch_edits(it);
+    }
+
+    /// Join the undo steps that a batch made in this document, those numbered after `since`
+    /// ([`crate::history::next_serial`]), into one. The step of an undo group that the batch began and left open stays
+    /// apart from those before it. Several steps take the name `label`. They leave no step when they take each other back
+    /// and are not the group's ([`DocState::drop_unchanged_step`]), and the redo steps that they cleared come back. A view
+    /// option that an edit changed keeps the step ([`HistoryEntry::edited_unrecorded`]). A joined step that goes back to
+    /// the document the batch `began` with also puts back the selection, the gradient marks and the Appearance row of
+    /// then. Changes that record no undo step, such as the choice of a brush or the dates of a save, can come before that
+    /// step. `paint_docs` lists the documents whose last step gets the paints of new art after the command: this one is
+    /// added when the joined step is the last one and changes them, and taken out when no step is left.
+    pub(crate) fn join_batch_steps(&mut self, since: u64, label: &str, began: &crate::history::BatchBegan<'_>, paint_docs: &mut Vec<u64>) {
+        let from = self.history.undo.iter().rposition(|e| e.origin() <= since).map_or(0, |below| below + 1);
+        if from >= self.history.undo.len() {
+            return;
+        }
+        let undo = &self.history.undo;
+        let group_start = self
+            .undo_group
+            .as_ref()
+            .and_then(|g| g.first.as_ref())
+            .and_then(|first| undo[from..].iter().rposition(|e| Arc::ptr_eq(&e.doc, first)).map(|index| from + index));
+        // Whether the joined steps are the open group's, and else where its own step is.
+        let in_group = group_start == Some(from);
+        let group_step = group_start.filter(|_| !in_group);
+        let to = group_step.unwrap_or(undo.len());
+        let several = to > from + 1;
+        let next = undo.get(to).map_or(&self.doc, |e| &e.doc).clone();
+        let edited_after_entry = several
+            && self.history.symbol_edit_return.entered_by(&undo[from])
+            && !undo[from].edited_after_entry
+            && self.history.state_after_entry(&self.doc).is_some_and(|entered| self.edited_apart_from_modes(&entered, &next));
+        let later: Vec<HistoryEntry> = self.history.undo.drain(from + 1..to).collect();
+        let entered_later = later.iter().any(|e| self.history.symbol_edit_return.entered_by(e));
+        let uid = self.uid;
+        let step = &mut self.history.undo[from];
+        if several {
+            step.label = label.to_string();
+            step.named = None;
+            step.effect = None;
+            step.subject = None;
+        }
+        for e in later {
+            step.join(e);
+        }
+        let same_content = &self.unsaved_changes;
+        let goes_back =
+            |before: &Arc<Document>| same_content.same(before, &step.doc) || step.doc.unchanged_since(&with_unrecorded_of(&step.doc, before));
+        // The steps to redo that go forward from the document that the joined step goes back to.
+        let cleared_redo = step.cleared_redo.clone();
+        let start = began.docs.iter().find(|st| st.uid == uid).filter(|before| goes_back(&before.doc));
+        if let Some(before) = start {
+            let (marks, group) = (began.gradient_marks, self.undo_group.as_ref().filter(|_| in_group));
+            if *step.selection != before.selection || step.selection.pen_endpoint.0 != before.selection.pen_endpoint.0 {
+                step.selection = Arc::new(before.selection.clone());
+            }
+            step.gradient_marks = Some(group.map_or(marks, |group| marks.with_group_defaults(group.gradient_marks)));
+            step.appearance_item = Some(began.appearance_item.clone());
+        }
+        step.recost_paints();
+        if group_step.is_none() && step.color_mode_paints.is_some() {
+            paint_docs.push(uid);
+        }
+        let only_document = step.swatch_edits.is_empty()
+            && step.color_mode_paints.as_ref().is_none_or(|(before, after)| before == after)
+            && step.new_art_weight.is_none_or(|(before, after)| before == after)
+            && !step.edited_unrecorded.meet(cmd::Unrecorded::changed(&step.doc, &next));
+        if several {
+            step.recost(&next);
+            step.edited_after_entry |= edited_after_entry;
+        }
+        if entered_later {
+            self.history.symbol_edit_return.entry = None;
+        }
+        if several && !in_group && only_document && self.drop_unchanged_step(from, &next) && group_step.is_none() {
+            paint_docs.retain(|doc| *doc != uid);
+            if let Some(redo) = cleared_redo {
+                self.history.put_back_redo(redo);
+            }
+        }
+    }
+
+    /// Drop the undo step at `from` when the document after it, `next`, is the one it goes back to, apart from the state
+    /// that commands change without an undo step ([`cmd::Unrecorded`]), which stays as `next` has it. The open undo
+    /// group's step after it, if any, then goes back to the document from before both. It keeps its selection, which a
+    /// cancel of the group puts back. Returns whether the step was dropped.
+    fn drop_unchanged_step(&mut self, from: usize, next: &Arc<Document>) -> bool {
+        let Some(before) = self.history.undo.get(from).map(|step| step.doc.clone()) else { return false };
+        let was = with_unrecorded_of(next, &before);
+        if !self.same_history_state(&was, next) {
+            return false;
+        }
+        self.history.undo.remove(from);
+        self.history.rebind_bookmarks(Arc::as_ptr(&before), &was);
+        if let (Some(group), [step, later @ ..]) = (&mut self.undo_group, &mut self.history.undo[from..]) {
+            self.unsaved_changes.replaced(Arc::downgrade(next), &was);
+            group.first = Some(was.clone());
+            step.doc = was;
+            step.recost(later.first().map_or(&self.doc, |entry| &entry.doc));
+        } else {
+            self.restore_equivalent_document(&was);
+        }
+        true
     }
 
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
@@ -1437,6 +1589,7 @@ impl DocState {
             if let Some(e) = self.history.undo.last_mut() {
                 e.appearance_item_changed |= changed;
                 e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
+                e.edited_unrecorded = e.edited_unrecorded.and(it.edited_unrecorded);
             }
             self.effect_step = effect;
             if let Some(e) = self.history.undo.last_mut() {
@@ -1560,7 +1713,7 @@ impl DocState {
         e.gradient_marks = gradient_marks;
         e.transform_again = TransformAgain::at(self);
         self.history.push_undo(e);
-        self.clear_redo();
+        self.clear_redo(true);
         self.trim_history();
     }
 
@@ -1570,19 +1723,18 @@ impl DocState {
     /// script run, with the state right after entering.
     pub(crate) fn note_edit_after_entry(&mut self, was: &Arc<Document>) {
         if self.history.undo.last().is_some_and(|e| !e.edited_after_entry && self.history.symbol_edit_return.entered_by(e))
-            && self.edited_apart_from_modes(was)
+            && self.edited_apart_from_modes(was, self.history_document())
             && let Some(e) = self.history.undo.last_mut()
         {
             e.edited_after_entry = true;
         }
     }
 
-    /// Whether edits changed the document the history leads to ([`DocState::history_document`]) since it was `was`, apart
-    /// from the editing layers, which go when their mode is left ([`Document::without_edit_modes`]). What changes without
-    /// an undo step does not count: type measured again in other fonts, the dates of a save, and the state
-    /// [`cmd::Unrecorded`] holds. Raised IDs alone do not count, as a script can raise them.
-    fn edited_apart_from_modes(&self, was: &Arc<Document>) -> bool {
-        let now = self.history_document();
+    /// Whether edits changed the document from `was` to `now`, apart from the editing layers, which go when their mode is
+    /// left ([`Document::without_edit_modes`]). What changes without an undo step does not count: type measured again in
+    /// other fonts, the dates of a save, and the state [`cmd::Unrecorded`] holds. Raised IDs alone do not count, as a
+    /// script can raise them.
+    fn edited_apart_from_modes(&self, was: &Arc<Document>, now: &Arc<Document>) -> bool {
         if self.unsaved_changes.same(was, now) {
             return false;
         }
@@ -1644,14 +1796,14 @@ impl DocState {
     }
 
     /// Clears the redo steps and the Reselect target they could restore, which an open undo group keeps for a
-    /// cancel.
-    pub(crate) fn clear_redo(&mut self) {
+    /// cancel. `by_step` tells that the newest undo step clears them.
+    pub(crate) fn clear_redo(&mut self, by_step: bool) {
         let group_redo = self.undo_group.as_mut().map(|group| {
             group.redo.retain(|e| !e.group_redo);
             group.earlier_redo.append(&mut group.redo);
             &mut group.redo
         });
-        self.history.clear_redo(group_redo);
+        self.history.clear_redo(by_step, group_redo);
         if let Some(last) = &mut self.last_selection_cmd
             && let Some(target) = last.undone_target.take()
             && let Some(group) = &mut self.undo_group

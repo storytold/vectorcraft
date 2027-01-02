@@ -245,7 +245,7 @@ impl VectorcraftApp {
                 task_bar_members: Default::default(),
                 multi_color: None,
                 global_edit_count: None,
-                shape_angle: None,
+                shape_numbers: None,
                 shape_edit_target: None,
                 blend_selected: None,
                 selected_shapes: None,
