@@ -624,11 +624,12 @@ pub fn check_opens_placeholder(name: &str, bytes: &Arc<Vec<u8>>, opened: &vector
 
 /// Checks that `file.place` with `opts` has art to place from the file `name` of `bytes`, read as `opened`, none of
 /// whose pages holds art of its own ([`super::any_page_holds_art`]). Its art is then in its editing data alone, which has to
-/// open ([`check_opens_placeholder`]). With `editing_data` off a place reads only the pages, so the error is the one of a
-/// placeholder, also for a file whose VectorCraft document `document.open` restores ([`page_or_editing_data`]).
+/// open ([`check_opens_placeholder`]). With `editing_data` off a place reads only the pages, so the first one is read as the
+/// place reads it ([`page_or_editing_data`]), also for a file whose VectorCraft document `document.open` restores.
 pub fn check_places_placeholder(name: &str, bytes: &Arc<Vec<u8>>, opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Result<()> {
     if !opts.editing_data {
-        return Err(err(vectorcraft_pdf::PdfError::PlaceholderOnly));
+        let page = super::pdfimport::opened_page_document(bytes, opened, 0, opts);
+        return page_or_editing_data(name, bytes.into(), Some(opened), opts, 0, page).map(|_| ());
     }
     check_opens_placeholder(name, bytes, opened, opts)
 }

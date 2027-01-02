@@ -1644,7 +1644,8 @@ fn a_locked_place_keeps_its_file_when_the_path_set_is_refused() {
 }
 
 /// A locked place with `editingData: false` whose `path` was set to a `.ai` saved without PDF compatibility places the file
-/// linked, because a linked page is read with the editing data. An embedded place of it is refused and stays locked.
+/// linked, because a linked page is read with the editing data. An embedded place of it is refused and stays locked, and so
+/// is one of a `.ai` whose page can't be read.
 #[test]
 fn a_locked_place_without_editing_data_takes_an_ai_without_pdf_compatibility_only_linked() {
     for link in [true, false] {
@@ -1669,6 +1670,15 @@ fn a_locked_place_without_editing_data_takes_an_ai_without_pdf_compatibility_onl
         } else {
             let refusal = answer.unwrap_err();
             assert!(refusal.contains("only a placeholder page"), "{refusal}");
+            assert_eq!(field(&app, "__locked"), json!(true));
+            // A page that can't be read is refused for its own reason.
+            let damaged = dir.join("damaged.ai").to_string_lossy().into_owned();
+            let content = "/DecodeParms << /Predictor 12 /Columns 0 >>";
+            std::fs::write(&damaged, ai::ai_with_content(b"%AI12_CompressedData not zlib", ai::page_pdf(), content)).unwrap();
+            set(&mut app, "path", json!(damaged));
+            set(&mut app, "password", json!("first"));
+            let refusal = confirm(&mut app).unwrap_err();
+            assert!(refusal.contains("has decode parameters that can't be applied"), "{refusal}");
             assert_eq!(field(&app, "__locked"), json!(true));
         }
     }
