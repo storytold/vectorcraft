@@ -177,10 +177,12 @@ fn position_count(ranges: &[IndexRange]) -> i64 {
     total
 }
 
+/// The most boxes of painted art far from its tile that [`extend_far_boxes`] keeps apart.
 const MAX_FAR_BOXES: usize = 32;
 
-/// Keeps up to 32 boxes for painted art far from the tile. At that limit, it merges each box
-/// that no kept box contains into the one whose area grows the least.
+/// Add the boxes `far` of painted art that lies far from its tile, without those inside another.
+/// Past [`MAX_FAR_BOXES`], the two boxes with the least empty space in the box around both are
+/// joined, so boxes close together are joined before distant ones.
 fn extend_far_boxes(boxes: &mut Vec<Rect>, mut far: Vec<Rect>) {
     // A containing box sorts ahead of the boxes it contains, so later boxes cannot replace it.
     let key = |b: &Rect| [b.x0, -b.x1, b.y0, -b.y1];
@@ -190,15 +192,29 @@ fn extend_far_boxes(boxes: &mut Vec<Rect>, mut far: Vec<Rect>) {
         if boxes[start..].iter().any(|held| held.contains_rect(b)) {
             continue;
         }
-        if boxes.len() - start < MAX_FAR_BOXES {
-            boxes.push(b);
-        } else {
-            let growth = |held: Rect| held.union(b).area() - held.area();
-            if let Some(held) = boxes[start..].iter_mut().min_by(|a, b| growth(**a).total_cmp(&growth(**b))) {
-                *held = held.union(b);
+        boxes.push(b);
+        if boxes.len() - start > MAX_FAR_BOXES {
+            let (i, j) = closest_pair(&boxes[start..]);
+            let joined = boxes.swap_remove(start + j);
+            boxes[start + i] = boxes[start + i].union(joined);
+        }
+    }
+}
+
+/// The indices, in ascending order, of the two boxes with the least empty space in the box around
+/// both. `boxes` has at least two.
+fn closest_pair(boxes: &[Rect]) -> (usize, usize) {
+    let mut best = (0, 1);
+    let mut least = f64::INFINITY;
+    for (j, b) in boxes.iter().enumerate() {
+        for (i, a) in boxes[..j].iter().enumerate() {
+            let empty = a.union(*b).area() - a.area() - b.area();
+            if empty < least {
+                (best, least) = ((i, j), empty);
             }
         }
     }
+    best
 }
 
 /// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
@@ -494,6 +510,14 @@ impl PatternDef {
             }
         }
         self.covering_ranges(region).map(|(boxes, ranges)| self.offsets_in(region, &boxes, &ranges)).unwrap_or_default()
+    }
+
+    /// How many positions [`Self::offsets_reaching`] visits for the `painted` boxes at most, in
+    /// `region` and in a whole [period](Self::period). Boxes past the limit on positions visit none.
+    pub fn painted_positions(&self, region: Rect, painted: &[Rect]) -> usize {
+        let (w, h) = self.period();
+        let count = |region| self.ranges_reaching(region, painted).map_or(0, |(_, ranges)| position_count(&ranges));
+        usize::try_from(count(region) + count(Rect::new(0.0, 0.0, w, h))).unwrap_or(usize::MAX)
     }
 
     /// Returns the offsets with painted bounds when the region fits both limits.
@@ -8289,17 +8313,17 @@ mod tests {
         assert_eq!(def.offsets_reaching(region, &[a, b]), [Vec2::new(12000.0, 12000.0), Vec2::ZERO, Vec2::new(-12000.0, -12000.0)]);
     }
 
-    /// Each of nine distant places adds its repeats, with one box in each place and with five, which
-    /// are more boxes than are kept apart.
+    /// Distant places add their own repeats and none between them, also with more boxes than are kept
+    /// apart. The boxes of one place are joined first, even where one place alone has too many.
     #[test]
     fn distant_groups_of_painted_boxes_add_their_own_repeats() {
         let def = PatternDef::new("p", vec![sq(0.0, 0.0, 20.0)]);
         let region = Rect::new(1.0, 1.0, 9.0, 9.0);
-        for boxes_per_group in [1, 5] {
+        for (groups, boxes_per_group) in [(9, 1), (9, 5), (2, 40)] {
             let mut painted = Vec::new();
             let mut expected = vec![Vec2::ZERO];
-            for k in 1..=9 {
-                let y = 2400.0 * f64::from(k);
+            for k in 1..=groups {
+                let y = 12_000.0 * f64::from(k);
                 for i in 0..boxes_per_group {
                     let x = y + 20.0 * f64::from(i);
                     painted.push(Rect::new(x, y, x + 10.0, y + 10.0));
@@ -8307,13 +8331,16 @@ mod tests {
                 }
             }
             let offsets = def.offsets_reaching(region, &painted);
-            if boxes_per_group == 1 {
-                assert_eq!(offsets.len(), expected.len());
-            }
+            assert_eq!(offsets.len(), expected.len(), "{groups} groups of {boxes_per_group}");
             for offset in expected {
-                assert!(offsets.contains(&offset), "Missing {offset:?} with {boxes_per_group} boxes per group");
+                assert!(offsets.contains(&offset), "{offset:?} with {groups} groups of {boxes_per_group}");
             }
+            // The walk of each place is short, for the region and for the period.
+            let positions = def.painted_positions(region, &painted);
+            assert!((2 * offsets.len()..10_000).contains(&positions), "{positions} positions");
         }
+        // A box past the limit is not walked.
+        assert_eq!(def.painted_positions(region, &[Rect::new(0.0, 0.0, 1e6, 1e6)]), 0);
     }
 
     /// The positions that the ranges of three boxes share count once in the budget. A painted box

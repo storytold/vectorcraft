@@ -1347,23 +1347,16 @@ fn tiles_color_at(s: &mut Sampler, levels: &mut [Option<Document>], def: &vector
             .filter(outside)
             .collect()
     };
-    // Count the candidate positions for the box enclosing the tile and its art, and for each
-    // painted box separately. Cap the total at 250,000 positions and charge one unit per hundred.
-    // Painted boxes also require a whole-period check.
+    // Listing the tiles looks at every tile position near the point widened by the box around the
+    // tile and its art, at most 250,000. A hundred positions count as one unit, counted first. So do
+    // the positions of the painted boxes, near the point and in a whole period.
     let listed = own.map_or(def.tile, |b| def.tile.union(b));
     let (w, h) = (def.width(), def.height());
     let (sx, sy) = def.tile_type.steps(w, h);
-    let positions = |(width, height): (f64, f64)| {
-        let count = |b: Rect| {
-            let n = ((width + b.width() + 2.0 * w) / sx + 3.0) * ((height + b.height() + 2.0 * h) / sy + 3.0);
-            if n.is_finite() && n > 0.0 { n } else { 0.0 }
-        };
-        let total = count(listed) + painted.iter().copied().map(count).sum::<f64>();
-        total.min(250_000.0) as usize / 100
-    };
-    s.spend(positions((near.width(), near.height())))?;
+    let n = ((near.width() + listed.width() + 2.0 * w) / sx + 3.0) * ((near.height() + listed.height() + 2.0 * h) / sy + 3.0);
+    s.spend(if n.is_finite() && n > 0.0 { n.min(250_000.0) as usize / 100 } else { 0 })?;
     if !painted.is_empty() {
-        s.spend(positions(def.period()))?;
+        s.spend(def.painted_positions(near, &painted) / 100)?;
     }
     let offsets = def.offsets_reaching(near, &painted);
     // Each tile position is checked against each piece of art: a hundred checks count as one unit.
