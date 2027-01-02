@@ -20,11 +20,13 @@
 //! A search in a function that the loop calls is not found. The `repeat-scan-in-loop` rule
 //! ([`super::repeat_scan`]) finds a `contains` on a list of names.
 
+use std::collections::BTreeSet;
+
 use super::flow::{Span, arguments, block_expression, plain_let, receiver};
 use super::loops::{constant, goes_on, is_word, loops, shipped};
 use super::{
-    File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, matching, name_byte, norm, norm_words, skip_ws, statement_end,
-    statement_start, words,
+    File, Hit, Rule, calls_at, contains, enclosing_open, find_all, is_ident, let_binding, matching, name_byte, norm, norm_words, skip_ws,
+    statement_end, statement_start, words,
 };
 
 pub(super) const SEARCHES: &[&str] = &["any", "all", "find", "find_map", "position", "rposition"];
@@ -116,7 +118,7 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
         let reads = |at: usize| {
             let asked = &steps[at + list.len()..];
             let length = (at, at + list.len() + ".len()".len());
-            !asked.starts_with(".is_empty()") && (!asked.starts_with(".len()") || counts_turns(steps.as_bytes(), length))
+            !asked.starts_with(".is_empty()") && (!asked.starts_with(".len()") || counts_turns(steps.as_bytes(), length, &mut BTreeSet::new()))
         };
         let again = || words(steps.as_bytes(), list.as_bytes(), close + 1, steps.len()).into_iter().any(reads);
         let few = constant(count) && count.bytes().all(|c| is_ident(c) || c == b':') && !steps.contains(".chain(") && !again();
@@ -132,8 +134,8 @@ pub(super) fn searched(m: &[u8], at: usize) -> Option<String> {
 /// Whether the value `m[at..end]`, in a closure of the chain `m`, tells how often something is done: it is in the end of
 /// a range (`0..list.len()`), or in the argument of `take` or `repeat_n`. A `take` of the chain itself only leaves out
 /// entries, and the `min` of the value and a constant is a fixed number. A block gives on the value of its last expression,
-/// and a local of the block the one of its `let`.
-fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
+/// and a local of the block the one of its `let`. `followed` has the place of each `let` whose local was looked at.
+fn counts_turns(m: &[u8], (mut at, mut end): Span, followed: &mut BTreeSet<usize>) -> bool {
     while let Some(open) = enclosing_open(m, at).filter(|&open| matches!(m[open], b'(' | b'{')) {
         if has_fixed_limit(m, open, end) {
             return false;
@@ -156,7 +158,7 @@ fn counts_turns(m: &[u8], (mut at, mut end): Span) -> bool {
         } else if let Some(value) = value_of_block(m, (open, close), end) {
             value
         } else {
-            return local_counts_turns(m, (open, close), (at, end));
+            return local_counts_turns(m, (open, close), (at, end), followed);
         };
     }
     false
@@ -188,12 +190,14 @@ fn value_of_block(m: &[u8], (open, close): Span, end: usize) -> Option<Span> {
 
 /// Whether the value `m[at..end]` is the one that a `let` of the block `open..close` gives a local, and [`counts_turns`]
 /// holds for a use of that local.
-fn local_counts_turns(m: &[u8], (open, close): Span, (at, end): Span) -> bool {
+fn local_counts_turns(m: &[u8], (open, close): Span, (at, end): Span, followed: &mut BTreeSet<usize>) -> bool {
     let start = skip_ws(m, statement_start(m, open, at));
-    let local = is_word(m, start, b"let").then(|| plain_let(m, start)).flatten();
+    let local = is_word(m, start, b"let").then(|| plain_let(m, start)).flatten().filter(|_| followed.insert(start));
     local.is_some_and(|(name, _)| {
+        // A later `let` of the name has a value of its own.
+        let is_use = |at: &usize| let_binding(&m[open..], name.as_bytes(), at - open) == Some(start - open);
         let uses = words(m, name.as_bytes(), statement_end(m, end), close);
-        uses.into_iter().any(|at| counts_turns(m, (at, at + name.len())))
+        uses.into_iter().filter(is_use).any(|at| counts_turns(m, (at, at + name.len()), followed))
     })
 }
 
@@ -301,6 +305,7 @@ mod tests {
             "for i in items {\n    if !out.iter().take(8).filter(|o| { let n = out.len(); o.at < n }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).filter(|o| { for k in 0..9 { note(k, out.len()) } o.shown }).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(1).flat_map(|_| { let n = out.len().min(8); 0..n }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
+            "for i in items {\n    if !out.iter().take(1).flat_map(|_| { let n = out.len(); let n = n.min(8); 0..n }).any(|j| out[j].name == i.name) {\n        out.push(i);\n    }\n}",
             "for i in items {\n    if !out.iter().take(8).flat_map(|o| layout.iter()).any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
             // The list has a limit.
             "for i in items {\n    if out.len() < MAX_ITEMS && !out.iter().any(|o| o.name == i.name) {\n        out.push(i);\n    }\n}",
@@ -314,6 +319,20 @@ mod tests {
             "loop {\n    let name = next();\n    if !out.iter().any(|o| o.name == name) {\n        out.push(name);\n        return;\n    }\n}",
         ] {
             assert_eq!(in_reader(body), 0, "{body}");
+        }
+    }
+
+    /// Each local reads the one before it twice, so that following each use again doubles the work at each local.
+    #[test]
+    fn a_long_chain_of_locals_is_followed_once() {
+        let chain: Vec<String> = (1..64).map(|n| format!("let n{n} = n{0} + n{0};", n - 1)).collect();
+        for (last, count) in [("o.at < n63", 0), ("(0..n63).contains(&o.at)", 1)] {
+            let lets = chain.join(" ");
+            let body = format!(
+                "for i in items {{\n    if !out.iter().take(8).filter(|o| {{ let n0 = out.len(); {lets} {last} }}).any(|o| o.name == i.name) {{\n        \
+                 out.push(i);\n    }}\n}}"
+            );
+            assert_eq!(in_reader(&body), count, "{body}");
         }
     }
 

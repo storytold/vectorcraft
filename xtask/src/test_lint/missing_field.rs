@@ -846,13 +846,14 @@ mod tests {
         let named = "type Shape = Other; mod a { use crate::child::*; fn f() { Shape { w, h } } }";
         // A name of a module can come from an import.
         let declared = "use other::Shape;\nmod shape { struct Shape { w: u8, h: u8 } }\n";
-        let [plain, renamed, through_self, foreign, whole, outside] = [
+        let [plain, renamed, through_self, foreign, whole, outside, gated] = [
             "fn f() { use shape::*; Shape { w, h } }",
             "fn f() { use crate::shape::shape as own; use own::*; Shape { w, h } }",
             "use self::shape as own; fn f() { use self::own::*; Shape { w, h } }",
             "fn f() { use other::size as shape; use shape::*; Shape { w, h } }",
             "fn f() { use other::shape; use shape::*; Shape { w, h } }",
             "fn f() { use ::shape::*; Shape { w, h } }",
+            "#[cfg(unix)] use other::size as own; #[cfg(windows)] use self::shape as own; fn f() { use own::*; Shape { w, h } }",
         ]
         .map(|uses| format!("{declared}{uses}"));
         for (path, src, declared_in, module, count) in [
@@ -869,6 +870,7 @@ mod tests {
             (SHAPE, foreign.as_str(), SHAPE, "shape", 0),
             (SHAPE, whole.as_str(), SHAPE, "shape", 0),
             (SHAPE, outside.as_str(), SHAPE, "shape", 0),
+            (SHAPE, gated.as_str(), SHAPE, "shape", 0),
             (SHAPE, own, SHAPE, "", 1),
             (SHAPE, own, SHAPE, "inner", 0),
             (USES, other, there, "", 1),
