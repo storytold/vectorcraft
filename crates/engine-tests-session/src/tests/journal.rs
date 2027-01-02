@@ -1445,8 +1445,12 @@ fn a_recorded_paper_that_does_not_read_is_refused_outside_a_replay() {
         json!("a4"),
         json!([595, 842]),
         json!({"media": "a4", "width": "595", "height": 842.0}),
-        json!({"media": "a4", "width": null}),
-        json!({"media": "no such paper"}),
+        json!({"media": "a4", "width": null, "height": 842.0}),
+        json!({"media": "no such paper", "width": 595.0, "height": 842.0}),
+        // One without all three keys would take the others from the paper that the replay has.
+        json!({"media": "a4", "width": 595.0}),
+        json!({"width": -1.0}),
+        json!({}),
         json!({"media": "custom", "width": -1.0, "height": 842.0}),
     ];
     for (id, step) in [("print.setup", json!({})), ("print.tiling.set", json!({"reset": true}))] {

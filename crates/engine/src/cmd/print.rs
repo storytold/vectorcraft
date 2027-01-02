@@ -102,11 +102,12 @@ pub(super) fn starting_paper(s: &Session, p: &Value, start: &mut Value) -> Value
 }
 
 /// Refuses a [`STARTING_PAPER`] in `p`, given to command `cmd` outside a replay, that is no paper a step can start
-/// on. The journal entry of a step that saves nothing keeps the given one, and a replay reads it.
+/// on or that lacks one of [`PAPER`]'s keys. The journal entry of a step that saves nothing keeps the given one, and
+/// a replay reads it.
 pub(super) fn check_recorded_paper(cmd: &str, s: &Session, p: &Value) -> Result<()> {
     let reads = match p.get(STARTING_PAPER) {
         None | Some(Value::Null) => true,
-        Some(Value::Object(paper)) => with_paper(&s.default_print_settings(), paper).is_some(),
+        Some(Value::Object(paper)) => PAPER.iter().all(|k| paper.contains_key(*k)) && with_paper(&s.default_print_settings(), paper).is_some(),
         Some(_) => false,
     };
     if reads || s.replaying() {
