@@ -13,6 +13,7 @@ use craft_pathops as po;
 use craft_pathops::BoolOp;
 use kurbo::CubicBez;
 use serde_json::{Value, json};
+use vectorcraft_doc::rounding::same_point;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use super::draw2::{
@@ -69,8 +70,8 @@ const AXIS_TOL: f64 = 1e-3;
 /// Contours no wider than this on average are left by rounding, not by the cut.
 const SLIVER_WIDTH: f64 = 1e-5;
 
-/// An object stays as it is when the cut gives its own outline back with no point further off than this. The booleans
-/// move the points of a shape that is cut again by less, a small part of their accuracy ([`po::DEFAULT_PRECISION`]).
+/// Closed outlines whose points differ by at most this distance count as the same. The difference is below the
+/// resolution of the boolean operations ([`po::DEFAULT_PRECISION`]).
 const SAME_OUTLINE: f64 = 1e-4;
 
 /// A straight line through `p` along the unit vector `d`.
@@ -226,21 +227,21 @@ fn run_cut(
     apply(s, label, plan)
 }
 
-/// Whether `a` and `b` have the same contours, with every point within [`SAME_OUTLINE`]. Each contour of `a` is looked for
-/// among the next 64 of `b`, so contours in a very different order count as changed.
+/// Whether `a` and `b` have the same contours. Closed paths use [`SAME_OUTLINE`], and open paths allow only rounding
+/// differences. Each contour of `a` is compared with the next 64 unmatched contours of `b`.
 fn same_outline(a: &PathData, b: &PathData) -> bool {
+    let near: fn(Point, Point) -> bool = if a.is_closed() { |p, q| p.distance(q) <= SAME_OUTLINE } else { same_point };
     let mut left: VecDeque<&SubPath> = b.subpaths.iter().collect();
     a.subpaths.len() == left.len()
         && a.subpaths.iter().all(|sp| {
-            let found = left.iter().take(64).position(|other| same_contour(sp, other));
+            let found = left.iter().take(64).position(|other| same_contour(sp, other, near));
             found.and_then(|k| left.remove(k)).is_some()
         })
 }
 
-/// Whether two contours are the same, with every point within [`SAME_OUTLINE`]. Closed ones may start at different
-/// anchors and run in opposite directions.
-fn same_contour(a: &SubPath, b: &SubPath) -> bool {
-    let near = |p: Point, q: Point| p.distance(q) <= SAME_OUTLINE;
+/// Whether the anchors and segment handles of two contours match according to `near`. Closed contours may start at
+/// different anchors and run in opposite directions.
+fn same_contour(a: &SubPath, b: &SubPath, near: fn(Point, Point) -> bool) -> bool {
     let n = a.anchors.len();
     if !(a.closed && b.closed) || n == 0 || n != b.anchors.len() {
         return same_segments(a, b, &near);
@@ -512,20 +513,25 @@ fn with_reflection(a: &Anchor, axis: &Axis, m: Affine, reach: f64) -> (Anchor, A
     (here, Anchor::with_handles(p, across(here.h_in), across(here.h_out)))
 }
 
-/// An open run and its reflection, joined where its ends touch the axis (closed when both do);
-/// the two apart when neither does. A run that lies on the axis is its own reflection.
+/// Returns an open run and its reflection, joining ends within [`AXIS_TOL`] of the axis. If the whole run is within
+/// that tolerance, it stays separate from its reflection to preserve its width. A run on the axis within rounding
+/// is its own reflection and is returned alone.
 fn mirror_open(sp: &SubPath, axis: &Axis, m: Affine) -> Vec<SubPath> {
     let near = |q: Point| axis.side(q).abs() <= AXIS_TOL;
-    let handles_near = |i: usize| {
-        let c = sp.segment(i);
-        near(c.p1) && near(c.p2)
+    let on_axis = |q| !axis.behind(q, 1.0) && !axis.behind(q, -1.0);
+    let all_points = |test: &dyn Fn(Point) -> bool| {
+        sp.anchors.iter().all(|a| test(a.p))
+            && (0..sp.segment_count()).all(|i| {
+                let c = sp.segment(i);
+                test(c.p1) && test(c.p2)
+            })
     };
-    if sp.anchors.iter().all(|a| near(a.p)) && (0..sp.segment_count()).all(handles_near) {
+    if all_points(&on_axis) {
         return vec![sp.clone()];
     }
     let on = |a: Option<&Anchor>| a.is_some_and(|a| near(a.p));
     let (start_on, end_on) = (on(sp.anchors.first()), on(sp.anchors.last()));
-    if sp.closed || sp.anchors.len() < 2 || !(start_on || end_on) {
+    if sp.closed || sp.anchors.len() < 2 || !(start_on || end_on) || all_points(&near) {
         return vec![sp.clone(), SubPath::new(sp.anchors.iter().map(|a| a.transform(m)).collect(), sp.closed)];
     }
     // The run ends on the axis; the reflection comes back from there.

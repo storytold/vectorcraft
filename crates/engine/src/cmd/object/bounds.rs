@@ -1693,21 +1693,28 @@ fn nearer_sample(
 /// The `width` and `height` `object.setBounds` asks for a box now `b`: the one not given stays, or
 /// with `proportional` follows the one given. A side with no length beyond rounding, such as the height
 /// of a level line, gives no proportion to follow. A side longer than [`FLAT`] that has the length given,
-/// within [`size_tolerance`], gets its exact length, so the size it already has scales nothing. With
-/// `proportional` the tolerance is that of the side given, whose change scales a longer side by more.
+/// within [`size_tolerance`], gets its exact length. With `proportional`, the box keeps its exact size
+/// only when both changes are within their own side's tolerance.
 /// A size of 0 or below is always the one given: it flattens the side or turns it over.
 fn wanted_size(p: &Value, b: Rect) -> [f64; 2] {
     let (w, h) = (f64_or(p, "width", b.width()), f64_or(p, "height", b.height()));
     let or_now =
         |size: f64, now: f64, longest: f64| if size > 0.0 && now > FLAT && (size - now).abs() <= size_tolerance(longest) { now } else { size };
     if bool_or(p, "proportional", false) {
-        if given(p, "width") && b.width() > 1e-9 {
-            let w = or_now(w, b.width(), w);
-            return [w, b.height() * (w / b.width())];
+        let proportional = |size: f64, now: f64, other: f64| {
+            let scaled = other * (size / now);
+            if size > 0.0 && (size - now).abs() <= size_tolerance(now) && (scaled - other).abs() <= size_tolerance(other) {
+                [now, other]
+            } else {
+                [size, scaled]
+            }
+        };
+        if given(p, "width") && b.width() > FLAT {
+            return proportional(w, b.width(), b.height());
         }
-        if given(p, "height") && b.height() > 1e-9 {
-            let h = or_now(h, b.height(), h);
-            return [b.width() * (h / b.height()), h];
+        if given(p, "height") && b.height() > FLAT {
+            let [h, w] = proportional(h, b.height(), b.width());
+            return [w, h];
         }
     }
     let longest = w.abs().max(h.abs());
@@ -1996,7 +2003,12 @@ mod tests {
         // flat side.
         let (thin, thinner) = (Rect::new(0.0, 0.0, 1e6, 0.015625), Rect::new(0.0, 0.0, 1e5, 4e-5));
         let flat = Rect::new(0.0, 0.0, 1e4, 0.0);
+        let (upright, level) = (Rect::new(0.0, 0.0, 0.01, 1e6), Rect::new(0.0, 0.0, 1e6, 0.01));
+        let grown = 1e6 * (0.010000001 / 0.01);
         for (b, p, want) in [
+            (upright, json!({"width": 0.010000001, "proportional": true}), [0.010000001, grown]),
+            (level, json!({"height": 0.010000001, "proportional": true}), [grown, 0.010000001]),
+            (upright, json!({"width": 0.0100000000001, "proportional": true}), [0.01, 1e6]),
             (thin, json!({"height": 0.016}), [1e6, 0.016]),
             (thin, json!({"height": 0.0156402587890625, "proportional": true}), [1_000_976.5625, 0.0156402587890625]),
             (thinner, json!({"height": 0}), [1e5, 0.0]),

@@ -477,6 +477,50 @@ fn a_cut_made_again_changes_nothing() {
     }
 }
 
+#[test]
+fn rect_cut_trims_a_short_open_path_to_the_edge() {
+    let mut s = session();
+    let id = unfilled(&mut s, "path.create", &json!({"d": "M10 20L10.00008 20"}));
+    let params = json!({"rect": [10.00005, 0, 50, 50]});
+    let before = undo_depth(&s);
+    s.execute("path.rectCut", &params).unwrap();
+    let outline = geometry(&s, id);
+    let anchors = &outline.0.subpaths[0].anchors;
+    assert_eq!(anchors.len(), 2);
+    assert!((anchors[0].p.x - 10.00005).abs() <= 2e-9, "{:?}", anchors[0].p);
+    assert_eq!(anchors[1].p.x, 10.00008);
+    assert_eq!(undo_depth(&s), before + 1);
+    let st = s.doc().unwrap();
+    let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+    s.execute("path.rectCut", &params).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&cut));
+    assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
+}
+
+#[test]
+fn mirror_cut_keeps_an_open_path_near_the_axis_apart_from_its_reflection() {
+    let mut s = session();
+    let id = unfilled(&mut s, "path.create", &json!({"d": "M49.9995 20L49.9995 200"}));
+    let params = json!({"axis": "vertical", "from": [50, 0], "keep": "left"});
+    let before = undo_depth(&s);
+    s.execute("path.mirrorCut", &params).unwrap();
+    let (outline, _) = geometry(&s, id);
+    assert_eq!(outline.subpaths.len(), 2);
+    for (sp, x) in outline.subpaths.iter().zip([49.9995, 50.0005]) {
+        assert!(!sp.closed);
+        assert_eq!(sp.anchors.len(), 2);
+        assert!(sp.anchors.iter().all(|a| (a.p.x - x).abs() <= 1e-9));
+    }
+    assert_eq!(undo_depth(&s), before + 1);
+    let st = s.doc().unwrap();
+    let (cut, selected, count) = (st.doc.clone(), st.selection.objects.clone(), steps(&s));
+    s.execute("path.mirrorCut", &params).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.same_content(&cut));
+    assert_eq!((&st.selection.objects, steps(&s)), (&selected, count));
+}
+
 /// A path that lies on the cutting line is not split by it, and one on the axis is its own reflection.
 #[test]
 fn a_path_on_the_line_of_the_cut_stays_as_it_is() {

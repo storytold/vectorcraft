@@ -12,7 +12,7 @@
 //! It leaves out:
 //!
 //! - controls that give one value for each click ([`PICKS`]), also when a local holds one;
-//! - code that looks for the end of the edit ([`ENDS`]);
+//! - code that waits for the end of the edit ([`ENDS`]);
 //! - commands that set a preference or an option of a tool ([`OPTIONS`]), which record no undo step.
 //!
 //! It does not find a field that is bound to a local (`Bind::bound`), code that goes through the events itself
@@ -222,11 +222,16 @@ impl Code<'_> {
             None if refuses() => close,
             None => end,
         };
-        if !self.looks_at_end((first, to)) {
-            let calls = calls.into_iter().chain(self.calls_in((value.1, to))).collect();
-            if let Some(id) = self.command_of(calls) {
-                return Next::Command(id);
-            }
+        let mut calls = if self.looks_at_end((condition.unwrap_or(first), to)) == Some(true) {
+            vec![]
+        } else {
+            calls.into_iter().chain(self.calls_in((value.1, to))).collect()
+        };
+        if let Some(alternative) = body.and_then(|(_, close)| self.else_body(close)) {
+            calls.extend(self.calls_in(alternative));
+        }
+        if let Some(id) = self.command_of(calls) {
+            return Next::Command(id);
         }
         let Some(own) = last("let") else { return Next::Values(self.passed_on(open, (start, end))) };
         let pattern = own + "let".len();
@@ -275,20 +280,94 @@ impl Code<'_> {
         own_names.map(|(at, name)| (at, at + name.len())).collect()
     }
 
-    /// Whether the code at `at` is in a block whose head looks for the end of the edit.
+    /// Whether the code at `at` is in the branch that waits for the edit to end, or follows a guard that returns early.
     fn waits(&self, at: usize) -> bool {
         let m = &self.m;
         let in_function = |open: &usize| !self.all.iter().any(|c| c.scope.is_none() && c.body.0 == *open);
-        let mut around = std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(in_function);
-        around.any(|open| {
-            let from = enclosing_open(m, open).map_or(0, |outer| outer + 1);
-            m[open] == b'{' && self.looks_at_end((statement(m, from, open).0, open))
+        for open in std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).filter(|&open| m[open] == b'{') {
+            if self.follows_end_guard(open, at) {
+                return true;
+            }
+            if !in_function(&open) {
+                break;
+            }
+            let (head, alternative) = self.branch_head(open);
+            if self.looks_at_end(head) == Some(!alternative) && (!alternative || is_word(m, first_word(m, head.0), b"if")) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The head of the block, or the head of its condition and `true` for an `else` block.
+    fn branch_head(&self, open: usize) -> (Span, bool) {
+        let m = &self.m;
+        let before = m[..open].trim_ascii_end();
+        let outer = enclosing_open(m, open);
+        let from = outer.map_or(0, |outer| outer + 1);
+        let head = |end| {
+            let start = statement(m, from, end).0;
+            outer.and_then(|outer| self.own_words("if", (start, end), outer).pop()).unwrap_or(start)
+        };
+        if ends_with_word(before, "else") {
+            let before_else = before[..before.len() - "else".len()].trim_ascii_end();
+            if before_else.ends_with(b"}")
+                && let Some(then) = enclosing_open(m, before_else.len() - 1)
+            {
+                return ((head(then), then), true);
+            }
+            return ((head(open), before_else.len()), true);
+        }
+        ((head(open), open), false)
+    }
+
+    /// The code inside the `else` block that follows the closing brace at `close`.
+    fn else_body(&self, close: usize) -> Option<Span> {
+        let m = &self.m;
+        let after = skip_ws(m, close + 1);
+        let open = skip_ws(m, after + "else".len());
+        if is_word(m, after, b"else") && m.get(open) == Some(&b'{') { Some((open + 1, matching(m, open)?)) } else { None }
+    }
+
+    /// Whether an earlier guard in this block returns before the edit ends.
+    fn follows_end_guard(&self, block: usize, at: usize) -> bool {
+        let m = &self.m;
+        words(m, b"return", block + 1, at).into_iter().any(|ret| {
+            let Some(open) = enclosing_open(m, ret) else { return false };
+            if m[open] != b'{' || enclosing_open(m, open) != Some(block) || first_word(m, open + 1) != ret {
+                return false;
+            }
+            let Some(close) = matching(m, open).filter(|&close| close < at) else { return false };
+            let (head, alternative) = self.branch_head(open);
+            let first = first_word(m, head.0);
+            if alternative && is_word(m, first, b"let") {
+                return is_word(m, skip_ws(m, first + "let".len()), b"Some") && self.looks_at_end(head) == Some(true);
+            }
+            is_word(m, first, b"if") && !is_word(m, skip_ws(m, close + 1), b"else") && self.looks_at_end(head) == Some(alternative)
         })
     }
 
-    /// Whether the code names something that tells where an edit ends.
-    fn looks_at_end(&self, (from, to): Span) -> bool {
-        ENDS.iter().any(|name| !words(&self.m, name.as_bytes(), from, to).is_empty())
+    /// Whether the code tests for the end of the edit (`true`) or its absence (`false`).
+    fn looks_at_end(&self, (from, to): Span) -> Option<bool> {
+        let m = &self.m;
+        let (at, name) =
+            ENDS.into_iter().flat_map(|name| words(m, name.as_bytes(), from, to).into_iter().map(move |at| (at, name))).min_by_key(|x| x.0)?;
+        let (start, _) = receiver(m, at);
+        let after = skip_ws(m, at + name.len());
+        let after = if m.get(after) == Some(&b'(') { matching(m, after).map_or(after, |close| close + 1) } else { after };
+        let suffix = m.get(after..to).unwrap_or_default().trim_ascii_start();
+        let negated = m[from..start.max(from)].trim_ascii_end().ends_with(b"!") || self.in_negation(at, from);
+        Some(!(negated ^ (suffix.starts_with(b".is_none()") || suffix.starts_with(b"!="))))
+    }
+
+    /// Whether the name is inside a negated group or macro call.
+    fn in_negation(&self, at: usize, from: usize) -> bool {
+        let m = &self.m;
+        std::iter::successors(enclosing_open(m, at), |&open| enclosing_open(m, open)).take_while(|&open| open >= from).any(|open| {
+            let before = m[from..open].trim_ascii_end();
+            let Some(prefix) = before.strip_suffix(b"!") else { return false };
+            name_before(prefix).is_none_or(|name| prefix[..name].trim_ascii_end().ends_with(b"!"))
+        })
     }
 
     /// The calls in the span, without the ones in the arguments of a function that applies an edit as a gesture.
@@ -305,6 +384,9 @@ impl Code<'_> {
         let mut seen = HashSet::new();
         let mut calls = VecDeque::from(calls);
         while let Some((at, name, method)) = calls.pop_front() {
+            if self.waits(at) {
+                continue;
+            }
             let id = self.command(at, &name);
             if id.is_some() {
                 return id;
@@ -314,7 +396,7 @@ impl Code<'_> {
             }
             for own in called(self.file, &self.all, &name, at) {
                 let body = self.all[own].body;
-                if seen.insert(own) && !self.looks_at_end(body) {
+                if seen.insert(own) {
                     calls.extend(self.calls_in(body));
                 }
             }
@@ -414,6 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn the_branch_that_runs_before_the_end_of_the_edit_is_reported() {
+        for code in [
+            "let edit = field.show(ui).edit; if !edit.ended() { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.events.committed().is_none() && let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if edit.phase() != Some(GesturePhase::Commit) { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.ended() {} else if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if edit.events.committed().is_some() {} else { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.events.committed().is_some() && edit.value().is_none() {} else { RUN; }",
+            "let edit = field.show(ui).edit; if edit.ended() { return; } if let Some(v) = edit.value() { RUN; }",
+        ] {
+            assert_reported(code);
+        }
+    }
+
+    #[test]
     fn a_value_is_followed_through_the_functions_and_closures_of_the_file() {
         for code in [
             "let read = |ui: &mut Ui| field.show(ui).value();\n    if let Some(v) = read(ui) { RUN; }",
@@ -442,6 +539,14 @@ mod tests {
             "let edit = field.show(ui).edit;\n    if edit.events.committed().is_some() && let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit;\n    if edit.events.ended().is_some() {\n        if let Some(v) = edit.value() { RUN; }\n    }",
             "let edit = field.show(ui).edit;\n    let Some(v) = edit.value() else { return };\n    if edit.events.committed().is_some() { RUN; }",
+            "let edit = field.show(ui).edit; if !edit.ended() {} else { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.events.committed().is_none() {} else { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if edit.phase() != Some(GesturePhase::Commit) {} else { if let Some(v) = edit.value() { RUN; } }",
+            "let edit = field.show(ui).edit; if !edit.ended() { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if edit.events.committed().is_none() { return; } if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; if !matches!(edit.phase(), Some(GesturePhase::Commit) | None) { return; }\n    \
+             if let Some(v) = edit.value() { RUN; }",
+            "let edit = field.show(ui).edit; let Some(x) = edit.committed() else { return }; if let Some(v) = edit.value() { RUN; }",
             "let edit = field.show(ui).edit;\n    if let Some(v) = edit.value() { set(app, v, edit.events.committed().is_some()); }\n}\n\n\
              fn set(app: &mut App, v: f64, done: bool) {\n    if done { RUN; }",
             // These commands record no undo step.

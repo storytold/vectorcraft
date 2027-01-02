@@ -73,7 +73,7 @@ struct Entry<'a> {
 /// The params objects that the params text of `spec` describes for a command that works on the objects `ids`: an empty
 /// one, one with the values that the command needs, and that one with each other value in turn. A choice gives an object
 /// for each of its words, and a switch gives one for on and one for off. A key about which the text says nothing gets a
-/// number, on and off. Keys that name a file or a folder are left out.
+/// number, on and off. Each alternative params object gets its own examples. Keys that name a file or a folder are left out.
 pub fn described_params(spec: &CommandSpec, ids: &[u64]) -> Vec<Value> {
     let files: Vec<&str> = location_keys(spec).into_iter().map(|(key, _)| key).collect();
     described(spec.params, &files, ids)
@@ -81,7 +81,20 @@ pub fn described_params(spec: &CommandSpec, ids: &[u64]) -> Vec<Value> {
 
 /// [`described_params`] of the params text `doc`, without the keys `files`.
 fn described(doc: &str, files: &[&str], ids: &[u64]) -> Vec<Value> {
-    let body = object_body(doc).map_or("", |(body, _)| body);
+    let mut rest = doc;
+    let mut out = vec![json!({})];
+    while let Ok((body, after)) = object_body(rest) {
+        described_object(body, files, ids, &mut out);
+        let Some(next) = after.trim_start().strip_prefix("or ") else { break };
+        rest = next.trim_start();
+    }
+    let mut seen = HashSet::new();
+    out.retain(|params| seen.insert(params.to_string()));
+    out
+}
+
+/// Adds the required values and the variants of one params object to `out`.
+fn described_object(body: &str, files: &[&str], ids: &[u64], out: &mut Vec<Value>) {
     let entries: Vec<Entry<'_>> = split_top(body, ',').into_iter().filter_map(entry).filter(|entry| !files.contains(&entry.key)).collect();
     let mut needed = Map::new();
     for entry in entries.iter().filter(|entry| !entry.optional) {
@@ -89,7 +102,7 @@ fn described(doc: &str, files: &[&str], ids: &[u64]) -> Vec<Value> {
             needed.insert(entry.key.to_string(), value);
         }
     }
-    let mut out = vec![json!({}), Value::Object(needed.clone())];
+    out.push(Value::Object(needed.clone()));
     for entry in &entries {
         for value in values(entry, ids) {
             let mut params = needed.clone();
@@ -97,9 +110,6 @@ fn described(doc: &str, files: &[&str], ids: &[u64]) -> Vec<Value> {
             out.push(Value::Object(params));
         }
     }
-    let mut seen = HashSet::new();
-    out.retain(|params| seen.insert(params.to_string()));
-    out
 }
 
 /// The value that `text` describes, or `None` for the keys of another command (`…settings as file.new`).
@@ -123,9 +133,9 @@ fn values(entry: &Entry<'_>, ids: &[u64]) -> Vec<Value> {
         ("ids", _) => vec![json!(ids)],
         ("id", _) => vec![json!(ids.first())],
         (_, "bool" | "true" | "false") => vec![json!(true), json!(false)],
+        _ if text.starts_with("[x") => vec![point_or_rect(key, text)],
         _ if !words.is_empty() => words,
         _ if text.starts_with("[[") => vec![corners],
-        _ if text.starts_with("[x") => vec![point],
         _ if text.starts_with("[id") || text.starts_with("[object") => vec![json!(ids)],
         _ if text.starts_with(['[', '{']) => vec![],
         (_, "id" | "object") => vec![json!(ids.first())],
@@ -137,6 +147,18 @@ fn values(entry: &Entry<'_>, ids: &[u64]) -> Vec<Value> {
         _ if WORD_KEYS.contains(&key) || matches!(word, "string" | "name" | "text") => vec![json!("Word")],
         ("points", _) => vec![corners],
         _ => vec![json!(40), json!(true), json!(false)],
+    }
+}
+
+/// A point or rectangle whose coordinates cross the shapes in the small document used to run commands twice.
+fn point_or_rect(key: &str, text: &str) -> Value {
+    let coordinates = text.split(']').next().unwrap_or_default();
+    if coordinates.split(',').count() == 4 {
+        json!([60, 60, 130, 85])
+    } else if matches!(key, "to" | "end") {
+        json!([190, 145])
+    } else {
+        json!([60, 60])
     }
 }
 
@@ -211,6 +233,14 @@ mod tests {
         ];
         assert_eq!(described(doc, &["path"], &[2, 3]), expected);
         assert_eq!(described("no parameters", &[], &[2, 3]), [json!({})]);
+        assert_eq!(
+            described("{rect: [x, y, width, height]} or {from: [x,y], to: [x,y]} → {ids}", &[], &[]),
+            [json!({}), json!({"rect": [60, 60, 130, 85]}), json!({"from": [60, 60], "to": [190, 145]})],
+        );
+        assert_eq!(
+            described("{start: [x, y], end: [x, y]} or {rect: [x, y, w, h] | trim}", &[], &[]),
+            [json!({}), json!({"start": [60, 60], "end": [190, 145]}), json!({"rect": [60, 60, 130, 85]})],
+        );
     }
 
     /// A number lies in the first range that its text names.

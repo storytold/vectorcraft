@@ -137,36 +137,43 @@ fn runs_again_on(spec: &CommandSpec, picked: &[usize], faults: &mut Vec<String>)
 
 /// Runs the commands that `family` takes, each with the three shapes of the small document selected. One that edits and
 /// has changed nothing there runs with the text selected as well, and then with the open path. At least `least` of the
-/// commands have to change the document, so that they run again.
-fn check_commands(least: usize, family: impl Fn(&str) -> bool) {
+/// commands have to change the document, so that they run again. Every command in `required` has to do so.
+fn check_commands(least: usize, required: &[&str], family: impl Fn(&str) -> bool) {
     let left_out = |id: &str| LEFT_OUT.iter().any(|(_, starts)| starts.iter().any(|start| id.starts_with(start)));
     let (mut again, mut faults) = (0, vec![]);
+    let mut missing = required.to_vec();
     for spec in command_specs().iter().filter(|spec| family(spec.id) && !left_out(spec.id)) {
         let selections: &[&[usize]] = if spec.journal { &[&[0, 1, 2], &[3], &[4]] } else { &[&[0, 1, 2]] };
-        again += usize::from(selections.iter().any(|picked| runs_again_on(spec, picked, &mut faults)));
+        if selections.iter().any(|picked| runs_again_on(spec, picked, &mut faults)) {
+            again += 1;
+            missing.retain(|id| *id != spec.id);
+        }
     }
+    faults.extend(missing.into_iter().map(|id| format!("{id} did not change the document and was not run again")));
     assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
     assert!(again >= least, "only {again} commands changed the document");
 }
 
 #[test]
 fn add_on_commands_run_again_record_only_changes() {
-    check_commands(50, |id| id.starts_with("addon."));
+    check_commands(50, &[], |id| id.starts_with("addon."));
 }
 
 #[test]
 fn object_commands_run_again_record_only_changes() {
-    check_commands(60, |id| id.starts_with("object."));
+    check_commands(60, &[], |id| id.starts_with("object."));
 }
 
 #[test]
 fn text_commands_run_again_record_only_changes() {
-    check_commands(19, |id| id.starts_with("text.") || id.starts_with("type."));
+    check_commands(19, &[], |id| id.starts_with("text.") || id.starts_with("type."));
 }
 
 #[test]
 fn other_commands_run_again_record_only_changes() {
-    check_commands(115, |id| !["addon.", "object.", "text.", "type."].iter().any(|start| id.starts_with(start)));
+    check_commands(115, &["path.lineCut", "path.rectCut", "path.mirrorCut"], |id| {
+        !["addon.", "object.", "text.", "type."].iter().any(|start| id.starts_with(start))
+    });
 }
 
 /// Each entry of the two lists names a command of the app.

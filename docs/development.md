@@ -1134,7 +1134,7 @@ A number field gives a value for each digit that is typed, each step of a drag a
 The lint fails on a hit of `unscoped-field`, which reads the code of `crates/ui-egui` that ships, without its dialogs. It follows each value that `landed()` or `value()` reads from an edit through the locals, the functions and the closures of the file. It reports the read when the value, or a condition on it, leads to a `run`, an `execute` or an `invoke` with the ID of a command. It does not report:
 
 - a control that gives one value for each click, such as a `Checkbox`;
-- code that looks for the end of the edit with `committed()`, `ended()` or `phase()`;
+- code that runs only once the edit ends, as indicated by `committed()`, `ended()` or `phase()`, including code after a guard that returns early while the edit is still in progress;
 - a command whose ID begins with `tool.`, `prefs.` or `magicWand.`, which records no undo step.
 
 It does not find a field that is bound to a local with `Bind::bound`, a value that goes on through a name in an arm of a `match` or that is kept in a struct or a list, a command that a method or another file runs, or an ID that is not written in its call. When the command records no undo step, write `// test-lint: allow unscoped-field <reason>` above the statement that reads the value.
