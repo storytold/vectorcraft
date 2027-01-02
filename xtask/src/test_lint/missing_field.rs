@@ -417,9 +417,9 @@ fn imports_of(path: &str, m: &[u8]) -> Vec<(usize, String)> {
 }
 
 /// The modules that lead to the file `path`, after the name of its crate as other crates write it. A file outside `src`
-/// is a crate of its own.
+/// or in `src/bin` is a crate of its own.
 fn modules_of(path: &str) -> Vec<String> {
-    let Some((folder, file)) = path.split_once("/src/") else { return vec![path.to_owned()] };
+    let Some((folder, file)) = path.split_once("/src/").filter(|(_, file)| !file.starts_with("bin/")) else { return vec![path.to_owned()] };
     let file = file.strip_suffix(".rs").unwrap_or(file);
     let file = file.strip_suffix("/mod").unwrap_or(file);
     let modules = file.split('/').filter(|_| !matches!(file, "lib" | "main")).map(str::to_owned);
@@ -793,6 +793,7 @@ mod tests {
         let own = "struct Shape { w: u8, h: u8 }\nmod tests { type Shape = Other; fn f() { use super::*; Shape { w, h } } }";
         let other = "type Shape = Other; fn f() { use vectorcraft_text_import::shape::*; Shape { w, h } }";
         let root = "type Shape = Other; fn f() { use crate::*; Shape { w, h } }";
+        let program = "struct Shape { w: u8, h: u8 }\nmod tests { type Shape = Other; fn f() { use crate::*; Shape { w, h } } }";
         let inner = "type Shape = Other; fn f() { use vectorcraft_text_import::shape::inner::*; Shape { w, h } }";
         let there = "crates/text-import/src/shape.rs";
         for (path, src, declared_in, module, count) in [
@@ -806,6 +807,7 @@ mod tests {
             (USES, inner, there, "inner", 1),
             (USES, root, "crates/b/src/lib.rs", "", 1),
             (USES, root, "crates/a/src/lib.rs", "", 0),
+            ("apps/b/src/bin/view.rs", program, "apps/b/src/bin/view.rs", "", 1),
         ] {
             let mut modules = modules_of(declared_in);
             modules.extend((!module.is_empty()).then(|| module.to_owned()));
