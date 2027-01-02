@@ -32,11 +32,13 @@ type Xf = Option<Arc<Transform>>;
 /// itself. Matrix profiles convert through sampled curves, unless theirs are sampled finer. Tables
 /// are evaluated exactly: a lookup table over the whole transform gives neighbouring shadows the
 /// same result next to a linear-light connection space, and is off by several 8-bit steps where a
-/// channel is near 0. `None` when either profile has no table for `intent`, where craft-cms would use the
-/// perceptual one.
+/// channel is near 0. An RGB or gray `src` without a table for `intent` converts with its perceptual
+/// one, or without that with its colorants and curves, in the order of ICC.1:2022, 8.10.2. `None` when
+/// `dst` or a CMYK `src` has no table for `intent`, where craft-cms would use the perceptual one too.
 fn transform(src: &Profile, dst: &Profile, intent: Intent) -> Xf {
     let intent = cms_intent(intent);
-    if !src.supports_intent(intent, true) || !dst.supports_intent(intent, false) {
+    let readable = src.color_space != ColorSpace::Cmyk || src.supports_intent(intent, true);
+    if !readable || !dst.supports_intent(intent, false) {
         return None;
     }
     let options = TransformOptions { intent, bpc: false, precise_float: false };
@@ -77,7 +79,10 @@ impl Drop for CatalogLifetime {
     }
 }
 
-/// A parsed ICC profile plus lazily-built transforms to/from sRGB.
+/// A parsed ICC profile plus lazily-built transforms to/from sRGB. A conversion from an RGB or gray
+/// profile that has tables, but none for the intent asked for, uses its perceptual table, or without
+/// one its colorants and curves. One from a CMYK profile, or into any profile, gives `None` when that
+/// profile has no table for the intent.
 pub struct IccProfile {
     pub name: String,
     /// Unique to this instance: never reused, unlike its name or address.
@@ -885,9 +890,12 @@ impl IccProfile {
             && (1..8).all(|bits| mix(&matrix, bits).iter().zip(mix(&own, bits)).all(|(a, b)| (a - b).abs() < 0.5 / 255.0))
     }
 
-    /// Whether transforms can be built for this profile (checked at registration).
+    /// Whether colors convert out of this profile and into it with the relative colorimetric intent,
+    /// with no perceptual table in place of a colorimetric one (checked at registration).
     pub fn usable(&self) -> bool {
-        self.to_xf(Intent::RelativeColorimetric).is_some() && self.inverse_xf(Intent::RelativeColorimetric).is_some()
+        self.profile.supports_intent(cms_intent(Intent::RelativeColorimetric), true)
+            && self.to_xf(Intent::RelativeColorimetric).is_some()
+            && self.inverse_xf(Intent::RelativeColorimetric).is_some()
     }
 
     /// Whether it is an input, display, output or color space profile. Device link, abstract and

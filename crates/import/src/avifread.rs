@@ -78,7 +78,7 @@ mod decoder {
     use std::collections::BTreeSet;
 
     use craft_image_codecs::{ChannelLayout, Cicp, CodecError, DecodeOptions, Format, Image, Limits, SampleType};
-    use vectorcraft_color::cms::{IccProfile, Intent, ProfileKind};
+    use vectorcraft_color::cms::Intent;
 
     use super::super::avifbox::Container;
     use super::super::jp2read::boxes;
@@ -207,15 +207,8 @@ mod decoder {
         // A grid without color information of its own has its tiles'.
         let tile = parts.tile.filter(|_| container.properties(container.primary, b"colr").next().is_none());
         let icc = image.icc.as_deref().or_else(|| container.icc(tile?));
-        let profile = icc.filter(|_| stored).and_then(|icc| IccProfile::from_bytes(None, icc).ok()).filter(|p| p.kind == ProfileKind::Rgb);
-        // The perceptual table (`A2B0`) is the default of a profile without one for the intent
-        // asked for (ICC.1:2022 §8.10.2). A profile that converts with neither intent converts
-        // nothing, so the `nclx` box counts.
-        let profile = profile.and_then(|profile| {
-            let converts = |intent: &Intent| profile.to_srgb_into(&[0.0; 3], *intent).is_some();
-            let intent = [Intent::RelativeColorimetric, Intent::Perceptual].into_iter().find(converts)?;
-            Some((profile, intent))
-        });
+        // A profile that converts nothing leaves the `nclx` box in use.
+        let profile = icc.filter(|_| stored).and_then(vectorcraft_doc::source_icc::rgb_source);
         let read = |s: &[u8]| -> f32 {
             match sample {
                 SampleType::U8 => f32::from(s.first().copied().unwrap_or(0)) / 255.0,
@@ -232,8 +225,8 @@ mod decoder {
         for px in data.chunks_exact(pixel_bytes) {
             let at = |i: usize| read(px.get(i * width..).unwrap_or_default());
             let device = [at(0), at(1), at(2)];
-            let rgb = if let Some((profile, intent)) = profile.as_ref() {
-                profile.to_srgb_into(&device, *intent).unwrap_or(device)
+            let rgb = if let Some(profile) = profile.as_ref() {
+                profile.to_srgb_into(&device, Intent::RelativeColorimetric).unwrap_or(device)
             } else if linear || bt709 || matrix.is_some() {
                 let light = if linear {
                     device

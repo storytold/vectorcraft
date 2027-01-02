@@ -711,7 +711,7 @@ fn effect_image_with_cache(
     look.finish_pixels(&mut img.pixels);
     let compression = png_compression(stored.png, img.pixels.len());
     // Can't encode: keep the object as it is (vector, effects ignored) rather than fail the export.
-    let blob = ImageBlob::png(img.to_png_with(compression).ok()?);
+    let blob = ImageBlob::png_at(img.to_png_with(compression).ok()?, (scale * 72.0, scale * 72.0));
     let size = (img.width, img.height);
     if let Some((cache, key)) = cache.zip(key) {
         cache.remember(key, &blob, size);
@@ -744,11 +744,12 @@ fn knock_out<const N: usize>(pixels: &mut [u8], art: &[u8]) {
 /// with an opacity mask of their coverage when they are see-through; `None` when an image can't be
 /// made.
 fn ink_node(out: &mut Document, px: &InkPixels, png: PngCompression, region: Rect, scale: f64) -> Option<Node> {
-    let blob = px.image()?;
+    let ppi = scale * 72.0;
+    let blob = px.image(ppi)?;
     let mask = px.mask(png_compression(png, px.alpha().len())).ok()?;
     let mut image = effect_node(out, blob, px.size(), region, scale);
     if let Some(mask) = mask {
-        let art = effect_node(out, ImageBlob::png(mask), px.size(), region, scale);
+        let art = effect_node(out, ImageBlob::png_at(mask, (ppi, ppi)), px.size(), region, scale);
         image.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
     }
     Some(image)
@@ -799,7 +800,7 @@ fn effect_images_in_spots(
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
-    let mut images = spots::group(out, process, plates, found.keeps_process(), &place)?;
+    let mut images = spots::group(out, process, plates, scale * 72.0, found.keeps_process(), &place)?;
     // The images have the inks of the mesh pieces, but not those that an effect took from them.
     if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(out, whole) {
         images.extras_mut().mesh_ink_sources = Some(lost);
@@ -1311,7 +1312,7 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
         (image.blob, image.alpha) = (blob, None);
         image.into_node(d)
     };
-    let mut images = spots::group(d, pixels, plates, found.keeps_process(), &place)?;
+    let mut images = spots::group(d, pixels, plates, process.ppi, found.keeps_process(), &place)?;
     job.note_mixes(d, whole, &found);
     if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(d, whole) {
         images.extras_mut().mesh_ink_sources = Some(lost);

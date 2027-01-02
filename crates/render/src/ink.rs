@@ -1072,6 +1072,20 @@ pub fn cmyk_rgba(blob: &ImageBlob, embedded: bool) -> Result<Option<SizedRgba>, 
     Ok(Some((width, height, data)))
 }
 
+/// CMYK image `blob` with a preview of the pixels [`cmyk_rgba`] gives it, which takes the place of
+/// the one it has ([`ImageBlob::with_shown_proxy`]). `None` for other images, a DCS file's plates, an
+/// image no larger than a preview and inks that can't be read, those of a TIFF that passes the limit
+/// for one image with its alpha included; an error when there isn't enough memory for them.
+pub fn with_ink_preview(blob: &ImageBlob, embedded: bool) -> Result<Option<ImageBlob>, TooLarge> {
+    let larger = blob.header_size().is_some_and(|(w, h)| w.max(h) > vectorcraft_doc::links::PROXY_SIZE);
+    if !larger || !blob.is_cmyk() || blob.is_separated() {
+        return Ok(None);
+    }
+    let Some(shown) = cmyk_rgba(blob, embedded)? else { return Ok(None) };
+    let previewed = ImageBlob { proxy: None, ..blob.clone() }.with_shown_proxy(shown);
+    Ok(previewed.proxy.is_some().then_some(previewed))
+}
+
 /// Whether image pixels `key` are a CMYK image's inks as shown (not adjusted or greyscale), so
 /// they paint those inks ([`key_inks`]).
 pub(crate) fn shows_own_inks(key: &ImageKey) -> bool {

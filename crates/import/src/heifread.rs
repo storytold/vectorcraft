@@ -610,24 +610,23 @@ mod decoder {
     /// The profile the decoded RGB values are in when the file names one, with its bytes when it is
     /// an ICC profile the file embeds: the primary item's RGB ICC profile, else Display P3 when its
     /// `nclx` names P3 primaries with the sRGB curve. A grid without its own `colr` takes its first
-    /// tile's, as cameras write it on the tiles. A profile that can't be read, or isn't RGB, is
-    /// left out and the values are read as sRGB. Without any `colr`, the HEVC stream's color
-    /// description ([`stream_nclx`]) is read the same way.
+    /// tile's, as cameras write it on the tiles. A profile that can't be read, isn't RGB or can't
+    /// convert its colors is left out, so the `nclx` counts. Without an `nclx`, the HEVC stream's
+    /// color description ([`stream_nclx`]) is read the same way.
     fn source_profile<'a>(ctx: &Context<'a>) -> Option<(vectorcraft_color::cms::IccProfile, Option<&'a [u8]>)> {
-        use vectorcraft_color::cms::{self, IccProfile, ProfileKind};
+        use vectorcraft_color::cms;
 
         let id = ctx.meta.primary;
         let own = ctx.props(id).ok()?;
         let described = |p: &heic_rs::props::ItemProps<'_>| p.icc.is_some() || p.nclx.is_some();
         let tile = || ctx.grid(id).ok().flatten().and_then(|(_, tiles)| tiles.first().and_then(|&t| ctx.props(t).ok())).filter(described);
         let props = if described(&own) { Some(own) } else { tile() };
-        if let Some(icc) = props.as_ref().and_then(|p| p.icc) {
-            return IccProfile::from_bytes(None, icc).ok().filter(|p| p.kind == ProfileKind::Rgb).map(|p| (p, Some(icc)));
+        if let Some(icc) = props.as_ref().and_then(|p| p.icc)
+            && let Some(profile) = vectorcraft_doc::source_icc::rgb_source(icc)
+        {
+            return Some((profile, Some(icc)));
         }
-        let nclx = match props {
-            Some(props) => props.nclx?,
-            None => stream_nclx(ctx)?,
-        };
+        let nclx = props.and_then(|props| props.nclx).or_else(|| tile_nclx(ctx)).or_else(|| stream_nclx(ctx))?;
         let p3 = (nclx.primaries == P3_PRIMARIES && nclx.transfer == SRGB_TRANSFER).then(|| cms::icc::builtin_rgb(cms::DISPLAY_P3));
         p3.flatten().map(|p| (p, None))
     }

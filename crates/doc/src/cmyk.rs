@@ -2134,6 +2134,23 @@ impl ImageBlob {
         deep_inks_past_limit(&self.bytes)
     }
 
+    /// Whether [`extra_samples_tiff_inks`] refuses this CMYK TIFF with alpha however much memory is
+    /// free, because reading its inks and its alpha takes more than [`crate::raster_allowance`], or
+    /// because it has more pixels than [`max_cmyk_pixels`]. [`Self::try_cmyk`] may still read its inks
+    /// alone. Reads only the file's header.
+    pub fn alpha_inks_past_limit(&self) -> bool {
+        let bytes = self.bytes.as_slice();
+        if !has_cmyk_alpha(bytes) {
+            return false;
+        }
+        match extra_tiff(bytes) {
+            Some(ExtraTiff { mut d, n, samples, bits, .. }) => {
+                bytes_held(&mut d, n, samples, bits, INKS_AND_ALPHA).is_some_and(|held| held > crate::raster_allowance(bytes))
+            }
+            None => tiff_decoder(bytes).and_then(|mut d| d.dimensions().ok()).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > max_cmyk_pixels()),
+        }
+    }
+
     /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
     /// bits: a sample too small for the 8-bit inks counts, also in a file of 32-bit samples. `None`
     /// for other images and ones whose inks can't be read.
@@ -3624,7 +3641,17 @@ mod tests {
         assert_eq!([held(12 + 5), held(12 + 5 - 1)], [Some(12 + 5), None]);
         let read = |max| crate::with_max_raster_alloc(max, || super::extra_samples_tiff_inks(&blob([0, 1]).bytes).is_ok());
         assert_eq!([read(12 + 5), read(12 + 5 - 1)], [true, false]);
+        let past = |extra, max| crate::with_max_raster_alloc(max, || blob(extra).alpha_inks_past_limit());
+        // Three bytes hold no pixel of four inks, so the image's size alone is past the limit.
+        assert_eq!([past([0, 1], 12 + 5), past([0, 1], 12 + 5 - 1), past([0, 1], 3)], [false, true, true]);
+        assert!(!past([0, 0], 12 + 5 - 1), "without alpha");
         assert!(blob([0, 0]).inks_memory().is_some());
+
+        // Eight 8-bit samples with two ExtraSamples values: the decoder gives the file no color type.
+        let legacy = ImageBlob::new("image/tiff", extras_tiff::<Cmyk8x8>(&[0, 2], &[0, 255, 0, 0, 11, 128, 17, 23]));
+        assert_eq!(legacy.header_size(), None);
+        let past = |max| crate::with_max_raster_alloc(max, || legacy.alpha_inks_past_limit());
+        assert_eq!([past(8 + 5), past(8 + 5 - 1), past(3)], [false, true, true]);
 
         // One plane for each 16-bit sample: the planes are freed before the inks are made.
         let entries = [
@@ -5891,7 +5918,7 @@ mod tests {
         for (what, file) in files {
             let b = ImageBlob::new("image/tiff", file);
             assert!(b.is_cmyk() && b.is_cmyk16(), "{what}");
-            assert_eq!(b.header_size(), Some((1, 1)), "{what}");
+            assert_eq!((b.header_size(), b.pixel_size()), (Some((1, 1)), Some((1, 1))), "{what}");
             assert_eq!(crate::header_size(&b.bytes), Some((1, 1)), "{what}: the size for Open and Place");
             assert_eq!(stored_cmyk_tiff(&b.bytes, None).as_deref(), Some(b.bytes.as_slice()), "{what}: stored as it is");
             assert!(b.cmyk_icc_profile().as_deref() == Some(&*icc), "{what}: the profile");

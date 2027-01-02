@@ -410,7 +410,7 @@ impl Raster {
         });
         let plates = process.chain(kept).collect();
         self.blob = Separated::new(image.width, image.height, plates)
-            .and_then(|image| ImageBlob::separated_tiff(&image, None, &[]))
+            .and_then(|image| ImageBlob::separated_tiff(&image, vectorcraft_doc::ppi::resolution(&self.blob.bytes), &[]))
             .ok_or_else(|| EngineError::Other(SEPARATED_IMAGE.into()))?;
         Ok(())
     }
@@ -4428,8 +4428,10 @@ impl<'a> Inked<'a> {
 
 /// [`draw_raster`] without the clip and without the outline of the painted pixels of a gapped image or one with
 /// a dense clip, and whether the art was drawn with [`vectorcraft_render::RenderOptions::coverage_bands`].
+/// The image declares the resolution it is drawn at.
 fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<(Raster, bool)> {
     let scale = raster_scale(rect, ppi);
+    let drawn_ppi = (scale * 72.0, scale * 72.0);
     let shown = around.clip;
     let region = raster_region(rect, scale);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
@@ -4535,7 +4537,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         mend(&mut r, &mut inks, 0, false, fallbacks() != before)?;
         let plates = plates(&mut r, false, None)?;
         // Past the size of a CMYK image: drawn in screen colours, below.
-        if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates)) {
+        if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates, drawn_ppi)) {
             let mixed_spots = mixed_spots(kept.is_some())?;
             return Ok((Raster { blob, width, height, xf, clip: None, painted: None, mixed_spots }, false));
         }
@@ -4601,7 +4603,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
             }
             let plates = plates(&mut r, coverage_bands, Some(&cover.pixels))?;
             // A CMYK image that can't be written is drawn in screen colors too.
-            if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates)) {
+            if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ink_image(i, plates, drawn_ppi)) {
                 let mixed_spots = mixed_spots(kept.is_some())?;
                 return Ok((Raster { blob, width, height, xf, clip: None, painted: Some(painted), mixed_spots }, coverage_bands));
             }
@@ -4654,8 +4656,8 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
         .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
     let mixed_spots = mixed_spots(false)?;
-    let raster = Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip: None, painted: None, mixed_spots };
-    Ok((raster, coverage_bands))
+    let blob = ImageBlob::png_at(png, drawn_ppi);
+    Ok((Raster { blob, width: img.width, height: img.height, xf, clip: None, painted: None, mixed_spots }, coverage_bands))
 }
 
 /// Ink amount `v` of a pixel of an image with hard edges that the art hides `k` of: the art's whole
@@ -4664,18 +4666,18 @@ fn whole_pixel(v: u8, k: u8) -> u8 {
     if k >= 128 { ((u32::from(v) * 255 + u32::from(k) / 2) / u32::from(k)).min(255) as u8 } else { 0 }
 }
 
-/// The CMYK image of process inks `inks`, with the spot plates `plates` when there are any. `None`
-/// when it can't be written.
-fn ink_image(inks: Inks, plates: Vec<InkPlate>) -> Option<ImageBlob> {
+/// The CMYK image of process inks `inks`, with the spot plates `plates` when there are any, declaring
+/// the resolution `ppi`. `None` when it can't be written.
+fn ink_image(inks: Inks, plates: Vec<InkPlate>, ppi: (f64, f64)) -> Option<ImageBlob> {
     if plates.is_empty() {
-        return inks.into_cmyk_tiff(None, None);
+        return inks.into_cmyk_tiff(None, Some(ppi));
     }
     let process = PROCESS_PLATES.iter().enumerate().map(|(i, name)| {
         let data = inks.data.as_chunks::<4>().0.iter().map(|px| px[i]).collect();
         InkPlate { name: (*name).into(), cmyk: [0.0; 4], data }
     });
     let image = Separated::new(inks.width, inks.height, process.chain(plates).collect())?;
-    ImageBlob::separated_tiff(&image, None, &[])
+    ImageBlob::separated_tiff(&image, Some(ppi), &[])
 }
 
 /// Whether one of the spot inks `spots` of `art`, art of `doc`, prints in the part of `region` that

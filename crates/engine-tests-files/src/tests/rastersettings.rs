@@ -3246,6 +3246,65 @@ fn rasterize_to_grayscale_or_bitmap_makes_a_grayscale_image() {
     }
 }
 
+/// The images that Rasterize, Expand Appearance and Flatten Transparency draw declare the resolution
+/// they are drawn at, and so do their opacity masks and the images that hold spot inks.
+#[test]
+fn drawn_images_declare_their_resolution() {
+    let declared =
+        |d: &Document| -> Vec<Option<(f64, f64)>> { d.images.values().map(|blob| vectorcraft_doc::ppi::resolution(&blob.bytes)).collect() };
+    let effect = |id: &str, params: Value| ("effect.apply", json!({"effect": id, "params": params, "item": null}));
+    let expand = || ("effect.expandAppearance", json!({}));
+    let blur = || effect("blur.gaussian", json!({"radius": 3}));
+    let rasterize = |model: &str, background: &str| vec![("object.rasterize", json!({"ppi": 300, "colorModel": model, "background": background}))];
+    let flatten = || vec![("transparency.set", json!({"opacity": 50})), ("object.flattenTransparency", json!({"balance": 0, "lineArtPpi": 200}))];
+    let extrude = json!({"depth": 20, "render": {"mode": "rendered", "quality": "low"}});
+    let own = json!({"useDocumentResolution": false, "resolution": 200});
+    let (orange, ink, tint) = (json!({"color": "#ff8800"}), json!({"swatch": "Ink"}), json!({"swatch": "Ink", "tint": 50}));
+    // The fill, the commands, the resolution they draw at and the fewest images they make.
+    let cases = [
+        (&orange, rasterize("document", "transparent"), 300.0, 1),
+        (&orange, rasterize("grayscale", "white"), 300.0, 1),
+        (&orange, rasterize("bitmap", "white"), 300.0, 1),
+        (&orange, rasterize("bitmap", "transparent"), 300.0, 1),
+        (&orange, vec![blur(), expand()], 150.0, 1),
+        (&orange, vec![effect("stylize.dropShadow", json!({})), expand()], 150.0, 1),
+        (&orange, vec![effect("threeD.extrude", extrude), expand()], 150.0, 1),
+        (&orange, flatten(), 200.0, 1),
+        (&ink, vec![blur(), expand()], 150.0, 1),
+        (&ink, flatten(), 200.0, 1),
+        // The process colors, the ink and, around a blur, an opacity mask.
+        (&tint, vec![blur(), expand()], 150.0, 3),
+        (&tint, vec![effect("rasterize", own), expand()], 200.0, 2),
+    ];
+    for mode in ["rgb", "cmyk"] {
+        for (fill, commands, ppi, fewest) in &cases {
+            let what = format!("{mode} {fill} {commands:?}");
+            let (mut s, _) = inked(mode, 100);
+            s.execute(C, &json!({"resolution": 150})).unwrap();
+            s.execute("paint.setFill", fill).unwrap();
+            for (command, params) in commands {
+                s.execute(command, params).unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            let found = declared(&s.doc().unwrap().doc);
+            assert!(found.len() >= *fewest, "{what}: {found:?}");
+            assert_eq!(found, vec![Some((*ppi, *ppi)); found.len()], "{what}");
+        }
+    }
+    // In a print job with separations, Registration is in an image with plates of its own.
+    let (mut s, r) = inked("cmyk", 100);
+    s.execute(C, &json!({"resolution": 150})).unwrap();
+    s.edit("Fill with Registration", |d, _| {
+        d.node_mut(r).unwrap().appearance.set_fill(vectorcraft_color::Paint::registration());
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [r.0]})).unwrap();
+    let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+    let found = declared(&flat);
+    assert!(flat.images.values().any(vectorcraft_doc::ImageBlob::is_separated), "{} images, one with plates", found.len());
+    assert_eq!(found, vec![Some((150.0, 150.0)); found.len()]);
+}
+
 #[test]
 fn blending_that_changes_white_uses_a_process_image_without_changing_the_art() {
     use vectorcraft_color::BlendMode;
