@@ -47,11 +47,13 @@ impl<'a> Ahead<'a> {
     }
 
     /// The strokes of `objects`, made by `threads` threads until their areas take `budget` bytes, then again
-    /// when the edit is past those. One thread makes none ahead and does not ask for the objects. Neither does
-    /// a document that draws plug-in effects, which run on the thread of the edit.
+    /// when the edit is past those. One thread makes none ahead and does not ask for the objects. None are made
+    /// ahead either for a single object, or in a document that draws plug-in effects, which run on the thread
+    /// of the edit.
     fn with(d: &Document, brushes: &'a [Brush], objects: impl FnOnce() -> Vec<Node>, (threads, budget): (usize, usize)) -> Self {
-        let objects = if threads < 2 || vectorcraft_render::draws_plugin_effects(d) { vec![] } else { objects() };
-        let threads = if objects.len() < 2 { 0 } else { threads };
+        let objects = if threads < 2 { vec![] } else { objects() };
+        // The search for plug-in effects goes through the whole document, so it comes last.
+        let threads = if objects.len() < 2 || vectorcraft_render::draws_plugin_effects(d) { 0 } else { threads };
         let places = objects.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
         Self { brushes, objects, places, end: 0, threads, regions: RegionsAhead::new(budget), around: Around::current() }
     }
@@ -123,7 +125,8 @@ impl<'a> Ahead<'a> {
 
 /// The objects under `roots` with strokes whose areas can be made ahead, in the order the edit outlines them.
 /// Left out are compound shapes, whose area the edit makes first, the strokes of brushes, which are outlined
-/// without areas, and the objects that `keeps` lists as keeping their strokes.
+/// without areas, objects with a gradient along or across a stroke, whose art is large, and the objects that
+/// `keeps` lists as keeping their strokes.
 fn objects_to_outline(d: &Document, roots: &[NodeId], keeps: &HashMap<NodeId, bool>) -> Vec<Node> {
     let mut objects = vec![];
     for root in roots {
@@ -131,7 +134,11 @@ fn objects_to_outline(d: &Document, roots: &[NodeId], keeps: &HashMap<NodeId, bo
             stroked_objects(n, &mut objects);
         }
     }
-    let stroked = |n: &Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if outlinable(st) && st.brush.is_none()));
+    let stroked = |n: &Node| {
+        let strokes =
+            || n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(st) = i { Some(st) } else { None }).filter(|st| outlinable(st));
+        strokes().any(|st| st.brush.is_none()) && strokes().all(|st| st.path_gradient().is_none())
+    };
     objects.retain(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && stroked(n) && keeps.get(&n.id) != Some(&true));
     objects
 }
@@ -228,14 +235,20 @@ mod tests {
         assert_eq!(alone.end, 0, "one thread makes none ahead");
     }
 
-    /// Objects that `keeps` lists, strokes of a brush and objects without a stroke have no areas to make.
+    /// Objects that `keeps` lists, strokes of a brush, gradients along or across a stroke and objects without
+    /// a stroke have no areas to make ahead.
     #[test]
     fn only_strokes_that_the_edit_outlines_are_made_ahead() {
-        let (mut s, ids) = zigzags(&[130.0, 131.0, 132.0, 133.0]);
+        let (mut s, ids) = zigzags(&[130.0, 131.0, 132.0, 133.0, 134.0, 135.0, 136.0]);
+        let gradient = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+        for (id, mode) in ids[4..].iter().zip(["along", "across", "within"]) {
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "gradient": gradient})).unwrap();
+            s.execute("paint.editGradient", &json!({"ids": [id.0], "stroke": true, "strokeMode": mode})).unwrap();
+        }
         s.execute("brush.apply", &json!({"name": "3 pt. Round", "ids": [ids[1].0]})).unwrap();
         s.execute("paint.setStroke", &json!({"none": true, "ids": [ids[2].0]})).unwrap();
         let objects = objects_to_outline(&document(&s), &ids, &HashMap::from([(ids[0], false), (ids[3], true)]));
-        assert_eq!(objects.iter().map(|n| n.id).collect::<Vec<_>>(), [ids[0]]);
+        assert_eq!(objects.iter().map(|n| n.id).collect::<Vec<_>>(), [ids[0], ids[6]]);
     }
 
     /// Strokes of every kind become the same art, with the same IDs, on one thread and on several.
