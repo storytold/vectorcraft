@@ -38,6 +38,7 @@ mod memory;
 mod meshwarp;
 mod movedstroke;
 mod objectfx;
+mod oppositeparts;
 mod outlinetype;
 mod overprintblend;
 mod overprintbrush;

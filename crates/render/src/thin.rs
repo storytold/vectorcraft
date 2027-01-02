@@ -24,6 +24,7 @@ use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
 use vello_cpu::RenderContext;
 
 use crate::AntiAlias;
+use crate::one_way::one_way;
 use crate::paint::fill_rule;
 
 /// The least thickness a long shape is drawn with, in pixels: enough over one that a shape lying evenly
@@ -123,9 +124,10 @@ fn parts(view: Affine, path: Cow<'_, BezPath>, outline: Outline) -> Parts<'_> {
     Parts { hard: None, smooth: Some((finely(view, &path), rule)) }
 }
 
-/// Fill `path` in the space that `ctx` draws in, with its paint: `draw` fills a path with the rule that is
-/// set. With `view`, the transform of a frame with hard edges that shows thin shapes, `draw` runs once for
-/// the shapes that are a pixel thick and once, with smooth edges, for the thinner ones.
+/// Fill `path`, its parts [turned one way](Outline::turned), in the space that `ctx` draws in, with its paint:
+/// `draw` fills a path with the rule that is set. With `view`, the transform of a frame with hard edges that
+/// shows thin shapes, `draw` runs once for the shapes that are a pixel thick and once, with smooth edges, for
+/// the thinner ones.
 pub(crate) fn fill(
     ctx: &mut RenderContext,
     view: Option<Affine>,
@@ -133,6 +135,7 @@ pub(crate) fn fill(
     outline: Outline,
     mut draw: impl FnMut(&mut RenderContext, &BezPath),
 ) {
+    let path = outline.turned(path);
     let parts = match view {
         Some(view) => parts(view, path, outline),
         None => Parts { hard: Some((path, outline.rule())), smooth: None },
@@ -158,10 +161,11 @@ pub(crate) fn with_smooth_edges(ctx: &mut RenderContext, smooth: bool, draw: imp
     }
 }
 
-/// `path` to clip to with smooth edges, filled by the rule it has: when it has a shape thinner than a pixel
-/// under the transform `view`.
+/// `path`, its parts [turned one way](Outline::turned), to clip to with smooth edges, filled by the rule it
+/// has: when it has a shape thinner than a pixel under the transform `view`.
 pub(crate) fn smooth_clip(view: Affine, path: &BezPath, outline: Outline) -> Option<BezPath> {
-    has_smooth_shapes(view, path, outline).then(|| finely(view, path))
+    let path = outline.turned(Cow::Borrowed(path));
+    has_smooth_shapes(view, &path, outline).then(|| finely(view, &path))
 }
 
 /// Check whether the path has any shapes drawn with smooth edges under the transform `view`.
@@ -301,8 +305,10 @@ pub(crate) fn covering(view: Affine, path: Cow<'_, BezPath>, outline: Outline) -
     shown_by(view, path, outline, Some(0.5))
 }
 
-/// Widen thin shapes by the given distance in pixels, or to their minimum thickness when it is absent.
+/// Widen thin shapes by the given distance in pixels, or to their minimum thickness when it is absent. The
+/// parts of the path are [turned one way](Outline::turned).
 fn shown_by(view: Affine, path: Cow<'_, BezPath>, outline: Outline, reach: Option<f64>) -> (Cow<'_, BezPath>, FillRule) {
+    let path = outline.turned(path);
     match widened_by(&(view * &*path), outline, reach).map(|wide| view.inverse() * wide) {
         Some(wide) if wide.is_finite() => (Cow::Owned(wide), FillRule::NonZero),
         _ => (path, outline.rule()),
@@ -317,14 +323,20 @@ impl Outline {
             Outline::Stroke { .. } => FillRule::NonZero,
         }
     }
+
+    /// `path` with the separate parts of a fill turned around where needed, so that they all run one way
+    /// ([`one_way`]). The outline of a stroke stays: the outer side of each of its lines runs the same way.
+    pub(crate) fn turned(self, path: Cow<'_, BezPath>) -> Cow<'_, BezPath> {
+        if matches!(self, Outline::Fill(_)) { one_way(path) } else { path }
+    }
 }
 
 /// One subpath: its elements, its signed area, the length of its control polygon (closed) and its box.
-struct Ring {
-    elements: Range<usize>,
-    area: f64,
+pub(crate) struct Ring {
+    pub(crate) elements: Range<usize>,
+    pub(crate) area: f64,
     length: f64,
-    bounds: Rect,
+    pub(crate) bounds: Rect,
 }
 
 /// The signed area under the line from `a` to `b`, and its length.
@@ -333,7 +345,7 @@ fn line(a: Point, b: Point) -> (f64, f64) {
 }
 
 /// The subpaths of `path`.
-fn rings(path: &BezPath) -> Vec<Ring> {
+pub(crate) fn rings(path: &BezPath) -> Vec<Ring> {
     let mut out: Vec<Ring> = Vec::new();
     let (mut start, mut at) = (Point::ZERO, Point::ZERO);
     for (i, el) in path.elements().iter().enumerate() {
@@ -370,7 +382,7 @@ impl Ring {
     }
 
     /// Does the box of this ring hold that of `other`?
-    fn holds(&self, other: &Ring) -> bool {
+    pub(crate) fn holds(&self, other: &Ring) -> bool {
         self.bounds.union(other.bounds) == self.bounds
     }
 

@@ -2028,7 +2028,7 @@ impl Renderer {
         m.set_transform(frame.view);
         m.set_fill_rule(fill_rule(rule));
         m.set_paint(peniko::Color::BLACK);
-        m.fill_path(g);
+        m.fill_path(&Outline::Fill(rule).turned(Cow::Borrowed(g)));
         m.flush();
         let mut mask = vello_cpu::Pixmap::new(pm.width(), pm.height());
         m.render(&mut mask, &mut self.resources);
