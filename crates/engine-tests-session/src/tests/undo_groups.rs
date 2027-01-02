@@ -329,7 +329,8 @@ fn a_group_left_open_by_a_batch_keeps_the_parts_of_its_name() {
 }
 
 /// The last color and the newest recent color are those from before a canceled group, and the group's color is not among
-/// the recent ones. A playback of the journal gives the same ones.
+/// the recent ones. A group that changed only the paint for new art has nothing to take back and keeps its color. A
+/// playback of the journal gives the same ones.
 #[test]
 fn a_cancel_keeps_the_color_applied_before_the_group() {
     let [red, blue, green] = ["#ff0000", "#0000ff", "#00ff00"];
@@ -341,10 +342,17 @@ fn a_cancel_keeps_the_color_applied_before_the_group() {
     let second = played(&two[..3]).doc().unwrap().selection.objects[0];
     let object_only = step("paint.setFill", json!({"color": green, "ids": [second.0], "objectOnly": true}));
     let object_only = batch(&[fill(red), begin(), fill(blue), activate(1), object_only, cancel()]);
+    let group = [rect_step(10), step("object.group", json!({}))];
+    let made = played(&group).doc().unwrap().selection.objects[0];
+    let leave = step("object.exitIsolation", json!({"all": true}));
+    let isolated = [step("object.isolate", json!({"id": made.0})), batch(&[fill(red), begin(), fill(blue), leave, cancel()])];
+    let none = step("select.none", json!({}));
     let rows = [
         ("an object in the group", vec![rect_step(10), batch(&[fill(red), begin(), rect_step(50), cancel()])], red, blue),
         ("a color in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), cancel()])], red, blue),
         ("a color undone in the group", vec![rect_step(10), batch(&[fill(red), begin(), fill(blue), undo(), cancel()])], red, blue),
+        ("isolation ended after a color in the group", [&group[..], &isolated].concat(), red, blue),
+        ("only the paint for new art in the group", vec![rect_step(10), batch(&[fill(red), none, begin(), fill(blue), cancel()])], blue, red),
         ("a group begun before the batch", vec![rect_step(10), fill(red), begin(), batch(&[fill(blue), cancel()])], red, blue),
         (
             "the second of two groups",

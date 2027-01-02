@@ -2870,7 +2870,11 @@ impl Session {
         {
             self.paint = paint;
         }
-        self.remember_pending_paint();
+        // A cancel can still take back the paint of an undo group that is open in a batch.
+        let in_group = self.batch_stash.is_some() && !self.previewing && self.docs.iter().any(|st| st.undo_group.is_some());
+        if !in_group {
+            self.remember_pending_paint();
+        }
         cmd::colormgmt::commit_new_art_colors(self)?;
         self.restore_drawing_preview_selection()?;
         // The weight steps previewed give new art their weight now, before what it takes from the selection.
