@@ -369,11 +369,25 @@ mod tests {
         }
         // Other demand faces stay out of both startup and background document loading.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> =
-            ["Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"]
-                .into_iter()
-                .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
-                .collect();
+        let expected: Vec<_> = [
+            "Noto Sans Devanagari",
+            "Noto Sans Gujarati",
+            "Noto Sans Lao",
+            "Noto Sans Hebrew",
+            "Noto Sans Tamil",
+            "Noto Sans Bengali",
+            "Noto Sans Gurmukhi",
+            "Noto Sans Oriya",
+            "Noto Sans Telugu",
+            "Noto Sans Kannada",
+            "Noto Sans Malayalam",
+            "Noto Sans Symbols",
+            "Noto Sans Symbols 2",
+            "Noto Sans CJK SC",
+        ]
+        .into_iter()
+        .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
+        .collect();
         assert_eq!(demand, expected);
         assert!(WEB_FONTS.iter().all(|w| !(w.startup && w.demand)));
     }

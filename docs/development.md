@@ -312,9 +312,10 @@ load afterward for documents, and `demand` faces load when the interface or a do
 `background+interface` faces such as NanumGothic load in the background for document fallback
 and can also be requested by the interface. Type in a document needs a `demand` face when it names
 the face as its font, or when its own font lacks a character of one of the face's scripts and no
-other loaded font draws and shapes it, alone or with its marks. A loaded font that layout prefers to
-the face is kept although it does not shape the script. Until the face arrives, the type is drawn in
-the loaded fonts.
+other loaded font draws and shapes it, alone or with its marks. The symbol faces (`Zsym`) are for
+symbols, numbers such as ①, brackets and enclosing marks of every script, and not for letters. A
+loaded font that layout prefers to the face is kept although it does not shape the script. Until the
+face arrives, the type is drawn in the loaded fonts.
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest) and `SERVED_FONTS` (the
