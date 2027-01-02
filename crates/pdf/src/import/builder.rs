@@ -4019,8 +4019,8 @@ impl<'p> Builder<'p> {
         Some(paint)
     }
 
-    /// Note the colors that reading the shading or mask with cache key `id` has counted since
-    /// [`Colors::counts`] gave `before`, when it was read in an alpha mask, which leaves them out.
+    /// Save the change in [`Colors::counts`] since `before` for the shading, mask, or tiling pattern
+    /// with cache key `id` when an enclosing alpha mask discards those counts.
     fn note_uncounted(&mut self, id: u128, before: (usize, usize)) {
         if self.in_alpha_mask {
             let (cmyk, rgb) = self.colors.counts();
@@ -4030,8 +4030,8 @@ impl<'p> Builder<'p> {
         }
     }
 
-    /// Count the colors of the shading or mask with cache key `id`, used again, when it was only used in
-    /// alpha masks before and now is not in one.
+    /// Add the saved color counts when the shading, mask, or tiling pattern with cache key `id` is
+    /// first reused outside an alpha mask.
     fn count_read(&mut self, id: u128) {
         if !self.in_alpha_mask
             && let Some((cmyk, rgb)) = self.uncounted.remove(&id)
@@ -4048,7 +4048,8 @@ impl<'p> Builder<'p> {
         // Inside an alpha mask only what the cell paints counts: a white swatch of its own, as uses
         // outside the mask keep the colours.
         let white = self.white_images;
-        let key = (t.cache_key(), stroke, white);
+        let id = t.cache_key();
+        let key = (id, stroke, white);
         let tile = Rect::from_origin_size(t.bbox.origin(), (t.x_step.abs().max(1e-3) as f64, t.y_step.abs().max(1e-3) as f64));
         let xf = t.matrix * Affine::translate(tile.origin().to_vec2());
         let size = self.art_size.of_cell(t.matrix);
@@ -4056,6 +4057,7 @@ impl<'p> Builder<'p> {
             self.art_size.add(&made.size, t.matrix);
             let paint = (Paint::Pattern { pattern: made.name.clone(), xf }, made.art.object_blend());
             self.warn_nearest_size(nearest);
+            self.count_read(id);
             return Some(paint);
         }
         // Outside an alpha mask the swatch's art keeps its colours, also in a mask whose art is
@@ -4063,12 +4065,14 @@ impl<'p> Builder<'p> {
         let keeps_cells = self.keeps_cells;
         self.keeps_cells &= white;
         let mut around = None;
-        let scope = crate::import_scan::ImageScope::Pattern(t.cache_key());
+        let mut counts = None;
+        let scope = crate::import_scan::ImageScope::Pattern(id);
         let seen = std::mem::replace(&mut self.seen, t.bbox);
         let art = self.nested(Rect::ZERO, BlendMode::Normal, Some(scope), |b| {
             // What was drawn before the pattern is finished by now, for its own size, or kept aside
             // until the size is its own again.
             around = Some(std::mem::replace(&mut b.art_size, size));
+            counts = Some(b.colors.counts());
             // A cell whose content can't be decoded is empty.
             let _ = t.interpret(b, Affine::IDENTITY, stroke);
         });
@@ -4076,6 +4080,10 @@ impl<'p> Builder<'p> {
         self.keeps_cells = keeps_cells;
         let size = self.leave_size(around, t.matrix);
         let mut art = art?;
+        // White cells have their own cache entries and leave the colored cell's saved counts alone.
+        if !white && let Some(counts) = counts {
+            self.note_uncounted(id, counts);
+        }
         if white {
             art.iter_mut().for_each(|n| vectorcraft_doc::node::whiten(Arc::make_mut(n)));
         }

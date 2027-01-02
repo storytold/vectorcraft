@@ -715,8 +715,15 @@ fn function_sweep(sp: &ShadingPattern, colors: &mut Colors<'_>, inks: Option<&[S
         return Some(g);
     }
     let ShadingType::FunctionBased { matrix, .. } = sp.shading.shading_type.as_ref() else { return None };
-    let [a, b, c, d, ..] = (sp.matrix * *matrix).as_coeffs();
-    let without = without_slivers(domain, SLIVER / a.hypot(b).max(c.hypot(d)) as f32);
+    let to_page = sp.matrix * *matrix;
+    let [a, b, c, d, ..] = to_page.as_coeffs();
+    let det = to_page.determinant().abs();
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    // The perpendicular scale of each edge offset is the area scale divided by the scale along the edge.
+    let cutoff = |edge_scale: f64| (f64::from(SLIVER) * edge_scale / det) as f32;
+    let without = without_slivers(domain, cutoff(c.hypot(d)), cutoff(a.hypot(b)));
     if without == domain { None } else { sweep_over(sp, without, colors, inks, budget) }
 }
 
@@ -889,11 +896,11 @@ const SWEEP_SEAM: f32 = 1e-4;
 /// the colors along a ray in a strip that narrow can all differ.
 const SLIVER: f32 = 1e-2;
 
-/// Domain `[x0, x1, y0, y1]` with each edge nearer to the origin than `sliver`, and than a hundredth of
-/// the domain's size, moved onto it.
-fn without_slivers([x0, x1, y0, y1]: [f32; 4], sliver: f32) -> [f32; 4] {
-    let moved = |v: f32, size: f32| if v.abs() < sliver.min(size * 0.01) { 0.0 } else { v };
-    [moved(x0, x1 - x0), moved(x1, x1 - x0), moved(y0, y1 - y0), moved(y1, y1 - y0)]
+/// Move each domain edge onto the origin if its offset is below the cutoff and a hundredth of the
+/// domain size along that axis.
+fn without_slivers([x0, x1, y0, y1]: [f32; 4], x_cutoff: f32, y_cutoff: f32) -> [f32; 4] {
+    let moved = |v: f32, cutoff: f32, size: f32| if v.abs() < cutoff.min(size * 0.01) { 0.0 } else { v };
+    [moved(x0, x_cutoff, x1 - x0), moved(x1, x_cutoff, x1 - x0), moved(y0, y_cutoff, y1 - y0), moved(y1, y_cutoff, y1 - y0)]
 }
 
 /// The angles (radians, the first the smaller, less than half a turn apart) at which rays from the

@@ -1200,8 +1200,8 @@ pub(super) struct Builder<'p> {
     pub(super) opaque_cells: HashSet<String>,
     /// Per function-based shading (and the inks it paints with): what it comes in as, read once.
     pub(super) function_paints: HashMap<(u128, Option<Vec<String>>), Paint>,
-    /// The CMYK and RGB colors ([`Colors::counts`](crate::import_color::Colors::counts)) of each
-    /// function-based shading and soft mask that was only used in alpha masks so far.
+    /// Holds the CMYK and RGB counts ([`Colors::counts`](crate::import_color::Colors::counts)) of
+    /// function-based shadings, soft masks, and tiling patterns read only inside alpha masks.
     pub(super) uncounted: HashMap<u128, (usize, usize)>,
     /// Reading the art of an alpha soft mask, or of another mask inside one.
     pub(super) in_alpha_mask: bool,

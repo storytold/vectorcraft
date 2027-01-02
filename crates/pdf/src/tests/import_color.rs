@@ -229,6 +229,37 @@ fn a_luminosity_mask_in_an_alpha_mask_chooses_the_color_mode_where_it_is_used_ag
     }
 }
 
+/// A tiling pattern first used in a luminosity mask inside an alpha mask contributes its colors
+/// when it fills art on the page.
+#[test]
+fn a_tiling_pattern_in_a_nested_mask_chooses_the_color_mode_where_it_paints_again() {
+    use super::import_fidelity::stream;
+    let luminosity = first_extra(1);
+    let (alpha, cell) = (luminosity + 1, luminosity + 2);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 50] /Group << /S /Transparency /CS /DeviceCMYK >>";
+    let patterns = format!("/Pattern << /P0 {cell} 0 R >>");
+    let paint = "/Pattern cs /P0 scn 0 0 100 50 re f";
+    let gray = "0.5 g 0 0 100 50 re f";
+    // The repeated fills let the importer reuse the cell on the page without reading it again.
+    let fills = (0..20).map(|i| format!("{} 0 4 50 re f ", i * 5)).collect::<String>();
+    let luminosity_art = stream(&format!("{form} /Resources << {patterns} >>"), &format!("/Pattern cs /P0 scn {fills}"));
+    let alpha_art = stream(
+        &format!("{form} /Resources << /ExtGState << /G1 << /SMask << /Type /Mask /S /Luminosity /G {luminosity} 0 R >> >> >> >>"),
+        &format!("/G1 gs {gray}"),
+    );
+    let cell_art = stream(
+        "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "0 1 0 0 k 0 0 5 5 re f",
+    );
+    for (again, want) in [(false, ColorMode::Rgb), (true, ColorMode::Cmyk)] {
+        let resources = format!("{patterns} /ExtGState << /G0 << /SMask << /Type /Mask /S /Alpha /G {alpha} 0 R >> >> >>");
+        let second = if again { paint } else { "" };
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, &format!("q /G0 gs {gray} Q {second}")) };
+        let back = import(&pdf_with(&[page], &[&luminosity_art, &alpha_art, &cell_art], None)).unwrap();
+        assert_eq!(back.color_mode, want, "pattern fills the page: {again}");
+    }
+}
+
 /// A function-based shading that paints in an alpha mask and then on the page chooses the color mode as
 /// one that paints on the page alone does.
 #[test]

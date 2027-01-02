@@ -4526,17 +4526,16 @@ fn a_function_based_shading_around_the_origin_becomes_a_conic_gradient() {
 fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
     use craft_geom::Point;
     let _held = shadings();
-    // The shading's x and y from a point of the 100 pt page (its y up, the document's down).
-    let turn = |x: f64, y: f64| {
-        let (sx, sy) = ((x - 50.0) / 50.0, (50.0 - y) / 50.0);
-        sy.atan2(sx).to_degrees().rem_euclid(360.0) / 360.0
-    };
+    // The page angle uses a positive vertical offset above the origin.
+    let turn = |x: f64, y: f64| (50.0 - y).atan2(x - 50.0).to_degrees().rem_euclid(360.0) / 360.0;
     let right = [(52.0, 5.0), (52.0, 95.0), (90.0, 40.0), (90.0, 60.0), (75.0, 20.0)];
     let below = [(5.0, 52.0), (95.0, 53.0), (40.0, 90.0), (60.0, 90.0), (20.0, 75.0)];
     let below_right = [(52.0, 95.0), (95.0, 53.0), (60.0, 90.0), (90.0, 60.0), (75.0, 75.0)];
     let plain = "{ exch atan 360 div dup dup }";
     let guarded = "{ exch dup dup 0.0001 lt exch -0.0001 gt and { pop 0.0001 } if atan 360 div dup dup }";
+    let stretched = "{ 5 mul exch dup 0 lt { exch pop abs 250 mul } { atan 360 div } ifelse dup dup }";
     let (units, points_of) = ("50 0 0 50 50 50", "1 0 0 1 50 50");
+    let stretched_points = [(55.0, 45.0), (55.0, 55.0), (60.0, 30.0), (60.0, 70.0), (90.0, 30.0)];
     for (domain, matrix, program, points) in [
         // Right of the origin, across the seam.
         ("0.2 1 -0.6 0.6", units, plain, [(70.0, 30.0), (70.0, 70.0), (90.0, 45.0), (90.0, 55.0), (65.0, 25.0)]),
@@ -4549,6 +4548,8 @@ fn a_function_based_shading_beside_the_origin_becomes_a_conic_gradient() {
         ("-0.00000003 50 -50 50", points_of, guarded, right),
         ("-0.0003 50 -50 50", points_of, guarded, right),
         ("-0.004 50 -50 50", points_of, guarded, right),
+        // The angle uses the page offsets on the right, and the gray varies with x in the 0.004 pt strip on the left.
+        ("-0.004 50 -10 10", "1 0 0 5 50 50", stretched, stretched_points),
         // The right edge a little to the right of it.
         ("-50 0.004 -50 50", points_of, guarded, right.map(|(x, y)| (100.0 - x, y))),
         // The top edge a little above it.
