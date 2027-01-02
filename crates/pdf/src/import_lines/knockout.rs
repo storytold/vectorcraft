@@ -11,7 +11,7 @@ use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Knockout, Node, NodeId, NodeKind, OrientedBox, TextObject};
 use vectorcraft_text::PositionedGlyph;
 
-use super::{MAX_LINES_BETWEEN, OPAQUE, PageClips, box_round, clear, fill_under_stroke, overprints, pen};
+use super::{MAX_LINES_BETWEEN, OPAQUE, PageClips, box_round, clear, fill_under_stroke, half_width, overprints, pen, stroke_reach};
 use crate::import_text::LineFacts;
 
 /// How many boxes of glyphs and pairs of them are looked at for each glyph of the type that is compared, and
@@ -129,6 +129,8 @@ struct TypeArt<'a> {
     /// The ink of its glyphs, strokes left out. `None`: it has none, or no paint ([`has_paint`]). Where only
     /// some glyphs have paint, the boxes of all of them count: a group with type that is apart draws the same.
     ink: Option<Boxes>,
+    /// Some glyphs with paint draw art that `ink` doesn't tell ([`LineFacts::has_type3`]).
+    unknown: bool,
     /// How far its strokes reach past the ink, by half their width.
     reach: f64,
     /// How far the corners of its strokes may reach past the ink.
@@ -144,10 +146,19 @@ impl TypeArt<'_> {
         self.drawn.get_or_init(|| drawn_boxes(self.node, self.text)).as_ref()
     }
 
-    /// Does this type show some of what `below`, drawn before it, paints? Without `looks` left to tell, it does.
+    /// Does it paint something?
+    fn paints(&self) -> bool {
+        self.unknown || self.ink.is_some()
+    }
+
+    /// Does this type show some of what `below`, drawn before it, paints? Without `looks` left to tell, it does,
+    /// and so it does where one of them draws art whose place is unknown.
     fn shows_through_to(&self, below: &Self, looks: &Looks) -> bool {
         if !looks.take(1) {
             return true;
+        }
+        if self.unknown || below.unknown {
+            return self.shows.is_some() && self.paints() && below.paints();
         }
         let Some((reach, (ink, under))) = self.shows.zip(self.ink.as_ref().zip(below.ink.as_ref())) else { return false };
         if ink.meet(reach, under, below.reach, looks) {
@@ -249,10 +260,8 @@ impl Told<'_> {
             line.ink_turned.iter().copied().chain(upright.iter().chain(&line.undrawn_ink).copied().map(OrientedBox::aligned))
         });
         let painted = has_paint(n, text);
-        let widths = text.runs.iter().filter(|r| r.style.has_stroke()).map(|r| r.style.stroke_width);
-        let half_width = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { s.width / 2.0 } else { 0.0 };
-        let characters = widths.fold(0.0, f64::max) / 2.0 * text.xf.determinant().abs().sqrt();
-        let reach = items.iter().map(half_width).fold(characters, f64::max);
+        let unknown = painted && lines.iter().any(|line| line.has_type3);
+        let reach = stroke_reach(n, text);
         let shows = if n.opacity < OPAQUE || n.blend != BlendMode::Normal {
             Some(reach)
         } else {
@@ -260,7 +269,7 @@ impl Told<'_> {
         };
         let corners = text.char_paint_reach().max(n.appearance.outset());
         let ink = if painted { Boxes::of(ink.collect()) } else { None };
-        Some((object, TypeArt { node: n, text, ink, reach, corners, shows, drawn: OnceCell::new() }))
+        Some((object, TypeArt { node: n, text, ink, unknown, reach, corners, shows, drawn: OnceCell::new() }))
     }
 }
 
@@ -410,7 +419,7 @@ mod tests {
         let node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
         let element = |x: f64, shows: Option<f64>| {
             let ink = Some(row(x, 1));
-            Some((0, vec![TypeArt { node: &node, text: &text, ink, reach: 0.0, corners: 0.0, shows, drawn: OnceCell::new() }]))
+            Some((0, vec![TypeArt { node: &node, text: &text, ink, unknown: false, reach: 0.0, corners: 0.0, shows, drawn: OnceCell::new() }]))
         };
         let sizes = |between: usize| {
             let clear = (1..=between).map(|i| element(20.0 * i as f64, None));

@@ -957,8 +957,10 @@ fn a_stroke_over_a_stroke_of_a_knockout_group_goes_in_it() {
 /// stroke of the text object that is over that type alone goes in the group too.
 #[test]
 fn a_stroke_over_type_with_an_object_stroke_in_a_knockout_group_goes_in_it() {
-    // The type with the object's stroke goes from 40 to 95, past the other lines, which end at 56.
-    for (x, want) in [(80.0, vec![4]), (120.0, vec![3, 1])] {
+    // The type with the object's stroke goes from 40 to 95, past the other lines, which end at 56. Half the
+    // width of that stroke goes past it. The stroke is see-through: such an object of the file is compared
+    // only as the strokes are matched with the type below them.
+    for (x, width, want) in [(80.0, 1.0, vec![4]), (120.0, 1.0, vec![3, 1]), (100.0, 20.0, vec![4]), (110.0, 20.0, vec![3, 1])] {
         let mut d = Document::new(300.0, 100.0);
         let mut lines = vec![
             typed_line(&mut d, "A", 20.0, red_fill(), 0.5),
@@ -967,10 +969,55 @@ fn a_stroke_over_type_with_an_object_stroke_in_a_knockout_group_goes_in_it() {
             typed_line(&mut d, "E", x, blue_stroke(), 0.25),
         ];
         lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
-        let stroke = StrokeLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 1.0);
+        let stroke = StrokeLayer { opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), width) };
         lines[1].0.appearance.items.push(AppearanceItem::Stroke(stroke));
         let nodes = rebuilt(&mut d, lines, |_| {});
+        let sizes: Vec<usize> = nodes.iter().map(|n| n.children().map_or(1, Vec::len)).collect();
+        assert_eq!(sizes, want, "stroke at {x}, over one {width} points wide");
+    }
+}
+
+/// The strokes of characters reach as far as the type's matrix stretches them, also where it squeezes them as
+/// much the other way.
+#[test]
+fn a_stroke_over_a_stretched_stroke_of_a_knockout_group_goes_in_it() {
+    // The stroke of the B goes 4 points past its ink, which ends at 50, and that of the C 1 point.
+    for (x, want) in [(53.0, vec![3]), (57.0, vec![2, 1])] {
+        let mut d = Document::new(300.0, 100.0);
+        let mut lines = vec![
+            typed_line(&mut d, "A", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "B", 25.0, blue_stroke(), 0.25),
+            typed_line(&mut d, "C", x, blue_stroke(), 0.25),
+        ];
+        lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
+        let NodeKind::Text(stretched) = &mut lines[1].0.kind else { panic!("the B is type") };
+        stretched.xf *= kurbo::Affine::scale_non_uniform(4.0, 0.25);
+        // Its letter is small, so that only the stroke's reach past the ink is near the C.
+        stretched.runs[0].style.size = 5.0;
+        let nodes = rebuilt(&mut d, lines, |_| {});
         assert_eq!(nodes.iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>(), want, "stroke at {x}");
+    }
+}
+
+/// What the glyphs of a Type 3 font on a line draw may be anywhere, so see-through type of the text object
+/// drawn after the line is in one knockout group with it. A line without paint draws nothing.
+#[test]
+fn type_after_a_line_with_type3_glyphs_is_in_a_knockout_group_with_it() {
+    let unpainted = || CharStyle { fill: Paint::None, ..red_fill() };
+    for (below, above, type3, want) in [
+        (red_fill(), blue_stroke(), true, vec![2]),
+        (red_fill(), red_fill(), true, vec![2]),
+        (unpainted(), red_fill(), true, vec![1, 1]),
+        (red_fill(), blue_stroke(), false, vec![1, 1]),
+        (red_fill(), red_fill(), false, vec![1, 1]),
+    ] {
+        let mut d = Document::new(300.0, 100.0);
+        let what = format!("{:?} under {:?}, Type 3: {type3}", below.fill, above.fill);
+        let mut lines = vec![typed_line(&mut d, "A", 20.0, below, 0.5), typed_line(&mut d, "C", 120.0, above, 0.25)];
+        lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
+        lines[0].1.has_type3 = type3;
+        let nodes = rebuilt(&mut d, lines, |_| {});
+        assert_eq!(nodes.iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>(), want, "{what}");
     }
 }
 
@@ -1757,8 +1804,69 @@ fn type_in_a_type3_font_over_a_see_through_stroke_of_a_span_is_over_it() {
     }
 }
 
+/// See-through type after a line of Type 3 glyphs alone is in a knockout group with it when both are of one
+/// text object, also where the line is replacement text.
+#[test]
+fn see_through_type_after_a_type3_line_of_its_text_object_is_in_a_knockout_group() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let font = type3_font(t3, 'B', 600.0, "0 0 600 700 re f");
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 0.5 >> >>");
+    let after = "/G gs /F1 24 Tf 0 -60 Td (H) Tj ET";
+    for (content, grouped) in [
+        (format!("BT /T3 24 Tf 20 150 Td (B) Tj {after}"), true),
+        (format!("BT /T3 24 Tf 20 150 Td /Span << /ActualText (B) >> BDC (B) Tj EMC {after}"), true),
+        (format!("BT /T3 24 Tf 20 150 Td (B) Tj ET BT 20 150 Td {after}"), false),
+    ] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let bytes = pdf_with(&[page], &font.each_ref().map(String::as_str), None);
+        let d = import_with_report(&bytes, &ImportOptions::default()).unwrap().document;
+        assert_eq!(drawn_types(&d).len(), 2, "{content}: both are type");
+        let want = if grouped { vec![vec!["type", "type"]] } else { vec![] };
+        assert_eq!(knocked_out(&d), want, "{content}");
+    }
+}
+
+/// An invisible Type 3 glyph on a line with painted type of another text object doesn't tell whose the line is:
+/// see-through type is in a knockout group with the line when the painted type is of its text object. A line of
+/// invisible Type 3 glyphs alone is of theirs, so it goes in a group that is drawn around it. They draw nothing,
+/// so see-through type apart from the painted type is in no group.
+#[test]
+fn an_invisible_type3_glyph_leaves_its_line_to_the_text_object_of_the_painted_type() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    let t3 = first_extra(1);
+    let font = type3_font(t3, 'B', 600.0, "0 0 600 700 re f");
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> /T3 {t3} 0 R >> /ExtGState << /G << /ca 0.5 >> >>");
+    // The B is 14.4 points wide and the H 17.328.
+    let painted = "ET BT /F1 24 Tf 34.4 150 Td 0 Tr (H) Tj /G gs 1 0 0 1 34.4 150 Tm (H) Tj ET";
+    let apart = "ET BT /F1 24 Tf 34.4 150 Td 0 Tr (H) Tj /G gs 1 0 0 1 34.4 90 Tm (H) Tj ET";
+    for (content, types, group) in [
+        (format!("BT /T3 24 Tf 20 150 Td 3 Tr (B) Tj {painted}"), &["BH", "H"][..], Some(2)),
+        (format!("BT /T3 24 Tf 20 150 Td 3 Tr (B) Tj {apart}"), &["BH", "H"][..], None),
+        (format!("BT /T3 24 Tf 20 150 Td 3 Tr /Span << /ActualText (B) >> BDC (B) Tj EMC {painted}"), &["BH", "H"][..], Some(2)),
+        (
+            "BT /F1 24 Tf 20 150 Td (H) Tj ET BT /T3 24 Tf 37.328 150 Td 3 Tr (B) Tj 0 Tr /G gs /F1 24 Tf 1 0 0 1 20 150 Tm (H) Tj ET".to_string(),
+            &["HB", "H"][..],
+            None,
+        ),
+        (
+            "BT /F1 24 Tf 20 150 Td (H) Tj 3 Tr /T3 24 Tf 0 -60 Td (B) Tj 0 Tr /G gs /F1 24 Tf 0 60 Td (H) Tj ET".to_string(),
+            &["H", "B", "H"][..],
+            Some(3),
+        ),
+    ] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let bytes = pdf_with(&[page], &font.each_ref().map(String::as_str), None);
+        let d = import_with_report(&bytes, &ImportOptions::default()).unwrap().document;
+        let texts: Vec<String> = drawn_types(&d).into_iter().map(|(_, runs)| runs.into_iter().map(|run| run.0).collect()).collect();
+        assert_eq!(texts, types, "{content}");
+        let want: Vec<Vec<&str>> = group.map(|size| vec!["type"; size]).into_iter().collect();
+        assert_eq!(knocked_out(&d), want, "{content}");
+    }
+}
+
 /// A ToUnicode map of these one-byte codes to the characters each stands for.
-fn to_unicode_map(codes: &[(u8, &str)]) -> String {
+pub(super) fn to_unicode_map(codes: &[(u8, &str)]) -> String {
     let rows: String = codes
         .iter()
         .map(|(code, text)| {
@@ -1889,6 +1997,28 @@ fn a_type3_space_after_a_span_reaches_its_glyph_limit_warns_if_it_paints() {
             let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
             assert_eq!(told, want, "{count} glyphs, {procedure}: {:?}", report.warnings);
         }
+    }
+}
+
+/// So does one that stands for so long a text that the span can't wait on it too, with few glyphs before it.
+#[test]
+fn a_type3_space_that_takes_a_span_past_its_byte_limit_warns_if_it_paints() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    const LONG: usize = 60_000;
+    let t3 = first_extra(1);
+    let map = t3 + 3;
+    let resources = format!("/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode {map} 0 R >> /T3 {t3} 0 R >>");
+    let long_x = to_unicode_map(&[(b'x', &"x".repeat(LONG))]);
+    let long_space = to_unicode_map(&[(b' ', &" ".repeat(LONG))]);
+    // As many glyphs as fit in 8 MiB with room for the names of their look, and too few for the space.
+    let first = "(x) Tj 0 0 Td ".repeat((8 << 20) / LONG);
+    let content = format!("BT /F1 20 Tf 20 160 Td /Span << /ActualText (one two) >> BDC {first} 0 -100 Td /T3 20 Tf <20> Tj EMC ET");
+    for (procedure, want) in [("0 0 600 700 re f", 1), ("", 0)] {
+        let [font, glyph, _] = type3_font(t3, ' ', 600.0, procedure);
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let report = import_with_report(&pdf_with(&[page], &[&font, &glyph, &long_space, &long_x], None), &ImportOptions::default()).unwrap();
+        let told = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_TEXT_ON_FIRST_LINES).count();
+        assert_eq!(told, want, "{procedure}: {:?}", report.warnings);
     }
 }
 
@@ -2332,6 +2462,30 @@ fn a_first_stroke_of_a_span_after_a_change_of_blend_mode_replaces_the_fill_of_it
     let report = report_with_states("/M << /BM /Multiply >> /N << /BM /Normal >> /G << /CA 0.5 >>", &content);
     assert_eq!(knocked_out(&report.document), vec![vec!["type", "type", "type"]], "{content}");
     assert!(!report.warnings.iter().any(|w| w == crate::import::SPAN_LETTERS_SHOW_BELOW), "{content}: {:?}", report.warnings);
+}
+
+/// A see-through stroke of a span over a fill of its text object on another layer can't go in one object or
+/// knockout group with it: a warning tells that the fill shows through. On the fill's own layer it can.
+#[test]
+fn a_see_through_stroke_of_a_span_over_a_fill_on_another_layer_is_told_with_a_warning() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
+    let [low, high] = [0, 1].map(|i| first_extra(1) + i);
+    let resources = format!(
+        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /G << /CA 0.5 >> >> \
+         /Properties << /Low {low} 0 R /High {high} 0 R >>"
+    );
+    let layers = ["<< /Type /OCG /Name (Low) >>", "<< /Type /OCG /Name (High) >>"];
+    let catalog = format!("/OCProperties << /OCGs [{low} 0 R {high} 0 R] /D << >> >> ");
+    for (layer, told) in [("Low", 0), ("High", 1)] {
+        let strokes = format!("/G gs 1 Tr /OC /{layer} BDC 1 0 0 1 20 80 Tm (AB) Tj EMC");
+        let content = in_span("AB", &format!("0 Tr /OC /Low BDC 1 0 0 1 20 80 Tm (AB) Tj EMC {strokes}"));
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(300.0, 200.0, &content) };
+        let report = import_with_report(&pdf_with_catalog(&[page], &layers, &catalog, None), &ImportOptions::default()).unwrap();
+        let types: Vec<(String, (bool, bool))> = type_looks(&report.document).into_iter().map(|look| (look.0, look.2)).collect();
+        assert_eq!(types, [("AB".to_string(), (true, false)), ("AB".to_string(), (false, true))], "stroke on {layer}");
+        let warnings = report.warnings.iter().filter(|w| w.as_str() == crate::import::SPAN_LETTERS_SHOW_BELOW).count();
+        assert_eq!(warnings, told, "stroke on {layer}: {:?}", report.warnings);
+    }
 }
 
 /// A glyph of a span drawn again after a new one of the same operator is over the stroke of the new one, as

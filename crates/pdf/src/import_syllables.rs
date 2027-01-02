@@ -67,11 +67,13 @@ pub(crate) fn drawn_in_reading_order(chars: &[char], glyphs: &[usize]) -> bool {
 
 /// Whether each sign of `chars`, drawn as for [`reading_order`], that is drawn before its consonant
 /// comes after a letter it can belong to: a consonant or a dotted circle, with any nuktas and medials.
+/// A glyph that starts with a left-side vowel sign counts as one, whatever it shows after the sign.
 pub(crate) fn signs_follow_letters(chars: &[char], glyphs: &[usize]) -> bool {
     let line = Line { chars, glyphs };
+    let drawn_first = |g: &[char]| g.first().is_some_and(|&c| left_vowel(c)) || pre_base_ra(g);
     let mut after_letter = false;
     for (i, &c) in chars.iter().enumerate() {
-        if !after_letter && line.glyph_is(i, |g| left_sign(g) || pre_base_ra(g)).is_some() {
+        if !after_letter && line.glyph_is(i, drawn_first).is_some() {
             return false;
         }
         after_letter = consonant(c) || c == DOTTED_CIRCLE || (after_letter && (nukta(c) || medial(c)));
@@ -185,7 +187,8 @@ impl Line<'_> {
             }
         }
         let Some(cluster) = self.cluster(base) else {
-            return if base > start { Err(Uncertain) } else { Ok(None) };
+            // The letter that a sign with a nukta or a medial belongs to isn't certain when none is before it.
+            return if base > start || self.glyph_is(base, compound_sign).is_some() { Err(Uncertain) } else { Ok(None) };
         };
         if cluster.dead {
             // R16: a visible virama keeps a left-side vowel sign after it.
@@ -230,6 +233,11 @@ impl Line<'_> {
 /// A glyph of a left-side vowel sign, with any marks above it.
 fn left_sign(glyph: &[char]) -> bool {
     glyph.split_first().is_some_and(|(&first, rest)| left_vowel(first) && rest.iter().all(|&c| mark(c)))
+}
+
+/// A glyph of a left-side vowel sign, with any marks, nuktas and medials of its syllable.
+fn compound_sign(glyph: &[char]) -> bool {
+    glyph.split_first().is_some_and(|(&first, rest)| left_vowel(first) && rest.iter().all(|&c| mark(c) || nukta(c) || medial(c)))
 }
 
 /// A glyph of a subjoined ra that is drawn before its consonant: Malayalam, Myanmar and Khmer.
@@ -574,6 +582,13 @@ mod tests {
             assert_eq!(signs_follow_letters(&drawn, &vec![1; drawn.len()]), follow, "{drawn:?}");
         }
         assert!(signs_follow_letters(&['\u{0915}', '\u{093F}'], &[2, 0]));
+        // A glyph of a sign with a nukta after it is drawn before its consonant too.
+        let with_nukta = ['\u{093F}', '\u{093C}', '\u{0915}', '\u{093F}', '\u{0915}'];
+        assert!(!signs_follow_letters(&with_nukta, &[2, 0, 1, 1, 1]));
+        assert!(signs_follow_letters(&with_nukta[2..], &[1, 1, 1]));
+        // Which letter it belongs to isn't certain, and it is no text in reading order as it stands.
+        assert!(!drawn_in_reading_order(&with_nukta[..3], &[2, 0, 1]));
+        assert!(reading_order(&with_nukta[..3], &[2, 0, 1]).is_none());
     }
 
     #[test]

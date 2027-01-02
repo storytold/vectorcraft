@@ -17,8 +17,7 @@ const CLEAR: f64 = 0.05;
 /// How far, in points, the straight sides that stand for a curve may be from it.
 const SIDE_ERROR: f64 = 0.01;
 
-/// The width of the widest stroke outlined, in points. The outline takes the width in single precision, which
-/// is off by much less than [`CLEAR`] up to here.
+/// The width of the widest stroke outlined, in points.
 const MAX_WIDTH: f64 = 10_000.0;
 
 /// The most steps one import takes to compare areas: the elements of paths and the pairs of sides looked at.
@@ -185,7 +184,7 @@ impl Areas {
 mod tests {
     use craft_geom::PathData;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, Dash};
+    use vectorcraft_doc::{Appearance, Dash, LineJoin};
 
     use super::*;
 
@@ -274,6 +273,26 @@ mod tests {
                 }
             }
             assert_eq!(Areas::default().may_overlap(&frame, &far), overlap, "{width}");
+        }
+    }
+
+    /// The tip of a sharp mitered corner is where the exact width of the stroke puts it: half the width over
+    /// the sine of half the angle between the sides, past their corner.
+    #[test]
+    fn a_miter_tip_counts_by_the_exact_stroke_width() {
+        // The sides are 2.04 up and down 1000 points from the corner at 0, 0.
+        let tip = |width: f64| width / 2.0 * 1000f64.hypot(2.04) / 2.04;
+        let left = tip(8192.0) + 0.07;
+        let beyond = path(2, &format!("M{left} -5 H{} V5 H{left} Z", left + 10.0), false);
+        // The second width is 8192 in single precision, and its tip is 0.118 points further out.
+        for (width, overlap) in [(8_192.0, false), (8_192.000_48, true)] {
+            let mut corner = path(1, "M-1000 -2.04 L0 0 L-1000 2.04", true);
+            for item in &mut corner.appearance.items {
+                if let AppearanceItem::Stroke(st) = item {
+                    (st.width, st.join, st.miter_limit) = (width, LineJoin::Miter, 500.0);
+                }
+            }
+            assert_eq!(Areas::default().may_overlap(&corner, &beyond), overlap, "{width}");
         }
     }
 

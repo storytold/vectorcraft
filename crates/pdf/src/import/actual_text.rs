@@ -456,8 +456,7 @@ impl ActualText {
         let repeats = last.as_ref().filter(alike).is_some_and(|last| {
             let since = self.reaches.get(last.index.saturating_add(1)..).unwrap_or_default();
             self.pairs = self.pairs.saturating_add(since.len());
-            let meets = |a: &Rect| a.x0 < reach.x1 && reach.x0 < a.x1 && a.y0 < reach.y1 && reach.y0 < a.y1;
-            self.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < at && meets(a))
+            self.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < at && overlap(a, &reach))
         });
         let again = if (first && !hidden) || (g.strokes() && drawn.unstroked) {
             Again::First
@@ -470,7 +469,7 @@ impl ActualText {
         let replaces = [&drawn.fill, &drawn.stroke].into_iter().flatten().any(|last| object.is_some() && last.run.text.object == object);
         g.set_replaces(replaces);
         let dashes = run.stroke.as_ref().map_or(0, |stroke| std::mem::size_of_val(stroke.dash_array.as_slice()));
-        let bytes = std::mem::size_of::<Drawing>().saturating_add(g.look_bytes()).saturating_add(dashes);
+        let bytes = std::mem::size_of::<Drawing>().saturating_add(look_bytes(&g.look)).saturating_add(dashes);
         let last = Some(Drawing { run, pass, index: self.reaches.len() });
         self.reaches.push((reach, until));
         if g.strokes() {
@@ -483,6 +482,46 @@ impl ActualText {
             (self.drawn, self.reaches) = (HashMap::new(), vec![]);
         }
         again
+    }
+
+    /// Count the waiting glyphs of Type 3 fonts drawn again that leave something in the art in
+    /// [`Waiting::shown`], by the rule of [`Self::again`]: one that repeats the last at its place adds
+    /// nothing, and one over others there comes in only as art. Each glyph is looked at once, where a
+    /// change ends the open line: no glyph after it repeats one before it.
+    fn note_letters_again(&mut self) {
+        let mut looks = std::mem::take(&mut self.waiting.looks);
+        let from = std::mem::replace(&mut looks.glyphs, self.waiting.glyphs.len());
+        let glyphs = self.waiting.glyphs.get(from..).unwrap_or_default();
+        let mut shown = self.waiting.shown;
+        let until = if glyphs.iter().any(|g| g.letter.is_some()) { last_repeats(glyphs) } else { vec![] };
+        for ((i, g), until) in (from..).zip(glyphs).zip(until) {
+            if g.space() && g.drawn().is_some() {
+                looks.pass = i;
+            }
+            let Some(letter) = g.letter.as_deref().filter(|_| g.look.fill.is_some()) else { continue };
+            let Some((_, reach)) = g.drawing() else { continue };
+            let place = g.place();
+            let last = looks.drawn.get(&place).copied();
+            let alike = |last: usize| self.waiting.glyphs.get(last).is_some_and(|last| last.stretch == g.stretch && repeats_letter(last, g));
+            let repeats = last.filter(|(last, _)| *last >= looks.pass && alike(*last)).is_some_and(|(_, index)| {
+                let since = looks.reaches.get(index.saturating_add(1)..).unwrap_or_default();
+                looks.pairs = looks.pairs.saturating_add(since.len());
+                looks.pairs <= MAX_SPAN_PAIRS && !since.iter().any(|(a, until)| *until < i && overlap(a, &reach))
+            });
+            if repeats {
+                continue;
+            }
+            let forgotten = self.drawn_bytes > MAX_SPAN_BYTES;
+            let over = last.is_some() || forgotten || self.drawn.contains_key(&place) || self.hidden_at(g.origin());
+            let shows = if over { !letter.art.is_empty() } else { !g.blank() };
+            if shows {
+                shown = shown.max(i.saturating_add(1));
+            }
+            looks.drawn.insert(place, (i, looks.reaches.len()));
+            looks.reaches.push((reach, from.saturating_add(until)));
+        }
+        self.waiting.shown = shown;
+        self.waiting.looks = looks;
     }
 
     /// Something else is drawn next, or the blend mode or the soft mask changes: a glyph drawn just as
@@ -529,11 +568,13 @@ impl ActualText {
 
     /// Note a Type 3 glyph by its `key` and placement `at`. Read its art if it repeats at that place,
     /// if invisible glyphs keep its text there ([`Self::hidden_at`]), or if invisible glyphs waiting for
-    /// the replacement may keep the text.
-    pub(super) fn draws_letter_again(&mut self, key: u128, at: &Placement) -> bool {
+    /// the replacement may keep the text. `None`: its art isn't needed. `Some(false)`: only the last of
+    /// these holds, so its art may not be.
+    pub(super) fn draws_letter_again(&mut self, key: u128, at: &Placement) -> Option<bool> {
         let place = (key, None, [at.origin.x.to_bits(), at.origin.y.to_bits()], Some(way(at)));
         let drawn = |letters: &mut HashSet<Place>| letters.contains(&place) || (letters.len() < MAX_SPAN_FILLS && !letters.insert(place));
-        self.active() && (drawn(&mut self.letters) || self.hidden_at(place.2) || (self.gathering && self.waiting_unseen))
+        let again = self.active() && (drawn(&mut self.letters) || self.hidden_at(place.2));
+        (again || (self.active() && self.gathering && self.waiting_unseen)).then_some(again)
     }
 
     /// Where the character at `index` of the replacement ([`Self::draws`]) is in the part placed
@@ -715,8 +756,11 @@ pub(super) struct Waiting {
     /// How many of [`Self::changes`] can end the open line ([`SpanGlyph::stretch`]).
     stretch: usize,
     /// How many of [`Self::glyphs`] are drawn up to the last one that leaves something in the art:
-    /// one that isn't [blank](SpanGlyph::blank), or a [space with ink](Builder::keeps_space_ink).
+    /// one that isn't [blank](SpanGlyph::blank), or a [space with ink](Builder::keeps_space_ink). Those of
+    /// Type 3 fonts [drawn again](SpanGlyph::letter_again) count once they are
+    /// [looked at](ActualText::note_letters_again).
     shown: usize,
+    looks: LetterLooks,
     /// One of [`Self::glyphs`] has a stroke.
     stroked: bool,
     /// How many of [`Self::glyphs`] the changes have added to the art.
@@ -743,6 +787,33 @@ pub(super) struct Waiting {
     groups: Option<OpenGroups>,
 }
 
+impl Waiting {
+    /// How many bytes it keeps with one more glyph, which stands for `own` in `look`. Glyphs one after
+    /// another in the same look share it.
+    fn bytes_with(&self, own: &str, look: &Look) -> usize {
+        let bytes = self.bytes.saturating_add(own.len());
+        let shared = self.glyphs.last().is_some_and(|last| *last.look == *look);
+        if shared { bytes } else { bytes.saturating_add(look_bytes(look)) }
+    }
+}
+
+/// What the waiting glyphs of Type 3 fonts draw, for [`ActualText::note_letters_again`].
+#[derive(Default)]
+struct LetterLooks {
+    /// How many of [`Waiting::glyphs`] were looked at.
+    glyphs: usize,
+    /// The last filled one at each place that doesn't repeat the one before it there: its index in
+    /// [`Waiting::glyphs`] and its place in [`Self::reaches`].
+    drawn: HashMap<Place, (usize, usize)>,
+    /// A box round all that each of those paints, and the index of the last glyph that repeats it.
+    reaches: Vec<(Rect, usize)>,
+    /// The index of the last space of an outline font with ink, after which no glyph repeats one before it
+    /// ([`ActualText::end_pass`]).
+    pass: usize,
+    /// How many of [`Self::reaches`] were compared with glyphs drawn again ([`MAX_SPAN_PAIRS`]).
+    pairs: usize,
+}
+
 /// What [`Builder::actual_type3_glyph`] needs of a glyph of a Type 3 font in a span beyond its
 /// placement and look.
 pub(super) struct ActualLetter {
@@ -758,6 +829,8 @@ pub(super) struct ActualLetter {
     pub(super) over: Option<Affine>,
     /// Its art may show what is below it.
     pub(super) see_through: bool,
+    /// The span drew it at this place before, or invisible glyphs keep the text there.
+    pub(super) again: bool,
     /// How many of the import's objects the art takes, without the cells of patterns read for it.
     pub(super) objects: usize,
 }
@@ -801,6 +874,7 @@ struct SpanLetter {
     reach: Option<Rect>,
     over: Option<Affine>,
     see_through: bool,
+    again: bool,
     objects: usize,
     /// The text-showing operator that shows it.
     text: GlyphText,
@@ -853,6 +927,11 @@ impl SpanGlyph {
     /// The art read for a Type 3 glyph drawn again.
     fn art(&self) -> &[Arc<Node>] {
         self.letter.as_ref().map(|letter| letter.art.as_slice()).unwrap_or_default()
+    }
+
+    /// It is a filled Type 3 glyph that the span drew at its place before, or where invisible glyphs keep the text.
+    fn letter_again(&self) -> bool {
+        self.look.fill.is_some() && self.letter.as_ref().is_some_and(|letter| letter.again)
     }
 
     /// Its Type 3 art may show what is below it.
@@ -970,22 +1049,6 @@ impl SpanGlyph {
         self.blank().then(|| self.draws(true).chars().count())
     }
 
-    /// How many bytes its look's names and paints keep, which the file may make very long.
-    fn look_bytes(&self) -> usize {
-        let name = |name: &Option<String>| name.as_ref().map_or(0, String::len);
-        let paint = |paint: Option<&Paint>| match paint {
-            Some(Paint::Solid { swatch, .. }) => name(swatch),
-            Some(Paint::Gradient(g)) => {
-                let stops = g.gradient.stops.as_slice();
-                std::mem::size_of_val(stops) + stops.iter().map(|s| name(&s.swatch)).sum::<usize>()
-            }
-            Some(Paint::Pattern { pattern, .. }) => pattern.len(),
-            Some(Paint::None) | None => 0,
-        };
-        let look = &self.look;
-        look.family.len() + look.style.len() + name(&look.version) + paint(look.fill.as_ref()) + paint(look.stroke.as_ref().map(|s| &s.paint))
-    }
-
     /// Its outline as drawn; `None` for a Type 3 glyph and one that shows nothing.
     fn drawn(&self) -> Option<GlyphRun> {
         let o = self.outline.as_ref()?;
@@ -1038,6 +1101,33 @@ impl SpanGlyph {
             None => line.push_content(&self.look, self.at, self.opacity, self.advance, content),
         }
     }
+}
+
+/// How many bytes the names and paints of `look` keep, which the file may make very long.
+fn look_bytes(look: &Look) -> usize {
+    let name = |name: &Option<String>| name.as_ref().map_or(0, String::len);
+    let paint = |paint: Option<&Paint>| match paint {
+        Some(Paint::Solid { swatch, .. }) => name(swatch),
+        Some(Paint::Gradient(g)) => {
+            let stops = g.gradient.stops.as_slice();
+            std::mem::size_of_val(stops) + stops.iter().map(|s| name(&s.swatch)).sum::<usize>()
+        }
+        Some(Paint::Pattern { pattern, .. }) => pattern.len(),
+        Some(Paint::None) | None => 0,
+    };
+    look.family.len() + look.style.len() + name(&look.version) + paint(look.fill.as_ref()) + paint(look.stroke.as_ref().map(|s| &s.paint))
+}
+
+/// Whether the Type 3 glyph `later` adds nothing over `earlier`, the one drawn last at its place
+/// ([`ActualText::again`]).
+fn repeats_letter(earlier: &SpanGlyph, later: &SpanGlyph) -> bool {
+    let drawn = earlier.drawing().zip(later.drawing());
+    !later.draws_lines() && drawn.is_some_and(|((a, _), (b, _))| adds_nothing(&a, &b, later.shows_below()))
+}
+
+/// Whether `a` and `b` share some area.
+fn overlap(a: &Rect, b: &Rect) -> bool {
+    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
 }
 
 /// Whether `n` or art in it has a stroke, or is the outline of a line, also of one round glyphs.
@@ -1455,9 +1545,9 @@ impl Builder<'_> {
     pub(super) fn actual_type3_glyph(&mut self, font: u128, at: Placement, look: Look, opacity: f32, advance: f64, letter: ActualLetter) {
         // Glyphs of a Type 3 font kept as art before the span are below its type.
         self.flush_type3();
-        let ActualLetter { own, key, art, reach, over, see_through, objects } = letter;
+        let ActualLetter { own, key, art, reach, over, see_through, again, objects } = letter;
         let text = GlyphText { spanned: true, ..self.glyph_text() };
-        let letter = Some(Box::new(SpanLetter { key, art, reach, over, see_through, objects, text }));
+        let letter = Some(Box::new(SpanLetter { key, art, reach, over, see_through, again, objects, text }));
         let (glyph, placement, top, outline, look) = (None, None, None, None, Arc::new(look));
         let (stretch, blended, over, of_letter) = (0, false, false, false);
         self.span_glyph(SpanGlyph {
@@ -1491,9 +1581,8 @@ impl Builder<'_> {
         paint: &craft::pdf::interpret::Paint<'a>,
         drawn: (&Look, f32),
     ) -> bool {
-        if !self.actual.draws_letter_again(letter.key, at) {
-            return true;
-        }
+        let Some(again) = self.actual.draws_letter_again(letter.key, at) else { return true };
+        letter.again = again;
         let hides = !self.composites(drawn.1) && matches!(drawn.0.fill, Some(Paint::Solid { .. }));
         // One before a change that can end the line may show another way.
         let waiting = &self.actual.waiting;
@@ -1534,17 +1623,16 @@ impl Builder<'_> {
         g.placement = self.actual.placement(&g);
         g.blended = self.composites(1.0);
         let waiting = &self.actual.waiting;
-        let mut bytes = waiting.bytes.saturating_add(g.own.len());
-        match waiting.glyphs.last() {
-            Some(last) if last.look == g.look => g.look = last.look.clone(),
-            _ => bytes = bytes.saturating_add(g.look_bytes()),
+        let mut bytes = waiting.bytes_with(&g.own, &g.look);
+        if let Some(last) = waiting.glyphs.last().filter(|last| last.look == g.look) {
+            g.look = last.look.clone();
         }
         if waiting.glyphs.len() >= MAX_SPAN_GLYPHS || bytes > MAX_SPAN_BYTES {
             self.place_full_span();
-            bytes = g.own.len().saturating_add(g.look_bytes());
+            bytes = g.own.len().saturating_add(look_bytes(&g.look));
         }
         self.actual.waiting_unseen |= self.actual.gathering && g.paint().is_none();
-        let shows = !g.blank() || self.keeps_space_ink(&g);
+        let shows = !g.letter_again() && (!g.blank() || self.keeps_space_ink(&g));
         let waiting = &mut self.actual.waiting;
         g.stretch = waiting.stretch;
         waiting.bytes = bytes;
@@ -1556,7 +1644,8 @@ impl Builder<'_> {
     }
 
     /// Whether `g` is a space that paints ink in a font kept with the document: it comes in as an outline where
-    /// it has no text. One in another font, a Type 3 font included, leaves nothing in the art there.
+    /// it has no text. One in another font leaves nothing in the art there, but for a space of a Type 3 font
+    /// drawn again ([`ActualText::note_letters_again`]).
     fn keeps_space_ink(&self, g: &SpanGlyph) -> bool {
         let Some(o) = g.outline.as_deref().filter(|_| g.space() && g.paint().is_some()) else { return false };
         if o.glyph.outline().elements().is_empty() {
@@ -1572,11 +1661,13 @@ impl Builder<'_> {
         self.place_span();
     }
 
-    /// Returns whether to read the next Type 3 glyph's ink. A stroke may be under it, or the open span
-    /// has placed its replacement text ([`ActualText::cut`]) or reached its glyph limit.
-    pub(super) fn reads_type3_ink(&self) -> bool {
+    /// Returns whether to read the ink of the next Type 3 glyph, which stands for `own` in `look`. A stroke may
+    /// be under it, or the open span has placed its replacement text ([`ActualText::cut`]) or can't wait on
+    /// this glyph too ([`MAX_SPAN_GLYPHS`], [`MAX_SPAN_BYTES`]).
+    pub(super) fn reads_type3_ink(&self, own: &str, look: &Look) -> bool {
         self.actual.cut
             || self.actual.waiting.glyphs.len() >= MAX_SPAN_GLYPHS
+            || self.actual.waiting.bytes_with(own, look) > MAX_SPAN_BYTES
             || self.actual.waiting.stroked
             || !self.held.is_empty()
             || self.text.as_ref().is_some_and(TextLine::has_strokes_over)
@@ -1667,9 +1758,14 @@ impl Builder<'_> {
                 let empty_repeated_frame = !idle
                     && waiting.empty_pair.is_none()
                     && self.text.is_none()
-                    && self.stack.last().is_some_and(|frame| matches!(frame.kind, FrameKind::Repeated(_)) && frame.children.is_empty())
-                    && waiting.shown == 0;
-                let empty = inner.is_some_and(|before| waiting.shown <= before) || empty_repeated_frame;
+                    && self.stack.last().is_some_and(|frame| matches!(frame.kind, FrameKind::Repeated(_)) && frame.children.is_empty());
+                // How many glyphs are drawn before the clip, when it is empty if those in it show nothing.
+                let before = inner.or(empty_repeated_frame.then_some(0));
+                if before.is_some() {
+                    self.actual.note_letters_again();
+                }
+                let waiting = &mut self.actual.waiting;
+                let empty = before.is_some_and(|before| waiting.shown <= before);
                 let after_empty = waiting.empty_pair.replace(empty).unwrap_or_else(|| self.clip_pair.ended_empty());
                 waiting.last_clip = None;
                 return layerless || !idle || after_empty;
@@ -2066,7 +2162,7 @@ impl Builder<'_> {
         let covered = over.is_some_and(|(key, on_page)| self.type3_under_strokes(key, on_page));
         self.push_span_glyph(g, (spaces, false), false, Self::flush_text);
         if let Some(line) = &mut self.text {
-            line.has_type3 = true;
+            line.note_type3(g.letter.as_ref().and_then(|letter| letter.text.object), g.paint().is_some());
             // The strokes of the line's earlier glyphs come in over all of it. Another line has none yet.
             if covered && line.has_strokes_over() {
                 self.warn(SPAN_STROKES_OVER_FILLS);

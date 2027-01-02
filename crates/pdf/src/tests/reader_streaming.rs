@@ -536,6 +536,48 @@ fn external_masks_and_patterns_used_to_draw_warn() {
     }
 }
 
+/// In a tiling cell, as on a page, clips that leave no area leave out a form with external data without a
+/// warning, and an image in them is read.
+#[test]
+fn an_external_form_in_clips_without_area_in_a_tiling_cell_does_not_warn() {
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100]";
+    let extra = [
+        stream(&format!("{form} /F (art.raw)"), b""),
+        stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /F (art.raw)", b""),
+        stream(form, b"/ExtForm Do"),
+        stream(&format!("{form} /Matrix [1 0 0 1 3 3]"), b"0 0 1 1 re W n /ExtForm Do"),
+    ];
+    let first = "1 1 1 1 re W n";
+    let none = format!("{first} 3 3 1 1 re W n");
+    for (cell, warned) in [
+        (format!("q {none} /ExtForm Do Q"), false),
+        (format!("q {none} /Ext Do Q"), true),
+        (format!("q {none} Q /ExtForm Do"), true),
+        (format!("{first} 1.5 1.5 1 1 re W n /ExtForm Do"), true),
+        // A path that isn't a clip, and one without a width.
+        (format!("{first} 3 3 1 1 re n /ExtForm Do"), true),
+        (format!("{first} 3 1 0 1 re W n /ExtForm Do"), true),
+        (format!("{first} q 1 0 0 1 3 3 cm 0 0 1 1 re W n /ExtForm Do Q"), false),
+        (format!("{none} /Form Do"), false),
+        ("/Form Do".to_string(), true),
+        (format!("{first} /Moved Do"), false),
+        ("/Moved Do".to_string(), true),
+        // States that the interpreter may not keep, as there are too many or they may be too large.
+        (format!("{} {none} /ExtForm Do", "q ".repeat(4_095)), false),
+        (format!("{} {none} /ExtForm Do", "q ".repeat(4_096)), true),
+        (format!("[1] 0 d q {none} /ExtForm Do Q"), true),
+        (format!("[1] 0 d {none} /ExtForm Do"), false),
+    ] {
+        let tile = "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 \
+                    /Resources << /XObject << /ExtForm 5 0 R /Ext 6 0 R /Form 7 0 R /Moved 8 0 R >> >>";
+        let objects = [&extra[..], &[stream(tile, format!("0 0 2 2 re f {cell}").as_bytes())]].concat();
+        let contents = [stream("", b"/Pattern cs /Tile scn 30 30 20 20 re f")];
+        let report = open(&pdf(&contents, "/Pattern << /Tile 9 0 R >>", "", &objects));
+        let warnings = report.warnings.iter().filter(|w| *w == crate::import_image::EXTERNAL_DATA).count();
+        assert_eq!(warnings, usize::from(warned), "{}", &cell[cell.len().saturating_sub(80)..]);
+    }
+}
+
 #[test]
 fn a_readable_soft_mask_takes_priority_over_an_external_hard_mask() {
     let image = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8";
