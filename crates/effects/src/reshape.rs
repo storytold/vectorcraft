@@ -3552,7 +3552,7 @@ fn inline_member_art_inside(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes
                 }
                 return art;
             }
-            let Some(mut art) = place_as_written(symbols.document(), symbol, &art, *xf, || source_count) else {
+            let Some(mut art) = place_as_written(symbols.document(), symbol, &art, *xf, None, || source_count) else {
                 INLINES_DROPPED.set(true);
                 return None;
             };
@@ -5028,39 +5028,40 @@ fn sharing_generation<T>(live: bool, f: impl FnOnce() -> T) -> T {
 /// `art`, the art of the symbol of `d` named `symbol`, placed by `xf` through the symbol's 9-slice
 /// guides, whose cells are clipped only for a writer that clips ([`crate::bake::clips_slices`]). The
 /// caller charges the `charged` objects of the art, and the pieces that the guides add are reserved
-/// here. `None` when the placement limit refuses those.
-fn place_as_written(d: &Document, symbol: &str, art: &Node, xf: Affine, charged: impl FnOnce() -> usize) -> Option<Node> {
+/// here. Art whose cells can be clipped turns its boxes with an instance's box at `box_angle`
+/// ([`Document::place_symbol_art_for_angle`]), or only by `xf` without one. `None` when the placement
+/// limit refuses the pieces.
+fn place_as_written(d: &Document, symbol: &str, art: &Node, xf: Affine, box_angle: Option<f64>, charged: impl FnOnce() -> usize) -> Option<Node> {
     let reserve = |most: u64| {
         let most = usize::try_from(most).unwrap_or(usize::MAX);
         vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(charged()))
     };
-    if crate::bake::clips_slices() {
-        d.place_symbol_art_reserving(symbol, art, xf, reserve)
-    } else {
-        d.place_symbol_art_unclipped_reserving(symbol, art, xf, reserve)
+    if !crate::bake::clips_slices() {
+        return d.place_symbol_art_unclipped_reserving(symbol, art, xf, reserve);
+    }
+    match box_angle {
+        Some(angle) => d.place_symbol_art_reserving_for_angle(symbol, art, xf, angle, reserve),
+        None => d.place_symbol_art_reserving(symbol, art, xf, reserve),
     }
 }
 
 /// `art`, the art of the symbol that instance `n` shows, where `n` places it, through the symbol's 9-slice
 /// guides in `symbols`. Its boxes turn with the box of `n`, also after Reset Bounding Box
-/// ([`vectorcraft_doc::orient::placed_turn`]), except in perspective. The canvas draws it whatever its
+/// ([`Document::place_symbol_art_for_angle`]). For an instance in perspective, also as the flat copy that
+/// [`unprojected`] makes, they turn only by the transform of `n`. The canvas draws the art whatever its
 /// visibility, as the instance's own applies. `None` when the placement limit refuses what the guides
 /// cut it into, and for an object that is no instance.
 fn placed_art_of(symbols: Option<&Document>, n: &Node, art: &Node) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let xf = *xf;
+    let on_plane = n.extras().perspective.as_deref().is_some_and(|plane| plane.homography().is_some());
     let mut placed = match symbols {
-        Some(d) => place_as_written(d, symbol, art, xf, || art.count_with_masks())?,
+        Some(d) => place_as_written(d, symbol, art, *xf, (!on_plane).then_some(n.bbox_angle), || art.count_with_masks())?,
         None => {
             let mut placed = art.clone();
-            placed.transform(xf, false);
+            placed.transform(*xf, false);
             placed
         }
     };
-    let turn = if n.projection().is_none() { vectorcraft_doc::orient::placed_turn(n.bbox_angle, xf) } else { 0.0 };
-    if turn != 0.0 {
-        placed.turn_boxes(turn);
-    }
     placed.visible = true;
     Some(placed)
 }
@@ -20412,6 +20413,27 @@ mod instance_effect_order_tests {
         assert!(!runs_before_rows(&both, &nodes, InstanceEffects::InArt), "the instance is taken as it is");
         assert!(!nodes.for_envelope(|| runs(&both)), "in an envelope");
         assert!(runs(&both), "after the envelope");
+    }
+
+    /// The boxes of the art that an instance draws turn with the instance's own box, which Reset Bounding Box
+    /// made upright here. In perspective they turn by the transform alone, also in the flat copy.
+    #[test]
+    fn the_boxes_of_drawn_art_turn_with_the_box_of_a_flat_instance() {
+        let xf = craft_geom::rotate_deg(30.0);
+        let turned = vectorcraft_doc::orient::transformed_angle(0.0, xf);
+        assert!((turned.abs() - 30.0).abs() < 1e-6, "{turned}");
+        let art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), Appearance::default_art());
+        let mut doc = Document::new(100.0, 100.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Symbol".into(), art: Arc::new(art.clone()), dynamic: false });
+        let flat = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf });
+        let mut tilted = flat.clone();
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        tilted.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        let copied = unprojected(&tilted).unwrap();
+        for (what, n, expected) in [("flat", &flat, 0.0), ("in perspective", &tilted, turned), ("its flat copy", &copied, turned)] {
+            let angle = placed_art_of(Some(&doc), n, &art).unwrap().bbox_angle;
+            assert!((angle - expected).abs() < 1e-6, "{what}: {angle}, not {expected}");
+        }
     }
 }
 

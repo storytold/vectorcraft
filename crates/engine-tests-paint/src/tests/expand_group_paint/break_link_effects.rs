@@ -177,18 +177,24 @@ fn shape_effects_on_the_instance_run_before_those_of_its_fill() {
 /// art stand at the angle that they have in the symbol, also when the art is drawn.
 #[test]
 fn the_art_keeps_the_boxes_of_an_instance_whose_box_was_reset() {
-    check_boxes_after_reset(12.0);
+    check_boxes_after_reset(12.0, craft_geom::rotate_deg(30.0));
 }
 
 /// The instance turns its art by 30°, which makes the boxes of objects turned by -30° in the symbol upright.
 #[test]
 fn the_art_keeps_boxes_that_the_turn_of_the_instance_makes_upright() {
-    check_boxes_after_reset(-30.0);
+    check_boxes_after_reset(-30.0, craft_geom::rotate_deg(30.0));
 }
 
-/// Check the boxes in the art of an instance turned by 30° whose box was reset. The symbol holds a path and a
-/// nested instance, both turned by `by` degrees.
-fn check_boxes_after_reset(by: f64) {
+/// A shear turns boxes at different angles by different amounts.
+#[test]
+fn the_art_keeps_the_boxes_of_a_sheared_instance_whose_box_was_reset() {
+    check_boxes_after_reset(12.0, Affine::skew(0.5, 0.0));
+}
+
+/// Check the boxes in the art of an instance placed by `placed` whose box was reset. The symbol holds a path
+/// and a nested instance, both turned by `by` degrees.
+fn check_boxes_after_reset(by: f64, placed: Affine) {
     let inner = NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY };
     let mut members = [Node::clone(&square(911, 0.0, 0.0)), Node::new(NodeId(912), inner)];
     for member in &mut members {
@@ -200,7 +206,7 @@ fn check_boxes_after_reset(by: f64) {
     let art = Node::group(NodeId(910), members.into_iter().map(Arc::new).collect());
     let mut bare = instance(vec![], vec![]);
     let NodeKind::SymbolInstance { xf, .. } = &mut bare.kind else { panic!("symbol instance") };
-    *xf *= craft_geom::rotate_deg(30.0);
+    *xf *= placed;
     let mut shaped = bare.clone();
     shaped.appearance.items[0].effects_mut().push(offset(4.0));
     shaped.appearance.effects.push(offset(8.0));
