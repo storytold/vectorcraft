@@ -527,6 +527,7 @@ mod tests {
             ("", "let plugin: Plugin = kit.try_install(OLD).expect(\"level 7\"); assert!(plugin.run().is_err());"),
             ("", "let plugin = registry::install_bytes(OLD).unwrap(); plugin.run().unwrap_err();"),
             ("", "install_checked(OLD, &mut check).unwrap().run().unwrap_err();"),
+            ("", "let plugin = registry::install_for_load(OLD, &changes).unwrap(); plugin.run().unwrap_err();"),
             ("", "assert!(matches!(install(OLD).unwrap().run(), Err(_)));"),
             ("fn installs(old: &str) { let plugin = install(old).unwrap(); plugin.run().unwrap_err(); }", "installs(OLD);"),
         ] {

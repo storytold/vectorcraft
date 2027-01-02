@@ -47,7 +47,7 @@ const TAKES: &[&[u8]] = &[b"?", b"expect", b"unwrap"];
 
 /// The calls that install the value. A helper with another name, such as `build_install_fixture`, can give the value to
 /// one of them later.
-const INSTALLS: &[&[u8]] = &[b"install", b"install_bytes", b"install_checked", b"try_install"];
+const INSTALLS: &[&[u8]] = &[b"install", b"install_bytes", b"install_checked", b"install_for_load", b"try_install"];
 
 /// A place that the value reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
