@@ -284,10 +284,20 @@ pub(super) struct Cells {
     at: usize,
     /// How many cells and rows have ended.
     pub(super) ended: usize,
-    /// Deleted cells were placed: a row whose cells don't match its definitions placed text, a note or a cell.
+    /// Deleted cells were placed in the text being read, apart from its notes: a row whose cells don't match its
+    /// definitions placed text, a note or a cell.
     pub(super) kept_deleted: bool,
+    /// The same in a note that has ended and has text.
+    pub(super) kept_in_notes: bool,
     /// [`Scan::kept_rows`].
     kept_rows: Vec<(usize, usize)>,
+}
+
+/// What is around a note and goes on after it.
+pub(super) struct Around {
+    tables: Vec<Table>,
+    /// [`Cells::kept_deleted`] before the note.
+    kept_deleted: bool,
 }
 
 impl Cells {
@@ -302,16 +312,22 @@ impl Cells {
         Self { texts, kept_rows, ..Self::default() }
     }
 
-    /// A note starts. Gives the tables around it; the note has none yet.
-    pub(super) fn start_note(&mut self) -> Vec<Table> {
-        self.scan.as_mut().map(|scan| std::mem::take(&mut scan.tables)).unwrap_or_default()
+    /// A note starts. Gives what is around it; the note has no tables and no deleted cells yet.
+    pub(super) fn start_note(&mut self) -> Around {
+        Around {
+            tables: self.scan.as_mut().map(|scan| std::mem::take(&mut scan.tables)).unwrap_or_default(),
+            kept_deleted: std::mem::take(&mut self.kept_deleted),
+        }
     }
 
-    /// The note has ended, and `tables`, those around it, go on.
-    pub(super) fn end_note(&mut self, tables: Vec<Table>) {
+    /// The note has ended, and what is `around` it goes on. The deleted cells of a note that is `blank`, which
+    /// is left out, are not placed.
+    pub(super) fn end_note(&mut self, around: Around, blank: bool) {
         if let Some(scan) = &mut self.scan {
-            scan.tables = tables;
+            scan.tables = around.tables;
         }
+        self.kept_in_notes |= self.kept_deleted && !blank;
+        self.kept_deleted = around.kept_deleted;
     }
 
     /// What the text being read is.
@@ -1129,6 +1145,8 @@ mod tests {
         let visible_row = nested(2, &[("", 50)], &["n"]);
         let nested = |text: &str| format!(r"\pard\intbl\itap2 {text}{{\*\nesttableprops{empty}\nestrow}}{{\nonesttables\par}}\pard\intbl y");
         let (inner, hidden) = (nested("x"), nested(r"{\v x}"));
+        let (kept_row, blank_row) = (row(&[gone, ("", 200)], &["x", "b", "c"]), row(&[gone, ("", 200)], &["", "", ""]));
+        let (note, blank_note) = (format!(r"{{\footnote{kept_row}}}"), format!(r"{{\footnote{blank_row}}}"));
         for (body, warning) in [
             (format!(r"{empty}\row\pard z"), None),
             (format!(r"{empty}\pard\intbl {{\v x}}\row\pard z"), None),
@@ -1169,13 +1187,23 @@ mod tests {
             (row(&[("", 100), ("", 200)], &[&format!(r"{{\footnote n}}{hidden}"), "b"]), None),
             // The text around a note isn't that of the rows in it.
             (row(&[("", 100)], &[&format!(r"a{{\footnote{hidden_row}\pard n}}")]), None),
+            // A note without text is left out with its cells. One with text and the rows before it are not.
+            (format!("z{blank_note}"), None),
+            (format!("z{note}"), Some(kept)),
+            (format!("z{note}{blank_note}"), Some(kept)),
+            (format!(r"{kept_row}\pard z{blank_note}"), Some(kept)),
+            (format!(r"{kept_row}\pard z{{\footnote n}}"), Some(kept)),
         ] {
             let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
             assert_eq!(warnings, Vec::from_iter(warning), "{body}");
         }
-        let body = header(row(&[gone, ("", 200)], &["x", "b", "c"]));
-        let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
-        assert_eq!(warnings.iter().filter(|w| *w == kept).count(), 1, "in a header: {warnings:?}");
+        // A header without text is left out with its cells, and its notes stay.
+        let with_note = |note: &str| format!(r"{blank_row}\pard {note}");
+        for (table, count) in [(kept_row, 1), (blank_row.clone(), 0), (with_note(r"{\footnote n}"), 0), (with_note(&note), 1)] {
+            let body = header(table);
+            let (_, warnings) = import(format!(r"{{\rtf1\ansi {body}}}").as_bytes(), "file.place").unwrap();
+            assert_eq!(warnings.iter().filter(|w| *w == kept).count(), count, "{body}: {warnings:?}");
+        }
     }
 
     #[test]

@@ -326,7 +326,7 @@ fn gradient_pixels(mode: ColorMode, g: &Gradient, shown: &Gradient, geom: Gradie
             let (x, y) = (i % usize::from(cols), i / usize::from(cols));
             let p = Point::new(area.x0 + (x as f64 + 0.5) * cw, area.y0 + (y as f64 + 0.5) * ch);
             let t = spread(geom.param_at(g.kind, enlarged(p)));
-            let t = if t.is_finite() { t.clamp(0.0, 1.0) as f32 } else { 0.0 };
+            let t = if t.is_finite() { t as f32 } else { 0.0 };
             let (color, opacity) = sample(t);
             if original.as_ref().is_some_and(|sample| {
                 // Mixing two models can lose the last stop's Gray even at its exact offset.

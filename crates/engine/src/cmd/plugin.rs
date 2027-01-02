@@ -1769,6 +1769,12 @@ impl Session {
         self.plugin_calling.is_some()
     }
 
+    /// The open documents as they were when the run that holds them ([`FilterRun::begin_calls`]) started; empty
+    /// when no run holds them.
+    pub fn plugin_calls_start(&self) -> &[crate::DocState] {
+        self.plugin_calling.as_ref().map_or(&[], |c| c.tx.start())
+    }
+
     /// Applies the edit the active tool computes on another thread (a Shape Builder merge), as a
     /// command that edits waits for it, and keeps the edit in progress (a drag, a preview, typing)
     /// as its own undo step, as a run that calls commands does before it starts, so a run made away

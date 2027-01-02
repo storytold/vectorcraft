@@ -1253,6 +1253,23 @@ fn in_symbol(d: &mut Document, n: Node) -> Node {
     Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "holder".into(), xf: Affine::IDENTITY })
 }
 
+/// A file that shows placed file `n` at its origin, placed where `n` was.
+fn in_file(d: &mut Document, n: Node) -> Node {
+    let NodeKind::PlacedDocument(p) = &n.kind else { panic!("a placed document") };
+    let (at, blob) = (p.xf.translation(), d.images[&p.key].clone());
+    // Mounting the outer file reads the inner one again, under this name.
+    let outer = format!("around {}", p.key);
+    let mounted = vectorcraft_doc::PlacedDocument { key: format!("placed:hpgl-past-{outer}/{}", p.key), ..(**p).clone() };
+    let read = p.art_read(Some(d)).0.expect("the inner file");
+    let art = (Document::clone(&read.doc), Node::clone(&read.art), read.frame);
+    vectorcraft_doc::placed_document::prime(&mounted, blob.bytes.clone(), art);
+    let mut file = Document::new(10.0, 10.0);
+    file.images.insert(p.key.clone(), blob);
+    let inner = vectorcraft_doc::PlacedDocument { xf: Affine::IDENTITY, ..(**p).clone() };
+    let inner = Node::new(file.alloc_id(), NodeKind::PlacedDocument(Box::new(inner)));
+    place_in_box(d, &outer, at.x, file, vec![inner])
+}
+
 fn in_intertwine(d: &mut Document, n: Node) -> Node {
     Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(n)] })
 }
@@ -1464,14 +1481,20 @@ fn a_placed_file_with_too_many_objects_past_the_plotter_range_is_not_cut_off() {
 }
 
 /// A placed file whose art lies past its box on both sides of the artboard, but not on it, counts as art
-/// off the artboard beside art that is plotted.
+/// off the artboard beside art that is plotted, also in a group and where the file is placed in another one.
 #[test]
 fn a_placed_file_with_its_box_and_art_on_two_sides_of_the_artboard_is_left_out() {
-    let mut d = doc_with(|d| vec![stroked(d, line((2.0, 5.0), (8.0, 5.0)), Color::BLACK), placed_past_box(d, "sides", -35.0, Moved::Drawn)]);
-    // The line starts at 25, and the box round what its stroke can paint starts 5 pt before that.
-    d.artboards[0].rect = Rect::new(0.0, 0.0, 15.0, 100.0);
-    let out = plot(&d, &opts(&d));
-    assert_eq!((out.empty, out.left_out.off), (false, true), "{}", text(&out));
+    let holders: [(&str, Holder); _] = [("alone", |_, n| n), ("group", in_group), ("another file", in_file)];
+    for (what, holder) in holders {
+        let mut d = doc_with(|d| {
+            let placed = placed_past_box(d, &format!("sides {what}"), -35.0, Moved::Drawn);
+            vec![stroked(d, line((2.0, 5.0), (8.0, 5.0)), Color::BLACK), holder(d, placed)]
+        });
+        // The line starts at 25, and the box round what its stroke can paint starts 5 pt before that.
+        d.artboards[0].rect = Rect::new(0.0, 0.0, 15.0, 100.0);
+        let out = plot(&d, &opts(&d));
+        assert_eq!((out.empty, out.left_out.off), (false, true), "{what}: {}", text(&out));
+    }
 }
 
 /// A placed file whose art reaches onto the artboard from a box off it is plotted, also inside other

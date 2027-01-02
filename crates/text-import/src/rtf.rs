@@ -487,8 +487,8 @@ struct Note {
     /// the note.
     main: Flow,
     older: lists::Older,
-    /// The tables around it, which go on after the note.
-    tables: Vec<merged::Table>,
+    /// The tables around it, and whether deleted cells were placed there, which go on after the note.
+    around: merged::Around,
     /// How deep in tables the paragraph around it is.
     table_depth: usize,
 }
@@ -1025,7 +1025,7 @@ impl Reader {
             number: None,
             main: std::mem::take(&mut self.flow),
             older: self.lists.start_note(),
-            tables: self.cells.start_note(),
+            around: self.cells.start_note(),
             table_depth,
         });
     }
@@ -1098,9 +1098,10 @@ impl Reader {
         }
         let Some(note) = self.note.take() else { return };
         self.lists.end_note(note.older);
-        self.cells.end_note(note.tables);
         let mut text = std::mem::replace(&mut self.flow, note.main);
-        if text.end() {
+        let blank = text.end();
+        self.cells.end_note(note.around, blank);
+        if blank {
             return;
         }
         self.place_content(note.table_depth);
@@ -1460,7 +1461,7 @@ impl Reader {
         if self.revisions {
             warnings.push("the RTF file's tracked changes were accepted: deleted text was left out and inserted text kept".to_string());
         }
-        if self.cells.kept_deleted {
+        if self.cells.kept_deleted || self.cells.kept_in_notes {
             warnings.push("the RTF file's deleted table cells were placed in rows with more or fewer cells than their definitions".to_string());
         }
         for (kind, name) in NOTE_NAMES.iter().enumerate() {

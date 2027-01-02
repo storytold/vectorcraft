@@ -40,8 +40,8 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
-/// In the document that PostScript separations flatten, the group for a placed document inside a placed
-/// file has its Pathfinder effect only with a 3D effect, whose faces it combines.
+/// The document that PostScript separations flatten holds the art of a placed file with its effects applied:
+/// the Pathfinder effect of a placed document in that file combines the faces of its 3D effect.
 #[test]
 fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
     use crate::cmd::printadvanced::{PreparedNotes, separation_source};
@@ -54,8 +54,9 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
     let mut s = session();
     s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
     save(&mut s, &inner);
-    let cases: [(&[&str], &[&str]); _] = [(&[EXTRUDE, ADD], &[EXTRUDE, ADD]), (&[ADD], &[])];
-    for (i, (effects, kept)) in cases.into_iter().enumerate() {
+    let cases: [&[&str]; 3] = [&[EXTRUDE], &[EXTRUDE, ADD], &[ADD]];
+    // How many objects without members the art of the placed file has with each list of effects.
+    let [faces, combined, flat] = cases.map(|effects| {
         let mut s = session();
         let id = place(&mut s, &inner);
         s.edit("test", |d, _| {
@@ -64,22 +65,23 @@ fn separations_combine_the_3d_faces_of_a_document_in_a_placed_file() {
             Ok(())
         })
         .unwrap();
-        let outer = dir.file(&format!("outer-{i}.vectorcraft"));
+        let outer = dir.file(&format!("outer-{}.vectorcraft", effects.join("-")));
         save(&mut s, &outer);
         let mut s = session();
         place(&mut s, &outer);
         let set = settings(json!({"output": {"mode": "separations"}}));
         let source = separation_source(doc(&s), &set, &crate::cmd::flatten::FlattenOptions::default(), &mut PreparedNotes::default()).unwrap();
         assert!(!source.has_placed(), "{effects:?}");
-        let mut found: Vec<Vec<String>> = vec![];
+        let (mut live, mut objects): (Vec<String>, usize) = (vec![], 0);
         source.walk(|n| {
-            if !n.appearance.effects.is_empty() {
-                found.push(n.appearance.effects.iter().map(|e| e.id.clone()).collect());
-            }
+            live.extend(n.appearance.effects.iter().map(|e| e.id.clone()));
+            objects += usize::from(n.children().is_none());
         });
-        let want: Vec<&[&str]> = if kept.is_empty() { vec![] } else { vec![kept] };
-        assert_eq!(found, want, "{effects:?}");
-    }
+        assert_eq!(live, [""; 0], "{effects:?}");
+        objects
+    });
+    assert_eq!(flat, 1, "the rectangle without a 3D effect");
+    assert!((1..faces).contains(&combined), "{combined} objects, combined from {faces} faces");
 }
 
 /// With a preset that doesn't preserve overprints, the art that stands in for a tile of images overprints nothing in the

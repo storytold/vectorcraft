@@ -2797,12 +2797,12 @@ struct EffectFiles {
 }
 
 thread_local! {
-    /// [`EffectFiles::of`] the document that [`bake_all`] bakes.
-    static EFFECT_FILES: std::cell::RefCell<Option<EffectFiles>> = const { std::cell::RefCell::new(None) };
+    /// [`EffectFiles::of`] the document that [`bake_all`] bakes, or that [`BrushArtBaker`] bakes brush art in.
+    static EFFECT_FILES: std::cell::RefCell<Option<Arc<EffectFiles>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Puts [`EFFECT_FILES`] back when a bake ends.
-struct EffectFilesAround(Option<EffectFiles>);
+struct EffectFilesAround(Option<Arc<EffectFiles>>);
 
 impl Drop for EffectFilesAround {
     fn drop(&mut self) {
@@ -2820,6 +2820,12 @@ impl EffectFiles {
         if !(d.any_node(asks) || d.mounted_files().any(|read| holds(read.shown_art(), asks))) {
             return None;
         }
+        Self::in_files(d, masks, bakes_masks)
+    }
+
+    /// [`Self::of`] for art outside `d` with an envelope that asks for the files: `None` only when there are none.
+    fn in_files(d: &Document, masks: bool, bakes_masks: bool) -> Option<Self> {
+        d.mounted_files().next()?;
         let art = {
             let _source = SourceArt::show();
             files_art(d)
@@ -2855,9 +2861,19 @@ impl EffectFiles {
     /// `bakes_masks`: as for [`Self::of`].
     fn enter(d: &Document, masks: bool, bakes_masks: bool) -> EffectFilesAround {
         // Those of a bake around this one say nothing about the files of `d`.
-        let around = EffectFilesAround(EFFECT_FILES.take());
-        EFFECT_FILES.set(Self::of(d, masks, bakes_masks));
+        let around = Self::enter_found(None);
+        EFFECT_FILES.set(Self::of(d, masks, bakes_masks).map(Arc::new));
         around
+    }
+
+    /// Makes `found` the files of [`EFFECT_FILES`], until what this gives is dropped.
+    fn enter_found(found: Option<Arc<Self>>) -> EffectFilesAround {
+        EffectFilesAround(EFFECT_FILES.replace(found))
+    }
+
+    /// The files of [`EFFECT_FILES`].
+    fn entered() -> Option<Arc<Self>> {
+        EFFECT_FILES.with_borrow(Clone::clone)
     }
 
     /// Does `n` itself show one of the files?
