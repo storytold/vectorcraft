@@ -21,7 +21,7 @@ use vectorcraft_doc::{
 
 use super::clipboard::resources::same_wrapped_now;
 use super::graph::tile_fits_art;
-use super::menucmds::squash;
+use super::library::in_one_named_step;
 use super::object::CopyCount;
 use super::swatchlib::{
     FileData, LibraryFile, LibraryInfo, concealed_library_id, concealed_library_ids, names_param, shown_id, shown_library_id, stem,
@@ -318,10 +318,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if ids_given {
         checked_ids_param(s, p, "ids", C)?;
     }
+    // Whether objects take the style; else `apply` gives it to the next object drawn.
+    let mut on_objects = false;
     if apply {
         // Objects that can't take a style, and `ids` that name none, are refused before any style is added.
         let targets = super::appearance::edit_targets(s, &if ids_given { json!({"ids": p["ids"]}) } else { json!({}) }, C)?;
-        if ids_given && super::appearance::rowless_series_marks(&s.doc()?.doc, &targets).is_empty() {
+        on_objects = !super::appearance::rowless_series_marks(&s.doc()?.doc, &targets).is_empty();
+        if ids_given && !on_objects {
             return Err(bad(C, "no such objects"));
         }
     }
@@ -338,9 +341,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if apply && picked.is_empty() {
         return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
     }
-    let undo_before = s.doc()?.history.undo.len();
+    let apply = apply.then_some(add);
+    let place = |s: &mut Session| add_picked(s, p, &info, &lib, &picked, apply);
+    // Adding and applying undo together.
+    if on_objects { in_one_named_step(s, "Add to Graphic Styles", place) } else { place(s) }
+}
+
+/// Adds the styles `picked` of library `lib` that the document does not have, and with `apply` applies
+/// the first one as `graphicStyle.apply` does, `apply` being its `add` param → the reply of
+/// `graphicStyle.addFromLibrary` with the params `p`.
+fn add_picked(s: &mut Session, p: &Value, info: &LibraryInfo, lib: &StyleLibrary, picked: &[&GraphicStyle], apply: Option<bool>) -> Result<Value> {
     let colors = super::colormgmt::doc_cms(&s.doc()?.doc);
-    let (placed, changed, kept_shapes) = cms::with_active(colors, || add_plain(s, &lib, &picked))?;
+    let (placed, changed, kept_shapes) = cms::with_active(colors, || add_plain(s, lib, picked))?;
     let mut out = json!({
         "library": shown_library_id(s, &info.id),
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
@@ -355,17 +367,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
     }
-    if let Some((name, _)) = placed.first().filter(|_| apply) {
+    if let (Some(add), Some((name, _))) = (apply, placed.first()) {
         let mut params = json!({"name": name, "add": add});
-        if ids_given {
-            params["ids"] = p["ids"].clone();
+        if let Some(ids) = super::given(p, "ids") {
+            params["ids"] = ids.clone();
         }
         if s.execute("graphicStyle.apply", &params)?["newArt"] == true {
             // Nothing selected: the next object drawn takes the style.
             out["newArt"] = json!(true);
         } else {
-            // Adding and applying undo together.
-            squash(s, undo_before, "Add to Graphic Styles");
             out["applied"] = json!(name);
         }
     }

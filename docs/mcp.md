@@ -14595,7 +14595,7 @@ in the `swatch.list` shape (`library` is an id or a name). `swatch.library.add {
 into the document as one undo step: a colour group's name brings the whole group, a swatch's name the swatch alone,
 no names the whole library; swatches the document already has (same name and paint) are reported under `existing`
 and not added again. `apply: "fill"|"stroke"` also applies the first one, in the same undo step (what clicking a
-swatch in the library panel does). The pattern libraries Geometric Patterns (`geometric-patterns`), Grit Textures
+swatch in the library panel does). When it can't be applied, nothing is added. Typing in progress ends first, as an undo step of its own. The pattern libraries Geometric Patterns (`geometric-patterns`), Grit Textures
 (`grit-textures`: seamless black grain, grit, sand, speckle, stipple, scratch and fleck tiles) and Optical Effects
 (`optical-effects`: VectorCraft's own black wave, ring, warped-check, pinched-stripe, chevron and lens tiles),
 category `patterns`, hold pattern swatches drawn in code; adding one also adds its pattern, as pasting art painted with it does
@@ -14738,7 +14738,7 @@ follows its name in the document, so it can differ when that name differs. When 
 library file saved before libraries held brushes, for example), the style is added, its strokes are drawn without the
 brush, and the result names the brush in `warning` and `warningDetails`. `apply: true` also applies the first one to `ids` or the selection
 (`add: true` adds its appearance on top instead), in the same undo step, and returns its name in the document as
-`applied`. With nothing selected or targeted and no `ids`, the next object drawn takes the style instead, as with
+`applied`. When it can't be applied, nothing is added. Typing in progress ends first, as an undo step of its own. With nothing selected or targeted and no `ids`, the next object drawn takes the style instead, as with
 `graphicStyle.apply`, and the result has `newArt: true` in place of `applied`. Undoing the add then takes the style out
 of the document; the next object still takes the look that was set, and is not linked to the style. A pattern or brush
 that the undo takes out with the style is not drawn on that object. Setting a style the

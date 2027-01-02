@@ -17,6 +17,7 @@ use vectorcraft_render::effects::{self, svg_filter};
 
 use super::fileio::{absolute_path, read_file_head};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, text_param};
+use crate::history::Holds;
 
 /// The largest SVG file Import SVG Filter reads.
 pub const MAX_IMPORT_BYTES: usize = 16 << 20;
@@ -274,16 +275,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if !copied {
         return apply_as_given(s, p, &q, replaces, None);
     }
-    // The effect and the copy are two edits joined into one step. The history keeps room for both
-    // until they are joined, so the application lets one old step go at most, as any edit does.
-    let limit = s.doc()?.history.limit;
-    if let Some(st) = s.active_mut() {
-        st.history.limit = limit.saturating_add(2);
-    }
+    // The effect and the copy are two edits joined into one step. The history lets no step go until
+    // they are joined, so the application lets one old step go at most, as any edit does.
+    let held = s.active_mut().map(|st| (st.uid, st.history.mark()));
     let out = apply_as_given(s, p, &q, replaces, Some(f));
-    if let Some(st) = s.active_mut() {
-        st.history.limit = limit;
-        st.trim_history();
+    if let Some((uid, mark)) = held
+        && let Some(st) = s.document_mut(uid)
+    {
+        st.history.release(&mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
     }
     out
 }

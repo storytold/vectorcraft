@@ -26,7 +26,7 @@ use vectorcraft_doc::source::Source;
 use super::clipboard::resources::{Imported, SwatchIndex, SwatchPlace, numbered_name};
 use super::colormgmt::doc_cms;
 use super::fileio::{self, DataFiles, create_dir, extension, read_file, write_new_file};
-use super::menucmds::squash;
+use super::library::in_one_named_step;
 use super::package::free_name;
 use super::patternlib;
 use super::swatch::{map_default_paints, map_default_paints_by, map_swatch_links, map_swatch_paints, relink_ramp, relink_ramps, swatch_json};
@@ -1712,13 +1712,32 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(C, format!("apply is \"fill\" or \"stroke\", not `{other}`"))),
     };
     let focus = switch_or(p, "focus", true, C)?;
-    switch_or(p, "defaultsOnly", false, C)?;
+    let defaults_only = switch_or(p, "defaultsOnly", false, C)?;
     let d = &s.doc()?.doc;
     // The tints, gradients and pattern art come in with the colors that art linked to the same swatches shows here.
     let lib = shown_library(d, &lib).map_or(lib, Arc::new);
     let picked = picked(&lib, &names_param(p, C)?, C)?;
     let fills_with_color = apply == Some("paint.setFill") && picked.first().is_some_and(|(_, w)| w.paint.color().is_some());
     super::paint::check_selection_mesh_points(s, p, fills_with_color, C)?;
+    let place = |s: &mut Session| add_picked(s, p, &info, &lib, &picked, apply, focus);
+    // Adding and applying undo together. The paint of new art alone takes no edit, nor does an empty library.
+    if apply.is_some() && !defaults_only && !picked.is_empty() { in_one_named_step(s, "Add to Swatches", place) } else { place(s) }
+}
+
+/// Adds the swatches `picked` of library `lib` that the document does not have, each with the color
+/// group it goes into, and with `apply` (`paint.setFill` or `paint.setStroke`) paints with the first
+/// one → the reply of `swatch.library.add` with the params `p`. `focus` is as in `paint.setFill`.
+fn add_picked<'a>(
+    s: &mut Session,
+    p: &Value,
+    info: &LibraryInfo,
+    lib: &'a SwatchLibrary,
+    picked: &[(Option<&'a str>, &'a Swatch)],
+    apply: Option<&str>,
+    focus: bool,
+) -> Result<Value> {
+    const C: &str = "swatch.library.add";
+    let d = &s.doc()?.doc;
     // Swatches the document already has (same name and paint; for a pattern swatch, a swatch of the
     // same pattern) are reused, not added again. The patterns are in a built-in pattern library's
     // document, or in the document a loaded library was read from.
@@ -1726,7 +1745,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let picks_pattern = picked.iter().any(|(_, w)| matches!(w.paint, Paint::Pattern { .. }));
     let patterns = patterns.map(|src| picks_pattern.then(|| shown_patterns(d, &src)).flatten().map_or(src, Arc::new));
     let DocSwatches { by_name, copies } = DocSwatches::new(d, |_| true);
-    let lib_by_name = library_by_name(&lib, |_| true);
+    let lib_by_name = library_by_name(lib, |_| true);
     // A swatch a pattern's art brings under a numbered name skips the library's numbered names,
     // which a later add looks up as those swatches'. Only the names a picked pattern's swatches and
     // patterns can come in under, their own or one numbered after them, are needed.
@@ -1765,7 +1784,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // name in the document and the colors of the document its art takes under other names.
     let mut present: HashMap<&str, Option<(String, patternlib::SwatchNames)>> = HashMap::new();
     if let Some(src) = &patterns {
-        for (_, w) in &picked {
+        for (_, w) in picked {
             let Paint::Pattern { pattern, .. } = &w.paint else { continue };
             present.entry(pattern.as_str()).or_insert_with(|| patternlib::present_pattern(d, src, pattern, &lib_names));
         }
@@ -1846,7 +1865,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // whether or not this call picks it, once.
     let mut base_names: HashMap<String, String> = HashMap::new();
     let mut looked_up: HashSet<&str> = HashSet::new();
-    for (_, w) in &picked {
+    for (_, w) in picked {
         for base in linked_names(&w.paint) {
             if !looked_up.insert(base) {
                 continue;
@@ -1861,7 +1880,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // to, as when the pattern came in, unless this call adds the color itself. The colors the art
     // takes are those of an import into a copy of the document, which adds nothing.
     if looked_up.iter().any(|n| !base_names.contains_key(*n)) {
-        for (_, w) in &picked {
+        for (_, w) in picked {
             let Paint::Pattern { pattern, .. } = &w.paint else { continue };
             let Some(Some((_, took))) = present.get(pattern.as_str()) else { continue };
             for (from, to) in took.iter().cloned() {
@@ -1883,7 +1902,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     // Those that this call picks: they are added first, so that they keep their names, which the
     // art of a pattern added before them could otherwise take.
     let mut reserved: HashSet<String> = HashSet::new();
-    for &(group, w) in &picked {
+    for &(group, w) in picked {
         // A tint or gradient is compared with its colors linked to the names they have here.
         let paint = relinked(&w.paint, &base_names);
         match there(w, &paint, &base_names) {
@@ -1905,7 +1924,6 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         fresh = first;
         fresh.extend(rest);
     }
-    let undo_before = s.doc()?.history.undo.len();
     // Library name → the name it got in the document. The colors the patterns brought that no
     // library swatch of this call stands for are added too; they are listed after the others and
     // are never the one `apply` paints with.
@@ -2157,8 +2175,6 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         let name = added.iter().chain(&existing).find(|(l, _)| *l == first.name).map_or(first.name.clone(), |(_, n)| n.clone());
         let only = super::paint::defaults_only(s, p, C, cmd == "paint.setStroke")?;
         super::paint::paint_selection(s, p, cmd, json!({"swatch": name, "focus": focus}), only)?;
-        // Adding and applying undo together.
-        squash(s, undo_before, "Add to Swatches");
         out["applied"] = json!(name);
     }
     Ok(out)

@@ -460,6 +460,32 @@ fn a_colorized_missing_link_placeholder_in_a_spot_color_refuses_a_process_color(
     assert!(matches!(colorize(&s, id), Some(Paint::Solid { swatch: Some(w), .. }) if w == "Ink 2"), "{:?}", colorize(&s, id));
 }
 
+/// A library swatch that the selected image refuses is not left in the document, and the steps to
+/// undo and redo stay, with a full history too.
+#[test]
+fn a_library_swatch_that_cannot_be_applied_is_not_added() {
+    let mut s = session();
+    let id = image(&mut s, "gray", gray(true));
+    s.execute("paint.setFill", &json!({"swatch": "Ink"})).unwrap();
+    s.execute("artboard.rename", &json!({"index": 0, "name": "Later"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let history = &mut s.active_mut().unwrap().history;
+    history.limit = history.undo.len();
+    let steps = |s: &Session| {
+        let h = &s.doc().unwrap().history;
+        (h.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>(), h.redo.len())
+    };
+    let (doc, before) = (s.doc().unwrap().doc.clone(), steps(&s));
+    assert_eq!(before.1, 1);
+    let p = json!({"library": "web-safe-216", "names": ["#FF6600"], "apply": "fill"});
+    let e = s.execute("swatch.library.add", &p).unwrap_err().to_string();
+    assert!(e.contains("a process color can't colorize a grayscale image with transparency"), "{e}");
+    assert!(s.doc().unwrap().doc.swatch("#FF6600").is_none());
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(steps(&s), before);
+    assert!(matches!(colorize(&s, id), Some(Paint::Solid { swatch: Some(w), .. }) if w == "Ink"));
+}
+
 #[test]
 fn a_fill_color_colorizes_a_gray_image_and_none_takes_it_off() {
     let mut s = session();

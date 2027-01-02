@@ -1498,6 +1498,45 @@ fn a_library_text_style_with_a_pattern_keeps_its_font_and_colors() {
     }
 }
 
+/// Typing in progress ends as an undo step of its own before a library item adds its swatch, pattern
+/// or style to the document, so Undo takes back the item and leaves what was typed.
+#[test]
+fn using_a_library_item_leaves_the_typing_its_own_step() {
+    let uses = [
+        ("library.use", json!({"kind": "fillColor", "item": "Kiss-cut"})),
+        ("library.use", json!({"kind": "fillPattern", "item": "Dots"})),
+        ("library.use", json!({"kind": "charStyle", "item": "Heading"})),
+        ("library.addToCharacterStyles", json!({"item": "Heading"})),
+    ];
+    for (id, p) in uses {
+        let mut s = session();
+        let case = format!("{id} {p}");
+        let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+        make_pattern(&mut s, &sq, "Dots");
+        run(&mut s, "library.add", json!({"kind": "fillPattern", "swatch": "Dots"}));
+        let ink = vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        run(&mut s, "swatch.new", json!({"name": "Kiss-cut", "color": ink, "spot": true}));
+        run(&mut s, "library.add", json!({"kind": "fillColor", "color": ink, "swatch": "Kiss-cut"}));
+        let heading = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Heading", "size": 31}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [heading]}));
+        run(&mut s, "library.add", json!({"kind": "charStyle", "name": "Heading"}));
+
+        run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+        let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body", "size": 9}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [t]}));
+        let before = s.doc().unwrap().history.undo.len();
+        s.begin_interaction("Typing").unwrap();
+        s.preview("artboard.rename", &json!({"index": 0, "name": "Typed"})).unwrap();
+        let typed = s.doc().unwrap().doc.clone();
+        run(&mut s, id, p);
+        assert_eq!(s.doc().unwrap().history.undo.len(), before + 2, "{case}");
+        run(&mut s, "edit.undo", json!({}));
+        let d = s.doc().unwrap();
+        assert_eq!(d.doc, typed, "{case}: what was typed stays");
+        assert_eq!(d.history.undo.last().unwrap().label, "Typing", "{case}");
+    }
+}
+
 /// Text typed but not yet applied, with Performance › Real-time Drawing and Editing off, stays when
 /// a library style brings a pattern. Without the settling in `relink_style` the type is empty.
 #[test]
@@ -1520,7 +1559,11 @@ fn a_library_text_style_with_a_pattern_keeps_the_typing() {
         }
         let typed = s.doc().unwrap().selection.objects[0];
         s.tool_text("Typed", v).unwrap();
+        let start = s.journal.len();
         run(&mut s, id, p);
+        // A replay takes the item from the journal, as its library can be missing.
+        let (_, entry) = s.journal_for_action(start).into_iter().find(|(step, _)| step == id).unwrap();
+        assert_eq!(entry["recorded"]["name"], "Dotted", "{id}: {entry}");
         let doc = &s.doc().unwrap().doc;
         assert!(doc.pattern("Dots").is_some(), "{id}");
         let Some(vectorcraft_doc::NodeKind::Text(t)) = doc.node(typed).map(|n| &n.kind) else { panic!("{id}: no text") };
