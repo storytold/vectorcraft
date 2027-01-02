@@ -314,6 +314,7 @@ pub(super) struct Measure {
     start: WorkStart,
     placements: Expansions,
     placement_visits: u64,
+    measured_replays: u64,
     refused_placements: u64,
     charges: KeptCharges,
     outer: WorkAsked,
@@ -451,6 +452,7 @@ impl Renderer {
             start,
             placements: self.placed_expanded.snapshot(),
             placement_visits: crate::placed_document::placement_expansion_visits(),
+            measured_replays: crate::placed_document::measured_placement_replays(),
             refused_placements: crate::placed_document::refused_placed_expansions(),
             charges: content.kept_charges(),
             outer,
@@ -464,7 +466,8 @@ impl Renderer {
         let work = self.end_work(measure.start, measure.outer);
         RasterCharge {
             work,
-            placements: (crate::placed_document::refused_placed_expansions() == measure.refused_placements)
+            placements: (crate::placed_document::refused_placed_expansions() == measure.refused_placements
+                && crate::placed_document::measured_placement_replays() == measure.measured_replays)
                 .then(|| {
                     self.placed_expanded
                         .snapshot()

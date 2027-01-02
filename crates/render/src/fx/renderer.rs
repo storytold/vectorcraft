@@ -197,8 +197,24 @@ fn knockout_steps(doc: &vectorcraft_doc::Document, a: &Node) -> Option<Node> {
 impl FxArtWarnings {
     fn capture<T>(make: impl FnOnce() -> T) -> (T, Self) {
         let before = crate::paint::DrawMark::now();
+        let visits = crate::placed_document::placement_expansion_visits();
+        let replayed = crate::placed_document::measured_placement_replays();
         let ((art, lobes), nesting) = with_nesting(|| with_lobe_fallback(make));
-        (art, Self { lobes, export: before.warnings(), nesting })
+        let placement_work =
+            crate::placed_document::placement_expansion_visits() != visits || crate::placed_document::measured_placement_replays() != replayed;
+        (art, Self { lobes, export: before.warnings(), nesting, placement_work, measured_ticket: None })
+    }
+
+    fn held_in_frame(&self) -> bool {
+        !self.placement_work || self.measured_ticket.is_some_and(crate::placed_document::Expansions::holds_measured_ticket)
+    }
+
+    fn keep_measured(&mut self) -> bool {
+        if !self.placement_work {
+            return true;
+        }
+        self.measured_ticket = crate::placed_document::Expansions::measured_ticket();
+        self.measured_ticket.is_some()
     }
 
     fn replay(&self) {
@@ -207,10 +223,19 @@ impl FxArtWarnings {
         }
         self.export.replay();
         self.nesting.note();
+        if self.placement_work {
+            crate::placed_document::note_measured_placement_replay();
+        }
     }
 
     fn combine(self, other: Self) -> Self {
-        Self { lobes: self.lobes || other.lobes, export: self.export.combine(other.export), nesting: self.nesting.union(other.nesting) }
+        Self {
+            lobes: self.lobes || other.lobes,
+            export: self.export.combine(other.export),
+            nesting: self.nesting.union(other.nesting),
+            placement_work: self.placement_work || other.placement_work,
+            measured_ticket: None,
+        }
     }
 }
 
@@ -218,12 +243,15 @@ impl StagePlaces {
     /// The art of the group made of the stage, which `make` makes for the first place. The warnings
     /// recorded while it was made are repeated in each later place.
     pub(super) fn shared_art(&self, make: impl FnOnce() -> Arc<Node>) -> Arc<Node> {
-        if let Some((art, warnings)) = self.art.get() {
+        if let Some((art, warnings)) = self.art.borrow().as_ref().filter(|(_, warnings)| warnings.held_in_frame()) {
             warnings.replay();
             return art.clone();
         }
-        let (art, warnings) = FxArtWarnings::capture(make);
-        let _ = self.art.set((art.clone(), warnings));
+        let refused = crate::placed_document::refused_placed_expansions();
+        let (art, mut warnings) = FxArtWarnings::capture(make);
+        if crate::placed_document::refused_placed_expansions() == refused && warnings.keep_measured() {
+            *self.art.borrow_mut() = Some((art.clone(), warnings));
+        }
         art
     }
 }
@@ -1436,8 +1464,15 @@ impl Renderer {
                     && let Some((node, _, found, original_warnings)) =
                         self.fx_arts.get(&key, self.stamp).filter(|entry| Arc::ptr_eq(&entry.0, a) && Arc::ptr_eq(&entry.1, &art)).cloned()
                 {
-                    let entry = (node, made.clone(), found, original_warnings.combine(warnings));
-                    self.fx_arts.insert(key, entry, crate::lru::node_bytes(&made), self.stamp);
+                    let warnings = original_warnings.combine(warnings);
+                    if !warnings.placement_work {
+                        let entry = (node, made.clone(), found, warnings);
+                        self.fx_arts.insert(key, entry, crate::lru::node_bytes(&made), self.stamp);
+                    } else {
+                        // Do not leave unseparated art that a later draw would
+                        // mistake for an already converted cache hit.
+                        self.fx_arts.remove(&key);
+                    }
                 }
                 art = made;
             }
@@ -1803,9 +1838,9 @@ impl Renderer {
         }
         // Made to measure it ([`Self::measured_fx_art`]): taken out, and kept in `fx_arts` from now
         // on if made from what it reads now, else made again.
-        let measured = self.measured.remove(&key).filter(|m| Arc::ptr_eq(&m.0, a)).map(|m| {
+        let measured = self.measured.remove(&key).and_then(|m| {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&m.1));
-            (m.1, m.2, m.3)
+            (Arc::ptr_eq(&m.0, a) && m.3.held_in_frame()).then_some((m.1, m.2, m.3))
         });
         let previews = crate::placed_document::stand_ins();
         let refused = crate::placed_document::refused_placed_expansions();
@@ -1827,6 +1862,7 @@ impl Renderer {
         // Art sampled from a pending preview or a frame-dependent placement refusal
         // must not replace the complete art in later draws.
         if cache
+            && !warnings.placement_work
             && !effects::render_allowance::refused()
             && crate::placed_document::stand_ins() == previews
             && crate::placed_document::refused_placed_expansions() == refused
@@ -1857,13 +1893,14 @@ impl Renderer {
         if let Some((node, art, was, warnings)) = self.measured.get(&key)
             && Arc::ptr_eq(node, a)
             && *was == now
+            && warnings.held_in_frame()
         {
             warnings.replay();
             return art.clone();
         }
         let previews = crate::placed_document::stand_ins();
         let refused = crate::placed_document::refused_placed_expansions();
-        let (art, warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()));
+        let (art, mut warnings) = FxArtWarnings::capture(|| self.make_fx_art(symbols, a, now.is_none()));
         // Art held for an object before (made from what it read then) gives way.
         if let Some(old) = self.measured.remove(&key) {
             self.measured_bytes = self.measured_bytes.saturating_sub(crate::lru::node_bytes(&old.1));
@@ -1875,6 +1912,7 @@ impl Renderer {
             && !effects::render_allowance::refused()
             && crate::placed_document::stand_ins() == previews
             && crate::placed_document::refused_placed_expansions() == refused
+            && warnings.keep_measured()
         {
             self.measured_bytes += bytes;
             self.measured.insert(key, (a.clone(), art.clone(), now, warnings));

@@ -92,12 +92,16 @@ pub(crate) struct Expansions {
     admitted: u32,
     // Snapshots before repeated draws share this table until a placement is visited.
     visits: Arc<HashMap<u64, (u32, u32)>>,
+    // Placement work already charged by measuring effect art. Tickets refer to
+    // the placement ancestry in which that art was sampled.
+    measured: Arc<HashMap<u64, u64>>,
 }
 
 thread_local! {
     // Cold pattern tiles render synchronously on this thread, with their own Renderer.
     static EXPANSION_VISITS: Cell<u64> = const { Cell::new(0) };
     static REFUSED_EXPANSIONS: Cell<u64> = const { Cell::new(0) };
+    static MEASURED_REPLAYS: Cell<u64> = const { Cell::new(0) };
     static FRAME_EXPANSIONS: std::cell::RefCell<Option<Expansions>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -129,6 +133,16 @@ pub use refusal::{RefusedDefinition, RegionRefusals, with_definition_scope, with
 /// A raster that visits nested placements cannot be replayed without recording their admission work.
 pub(crate) fn placement_expansion_visits() -> u64 {
     EXPANSION_VISITS.get()
+}
+
+/// Effect art already sampled within this frame can be consumed without new
+/// placement visits. A surrounding cached raster still depends on that work.
+pub(crate) fn measured_placement_replays() -> u64 {
+    MEASURED_REPLAYS.get()
+}
+
+pub(crate) fn note_measured_placement_replay() {
+    MEASURED_REPLAYS.set(MEASURED_REPLAYS.get().wrapping_add(1));
 }
 
 /// Whether a bitmap's job starts with the full placement allowance, including on a worker
@@ -234,6 +248,7 @@ impl Expansions {
                     *seen = before.visits.get(key).map_or(0, |&(_, seen)| seen);
                 }
             }
+            current.measured = before.measured.clone();
         });
     }
 
@@ -251,6 +266,38 @@ impl Expansions {
                 *seen = (*seen).max(first.visits.get(key).map_or(0, |&(_, seen)| seen));
             }
         }
+        if !Arc::ptr_eq(&self.measured, &first.measured) {
+            let measured = Arc::make_mut(&mut self.measured);
+            for (&ticket, &path) in first.measured.iter() {
+                if measured.len() >= MAX_PLACED_EXPANSIONS as usize {
+                    break;
+                }
+                measured.insert(ticket, path);
+            }
+        }
+    }
+
+    /// Remember effect art whose measurement has already spent this frame's
+    /// placement visits. Only an active frame owns that work; a later frame or
+    /// a discarded speculative pass must not treat the ticket as charged.
+    pub(crate) fn measured_ticket() -> Option<u64> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        FRAME_EXPANSIONS.with_borrow_mut(|frame| {
+            let current = frame.as_mut()?;
+            if current.measured.len() >= MAX_PLACED_EXPANSIONS as usize {
+                return None;
+            }
+            let mut ticket = NEXT.load(Ordering::Relaxed);
+            while let Err(again) = NEXT.compare_exchange_weak(ticket, ticket.checked_add(1)?, Ordering::Relaxed, Ordering::Relaxed) {
+                ticket = again;
+            }
+            Arc::make_mut(&mut current.measured).insert(ticket, placement_path());
+            Some(ticket)
+        })
+    }
+
+    pub(crate) fn holds_measured_ticket(ticket: u64) -> bool {
+        FRAME_EXPANSIONS.with_borrow(|frame| frame.as_ref().is_some_and(|f| f.measured.get(&ticket) == Some(&placement_path())))
     }
 
     /// Bands start with the same allowance; only the largest completed band spends it.
@@ -269,9 +316,11 @@ impl Expansions {
     #[cfg(test)]
     pub(crate) fn replay(&mut self) {
         FRAME_EXPANSIONS.with_borrow_mut(|frame| {
-            for (_, seen) in Arc::make_mut(&mut frame.as_mut().unwrap_or(self).visits).values_mut() {
+            let current = frame.as_mut().unwrap_or(self);
+            for (_, seen) in Arc::make_mut(&mut current.visits).values_mut() {
                 *seen = 0;
             }
+            current.measured = Default::default();
         });
     }
 
@@ -374,6 +423,34 @@ fn cold_tile_renderers_share_the_outer_placement_limit() {
     }
     let _next = ExpansionFrame::begin();
     assert!(Expansions::default().admit(2));
+}
+
+#[test]
+fn measured_art_tickets_follow_retained_placement_visits() {
+    let mut budget = Expansions::default();
+    assert!(Expansions::measured_ticket().is_none(), "measuring outside a frame does not charge a later draw");
+    let first_ticket = {
+        let _frame = ExpansionFrame::begin();
+        assert!(budget.admit(1));
+        let earlier = Expansions::measured_ticket().unwrap();
+        let start = budget.snapshot();
+        assert!(budget.admit(2));
+        let measured = Expansions::measured_ticket().unwrap();
+        assert!(budget.admit(3));
+        assert!(Expansions::holds_measured_ticket(measured), "other siblings do not spend the ticket");
+        let first = budget.snapshot();
+        budget.replay_from(&start);
+        assert!(Expansions::holds_measured_ticket(earlier));
+        assert!(!Expansions::holds_measured_ticket(measured), "discarded visits must be charged on reuse");
+        assert!(budget.admit(2));
+        budget.finish_repeat(&first);
+        assert!(Expansions::holds_measured_ticket(measured), "retained first-pass visits remain charged");
+        budget.restore(start);
+        assert!(!Expansions::holds_measured_ticket(measured), "rollback discards the ticket");
+        earlier
+    };
+    let _next = ExpansionFrame::begin();
+    assert!(!Expansions::holds_measured_ticket(first_ticket), "the next frame starts without prior measurements");
 }
 
 #[test]
@@ -2724,6 +2801,11 @@ fn placed_art(
     if unread {
         note_unread(&p.key, needs_bytes);
     }
+    placed_preview_art(p, blob)
+}
+
+/// Resolve only the saved preview, without retrying the file or its art.
+fn placed_preview_art(p: &PlacedDocument, blob: &ImageBlob) -> Option<ExactPlacedArt> {
     if blob.is_proxy() {
         p.preview_image(&blob.bytes).map(|im| ExactPlacedArt::Preview(Box::new(im)))
     } else {
@@ -3403,9 +3485,33 @@ impl Renderer {
             return ask_for_let_go_file(f, n, p);
         }
         let Some(blob) = f.doc.images.get(&p.key) else { return };
-        // Placed documents inside placed documents are drawn only within [`MAX_PLACED_EXPANSIONS`]
-        // a frame; past it, from their saved previews, as at the depth limit.
-        let expands = depth() > 0 && (depth() < MAX_DEPTH || mounted.is_some());
+        // A draft draws the file exactly, read again when it is no longer kept read, rather than from
+        // its bitmap.
+        // A canvas frame that is not a draft asks a worker to read a linked file it draws exactly.
+        let read_again = || match depth() {
+            0 if f.opts.three_d_draft => read_for_draft(p, blob),
+            0 => read_linked_later(p, blob),
+            _ => None,
+        };
+        let (mut e, saved_preview) = if let Some(read) = mounted {
+            (read.clone(), read.is_preview())
+        } else {
+            match placed_art(p, blob, depth(), read_again) {
+                Some(ExactPlacedArt::Document { read, saved_preview }) => (read, saved_preview),
+                Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
+                None => return,
+            }
+        };
+        let transform = |read: &ReadDocument| {
+            let m = p.art_xf(read.frame)?;
+            let k = mean_scale(m);
+            (k.is_finite() && k > 1e-12).then_some((m, k))
+        };
+        let Some((mut m, mut k)) = transform(&e) else { return };
+        // Only an actual expansion of nested file art consumes the frame's allowance.
+        // Missing links (including mounted or embedded previews) and invalid transforms
+        // do not expand art. Refusal chooses the saved preview without reading the file again.
+        let expands = depth() > 0 && (depth() < MAX_DEPTH || mounted.is_some()) && !saved_preview && !e.is_preview();
         let identity = placement_identity(n, p);
         let spent = expands && !self.placed_expanded.admit(identity);
         self.stats.view_sized += usize::from(spent);
@@ -3428,30 +3534,17 @@ impl Renderer {
             EXPANDED.with(|n| n.set(n.get() + u64::from(!spent)));
         }
         // Pixel effects, shadows and pattern tiles already reject frame-dependent
-        // raster fallbacks. A missing nested placement is equally frame-dependent.
+        // raster fallbacks. A refused nested placement is equally frame-dependent.
         crate::fx::note_band_work_fallback(spent);
         let mounted = mounted.filter(|_| !spent);
-        // A draft draws the file exactly, read again when it is no longer kept read, rather than from
-        // its bitmap.
-        // A canvas frame that is not a draft asks a worker to read a linked file it draws exactly.
-        let read_again = || match depth() {
-            0 if f.opts.three_d_draft => read_for_draft(p, blob),
-            0 => read_linked_later(p, blob),
-            _ => None,
-        };
-        let e = if let Some(read) = mounted {
-            read.clone()
-        } else {
-            match placed_art(p, blob, if spent { MAX_DEPTH } else { depth() }, read_again) {
+        if spent {
+            e = match placed_preview_art(p, blob) {
                 Some(ExactPlacedArt::Document { read, .. }) => read,
                 Some(ExactPlacedArt::Preview(im)) => return self.draw_image(ctx, f, &im, None),
                 None => return,
-            }
-        };
-        let Some(m) = p.art_xf(e.frame) else { return };
-        let k = mean_scale(m);
-        if !k.is_finite() || k <= 1e-12 {
-            return;
+            };
+            let Some(preview_transform) = transform(&e) else { return };
+            (m, k) = preview_transform;
         }
         if let Some(art) = e.replaced_art() {
             // The art as this document prints it, with the resources mounted here.

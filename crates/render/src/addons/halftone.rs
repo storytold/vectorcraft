@@ -405,11 +405,15 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     // Sampling draws other objects that may have the effect: not inside `with_cache`.
     let warnings = crate::paint::DrawMark::now();
     let previews = crate::placed_document::stand_ins();
-    let refused = crate::placed_document::refused_placed_expansions();
+    let placement_visits = crate::placed_document::placement_expansion_visits();
+    let measured_replays = crate::placed_document::measured_placement_replays();
     let ((art, fallback), nesting) = with_nesting(|| with_lobe_fallback(|| make(doc, n, &ht, draft)));
-    if crate::placed_document::stand_ins() != previews || crate::placed_document::refused_placed_expansions() != refused {
-        // A preview of a file being read or a frame-dependent placement refusal cannot
-        // stand for a later sampling pass with the complete art.
+    if crate::placed_document::stand_ins() != previews
+        || crate::placed_document::placement_expansion_visits() != placement_visits
+        || crate::placed_document::measured_placement_replays() != measured_replays
+    {
+        // A pending preview or a sample that visited nested placements depends on
+        // the frame. Keeping its dots would let the next sample skip that work.
         return art;
     }
     let warnings = warnings.warnings();

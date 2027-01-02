@@ -6008,3 +6008,101 @@ fn colour_halftone_sampling_preserves_enclosing_placement_visits() {
     assert_eq!(placed_document::EXPANDED.get(), 3, "only three actual nested placements are admitted");
     assert_eq!(placed_document::refused_placed_expansions(), before + 1);
 }
+
+/// A preview does not expand a file, whether the linked source is missing or
+/// the embedded file cannot be decoded. Enough of either preview to exhaust
+/// the old counter must leave the following readable file's art visible.
+#[test]
+fn missing_nested_previews_do_not_spend_placement_admissions() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    let key = "placement-budget-missing-outer";
+    let doc = doc_with(key, b"placement-budget-missing-outer");
+    let NodeKind::PlacedDocument(p) = &doc.node(NodeId(50)).unwrap().kind else { panic!("a placed file") };
+    let mut file = Document::new(40.0, 20.0);
+    let missing = "later-missing-placement-budget";
+    let invalid = "placement-budget-invalid-embedded";
+    let readable = "placement-budget-readable";
+    file.images.insert(missing.into(), white_preview());
+    let mut bad = ImageBlob::new("application/json", b"bad placement-budget".to_vec());
+    bad.proxy = Some(white_preview().bytes);
+    assert!(!bad.is_proxy());
+    file.images.insert(invalid.into(), bad);
+    file.images.insert(readable.into(), ImageBlob::new("application/json", b"blue".to_vec()));
+    let mut children = Vec::new();
+    for key in [missing, invalid] {
+        for _ in 0..6 {
+            children.push(Arc::new(placed_node(100 + children.len() as u64, key, 40.0, 20.0, Affine::IDENTITY)));
+        }
+    }
+    children.push(Arc::new(placed_node(100 + children.len() as u64, readable, 40.0, 20.0, Affine::IDENTITY)));
+    let art = Node::group(NodeId(0), children);
+    vectorcraft_doc::placed_document::prime(p, doc.images[key].bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    let limit = placed_document::PLACEMENT_LIMIT.replace(4);
+    let prepared = doc.with_placed_art();
+    for input in [&doc, prepared.as_ref()] {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
+        let _frame = placed_document::ExpansionFrame::begin();
+        let before = placed_document::refused_placed_expansions();
+        let drawn = render(input, false);
+        assert_eq!(drawn.pixel(50, 30), [0, 0, 255, 255], "the last readable file draws over the white previews");
+        assert_eq!(placed_document::refused_placed_expansions(), before, "previews never cause a drawing-limit warning");
+        assert_eq!(placed_document::Expansions::default().snapshot().admitted(), 1, "only the readable nested file expands");
+    }
+    placed_document::PLACEMENT_LIMIT.set(limit);
+}
+
+/// A complete halftone sample still spends placement work. Redrawing the same
+/// document with the same renderer must not give a later placement more room.
+#[test]
+fn halftone_sampling_spends_the_same_placement_work_on_each_draw() {
+    let _serial = serial();
+    let d = doc_with("placement-budget-halftone-cache", b"wide 3");
+    let mut d = remade(d, |d, placed| {
+        let mut group = Node::group(d.alloc_id(), vec![placed]);
+        group.appearance.effects.push(vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 6, "clip": false}),
+            visible: true,
+        });
+        group
+    });
+    let key = "placement-budget-halftone-later";
+    d.images.insert(key.into(), ImageBlob::new("application/json", b"wide 3".to_vec()));
+    let later = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((10.0, 60.0)) * Affine::scale(2.0));
+    d.insert(Some(d.layers[0].id), 1, later).unwrap();
+    let d = d.with_placed_art();
+    let opts = RenderOptions { progressive_placed: false, ..Default::default() };
+    let limit = placed_document::PLACEMENT_LIMIT.replace(5);
+    let mut r = Renderer::new();
+    let mut draw = || {
+        let before = placed_document::refused_placed_expansions();
+        let sampled = crate::addons::halftone::SAMPLED.get();
+        let image = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        assert!(crate::addons::halftone::SAMPLED.get() > sampled, "the halftone's placement work is sampled in every frame");
+        (image, placed_document::refused_placed_expansions() - before, r.stats.placement_refusals)
+    };
+    let (first, refused, warnings) = draw();
+    let (second, refused_again, warnings_again) = draw();
+    placed_document::PLACEMENT_LIMIT.set(limit);
+    assert!(refused > 0 && warnings > 0, "the later card reaches the placement limit");
+    assert_eq!((refused_again, warnings_again), (refused, warnings));
+    assert_eq!(second.pixels, first.pixels, "a warm frame cannot show more nested placements");
+
+    // A measurement of the complete sample can hand its art to the draw
+    // within that frame without charging three placements a second time.
+    let symbols = d.symbol_boxes();
+    let group = &d.layers[0].children().unwrap()[0];
+    let _frame = placed_document::ExpansionFrame::begin();
+    let budget = placed_document::Expansions::default();
+    let measured = r.measured_fx_art(&symbols, group);
+    let admitted = budget.snapshot().admitted();
+    assert_eq!(admitted, 3);
+    let drawn = r.fx_art(&symbols, group, true);
+    assert!(Arc::ptr_eq(&measured, &drawn), "the draw uses its already charged measurement");
+    assert_eq!(budget.snapshot().admitted(), admitted);
+    assert!(
+        r.fx_arts.get(&(Arc::as_ptr(group) as usize), r.stamp).is_none(),
+        "the placement-dependent sample is not promoted to the persistent effect cache"
+    );
+}

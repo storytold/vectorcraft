@@ -268,6 +268,12 @@ pub(crate) struct FxArtWarnings {
     pub(crate) export: crate::paint::DrawWarnings,
     /// The pattern tiles painted to make the art (Vector Halftone's dots).
     pub(crate) nesting: crate::pattern::Nesting,
+    /// Making or reusing measured art visited nested placements. Such art
+    /// must not be promoted to the across-frame effect cache.
+    pub(crate) placement_work: bool,
+    /// A frame-local measurement already charged the placements this art
+    /// sampled. Speculative replay and rollback may invalidate this ticket.
+    pub(crate) measured_ticket: Option<u64>,
 }
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:

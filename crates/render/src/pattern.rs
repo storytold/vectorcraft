@@ -1111,6 +1111,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let work_fallbacks = crate::fx::band_work_fallbacks();
             let placement_visits = placement_expansion_visits();
+            let measured_replays = crate::placed_document::measured_placement_replays();
             let refused_placements = refused_placed_expansions();
             let (previews, reads) = (crate::placed_document::stand_ins(), crate::placed_document::tile_reads());
             let made_left_out = crate::made_art_left_out();
@@ -1155,7 +1156,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             // whether its pixels depend on the frame's remaining placement allowance.
             let placements_refused = refused_placed_expansions() != refused_placements;
             r.stats.view_sized += usize::from(placements_refused);
-            let placements = (!placements_refused)
+            let placements = (!placements_refused && crate::placed_document::measured_placement_replays() == measured_replays)
                 .then(|| r.placed_expanded.snapshot().footprint(&placement_state, placement_expansion_visits().wrapping_sub(placement_visits)))
                 .flatten();
             let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
