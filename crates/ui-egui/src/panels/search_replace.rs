@@ -75,8 +75,9 @@ const HEADER_COLS: [ColumnWidth; 3] = [ColumnWidth::fill(1.0).giving_way(), Colu
 const HEADER_COLS_CAPTION: [ColumnWidth; 4] = [ColumnWidth::fill(1.0).giving_way(), ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
 /// The least width of the panel's body at which the header keeps its `Search in:`
 /// caption: below it the caption is left out so the three scope icons share one
-/// row. The picker keeps its accessible name either way.
-const HEADER_CAPTION_MIN_WIDTH: f32 = 260.0;
+/// row. The picker keeps its accessible name either way. Sized for the longest
+/// `From Selection` translations (French `Depuis la sélection`), not just English.
+const HEADER_CAPTION_MIN_WIDTH: f32 = 280.0;
 
 /// Search scope shown in the panel header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2071,15 +2072,29 @@ mod tests {
 
     /// The header leaves its `Search in:` caption out in narrow panels so the three
     /// scope icons share one row, and shows it where the panel is wide enough.
+    /// The French UI covers the longest `From Selection` translation, which is
+    /// what sizes the breakpoint.
     #[test]
     fn header_scope_icons_share_one_row_at_the_narrowest_panel() {
+        use crate::i18n::LangExt as _;
         use crate::panel_docking::PANEL_MIN_WIDTH;
         use crate::tests::panel_harness::Panel;
 
-        for (width, caption) in [(PANEL_MIN_WIDTH, false), (700.0, true)] {
+        // (room width, language, caption cell expected): `None` where only the
+        // icon row is asserted.
+        for (width, lang, caption) in [
+            (PANEL_MIN_WIDTH, "en", Some(false)),
+            (700.0, "en", Some(true)),
+            (PANEL_MIN_WIDTH, "fr", Some(false)),
+            (300.0, "fr", None),
+            (400.0, "fr", Some(true)),
+        ] {
+            let ui_lang = crate::i18n::Lang::from_code(lang).expect("UI language is available");
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
             let mut panel = Panel::showing(VectorcraftApp::new(s, Default::default()), show);
+            panel.app().session.prefs.interface_language = lang.into();
+            crate::i18n::set_current(ui_lang);
             panel.room(egui::vec2(width, 600.0));
             panel.frame();
             panel.frame();
@@ -2087,15 +2102,16 @@ mod tests {
             for name in ["Search in Document", "Search in Artboard", "Search in Selection"] {
                 icons.extend(panel.rects(name));
             }
-            assert_eq!(icons.len(), 3, "three scope icons at {width} pt: {icons:?}");
-            for icon in &icons {
-                assert!((icon.center().y - icons[0].center().y).abs() < 1.5, "the scope icons share one row at {width} pt: {icons:?}");
-            }
             let captions = panel.rects("Search in:");
-            if caption {
-                assert!(captions.len() >= 2, "the caption cell is shown at {width} pt: {captions:?}");
-            } else {
-                assert_eq!(captions.len(), 1, "only the picker keeps its name at {width} pt: {captions:?}");
+            crate::i18n::set_current(crate::i18n::Lang::EN);
+            assert_eq!(icons.len(), 3, "three scope icons at {width} pt {lang}: {icons:?}");
+            for icon in &icons {
+                assert!((icon.center().y - icons[0].center().y).abs() < 1.5, "the scope icons share one row at {width} pt {lang}: {icons:?}");
+            }
+            match caption {
+                Some(true) => assert!(captions.len() >= 2, "the caption cell is shown at {width} pt {lang}: {captions:?}"),
+                Some(false) => assert_eq!(captions.len(), 1, "only the picker keeps its name at {width} pt {lang}: {captions:?}"),
+                None => {}
             }
         }
     }
